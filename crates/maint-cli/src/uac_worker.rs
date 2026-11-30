@@ -13,7 +13,7 @@ use maint_win32::doh::apply_proxy_hardening;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_fast, get_physical_file_size, query_drive_free_gb, remove_tree_safe,
 };
-use maint_win32::memory_pdh::round_n;
+use maint_win32::memory_pdh::{round_n, snapshot_processes, terminate_process_pid};
 use maint_win32::sys_info::{query_defender_telemetry, shell_execute_elevated};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -143,10 +143,13 @@ fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
     if let Some(par) = dst.parent() {
         fs::create_dir_all(par)?;
     }
+    let old = dst.with_extension("old-sync");
+    if old.is_file() {
+        let _ = fs::remove_file(&old);
+    }
     let tmp = dst.with_extension("tmp-sync");
     fs::copy(src, &tmp)?;
     if dst.exists() {
-        let old = dst.with_extension("old-sync");
         let _ = fs::remove_file(&old);
         let _ = fs::rename(dst, &old);
         if let Err(e) = fs::rename(&tmp, dst) {
@@ -158,6 +161,82 @@ fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
         fs::rename(&tmp, dst)?;
     }
     Ok(())
+}
+
+fn wait_stop_resident_daemons(bin_dir: &Path) {
+    for tn in [
+        r"\ProxyBridge-Supervisor",
+        r"\PC-Maintenance-RuntimeGovernor",
+    ] {
+        let _ = Command::new("schtasks.exe")
+            .args(["/end", "/tn", tn])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    for attempt in 0..30 {
+        let procs = snapshot_processes(false);
+        let alive: Vec<u32> = procs
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.name_lower.as_str(),
+                    "maintd-sys" | "maintd-sys.exe" | "maintd-user" | "maintd-user.exe"
+                )
+            })
+            .map(|p| p.pid)
+            .collect();
+        if alive.is_empty() {
+            break;
+        }
+        if attempt == 12 {
+            for pid in alive {
+                let _ = terminate_process_pid(pid);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Ok(rd) = fs::read_dir(bin_dir) {
+        for ent in rd.flatten() {
+            let nm = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if nm.ends_with(".old-sync") || nm.ends_with(".tmp-sync") {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
+}
+
+fn ensure_start_resident_daemons(executed: &mut Vec<String>) {
+    let tasks = [
+        (r"\ProxyBridge-Supervisor", "maintd-sys"),
+        (r"\PC-Maintenance-RuntimeGovernor", "maintd-user"),
+    ];
+    for (tn, stem) in tasks {
+        let mut alive = false;
+        for try_idx in 0..3 {
+            let _ = Command::new("schtasks.exe")
+                .args(["/run", "/tn", tn])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            for _ in 0..8 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if snapshot_processes(false)
+                    .iter()
+                    .any(|p| p.name_lower.trim_end_matches(".exe") == stem)
+                {
+                    alive = true;
+                    break;
+                }
+            }
+            if alive {
+                break;
+            }
+            if try_idx < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+        executed.push(format!("RestartDaemon:{tn}={alive}"));
+    }
 }
 
 /// Execute allowlisted elevated plan (`maint.exe uac-worker --plan <json>`). Requires Administrator token.
@@ -487,16 +566,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     }
 
     if plan.restart_daemons {
-        for tn in [
-            r"\ProxyBridge-Supervisor",
-            r"\PC-Maintenance-RuntimeGovernor",
-        ] {
-            let _ = Command::new("schtasks.exe")
-                .args(["/end", "/tn", tn])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        wait_stop_resident_daemons(&main_dir.join("bin"));
     }
 
     for sp in &plan.sync_pairs {
@@ -513,17 +583,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     }
 
     if plan.restart_daemons {
-        for tn in [
-            r"\ProxyBridge-Supervisor",
-            r"\PC-Maintenance-RuntimeGovernor",
-        ] {
-            let ok = Command::new("schtasks.exe")
-                .args(["/run", "/tn", tn])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success());
-            executed.push(format!("RestartDaemon:{tn}={ok}"));
-        }
+        ensure_start_resident_daemons(&mut executed);
     }
 
     if let Some(ref note) = plan.manual_log_note {
