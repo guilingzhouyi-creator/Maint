@@ -14,12 +14,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use windows_sys::Win32::Globalization::{
-    MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,
+    GetACP, GetOEMCP, MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,
 };
 use windows_sys::Win32::Security::{
     AllocateAndInitializeSid, CheckTokenMembership, FreeSid, SID_IDENTIFIER_AUTHORITY,
 };
 use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+use winreg::enums::HKEY_LOCAL_MACHINE;
+use winreg::RegKey;
 
 const SECURITY_BUILTIN_DOMAIN_RID_U32: u32 = 0x0000_0020;
 const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
@@ -83,7 +85,39 @@ fn decode_utf16le_bytes(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units).replace('\0', "")
 }
 
-/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, Windows OEMCP, and ACP.
+fn system_nls_codepages() -> (u32, u32) {
+    static NLS: OnceLock<(u32, u32)> = OnceLock::new();
+    *NLS.get_or_init(|| {
+        let mut oem = 0u32;
+        let mut acp = 0u32;
+        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage")
+        {
+            oem = k
+                .get_value::<String, _>("OEMCP")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            acp = k
+                .get_value::<String, _>("ACP")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+        }
+        // SAFETY: scalar Win32 queries with no preconditions.
+        unsafe {
+            if oem == 0 {
+                oem = GetOEMCP();
+            }
+            if acp == 0 {
+                acp = GetACP();
+            }
+        }
+        (oem, acp)
+    })
+}
+
+/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, OS OEMCP/ACP (bypassing UTF-8 manifest override), and ACP.
 #[must_use]
 pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
     if bytes.is_empty() {
@@ -104,10 +138,36 @@ pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
     if let Ok(utf8_s) = std::str::from_utf8(clean) {
         return utf8_s.to_owned();
     }
-    try_decode_mbcs(clean, CP_OEMCP, MB_ERR_INVALID_CHARS)
-        .or_else(|| try_decode_mbcs(clean, CP_ACP, MB_ERR_INVALID_CHARS))
-        .or_else(|| try_decode_mbcs(clean, CP_ACP, 0))
-        .unwrap_or_else(|| String::from_utf8_lossy(clean).into_owned())
+    let (nls_oem, nls_acp) = system_nls_codepages();
+    for &cp in &[nls_oem, nls_acp] {
+        if cp != 0 && cp != 65001 {
+            if let Some(s) = try_decode_mbcs(clean, cp, MB_ERR_INVALID_CHARS) {
+                return s;
+            }
+        }
+    }
+    // SAFETY: scalar Win32 query.
+    let active_oem = unsafe { GetOEMCP() };
+    // SAFETY: scalar Win32 query.
+    let active_acp = unsafe { GetACP() };
+    if active_oem != 65001 {
+        if let Some(s) = try_decode_mbcs(clean, CP_OEMCP, MB_ERR_INVALID_CHARS) {
+            return s;
+        }
+    }
+    if active_acp != 65001 {
+        if let Some(s) = try_decode_mbcs(clean, CP_ACP, MB_ERR_INVALID_CHARS)
+            .or_else(|| try_decode_mbcs(clean, CP_ACP, 0))
+        {
+            return s;
+        }
+    }
+    if nls_oem != 0 && nls_oem != 65001 {
+        if let Some(s) = try_decode_mbcs(clean, nls_oem, 0) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(clean).into_owned()
 }
 
 /// Check whether current process token holds builtin Administrators membership (`IsInRole`).

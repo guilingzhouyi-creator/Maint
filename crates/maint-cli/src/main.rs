@@ -917,4 +917,13 @@ mod tests {
         ]);
         assert!(p6.is_ok());
     }
+
+    #[test]
+    fn manifested_cli_decodes_cp936_fsutil_bytes_losslessly() {
+        let gbk_fsutil = [
+            0xD5u8, 0xE2, 0xB2, 0xBB, 0xCA, 0xC7, 0xBF, 0xAA, 0xB7, 0xA2, 0xC8, 0xCB, 0xD4, 0xB1,
+            0xBE, 0xED,
+        ];
+        assert_eq!(decode_win_cli_bytes(&gbk_fsutil), "这不是开发人员卷");
+    }
 }
