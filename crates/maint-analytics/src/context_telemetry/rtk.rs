@@ -1,0 +1,285 @@
+use crate::charts::{round_n, val_f64, val_i64};
+use chrono::{Duration, Utc};
+use maint_core::config::expand_env_vars;
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use serde_json::Value;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RtkLeakItem {
+    pub family: String,
+    pub calls: i64,
+    #[serde(rename = "outputTokens")]
+    pub output_tokens: i64,
+    #[serde(rename = "savedPct")]
+    pub saved_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RtkLeaksAudit {
+    pub exists: bool,
+    #[serde(rename = "configExists")]
+    pub config_exists: bool,
+    #[serde(rename = "activeFilters")]
+    pub active_filters: usize,
+    #[serde(rename = "commands30d")]
+    pub commands_30d: i64,
+    #[serde(rename = "outputTokens30d")]
+    pub output_tokens_30d: i64,
+    #[serde(rename = "savedPct30d")]
+    pub saved_pct_30d: f64,
+    #[serde(rename = "savedPct7d")]
+    pub saved_pct_7d: Option<f64>,
+    #[serde(rename = "allTimeCommands")]
+    pub all_time_commands: i64,
+    #[serde(rename = "allTimeSavedTokens")]
+    pub all_time_saved_tokens: i64,
+    #[serde(rename = "allTimeSavedPct")]
+    pub all_time_saved_pct: f64,
+    #[serde(rename = "oversizedExcluded")]
+    pub oversized_excluded: i64,
+    #[serde(rename = "parseFailures30d")]
+    pub parse_failures_30d: i64,
+    #[serde(rename = "recallElisions")]
+    pub recall_elisions: i64,
+    #[serde(rename = "recallCount")]
+    pub recall_count: i64,
+    #[serde(rename = "recallRatePct")]
+    pub recall_rate_pct: f64,
+    pub leaks: Vec<RtkLeakItem>,
+}
+
+pub(super) fn run_rtk_gain_json() -> Option<Value> {
+    let mut cmd = Command::new("rtk");
+    cmd.args(["gain", "-a", "-f", "json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let out_h = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut o) = out_h {
+            let _ = o.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut ok = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                ok = st.success();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(_) => break,
+        }
+    }
+    let bytes = reader.join().unwrap_or_default();
+    if !ok {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+#[must_use]
+pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
+    let local_app = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(expand_env_vars(r"%USERPROFILE%\AppData\Local")));
+    let roam_app = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(expand_env_vars(r"%USERPROFILE%\AppData\Roaming")));
+
+    let db_path = local_app.join("rtk").join("history.db");
+    let recall_path = local_app.join("rtk").join("recall.db");
+    let cfg_exists = roam_app.join("rtk").join("config.toml").is_file();
+    let flt_path = roam_app.join("rtk").join("filters.toml");
+    let active_filters = std::fs::read_to_string(&flt_path)
+        .map(|s| {
+            s.lines()
+                .filter(|ln| ln.trim().starts_with("[filters."))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let gain_json = run_rtk_gain_json();
+    let summary_val = gain_json.as_ref().and_then(|g| g.get("summary"));
+    let recent7d_pct = gain_json
+        .as_ref()
+        .and_then(|g| g.get("daily"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            let skip = arr.len().saturating_sub(7);
+            let mut in7 = 0i64;
+            let mut sav7 = 0i64;
+            for item in &arr[skip..] {
+                in7 += val_i64(item, "input_tokens").unwrap_or(0);
+                sav7 += val_i64(item, "saved_tokens").unwrap_or(0);
+            }
+            if in7 > 0 {
+                Some(round_n(sav7 as f64 * 100.0 / in7 as f64, 1))
+            } else {
+                None
+            }
+        });
+
+    let (mut elisions_tot, mut recalls_tot) = (0i64, 0i64);
+    if recall_path.is_file() {
+        if let Ok(rcon) = Connection::open_with_flags(
+            &recall_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            if let Ok((el, rc)) = rcon.query_row(
+                "SELECT COALESCE(SUM(elisions),0), COALESCE(SUM(recalls),0) FROM recall_stats",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                elisions_tot = el;
+                recalls_tot = rc;
+            }
+        }
+    }
+
+    if !db_path.is_file() {
+        return RtkLeaksAudit {
+            exists: false,
+            config_exists: cfg_exists,
+            active_filters,
+            commands_30d: 0,
+            output_tokens_30d: 0,
+            saved_pct_30d: 0.0,
+            saved_pct_7d: None,
+            all_time_commands: 0,
+            all_time_saved_tokens: 0,
+            all_time_saved_pct: 0.0,
+            oversized_excluded: 0,
+            parse_failures_30d: 0,
+            recall_elisions: elisions_tot,
+            recall_count: recalls_tot,
+            recall_rate_pct: 0.0,
+            leaks: Vec::new(),
+        };
+    }
+
+    let cutoff = (Utc::now() - Duration::days(rolling_days))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let (mut tot_cmd, mut tot_in, mut tot_out, mut tot_sav, mut parse_fail_30d) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut leaks = Vec::new();
+    if let Ok(con) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        if let Ok((c, i, o, s)) = con.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(saved_tokens),0) \
+             FROM commands WHERE timestamp >= ?1",
+            [cutoff.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ) {
+            tot_cmd = c;
+            tot_in = i;
+            tot_out = o;
+            tot_sav = s;
+        }
+        if let Ok(pf) = con.query_row(
+            "SELECT COUNT(*) FROM parse_failures WHERE timestamp >= ?1",
+            [cutoff.as_str()],
+            |r| r.get::<_, i64>(0),
+        ) {
+            parse_fail_30d = pf;
+        }
+        if let Ok(mut stmt) = con.prepare(
+            "SELECT \
+               CASE \
+                 WHEN original_cmd LIKE 'npm run %' THEN substr(original_cmd, 1, 32) \
+                 WHEN original_cmd LIKE 'godot %' THEN 'godot' \
+                 WHEN original_cmd LIKE 'python %' OR original_cmd LIKE 'python3 %' THEN 'python' \
+                 WHEN original_cmd LIKE 'pwsh %' THEN 'pwsh' \
+                 WHEN original_cmd LIKE 'git status%' THEN 'git status' \
+                 WHEN rtk_cmd LIKE 'rtk rg%' THEN 'rg (rtk/shell)' \
+                 ELSE substr(original_cmd, 1, 24) \
+               END AS family, \
+               COUNT(*) AS n, SUM(input_tokens) AS inp, SUM(output_tokens) AS outp, SUM(saved_tokens) AS sav \
+             FROM commands WHERE timestamp >= ?1 \
+             GROUP BY family HAVING outp >= 50000 AND (sav * 100.0 / MAX(inp, 1)) < 10.0 \
+             ORDER BY outp DESC LIMIT 6",
+        ) {
+            if let Ok(rows) = stmt.query_map([cutoff.as_str()], |r| {
+                let fam: String = r.get(0)?;
+                let n: i64 = r.get(1)?;
+                let inp: i64 = r.get(2)?;
+                let outp: i64 = r.get(3)?;
+                let sav: i64 = r.get(4)?;
+                Ok(RtkLeakItem {
+                    family: fam.trim().to_owned(),
+                    calls: n,
+                    output_tokens: outp,
+                    saved_pct: round_n(sav as f64 * 100.0 / inp.max(1) as f64, 2),
+                })
+            }) {
+                leaks.extend(rows.flatten());
+            }
+        }
+    }
+
+    let sav_pct = if tot_in > 0 {
+        round_n(tot_sav as f64 * 100.0 / tot_in as f64, 1)
+    } else {
+        0.0
+    };
+    let recall_pct = if elisions_tot > 0 {
+        round_n(recalls_tot as f64 * 100.0 / elisions_tot as f64, 2)
+    } else {
+        0.0
+    };
+
+    RtkLeaksAudit {
+        exists: true,
+        config_exists: cfg_exists,
+        active_filters,
+        commands_30d: tot_cmd,
+        output_tokens_30d: tot_out,
+        saved_pct_30d: sav_pct,
+        saved_pct_7d: recent7d_pct,
+        all_time_commands: summary_val
+            .and_then(|s| val_i64(s, "total_commands"))
+            .unwrap_or(0),
+        all_time_saved_tokens: summary_val
+            .and_then(|s| val_i64(s, "total_saved"))
+            .unwrap_or(0),
+        all_time_saved_pct: round_n(
+            summary_val
+                .and_then(|s| val_f64(s, "avg_savings_pct"))
+                .unwrap_or(0.0),
+            1,
+        ),
+        oversized_excluded: summary_val
+            .and_then(|s| val_i64(s, "oversized_excluded"))
+            .unwrap_or(0),
+        parse_failures_30d: parse_fail_30d,
+        recall_elisions: elisions_tot,
+        recall_count: recalls_tot,
+        recall_rate_pct: recall_pct,
+        leaks,
+    }
+}
+

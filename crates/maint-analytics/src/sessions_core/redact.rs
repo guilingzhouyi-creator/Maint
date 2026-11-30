@@ -1,0 +1,430 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+use super::digest::sha1_hex;
+
+pub const DISTILL_SCHEMA_VERSION: u32 = 3;
+
+
+pub(super) struct ExtractRegexes {
+    kv_secret: Regex,
+    sk: Regex,
+    aiza: Regex,
+    gh: Regex,
+    query_secret: Regex,
+    ws: Regex,
+    data_img: Regex,
+    data_uri: Regex,
+    media_tag: Regex,
+    img_self: Regex,
+    user_req: Regex,
+    xml_block: Regex,
+    blank_runs: Regex,
+    pub(super) ws_path: Regex,
+    pub(super) rel_file: Regex,
+    pub(super) symbol_err: Regex,
+    pub(super) heading: Regex,
+}
+
+pub(super) fn rxs() -> &'static ExtractRegexes {
+    static RX: OnceLock<ExtractRegexes> = OnceLock::new();
+    #[allow(clippy::expect_used)]
+    RX.get_or_init(|| ExtractRegexes {
+        kv_secret: Regex::new(
+            r#"(?i)(token|secret|password|apikey|api_key|authorization|bearer|cookie|session_key)\s*[:=]\s*['"]?([A-Za-z0-9._\-+/=]{8,})['"]?"#,
+        )
+        .expect("static regex"),
+        sk: Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").expect("static regex"),
+        aiza: Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}\b").expect("static regex"),
+        gh: Regex::new(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b").expect("static regex"),
+        query_secret: Regex::new(r#"(?i)([?&](?:token|key|secret|auth|sig|password)=)[^&\s'"]+"#)
+            .expect("static regex"),
+        ws: Regex::new(r"\s+").expect("static regex"),
+        data_img: Regex::new(r"(?i)!\[[^\]]*\]\(data:image/[^)]+\)").expect("static regex"),
+        data_uri: Regex::new(
+            r"(?i)data:(?:image|video|audio|application/octet-stream)/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}",
+        )
+        .expect("static regex"),
+        media_tag: Regex::new(
+            r"(?is)<(?:image|img|thumbnail|attachment_image|inline_media)\b[^>]*>.*?</(?:image|img|thumbnail|attachment_image|inline_media)>",
+        )
+        .expect("static regex"),
+        img_self: Regex::new(r"(?is)<img\b[^>]*>").expect("static regex"),
+        user_req: Regex::new(r"(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>").expect("static regex"),
+        xml_block: Regex::new(r"(?s)<[A-Za-z0-9_.-]{1,48}>.*?</[A-Za-z0-9_.-]{1,48}>")
+            .expect("static regex"),
+        blank_runs: Regex::new(r"\n{3,}").expect("static regex"),
+        ws_path: Regex::new(r#"(?i)(?:file:///)?([A-Za-z]:[/\\][^\s"'<>|`\]\)]+)"#)
+            .expect("static regex"),
+        rel_file: Regex::new(
+            r"\b([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:rs|ts|tsx|js|jsx|py|ps1|psm1|sh|gd|json|toml|md|yml|yaml|cmd|vbs))\b",
+        )
+        .expect("static regex"),
+        symbol_err: Regex::new(
+            r"\b(?:CON-[A-Z]+-\d+|GUARD-[A-Z]+-\d+|FGT-[A-Z]+-\d+|ARCH-[A-Z]+-\d+|ADV-[A-Z]+-\d+|ERR_[A-Z0-9_]+|BLOCK_[A-Z0-9_]+|E\d{4}|CS\d{4}|TS\d{4}|[A-Z][A-Za-z0-9]+(?:Service|Manager|Engine|Bridge|Gate|Guard|Probe|Adapter|Store|Cache)|[A-Za-z]+-[A-Za-z0-9-]+\.(?:ps1|py|sh))\b",
+        )
+        .expect("static regex"),
+        heading: Regex::new(r"(?m)^(#{2,4})\s+(.+?)\s*$").expect("static regex"),
+    })
+}
+
+fn truncate_chars(s: &str, limit: usize) -> String {
+    if limit == 0 || s.chars().count() <= limit {
+        return s.to_owned();
+    }
+    let keep = limit.saturating_sub(3);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+#[must_use]
+pub fn redact_secret_text(s: &str, limit: usize, collapse_ws: bool) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let rx = rxs();
+    let s1 = rx.kv_secret.replace_all(s, "${1}=[REDACTED]");
+    let s2 = rx.sk.replace_all(&s1, "sk-[REDACTED]");
+    let s3 = rx.aiza.replace_all(&s2, "AIza[REDACTED]");
+    let s4 = rx.gh.replace_all(&s3, "gh_[REDACTED]");
+    let s5 = rx.query_secret.replace_all(&s4, "${1}[REDACTED]");
+    let norm = if collapse_ws {
+        rx.ws.replace_all(&s5, " ").trim().to_owned()
+    } else {
+        s5.trim().to_owned()
+    };
+    truncate_chars(&norm, limit)
+}
+
+#[must_use]
+pub fn strip_media_bloat(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let rx = rxs();
+    let s1 = rx.data_img.replace_all(s, "[image-omitted]");
+    let s2 = rx.data_uri.replace_all(&s1, "[base64-media-omitted]");
+    let s3 = rx.media_tag.replace_all(&s2, "[image-omitted]");
+    rx.img_self.replace_all(&s3, "[image-omitted]").into_owned()
+}
+
+const BOILERPLATE_TAGS: &[&str] = &[
+    "ADDITIONAL_METADATA",
+    "system-reminder",
+    "file_folder_and_symbol_links",
+    "multi_agent_role",
+    "multi_agent_mode",
+    "vscode.agentHost",
+    "vscode.clientSkills",
+    "environment_context",
+    "instructions",
+    "EXTREMELY_IMPORTANT",
+    "CRITICAL_NOTICE",
+    "mode_notice",
+    "user_rules",
+    "skills",
+    "featured_plugins",
+    "user_information",
+    "mcp_servers",
+    "subagents",
+    "slash_commands",
+    "messaging",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "work_efficiently",
+    "communication_style",
+    "SYSTEM_MESSAGE",
+    "CONTEXT_SUMMARY",
+];
+
+fn strip_boilerplate_tags(input: &str) -> String {
+    let mut out = input.to_owned();
+    for tag in BOILERPLATE_TAGS {
+        let open_pfx = format!("<{tag}");
+        let close_tok = format!("</{tag}>");
+        loop {
+            let low = out.to_ascii_lowercase();
+            let Some(start) = low.find(&open_pfx.to_ascii_lowercase()) else {
+                break;
+            };
+            let rest = &out[start + open_pfx.len()..];
+            let valid_tag_boundary = rest
+                .chars()
+                .next()
+                .is_none_or(|c| c == '>' || c.is_whitespace());
+            if !valid_tag_boundary {
+                break;
+            }
+            if let Some(end_rel) = low[start..].find(&close_tok.to_ascii_lowercase()) {
+                let end = start + end_rel + close_tok.len();
+                out.replace_range(start..end, " ");
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn strip_boilerplate(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let rx = rxs();
+    let media_clean = strip_media_bloat(s);
+    let tag_clean = strip_boilerplate_tags(&media_clean);
+    if tag_clean
+        .trim_start()
+        .starts_with("# AGENTS.md instructions for ")
+    {
+        return String::new();
+    }
+    let body = if let Some(c) = rx.user_req.captures(&tag_clean) {
+        c[1].to_owned()
+    } else {
+        rx.xml_block.replace_all(&tag_clean, " ").into_owned()
+    };
+    rx.blank_runs.replace_all(&body, "\n\n").trim().to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallSummary {
+    pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub err: Option<String>,
+}
+
+#[must_use]
+pub fn summarize_tool_call(
+    name: &str,
+    args_val: Option<&Value>,
+    status: &str,
+    error_text: &str,
+) -> ToolCallSummary {
+    let t_name = redact_secret_text(if name.is_empty() { "tool" } else { name }, 48, true);
+    let mut target: Option<String> = None;
+    if let Some(val) = args_val {
+        if let Some(obj) = val.as_object() {
+            for k in [
+                "CommandLine",
+                "command",
+                "Path",
+                "AbsolutePath",
+                "TargetFile",
+                "SearchPath",
+                "path",
+                "file",
+                "Query",
+                "query",
+                "pattern",
+                "Description",
+                "Role",
+            ] {
+                if let Some(v) = obj.get(k) {
+                    let s = match v {
+                        Value::String(st) => st.clone(),
+                        _ => v.to_string(),
+                    };
+                    if !s.is_empty() && s != "null" {
+                        target = Some(redact_secret_text(&s, 120, true));
+                        break;
+                    }
+                }
+            }
+            if target.is_none() {
+                for (k, v) in obj {
+                    if matches!(
+                        k.as_str(),
+                        "CodeContent"
+                            | "Replacement"
+                            | "Target"
+                            | "Content"
+                            | "content"
+                            | "OldString"
+                            | "NewString"
+                            | "Script"
+                            | "diff"
+                            | "patch"
+                    ) {
+                        continue;
+                    }
+                    let s = match v {
+                        Value::String(st) => st.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => String::new(),
+                    };
+                    if !s.is_empty() {
+                        target = Some(format!("{k}={}", redact_secret_text(&s, 90, true)));
+                        break;
+                    }
+                }
+            }
+        } else if let Some(s) = val.as_str() {
+            if !s.is_empty() {
+                target = Some(redact_secret_text(s, 120, true));
+            }
+        }
+    }
+    let st_opt = if status.is_empty() {
+        None
+    } else {
+        Some(status.chars().take(24).collect())
+    };
+    let err_opt = if error_text.is_empty() {
+        None
+    } else {
+        Some(redact_secret_text(
+            &strip_media_bloat(error_text),
+            160,
+            true,
+        ))
+    };
+    ToolCallSummary {
+        tool: t_name,
+        target,
+        status: st_opt,
+        err: err_opt,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawTurn {
+    pub role: String,
+    pub ts: String,
+    pub model: String,
+    pub text: String,
+    pub tools: Vec<ToolCallSummary>,
+    pub has_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactTurn {
+    pub i: usize,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub tools: Vec<ToolCallSummary>,
+    #[serde(
+        rename = "hasError",
+        skip_serializing_if = "std::ops::Not::not",
+        default
+    )]
+    pub has_error: bool,
+}
+
+/// Deduplicate prompt preambles, keep head + mid errors + tail within bounds (`compact_dialogue_turns`).
+#[must_use]
+pub fn compact_dialogue_turns(
+    raw_turns: &[RawTurn],
+    max_turns: usize,
+    max_total_chars: usize,
+) -> Vec<CompactTurn> {
+    if raw_turns.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    let mut cleaned: Vec<CompactTurn> = Vec::new();
+    for t in raw_turns {
+        let role = if t.role.is_empty() {
+            "agent".to_owned()
+        } else {
+            t.role.clone()
+        };
+        let mut txt = redact_secret_text(&strip_boilerplate(&t.text), 1400, false);
+        let tools: Vec<ToolCallSummary> = t.tools.iter().take(6).cloned().collect();
+        if txt.is_empty() && tools.is_empty() {
+            continue;
+        }
+        if txt.chars().count() > 120 {
+            let pfx: String = txt.chars().take(320).collect();
+            let sig = format!("{role}:{}", sha1_hex(&pfx));
+            if !seen_hashes.insert(sig) {
+                let head: String = txt.chars().take(140).collect();
+                txt = format!("{head} [dedup-preamble]");
+            }
+        }
+        cleaned.push(CompactTurn {
+            i: cleaned.len(),
+            role,
+            ts: if t.ts.is_empty() {
+                None
+            } else {
+                Some(t.ts.chars().take(25).collect())
+            },
+            model: if t.model.is_empty() {
+                None
+            } else {
+                Some(t.model.chars().take(48).collect())
+            },
+            text: if txt.is_empty() { None } else { Some(txt) },
+            tools,
+            has_error: t.has_error,
+        });
+    }
+
+    let mut kept = if cleaned.len() <= max_turns {
+        cleaned
+    } else {
+        let head_n = 10.min(cleaned.len());
+        let tail_n = max_turns.saturating_sub(head_n);
+        let mid_end = cleaned.len().saturating_sub(tail_n);
+        let mid_errs: Vec<CompactTurn> = cleaned[head_n..mid_end]
+            .iter()
+            .filter(|c| c.has_error)
+            .take(6)
+            .cloned()
+            .collect();
+        let tail_budget = tail_n.saturating_sub(mid_errs.len()).max(8);
+        let tail_start = cleaned.len().saturating_sub(tail_budget).max(head_n);
+        let mut combined = Vec::with_capacity(max_turns);
+        combined.extend_from_slice(&cleaned[..head_n]);
+        combined.extend(mid_errs);
+        combined.extend_from_slice(&cleaned[tail_start..]);
+        combined
+    };
+
+    let mut total_c: usize = kept
+        .iter()
+        .map(|k| k.text.as_deref().map_or(0, str::len))
+        .sum();
+    while kept.len() > 4 && total_c > max_total_chars {
+        let mid_range = 1..kept.len() - 1;
+        let Some(mid_idx) =
+            mid_range.max_by_key(|&idx| kept[idx].text.as_deref().map_or(0, str::len))
+        else {
+            break;
+        };
+        let old_len = kept[mid_idx].text.as_deref().map_or(0, str::len);
+        if kept[mid_idx]
+            .text
+            .as_deref()
+            .is_none_or(|t| t.chars().count() <= 180)
+        {
+            kept.remove(mid_idx);
+            total_c = total_c.saturating_sub(old_len);
+        } else if let Some(ref mut t) = kept[mid_idx].text {
+            let mut new_t: String = t.chars().take(157).collect();
+            new_t.push_str("...");
+            let new_len = new_t.len();
+            *t = new_t;
+            total_c = total_c.saturating_sub(old_len.saturating_sub(new_len));
+        }
+    }
+    kept
+}

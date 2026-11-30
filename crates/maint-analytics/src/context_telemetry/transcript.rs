@@ -1,0 +1,234 @@
+use super::probes::ctx_rxs;
+use crate::charts::{val_i64, val_str};
+use crate::usage_ledger::now_unix_secs;
+use maint_core::sync::write_atomic_utf8;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(super) struct TranscriptCacheEntry {
+    pub size: u64,
+    pub mtime: f64,
+    pub steps: usize,
+    #[serde(rename = "sumIn")]
+    pub sum_in: i64,
+    #[serde(rename = "sumCache")]
+    pub sum_cache: i64,
+    #[serde(rename = "skillReads")]
+    pub skill_reads: BTreeMap<String, usize>,
+    #[serde(rename = "subagentCalls")]
+    pub subagent_calls: BTreeMap<String, usize>,
+    #[serde(rename = "mcpCalls")]
+    pub mcp_calls: BTreeMap<String, usize>,
+}
+
+pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> TranscriptCacheEntry {
+    let mut rec = TranscriptCacheEntry {
+        size,
+        mtime,
+        ..Default::default()
+    };
+    let rx = ctx_rxs();
+    let Ok(f) = File::open(tpath) else { return rec };
+    let reader = BufReader::new(f);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { continue };
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        rec.steps += 1;
+        rec.sum_in += val_i64(&obj, "input_tokens").unwrap_or(0);
+        rec.sum_cache += val_i64(&obj, "cache_read_tokens").unwrap_or(0);
+
+        let tc_parsed: Option<Vec<Value>> = match obj.get("tool_calls") {
+            Some(Value::Array(arr)) => Some(arr.clone()),
+            Some(Value::String(s)) if !s.is_empty() && s != "[]" => {
+                serde_json::from_str::<Vec<Value>>(s).ok()
+            }
+            _ => None,
+        };
+        let Some(tcs) = tc_parsed else { continue };
+        for tc in tcs {
+            let Some(name) = val_str(&tc, "name") else {
+                continue;
+            };
+            let Some(args) = tc.get("args") else { continue };
+            if !args.is_object() {
+                continue;
+            }
+            match name.as_str() {
+                "read_file" | "view_file" => {
+                    let raw_p = val_str(args, "Path")
+                        .or_else(|| val_str(args, "AbsolutePath"))
+                        .unwrap_or_default()
+                        .replace(r"\\", r"\");
+                    if let Some(c) = rx.ws_skill.captures(&raw_p) {
+                        *rec.skill_reads.entry(c[1].to_owned()).or_insert(0) += 1;
+                    }
+                }
+                "invoke_subagent" => {
+                    let tn = val_str(args, "TypeName")
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_owned();
+                    if !tn.is_empty() && tn.len() < 60 {
+                        *rec.subagent_calls.entry(tn).or_insert(0) += 1;
+                    }
+                }
+                "call_mcp_tool" => {
+                    let sn = val_str(args, "ServerName")
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_owned();
+                    if !sn.is_empty() {
+                        *rec.mcp_calls.entry(sn).or_insert(0) += 1;
+                    }
+                }
+                other if other.starts_with("mcp_") => {
+                    let mut it = other.split('_');
+                    let _ = it.next();
+                    if let Some(srv) = it.next() {
+                        if !srv.is_empty() {
+                            *rec.mcp_calls.entry(srv.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rec
+}
+
+pub(super) struct TranscriptAgg {
+    pub(super) sessions_total: usize,
+    pub(super) sessions_30d: usize,
+    pub(super) steps_30d: usize,
+    pub(super) sum_in_30d: i64,
+    pub(super) sum_cache_30d: i64,
+    pub(super) skill_all: HashMap<String, usize>,
+    pub(super) skill_30d: HashMap<String, usize>,
+    pub(super) skill_14d: HashMap<String, usize>,
+    pub(super) skill_sessions: HashMap<String, usize>,
+    pub(super) sub_all: HashMap<String, usize>,
+    pub(super) sub_30d: HashMap<String, usize>,
+    pub(super) sub_sessions: HashMap<String, usize>,
+    pub(super) mcp_all: HashMap<String, usize>,
+    pub(super) mcp_30d: HashMap<String, usize>,
+}
+
+pub(super) fn collect_transcript_telemetry(
+    home: &Path,
+    cache_path: &Path,
+    rolling_days: i64,
+    recent_days: i64,
+) -> (TranscriptAgg, usize) {
+    let brain_dir = home.join(".gemini").join("antigravity").join("brain");
+    let cache: HashMap<String, TranscriptCacheEntry> = std::fs::read_to_string(cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)).ok())
+        .unwrap_or_default();
+
+    let now = now_unix_secs();
+    let mut new_cache: BTreeMap<String, TranscriptCacheEntry> = BTreeMap::new();
+    let mut agg = TranscriptAgg {
+        sessions_total: 0,
+        sessions_30d: 0,
+        steps_30d: 0,
+        sum_in_30d: 0,
+        sum_cache_30d: 0,
+        skill_all: HashMap::new(),
+        skill_30d: HashMap::new(),
+        skill_14d: HashMap::new(),
+        skill_sessions: HashMap::new(),
+        sub_all: HashMap::new(),
+        sub_30d: HashMap::new(),
+        sub_sessions: HashMap::new(),
+        mcp_all: HashMap::new(),
+        mcp_30d: HashMap::new(),
+    };
+    let mut parsed_fresh = 0usize;
+
+    if let Ok(rd) = std::fs::read_dir(&brain_dir) {
+        for ent in rd.flatten() {
+            let conv_dir = ent.path();
+            let tpath = conv_dir
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let Ok(meta) = std::fs::metadata(&tpath) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let sz = meta.len();
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let cid = conv_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let rec = match cache.get(&cid) {
+                Some(c) if c.size == sz && (c.mtime - mt).abs() < 0.01 => c.clone(),
+                _ => {
+                    parsed_fresh += 1;
+                    parse_one_transcript(&tpath, sz, mt)
+                }
+            };
+            new_cache.insert(cid, rec.clone());
+
+            let age_days = (now - mt) / 86_400.0;
+            let in_roll = age_days <= rolling_days as f64;
+            let in_recent = age_days <= recent_days as f64;
+            agg.sessions_total += 1;
+            if in_roll {
+                agg.sessions_30d += 1;
+                agg.steps_30d += rec.steps;
+                agg.sum_in_30d += rec.sum_in;
+                agg.sum_cache_30d += rec.sum_cache;
+            }
+            for (sk, cnt) in &rec.skill_reads {
+                *agg.skill_all.entry(sk.clone()).or_insert(0) += *cnt;
+                *agg.skill_sessions.entry(sk.clone()).or_insert(0) += 1;
+                if in_roll {
+                    *agg.skill_30d.entry(sk.clone()).or_insert(0) += *cnt;
+                }
+                if in_recent {
+                    *agg.skill_14d.entry(sk.clone()).or_insert(0) += *cnt;
+                }
+            }
+            for (sb, cnt) in &rec.subagent_calls {
+                *agg.sub_all.entry(sb.clone()).or_insert(0) += *cnt;
+                *agg.sub_sessions.entry(sb.clone()).or_insert(0) += 1;
+                if in_roll {
+                    *agg.sub_30d.entry(sb.clone()).or_insert(0) += *cnt;
+                }
+            }
+            for (mc, cnt) in &rec.mcp_calls {
+                *agg.mcp_all.entry(mc.clone()).or_insert(0) += *cnt;
+                if in_roll {
+                    *agg.mcp_30d.entry(mc.clone()).or_insert(0) += *cnt;
+                }
+            }
+        }
+    }
+
+    if let Ok(js) = serde_json::to_string(&new_cache) {
+        let _ = write_atomic_utf8(cache_path, &js);
+    }
+    (agg, parsed_fresh)
+}
+

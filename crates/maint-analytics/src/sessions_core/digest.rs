@@ -1,0 +1,634 @@
+use super::redact::{redact_secret_text, rxs, CompactTurn};
+use crate::charts::parse_utc_flex;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use maint_core::error::Result;
+use maint_core::math::percent_decode;
+pub use maint_core::redaction::sha1_hex;
+use maint_core::redaction::sha1_hex8;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use maint_core::config::{expand_env_vars, Policy, WorkspaceAliasCfg};
+use std::path::Path;
+
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceNormCfg {
+    pub aliases: Vec<WorkspaceAliasCfg>,
+    pub code_roots: Vec<String>,
+    pub extra_roots: Vec<String>,
+}
+
+impl WorkspaceNormCfg {
+    /// Build workspace normalization rules strictly from `Policy` and resolved runtime directories.
+    #[must_use]
+    pub fn from_policy(policy: &Policy, main_dir: &Path, out_dir: &Path) -> Self {
+        let mut extra_roots = Vec::new();
+        for raw in &policy.extra_workspace_roots {
+            let ex = expand_env_vars(raw);
+            if !ex.trim().is_empty() {
+                extra_roots.push(ex);
+            }
+        }
+        for p in [main_dir, out_dir] {
+            let s = p.display().to_string();
+            if !s.trim().is_empty() {
+                extra_roots.push(s);
+            }
+        }
+        let setup = policy.resolved_proxy_setup_dir();
+        if setup.exists() || !policy.network_ssot_path.trim().is_empty() {
+            extra_roots.push(setup.display().to_string());
+        }
+        let mut aliases: Vec<WorkspaceAliasCfg> = policy
+            .workspace_aliases
+            .iter()
+            .filter(|a| !a.from.trim().is_empty() && !a.to.trim().is_empty())
+            .map(|a| WorkspaceAliasCfg {
+                from: expand_env_vars(&a.from),
+                to: expand_env_vars(&a.to),
+            })
+            .collect();
+        aliases.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
+        Self {
+            aliases,
+            code_roots: policy
+                .code_roots
+                .iter()
+                .map(|r| expand_env_vars(r))
+                .filter(|s| !s.trim().is_empty())
+                .collect(),
+            extra_roots,
+        }
+    }
+
+    fn is_candidate_path(&self, low_slash: &str) -> bool {
+        if self.aliases.iter().any(|a| {
+            let fl = decode_uri_or_path(&a.from)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            !fl.is_empty() && (low_slash == fl || low_slash.starts_with(&format!("{fl}/")))
+        }) {
+            return true;
+        }
+        if self.extra_roots.iter().any(|er| {
+            let erl = decode_uri_or_path(er)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            !erl.is_empty() && (low_slash == erl || low_slash.starts_with(&format!("{erl}/")))
+        }) {
+            return true;
+        }
+        self.code_roots.iter().any(|cr| {
+            let crl = decode_uri_or_path(cr)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            !crl.is_empty() && low_slash.starts_with(&format!("{crl}/"))
+        })
+    }
+}
+
+#[must_use]
+pub fn parse_ts_flex(raw_opt: Option<&Value>) -> f64 {
+    let Some(v) = raw_opt else { return 0.0 };
+    if let Some(n) = v.as_f64() {
+        return if n > 1e12 { n / 1000.0 } else { n };
+    }
+    let Some(s) = v.as_str() else { return 0.0 };
+    let st = s.trim();
+    if st.is_empty() || st.starts_with("0001-01-01") {
+        return 0.0;
+    }
+    if let Ok(num) = st.parse::<f64>() {
+        return if num > 1e12 { num / 1000.0 } else { num };
+    }
+    parse_utc_flex(st)
+        .map(|d| d.timestamp() as f64 + (d.timestamp_subsec_nanos() as f64 / 1e9))
+        .unwrap_or(0.0)
+}
+
+#[must_use]
+pub fn decode_uri_or_path(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut u = raw.trim().trim_matches('"').trim_matches('\'').to_owned();
+    if let Some(stripped) = u.strip_prefix(r"\\?\") {
+        u = stripped.to_owned();
+    }
+    if u.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:///"))
+    {
+        u = percent_decode(&u[8..]);
+    }
+    u = u.replace('/', "\\").trim_end_matches('\\').to_owned();
+    let bytes = u.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let lower_drv = (bytes[0] as char).to_ascii_lowercase();
+        u = format!("{lower_drv}{}", &u[1..]);
+    }
+    u
+}
+
+#[must_use]
+pub fn normalize_to_repo_root_with(path_str: &str, cfg: &WorkspaceNormCfg) -> String {
+    let p = decode_uri_or_path(path_str);
+    if p.is_empty() {
+        return String::new();
+    }
+    let p_slash = p.replace('\\', "/");
+    let low = p_slash.to_ascii_lowercase();
+    if let Some((_, tail)) = low.split_once("/.gemini/antigravity/worktrees/") {
+        let seg = tail.trim_start_matches('/').split('/').next().unwrap_or("");
+        if !seg.is_empty() {
+            for cr in &cfg.code_roots {
+                let cand = Path::new(cr).join(seg);
+                if cand.is_dir() {
+                    return cand.display().to_string();
+                }
+            }
+            return format!("(worktree:{seg})");
+        }
+    }
+    for a in &cfg.aliases {
+        let fl = decode_uri_or_path(&a.from)
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !fl.is_empty() && (low == fl || low.starts_with(&format!("{fl}/"))) {
+            return decode_uri_or_path(&a.to);
+        }
+    }
+    for kroot in &cfg.extra_roots {
+        let clean = decode_uri_or_path(kroot);
+        let kl = clean
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !kl.is_empty() && (low == kl || low.starts_with(&format!("{kl}/"))) {
+            return clean;
+        }
+    }
+    for cont in &cfg.code_roots {
+        let cont_clean = decode_uri_or_path(cont);
+        let cont_slash = cont_clean.replace('\\', "/").trim_end_matches('/').to_owned();
+        if cont_slash.is_empty() {
+            continue;
+        }
+        let cont_pfx = format!("{cont_slash}/");
+        if p_slash
+            .get(..cont_pfx.len())
+            .is_some_and(|pref| pref.eq_ignore_ascii_case(&cont_pfx))
+        {
+            let rest = p_slash[cont_pfx.len()..].trim_start_matches('/');
+            let seg = rest.split('/').next().unwrap_or("");
+            if !seg.is_empty() && !seg.starts_with('.') {
+                return format!("{cont_slash}\\{seg}").replace('/', "\\");
+            }
+        }
+    }
+    p
+}
+
+#[must_use]
+pub fn infer_workspace_from_texts_with(
+    texts: &[String],
+    explicit: &[String],
+    cfg: &WorkspaceNormCfg,
+) -> (String, Vec<String>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut all_raw: Vec<String> = Vec::new();
+    for e in explicit {
+        let d = decode_uri_or_path(e);
+        if !d.is_empty() {
+            all_raw.push(d.clone());
+            let r = normalize_to_repo_root_with(&d, cfg);
+            if !r.is_empty() {
+                *counts.entry(r).or_insert(0) += 10;
+            }
+        }
+    }
+    let rx = rxs();
+    let joined = texts
+        .iter()
+        .take(40)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    for cap in rx.ws_path.captures_iter(&joined) {
+        let cand = decode_uri_or_path(&cap[1]);
+        let low = cand.replace('\\', "/").to_ascii_lowercase();
+        if cfg.is_candidate_path(&low) {
+            let r = normalize_to_repo_root_with(&cand, cfg);
+            if !r.is_empty() {
+                *counts.entry(r).or_insert(0) += 1;
+            }
+        }
+    }
+    let best = counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(k, _)| k)
+        .unwrap_or_else(|| "(no-workspace)".to_owned());
+    (best, all_raw)
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineeringArtifacts {
+    pub headings: Vec<String>,
+    pub file_paths: Vec<String>,
+    pub symbols: Vec<String>,
+    pub commands: Vec<String>,
+    pub kind_hint: String,
+    pub signal_score: u32,
+    pub conclusions: Vec<String>,
+    pub errors_count: usize,
+    pub errors_sample: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractArtifactsInput<'a> {
+    pub aliases: &'a [WorkspaceAliasCfg],
+    pub user_msgs: &'a [String],
+    pub assistant_msgs: &'a [String],
+    pub commands: &'a [String],
+    pub raw_paths: &'a [String],
+    pub workspace: &'a str,
+    pub title: &'a str,
+    pub errors: &'a [String],
+}
+
+/// Extract headings, workspace-relative paths, domain symbols, signal score (0..100) and conclusions.
+#[must_use]
+pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> EngineeringArtifacts {
+    let &ExtractArtifactsInput {
+        aliases,
+        user_msgs,
+        assistant_msgs,
+        commands,
+        raw_paths,
+        workspace,
+        title,
+        errors,
+    } = inp;
+    let mut all_parts: Vec<&str> = Vec::with_capacity(2 + user_msgs.len() + 6 + commands.len());
+    all_parts.push(title);
+    for u in user_msgs {
+        all_parts.push(u);
+    }
+    let a_tail = assistant_msgs.len().saturating_sub(6);
+    for a in &assistant_msgs[a_tail..] {
+        all_parts.push(a);
+    }
+    for c in commands {
+        all_parts.push(c);
+    }
+    let all_text = all_parts.join("\n");
+    let rx = rxs();
+
+    // Headings
+    let mut headings = Vec::new();
+    let mut seen_h: HashSet<String> = HashSet::new();
+    let h_start = assistant_msgs.len().saturating_sub(8);
+    for am in &assistant_msgs[h_start..] {
+        for cap in rx.heading.captures_iter(am) {
+            let h = redact_secret_text(&cap[2], 100, true);
+            if !h.is_empty() && seen_h.insert(h.to_ascii_lowercase()) && headings.len() < 12 {
+                headings.push(h);
+            }
+        }
+    }
+
+    // Relative paths
+    let mut fp_counts: HashMap<String, usize> = HashMap::new();
+    let ws_low = workspace.replace('\\', "/").to_ascii_lowercase();
+    let ws_trim = ws_low.trim_end_matches('/').to_owned();
+    let mut strip_prefixes: Vec<String> = if !ws_trim.is_empty() && ws_trim != "(no-workspace)" {
+        vec![ws_trim.clone()]
+    } else {
+        Vec::new()
+    };
+    for WorkspaceAliasCfg { from, to } in aliases {
+        let to_norm = decode_uri_or_path(to).replace('\\', "/");
+        if to_norm.trim_end_matches('/').eq_ignore_ascii_case(&ws_trim) {
+            let from_norm = decode_uri_or_path(from)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !from_norm.is_empty() {
+                strip_prefixes.push(from_norm);
+            }
+        }
+    }
+    strip_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+
+    for rp in raw_paths {
+        let mut n = decode_uri_or_path(rp).replace('\\', "/");
+        let low_n = n.to_ascii_lowercase();
+        if n.is_empty()
+            || n.len() > 180
+            || low_n.contains(".system_generated")
+            || low_n.contains("/temp/")
+            || low_n.ends_with("/brain")
+        {
+            continue;
+        }
+        for spfx in &strip_prefixes {
+            if low_n == *spfx {
+                n.clear();
+                break;
+            }
+            if low_n.starts_with(&format!("{spfx}/")) {
+                n = n[spfx.len() + 1..].to_owned();
+                break;
+            }
+        }
+        if !n.is_empty() && (n.contains('/') || n.contains('.')) {
+            *fp_counts.entry(n).or_insert(0) += 1;
+        }
+    }
+    for cap in rx.rel_file.captures_iter(&all_text) {
+        let fp = &cap[1];
+        if !fp.starts_with("http") && !fp.to_ascii_lowercase().contains("brain/") {
+            *fp_counts.entry(fp.to_owned()).or_insert(0) += 1;
+        }
+    }
+    let mut fp_list: Vec<(String, usize)> = fp_counts.into_iter().collect();
+    fp_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let file_paths: Vec<String> = fp_list.into_iter().take(12).map(|(k, _)| k).collect();
+
+    // Symbols
+    let mut sym_counts: HashMap<String, usize> = HashMap::new();
+    for m in rx.symbol_err.find_iter(&all_text) {
+        *sym_counts.entry(m.as_str().to_owned()).or_insert(0) += 1;
+    }
+    let mut sym_list: Vec<(String, usize)> = sym_counts.into_iter().collect();
+    sym_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let symbols: Vec<String> = sym_list.into_iter().take(12).map(|(k, _)| k).collect();
+
+    // Kind classification
+    let mut hdr_parts = vec![title.to_owned()];
+    hdr_parts.extend(headings.iter().take(6).cloned());
+    hdr_parts.extend(user_msgs.iter().take(2).cloned());
+    let header_blob = hdr_parts.join("\n").to_ascii_lowercase();
+    let low_blob = all_text.to_ascii_lowercase();
+    let contains_any = |hay: &str, needles: &[&str]| needles.iter().any(|k| hay.contains(k));
+
+    let kind_hint = if contains_any(
+        &header_blob,
+        &[
+            "重构",
+            "架构",
+            "拆解",
+            "管线",
+            "设计",
+            "schema",
+            "architecture",
+            "pipeline",
+            "topology",
+            "design",
+        ],
+    ) {
+        "architecture"
+    } else if contains_any(
+        &header_blob,
+        &[
+            "规范",
+            "契约",
+            "红线",
+            "治理",
+            "convention",
+            "contract",
+            "governance",
+            "rule",
+        ],
+    ) {
+        "convention"
+    } else if contains_any(
+        &header_blob,
+        &[
+            "陷阱",
+            "误报",
+            "绕过",
+            "pitfall",
+            "trap",
+            "workaround",
+            "防",
+        ],
+    ) {
+        "pitfall"
+    } else if contains_any(
+        &header_blob,
+        &[
+            "fix",
+            "bug",
+            "error",
+            "traceback",
+            "failed",
+            "修复",
+            "报错",
+            "排查",
+            "故障",
+            "卡死",
+        ],
+    ) {
+        "build_fix"
+    } else if contains_any(
+        &header_blob,
+        &["方案", "选型", "决策", "plan", "decision", "strategy"],
+    ) {
+        "decision"
+    } else if contains_any(&low_blob, &["build", "cargo", "npm test", "traceback"])
+        && contains_any(&low_blob, &["fix", "修复", "resolved"])
+    {
+        "build_fix"
+    } else {
+        "note"
+    }
+    .to_owned();
+
+    // Conclusions
+    let mut conclusions: Vec<String> = Vec::new();
+    let c_start = assistant_msgs.len().saturating_sub(5);
+    let mut used_chars = 0usize;
+    for am in assistant_msgs[c_start..].iter().rev() {
+        let cleaned = redact_secret_text(am, 1400, false);
+        let clen = cleaned.chars().count();
+        if clen < 40 {
+            continue;
+        }
+        if used_chars + clen > 2400 && !conclusions.is_empty() {
+            break;
+        }
+        used_chars += clen;
+        conclusions.push(cleaned);
+    }
+    conclusions.reverse();
+
+    // Signal score 0..100
+    let mut score: i32 = 0;
+    let ws_low_s = workspace.to_ascii_lowercase();
+    let has_code_ws = !workspace.is_empty()
+        && workspace != "(no-workspace)"
+        && !ws_low_s.starts_with("(worktree:")
+        && workspace.len() > 3
+        && (workspace.contains('\\') || workspace.contains('/'));
+    if has_code_ws {
+        score += 25;
+    }
+    if user_msgs.len() >= 3 {
+        score += 10;
+    } else if !user_msgs.is_empty() {
+        score += 5;
+    }
+    if used_chars >= 600 {
+        score += 20;
+    } else if used_chars >= 220 {
+        score += 12;
+    }
+    let repo_files_cnt = file_paths
+        .iter()
+        .filter(|f| !f.to_ascii_lowercase().starts_with("users/"))
+        .count();
+    if repo_files_cnt >= 3 {
+        score += 20;
+    } else if repo_files_cnt >= 1 {
+        score += 10;
+    }
+    if symbols.len() >= 2 {
+        score += 15;
+    } else if !symbols.is_empty() || commands.len() >= 2 {
+        score += 8;
+    }
+    if headings.len() >= 2 {
+        score += 10;
+    } else if !headings.is_empty() {
+        score += 5;
+    }
+    if [
+        "超星",
+        "学习通",
+        "chaoxing.com",
+        "student(sno",
+        "期末作业",
+        "adb操作手机",
+        "discord plugins",
+    ]
+    .iter()
+    .any(|k| low_blob.contains(k))
+    {
+        score = (score - 60).max(0);
+    }
+
+    EngineeringArtifacts {
+        headings,
+        file_paths,
+        symbols,
+        commands: commands
+            .iter()
+            .take(8)
+            .map(|c| redact_secret_text(c, 160, true))
+            .collect(),
+        kind_hint,
+        signal_score: score.min(100) as u32,
+        conclusions,
+        errors_count: errors.len(),
+        errors_sample: errors
+            .iter()
+            .take(3)
+            .map(|e| redact_secret_text(e, 200, true))
+            .collect(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DistilledTokens {
+    #[serde(rename = "in")]
+    pub in_tok: i64,
+    #[serde(rename = "out")]
+    pub out_tok: i64,
+    pub cache: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DistilledDigest {
+    pub schema: u32,
+    pub agent: String,
+    pub id: String,
+    pub title: String,
+    pub role: String,
+    #[serde(rename = "parentId")]
+    pub parent_id: String,
+    pub workspace: String,
+    #[serde(rename = "lastModifiedTs")]
+    pub last_modified_ts: f64,
+    #[serde(rename = "stepCount")]
+    pub step_count: usize,
+    #[serde(rename = "transcriptLines")]
+    pub transcript_lines: usize,
+    pub requests: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub models: Vec<String>,
+    pub tokens: DistilledTokens,
+    #[serde(
+        rename = "topTools",
+        skip_serializing_if = "BTreeMap::is_empty",
+        default
+    )]
+    pub top_tools: BTreeMap<String, usize>,
+    pub headings: Vec<String>,
+    #[serde(rename = "filePaths")]
+    pub file_paths: Vec<String>,
+    pub symbols: Vec<String>,
+    pub commands: Vec<String>,
+    #[serde(rename = "kindHint")]
+    pub kind_hint: String,
+    #[serde(rename = "signalScore")]
+    pub signal_score: u32,
+    #[serde(rename = "userHead")]
+    pub user_head: Vec<String>,
+    pub conclusions: Vec<String>,
+    pub dialogue: Vec<CompactTurn>,
+    #[serde(rename = "errorsCount")]
+    pub errors_count: usize,
+    #[serde(rename = "errorsSample")]
+    pub errors_sample: Vec<String>,
+}
+
+/// Write compacted V3 dialogue digest atomically as `<out>.json.gz`.
+pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()> {
+    if let Some(parent) = out_gz.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = out_gz.with_extension("tmp");
+    let raw_json = serde_json::to_vec(digest)?;
+    {
+        let f = File::create(&tmp_path)?;
+        let mut gz = GzEncoder::new(f, Compression::new(6));
+        gz.write_all(&raw_json)?;
+        let f = gz.finish()?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, out_gz)?;
+    Ok(())
+}
+
+#[inline]
+#[must_use]
+pub fn sha1_hex_pub(s: &str) -> String {
+    sha1_hex(s)
+}
+
+#[inline]
+#[must_use]
+pub fn sha1_hex8_pub(s: &str) -> String {
+    sha1_hex8(s)
+}

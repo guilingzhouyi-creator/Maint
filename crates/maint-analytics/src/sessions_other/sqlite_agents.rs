@@ -1,0 +1,467 @@
+use super::helpers::{safe_session_filename, sql_val_to_f64};
+use crate::charts::{round_n, val_f64, val_str};
+use crate::sessions_antigravity::{
+    dir_stats_full, mb_f, stat_file_ntfs, AgentCandidates, AgentStats, SessionIndexRow,
+};
+use crate::sessions_core::{
+    compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
+    redact_secret_text, strip_boilerplate, summarize_tool_call, write_distilled_gz,
+    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, WorkspaceNormCfg,
+    DISTILL_SCHEMA_VERSION,
+};
+use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+pub struct SqliteAgentCtx<'a> {
+    pub agent_name: &'a str,
+    pub base_dir: &'a Path,
+    pub db_rel: &'a str,
+    pub extra_cache_dirs: &'a [PathBuf],
+    pub rollout_dir: Option<&'a Path>,
+    pub mode: &'a str,
+    pub hot_days: i64,
+    pub comp_days: i64,
+    pub distilled_root: &'a Path,
+    pub db_cache: &'a mut HashMap<String, Value>,
+    pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
+    pub workspace_norm: &'a WorkspaceNormCfg,
+}
+
+/// Collector for `opencode` and `zcode` SQLite + Electron caches.
+pub fn collect_sqlite_opencode_or_zcode(
+    ctx: &mut SqliteAgentCtx<'_>,
+) -> (Vec<SessionIndexRow>, AgentStats) {
+    let now_ts = now_unix_secs();
+    let mut rows = Vec::new();
+    let mut cands = AgentCandidates::default();
+    let (mut distilled_cnt, mut newly_distilled) = (0usize, 0usize);
+
+    let mut tot_st = dir_stats_full(ctx.base_dir, false);
+    for cd in ctx.extra_cache_dirs {
+        if cd.is_dir() {
+            let cst = dir_stats_full(cd, false);
+            tot_st.logical += cst.logical;
+            tot_st.physical += cst.physical;
+            tot_st.files += cst.files;
+            tot_st.compressed_files += cst.compressed_files;
+            if ctx.agent_name == "zcode" {
+                let mut stack = vec![cd.clone()];
+                while let Some(cur) = stack.pop() {
+                    let Ok(rd) = std::fs::read_dir(&cur) else {
+                        continue;
+                    };
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if !p.is_dir() {
+                            continue;
+                        }
+                        let nm = ent.file_name().to_string_lossy().into_owned();
+                        if matches!(
+                            nm.as_str(),
+                            "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache"
+                        ) {
+                            let hs = dir_stats_full(&p, false);
+                            if hs.physical > 1_048_576 {
+                                cands.zcode_cache_dirs.push(p.display().to_string());
+                                cands.zcode_cache_bytes += hs.physical;
+                            }
+                        } else {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let db_path = ctx.base_dir.join(ctx.db_rel);
+    if db_path.is_file() {
+        let (dl, dphy, dc, dmt) = stat_file_ntfs(&db_path);
+        if !dc && dl >= 524_288 && ((now_ts - dmt) / 86_400.0) >= ctx.comp_days as f64 {
+            cands.compact_paths.push(db_path.display().to_string());
+            cands.compact_logical += dl;
+        }
+        if let Ok(con) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = con.busy_timeout(std::time::Duration::from_millis(800));
+            let mut cols: HashSet<String> = HashSet::new();
+            if let Ok(mut st) = con.prepare("PRAGMA table_info('session')") {
+                if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(1)) {
+                    for c in iter.flatten() {
+                        cols.insert(c);
+                    }
+                }
+            }
+            let sel = format!(
+                "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM session",
+                if cols.contains("directory") {
+                    "directory"
+                } else {
+                    "''"
+                },
+                if cols.contains("title") {
+                    "title"
+                } else {
+                    "''"
+                },
+                if cols.contains("parent_id") {
+                    "parent_id"
+                } else {
+                    "''"
+                },
+                if cols.contains("time_updated") {
+                    "time_updated"
+                } else {
+                    "0"
+                },
+                if cols.contains("tokens_input") {
+                    "tokens_input"
+                } else {
+                    "0"
+                },
+                if cols.contains("tokens_output") {
+                    "tokens_output"
+                } else {
+                    "0"
+                },
+                if cols.contains("time_archived") {
+                    "time_archived"
+                } else {
+                    "NULL"
+                },
+            );
+            type SRow = (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                rusqlite::types::Value,
+                Option<i64>,
+                Option<i64>,
+                rusqlite::types::Value,
+            );
+            let mut sess_rows: Vec<SRow> = Vec::new();
+            if let Ok(mut st) = con.prepare(&sel) {
+                if let Ok(iter) = st.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                }) {
+                    sess_rows.extend(iter.flatten());
+                }
+            }
+            let div = sess_rows.len().max(1) as u64;
+            let avg_db_per_sess = dl / div;
+            let avg_phy_per_sess = dphy / div;
+
+            for (sid_s, dir_opt, title_opt, pid_opt, t_upd, t_in, t_out, t_arch) in sess_rows {
+                let ts_up = sql_val_to_f64(&t_upd);
+                let eff_ts = if ts_up > 0.0 { ts_up } else { dmt };
+                let age_days = ((now_ts - eff_ts) / 86_400.0).max(0.0);
+                let pid = pid_opt.unwrap_or_default();
+                let is_sub = !pid.is_empty() || sid_s.to_ascii_lowercase().contains("subagent");
+                let is_hot = age_days <= ctx.hot_days as f64;
+                let month_tag = DateTime::<Utc>::from_timestamp(eff_ts as i64, 0)
+                    .unwrap_or_else(Utc::now)
+                    .format("%Y-%m")
+                    .to_string();
+                let distill_gz = ctx
+                    .distilled_root
+                    .join(ctx.agent_name)
+                    .join(&month_tag)
+                    .join(format!("{}.json.gz", safe_session_filename(&sid_s)));
+                let ck = format!("dist2:{}:{sid_s}", ctx.agent_name);
+                let cd_entry = ctx.db_cache.get(&ck).cloned();
+                let led_tok = ctx.ledger_sess_map.get(&sid_s.to_ascii_lowercase());
+                let eff_in = t_in
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| led_tok.map_or(0, |t| t.in_tokens));
+                let eff_out = t_out
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| led_tok.map_or(0, |t| t.out_tokens));
+                let eff_cache = led_tok.map_or(0, |t| t.cache_read_tokens);
+                let eff_reqs = led_tok.map_or(0, |t| t.requests);
+
+                let eff_r = round_n(eff_ts, 1);
+                let need_extract = ctx.mode == "distill"
+                    && !is_hot
+                    && (!distill_gz.is_file()
+                        || cd_entry.as_ref().is_none_or(|c| {
+                            c.get("ver").and_then(Value::as_u64)
+                                != Some(u64::from(DISTILL_SCHEMA_VERSION))
+                                || val_f64(c, "effTs") != Some(eff_r)
+                        }));
+                let title_str = title_opt.unwrap_or_default();
+                let dir_str = dir_opt.unwrap_or_default();
+
+                let ws_can = if need_extract {
+                    let mut u_msgs = Vec::new();
+                    let mut a_msgs = Vec::new();
+                    let mut cmds = Vec::new();
+                    let mut raw_turns: Vec<RawTurn> = Vec::new();
+                    let mut msg_roles: HashMap<String, String> = HashMap::new();
+                    if let Ok(mut ms) = con.prepare(
+                        "SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created",
+                    ) {
+                        if let Ok(miter) = ms.query_map([&sid_s], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                        }) {
+                            for (mid, mdata) in miter.flatten() {
+                                if let Some(mo) = mdata
+                                    .as_deref()
+                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                {
+                                    msg_roles.insert(mid, val_str(&mo, "role").unwrap_or_default());
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut ps) = con.prepare(
+                        "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created",
+                    ) {
+                        if let Ok(piter) = ps.query_map([&sid_s], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                        }) {
+                            for (mid, pdata) in piter.flatten() {
+                                let Some(po) = pdata
+                                    .as_deref()
+                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                else {
+                                    continue;
+                                };
+                                let pt = val_str(&po, "type").unwrap_or_default();
+                                let role = msg_roles.get(&mid).map(String::as_str).unwrap_or("");
+                                if pt == "text" {
+                                    if let Some(raw_t) = val_str(&po, "text") {
+                                        let txt = strip_boilerplate(&raw_t);
+                                        if txt.is_empty() {
+                                            continue;
+                                        }
+                                        if role == "user" {
+                                            u_msgs.push(redact_secret_text(&txt, 450, true));
+                                            raw_turns.push(RawTurn {
+                                                role: "user".to_owned(),
+                                                text: txt,
+                                                ..Default::default()
+                                            });
+                                        } else if role == "assistant" {
+                                            a_msgs.push(txt.clone());
+                                            raw_turns.push(RawTurn {
+                                                role: "agent".to_owned(),
+                                                text: txt,
+                                                ..Default::default()
+                                            });
+                                        }
+                                    }
+                                } else if pt == "tool" {
+                                    let st_obj = po.get("state").unwrap_or(&Value::Null);
+                                    let tname = val_str(&po, "tool").unwrap_or_default();
+                                    let tsum = summarize_tool_call(
+                                        &tname,
+                                        st_obj.get("input"),
+                                        &val_str(st_obj, "status").unwrap_or_default(),
+                                        &val_str(st_obj, "error").unwrap_or_default(),
+                                    );
+                                    if cmds.len() < 20 {
+                                        let inp_s = st_obj
+                                            .get("input")
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        let tail: String = inp_s.chars().take(180).collect();
+                                        cmds.push(format!("{tname} {tail}"));
+                                    }
+                                    if raw_turns.last().is_some_and(|l| l.role == "agent") {
+                                        if let Some(last) = raw_turns.last_mut() {
+                                            last.tools.push(tsum);
+                                        }
+                                    } else {
+                                        raw_turns.push(RawTurn {
+                                            role: "agent".to_owned(),
+                                            tools: vec![tsum],
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut txts = u_msgs.clone();
+                    let a_t = a_msgs.len().saturating_sub(6);
+                    txts.extend(a_msgs[a_t..].iter().cloned());
+                    txts.extend(cmds.iter().cloned());
+                    let exp = if dir_str.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![dir_str.clone()]
+                    };
+                    let (ws_inf, rp_extra) =
+                        infer_workspace_from_texts_with(&txts, &exp, ctx.workspace_norm);
+                    let art = extract_engineering_artifacts(&ExtractArtifactsInput {
+                        aliases: &ctx.workspace_norm.aliases,
+                        user_msgs: &u_msgs,
+                        assistant_msgs: &a_msgs,
+                        commands: &cmds,
+                        raw_paths: &rp_extra,
+                        workspace: &ws_inf,
+                        title: &title_str,
+                        errors: &[],
+                    });
+                    let m_len = msg_roles.len();
+                    let digest = DistilledDigest {
+                        schema: DISTILL_SCHEMA_VERSION,
+                        agent: ctx.agent_name.to_owned(),
+                        id: sid_s.clone(),
+                        title: redact_secret_text(&title_str, 160, true),
+                        role: if is_sub { "subagent" } else { "root" }.to_owned(),
+                        parent_id: pid.clone(),
+                        workspace: ws_inf.clone(),
+                        last_modified_ts: eff_ts,
+                        step_count: m_len,
+                        transcript_lines: m_len,
+                        requests: if eff_reqs > 0 { eff_reqs } else { m_len as i64 },
+                        models: Vec::new(),
+                        tokens: DistilledTokens {
+                            in_tok: eff_in,
+                            out_tok: eff_out,
+                            cache: eff_cache,
+                        },
+                        top_tools: BTreeMap::new(),
+                        headings: art.headings,
+                        file_paths: art.file_paths,
+                        symbols: art.symbols,
+                        commands: art.commands,
+                        kind_hint: art.kind_hint.clone(),
+                        signal_score: art.signal_score,
+                        user_head: u_msgs.into_iter().take(4).collect(),
+                        conclusions: art.conclusions,
+                        dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
+                        errors_count: 0,
+                        errors_sample: Vec::new(),
+                    };
+                    if write_distilled_gz(&digest, &distill_gz).is_ok() {
+                        ctx.db_cache.insert(
+                            ck.clone(),
+                            json!({
+                                "ver": DISTILL_SCHEMA_VERSION,
+                                "effTs": eff_r,
+                                "signalScore": art.signal_score,
+                                "kindHint": art.kind_hint,
+                                "workspace": ws_inf,
+                            }),
+                        );
+                        newly_distilled += 1;
+                    }
+                    ws_inf
+                } else if let Some(ref c) = cd_entry {
+                    val_str(c, "workspace").unwrap_or_else(|| "(no-workspace)".to_owned())
+                } else {
+                    let exp = if dir_str.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![dir_str.clone()]
+                    };
+                    infer_workspace_from_texts_with(&[], &exp, ctx.workspace_norm).0
+                };
+
+                let has_dist = distill_gz.is_file();
+                if has_dist {
+                    distilled_cnt += 1;
+                }
+                let cd_now = ctx.db_cache.get(&ck);
+                let is_archived = !matches!(t_arch, rusqlite::types::Value::Null);
+                rows.push(SessionIndexRow {
+                    agent: ctx.agent_name.to_owned(),
+                    id: sid_s,
+                    role: if is_sub { "subagent" } else { "root" }.to_owned(),
+                    parent_id: pid,
+                    archived: is_archived,
+                    pinned: false,
+                    hot: is_hot,
+                    age_days: round_n(age_days, 1),
+                    last_modified_ts: eff_ts,
+                    workspace: if ws_can.is_empty() {
+                        "(no-workspace)".to_owned()
+                    } else {
+                        ws_can
+                    },
+                    title: redact_secret_text(&title_str, 140, true),
+                    steps: 0,
+                    requests: eff_reqs,
+                    logical_mb: mb_f(avg_db_per_sess),
+                    physical_mb: mb_f(avg_phy_per_sess),
+                    exec_meta_mb: 0.0,
+                    in_tokens: eff_in,
+                    out_tokens: eff_out,
+                    cache_tokens: eff_cache,
+                    signal_score: cd_now
+                        .and_then(|c| c.get("signalScore").and_then(Value::as_u64))
+                        .unwrap_or(0) as u32,
+                    kind_hint: cd_now
+                        .and_then(|c| val_str(c, "kindHint"))
+                        .unwrap_or_else(|| "note".to_owned()),
+                    magpie_gob: false,
+                    magpie_distilled: false,
+                    distilled_path: if has_dist {
+                        distill_gz.display().to_string()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        }
+    }
+
+    if let Some(rd_dir) = ctx.rollout_dir {
+        if let Ok(rd) = std::fs::read_dir(rd_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                if p.is_file() && nm.starts_with("model-io-") && nm.ends_with(".jsonl") {
+                    let (rl, rp, rc, rmt) = stat_file_ntfs(&p);
+                    let age_r = (now_ts - rmt) / 86_400.0;
+                    if age_r >= 14.0 {
+                        cands.zcode_rollout_files.push(p.display().to_string());
+                        cands.zcode_rollout_bytes += rp;
+                    } else if age_r >= ctx.comp_days as f64 && !rc && rl >= 262_144 {
+                        cands.compact_paths.push(p.display().to_string());
+                        cands.compact_logical += rl;
+                    }
+                }
+            }
+        }
+    }
+
+    let roots = rows.iter().filter(|r| r.role == "root").count();
+    let subagents = rows.len() - roots;
+    let stats = AgentStats {
+        agent: ctx.agent_name.to_owned(),
+        logical_bytes: tot_st.logical,
+        physical_bytes: tot_st.physical,
+        files: tot_st.files,
+        compressed_files: tot_st.compressed_files,
+        sessions: rows.len(),
+        roots,
+        subagents,
+        distilled: distilled_cnt,
+        newly_distilled,
+        magpie_gob_matched: 0,
+        exec_meta_bytes: 0,
+        candidates: cands,
+    };
+    (rows, stats)
+}
+

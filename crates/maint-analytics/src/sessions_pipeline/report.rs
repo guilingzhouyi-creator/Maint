@@ -1,0 +1,486 @@
+use super::adapters::MagpieRequestArchiveCands;
+use super::UnifiedCliSummary;
+use crate::charts::{fmt_commas_u64, fmt_commas_usd, round_n};
+use crate::sessions_antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
+use crate::sessions_core::DISTILL_SCHEMA_VERSION;
+use crate::usage_ledger::BuiltTokenAnalytics;
+use chrono::{DateTime, Utc};
+use maint_core::config::Policy;
+use maint_core::error::Result;
+use maint_core::sync::write_atomic_utf8;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+struct WsAcc {
+    sessions: usize,
+    roots: usize,
+    high_signal: usize,
+    physical_mb: f64,
+    in_tokens: i64,
+    out_tokens: i64,
+    agents: BTreeSet<String>,
+}
+
+pub(super) struct ReportBuildInput<'a> {
+    pub mode: &'a str,
+    pub home: &'a Path,
+    pub out_dir: &'a Path,
+    pub sess_dir: &'a Path,
+    pub main_dir: Option<&'a Path>,
+    pub policy: Option<&'a Policy>,
+    pub now_ts: f64,
+    pub ledger_path: &'a Path,
+    pub ra_prune_days: f64,
+    pub ra_cands: MagpieRequestArchiveCands,
+    pub all_rows: &'a [SessionIndexRow],
+    pub agent_stats: &'a [AgentStats],
+    pub tok_res: &'a BuiltTokenAnalytics,
+}
+
+fn collect_devmem_summary(
+    policy: Option<&Policy>,
+    main_dir: Option<&Path>,
+) -> (i64, Vec<Value>) {
+    let devmem_dir_opt: Option<PathBuf> = std::env::var("DEV_MEMORY_PROJECTS_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            policy.and_then(|p| {
+                if !p.memory_bridge_active() {
+                    return None;
+                }
+                main_dir
+                    .and_then(|md| p.resolved_memory_bridge_script(md))
+                    .and_then(|sc| {
+                        sc.parent()
+                            .and_then(|sp| sp.parent())
+                            .map(|root| root.join("projects"))
+                    })
+                    .or_else(|| p.resolved_dev_drive().map(|d| d.join(r"dev-memory\projects")))
+            })
+        });
+    let mut devmem_dbs = Vec::new();
+    let mut devmem_total_active = 0i64;
+    if let Some(devmem_dir) = devmem_dir_opt.filter(|d| d.is_dir()) {
+        let reg_map: HashMap<String, Value> =
+            std::fs::read_to_string(devmem_dir.join("registry.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+                .unwrap_or_default();
+        if let Ok(rd) = std::fs::read_dir(devmem_dir) {
+            let mut db_files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("db") && p.is_file())
+                .collect();
+            db_files.sort();
+            for db_f in db_files {
+                let db_name = db_f.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if let Ok(con) = Connection::open_with_flags(
+                    &db_f,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = con.busy_timeout(std::time::Duration::from_millis(300));
+                    if let Ok(act_cnt) = con.query_row(
+                        "SELECT COUNT(*) FROM memories WHERE status='active'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        let vec_cnt: i64 = con
+                            .query_row("SELECT COUNT(*) FROM memories_vec_rowids", [], |r| r.get(0))
+                            .unwrap_or(0);
+                        devmem_total_active += act_cnt;
+                        let proj_root = reg_map
+                            .get(db_name)
+                            .and_then(|v| v.get("project_root"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        devmem_dbs.push(json!({
+                            "db": db_name,
+                            "projectRoot": proj_root,
+                            "active": act_cnt,
+                            "vectorIndexed": vec_cnt,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    (devmem_total_active, devmem_dbs)
+}
+
+fn aggregate_top_workspaces(all_rows: &[SessionIndexRow]) -> Vec<Value> {
+    let mut ws_agg: HashMap<String, WsAcc> = HashMap::new();
+    for r in all_rows {
+        let w = if r.workspace.is_empty() {
+            "(no-workspace)".to_owned()
+        } else {
+            r.workspace.clone()
+        };
+        let acc = ws_agg.entry(w).or_default();
+        acc.sessions += 1;
+        if r.role == "root" {
+            acc.roots += 1;
+            if r.signal_score >= 70 {
+                acc.high_signal += 1;
+            }
+        }
+        acc.physical_mb += r.physical_mb;
+        acc.in_tokens += r.in_tokens;
+        acc.out_tokens += r.out_tokens;
+        acc.agents.insert(r.agent.clone());
+    }
+    let mut top_ws_raw: Vec<(String, WsAcc)> = ws_agg.into_iter().collect();
+    top_ws_raw.sort_by(|a, b| {
+        b.1.high_signal
+            .cmp(&a.1.high_signal)
+            .then_with(|| b.1.physical_mb.total_cmp(&a.1.physical_mb))
+    });
+    top_ws_raw
+        .into_iter()
+        .take(20)
+        .map(|(w, v)| {
+            json!({
+                "workspace": w,
+                "sessions": v.sessions,
+                "roots": v.roots,
+                "highSignalRoots": v.high_signal,
+                "physicalMb": round_n(v.physical_mb, 1),
+                "inTokens": v.in_tokens,
+                "outTokens": v.out_tokens,
+                "agents": v.agents.into_iter().collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn build_unified_reports_and_summary(
+    inp: ReportBuildInput<'_>,
+) -> Result<UnifiedCliSummary> {
+    let _ = (inp.home, inp.out_dir);
+    let tot_l: u64 = inp.agent_stats.iter().map(|s| s.logical_bytes).sum();
+    let tot_p: u64 = inp.agent_stats.iter().map(|s| s.physical_bytes).sum();
+    let tot_f: u64 = inp.agent_stats.iter().map(|s| s.files).sum();
+    let tot_c: u64 = inp.agent_stats.iter().map(|s| s.compressed_files).sum();
+    let tot_sess: usize = inp.agent_stats.iter().map(|s| s.sessions).sum();
+    let tot_dist: usize = inp.agent_stats.iter().map(|s| s.distilled).sum();
+    let tot_new: usize = inp.agent_stats.iter().map(|s| s.newly_distilled).sum();
+    let tot_gob: usize = inp.agent_stats.iter().map(|s| s.magpie_gob_matched).sum();
+
+    let default_agy = AgentStats::default();
+    let gem_main = inp
+        .agent_stats
+        .iter()
+        .find(|s| s.agent == "antigravity")
+        .unwrap_or(&default_agy);
+    let gm_c = &gem_main.candidates;
+
+    let mut other_compact_paths = Vec::new();
+    let mut other_compact_logical = 0u64;
+    let mut zc_cache_dirs = Vec::new();
+    let mut zc_cache_bytes = 0u64;
+    let mut zc_roll_files = Vec::new();
+    let mut zc_roll_bytes = 0u64;
+    for s in inp.agent_stats {
+        let c = &s.candidates;
+        if s.agent != "antigravity" {
+            other_compact_paths.extend(c.compact_paths.iter().cloned());
+            other_compact_logical += c.compact_logical;
+        }
+        zc_cache_dirs.extend(c.zcode_cache_dirs.iter().cloned());
+        zc_cache_bytes += c.zcode_cache_bytes;
+        zc_roll_files.extend(c.zcode_rollout_files.iter().cloned());
+        zc_roll_bytes += c.zcode_rollout_bytes;
+    }
+
+    let top_ws = aggregate_top_workspaces(inp.all_rows);
+    let (devmem_total_active, devmem_dbs) = collect_devmem_summary(inp.policy, inp.main_dir);
+    let high_sig_total = inp
+        .all_rows
+        .iter()
+        .filter(|r| r.role == "root" && r.signal_score >= 70)
+        .count();
+
+    let gen_at = DateTime::<Utc>::from_timestamp(inp.now_ts as i64, 0)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let agents_json: Vec<Value> = inp
+        .agent_stats
+        .iter()
+        .map(|s| {
+            json!({
+                "agent": s.agent,
+                "logicalMb": mb_f(s.logical_bytes),
+                "physicalMb": mb_f(s.physical_bytes),
+                "savedMb": mb_f(s.logical_bytes.saturating_sub(s.physical_bytes)),
+                "sessions": s.sessions,
+                "roots": s.roots,
+                "subagents": s.subagents,
+                "execMetaMb": mb_f(s.exec_meta_bytes),
+                "distilled": s.distilled,
+                "magpieGobMatched": s.magpie_gob_matched,
+                "uncompressedColdMb": mb_f(s.candidates.compact_logical),
+            })
+        })
+        .collect();
+
+    let compact_logical_mb = mb_f(gm_c.compact_logical);
+    let other_compact_mb = mb_f(other_compact_logical);
+    let other_est_save = round_n(other_compact_mb * 0.65, 1);
+    let zcode_tot_mb = mb_f(zc_cache_bytes + zc_roll_bytes);
+    let gem_safe_bytes = gm_c.old_bin_bytes
+        + gm_c.scratch_bytes
+        + gm_c.tf_bytes
+        + gm_c.logs_chunks_bytes
+        + gm_c.brain_media_bytes
+        + gm_c.shard_bytes;
+    let safe_reclaim_mb = round_n(
+        mb_f(gem_safe_bytes) + zcode_tot_mb + inp.ra_cands.prune_physical_mb,
+        2,
+    );
+    let uncompressed_cold_mb = round_n(
+        compact_logical_mb + other_compact_mb + inp.ra_cands.compact_target_logical_mb,
+        2,
+    );
+    let lzx_est_saved_mb = round_n(
+        compact_logical_mb * 0.65 + other_est_save + inp.ra_cands.compact_est_saved_mb,
+        1,
+    );
+    let mut lzx_seen: HashSet<String> = HashSet::new();
+    let mut lzx_pending_paths: Vec<String> = Vec::new();
+    for path_str in gm_c
+        .compact_paths
+        .iter()
+        .chain(other_compact_paths.iter())
+        .chain(inp.ra_cands.compact_paths.iter())
+    {
+        if lzx_seen.insert(path_str.clone()) {
+            lzx_pending_paths.push(path_str.clone());
+        }
+    }
+
+    let unified = json!({
+        "schemaVersion": DISTILL_SCHEMA_VERSION,
+        "generatedAt": gen_at,
+        "mode": inp.mode,
+        "totals": {
+            "logicalGb": gb_f(tot_l),
+            "physicalGb": gb_f(tot_p),
+            "savedByNtfsGb": gb_f(tot_l.saturating_sub(tot_p)),
+            "files": tot_f,
+            "compressedFiles": tot_c,
+            "agentsDetected": inp.agent_stats.len(),
+            "sessionsTotal": tot_sess,
+            "distilledTotal": tot_dist,
+            "newlyDistilled": tot_new,
+            "highSignalRoots": high_sig_total,
+            "magpieGobMatched": tot_gob,
+            "safeReclaimMb": safe_reclaim_mb,
+            "uncompressedColdMb": uncompressed_cold_mb,
+            "lzxPendingCount": lzx_pending_paths.len(),
+            "lzxEstSavedMb": lzx_est_saved_mb,
+        },
+        "lzxPendingPaths": lzx_pending_paths,
+        "agents": agents_json,
+        "candidates": {
+            "gemini": {
+                "oldBin": {"count": gm_c.old_bin_files.len(), "reclaimableMb": mb_f(gm_c.old_bin_bytes), "files": gm_c.old_bin_files},
+                "scratchTargets": {"count": gm_c.scratch_dirs.len(), "reclaimableMb": mb_f(gm_c.scratch_bytes), "dirs": gm_c.scratch_dirs},
+                "transcriptFullGt7d": {"count": gm_c.tf_files.len(), "reclaimableMb": mb_f(gm_c.tf_bytes), "files": gm_c.tf_files},
+                "logsChunksGt3d": {"count": gm_c.logs_chunks_dirs.len(), "reclaimableMb": mb_f(gm_c.logs_chunks_bytes), "dirs": gm_c.logs_chunks_dirs},
+                "brainMediaGt7d": {"count": gm_c.brain_media_files.len(), "reclaimableMb": mb_f(gm_c.brain_media_bytes), "files": gm_c.brain_media_files},
+                "sysgenShardsGt14d": {"count": gm_c.shard_dirs.len(), "reclaimableMb": mb_f(gm_c.shard_bytes), "dirs": gm_c.shard_dirs},
+                "ntfsCompactColdGt3d": {"count": gm_c.compact_paths.len(), "targetLogicalMb": compact_logical_mb, "estSavedMb": round_n(compact_logical_mb * 0.65, 1), "paths": gm_c.compact_paths},
+                "subagentOrArchivedGt7d": {"count": gm_c.sub_arch_paths.len(), "physicalMb": mb_f(gm_c.sub_arch_bytes), "paths": gm_c.sub_arch_paths},
+            },
+            "otherAgentsNtfsCompactGt3d": {
+                "count": other_compact_paths.len(),
+                "targetLogicalMb": other_compact_mb,
+                "estSavedMb": other_est_save,
+                "paths": other_compact_paths,
+            },
+            "zcodeCacheAndRollout": {
+                "cacheDirsCount": zc_cache_dirs.len(),
+                "cachePhysicalMb": mb_f(zc_cache_bytes),
+                "cacheDirs": zc_cache_dirs,
+                "rolloutFilesCount": zc_roll_files.len(),
+                "rolloutPhysicalMb": mb_f(zc_roll_bytes),
+                "rolloutFiles": zc_roll_files,
+                "totalReclaimableMb": zcode_tot_mb,
+            },
+            "magpieRequestArchive": inp.ra_cands,
+        },
+        "tokenStats": {
+            "ledgerPath": inp.ledger_path.display().to_string(),
+            "tokenReportJson": inp.tok_res.json_path.display().to_string(),
+            "tokenReportMd": inp.tok_res.md_path.display().to_string(),
+            "insertedCalls": inp.tok_res.report.ingest.inserted_rows,
+            "allTime": inp.tok_res.report.all_time,
+            "last30d": inp.tok_res.report.last30d,
+            "last24h": inp.tok_res.report.last24h,
+            "byAgent": inp.tok_res.report.by_agent,
+            "topModels": inp.tok_res.report.by_model.iter().take(8).collect::<Vec<_>>(),
+        },
+        "devMemory": {
+            "activeTotal": devmem_total_active,
+            "projectDbs": devmem_dbs,
+        },
+        "topWorkspaces": top_ws,
+    });
+
+    write_atomic_utf8(
+        &inp.sess_dir.join("sessions-analytics-latest.json"),
+        &format!("{}\n", serde_json::to_string_pretty(&unified)?),
+    )?;
+
+    let gem_safe_mb = round_n(mb_f(gem_safe_bytes), 1);
+    let ta = &inp.tok_res.report.all_time;
+    let t30 = &inp.tok_res.report.last30d;
+    let mut md = vec![
+        format!("# 全机 AI 编程助手会话治理与工程记忆分析报告 ({})", inp.mode),
+        format!("- 生成时间：{gen_at}"),
+        format!(
+            "- 全机总量：**{} GB** 实占 / **{} GB** 逻辑（NTFS 已无损省 **{} GB**，已压文件={tot_c}/{tot_f}）",
+            gb_f(tot_p),
+            gb_f(tot_l),
+            gb_f(tot_l.saturating_sub(tot_p))
+        ),
+        format!(
+            "- 覆盖助手：**{} 类** ｜ 会话总数：**{tot_sess}** ｜ 已提纯(Dialogue-V3)：**{tot_dist}**（新增 {tot_new}，高信号 Root 工程={high_sig_total}）｜ Magpie `calls-v15`：**{tot_gob}**",
+            inp.agent_stats.len()
+        ),
+        format!(
+            "- Token 与请求台账（含 gateway + log 持久化）：全量 **{}** 次请求 ｜ `In`={} ｜ `Out`={} ｜ `CacheRead`={}（命中 **{}%**）｜ Cost=**\\${}**（近 30d **{}** req / **\\${}**）",
+            fmt_commas_u64(ta.requests.max(0) as u64),
+            fmt_commas_u64(ta.in_tokens.max(0) as u64),
+            fmt_commas_u64(ta.out_tokens.max(0) as u64),
+            fmt_commas_u64(ta.cache_read_tokens.max(0) as u64),
+            ta.cache_hit_pct,
+            fmt_commas_usd(ta.cost_usd),
+            fmt_commas_u64(t30.requests.max(0) as u64),
+            fmt_commas_usd(t30.cost_usd),
+        ),
+        format!(
+            "- Dev-Memory 状态：现存活跃工程记忆 **{devmem_total_active}** 条（{} 个项目库）",
+            devmem_dbs.len()
+        ),
+        String::new(),
+        "## 各编程助手明细".to_owned(),
+        "| 助手 | 会话 (Root) | 已提纯 | 逻辑 (MB) | 实占 (MB) | 已压省 (MB) | 待LZX冷数据 (MB) | Magpie命中 |".to_owned(),
+        "|---|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
+    ];
+    for s in inp.agent_stats {
+        md.push(format!(
+            "| `{}` | {} ({}) | {} | {} | {} | {} | {} | {} |",
+            s.agent,
+            s.sessions,
+            s.roots,
+            s.distilled,
+            mb_f(s.logical_bytes),
+            mb_f(s.physical_bytes),
+            mb_f(s.logical_bytes.saturating_sub(s.physical_bytes)),
+            mb_f(s.candidates.compact_logical),
+            s.magpie_gob_matched
+        ));
+    }
+    md.extend([
+        String::new(),
+        "## 非破坏压缩与可选回收候选".to_owned(),
+        format!(
+            "- `otherAgentsNtfsCompactGt3d` (Codex/OpenCode/ZCode/WorkBuddy/CC-Switch 冷库/JSONL)：**{}** 文件 / **{other_compact_mb} MB**（LZX 预计无损省 ~{other_est_save} MB）",
+            other_compact_paths.len()
+        ),
+        format!(
+            "- `magpieRequestArchive` (`request-archive` 总实占 {} MB)：待压缩(3~{}d)=**{}** 文件 ({} MB) ｜ >{}d 可删=**{}** 文件 ({} MB)",
+            inp.ra_cands.total_physical_mb,
+            inp.ra_prune_days as i64,
+            inp.ra_cands.compact_count,
+            inp.ra_cands.compact_target_logical_mb,
+            inp.ra_prune_days as i64,
+            inp.ra_cands.prune_files_count,
+            inp.ra_cands.prune_physical_mb
+        ),
+        format!(
+            "- `zcodeCacheAndRollout` (ZCode Electron 缓存 + >14d 模型日志)：**{zcode_tot_mb} MB**"
+        ),
+        format!(
+            "- Gemini 安全可删合计：**{gem_safe_mb} MB**（含 logs/chunks {} MB + >=7d 非上传媒体 {} MB + transcript_full {} MB）",
+            mb_f(gm_c.logs_chunks_bytes),
+            mb_f(gm_c.brain_media_bytes),
+            mb_f(gm_c.tf_bytes)
+        ),
+        String::new(),
+        "## Top 12 活跃开发工作区".to_owned(),
+        "| 工作区 | 会话 (Root/高信号) | 实占 (MB) | Tokens (In / Out) | 涉及助手 |".to_owned(),
+        "|---|---:|---:|---:|---|".to_owned(),
+    ]);
+    for tw in top_ws.iter().take(12) {
+        let ws_n = tw.get("workspace").and_then(Value::as_str).unwrap_or("");
+        let ss = tw.get("sessions").and_then(Value::as_u64).unwrap_or(0);
+        let rt = tw.get("roots").and_then(Value::as_u64).unwrap_or(0);
+        let hs = tw
+            .get("highSignalRoots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pm = tw.get("physicalMb").and_then(Value::as_f64).unwrap_or(0.0);
+        let it = tw
+            .get("inTokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        let ot = tw
+            .get("outTokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        let ags = tw
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        md.push(format!(
+            "| `{ws_n}` | {ss} ({rt}/{hs}) | {pm} | {} / {} | {ags} |",
+            fmt_commas_u64(it),
+            fmt_commas_u64(ot)
+        ));
+    }
+    write_atomic_utf8(
+        &inp.sess_dir.join("sessions-analytics-latest.md"),
+        &format!("{}\n", md.join("\n")),
+    )?;
+
+    Ok(UnifiedCliSummary {
+        ok: true,
+        mode: inp.mode.to_owned(),
+        agents_detected: inp.agent_stats.len(),
+        sessions_total: tot_sess,
+        distilled_total: tot_dist,
+        newly_distilled: tot_new,
+        high_signal_roots: high_sig_total,
+        physical_gb: gb_f(tot_p),
+        logical_gb: gb_f(tot_l),
+        saved_by_ntfs_gb: gb_f(tot_l.saturating_sub(tot_p)),
+        magpie_gob_matched: tot_gob,
+        requests_total: ta.requests,
+        in_tokens_all: ta.in_tokens,
+        out_tokens_all: ta.out_tokens,
+        cache_hit_pct_all: ta.cache_hit_pct,
+        cost_usd_all: ta.cost_usd,
+        other_compact_count: other_compact_paths.len(),
+        other_compact_est_save_mb: other_est_save,
+        zcode_reclaimable_mb: zcode_tot_mb,
+        safe_reclaim_mb,
+        uncompressed_cold_mb,
+        lzx_est_saved_mb,
+        lzx_pending_paths,
+    })
+}

@@ -1,0 +1,581 @@
+use super::codex::CodexCollectCtx;
+use super::helpers::{
+    decompress_zst_utf8_lines, extract_content_text, read_utf8_lines, safe_session_filename,
+    sql_val_to_f64,
+};
+use crate::charts::{round_n, val_f64, val_str};
+use crate::sessions_antigravity::{
+    cached_dir_stats, dir_stats_full, mb_f, sha256_hex_str, stat_file_ntfs, AgentCandidates,
+    AgentStats, SessionIndexRow, STATIC_ASSET_DIRS,
+};
+use crate::sessions_core::{
+    compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
+    redact_secret_text, strip_boilerplate, summarize_tool_call, write_distilled_gz,
+    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, DISTILL_SCHEMA_VERSION,
+};
+use crate::usage_ledger::now_unix_secs;
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Collector for `workbuddy` (~/.workbuddy) and `dsh` (~/.dsh `.jsonl.zstd`).
+pub fn collect_workbuddy_or_dsh(
+    ctx: &mut CodexCollectCtx<'_>,
+) -> (Vec<SessionIndexRow>, AgentStats) {
+    let now_ts = now_unix_secs();
+    let mut rows = Vec::new();
+    let mut compact_paths = Vec::new();
+    let mut compact_logical = 0u64;
+    let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
+
+    let mut wb_dbs: Vec<PathBuf> = Vec::new();
+    let mut file_entries: Vec<(PathBuf, u64, u64, bool, f64)> = Vec::new();
+    let (mut tot_l, mut tot_p, mut tot_f, mut tot_c) = (0u64, 0u64, 0u64, 0u64);
+
+    if ctx.base_dir.is_dir() {
+        let proj_prefix =
+            format!("{}\\", ctx.base_dir.join("projects").display()).to_ascii_lowercase();
+        let fh_prefix =
+            format!("{}\\", ctx.base_dir.join("file-history").display()).to_ascii_lowercase();
+        let dsh_prefix =
+            format!("{}\\", ctx.base_dir.join("sessions").display()).to_ascii_lowercase();
+        let mut stack = vec![ctx.base_dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let at_root = cur == ctx.base_dir;
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                if meta.is_dir() {
+                    let nl = nm.to_ascii_lowercase();
+                    if at_root && STATIC_ASSET_DIRS.contains(&nl.as_str()) {
+                        let cst = cached_dir_stats(
+                            &p,
+                            ctx.db_cache,
+                            &format!("static:{}:{nm}", ctx.agent_name),
+                            now_ts,
+                            true,
+                        );
+                        tot_l += cst.logical;
+                        tot_p += cst.physical;
+                        tot_f += cst.files;
+                        tot_c += cst.compressed_files;
+                        continue;
+                    }
+                    stack.push(p);
+                } else if meta.is_file() {
+                    let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
+                    tot_l += l;
+                    tot_p += p_sz;
+                    tot_f += 1;
+                    tot_c += u64::from(is_c);
+                    let ep_low = p.display().to_string().to_ascii_lowercase();
+                    let en_low = nm.to_ascii_lowercase();
+                    if ctx.agent_name == "workbuddy" {
+                        if en_low == "workbuddy.db" {
+                            wb_dbs.push(p);
+                        } else if ep_low.starts_with(&proj_prefix) && en_low.ends_with(".jsonl") {
+                            file_entries.push((p, l, p_sz, is_c, mt));
+                        } else if ep_low.starts_with(&fh_prefix)
+                            && l >= 262_144
+                            && !is_c
+                            && ((now_ts - mt) / 86_400.0) >= ctx.comp_days as f64
+                        {
+                            compact_paths.push(p.display().to_string());
+                            compact_logical += l;
+                        }
+                    } else if ep_low.starts_with(&dsh_prefix) && en_low.ends_with(".jsonl.zstd") {
+                        file_entries.push((p, l, p_sz, is_c, mt));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut wb_meta: HashMap<String, (String, String, f64)> = HashMap::new();
+    if ctx.agent_name == "workbuddy" {
+        for wdb in wb_dbs {
+            if let Ok(con) = Connection::open_with_flags(
+                &wdb,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = con.busy_timeout(std::time::Duration::from_millis(500));
+                if let Ok(mut st) = con.prepare(
+                    "SELECT id, cwd, COALESCE(custom_title, title, ''), updated_at FROM sessions",
+                ) {
+                    if let Ok(iter) = st.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, rusqlite::types::Value>(3)?,
+                        ))
+                    }) {
+                        for (sid, cwd, title, upd) in iter.flatten() {
+                            wb_meta.insert(
+                                sid.to_ascii_lowercase(),
+                                (
+                                    cwd.unwrap_or_default(),
+                                    title.unwrap_or_default(),
+                                    sql_val_to_f64(&upd),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (sf, l, p_sz, is_c, mt) in file_entries {
+        let age_days = ((now_ts - mt) / 86_400.0).max(0.0);
+        let is_hot = age_days <= ctx.hot_days as f64;
+        let has_gob = ctx
+            .gob_stems
+            .contains(&sha256_hex_str(&sf.display().to_string()));
+        if has_gob {
+            gob_matched += 1;
+        }
+        let fname = sf.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.ends_with(".jsonl")
+            && !is_c
+            && !is_hot
+            && l >= 262_144
+            && age_days >= ctx.comp_days as f64
+        {
+            compact_paths.push(sf.display().to_string());
+            compact_logical += l;
+        }
+
+        let sid = sf
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .replace(".jsonl", "")
+            .to_ascii_lowercase();
+        let mut is_sub = sf
+            .display()
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("subagent")
+            || sid.starts_with("agent-");
+        let (sm_cwd, sm_title, sm_ts) = wb_meta.get(&sid).cloned().unwrap_or_default();
+        let eff_ts = if sm_ts > 0.0 { sm_ts } else { mt };
+        let month_tag = DateTime::<Utc>::from_timestamp(eff_ts as i64, 0)
+            .unwrap_or_else(Utc::now)
+            .format("%Y-%m")
+            .to_string();
+        let distill_gz = ctx
+            .distilled_root
+            .join(ctx.agent_name)
+            .join(&month_tag)
+            .join(format!("{}.json.gz", safe_session_filename(&sid)));
+        let ck = format!("dist2:{}:{sid}", ctx.agent_name);
+        let cd = ctx.db_cache.get(&ck).cloned();
+
+        let led_tok = ctx.ledger_sess_map.get(&sid);
+        let eff_in = led_tok.map_or(0, |t| t.in_tokens);
+        let eff_out = led_tok.map_or(0, |t| t.out_tokens);
+        let eff_cache = led_tok.map_or(0, |t| t.cache_read_tokens);
+        let eff_reqs = led_tok.map_or(0, |t| t.requests);
+
+        let eff_r = round_n(eff_ts, 1);
+        let need_extract = ctx.mode == "distill"
+            && !is_hot
+            && (!distill_gz.is_file()
+                || cd.as_ref().is_none_or(|c| {
+                    c.get("ver").and_then(Value::as_u64) != Some(u64::from(DISTILL_SCHEMA_VERSION))
+                        || val_f64(c, "effTs") != Some(eff_r)
+                }));
+
+        let ws_can = if need_extract {
+            let raw_lines = if fname.ends_with(".zstd") {
+                decompress_zst_utf8_lines(&sf)
+            } else {
+                read_utf8_lines(&sf)
+            };
+            let (mut u_msgs, mut a_msgs, mut cmds) = (Vec::new(), Vec::new(), Vec::new());
+            let mut raw_turns: Vec<RawTurn> = Vec::new();
+            let mut exp_cwds = if sm_cwd.is_empty() {
+                Vec::new()
+            } else {
+                vec![sm_cwd.clone()]
+            };
+            let mut title_found = sm_title.clone();
+            let mut steps_n = 0usize;
+            let mut parent_id = String::new();
+            for ln in raw_lines {
+                if ln.trim().is_empty() {
+                    continue;
+                }
+                steps_n += 1;
+                let Ok(rec) = serde_json::from_str::<Value>(&ln) else {
+                    continue;
+                };
+                let rt = val_str(&rec, "type").unwrap_or_default();
+                if ctx.agent_name == "workbuddy" {
+                    if rt == "ai-title" {
+                        if let Some(at) = val_str(&rec, "aiTitle") {
+                            if !at.is_empty() {
+                                title_found = at;
+                            }
+                        }
+                        if let Some(c) = val_str(&rec, "cwd") {
+                            if !c.is_empty() {
+                                exp_cwds.push(c);
+                            }
+                        }
+                    } else if rt == "message" {
+                        let role = val_str(&rec, "role").unwrap_or_default();
+                        let txt = strip_boilerplate(&extract_content_text(rec.get("content")));
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        if role == "user" {
+                            u_msgs.push(redact_secret_text(&txt, 450, true));
+                            raw_turns.push(RawTurn {
+                                role: "user".to_owned(),
+                                text: txt,
+                                ..Default::default()
+                            });
+                        } else if role == "assistant" {
+                            a_msgs.push(txt.clone());
+                            raw_turns.push(RawTurn {
+                                role: "agent".to_owned(),
+                                text: txt,
+                                ..Default::default()
+                            });
+                        }
+                    } else if rt == "function_call" {
+                        let nm = val_str(&rec, "name").unwrap_or_default();
+                        let arg_s = val_str(&rec, "arguments").unwrap_or_default();
+                        if cmds.len() < 20 {
+                            let tail: String = arg_s.chars().take(180).collect();
+                            cmds.push(format!("{nm} {tail}"));
+                        }
+                        let tsum = summarize_tool_call(&nm, Some(&Value::String(arg_s)), "", "");
+                        if raw_turns.last().is_some_and(|l| l.role == "agent") {
+                            if let Some(last) = raw_turns.last_mut() {
+                                last.tools.push(tsum);
+                            }
+                        } else {
+                            raw_turns.push(RawTurn {
+                                role: "agent".to_owned(),
+                                tools: vec![tsum],
+                                ..Default::default()
+                            });
+                        }
+                    }
+                } else if rt == "session" {
+                    if let Some(c) = val_str(&rec, "cwd") {
+                        if !c.is_empty() {
+                            exp_cwds.push(c);
+                        }
+                    }
+                    if let Some(ps) = val_str(&rec, "parentSession") {
+                        if !ps.is_empty() {
+                            parent_id = ps;
+                            is_sub = true;
+                        }
+                    }
+                } else if rt == "session/title" {
+                    if let Some(t) = rec.get("data").and_then(|d| val_str(d, "title")) {
+                        if !t.is_empty() {
+                            title_found = t;
+                        }
+                    }
+                } else if matches!(rt.as_str(), "user/message" | "assistant/message") {
+                    let msg = rec
+                        .get("message")
+                        .or_else(|| rec.get("data"))
+                        .unwrap_or(&Value::Null);
+                    let txt = strip_boilerplate(&extract_content_text(
+                        msg.get("content").or_else(|| msg.get("text")),
+                    ));
+                    if !txt.is_empty() {
+                        if rt.starts_with("user") {
+                            u_msgs.push(redact_secret_text(&txt, 450, true));
+                            raw_turns.push(RawTurn {
+                                role: "user".to_owned(),
+                                text: txt,
+                                ..Default::default()
+                            });
+                        } else {
+                            a_msgs.push(txt.clone());
+                            raw_turns.push(RawTurn {
+                                role: "agent".to_owned(),
+                                text: txt,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                } else if rt == "tool/call" {
+                    let d = rec.get("data").unwrap_or(&Value::Null);
+                    let nm = val_str(d, "name").unwrap_or_default();
+                    let arg_v = d.get("arguments");
+                    if cmds.len() < 20 {
+                        let a_s = arg_v.map(|v| v.to_string()).unwrap_or_default();
+                        let tail: String = a_s.chars().take(180).collect();
+                        cmds.push(format!("{nm} {tail}"));
+                    }
+                    let tsum = summarize_tool_call(&nm, arg_v, "", "");
+                    if raw_turns.last().is_some_and(|l| l.role == "agent") {
+                        if let Some(last) = raw_turns.last_mut() {
+                            last.tools.push(tsum);
+                        }
+                    } else {
+                        raw_turns.push(RawTurn {
+                            role: "agent".to_owned(),
+                            tools: vec![tsum],
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            let mut txts = u_msgs.clone();
+            let a_t = a_msgs.len().saturating_sub(6);
+            txts.extend(a_msgs[a_t..].iter().cloned());
+            txts.extend(cmds.iter().cloned());
+            let (ws_inf, rp_extra) =
+                infer_workspace_from_texts_with(&txts, &exp_cwds, ctx.workspace_norm);
+            let art = extract_engineering_artifacts(&ExtractArtifactsInput {
+                aliases: &ctx.workspace_norm.aliases,
+                user_msgs: &u_msgs,
+                assistant_msgs: &a_msgs,
+                commands: &cmds,
+                raw_paths: &rp_extra,
+                workspace: &ws_inf,
+                title: &title_found,
+                errors: &[],
+            });
+            let title_eff = {
+                let t = redact_secret_text(&title_found, 160, true);
+                if !t.is_empty() {
+                    t
+                } else if let Some(u0) = u_msgs.first() {
+                    redact_secret_text(u0, 110, true)
+                } else {
+                    sid.chars().take(16).collect()
+                }
+            };
+            let digest = DistilledDigest {
+                schema: DISTILL_SCHEMA_VERSION,
+                agent: ctx.agent_name.to_owned(),
+                id: sid.clone(),
+                title: title_eff,
+                role: if is_sub { "subagent" } else { "root" }.to_owned(),
+                parent_id,
+                workspace: ws_inf.clone(),
+                last_modified_ts: eff_ts,
+                step_count: steps_n,
+                transcript_lines: steps_n,
+                requests: if eff_reqs > 0 {
+                    eff_reqs
+                } else {
+                    steps_n as i64
+                },
+                models: Vec::new(),
+                tokens: DistilledTokens {
+                    in_tok: eff_in,
+                    out_tok: eff_out,
+                    cache: eff_cache,
+                },
+                top_tools: BTreeMap::new(),
+                headings: art.headings,
+                file_paths: art.file_paths,
+                symbols: art.symbols,
+                commands: art.commands,
+                kind_hint: art.kind_hint.clone(),
+                signal_score: art.signal_score,
+                user_head: u_msgs.into_iter().take(4).collect(),
+                conclusions: art.conclusions,
+                dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
+                errors_count: 0,
+                errors_sample: Vec::new(),
+            };
+            if write_distilled_gz(&digest, &distill_gz).is_ok() {
+                ctx.db_cache.insert(
+                    ck.clone(),
+                    json!({
+                        "ver": DISTILL_SCHEMA_VERSION,
+                        "effTs": eff_r,
+                        "signalScore": art.signal_score,
+                        "kindHint": art.kind_hint,
+                        "workspace": ws_inf,
+                    }),
+                );
+                newly_distilled += 1;
+            }
+            ws_inf
+        } else if let Some(ref c) = cd {
+            val_str(c, "workspace").unwrap_or_else(|| "(no-workspace)".to_owned())
+        } else {
+            let exp = if sm_cwd.is_empty() {
+                Vec::new()
+            } else {
+                vec![sm_cwd.clone()]
+            };
+            infer_workspace_from_texts_with(&[], &exp, ctx.workspace_norm).0
+        };
+
+        let has_dist = distill_gz.is_file();
+        if has_dist {
+            distilled_cnt += 1;
+        }
+        let cd_now = ctx.db_cache.get(&ck);
+        rows.push(SessionIndexRow {
+            agent: ctx.agent_name.to_owned(),
+            id: sid,
+            role: if is_sub { "subagent" } else { "root" }.to_owned(),
+            parent_id: String::new(),
+            archived: false,
+            pinned: false,
+            hot: is_hot,
+            age_days: round_n(age_days, 1),
+            last_modified_ts: eff_ts,
+            workspace: if ws_can.is_empty() {
+                "(no-workspace)".to_owned()
+            } else {
+                ws_can
+            },
+            title: redact_secret_text(&sm_title, 140, true),
+            steps: 0,
+            requests: eff_reqs,
+            logical_mb: mb_f(l),
+            physical_mb: mb_f(p_sz),
+            exec_meta_mb: 0.0,
+            in_tokens: eff_in,
+            out_tokens: eff_out,
+            cache_tokens: eff_cache,
+            signal_score: cd_now
+                .and_then(|c| c.get("signalScore").and_then(Value::as_u64))
+                .unwrap_or(0) as u32,
+            kind_hint: cd_now
+                .and_then(|c| val_str(c, "kindHint"))
+                .unwrap_or_else(|| "note".to_owned()),
+            magpie_gob: has_gob,
+            magpie_distilled: false,
+            distilled_path: if has_dist {
+                distill_gz.display().to_string()
+            } else {
+                String::new()
+            },
+        });
+    }
+
+    let sessions_cnt = rows.len();
+    let roots = rows.iter().filter(|r| r.role == "root").count();
+    let subagents = sessions_cnt - roots;
+    (
+        rows,
+        AgentStats {
+            agent: ctx.agent_name.to_owned(),
+            logical_bytes: tot_l,
+            physical_bytes: tot_p,
+            files: tot_f,
+            compressed_files: tot_c,
+            sessions: sessions_cnt,
+            roots,
+            subagents,
+            distilled: distilled_cnt,
+            newly_distilled,
+            magpie_gob_matched: gob_matched,
+            exec_meta_bytes: 0,
+            candidates: AgentCandidates {
+                compact_paths,
+                compact_logical,
+                ..Default::default()
+            },
+        },
+    )
+}
+
+/// Lightweight auxiliary store collector (`pi`, `copilot-cli`, `claude`, `cc-switch`).
+pub fn collect_misc_light_agent(
+    agent_name: &str,
+    base_dir: &Path,
+    comp_days: i64,
+) -> (Vec<SessionIndexRow>, AgentStats) {
+    let now_ts = now_unix_secs();
+    let tot_st = dir_stats_full(base_dir, false);
+    let mut compact_paths = Vec::new();
+    let mut compact_logical = 0u64;
+    if agent_name == "cc-switch" {
+        let ccdb = base_dir.join("cc-switch.db");
+        if ccdb.is_file() {
+            let (l, _, c, mt) = stat_file_ntfs(&ccdb);
+            if l >= 1_048_576 && !c && ((now_ts - mt) / 86_400.0) >= comp_days as f64 {
+                compact_paths.push(ccdb.display().to_string());
+                compact_logical += l;
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    if tot_st.logical > 0 {
+        let latest = if tot_st.latest_mtime > 0.0 {
+            tot_st.latest_mtime
+        } else {
+            now_ts
+        };
+        let age_days = ((now_ts - latest) / 86_400.0).max(0.0);
+        rows.push(SessionIndexRow {
+            agent: agent_name.to_owned(),
+            id: format!("{agent_name}-store"),
+            role: "root".to_owned(),
+            parent_id: String::new(),
+            archived: false,
+            pinned: false,
+            hot: tot_st.latest_mtime > 0.0 && age_days <= 3.0,
+            age_days: round_n(age_days, 1),
+            last_modified_ts: latest,
+            workspace: "(multi-repo)".to_owned(),
+            title: format!("{agent_name} store inventory"),
+            steps: tot_st.files as usize,
+            requests: 0,
+            logical_mb: mb_f(tot_st.logical),
+            physical_mb: mb_f(tot_st.physical),
+            exec_meta_mb: 0.0,
+            in_tokens: 0,
+            out_tokens: 0,
+            cache_tokens: 0,
+            signal_score: 0,
+            kind_hint: "note".to_owned(),
+            magpie_gob: false,
+            magpie_distilled: false,
+            distilled_path: String::new(),
+        });
+    }
+    let cnt = rows.len();
+    (
+        rows,
+        AgentStats {
+            agent: agent_name.to_owned(),
+            logical_bytes: tot_st.logical,
+            physical_bytes: tot_st.physical,
+            files: tot_st.files,
+            compressed_files: tot_st.compressed_files,
+            sessions: cnt,
+            roots: cnt,
+            subagents: 0,
+            distilled: 0,
+            newly_distilled: 0,
+            magpie_gob_matched: 0,
+            exec_meta_bytes: 0,
+            candidates: AgentCandidates {
+                compact_paths,
+                compact_logical,
+                ..Default::default()
+            },
+        },
+    )
+}
