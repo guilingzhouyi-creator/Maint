@@ -45,6 +45,9 @@ pub enum MaintError {
 
     #[error("Storage/database error: {0}")]
     Database(String),
+
+    #[error("Timed out acquiring mutex `{name}` after {timeout_ms}ms")]
+    LockTimeout { name: String, timeout_ms: u32 },
 }
 
 #[cfg(feature = "sqlite")]
@@ -55,3 +58,65 @@ impl From<rusqlite::Error> for MaintError {
 }
 
 pub type Result<T> = std::result::Result<T, MaintError>;
+
+/// Machine-readable typed error envelope emitted by `--format json|jsonl` and MCP adapters.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MaintErrorEnvelope {
+    pub ok: bool,
+    #[serde(rename = "exitCode")]
+    pub exit_code: i32,
+    #[serde(rename = "errorCode")]
+    pub error_code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub hint: String,
+}
+
+impl MaintError {
+    /// Semantic process exit code (`1` runtime, `20` privilege/protected path, `30` invalid config/plan).
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::RequiresAdmin { .. } | Self::ProtectedPath { .. } => 20,
+            Self::InvalidConfig(_) => 30,
+            _ => 1,
+        }
+    }
+
+    /// Stable machine error identifier.
+    #[must_use]
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::IoPath { .. } | Self::Io(_) => "E_IO",
+            Self::Json(_) => "E_JSON",
+            Self::Regex(_) => "E_REGEX",
+            Self::Win32 { .. } => "E_WIN32",
+            Self::RequiresAdmin { .. } => "E_REQUIRES_ADMIN",
+            Self::ProtectedPath { .. } => "E_PROTECTED_PATH",
+            Self::InvalidConfig(_) => "E_INVALID_CONFIG",
+            Self::ExternalCommand { .. } => "E_EXTERNAL_CMD",
+            Self::Database(_) => "E_DATABASE",
+            Self::LockTimeout { .. } => "E_LOCK_TIMEOUT",
+        }
+    }
+
+    /// Convert error into structured [`MaintErrorEnvelope`] for automated agents.
+    #[must_use]
+    pub fn to_envelope(&self) -> MaintErrorEnvelope {
+        let hint = match self {
+            Self::RequiresAdmin { .. } => "Re-run elevated via `maint uac-batch` or Task Scheduler Highest IL",
+            Self::ProtectedPath { .. } => "Target falls inside `policy.protected_prefixes` and was refused",
+            Self::InvalidConfig(_) => "Check config/plan format using `maint schema` or `maint capabilities`",
+            Self::LockTimeout { .. } => "Another maintenance worker holds the named mutex; retry cleanly",
+            _ => "Inspect runtime logs via `maint report logs --hours 24`",
+        };
+        MaintErrorEnvelope {
+            ok: false,
+            exit_code: self.exit_code(),
+            error_code: self.error_code().to_owned(),
+            message: self.to_string(),
+            retryable: matches!(self, Self::LockTimeout { .. }),
+            hint: hint.to_owned(),
+        }
+    }
+}

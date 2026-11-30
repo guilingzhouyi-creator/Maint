@@ -1,7 +1,8 @@
 use crate::config::{expand_env_vars, LoggingPolicy};
 use crate::error::{MaintError, Result};
-use crate::redaction::redact_text;
-use crate::sync::{named_mutex_key, with_named_mutex};
+use crate::pal::LockPort;
+use crate::redaction::{redact_json_value, redact_text};
+use crate::sync::named_mutex_key;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -13,197 +14,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use windows_sys::Win32::Globalization::{
-    GetACP, GetOEMCP, MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,
-};
-use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, CheckTokenMembership, FreeSid, SID_IDENTIFIER_AUTHORITY,
-};
-use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
-use winreg::enums::HKEY_LOCAL_MACHINE;
-use winreg::RegKey;
-
-const SECURITY_BUILTIN_DOMAIN_RID_U32: u32 = 0x0000_0020;
-const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
-
-/// Switch attached Windows console code pages to UTF-8 (65001) so CLI Chinese text renders cleanly in cmd/PS5.1.
-pub fn enable_utf8_console() {
-    // SAFETY: `SetConsoleOutputCP` and `SetConsoleCP` take a scalar codepage ID with no pointer arguments.
-    unsafe {
-        let _ = SetConsoleOutputCP(65001);
-        let _ = SetConsoleCP(65001);
-    }
-}
-
-fn try_decode_mbcs(bytes: &[u8], codepage: u32, flags: u32) -> Option<String> {
-    let Ok(in_len) = i32::try_from(bytes.len()) else {
-        return None;
-    };
-    if in_len == 0 {
-        return Some(String::new());
-    }
-    // SAFETY: probe pass with `cchWideChar = 0` computes required UTF-16 units without writing.
-    let wide_len = unsafe {
-        MultiByteToWideChar(
-            codepage,
-            flags,
-            bytes.as_ptr(),
-            in_len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if wide_len <= 0 {
-        return None;
-    }
-    let mut wide = vec![0u16; wide_len as usize];
-    // SAFETY: `wide` holds `wide_len` elements and `bytes` holds `in_len` bytes.
-    let written = unsafe {
-        MultiByteToWideChar(
-            codepage,
-            flags,
-            bytes.as_ptr(),
-            in_len,
-            wide.as_mut_ptr(),
-            wide_len,
-        )
-    };
-    if written <= 0 {
-        return None;
-    }
-    wide.truncate(written as usize);
-    Some(String::from_utf16_lossy(&wide))
-}
-
-fn decode_utf16le_bytes(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
-        .collect();
-    String::from_utf16_lossy(&units).replace('\0', "")
-}
-
-fn system_nls_codepages() -> (u32, u32) {
-    static NLS: OnceLock<(u32, u32)> = OnceLock::new();
-    *NLS.get_or_init(|| {
-        let mut oem = 0u32;
-        let mut acp = 0u32;
-        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage")
-        {
-            oem = k
-                .get_value::<String, _>("OEMCP")
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-            acp = k
-                .get_value::<String, _>("ACP")
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-        }
-        // SAFETY: scalar Win32 queries with no preconditions.
-        unsafe {
-            if oem == 0 {
-                oem = GetOEMCP();
-            }
-            if acp == 0 {
-                acp = GetACP();
-            }
-        }
-        (oem, acp)
-    })
-}
-
-/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, OS OEMCP/ACP (bypassing UTF-8 manifest override), and ACP.
-#[must_use]
-pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16le_bytes(rest);
-    }
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
-        let pairs = bytes.len() / 2;
-        let nul_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
-        let non_nul_even = bytes.iter().step_by(2).filter(|&&b| b != 0).count();
-        if non_nul_even > 0 && nul_odd * 2 >= pairs {
-            return decode_utf16le_bytes(bytes);
-        }
-    }
-    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if let Ok(utf8_s) = std::str::from_utf8(clean) {
-        return utf8_s.to_owned();
-    }
-    let (nls_oem, nls_acp) = system_nls_codepages();
-    for &cp in &[nls_oem, nls_acp] {
-        if cp != 0 && cp != 65001 {
-            if let Some(s) = try_decode_mbcs(clean, cp, MB_ERR_INVALID_CHARS) {
-                return s;
-            }
-        }
-    }
-    // SAFETY: scalar Win32 query.
-    let active_oem = unsafe { GetOEMCP() };
-    // SAFETY: scalar Win32 query.
-    let active_acp = unsafe { GetACP() };
-    if active_oem != 65001 {
-        if let Some(s) = try_decode_mbcs(clean, CP_OEMCP, MB_ERR_INVALID_CHARS) {
-            return s;
-        }
-    }
-    if active_acp != 65001 {
-        if let Some(s) = try_decode_mbcs(clean, CP_ACP, MB_ERR_INVALID_CHARS)
-            .or_else(|| try_decode_mbcs(clean, CP_ACP, 0))
-        {
-            return s;
-        }
-    }
-    if nls_oem != 0 && nls_oem != 65001 {
-        if let Some(s) = try_decode_mbcs(clean, nls_oem, 0) {
-            return s;
-        }
-    }
-    String::from_utf8_lossy(clean).into_owned()
-}
-
-/// Check whether current process token holds builtin Administrators membership (`IsInRole`).
-#[must_use]
-pub fn is_current_process_admin() -> bool {
-    let nt_auth = SID_IDENTIFIER_AUTHORITY {
-        Value: [0, 0, 0, 0, 0, 5],
-    };
-    let mut admin_sid: *mut std::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: valid SECURITY_NT_AUTHORITY `[0,0,0,0,0,5]` and two subauthorities (`SECURITY_BUILTIN_DOMAIN_RID`, `DOMAIN_ALIAS_RID_ADMINS`).
-    let alloc_ok = unsafe {
-        AllocateAndInitializeSid(
-            &nt_auth,
-            2,
-            SECURITY_BUILTIN_DOMAIN_RID_U32,
-            DOMAIN_ALIAS_RID_ADMINS,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            &mut admin_sid,
-        ) != 0
-    };
-    if !alloc_ok || admin_sid.is_null() {
-        return false;
-    }
-    let mut is_member: i32 = 0;
-    // SAFETY: `admin_sid` was initialized above; `FreeSid` matches `AllocateAndInitializeSid`.
-    unsafe {
-        let ok = CheckTokenMembership(std::ptr::null_mut(), admin_sid, &mut is_member) != 0;
-        FreeSid(admin_sid);
-        ok && is_member != 0
-    }
-}
 
 /// Generate a monotonic-stamped operation identifier (`<prefix>-YYYYMMDD-HHMMSSZ-<4hex>`).
 #[must_use]
@@ -262,8 +72,12 @@ pub struct MaintEvent<'a> {
     pub data: Option<&'a Value>,
 }
 
-/// Append a structured JSONL + aligned text event into `logs\{maintenance.jsonl,maintenance.log}` under `CentralLog` mutex.
-pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
+/// Append a structured JSONL + aligned text event into `logs\{maintenance.jsonl,maintenance.log}` under injected [`LockPort`].
+pub fn write_maint_event_with(
+    ev: MaintEvent<'_>,
+    lock: &dyn LockPort,
+    elevated: bool,
+) -> Result<()> {
     let cfg = LoggingPolicy::load_or_default(ev.main_dir);
     let log_dir = match ev.out_dir {
         Some(d) => d.join("logs"),
@@ -278,6 +92,10 @@ pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
 
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let clean_msg = redact_text(ev.message);
+    let clean_data = ev.data.cloned().map(|mut val| {
+        redact_json_value(&mut val);
+        val
+    });
     let rec = MaintEventRecord {
         ts: now_iso.clone(),
         level: ev.level.as_str(),
@@ -285,9 +103,9 @@ pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
         event: ev.event,
         op_id: ev.op_id,
         pid: std::process::id(),
-        elevated: is_current_process_admin(),
+        elevated,
         message: clean_msg.clone(),
-        data: ev.data,
+        data: clean_data.as_ref(),
     };
     let mut json_line = serde_json::to_string(&rec)?;
     json_line.push('\n');
@@ -302,7 +120,7 @@ pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
     let text_path = log_dir.join(&cfg.central_text);
     let mtx_name = named_mutex_key("CentralLog");
 
-    with_named_mutex(&mtx_name, 1500, || {
+    lock.with_lock(&mtx_name, 1500, &mut || {
         let _ = rotate_log_file(&jsonl_path, cfg.max_file_bytes, cfg.keep_archives, false);
         let _ = rotate_log_file(&text_path, cfg.max_file_bytes, cfg.keep_archives, false);
         append_raw(&jsonl_path, json_line.as_bytes())?;
@@ -573,22 +391,30 @@ pub fn get_line_utc(line: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pal::NoopLockPort;
 
     #[test]
-    fn win_cli_decoder_preserves_utf8_utf16_and_oem_bytes() {
-        assert_eq!(
-            decode_win_cli_bytes("受信任的开发人员驱动器".as_bytes()),
-            "受信任的开发人员驱动器"
-        );
-        // UTF-16LE "OK\n" without BOM
-        assert_eq!(decode_win_cli_bytes(&[b'O', 0, b'K', 0, b'\n', 0]), "OK\n");
-        // CP936 (GBK) bytes never produce U+FFFD replacement chars on Windows
-        let gbk_bytes = [0xD5u8, 0xE2, 0xB2, 0xBB, 0xCA, 0xC7];
-        let decoded = decode_win_cli_bytes(&gbk_bytes);
-        assert!(!decoded.is_empty());
-        assert!(
-            !decoded.contains('\u{FFFD}'),
-            "got replacement in {decoded}"
-        );
+    fn write_maint_event_with_redacts_secrets_and_writes_dual_logs() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let payload = serde_json::json!({ "apiKey": "secret_123456" });
+            let ev = MaintEvent {
+                out_dir: Some(dir.path()),
+                main_dir: dir.path(),
+                component: "core-test",
+                event: "unit",
+                message: "Bearer tok_secret_999",
+                level: LogLevel::Info,
+                op_id: "op-1",
+                data: Some(&payload),
+            };
+            assert!(write_maint_event_with(ev, &NoopLockPort, false).is_ok());
+            let jsonl = std::fs::read_to_string(dir.path().join("logs").join("maintenance.jsonl"))
+                .unwrap_or_default();
+            assert!(!jsonl.contains("tok_secret_999"));
+            assert!(!jsonl.contains("secret_123456"));
+            assert!(jsonl.contains("Bearer ***"));
+        }
     }
 }

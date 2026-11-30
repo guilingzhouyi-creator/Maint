@@ -6,6 +6,9 @@ struct RedactPatterns {
     url_creds: Regex,
     bearer: Regex,
     kv_secret: Regex,
+    sk_key: Regex,
+    aiza_key: Regex,
+    gh_token: Regex,
     text_prefix: Regex,
     ts_iso: Regex,
     op_json: Regex,
@@ -34,6 +37,9 @@ fn patterns() -> &'static RedactPatterns {
             bearer: Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+").expect("static regex"),
             kv_secret: Regex::new(r"(?i)((?:api[_-]?key|token|secret|password)\s*[=:]\s*)\S+")
                 .expect("static regex"),
+            sk_key: Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").expect("static regex"),
+            aiza_key: Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}\b").expect("static regex"),
+            gh_token: Regex::new(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b").expect("static regex"),
             text_prefix: Regex::new(
                 r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s+\[(?:INFO|WARN|ERROR)\s*\]\s+\[([^\]]+)\]\s+\[[^\]]*\]\s+(.*)$",
             )
@@ -64,7 +70,7 @@ fn patterns() -> &'static RedactPatterns {
     })
 }
 
-/// Exact parity with `ConvertTo-MaintRedactedText`.
+/// Exact parity with `ConvertTo-MaintRedactedText`, unified with API token patterns.
 #[must_use]
 pub fn redact_text(text: &str) -> String {
     if text.is_empty() {
@@ -73,7 +79,59 @@ pub fn redact_text(text: &str) -> String {
     let p = patterns();
     let s1 = p.url_creds.replace_all(text, "://***@");
     let s2 = p.bearer.replace_all(&s1, "${1}***");
-    p.kv_secret.replace_all(&s2, "${1}***").into_owned()
+    let s3 = p.kv_secret.replace_all(&s2, "${1}***");
+    let s4 = p.sk_key.replace_all(&s3, "sk-***");
+    let s5 = p.aiza_key.replace_all(&s4, "AIza***");
+    p.gh_token.replace_all(&s5, "gh_***").into_owned()
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    contains_any(
+        &k,
+        &[
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "apikey",
+            "api_key",
+            "authorization",
+            "cookie",
+            "credential",
+        ],
+    ) && !k.ends_with("tokens")
+        && !k.ends_with("_tokens")
+        && !k.contains("tokenbudget")
+        && !k.contains("token_budget")
+}
+
+/// Recursively redact secrets in structured JSON values (strings and secret-key fields).
+pub fn redact_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            *s = redact_text(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if is_sensitive_json_key(k) {
+                    if let Value::String(s) = val {
+                        if !s.is_empty() {
+                            *s = "***".to_owned();
+                            continue;
+                        }
+                    }
+                }
+                redact_json_value(val);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Exact parity with `Get-MaintAnomalyDomain`.
@@ -138,18 +196,18 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 }
 
 #[must_use]
-pub fn domain_hint_cmd(domain: &str) -> &'static str {
-    match domain {
-        "MEM" => r"C:\Maintenance\bin\maint.exe report logs --domain MEM --agent-summary",
-        "CPU" | "GPU" => {
-            r"C:\Maintenance\bin\maint.exe audit --scope Quick --no-wsl --agent-summary"
-        }
-        "DISK" => r"C:\Maintenance\bin\maint.exe audit --scope Full --agent-summary",
-        "NET" => r"C:\Maintenance\bin\maint.exe audit --scope Network",
-        "UAC" => r"C:\Maintenance\bin\maint.exe audit --scope Security --no-wsl",
-        "AGENT" => r"C:\Maintenance\bin\maint.exe report logs --domain AGENT --agent-summary",
-        _ => r"C:\Maintenance\bin\maint.exe report logs --hours 24 --agent-summary",
-    }
+pub fn domain_hint_cmd(domain: &str) -> String {
+    let exe = crate::discovery::maint_exe_display();
+    let suffix = match domain {
+        "MEM" => "report logs --domain MEM --agent-summary",
+        "CPU" | "GPU" => "audit --scope Quick --no-wsl --agent-summary",
+        "DISK" => "audit --scope Full --agent-summary",
+        "NET" => "audit --scope Network",
+        "UAC" => "audit --scope Security --no-wsl",
+        "AGENT" => "report logs --domain AGENT --agent-summary",
+        _ => "report logs --hours 24 --agent-summary",
+    };
+    format!("\"{exe}\" {suffix}")
 }
 
 /// Exact parity with `Get-MaintAnomalySignature`.

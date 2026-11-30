@@ -1,23 +1,36 @@
+pub mod capabilities;
 pub mod config;
+pub mod discovery;
 pub mod error;
 pub mod logging;
+pub mod math;
+pub mod pal;
 pub mod redaction;
+pub mod store;
 pub mod sync;
 
+pub use capabilities::{build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot};
 pub use config::{
-    expand_env_vars, normalize_win_path, DnsDohConfig, DnsHealthState, LoggingPolicy, Policy,
-    PortsConfig, DEFAULT_MAIN_DIR, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    expand_env_vars, normalize_win_path, DnsDohConfig, DnsHealthState, DocsContractCfg,
+    ElevationRegistry, GovernanceMatrix, LoggingPolicy, Policy, PortsConfig, DEFAULT_OUT_DIR,
+    DEFAULT_PROXYPAIR_DIR,
 };
-pub use error::{MaintError, Result};
+pub use discovery::{maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution};
+pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
-    append_raw, compress_file_to_gz, get_line_utc, is_current_process_admin, new_op_id,
-    parse_utc_datetime, read_any_log_lines, rotate_log_file, write_maint_event, LogLevel,
-    MaintEvent,
+    append_raw, compress_file_to_gz, get_line_utc, new_op_id, parse_utc_datetime,
+    read_any_log_lines, rotate_log_file, write_maint_event_with, LogLevel, MaintEvent,
 };
-pub use redaction::{anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text, sha1_hex8};
-pub use sync::{
-    named_mutex_key, path_mutex_name, with_named_mutex, write_atomic_utf8, NamedEvent, NamedMutex,
+pub use math::{percent_decode, round_n};
+pub use pal::{
+    with_lock_port, ClockPort, CommandOutput, FileSystemPort, HttpPort, LockPort, NoopLockPort,
+    PalHttpResponse, PrivilegePort, ProcessPort, SystemClockPort, UnprivilegedPort,
 };
+pub use redaction::{
+    anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
+};
+pub use store::RollingStore;
+pub use sync::{named_mutex_key, path_mutex_name, write_atomic_utf8};
 
 #[cfg(test)]
 mod tests {
@@ -93,6 +106,27 @@ mod tests {
         assert!(pol.is_protected_path(Path::new(r"c:\maintenance\AGENTS.md")));
         assert!(pol.is_protected_path(Path::new(r"r:/code/")));
         assert!(!pol.is_protected_path(Path::new(r"R:\cargo-build\abc")));
+        assert!(pol.is_ancestor_of_protected(Path::new(r"C:\")));
+        assert!(pol.ensure_safe_to_delete_tree(Path::new(r"C:\")).is_err());
+        assert!(pol.ensure_safe_to_delete_tree(Path::new(r"R:\")).is_err());
+        assert!(pol.ensure_safe_to_delete_tree(Path::new(r"R:\cargo-build\abc")).is_ok());
+    }
+
+    #[test]
+    fn redaction_strips_structured_json_data_and_tokens() {
+        let mut payload = serde_json::json!({
+            "msg": "key sk-abcdefghijklmnopqrstuvwxyz123456 leaked",
+            "apiKey": "raw_secret_val",
+            "inTokens": 5000,
+            "nested": ["AIzaSyDummyGoogleKey1234567890", "ghp_1234567890abcdefghij123456"]
+        });
+        redact_json_value(&mut payload);
+        assert_eq!(payload["apiKey"], "***");
+        assert_eq!(payload["inTokens"], 5000);
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("abcdefghijklmnopqrstuvwxyz"));
+        assert!(!serialized.contains("AIzaSyDummy"));
+        assert!(!serialized.contains("ghp_12345678"));
     }
 
     #[test]
@@ -107,7 +141,69 @@ mod tests {
                 Some("{\"ok\":true}\n")
             );
         }
-        let m = NamedMutex::acquire("Local\\PCMaintUnitTestMutex_01", 500);
-        assert!(m.is_ok());
+        assert!(named_mutex_key("Local\\X").starts_with("Local\\PCMaint_"));
+        assert_eq!(path_mutex_name("a/b").len(), "Local\\PCMaint_".len() + 16);
+    }
+
+    #[test]
+    fn resolve_maint_home_honors_explicit_and_exe_parent_precedence() {
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        let Some(td) = dir else { return };
+        let fake_home = td.path().join("custom-home");
+        let bin_dir = fake_home.join("bin");
+        let cfg_dir = fake_home.join("config");
+        assert!(std::fs::create_dir_all(&bin_dir).is_ok());
+        assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+        assert!(write_atomic_utf8(&cfg_dir.join("policy.json"), "{}\n").is_ok());
+
+        let fake_exe = bin_dir.join("maint.exe");
+        let res_exe = resolve_maint_home(None, Some(&fake_exe));
+        assert_eq!(res_exe.main_dir, fake_home);
+        assert_eq!(res_exe.source, "exe_parent");
+        assert!(res_exe.initialized);
+
+        let res_cli = resolve_maint_home(Some(Path::new(r"Z:\OverrideHome")), Some(&fake_exe));
+        assert_eq!(res_cli.source, "cli_arg");
+        assert_eq!(res_cli.main_dir, Path::new(r"Z:\OverrideHome"));
+    }
+
+    #[test]
+    fn policy_validate_rejects_inverted_thresholds_and_bad_regex() {
+        let mut p = Policy::default();
+        p.thresholds.m1_healthy_gb = 40.0;
+        p.thresholds.m1_full_gb = 50.0;
+        assert!(p.validate().is_err());
+
+        p.thresholds.m1_full_gb = 20.0;
+        p.a1_temp_exclude_regex = "[unclosed".to_owned();
+        assert!(p.validate().is_err());
+
+        p.a1_temp_exclude_regex = r"^foo$".to_owned();
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn init_maint_home_bootstraps_clean_empty_directory() {
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        let Some(td) = dir else { return };
+        let home = td.path().join("fresh-home");
+        let reg = build_capability_registry(ProbeSnapshot {
+            maint_home: home.clone(),
+            home_source: "cli_arg".to_owned(),
+            out_dir: td.path().join("data"),
+            system_drive: "C:".to_owned(),
+            ..Default::default()
+        });
+        let rep = init_maint_home(&home, &reg, false);
+        assert!(rep.is_ok());
+        let loaded = Policy::load_from_main_dir(&home);
+        assert!(loaded.is_ok());
+        if let Ok(pol) = loaded {
+            assert_eq!(pol.resolved_system_drive(), "C:");
+            assert!(pol.resolved_dev_drive().is_none());
+            assert!(!pol.autogc.auto_safe_tier1);
+        }
     }
 }
