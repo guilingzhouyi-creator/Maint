@@ -453,6 +453,9 @@ fn main() {
                 force_memcache_report: false,
                 force_log_distill: false,
                 skip_wsl: false,
+                wsl_only: false,
+                inference_only: false,
+                immediate_if_idle: false,
             });
         }
         return;
@@ -616,6 +619,9 @@ fn main() {
                 force_memcache_report: false,
                 force_log_distill: false,
                 skip_wsl: false,
+                wsl_only: false,
+                inference_only: false,
+                immediate_if_idle: false,
             });
             last_gov = Instant::now();
         }

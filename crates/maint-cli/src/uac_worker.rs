@@ -297,6 +297,16 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         executed.push(format!("VssCheck:{ok}"));
     }
 
+    let snap_path = out_dir.join(r"reports\elevated-system-snapshot.json");
+    let mut snap_obj = fs::read_to_string(&snap_path)
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+                .ok()
+        })
+        .unwrap_or_else(|| json!({ "schema": 1 }));
+    let mut snap_touched = false;
+
     if plan.optimize_dev_drive_defender || !plan.extra_exclusions.is_empty() {
         let mut excls: Vec<String> = policy
             .system_tuning
@@ -325,27 +335,53 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
         }
+        let mut dev_drives = serde_json::Map::new();
+        for drv in ["C:", "R:", "E:"] {
+            if let Ok(out) = Command::new("fsutil.exe")
+                .args(["devdrv", "query", drv])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let txt = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+                dev_drives.insert(drv.to_owned(), json!(txt));
+            }
+        }
         let def = query_defender_telemetry();
-        let snap = json!({
-            "schema": 1,
-            "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            "defender": {
-                "rtpEnabled": def.rtp_enabled,
-                "devDriveProtection": def.dev_drive_protection,
-                "scanAvgCpuLoadFactor": def.scan_avg_cpu_factor,
-                "exclusionPathCount": def.exclusion_paths_count,
-                "addedThisRun": excls,
-            },
-        });
-        let _ = write_atomic_utf8(
-            &out_dir.join(r"reports\elevated-system-snapshot.json"),
-            &serde_json::to_string_pretty(&snap)?,
-        );
+        if let Some(m) = snap_obj.as_object_mut() {
+            m.insert("schema".to_owned(), json!(1));
+            m.insert(
+                "ts".to_owned(),
+                json!(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            );
+            m.insert(
+                "devDrives".to_owned(),
+                serde_json::Value::Object(dev_drives),
+            );
+            m.insert(
+                "defender".to_owned(),
+                json!({
+                    "rtpEnabled": def.rtp_enabled,
+                    "devDriveProtection": def.dev_drive_protection,
+                    "scanAvgCpuLoadFactor": def.scan_avg_cpu_factor,
+                    "exclusionPathCount": def.exclusion_paths_count,
+                    "addedThisRun": excls,
+                }),
+            );
+        }
+        snap_touched = true;
         executed.push(format!("OptimizeDevDriveDefender:count={}", excls.len()));
     }
 
     if plan.tune_memory_agent || plan.system_hygiene {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let mut mm_reg_val = serde_json::Value::Null;
         if let Ok(mm) = hklm.open_subkey_with_flags(
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
             KEY_READ | KEY_WRITE,
@@ -353,6 +389,12 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
             let dpe = u32::from(policy.system_tuning.disable_paging_executive);
             let _ = mm.set_value("DisablePagingExecutive", &dpe);
             let _ = mm.set_value("LargeSystemCache", &0u32);
+            mm_reg_val = json!({
+                "disablePagingExecutive": mm.get_value::<u32, _>("DisablePagingExecutive").ok(),
+                "largeSystemCache": mm.get_value::<u32, _>("LargeSystemCache").ok(),
+                "clearPageFileAtShutdown": mm.get_value::<u32, _>("ClearPageFileAtShutdown").ok(),
+                "pagingFiles": mm.get_value::<Vec<String>, _>("PagingFiles").unwrap_or_default(),
+            });
         }
         if let Ok(pwr) = hklm.open_subkey_with_flags(
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
@@ -360,7 +402,46 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         ) {
             let _ = pwr.set_value("HiberbootEnabled", &0u32);
         }
+        if plan.tune_memory_agent {
+            let mm_agent_val = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-MMAgent | Select-Object MemoryCompression,PageCombining,ApplicationLaunchPrefetching,OperationAPI,MaxOperationAPIFiles | ConvertTo-Json -Compress",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+            if let Some(m) = snap_obj.as_object_mut() {
+                m.insert("schema".to_owned(), json!(1));
+                m.insert(
+                    "ts".to_owned(),
+                    json!(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                );
+                if let Some(ma) = mm_agent_val {
+                    m.insert(
+                        "mmAgent".to_owned(),
+                        json!({
+                            "memoryCompression": ma.get("MemoryCompression").and_then(|v| v.as_bool()),
+                            "pageCombining": ma.get("PageCombining").and_then(|v| v.as_bool()),
+                            "applicationLaunchPrefetching": ma.get("ApplicationLaunchPrefetching").and_then(|v| v.as_bool()),
+                            "operationAPI": ma.get("OperationAPI").and_then(|v| v.as_bool()),
+                            "maxOperationAPIFiles": ma.get("MaxOperationAPIFiles").and_then(|v| v.as_u64()),
+                        }),
+                    );
+                }
+                if !mm_reg_val.is_null() {
+                    m.insert("mmReg".to_owned(), mm_reg_val);
+                }
+            }
+            snap_touched = true;
+        }
         executed.push("TuneMemoryAgent+SystemHygiene:ok".to_owned());
+    }
+    if snap_touched {
+        let _ = write_atomic_utf8(&snap_path, &serde_json::to_string_pretty(&snap_obj)?);
     }
 
     for raw_v in &plan.vhdx_paths {

@@ -14,7 +14,7 @@ use maint_win32::memory_pdh::{
     terminate_process_pid, PdhSampler, WinProcessInfo,
 };
 use maint_win32::network_win::winhttp_request;
-use maint_win32::sys_info::query_os_boot_and_uptime;
+use maint_win32::sys_info::{query_os_boot_and_uptime, query_pagefile_usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -32,6 +32,9 @@ pub struct GovernorOpts<'a> {
     pub force_memcache_report: bool,
     pub force_log_distill: bool,
     pub skip_wsl: bool,
+    pub wsl_only: bool,
+    pub inference_only: bool,
+    pub immediate_if_idle: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -147,7 +150,7 @@ fn govern_inference_daemon(
     procs: &[WinProcessInfo],
     state: &mut GovernorState,
     dry_run: bool,
-) -> (String, f64) {
+) -> (String, f64, f64) {
     let ig = &policy.inference_governance;
     let endpoint = if ig.endpoint.trim().is_empty() {
         "http://127.0.0.1:3435"
@@ -174,13 +177,13 @@ fn govern_inference_daemon(
                 }
             }
         }
-        return ("standby".to_owned(), 0.0);
+        return ("standby".to_owned(), 0.0, 0.0);
     };
     if !(200..300).contains(&resp.status) {
-        return ("unhealthy_http".to_owned(), 0.0);
+        return ("unhealthy_http".to_owned(), 0.0, 0.0);
     }
     let Ok(hv) = serde_json::from_slice::<Value>(&resp.body) else {
-        return ("invalid_health_json".to_owned(), 0.0);
+        return ("invalid_health_json".to_owned(), 0.0, 0.0);
     };
 
     let active_req = hv
@@ -218,7 +221,7 @@ fn govern_inference_daemon(
         .unwrap_or(0.0);
 
     if active_req > 0 {
-        return ("active_busy".to_owned(), 0.0);
+        return ("active_busy".to_owned(), 0.0, vram_mb);
     }
     let unload_lim = if ig.auto_unload_on_idle_sec > 0.0 {
         ig.auto_unload_on_idle_sec
@@ -230,12 +233,12 @@ fn govern_inference_daemon(
             || (ig.governor_high_commit_pct > 0.0 && commit_pct >= ig.governor_high_commit_pct))
     {
         if dry_run {
-            return ("would_unload".to_owned(), 0.0);
+            return ("would_unload".to_owned(), 0.0, vram_mb);
         }
         let u_url = format!("{endpoint}/unload");
         let _ = winhttp_request("POST", &u_url, None, None, 2500);
         state.last_inf_unload_utc = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        return ("unloaded".to_owned(), vram_mb);
+        return ("unloaded".to_owned(), vram_mb, 0.0);
     }
 
     if loaded_cnt == 0
@@ -252,14 +255,14 @@ fn govern_inference_daemon(
         });
         if srv_proc.is_some() {
             if dry_run {
-                return ("would_exit_bloat".to_owned(), 0.0);
+                return ("would_exit_bloat".to_owned(), 0.0, vram_mb);
             }
             let e_url = format!("{endpoint}/exit");
             let _ = winhttp_request("POST", &e_url, None, None, 2000);
-            return ("exited_bloat".to_owned(), 0.0);
+            return ("exited_bloat".to_owned(), 0.0, 0.0);
         }
     }
-    ("healthy_idle".to_owned(), 0.0)
+    ("healthy_idle".to_owned(), 0.0, vram_mb)
 }
 
 fn prune_orphans_and_idle_daemons(
@@ -522,15 +525,70 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let state_path = log_dir.join("runtime-governor-state.json");
         let mut state = load_state(&state_path);
 
+        if opts.wsl_only || opts.inference_only {
+            let procs = snapshot_processes(false);
+            let os_mem = query_os_memory_quick()?;
+            let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let inf_action = if opts.inference_only {
+                govern_inference_daemon(
+                    &policy,
+                    os_mem.commit_pct,
+                    &procs,
+                    &mut state,
+                    opts.dry_run,
+                )
+                .0
+            } else {
+                "skipped".to_owned()
+            };
+            let wsl_action = if opts.wsl_only && !opts.skip_wsl {
+                if opts.immediate_if_idle {
+                    state.wsl_idle_streak = policy.wsl_governor.min_consecutive_idle_probes.max(3);
+                    state.wsl_last_active_utc = None;
+                }
+                govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
+            } else {
+                "skipped".to_owned()
+            };
+            state.last_checked_utc = Some(now_iso.clone());
+            if !opts.dry_run {
+                let mut s_json = serde_json::to_string_pretty(&state)?;
+                s_json.push('\n');
+                write_atomic_utf8(&state_path, &s_json)?;
+            }
+            return Ok(GovernorTickReport {
+                ts: now_iso,
+                op_id,
+                reason: opts.reason.to_owned(),
+                dry_run: opts.dry_run,
+                commit_pct: os_mem.commit_pct,
+                used_gb: os_mem.used_gb,
+                standby_gb: 0.0,
+                copy_hit_delta_pct: None,
+                soft_hit_pct: None,
+                cache_regime: "TARGETED_TICK".to_owned(),
+                inf_action,
+                wsl_action,
+                orphans_pruned: 0,
+                temp_hygiene_mb: 0.0,
+                leak_alerts: Vec::new(),
+                spike_triggers: Vec::new(),
+                trend_rows: 0,
+                memcache_rebuilt: false,
+                log_distill_ran: false,
+                auto_gc_triggered: false,
+            });
+        }
+
         let sampler = PdhSampler::open_system_monitor(false).ok();
         let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
         if t0.is_some() {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        let procs = snapshot_processes(false);
+        let procs = snapshot_processes(true);
         let os_mem = query_os_memory_quick()?;
         let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
-        let _ = up_min;
+        let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
         let t1 = sampler.as_ref().and_then(|s| s.collect().ok());
 
         let delta = match (&t0, &t1) {
@@ -554,7 +612,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         };
 
         let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let (inf_action, vram_recl_mb) =
+        let (inf_action, vram_recl_mb, inf_vram_res_mb) =
             govern_inference_daemon(&policy, os_mem.commit_pct, &procs, &mut state, opts.dry_run);
         let (orphans_pruned, mem_recl_mb) =
             prune_orphans_and_idle_daemons(&policy, &procs, opts.dry_run);
@@ -563,6 +621,12 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let wsl_action = if opts.skip_wsl {
             "skipped".to_owned()
         } else {
+            if opts.immediate_if_idle {
+                state.wsl_idle_streak = state
+                    .wsl_idle_streak
+                    .max(policy.wsl_governor.min_consecutive_idle_probes.max(3));
+                state.wsl_last_active_utc = None;
+            }
             govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
         };
 
@@ -627,6 +691,36 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .map(|(f, m)| format!("{f}:{}M", round_n(m, 1)))
             .collect();
 
+        let mut by_io_desc: Vec<&WinProcessInfo> = procs
+            .iter()
+            .filter(|p| p.io_read_bytes.saturating_add(p.io_write_bytes) > 0)
+            .collect();
+        by_io_desc.sort_by(|a, b| {
+            b.io_read_bytes
+                .saturating_add(b.io_write_bytes)
+                .cmp(&a.io_read_bytes.saturating_add(a.io_write_bytes))
+        });
+        let top_io3: Vec<String> = by_io_desc
+            .into_iter()
+            .take(3)
+            .map(|p| {
+                let io_mb = (p.io_read_bytes.saturating_add(p.io_write_bytes)) as f64 / 1_048_576.0;
+                format!(
+                    "{}#{}:{}M",
+                    p.name.trim_end_matches(".exe"),
+                    p.pid,
+                    round_n(io_mb, 1)
+                )
+            })
+            .collect();
+        let static_cnt = procs
+            .iter()
+            .filter(|p| {
+                p.create_filetime_100ns != 0
+                    && process_age_minutes(p.create_filetime_100ns) >= up_min * 0.9
+            })
+            .count();
+
         let trend_entry = json!({
             "ts": now_iso,
             "reason": opts.reason,
@@ -641,6 +735,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "compMb": comp_mb,
             "commitPct": os_mem.commit_pct,
             "nonPagedGb": os_mem.non_paged_gb,
+            "pfUsedMb": pf_used_mb,
+            "pfPeakMb": pf_peak_mb,
             "pagesInSec": delta.pages_input_per_sec,
             "repurposedSec": delta.repurposed_per_sec,
             "copyActive": delta.copy_read_active,
@@ -651,11 +747,18 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "softHitPct": delta.soft_fault_hit_pct,
             "softBootPct": delta.soft_fault_boot_pct,
             "regime": delta.cache_regime,
+            "infState": inf_action,
+            "vramResMb": round_n(inf_vram_res_mb, 1),
+            "leakCnt": leak_alerts.len(),
+            "staticCnt": static_cnt,
+            "orphans": orphans_pruned,
+            "tempCleanMb": temp_hyg_mb,
             "msMpPrivMb": round_n(msmp_priv_mb, 1),
             "cFreeGb": c_free,
             "rFreeGb": r_free,
             "top3": top3,
             "topFam3": top_fam3,
+            "topIo3": top_io3,
             "bootTimeUtc": boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             "uptimeHours": up_hr,
         });
@@ -814,6 +917,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     force_cargo_sweep: false,
                     auto_compact_cold: true,
                     skip_context_audit: true,
+                    ids: Vec::new(),
+                    categories: Vec::new(),
+                    compact_only: false,
+                    include_soft_locked: false,
                 });
                 state.last_auto_gc_utc = Some(now_iso.clone());
                 auto_gc_triggered = true;
@@ -911,6 +1018,9 @@ mod tests {
                     force_memcache_report: false,
                     force_log_distill: false,
                     skip_wsl: true,
+                    wsl_only: false,
+                    inference_only: false,
+                    immediate_if_idle: false,
                 });
                 assert!(res.is_ok());
                 assert!(!dir

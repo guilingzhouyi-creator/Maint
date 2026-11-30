@@ -79,6 +79,8 @@ enum Cmd {
         #[arg(long)]
         agent_summary: bool,
         #[arg(long)]
+        json_only: bool,
+        #[arg(long)]
         include_context: bool,
     },
     Governor {
@@ -94,10 +96,22 @@ enum Cmd {
         force_log_distill: bool,
         #[arg(long)]
         skip_wsl: bool,
+        #[arg(long)]
+        wsl_only: bool,
+        #[arg(long)]
+        inference_only: bool,
+        #[arg(long)]
+        immediate_if_idle: bool,
+        #[arg(long)]
+        agent_summary: bool,
     },
     Autogc {
         #[arg(long)]
         approve: bool,
+        #[arg(long)]
+        all_safe: bool,
+        #[arg(long)]
+        auto_safe_tier1: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -107,7 +121,17 @@ enum Cmd {
         #[arg(long)]
         auto_compact_cold: bool,
         #[arg(long)]
+        compact_only: bool,
+        #[arg(long)]
+        include_soft_locked: bool,
+        #[arg(long)]
         skip_context_audit: bool,
+        #[arg(long, value_delimiter = ',')]
+        ids: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        categories: Vec<String>,
+        #[arg(long)]
+        agent_summary: bool,
     },
     Clean {
         #[arg(long, value_delimiter = ',')]
@@ -132,12 +156,18 @@ enum Cmd {
         skip_magpie: bool,
         #[arg(long)]
         full_ledger_sync: bool,
+        #[arg(long)]
+        json_only: bool,
+        #[arg(long)]
+        quiet: bool,
     },
     Context {
         #[arg(long)]
         force_refresh: bool,
         #[arg(long)]
         agent_summary: bool,
+        #[arg(long)]
+        json_only: bool,
     },
     SyncDevmem {
         #[arg(long)]
@@ -148,6 +178,10 @@ enum Cmd {
         wake_gpu: bool,
         #[arg(long, default_value_t = 40)]
         max_insert: u32,
+        #[arg(long)]
+        json_only: bool,
+        #[arg(long)]
+        quiet: bool,
     },
     NetVerify {
         #[arg(long)]
@@ -187,21 +221,37 @@ enum ReportCmd {
         #[arg(long, default_value_t = 48)]
         hours: i64,
         #[arg(long)]
+        include_live: bool,
+        #[arg(long)]
         agent_summary: bool,
+        #[arg(long)]
+        json_only: bool,
     },
     Gc {
         #[arg(long)]
         sync_history: bool,
         #[arg(long)]
         agent_summary: bool,
+        #[arg(long)]
+        json_only: bool,
     },
     Logs {
         #[arg(long, default_value_t = 24)]
         hours: i64,
+        #[arg(long, value_delimiter = ',')]
+        level: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        component: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        domain: Vec<String>,
         #[arg(long)]
         op_id: Option<String>,
         #[arg(long)]
+        no_external: bool,
+        #[arg(long)]
         agent_summary: bool,
+        #[arg(long)]
+        json_only: bool,
     },
 }
 
@@ -290,6 +340,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             no_wsl,
             quiet,
             agent_summary,
+            json_only,
             include_context,
         } => {
             let res = run_audit(&AuditOpts {
@@ -301,7 +352,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 agent_summary,
                 include_context,
             })?;
-            if agent_summary || !quiet {
+            if json_only {
+                println!("{}", serde_json::to_string(&res.report)?);
+            } else if agent_summary || !quiet {
                 println!("{}", res.agent_summary_json);
             }
             Ok(res.exit_code)
@@ -313,6 +366,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             force_memcache_report,
             force_log_distill,
             skip_wsl,
+            wsl_only,
+            inference_only,
+            immediate_if_idle,
+            agent_summary,
         } => {
             let rep = run_runtime_governor(&GovernorOpts {
                 main_dir,
@@ -322,38 +379,60 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 force_memcache_report,
                 force_log_distill,
                 skip_wsl,
+                wsl_only,
+                inference_only,
+                immediate_if_idle,
             })?;
-            println!("{}", serde_json::to_string_pretty(&rep)?);
+            if agent_summary {
+                println!("{}", serde_json::to_string(&rep)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
             Ok(0)
         }
         Cmd::Autogc {
             approve,
+            all_safe,
+            auto_safe_tier1,
             dry_run,
             include_dormant_scan,
             force_cargo_sweep,
             auto_compact_cold,
+            compact_only,
+            include_soft_locked,
             skip_context_audit,
+            ids,
+            categories,
+            agent_summary,
         } => {
+            let eff_approve = approve || all_safe || auto_safe_tier1;
             let rep = run_auto_gc(&AutoGcOpts {
                 main_dir,
                 out_dir_override: cli.out_dir.as_deref(),
-                approve,
+                approve: eff_approve,
                 dry_run,
                 include_dormant_scan,
                 force_cargo_sweep,
                 auto_compact_cold,
                 skip_context_audit,
+                ids,
+                categories,
+                compact_only,
+                include_soft_locked,
             })?;
-            println!(
-                "{}",
-                serde_json::to_string(&json!({
-                    "mode": rep.mode,
-                    "watermark": rep.watermark,
-                    "drives": rep.drives,
-                    "summary": rep.summary,
-                    "executedCount": rep.executed.len(),
-                }))?
-            );
+            let compact = json!({
+                "mode": rep.mode,
+                "watermark": rep.watermark,
+                "drives": rep.drives,
+                "summary": rep.summary,
+                "executedCount": rep.executed.len(),
+                "executed": rep.executed,
+            });
+            if agent_summary {
+                println!("{}", serde_json::to_string(&compact)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
             Ok(0)
         }
         Cmd::Clean {
@@ -382,10 +461,62 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
         Cmd::Report { kind } => match kind {
             ReportCmd::Memcache {
                 hours,
+                include_live,
                 agent_summary,
+                json_only,
             } => {
-                let built = build_maint_mem_cache_report(&out_dir, main_dir, hours, None)?;
-                if agent_summary {
+                let live_val = if include_live {
+                    let pol = Policy::load_from_main_dir(main_dir)?;
+                    let samp = maint_win32::memory_pdh::PdhSampler::open_system_monitor(false).ok();
+                    let t0 = samp.as_ref().and_then(|s| s.collect().ok());
+                    if t0.is_some() {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    let os_m = maint_win32::memory_pdh::query_os_memory_quick()?;
+                    let t1 = samp.as_ref().and_then(|s| s.collect().ok());
+                    let d = match (&t0, &t1) {
+                        (Some(a), Some(b)) => maint_win32::memory_pdh::compute_mem_cache_delta(
+                            a,
+                            b,
+                            os_m.available_gb,
+                            os_m.commit_pct,
+                            &pol.runtime_monitoring,
+                        ),
+                        _ => maint_win32::memory_pdh::compute_mem_cache_delta(
+                            &Default::default(),
+                            &Default::default(),
+                            os_m.available_gb,
+                            os_m.commit_pct,
+                            &pol.runtime_monitoring,
+                        ),
+                    };
+                    Some(json!({
+                        "ts": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        "reason": "live",
+                        "usedGb": os_m.used_gb,
+                        "freeGb": os_m.available_gb,
+                        "freeZeroGb": d.free_zero_gb,
+                        "standbyGb": d.standby_gb,
+                        "standbySqueezed": d.standby_squeezed,
+                        "compMb": 0.0,
+                        "commitPct": os_m.commit_pct,
+                        "pagesInSec": d.pages_input_per_sec,
+                        "repurposedSec": d.repurposed_per_sec,
+                        "copyActive": d.copy_read_active,
+                        "copyHitPct": d.copy_read_hit_pct,
+                        "copyHitDeltaPct": d.copy_read_hit_delta_pct,
+                        "copyOpsSec": d.copy_read_ops_per_sec,
+                        "softHitPct": d.soft_fault_hit_pct,
+                        "regime": d.cache_regime,
+                    }))
+                } else {
+                    None
+                };
+                let built =
+                    build_maint_mem_cache_report(&out_dir, main_dir, hours, live_val.as_ref())?;
+                if json_only {
+                    println!("{}", fs::read_to_string(&built.json_path)?);
+                } else if agent_summary {
                     println!("{}", format_mem_cache_agent_summary(&built, &out_dir));
                 } else {
                     println!("{}", fs::read_to_string(&built.md_path)?);
@@ -395,12 +526,15 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             ReportCmd::Gc {
                 sync_history,
                 agent_summary,
+                json_only,
             } => {
                 if sync_history {
                     let _ = sync_maint_gc_history(&out_dir, main_dir, false)?;
                 }
                 let built = build_maint_gc_trend_report(&out_dir, main_dir, sync_history)?;
-                if agent_summary {
+                if json_only {
+                    println!("{}", fs::read_to_string(&built.json_path)?);
+                } else if agent_summary {
                     println!("{}", format_gc_agent_summary(&built));
                 } else {
                     println!("{}", fs::read_to_string(&built.md_path)?);
@@ -409,20 +543,30 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             }
             ReportCmd::Logs {
                 hours,
+                level,
+                component,
+                domain,
                 op_id,
+                no_external,
                 agent_summary,
+                json_only,
             } => {
                 let an = get_maint_log_analytics(
                     Some(&out_dir),
                     main_dir,
                     &LogFilterOpts {
                         hours,
+                        levels: level,
+                        components: component,
+                        domains: domain,
                         op_id: op_id.clone().unwrap_or_default(),
-                        ..Default::default()
+                        include_external: !no_external,
                     },
                 )?;
                 let op = op_id.as_deref().unwrap_or("");
-                if agent_summary {
+                if json_only {
+                    println!("{}", serde_json::to_string(&an)?);
+                } else if agent_summary {
                     println!("{}", format_logs_agent_summary(&an, op));
                 } else {
                     println!("{}", format_logs_markdown(&an, op));
@@ -434,6 +578,8 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             mode,
             skip_magpie,
             full_ledger_sync,
+            json_only,
+            quiet,
         } => {
             let policy = Policy::load_from_main_dir(main_dir)?;
             let res = run_unified_pipeline(&UnifiedPipelineOpts {
@@ -445,17 +591,31 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 magpie_csv_file: None,
                 full_ledger_sync,
             })?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            if !quiet {
+                if json_only {
+                    println!("{}", serde_json::to_string(&res)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
             Ok(0)
         }
         Cmd::Context {
             force_refresh,
             agent_summary,
+            json_only,
         } => {
             let policy = Policy::load_from_main_dir(main_dir)?;
             let built =
                 invoke_context_audit(&home, &out_dir, main_dir, &policy, force_refresh, "cli")?;
-            if agent_summary {
+            if json_only {
+                let jp = out_dir.join(r"analytics\context\context-audit-latest.json");
+                if jp.is_file() {
+                    println!("{}", fs::read_to_string(&jp)?);
+                } else {
+                    println!("{}", built.agent_summary_json);
+                }
+            } else if agent_summary {
                 println!("{}", built.agent_summary_json);
             } else {
                 println!("{}", built.md_text);
@@ -467,6 +627,8 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             all_repos,
             wake_gpu,
             max_insert,
+            json_only,
+            quiet,
         } => {
             let py = Path::new(r"R:\dev-memory\.venv\Scripts\python.exe");
             let local_script = main_dir.join(r"lib\devmem_bridge.py");
@@ -476,7 +638,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 Path::new(r"R:\dev-memory\scripts\devmem_bridge.py")
             };
             if !py.is_file() || !script.is_file() {
-                println!("{{\"ok\":false,\"reason\":\"dev-memory bridge missing\"}}");
+                if !quiet {
+                    println!("{{\"ok\":false,\"reason\":\"dev-memory bridge missing\"}}");
+                }
                 return Ok(1);
             }
             let pol_p = main_dir.join(r"config\policy.json");
@@ -498,11 +662,29 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 cmd.arg("--wake-gpu");
             }
             let out = cmd.output()?;
-            let _ = write_atomic_utf8(
-                &out_dir.join(r"logs\devmem-sync-last.log"),
-                &String::from_utf8_lossy(&out.stdout),
-            );
-            println!("{}", String::from_utf8_lossy(&out.stdout));
+            let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let stderr_s = String::from_utf8_lossy(&out.stderr);
+            let combined = if stderr_s.trim().is_empty() {
+                stdout_s.to_string()
+            } else {
+                format!("{stdout_s}\n[stderr]\n{stderr_s}")
+            };
+            let _ = write_atomic_utf8(&out_dir.join(r"logs\devmem-sync-last.log"), &combined);
+            if !quiet {
+                if json_only {
+                    let rep_p = out_dir.join(r"analytics\sessions\devmem-sync-latest.json");
+                    if out.status.success() && rep_p.is_file() {
+                        println!("{}", fs::read_to_string(&rep_p)?);
+                    } else if !stdout_s.trim().is_empty() {
+                        println!("{}", stdout_s.trim());
+                    }
+                } else if !stdout_s.trim().is_empty() {
+                    println!("{}", stdout_s.trim());
+                }
+            }
+            if !out.status.success() && !stderr_s.trim().is_empty() {
+                eprintln!("{}", stderr_s.trim());
+            }
             Ok(if out.status.success() { 0 } else { 1 })
         }
         Cmd::NetVerify { setup_dir } => {
@@ -565,14 +747,18 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 Ok(rc)
             }
             DohCmd::Nudge { quiet, setup_dir } => {
+                let admin = is_current_process_admin();
                 let signaled = NamedEvent::signal_existing(r"Global\MaintSysDohWake");
-                if !signaled {
+                let mut fallback_ran = false;
+                if !signaled && admin {
                     let sdir = default_setup_dir(setup_dir);
                     let arch = sdir.join("archive");
-                    let _ = ensure_doh_tick(&sdir, &arch, quiet, false);
+                    fallback_ran = ensure_doh_tick(&sdir, &arch, quiet, false).is_ok();
                 }
                 if !quiet {
-                    println!("{{\"nudged\":{signaled}}}");
+                    println!(
+                        "{{\"nudged\":{signaled},\"admin\":{admin},\"fallbackApplied\":{fallback_ran}}}"
+                    );
                 }
                 Ok(0)
             }
@@ -678,11 +864,54 @@ mod tests {
             "--agent-summary",
         ]);
         assert!(p1.is_ok());
-        let p1_lower = Cli::try_parse_from(["maint", "audit", "--scope", "full", "--quiet"]);
+        let p1_lower = Cli::try_parse_from([
+            "maint",
+            "audit",
+            "--scope",
+            "full",
+            "--quiet",
+            "--json-only",
+        ]);
         assert!(p1_lower.is_ok());
         let p2 = Cli::try_parse_from(["maint", "doh", "nudge", "--quiet"]);
         assert!(p2.is_ok());
         let p3 = Cli::try_parse_from(["maint", "uac-worker", "--plan", "plan.json"]);
         assert!(p3.is_ok());
+        let p4 = Cli::try_parse_from([
+            "maint",
+            "report",
+            "logs",
+            "--hours",
+            "12",
+            "--level",
+            "WARN,ERROR",
+            "--domain",
+            "MEM",
+            "--no-external",
+            "--agent-summary",
+        ]);
+        assert!(p4.is_ok());
+        let p5 = Cli::try_parse_from([
+            "maint",
+            "governor",
+            "--once",
+            "--wsl-only",
+            "--immediate-if-idle",
+            "--agent-summary",
+        ]);
+        assert!(p5.is_ok());
+        let p6 = Cli::try_parse_from([
+            "maint",
+            "autogc",
+            "--all-safe",
+            "--ids",
+            "GC-1,GC-2",
+            "--categories",
+            "CargoSweep",
+            "--compact-only",
+            "--include-soft-locked",
+            "--agent-summary",
+        ]);
+        assert!(p6.is_ok());
     }
 }

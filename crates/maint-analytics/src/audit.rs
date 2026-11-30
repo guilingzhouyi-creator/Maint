@@ -27,6 +27,7 @@ use maint_win32::sys_info::{
     query_pagefile_usage, query_sysmain_state,
 };
 use maint_win32::wmi_storage::{query_physical_disks_health, query_video_controllers};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -115,7 +116,78 @@ pub struct DocsVerifyReport {
     pub checks: Vec<DocCheckItem>,
 }
 
-/// Pure doc checker matching `setup\tools\verify-docs.ps1` (retired ports, BOM, URIs, density).
+fn doc_line_budget(rel_unix: &str) -> Option<usize> {
+    match rel_unix {
+        "AGENTS.md" => Some(60),
+        "README.md" => Some(90),
+        "docs/01-ports.md" => Some(100),
+        "docs/02-architecture.md" | "docs/03-operations.md" | "docs/05-studio-takeover.md" => {
+            Some(140)
+        }
+        "docs/04-troubleshooting.md" => Some(220),
+        "docs/06-verification.md" => Some(120),
+        "docs/07-roadmap.md" => Some(110),
+        "docs/08-history.md" => Some(0),
+        "docs/09-environment.md" => Some(80),
+        "docs/10-terminal-adaptation.md" => Some(130),
+        "docs/11-linux-parity.md"
+        | "docs/12-anti-detect-cascade.md"
+        | "docs/13-naming-logs-and-time.md" => Some(150),
+        _ => None,
+    }
+}
+
+fn check_prose_density(text: &str) -> (f64, f64, usize) {
+    let mut in_fence = false;
+    let (mut total_non_empty, mut code_lines, mut table_lines, mut prose_lines) = (0usize, 0, 0, 0);
+    let mut max_prose = 0usize;
+    for raw_line in text.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        total_non_empty += 1;
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            code_lines += 1;
+            continue;
+        }
+        if in_fence {
+            code_lines += 1;
+            continue;
+        }
+        if t.starts_with('|') {
+            table_lines += 1;
+            continue;
+        }
+        if t.starts_with('#')
+            || t.starts_with('>')
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("---")
+        {
+            continue;
+        }
+        let ordered_list = t
+            .split_once(". ")
+            .is_some_and(|(pre, _)| !pre.is_empty() && pre.chars().all(|c| c.is_ascii_digit()));
+        if ordered_list {
+            continue;
+        }
+        prose_lines += 1;
+        max_prose = max_prose.max(t.chars().count());
+    }
+    if total_non_empty == 0 {
+        return (0.0, 1.0, 0);
+    }
+    (
+        prose_lines as f64 / total_non_empty as f64,
+        (table_lines + code_lines) as f64 / total_non_empty as f64,
+        max_prose,
+    )
+}
+
+/// Complete doc checker matching `setup\tools\verify-docs.ps1` across encoding, budgets, dates, density, placeholders, links, and history anchors.
 pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result<DocsVerifyReport> {
     let ports_path = setup_dir.join("ports.json");
     let retired_ports: Vec<u16> = if ports_path.is_file() {
@@ -126,25 +198,52 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         Vec::new()
     };
 
-    let mut targets: Vec<PathBuf> = Vec::new();
-    for root in [Some(setup_dir), main_dir].into_iter().flatten() {
-        let agents_md = root.join("AGENTS.md");
-        if agents_md.is_file() {
-            targets.push(agents_md);
+    let date_rx = Regex::new(r"最后验证[^\n\r]*20\d{2}-\d{2}-\d{2}").ok();
+    let placeholder_rx = Regex::new(r"\b(?:TODO|TBD|FIXME|XXX)\b|待补|占位").ok();
+    let md_link_rx = Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").ok();
+    let hist_ref_rx = Regex::new(r"§(H\d+)\b").ok();
+    let hist_row_rx = Regex::new(r"^\|\s*(H\d+)\s*\|").ok();
+
+    let mut hist_defined: HashSet<String> = HashSet::new();
+    let hist_path = setup_dir.join("docs").join("08-history.md");
+    if let Ok(hraw) = fs::read_to_string(&hist_path) {
+        if let Some(ref rx) = hist_row_rx {
+            for line in hraw.lines() {
+                if let Some(cap) = rx.captures(line.trim()) {
+                    hist_defined.insert(cap[1].to_owned());
+                }
+            }
         }
-        let docs_dir = root.join("docs");
+    }
+
+    let mut targets: Vec<(bool, PathBuf, PathBuf, String)> = Vec::new();
+    for (idx, root) in [Some(setup_dir), main_dir].into_iter().enumerate() {
+        let Some(root_dir) = root else { continue };
+        let is_setup = idx == 0;
+        for name in ["AGENTS.md", "README.md"] {
+            let p = root_dir.join(name);
+            if p.is_file() {
+                targets.push((is_setup, root_dir.to_path_buf(), p, name.to_owned()));
+            }
+        }
+        let docs_dir = root_dir.join("docs");
         if docs_dir.is_dir() {
             for ent in WalkDir::new(&docs_dir).max_depth(2).into_iter().flatten() {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
-                    targets.push(p.to_path_buf());
+                    let rel = p
+                        .strip_prefix(root_dir)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    targets.push((is_setup, root_dir.to_path_buf(), p.to_path_buf(), rel));
                 }
             }
         }
     }
 
     let mut checks = Vec::new();
-    for p in &targets {
+    for (is_setup, root_dir, p, rel_unix) in &targets {
         let rel = p.display().to_string();
         let Ok(bytes) = fs::read(p) else {
             checks.push(DocCheckItem {
@@ -156,12 +255,18 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
             continue;
         };
         let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let utf8_res = std::str::from_utf8(&bytes);
+        let has_stray_feff = utf8_res.as_ref().is_ok_and(|s| s.contains('\u{FEFF}'));
         checks.push(DocCheckItem {
             file: rel.clone(),
             check: "utf8_no_bom".to_owned(),
-            ok: !has_bom && std::str::from_utf8(&bytes).is_ok(),
+            ok: !has_bom && utf8_res.is_ok() && !has_stray_feff,
             detail: if has_bom {
                 "has UTF-8 BOM".to_owned()
+            } else if has_stray_feff {
+                "contains stray U+FEFF".to_owned()
+            } else if utf8_res.is_err() {
+                "invalid UTF-8".to_owned()
             } else {
                 "clean UTF-8".to_owned()
             },
@@ -179,17 +284,15 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
             },
         });
         for rp in &retired_ports {
+            if *is_setup && rel_unix == "docs/08-history.md" {
+                continue;
+            }
             let needle_colon = format!(":{rp}");
-            let mut active_hit = false;
-            for line in text.lines() {
-                if line.contains(&needle_colon)
+            let active_hit = text.lines().any(|line| {
+                line.contains(&needle_colon)
                     && !line.contains("退役")
                     && !line.to_ascii_lowercase().contains("retired")
-                {
-                    active_hit = true;
-                    break;
-                }
-            }
+            });
             if active_hit {
                 checks.push(DocCheckItem {
                     file: rel.clone(),
@@ -199,12 +302,148 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                 });
             }
         }
+
+        // Check placeholders outside code fences
+        let mut placeholder_hits: Vec<String> = Vec::new();
+        if let Some(ref rx) = placeholder_rx {
+            let mut in_fence = false;
+            for (li, raw_line) in text.lines().enumerate() {
+                if raw_line.trim_start().starts_with("```") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if !in_fence {
+                    if let Some(m) = rx.find(raw_line) {
+                        placeholder_hits.push(format!("L{}:{}", li + 1, m.as_str()));
+                    }
+                }
+            }
+        }
+        checks.push(DocCheckItem {
+            file: rel.clone(),
+            check: "no_placeholders".to_owned(),
+            ok: placeholder_hits.is_empty(),
+            detail: if placeholder_hits.is_empty() {
+                "ok".to_owned()
+            } else {
+                format!("found placeholders: {}", placeholder_hits.join(", "))
+            },
+        });
+
+        // Validate relative markdown links outside code fences
+        let mut missing_links: Vec<String> = Vec::new();
+        if let Some(ref rx) = md_link_rx {
+            let doc_parent = p.parent().unwrap_or(root_dir);
+            let mut in_fence = false;
+            for raw_line in text.lines() {
+                if raw_line.trim_start().starts_with("```") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence {
+                    continue;
+                }
+                for cap in rx.captures_iter(raw_line) {
+                    let target = cap[1].trim();
+                    if target.is_empty()
+                        || target.starts_with('#')
+                        || target.starts_with("http://")
+                        || target.starts_with("https://")
+                        || target.starts_with("mailto:")
+                        || target.contains('<')
+                        || target.contains('*')
+                    {
+                        continue;
+                    }
+                    let path_part = target.split('#').next().unwrap_or("").trim();
+                    if path_part.is_empty() {
+                        continue;
+                    }
+                    let resolved_rel = doc_parent.join(path_part);
+                    let resolved_root = root_dir.join(path_part);
+                    if !resolved_rel.exists() && !resolved_root.exists() {
+                        missing_links.push(target.to_owned());
+                    }
+                }
+            }
+        }
+        checks.push(DocCheckItem {
+            file: rel.clone(),
+            check: "relative_links".to_owned(),
+            ok: missing_links.is_empty(),
+            detail: if missing_links.is_empty() {
+                "ok".to_owned()
+            } else {
+                format!("missing target(s): {}", missing_links.join(", "))
+            },
+        });
+
+        if *is_setup {
+            if let Some(budget) = doc_line_budget(rel_unix) {
+                if budget > 0 {
+                    let lc = text.lines().count();
+                    checks.push(DocCheckItem {
+                        file: rel.clone(),
+                        check: "line_budget".to_owned(),
+                        ok: lc <= budget,
+                        detail: format!("{lc}/{budget} lines"),
+                    });
+                }
+            }
+            if let Some(ref rx) = date_rx {
+                let has_date = rx.is_match(&text);
+                checks.push(DocCheckItem {
+                    file: rel.clone(),
+                    check: "last_verified_date".to_owned(),
+                    ok: has_date,
+                    detail: if has_date {
+                        "has 最后验证 YYYY-MM-DD".to_owned()
+                    } else {
+                        "missing 最后验证 YYYY-MM-DD stamp".to_owned()
+                    },
+                });
+            }
+            if rel_unix.starts_with("docs/") && rel_unix != "docs/08-history.md" {
+                let (prose_r, struct_r, max_prose) = check_prose_density(&text);
+                let dens_ok = prose_r <= 0.35 && max_prose <= 220 && struct_r >= 0.25;
+                checks.push(DocCheckItem {
+                    file: rel.clone(),
+                    check: "prose_density".to_owned(),
+                    ok: dens_ok,
+                    detail: format!(
+                        "prose={:.1}% (<=35%), table+code={:.1}% (>=25%), maxProse={} (<=220)",
+                        prose_r * 100.0,
+                        struct_r * 100.0,
+                        max_prose
+                    ),
+                });
+            }
+            if !hist_defined.is_empty() {
+                if let Some(ref rx) = hist_ref_rx {
+                    let mut missing_h: Vec<String> = Vec::new();
+                    for cap in rx.captures_iter(&text) {
+                        let hid = &cap[1];
+                        if !hist_defined.contains(hid) && !missing_h.iter().any(|x| x == hid) {
+                            missing_h.push(hid.to_owned());
+                        }
+                    }
+                    if !missing_h.is_empty() {
+                        checks.push(DocCheckItem {
+                            file: rel.clone(),
+                            check: "history_anchors".to_owned(),
+                            ok: false,
+                            detail: format!("unknown §H anchor(s): {}", missing_h.join(", ")),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     let passed = checks.iter().filter(|c| c.ok).count();
     let failed = checks.len().saturating_sub(passed);
     Ok(DocsVerifyReport {
-        schema: 1,
+        schema: 2,
         checked_files: targets.len(),
         passed_count: passed,
         failed_count: failed,
@@ -1456,16 +1695,59 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         );
     }
 
+    let dur_s = round_n(sw.elapsed().as_secs_f64(), 1);
+    let compact_anomalies: Vec<String> = constraints
+        .iter()
+        .filter(|c| !c.pass)
+        .take(6)
+        .map(|c| {
+            let d = if c.detail.chars().count() > 110 {
+                let mut s: String = c.detail.chars().take(107).collect();
+                s.push_str("...");
+                s
+            } else {
+                c.detail.clone()
+            };
+            format!("[{}|{}|{}] {d}", c.sev, c.tier, c.id)
+        })
+        .collect();
+    let con_pass_str = format!("{pass_cnt}/{tot_cnt}");
     let summary_json = serde_json::to_string(&json!({
+        "v": "3.3",
+        "ts": now_iso,
+        "scope": opts.scope.as_str(),
+        "durS": dur_s,
         "verdict": verdict,
         "exitCode": exit_code,
-        "scope": opts.scope.as_str(),
-        "constraints": format!("{pass_cnt}/{tot_cnt}"),
+        "conPass": con_pass_str,
+        "constraints": con_pass_str,
+        "anomalies": compact_anomalies,
         "cFreeGb": c_free,
         "rFreeGb": r_free,
         "memUsedGb": os_mem.used_gb,
         "commitPct": os_mem.commit_pct,
         "cacheRegime": mc_delta.cache_regime,
+        "baseline": {
+            "m1FreeGb": c_free,
+            "rFreeGb": r_free,
+            "m6": {
+                "usedGb": os_mem.used_gb,
+                "commitPct": os_mem.commit_pct,
+                "standbyGb": mc_delta.standby_gb,
+                "cacheRegime": mc_delta.cache_regime,
+            },
+            "m7": { "loadPct": load_pct, "clkMhz": cur_mhz },
+            "m8": { "gpuTempC": nv.as_ref().map(|n| n.temp_c) },
+            "m9": { "maxLatMs": max_lat },
+        },
+        "reports": {
+            "json": rep_json_path.display().to_string(),
+            "md": rep_md_path.display().to_string(),
+            "history": hist_path.display().to_string(),
+            "trend": rep_dir.join("runtime-trend.jsonl").display().to_string(),
+            "gcTrendJson": rep_dir.join("gc-trend-latest.json").display().to_string(),
+            "gcTrendMd": rep_dir.join("gc-trend-latest.md").display().to_string(),
+        },
         "reportJson": rep_json_path.display().to_string(),
         "reportMd": rep_md_path.display().to_string(),
     }))?;
@@ -1547,12 +1829,63 @@ mod tests {
             let _ = write_atomic_utf8(&dir.path().join("ports.json"), &ports_json.to_string());
             let _ = write_atomic_utf8(
                 &dir.path().join("AGENTS.md"),
-                "# Bad\nListening on 127.0.0.1:34011 and file:///C:/bad\n",
+                "# Bad\n> 最后验证：2026-11-30\nListening on 127.0.0.1:34011 and file:///C:/bad TODO [broken](docs/missing.md) §H999\n",
+            );
+            let docs_dir = dir.path().join("docs");
+            let _ = std::fs::create_dir_all(&docs_dir);
+            let _ = write_atomic_utf8(
+                &docs_dir.join("08-history.md"),
+                "# History\n> 最后验证：2026-11-30\n| H1 | x | y | z |\n",
             );
             let res = verify_docs_contract(dir.path(), None);
             assert!(res.is_ok());
             if let Ok(rep) = res {
-                assert!(rep.failed_count >= 2);
+                let failed_names: Vec<&str> = rep
+                    .checks
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .map(|c| c.check.as_str())
+                    .collect();
+                for req in [
+                    "no_file_uri",
+                    "retired_port_34011",
+                    "no_placeholders",
+                    "relative_links",
+                    "history_anchors",
+                ] {
+                    assert!(
+                        failed_names.contains(&req),
+                        "expected {req} failure, got {failed_names:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn docs_verify_passes_clean_minimal_setup_docs() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let _ = write_atomic_utf8(&dir.path().join("ports.json"), r#"{"schema":3}"#);
+            let _ = write_atomic_utf8(
+                &dir.path().join("AGENTS.md"),
+                "# Agents\n> 最后验证：2026-11-30\n- See [History](docs/08-history.md) §H1\n",
+            );
+            let docs_dir = dir.path().join("docs");
+            let _ = std::fs::create_dir_all(&docs_dir);
+            let _ = write_atomic_utf8(
+                &docs_dir.join("01-ports.md"),
+                "# Ports\n> 最后验证：2026-11-30\n| k | v |\n|---|---|\n| up | 8329 |\n",
+            );
+            let _ = write_atomic_utf8(
+                &docs_dir.join("08-history.md"),
+                "# History\n> 最后验证：2026-11-30\n| # | a | b | c |\n|---|---|---|---|\n| H1 | x | y | z |\n",
+            );
+            let res = verify_docs_contract(dir.path(), None);
+            assert!(res.is_ok());
+            if let Ok(rep) = res {
+                assert_eq!(rep.failed_count, 0, "unexpected failures: {:?}", rep.checks);
             }
         }
     }

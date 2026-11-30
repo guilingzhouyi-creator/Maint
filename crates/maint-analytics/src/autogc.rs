@@ -35,6 +35,10 @@ pub struct AutoGcOpts<'a> {
     pub force_cargo_sweep: bool,
     pub auto_compact_cold: bool,
     pub skip_context_audit: bool,
+    pub ids: Vec<String>,
+    pub categories: Vec<String>,
+    pub compact_only: bool,
+    pub include_soft_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -997,10 +1001,22 @@ fn run_auto_gc_inner(
 
     let allow_exec = !opts.dry_run && (opts.approve || policy.autogc.auto_safe_tier1);
     for cand in &mut candidates {
+        let id_match =
+            opts.ids.is_empty() || opts.ids.iter().any(|i| i.eq_ignore_ascii_case(&cand.id));
+        let cat_match = opts.categories.is_empty()
+            || opts
+                .categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&cand.category));
+        let soft_ok = !cand.soft_locked || opts.include_soft_locked;
         let can_run = allow_exec
+            && !opts.compact_only
+            && id_match
+            && cat_match
             && !cand.locked
+            && soft_ok
             && cand.reclaimable_bytes > 0
-            && (cand.safe_auto || opts.approve);
+            && (cand.safe_auto || opts.approve || !opts.ids.is_empty());
         if !can_run {
             continue;
         }
@@ -1401,6 +1417,10 @@ mod tests {
                     force_cargo_sweep: false,
                     auto_compact_cold: false,
                     skip_context_audit: true,
+                    ids: Vec::new(),
+                    categories: Vec::new(),
+                    compact_only: false,
+                    include_soft_locked: false,
                 });
                 assert!(res.is_ok());
                 if let Ok(rep) = res {
