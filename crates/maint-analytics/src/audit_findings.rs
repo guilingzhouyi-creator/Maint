@@ -1,0 +1,618 @@
+use maint_core::config::{expand_env_vars, Policy};
+use maint_win32::filesystem_ntfs::{get_dir_stats_fast, is_file_locked};
+use maint_win32::memory_pdh::{round_n, WinProcessInfo};
+use rayon::prelude::*;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditFinding {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub gb: f64,
+    pub mb: f64,
+    pub approval: String,
+    pub elevate: bool,
+    pub cleanable: bool,
+    #[serde(rename = "runningLock")]
+    pub running_lock: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FindingsSummary {
+    pub totals: Value,
+    pub findings: Vec<AuditFinding>,
+}
+
+fn dir_finding_bytes(p: &Path, use_phys: bool) -> u64 {
+    if !p.exists() {
+        return 0;
+    }
+    let st = get_dir_stats_fast(p, use_phys);
+    if use_phys && st.physical_bytes > 0 {
+        st.physical_bytes
+    } else {
+        st.logical_bytes
+    }
+}
+
+struct FindingInput<'a> {
+    id: &'a str,
+    name: &'a str,
+    path: &'a Path,
+    bytes: u64,
+    approval: &'a str,
+    elevate: bool,
+    cleanable: bool,
+    running_lock: bool,
+    note: &'a str,
+}
+
+fn make_finding(f: FindingInput<'_>) -> AuditFinding {
+    AuditFinding {
+        id: f.id.to_owned(),
+        name: f.name.to_owned(),
+        path: f.path.display().to_string(),
+        bytes: f.bytes,
+        gb: round_n(f.bytes as f64 / 1_073_741_824.0, 2),
+        mb: round_n(f.bytes as f64 / 1_048_576.0, 1),
+        approval: f.approval.to_owned(),
+        elevate: f.elevate,
+        cleanable: f.cleanable,
+        running_lock: f.running_lock,
+        note: f.note.to_owned(),
+    }
+}
+
+fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
+    let mut tot = 0u64;
+    let mut old_cnt = 0usize;
+    let mut old_b = 0u64;
+    let cut = chrono::Utc::now() - chrono::Duration::days(days.max(1));
+    if let Ok(rd) = fs::read_dir(temp_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let b = if p.is_file() {
+                ent.metadata().map(|m| m.len()).unwrap_or(0)
+            } else if p.is_dir() {
+                get_dir_stats_fast(&p, false).logical_bytes
+            } else {
+                0
+            };
+            tot = tot.saturating_add(b);
+            if nm.starts_with("proc-macro-srv") && p.is_dir() {
+                continue;
+            }
+            let mt = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .unwrap_or_else(chrono::Utc::now);
+            if mt < cut {
+                old_cnt += 1;
+                old_b = old_b.saturating_add(b);
+            }
+        }
+    }
+    (tot, old_cnt, old_b)
+}
+
+fn scan_blind_spot_dirs(
+    home: &Path,
+    localapp: &str,
+    appdata: &str,
+    known_skip: &HashSet<&str>,
+) -> Vec<AuditFinding> {
+    let min_bytes: u64 = 250 * 1024 * 1024;
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    for (base, prefix) in [
+        (home.to_path_buf(), "用户根目录: "),
+        (PathBuf::from(localapp), "LocalAppData大目录: "),
+        (PathBuf::from(appdata), "Roaming大目录: "),
+        (home.join(".config"), "~/.config大目录: "),
+    ] {
+        if let Ok(rd) = fs::read_dir(&base) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                let low = nm.to_ascii_lowercase();
+                if base == home && !nm.starts_with('.') && low != "scoop" {
+                    continue;
+                }
+                if known_skip.contains(low.as_str()) {
+                    continue;
+                }
+                targets.push((format!("{prefix}{nm}"), p));
+            }
+        }
+    }
+    let mut list: Vec<AuditFinding> = targets
+        .into_par_iter()
+        .filter_map(|(title, p)| {
+            let b = get_dir_stats_fast(&p, false).logical_bytes;
+            if b < min_bytes {
+                return None;
+            }
+            Some(make_finding(FindingInput {
+                id: "F",
+                name: &title,
+                path: &p,
+                bytes: b,
+                approval: "只报告",
+                elevate: false,
+                cleanable: false,
+                running_lock: false,
+                note: "CLI/工具/运行态盲区观测（>=250MB）",
+            }))
+        })
+        .collect();
+    list.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    list.truncate(20);
+    list
+}
+
+/// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` and `totals`.
+#[allow(clippy::too_many_lines)]
+pub fn scan_audit_findings(
+    policy: &Policy,
+    procs: &[WinProcessInfo],
+    full_scan: bool,
+) -> FindingsSummary {
+    let home_str = std::env::var("USERPROFILE").unwrap_or_default();
+    let home = PathBuf::from(&home_str);
+    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let dev_root_str = expand_env_vars(&policy.dev_drive_root);
+    let dev_root = if dev_root_str.trim().is_empty() {
+        PathBuf::from("R:\\")
+    } else {
+        PathBuf::from(&dev_root_str)
+    };
+    let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+    let is_running = |names: &[&str]| names.iter().any(|n| running.contains(n));
+
+    let temp_dir = std::env::temp_dir();
+    let (temp_tot, old_cnt, old_b) =
+        scan_aged_temp_snapshot(&temp_dir, i64::from(policy.thresholds.a1_days.max(7)));
+
+    let temp_old_label = format!(
+        "Temp >{}天 ({old_cnt} 项)",
+        policy.thresholds.a1_days.max(7)
+    );
+    let mut items: Vec<AuditFinding> = vec![
+        make_finding(FindingInput {
+            id: "A1",
+            name: "Temp 全量快照",
+            path: &temp_dir,
+            bytes: temp_tot,
+            approval: "按R1",
+            elevate: false,
+            cleanable: false,
+            running_lock: false,
+            note: "默认只清 >7 天且排除构建/AI会话目录",
+        }),
+        make_finding(FindingInput {
+            id: "A1",
+            name: &temp_old_label,
+            path: &temp_dir,
+            bytes: old_b,
+            approval: "否",
+            elevate: false,
+            cleanable: old_b > 0,
+            running_lock: false,
+            note: "",
+        }),
+    ];
+
+    struct ProbeSpec<'a> {
+        id: &'a str,
+        name: &'a str,
+        path: PathBuf,
+        approval: &'a str,
+        elevate: bool,
+        cleanable: bool,
+        locked: bool,
+        note: &'a str,
+        use_phys: bool,
+    }
+    let sp = |id: &'static str,
+              name: &'static str,
+              path: PathBuf,
+              approval: &'static str,
+              elevate: bool,
+              cleanable: bool,
+              locked: bool,
+              note: &'static str,
+              use_phys: bool| ProbeSpec {
+        id,
+        name,
+        path,
+        approval,
+        elevate,
+        cleanable,
+        locked,
+        note,
+        use_phys,
+    };
+    let probe_specs: Vec<ProbeSpec<'static>> = vec![
+        sp(
+            "A1",
+            "系统 Windows\\Temp",
+            PathBuf::from(r"C:\Windows\Temp"),
+            "否",
+            true,
+            false,
+            false,
+            "",
+            false,
+        ),
+        sp(
+            "A2",
+            "NVIDIA DXCache",
+            PathBuf::from(&localapp).join(r"NVIDIA\DXCache"),
+            "按R1",
+            false,
+            false,
+            false,
+            "<5GB 按需可再生清理",
+            false,
+        ),
+        sp(
+            "A2",
+            "NVIDIA ComputeCache",
+            PathBuf::from(&appdata).join(r"NVIDIA\ComputeCache"),
+            "按R1",
+            false,
+            false,
+            false,
+            "<5GB 按需可再生清理",
+            false,
+        ),
+        sp(
+            "A3",
+            "VS Code workspaceStorage 全量",
+            PathBuf::from(&appdata).join(r"Code\User\workspaceStorage"),
+            "按R1",
+            false,
+            false,
+            false,
+            "只报告活跃数据",
+            false,
+        ),
+        sp(
+            "A3",
+            "VS Code User\\History (本地编辑历史)",
+            PathBuf::from(&appdata).join(r"Code\User\History"),
+            "按R1",
+            false,
+            false,
+            false,
+            "只报不默认删",
+            false,
+        ),
+        sp(
+            "A3",
+            "VS Code CachedExtensionVSIXs",
+            PathBuf::from(&appdata).join(r"Code\CachedExtensionVSIXs"),
+            "否",
+            false,
+            true,
+            false,
+            "",
+            false,
+        ),
+        sp(
+            "A4",
+            "~/.cache/magpie",
+            home.join(r".cache\magpie"),
+            "按R1",
+            false,
+            false,
+            false,
+            "",
+            false,
+        ),
+        sp(
+            "A4",
+            "npm-cache",
+            dev_root.join("npm-cache"),
+            "按R1",
+            false,
+            false,
+            false,
+            "[R盘DevDrive]",
+            true,
+        ),
+        sp(
+            "A4",
+            "uv cache",
+            dev_root.join("uv-cache"),
+            "按R1",
+            false,
+            false,
+            false,
+            "[R盘DevDrive] <2GB 暂缓，>2GB 可 prune",
+            true,
+        ),
+        sp(
+            "A4",
+            "cargo registry bin",
+            home.join(r".cargo\registry\cache"),
+            "按R1",
+            false,
+            false,
+            false,
+            "",
+            false,
+        ),
+        sp(
+            "A8",
+            "WinGet Packages(受控只报)",
+            PathBuf::from(&localapp).join(r"Microsoft\WinGet\Packages"),
+            "只报告",
+            false,
+            false,
+            false,
+            "便携软件本体，严禁通配删除",
+            false,
+        ),
+        sp(
+            "A8",
+            "Windows Update 缓存",
+            PathBuf::from(r"C:\Windows\SoftwareDistribution\Download"),
+            "按R1",
+            true,
+            false,
+            false,
+            "",
+            false,
+        ),
+        sp(
+            "A12",
+            "Explorer 缩略图/图标缓存",
+            PathBuf::from(&localapp).join(r"Microsoft\Windows\Explorer"),
+            "按R1",
+            false,
+            false,
+            false,
+            "Explorer 占用，可按需重建",
+            false,
+        ),
+        sp(
+            "A13",
+            "pnpm store",
+            dev_root.join("pnpm-store"),
+            "按R1",
+            false,
+            false,
+            false,
+            "[R盘DevDrive] pnpm store prune 仅删未引用包",
+            true,
+        ),
+        sp(
+            "A13",
+            "浏览器/CEF缓存: Edge",
+            PathBuf::from(&localapp).join(r"Microsoft\Edge\User Data"),
+            "按R1",
+            false,
+            false,
+            is_running(&["msedge", "msedge.exe"]),
+            "进程运行中，跳过",
+            false,
+        ),
+        sp(
+            "A13",
+            "Electron缓存: Code",
+            PathBuf::from(&appdata).join("Code"),
+            "按R1",
+            false,
+            false,
+            is_running(&["code", "code.exe"]),
+            "应用运行中，跳过",
+            false,
+        ),
+        sp(
+            "A13",
+            "Electron缓存: Antigravity",
+            PathBuf::from(&appdata).join("Antigravity"),
+            "按R1",
+            false,
+            false,
+            is_running(&["antigravity", "antigravity.exe"]),
+            "应用运行中，跳过",
+            false,
+        ),
+        sp(
+            "B2",
+            "sccache 编译缓存",
+            dev_root.join("sccache"),
+            "只报告",
+            false,
+            false,
+            false,
+            "[R盘DevDrive] 跨工作区共享缓存",
+            true,
+        ),
+        sp(
+            "B4",
+            "工具缓存: .codex\\cache",
+            home.join(r".codex\cache"),
+            "按R1",
+            false,
+            false,
+            false,
+            "",
+            false,
+        ),
+    ];
+
+    let probed: Vec<AuditFinding> = probe_specs
+        .into_par_iter()
+        .filter_map(|s| {
+            let b = dir_finding_bytes(&s.path, s.use_phys);
+            if b < 1_048_576 && s.id != "A8" && s.id != "A1" {
+                return None;
+            }
+            Some(make_finding(FindingInput {
+                id: s.id,
+                name: s.name,
+                path: &s.path,
+                bytes: b,
+                approval: s.approval,
+                elevate: s.elevate,
+                cleanable: s.cleanable && b > 0,
+                running_lock: s.locked,
+                note: s.note,
+            }))
+        })
+        .collect();
+    items.extend(probed);
+
+    // Cargo buckets B2 on R:\cargo-build\*\*
+    let cb = dev_root.join("cargo-build");
+    if cb.is_dir() {
+        let mut buckets: Vec<PathBuf> = Vec::new();
+        if let Ok(l1) = fs::read_dir(&cb) {
+            for e1 in l1.flatten() {
+                if e1.path().is_dir() {
+                    if let Ok(l2) = fs::read_dir(e1.path()) {
+                        for e2 in l2.flatten() {
+                            if e2.path().is_dir() {
+                                buckets.push(e2.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let b2_items: Vec<AuditFinding> = buckets
+            .into_par_iter()
+            .filter_map(|bkt| {
+                let b = dir_finding_bytes(&bkt, true);
+                if b < 512 * 1024 * 1024 {
+                    return None;
+                }
+                let rel = bkt
+                    .strip_prefix(&cb)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_default();
+                let locked = is_file_locked(&bkt.join(".cargo-lock"));
+                let title = format!("全局 Cargo build-dir ({rel})");
+                Some(make_finding(FindingInput {
+                    id: "B2",
+                    name: &title,
+                    path: &bkt,
+                    bytes: b,
+                    approval: "按R1",
+                    elevate: false,
+                    cleanable: false,
+                    running_lock: locked,
+                    note: "[R盘DevDrive] 可用 cargo sweep 或 AutoGc 裁剪",
+                }))
+            })
+            .collect();
+        items.extend(b2_items);
+    }
+
+    // M5 opencode.db notice
+    let ocdb = home.join(r".local\share\opencode\opencode.db");
+    if ocdb.is_file() {
+        let b = ocdb.metadata().map(|m| m.len()).unwrap_or(0);
+        items.push(make_finding(FindingInput {
+            id: "A5",
+            name: "Win opencode.db",
+            path: &ocdb,
+            bytes: b,
+            approval: "只报告",
+            elevate: false,
+            cleanable: false,
+            running_lock: false,
+            note: "受保护聊天记录",
+        }));
+    }
+
+    if full_scan {
+        let known_skip: HashSet<&str> = [
+            "temp",
+            "windows",
+            "microsoft",
+            "packages",
+            "programs",
+            "nvidia",
+            "nvidia corporation",
+            "d3dscache",
+            "crashdumps",
+            "antigravityproxypair",
+            "pc-maintenance",
+            "wsl",
+            "code",
+            "antigravity",
+            ".cargo",
+            ".rustup",
+            ".gemini",
+            ".codex",
+            ".claude",
+            ".config",
+        ]
+        .into_iter()
+        .collect();
+        items.extend(scan_blind_spot_dirs(
+            &home,
+            &localapp,
+            &appdata,
+            &known_skip,
+        ));
+    }
+
+    // Deduplicate path keys on non-split items and summarize totals
+    let mut cleanable_b = 0u64;
+    let mut r1_c_b = 0u64;
+    let mut r1_r_b = 0u64;
+    let mut appr_b = 0u64;
+    let mut seen_paths: HashMap<String, usize> = HashMap::new();
+    let _ = WalkDir::new(&home).max_depth(0);
+
+    for f in &items {
+        if f.cleanable && !f.running_lock {
+            cleanable_b = cleanable_b.saturating_add(f.bytes);
+        } else if f.approval == "按R1" {
+            let p_low = f.path.to_ascii_lowercase();
+            let cnt = seen_paths.entry(p_low.clone()).or_insert(0);
+            *cnt += 1;
+            if *cnt == 1 {
+                if p_low.starts_with("r:\\") {
+                    r1_r_b = r1_r_b.saturating_add(f.bytes);
+                } else {
+                    r1_c_b = r1_c_b.saturating_add(f.bytes);
+                }
+            }
+            if f.gb >= policy.thresholds.r1_approval_gb.max(2.0) {
+                appr_b = appr_b.saturating_add(f.bytes);
+            }
+        }
+    }
+
+    let totals = json!({
+        "cleanableGb": round_n(cleanable_b as f64 / 1_073_741_824.0, 2),
+        "r1Gb": round_n(r1_c_b as f64 / 1_073_741_824.0, 2),
+        "r1DevDriveGb": round_n(r1_r_b as f64 / 1_073_741_824.0, 2),
+        "approvalGb": round_n(appr_b as f64 / 1_073_741_824.0, 2),
+        "totalFindingsCount": items.len(),
+    });
+    FindingsSummary {
+        totals,
+        findings: items,
+    }
+}

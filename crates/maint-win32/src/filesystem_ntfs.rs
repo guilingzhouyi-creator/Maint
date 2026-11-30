@@ -1,0 +1,415 @@
+use maint_core::config::Policy;
+use maint_core::error::{MaintError, Result};
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, FILETIME, INVALID_HANDLE_VALUE, MAX_PATH,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetLogicalDriveStringsW, GetVolumeInformationW, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING,
+    WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_EXTERNAL_BACKING, WOF_EXTERNAL_INFO};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+const DRIVE_FIXED_U32: u32 = 3;
+const WOF_COMPRESSION_LZX: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WofFileCompressionInfoV1 {
+    algorithm: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WofBackingQueryOut {
+    wof: WOF_EXTERNAL_INFO,
+    file: WofFileCompressionInfoV1,
+}
+
+#[inline]
+fn to_win32_search_pattern(dir: &Path) -> Vec<u16> {
+    let raw = dir.to_string_lossy().replace('/', "\\");
+    let trimmed = if raw.len() > 3 {
+        raw.trim_end_matches('\\')
+    } else {
+        &raw
+    };
+    let pat = if trimmed.starts_with(r"\\?\") {
+        format!(r"{trimmed}\*")
+    } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        format!(r"\\?\{trimmed}\*")
+    } else {
+        format!(r"{trimmed}\*")
+    };
+    let mut v: Vec<u16> = pat.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+#[inline]
+pub fn to_extended_wide(p: &Path) -> Vec<u16> {
+    let raw = p.to_string_lossy().replace('/', "\\");
+    let full = if raw.starts_with(r"\\?\") {
+        raw
+    } else if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
+        format!(r"\\?\{raw}")
+    } else {
+        raw
+    };
+    let mut v: Vec<u16> = full.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+#[inline]
+fn ft_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirStats {
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub max_write_ft: u64,
+    pub file_count: u64,
+}
+
+/// Fast iterative Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` tree traversal.
+/// Skips reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid symlink/junction loops.
+#[must_use]
+pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
+    let mut stats = DirStats::default();
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() {
+            return stats;
+        }
+        if meta.is_file() {
+            stats.logical_bytes = meta.len();
+            stats.physical_bytes = if compute_physical {
+                get_physical_file_size(root).unwrap_or(meta.len())
+            } else {
+                meta.len()
+            };
+            stats.file_count = 1;
+            return stats;
+        }
+        if !meta.is_dir() {
+            return stats;
+        }
+    } else {
+        return stats;
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    let mut fd = WIN32_FIND_DATAW::default();
+    while let Some(cur) = stack.pop() {
+        let pat = to_win32_search_pattern(&cur);
+        // SAFETY: `pat` NUL-terminated UTF-16; `fd` stack struct. Handle closed on drop/loop exit.
+        let h = unsafe {
+            FindFirstFileExW(
+                pat.as_ptr(),
+                FindExInfoBasic,
+                (&mut fd as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            continue;
+        }
+        loop {
+            let name_len = fd
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(MAX_PATH as usize);
+            let nm_slice = &fd.cFileName[..name_len];
+            // Skip `.` (0x2e) and `..` without String alloc when short.
+            let is_dot = (name_len == 1 && nm_slice[0] == 0x2e)
+                || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
+            if !is_dot && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                let nm = String::from_utf16_lossy(nm_slice);
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    stack.push(cur.join(nm));
+                } else {
+                    let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
+                    let ft = ft_to_u64(fd.ftLastWriteTime);
+                    stats.logical_bytes = stats.logical_bytes.saturating_add(sz);
+                    if ft > stats.max_write_ft {
+                        stats.max_write_ft = ft;
+                    }
+                    stats.file_count += 1;
+                    if compute_physical {
+                        let fpath = cur.join(nm);
+                        stats.physical_bytes = stats
+                            .physical_bytes
+                            .saturating_add(get_physical_file_size(&fpath).unwrap_or(sz));
+                    }
+                }
+            }
+            // SAFETY: continues enumeration on valid `FindFirstFileExW` handle.
+            if unsafe { FindNextFileW(h, &mut fd) } == 0 {
+                break;
+            }
+        }
+        // SAFETY: `h` valid non-null handle returned by `FindFirstFileExW`.
+        unsafe {
+            let _ = FindClose(h);
+        }
+    }
+    if !compute_physical {
+        stats.physical_bytes = stats.logical_bytes;
+    }
+    stats
+}
+
+/// Query compressed on-disk NTFS size via `GetCompressedFileSizeW`.
+#[must_use]
+pub fn get_physical_file_size(path: &Path) -> Option<u64> {
+    let w = to_extended_wide(path);
+    let mut high = 0u32;
+    // SAFETY: `w` is NUL-terminated UTF-16 path; `high` receives upper 32 bits.
+    let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
+    if low == u32::MAX {
+        // SAFETY: immediate error check disambiguates 0xFFFFFFFF size vs INVALID_FILE_SIZE error.
+        if unsafe { GetLastError() } != 0 {
+            return None;
+        }
+    }
+    Some(((high as u64) << 32) | (low as u64))
+}
+
+/// Detect whether file uses NTFS compression or WOF (`LZX` / compact.exe `/exe:*`) backing.
+#[must_use]
+pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
+    let w = to_extended_wide(path);
+    // SAFETY: opens file metadata handle with zero data-lock share conflict.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return false;
+    }
+    let mut out = WofBackingQueryOut {
+        wof: WOF_EXTERNAL_INFO {
+            Version: 1,
+            Provider: 0,
+        },
+        file: WofFileCompressionInfoV1::default(),
+    };
+    let mut bytes_ret = 0u32;
+    // SAFETY: `h` valid handle; output buffer sized cleanly for `WofBackingQueryOut`.
+    let wof_ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_GET_EXTERNAL_BACKING,
+            std::ptr::null(),
+            0,
+            (&mut out as *mut WofBackingQueryOut).cast(),
+            std::mem::size_of::<WofBackingQueryOut>() as u32,
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    // SAFETY: always close handle acquired from `CreateFileW`.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if wof_ok && bytes_ret >= 16 && out.file.algorithm <= WOF_COMPRESSION_LZX + 3 {
+        return true;
+    }
+    std::fs::metadata(path)
+        .map(|m| {
+            use std::os::windows::fs::MetadataExt;
+            (m.file_attributes() & FILE_ATTRIBUTE_COMPRESSED) != 0
+        })
+        .unwrap_or(false)
+}
+
+/// Check if an arbitrary file is currently exclusively locked by another running process.
+#[must_use]
+pub fn is_file_locked(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_err()
+}
+
+/// Safe bounded removal matching `Remove-TreeFast`, strictly guarded by `Policy::ensure_unprotected`.
+pub fn remove_tree_safe(policy: &Policy, target: &Path, contents_only: bool) -> Result<u32> {
+    policy.ensure_unprotected(target)?;
+    if !target.exists() {
+        return Ok(0);
+    }
+    let mut skipped = 0u32;
+    if target.is_file() {
+        if std::fs::remove_file(target).is_err() {
+            skipped += 1;
+        }
+        return Ok(skipped);
+    }
+    if contents_only {
+        let entries = std::fs::read_dir(target).map_err(|source| MaintError::IoPath {
+            path: target.to_path_buf(),
+            source,
+        })?;
+        for ent in entries {
+            let Ok(de) = ent else {
+                skipped += 1;
+                continue;
+            };
+            let p = de.path();
+            if policy.is_protected_path(&p) {
+                skipped += 1;
+                continue;
+            }
+            let is_dir = de.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let is_link = de.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+            if is_link {
+                continue;
+            }
+            if is_dir {
+                if std::fs::remove_dir_all(&p).is_err() {
+                    skipped += 1;
+                }
+            } else if std::fs::remove_file(&p).is_err() {
+                skipped += 1;
+            }
+        }
+        return Ok(skipped);
+    }
+    if std::fs::remove_dir_all(target).is_err() {
+        skipped += 1;
+    }
+    Ok(skipped)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeSpaceInfo {
+    pub drive: String,
+    pub fs: String,
+    pub size_gb: f64,
+    pub free_gb: f64,
+    pub free_pct: f64,
+    pub used_pct: f64,
+}
+
+/// Enumerate all fixed local NTFS/ReFS volumes cleanly via Win32 `GetLogicalDriveStringsW`.
+#[must_use]
+pub fn query_fixed_volumes() -> Vec<VolumeSpaceInfo> {
+    let mut buf = [0u16; 256];
+    // SAFETY: `buf` fits all DOS drive letters cleanly (`A:\..Z:\` <= 104 chars).
+    let n = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
+    if n == 0 || n > buf.len() {
+        return Vec::new();
+    }
+    let mut vols = Vec::new();
+    let mut idx = 0usize;
+    while idx < n {
+        let start = idx;
+        while idx < n && buf[idx] != 0 {
+            idx += 1;
+        }
+        if idx == start {
+            break;
+        }
+        let drive_wide = &buf[start..=idx];
+        idx += 1;
+        // SAFETY: `drive_wide` is NUL-terminated root path (e.g. `C:\`).
+        if unsafe { GetDriveTypeW(drive_wide.as_ptr()) } != DRIVE_FIXED_U32 {
+            continue;
+        }
+        let (mut avail_b, mut tot_b, mut free_b) = (0u64, 0u64, 0u64);
+        // SAFETY: valid root path and three output `u64` pointers.
+        if unsafe {
+            GetDiskFreeSpaceExW(drive_wide.as_ptr(), &mut avail_b, &mut tot_b, &mut free_b)
+        } == 0
+        {
+            continue;
+        }
+        let mut fs_buf = [0u16; 64];
+        // SAFETY: fetches filesystem name (`NTFS`/`ReFS`) cleanly into fixed stack buffer.
+        let fs_ok = unsafe {
+            GetVolumeInformationW(
+                drive_wide.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            ) != 0
+        };
+        let fs_name = if fs_ok {
+            let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            String::from_utf16_lossy(&fs_buf[..end])
+        } else {
+            String::new()
+        };
+        let drive_s = String::from_utf16_lossy(&drive_wide[..drive_wide.len().saturating_sub(2)]);
+        let size_gb = (tot_b as f64 / 1073741824.0 * 10.0).round() / 10.0;
+        let free_gb = (avail_b as f64 / 1073741824.0 * 100.0).round() / 100.0;
+        let free_pct = if tot_b > 0 {
+            ((avail_b as f64 / tot_b as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        vols.push(VolumeSpaceInfo {
+            drive: drive_s,
+            fs: fs_name,
+            size_gb,
+            free_gb,
+            free_pct,
+            used_pct: ((100.0 - free_pct) * 10.0).round() / 10.0,
+        });
+    }
+    vols
+}
+
+/// Convenience helper returning free space in GiB for one drive root like `C:\` or `R:\`.
+#[must_use]
+pub fn query_drive_free_gb(root: &str) -> Option<f64> {
+    let mut v: Vec<u16> = root.encode_utf16().collect();
+    if !root.ends_with('\\') {
+        v.push(b'\\' as u16);
+    }
+    v.push(0);
+    let (mut avail, mut tot, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `v` NUL-terminated root path; three valid stack u64 outputs.
+    if unsafe { GetDiskFreeSpaceExW(v.as_ptr(), &mut avail, &mut tot, &mut free) } != 0 {
+        Some((avail as f64 / 1073741824.0 * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+/// Normalize path list returned from `PathBuf` without panicking.
+#[must_use]
+pub fn join_nonempty_children(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect()
+}

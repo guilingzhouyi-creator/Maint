@@ -1,0 +1,24 @@
+[package]
+name = "maint-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "maint"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+maint-core.workspace = true
+maint-win32.workspace = true
+maint-analytics.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+winreg.workspace = true
