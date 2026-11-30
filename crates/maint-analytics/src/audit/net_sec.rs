@@ -1,0 +1,329 @@
+use maint_core::config::{
+    expand_env_vars, DnsDohConfig, DnsHealthState, ElevationRegistry, Policy, PortsConfig,
+};
+use maint_core::error::Result;
+use maint_core::math::round_n;
+use maint_win32::doh::verify_ports_contract;
+use maint_win32::filesystem_ntfs::get_physical_file_size;
+use maint_win32::memory_pdh::WinProcessInfo;
+use maint_win32::network_win::{query_active_adapters, query_service_state, query_tcp_table, WinServiceState};
+use maint_win32::os_env::decode_win_cli_bytes;
+use maint_win32::sync::NamedMutex;
+use maint_win32::sys_info::query_defender_telemetry;
+use maint_win32::win_tasks::query_all_tasks;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use walkdir::WalkDir;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
+
+pub(super) fn find_largest_wsl_vhdx(localapp: &str) -> Option<(PathBuf, f64, f64)> {
+    let mut best: Option<(PathBuf, u64, u64)> = None;
+    let wsl_root = Path::new(localapp).join("wsl");
+    if wsl_root.is_dir() {
+        for ent in WalkDir::new(&wsl_root).max_depth(3).into_iter().flatten() {
+            if ent.file_type().is_file()
+                && ent
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("ext4.vhdx")
+            {
+                let p = ent.path().to_path_buf();
+                let log_b = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                let phy_b = get_physical_file_size(&p).unwrap_or(log_b);
+                if best.as_ref().is_none_or(|b| log_b > b.1) {
+                    best = Some((p, log_b, phy_b));
+                }
+            }
+        }
+    }
+    best.map(|(p, l, ph)| {
+        (
+            p,
+            round_n(l as f64 / 1_073_741_824.0, 2),
+            round_n(ph as f64 / 1_073_741_824.0, 2),
+        )
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WslAuditSnapshot {
+    pub used_gb: f64,
+    pub dev_gb: f64,
+    pub oc_mb: Option<f64>,
+    pub oc_events: Option<u64>,
+}
+
+/// Parse pipe- and newline-delimited metrics emitted by `wsl_audit.sh` (plus legacy M3/M4 keys).
+#[must_use]
+pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
+    let mut used_gb: Option<f64> = None;
+    let mut dev_gb = 0.0_f64;
+    let mut oc_mb: Option<f64> = None;
+    let mut oc_events: Option<u64> = None;
+
+    for raw_line in out_s.lines() {
+        for field in raw_line.split('|') {
+            let trimmed = field.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let val_clean = v.trim().trim_end_matches(['G', 'g', 'B', 'b']);
+                match k.trim() {
+                    "WSL_USED_GB" | "M3_USED_GB" => {
+                        if let Ok(parsed) = val_clean.parse::<f64>() {
+                            used_gb = Some(round_n(parsed, 2));
+                        }
+                    }
+                    "DEV_BYTES" => {
+                        if let Ok(bytes) = v.trim().parse::<f64>() {
+                            dev_gb = round_n(bytes / 1_073_741_824.0, 2);
+                        }
+                    }
+                    "M4_DEV_GB" => {
+                        if let Ok(parsed) = val_clean.parse::<f64>() {
+                            dev_gb = round_n(parsed, 2);
+                        }
+                    }
+                    "WSL_OC_BYTES" => {
+                        if let Ok(bytes) = v.trim().parse::<f64>() {
+                            oc_mb = Some(round_n(bytes / 1_048_576.0, 1));
+                        }
+                    }
+                    "WSL_OC_EVENT" => {
+                        if let Ok(cnt) = v.trim().parse::<i64>() {
+                            oc_events = u64::try_from(cnt).ok();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    used_gb.map(|u| WslAuditSnapshot {
+        used_gb: u,
+        dev_gb,
+        oc_mb,
+        oc_events,
+    })
+}
+
+pub(super) fn run_wsl_audit_script(distro: &str) -> Option<WslAuditSnapshot> {
+    let mut child = Command::new("wsl.exe")
+        .args(["-d", distro, "--", "sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(WSL_AUDIT_SH.as_bytes());
+    }
+    let mut raw_buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut raw_buf);
+    }
+    let _ = child.wait();
+    let out_s = decode_win_cli_bytes(&raw_buf);
+    parse_wsl_audit_output(&out_s)
+}
+
+pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -> Result<Value> {
+    let proxy_dir = policy.resolved_proxy_setup_dir();
+    let ports_path = proxy_dir.join("ports.json");
+    if !policy.network_profile.enabled || !ports_path.is_file() {
+        return Ok(json!({
+            "skipped": true,
+            "reason": if !policy.network_profile.enabled {
+                "network_profile.enabled=false"
+            } else {
+                "ports.json not present"
+            }
+        }));
+    }
+    let ports_rep = verify_ports_contract(&proxy_dir).ok();
+    let sup_mtx = policy.network_profile.supervisor_mutex.trim();
+    let mtx_alive = if sup_mtx.is_empty() {
+        false
+    } else {
+        NamedMutex::is_existing(sup_mtx)
+    };
+    let wd_state = query_service_state("WinDivert");
+    let windivert_running = matches!(wd_state, WinServiceState::Running);
+    let pb_proc = procs.iter().any(|p| {
+        policy
+            .network_profile
+            .bridge_process_names
+            .iter()
+            .any(|b| p.name_lower.contains(&b.to_ascii_lowercase()))
+            || p.name_lower.contains("proxybridge")
+    });
+    let clash_proc = procs.iter().any(|p| {
+        policy
+            .network_profile
+            .upstream_process_names
+            .iter()
+            .any(|u| p.name_lower.contains(&u.to_ascii_lowercase()))
+            || p.name_lower.contains("clash")
+    });
+
+    let (tcp_rows, tcp_stats) = query_tcp_table();
+    let mut wildcard_ports: Vec<u16> = Vec::new();
+    let loopback_only_ports: HashSet<u16> =
+        if let Ok(pc) = PortsConfig::load(&ports_path) {
+            pc.roles
+                .values()
+                .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
+                .map(|r| r.port)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+    for r in &tcp_rows {
+        if r.state == 2
+            && (r.local_addr == "0.0.0.0" || r.local_addr == "::")
+            && loopback_only_ports.contains(&r.local_port)
+            && !wildcard_ports.contains(&r.local_port)
+        {
+            wildcard_ports.push(r.local_port);
+        }
+    }
+
+    let doh_cfg_p = proxy_dir.join(r"archive\dns-doh-config.json");
+    let doh_health_p = proxy_dir.join(r"archive\dns-health.json");
+    let doh_cfg = DnsDohConfig::load(&doh_cfg_p).ok();
+    let doh_health = fs::read_to_string(&doh_health_p).ok().and_then(|s| {
+        serde_json::from_str::<DnsHealthState>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok()
+    });
+    let adapters = query_active_adapters();
+    let primary_dns: Vec<String> = adapters
+        .first()
+        .map(|a| a.dns_servers.clone())
+        .unwrap_or_default();
+
+    Ok(json!({
+        "supervisorMutexAlive": mtx_alive,
+        "proxyBridgeRunning": pb_proc,
+        "winDivertState": format!("{wd_state:?}"),
+        "winDivertRunning": windivert_running,
+        "clashOnline": clash_proc,
+        "wildcardViolations": wildcard_ports,
+        "tcpSockets": { "total": tcp_stats.total, "listen": tcp_stats.listen, "established": tcp_stats.established },
+        "verifyPorts": ports_rep,
+        "dohConfigured": doh_cfg.is_some(),
+        "dohFailures": doh_health.as_ref().map(|h| h.failures).unwrap_or(0),
+        "primaryIpv4Dns": primary_dns,
+    }))
+}
+
+/// Extract normalized non-Microsoft scheduled task URIs configured with `<RunLevel>HighestAvailable</RunLevel>`.
+#[must_use]
+pub fn parse_schtasks_xml_highest(xml: &str) -> Vec<String> {
+    let mut highest = Vec::new();
+    for block in xml.split("</Task>") {
+        let trimmed = block.trim();
+        if !trimmed.contains("<Task") {
+            continue;
+        }
+        let is_highest = trimmed.contains("<RunLevel>HighestAvailable</RunLevel>");
+        if !is_highest {
+            continue;
+        }
+        if let Some(start) = trimmed.find("<URI>") {
+            let rest = &trimmed[start + 5..];
+            if let Some(end) = rest.find("</URI>") {
+                let uri = rest[..end].trim();
+                let uri_lower = uri.to_ascii_lowercase();
+                if uri.is_empty() || uri_lower.starts_with(r"\microsoft\") {
+                    continue;
+                }
+                highest.push(uri.trim_start_matches('\\').to_owned());
+            }
+        }
+    }
+    highest
+}
+
+pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value {
+    let def = query_defender_telemetry();
+    let reg_path = policy.resolve_cfg_path(
+        &policy.elevation_registry_path,
+        main_dir,
+        r"config\elevation-registry.json",
+    );
+    let mut unreg_tasks: Vec<String> = Vec::new();
+    let mut admin_scripts_total = 0usize;
+    let mut admin_scripts_bad: Vec<String> = Vec::new();
+
+    if let Ok(reg) = ElevationRegistry::load(&reg_path) {
+        let reg_highest = reg.registered_highest_names_lower();
+        let reg_all = reg.registered_task_names_lower();
+        if let Ok(tasks) = query_all_tasks() {
+            for t in tasks {
+                if !t.highest_run_level {
+                    continue;
+                }
+                let uri = t.uri;
+                let norm = uri.to_ascii_lowercase();
+                if norm.starts_with(r"\microsoft\") {
+                    continue;
+                }
+                let leaf = norm.rsplit('\\').next().unwrap_or(&norm).to_owned();
+                let registered = reg_highest.contains(&norm)
+                    || reg_highest.contains(&leaf)
+                    || reg_all.contains(&norm)
+                    || reg_all.contains(&leaf);
+                if !registered && !unreg_tasks.iter().any(|x| x.eq_ignore_ascii_case(&uri)) {
+                    unreg_tasks.push(uri);
+                }
+            }
+        }
+        admin_scripts_total = reg.admin_scripts.len();
+        for raw_sp in &reg.admin_scripts {
+            let expanded = expand_env_vars(raw_sp);
+            let sp = Path::new(&expanded);
+            if !sp.is_file() {
+                admin_scripts_bad.push(format!("{raw_sp}(missing)"));
+                continue;
+            }
+            match fs::read_to_string(sp) {
+                Ok(txt) => {
+                    let has_guard = txt.contains("IsInRole")
+                        || txt.contains("WindowsBuiltInRole")
+                        || txt.contains("#Requires -RunAsAdministrator");
+                    if !has_guard {
+                        admin_scripts_bad.push(format!("{raw_sp}(missing IsInRole guard)"));
+                    }
+                }
+                Err(_) => admin_scripts_bad.push(format!("{raw_sp}(unreadable)")),
+            }
+        }
+    }
+
+    let temp_uac_leftovers: usize = fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.starts_with("maint_uac_") || n.starts_with("maint-uac-") || n.starts_with("elev-worker-")
+        })
+        .count();
+
+    json!({
+        "defenderRtpEnabled": def.rtp_enabled,
+        "devDriveProtection": def.dev_drive_protection,
+        "scanAvgCpuFactor": def.scan_avg_cpu_factor,
+        "exclusionPathsCount": def.exclusion_paths_count,
+        "tempUacLeftovers": temp_uac_leftovers,
+        "unregisteredHighestTasks": unreg_tasks,
+        "adminScriptsCount": admin_scripts_total,
+        "adminScriptsBad": admin_scripts_bad,
+    })
+}

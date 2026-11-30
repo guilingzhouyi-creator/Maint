@@ -1,0 +1,165 @@
+pub mod docs;
+pub mod evaluator;
+pub mod net_sec;
+pub mod report;
+pub mod rules;
+pub mod runner;
+pub mod triage;
+
+pub use docs::{verify_docs_contract, DocCheckItem, DocsVerifyReport};
+pub use evaluator::classify_constraints;
+pub use net_sec::{parse_schtasks_xml_highest, parse_wsl_audit_output, WslAuditSnapshot};
+pub use rules::{ConstraintRegistry, ConstraintSpec, CONSTRAINT_SPECS};
+pub use runner::{run_audit, AuditConstraintRow, AuditOpts, AuditRunResult, AuditScope};
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        classify_constraints, parse_schtasks_xml_highest, parse_wsl_audit_output,
+        verify_docs_contract, AuditConstraintRow,
+    };
+    use maint_core::sync::write_atomic_utf8;
+    use serde_json::json;
+
+    #[test]
+    fn con_constraint_verdict_classification_respects_severity() {
+        let pass_only = vec![AuditConstraintRow {
+            id: "CON-DISK-01".to_owned(),
+            pass: true,
+            sev: "S0_INFO".to_owned(),
+            tier: "T2".to_owned(),
+            detail: "ok".to_owned(),
+        }];
+        assert_eq!(classify_constraints(&pass_only), ("HEALTHY", 0));
+
+        let med = vec![AuditConstraintRow {
+            id: "CON-MEM-01".to_owned(),
+            pass: false,
+            sev: "S2_MEDIUM".to_owned(),
+            tier: "T3".to_owned(),
+            detail: "warn".to_owned(),
+        }];
+        assert_eq!(classify_constraints(&med), ("ATTENTION", 10));
+
+        let crit = vec![AuditConstraintRow {
+            id: "CON-PORT-04".to_owned(),
+            pass: false,
+            sev: "S4_CRITICAL".to_owned(),
+            tier: "T3".to_owned(),
+            detail: "crit".to_owned(),
+        }];
+        assert_eq!(classify_constraints(&crit), ("BLOCKED", 10));
+    }
+
+    #[test]
+    fn docs_verify_flags_retired_port_and_file_uri_regressions() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let ports_json = json!({
+                "schema": 3,
+                "retired": [{ "port": 34011, "was": "old proxy" }]
+            });
+            let _ = write_atomic_utf8(&dir.path().join("ports.json"), &ports_json.to_string());
+            let _ = write_atomic_utf8(
+                &dir.path().join("AGENTS.md"),
+                "# Bad\n> 最后验证：2026-11-30\nListening on 127.0.0.1:34011 and file:///C:/bad TODO [broken](docs/missing.md) §H999\n",
+            );
+            let docs_dir = dir.path().join("docs");
+            let _ = std::fs::create_dir_all(&docs_dir);
+            let _ = write_atomic_utf8(
+                &docs_dir.join("08-history.md"),
+                "# History\n> 最后验证：2026-11-30\n| H1 | x | y | z |\n",
+            );
+            let res = verify_docs_contract(dir.path(), None);
+            assert!(res.is_ok());
+            if let Ok(rep) = res {
+                let failed_names: Vec<&str> = rep
+                    .checks
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .map(|c| c.check.as_str())
+                    .collect();
+                for req in [
+                    "no_file_uri",
+                    "retired_port_34011",
+                    "no_placeholders",
+                    "relative_links",
+                    "history_anchors",
+                ] {
+                    assert!(
+                        failed_names.contains(&req),
+                        "expected {req} failure, got {failed_names:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn docs_verify_passes_clean_minimal_setup_docs() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let _ = write_atomic_utf8(&dir.path().join("ports.json"), r#"{"schema":3}"#);
+            let _ = write_atomic_utf8(
+                &dir.path().join("AGENTS.md"),
+                "# Agents\n> 最后验证：2026-11-30\n- See [History](docs/08-history.md) §H1\n",
+            );
+            let docs_dir = dir.path().join("docs");
+            let _ = std::fs::create_dir_all(&docs_dir);
+            let _ = write_atomic_utf8(
+                &docs_dir.join("01-ports.md"),
+                "# Ports\n> 最后验证：2026-11-30\n| k | v |\n|---|---|\n| up | 8329 |\n",
+            );
+            let _ = write_atomic_utf8(
+                &docs_dir.join("08-history.md"),
+                "# History\n> 最后验证：2026-11-30\n| # | a | b | c |\n|---|---|---|---|\n| H1 | x | y | z |\n",
+            );
+            let res = verify_docs_contract(dir.path(), None);
+            assert!(res.is_ok());
+            if let Ok(rep) = res {
+                assert_eq!(rep.failed_count, 0, "unexpected failures: {:?}", rep.checks);
+            }
+        }
+    }
+
+    #[test]
+    fn wsl_audit_output_parser_handles_pipe_delimited_and_legacy_keys() {
+        let sample = "\
+SECTION=M3\n\
+WSL_USED_GB=12G|WSL_SIZE_GB=1007G|WSL_AVAIL_GB=944G|WSL_USE_PCT=2%\n\
+SECTION=M4\n\
+DEV_BYTES=536870912\n\
+SECTION=M5\n\
+WSL_OC_BYTES=10485760|WSL_OC_EVENT=42\n";
+        let snap = parse_wsl_audit_output(sample);
+        assert!(snap.is_some());
+        if let Some(s) = snap {
+            assert_eq!(s.used_gb, 12.0);
+            assert_eq!(s.dev_gb, 0.5);
+            assert_eq!(s.oc_mb, Some(10.0));
+            assert_eq!(s.oc_events, Some(42));
+        }
+
+        let legacy = "M3_USED_GB=8.5\nM4_DEV_GB=1.25\n";
+        let snap_leg = parse_wsl_audit_output(legacy);
+        assert!(snap_leg.is_some());
+        if let Some(s) = snap_leg {
+            assert_eq!(s.used_gb, 8.5);
+            assert_eq!(s.dev_gb, 1.25);
+        }
+    }
+
+    #[test]
+    fn schtasks_xml_highest_filters_microsoft_and_lua_tasks() {
+        let xml = r#"
+<Tasks>
+<Task><RegistrationInfo><URI>\Microsoft\Windows\Defrag</URI></RegistrationInfo><Principals><Principal><RunLevel>HighestAvailable</RunLevel></Principal></Principals></Task>
+<Task><RegistrationInfo><URI>\UserLuaTask</URI></RegistrationInfo><Principals><Principal><RunLevel>LeastPrivilege</RunLevel></Principal></Principals></Task>
+<Task><RegistrationInfo><URI>\ProxyBridge-Supervisor</URI></RegistrationInfo><Principals><Principal><RunLevel>HighestAvailable</RunLevel></Principal></Principals></Task>
+</Tasks>"#;
+        let found = parse_schtasks_xml_highest(xml);
+        assert_eq!(found, vec!["ProxyBridge-Supervisor".to_owned()]);
+    }
+}

@@ -1,16 +1,6 @@
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+pub use maint_core::math::round_n;
 use serde_json::Value;
-
-/// Round floating-point number to `digits` decimal places (symmetric with PS `[math]::Round`).
-#[inline]
-#[must_use]
-pub fn round_n(val: f64, digits: i32) -> f64 {
-    if !val.is_finite() {
-        return 0.0;
-    }
-    let f = 10f64.powi(digits);
-    (val * f).round() / f
-}
 
 /// Linear-interpolated quantile matching `Get-MaintQuantile`.
 #[must_use]

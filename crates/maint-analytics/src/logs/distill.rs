@@ -1,0 +1,591 @@
+use super::helpers::{
+    compile_opt_regex, load_spike_rows, noise_context_rx, read_first_lines, read_tail_lines,
+    resolve_log_dirs, sanitize_origin, trim_char_limit,
+};
+use super::types::{
+    DayOriginGroup, DistillIndex, DistillStatsEntry, DistillSummary, IncidentMeta,
+    IncidentsIndex, SigAgg, SpikeRow,
+};
+use crate::charts::val_str_arr;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use maint_core::config::{expand_env_vars, LoggingPolicy};
+use maint_core::error::Result;
+use maint_core::logging::get_line_utc;
+use maint_core::redaction::{anomaly_domain, anomaly_signature, redact_text};
+use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_win32::sync::with_named_mutex;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+/// Deduplicated ±N-day anomaly distill engine matching `Invoke-MaintLogDistill` (v4).
+pub fn invoke_maint_log_distill(
+    out_dir: Option<&Path>,
+    main_dir: &Path,
+    skip_external: bool,
+) -> Result<DistillSummary> {
+    let cfg = LoggingPolicy::load_or_default(main_dir);
+    if !cfg.distill.enabled {
+        return Ok(DistillSummary {
+            bundles_created: 0,
+            anomalies_seen: 0,
+            skipped_existing: 0,
+            structured_index: String::new(),
+        });
+    }
+
+    let (log_dir, rep_dir, inc_dir) = resolve_log_dirs(out_dir, &cfg);
+    if !inc_dir.exists() {
+        std::fs::create_dir_all(&inc_dir)?;
+    }
+
+    let idx_path = inc_dir.join("distill-index.json");
+    let s_idx_path = inc_dir.join("incidents-index.json");
+    let adj_days = cfg.distill.adjacent_days;
+    let Some(anom_rx) = compile_opt_regex(&cfg.distill.anomaly_regex) else {
+        return Ok(DistillSummary {
+            bundles_created: 0,
+            anomalies_seen: 0,
+            skipped_existing: 0,
+            structured_index: s_idx_path.display().to_string(),
+        });
+    };
+    let ign_rx = compile_opt_regex(&cfg.distill.ignore_line_regex);
+    let ext_noise_rx = compile_opt_regex(&cfg.distill.external_noise_regex);
+    let max_bytes = cfg.distill.max_bundle_bytes.max(4096);
+
+    let mut created = 0usize;
+    let mut seen = 0usize;
+    let mut skipped = 0usize;
+
+    let mtx_name = named_mutex_key("Distill");
+    with_named_mutex(&mtx_name, 1500, || {
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut seen_stats: HashMap<String, DistillStatsEntry> = HashMap::new();
+        if let Ok(raw_idx) = std::fs::read_to_string(&idx_path) {
+            let trimmed = raw_idx.strip_prefix('\u{FEFF}').unwrap_or(&raw_idx);
+            if let Ok(parsed) = serde_json::from_str::<DistillIndex>(trimmed) {
+                for k in parsed.extracted_days {
+                    seen_keys.insert(k.to_ascii_lowercase());
+                }
+                for (k, v) in parsed.extracted_stats {
+                    seen_stats.insert(k.to_ascii_lowercase(), v);
+                }
+            }
+        }
+
+        let mut inc_meta_map: BTreeMap<String, IncidentMeta> = BTreeMap::new();
+        if let Ok(raw_sidx) = std::fs::read_to_string(&s_idx_path) {
+            let trimmed = raw_sidx.strip_prefix('\u{FEFF}').unwrap_or(&raw_sidx);
+            if let Ok(parsed) = serde_json::from_str::<IncidentsIndex>(trimmed) {
+                for im in parsed.incidents {
+                    if !im.id.is_empty() {
+                        inc_meta_map.insert(im.id.to_ascii_lowercase(), im);
+                    }
+                }
+            }
+        }
+
+        let mut scan_files: Vec<(PathBuf, String)> = Vec::new();
+        let has_central_jsonl = log_dir.join(&cfg.central_jsonl).is_file();
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(ext, "log" | "jsonl") {
+                    continue;
+                }
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == "boot-snapshots.jsonl" || name == "resource-spikes.jsonl" {
+                    continue;
+                }
+                if has_central_jsonl
+                    && (name.eq_ignore_ascii_case(&cfg.central_text)
+                        || name.eq_ignore_ascii_case("audit.log"))
+                {
+                    continue;
+                }
+                scan_files.push((p, "PC-Maintenance".to_owned()));
+            }
+        }
+
+        if !skip_external {
+            for ext_raw in &cfg.distill.external_read_only_sources {
+                let ep = PathBuf::from(expand_env_vars(ext_raw));
+                if ep.is_file() {
+                    let mut orig = ep
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("external")
+                        .to_owned();
+                    if orig == "runtime" {
+                        orig = "dev-memory".to_owned();
+                    }
+                    scan_files.push((ep, orig));
+                }
+            }
+        }
+
+        let spike_rows = load_spike_rows(&log_dir);
+        let mut anoms_by_day: BTreeMap<String, DayOriginGroup> = BTreeMap::new();
+
+        for (fpath, origin) in &scan_files {
+            let Ok(meta) = std::fs::metadata(fpath) else {
+                continue;
+            };
+            let fallback_utc: DateTime<Utc> = meta
+                .modified()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now());
+            let Ok(f) = File::open(fpath) else {
+                continue;
+            };
+            let fname = fpath.file_name().and_then(|s| s.to_str()).unwrap_or("log");
+            let reader = BufReader::new(f);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let Ok(ln) = line_res else { continue };
+                if ln.len() < 4 {
+                    continue;
+                }
+                if let Some(irx) = &ign_rx {
+                    if irx.is_match(&ln) {
+                        continue;
+                    }
+                }
+                if !anom_rx.is_match(&ln) {
+                    continue;
+                }
+                seen += 1;
+                let utc = get_line_utc(&ln, fallback_utc);
+                let day_str = utc.format("%Y-%m-%d").to_string();
+                let day_key = format!("{day_str}|{origin}");
+                let day_utc = Utc
+                    .from_utc_datetime(&utc.date_naive().and_hms_opt(0, 0, 0).unwrap_or_default());
+
+                let grp = anoms_by_day
+                    .entry(day_key)
+                    .or_insert_with(|| DayOriginGroup {
+                        day_utc,
+                        day_str: day_str.clone(),
+                        origin: origin.clone(),
+                        sig_map: HashMap::new(),
+                        domains: BTreeSet::new(),
+                        raw_hits: 0,
+                    });
+                grp.raw_hits += 1;
+
+                let mut comp = origin.as_str();
+                let mut op_id_val = String::new();
+                let trimmed = ln.trim_start();
+                let parsed_json = if trimmed.starts_with('{') {
+                    serde_json::from_str::<Value>(trimmed).ok()
+                } else {
+                    None
+                };
+                if let Some(ref jo) = parsed_json {
+                    if let Some(c) = jo.get("component").and_then(Value::as_str) {
+                        if !c.is_empty() {
+                            comp = c;
+                        }
+                    }
+                    if let Some(oid) = jo.get("opId").and_then(Value::as_str) {
+                        op_id_val = oid.to_owned();
+                    }
+                }
+                let dom = anomaly_domain(comp, &ln).to_owned();
+                grp.domains.insert(dom.clone());
+                let sig = anomaly_signature(&ln);
+                let sample_ln = format!("[{fname}:L{}] {}", idx + 1, redact_text(&ln));
+
+                let agg = grp.sig_map.entry(sig.clone()).or_insert_with(|| SigAgg {
+                    signature: sig,
+                    domain: dom,
+                    count: 0,
+                    first_utc: utc,
+                    last_utc: utc,
+                    op_ids: BTreeSet::new(),
+                    sample: sample_ln.clone(),
+                });
+                agg.count += 1;
+                if utc < agg.first_utc {
+                    agg.first_utc = utc;
+                }
+                if utc > agg.last_utc {
+                    agg.last_utc = utc;
+                    agg.sample = sample_ln;
+                }
+                if !op_id_val.is_empty() {
+                    agg.op_ids.insert(op_id_val);
+                }
+            }
+        }
+
+        let max_files = cfg.distill.max_context_files.max(1);
+        let tail_lines = cfg.distill.context_tail_lines.max(1);
+        let noise_rx = noise_context_rx();
+
+        for (dk, grp) in &anoms_by_day {
+            let dk_low = dk.to_ascii_lowercase();
+            let safe_origin = sanitize_origin(&grp.origin);
+            let bundle_name = format!("incident-{}-{safe_origin}.md", grp.day_str);
+            let bundle_path = inc_dir.join(&bundle_name);
+
+            let mut sorted_sigs: Vec<&SigAgg> = grp.sig_map.values().collect();
+            sorted_sigs.sort_by_key(|a| std::cmp::Reverse(a.count));
+            let top_sig = sorted_sigs
+                .first()
+                .map(|s| trim_char_limit(&s.signature, 160))
+                .unwrap_or_default();
+            let dom_list: Vec<String> = grp.domains.iter().cloned().collect();
+
+            let mut needs_refresh = true;
+            if seen_keys.contains(&dk_low) && bundle_path.is_file() {
+                let head_txt = read_first_lines(&bundle_path, 10);
+                let is_v4 = head_txt.contains("领域分类：");
+                if let Some(prev_st) = seen_stats.get(&dk_low) {
+                    if is_v4
+                        && prev_st.hits_raw == grp.raw_hits
+                        && prev_st.hits_unique == sorted_sigs.len()
+                    {
+                        needs_refresh = false;
+                    }
+                }
+            }
+            if !needs_refresh {
+                skipped += 1;
+                inc_meta_map.entry(dk_low).or_insert_with(|| {
+                    let mtime_utc = std::fs::metadata(&bundle_path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .map(|t| {
+                            DateTime::<Utc>::from(t)
+                                .format("%Y-%m-%dT%H:%M:%SZ")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    IncidentMeta {
+                        id: dk.clone(),
+                        day: grp.day_str.clone(),
+                        origin: grp.origin.clone(),
+                        domains: dom_list,
+                        hits_raw: grp.raw_hits,
+                        hits_unique: sorted_sigs.len(),
+                        top_signature: top_sig,
+                        bundle_file: bundle_name,
+                        mtime_utc,
+                    }
+                });
+                continue;
+            }
+
+            let win_start = grp.day_utc - Duration::days(adj_days);
+            let win_end = grp.day_utc + Duration::days(adj_days + 1);
+            let now_utc_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+            let mut sb = String::with_capacity(4096);
+            sb.push_str(&format!(
+                "# 异常日志提纯事故包 ({} · {})\n",
+                grp.day_str, grp.origin
+            ));
+            sb.push_str(&format!(
+                "- 提取时间：{now_utc_str} ｜ 相邻窗口：**±{adj_days} 天** ｜ 领域分类：**{}** ｜ 原始命中：**{}** → 去重签名：**{}**\n\n",
+                dom_list.join(","),
+                grp.raw_hits,
+                sorted_sigs.len()
+            ));
+            let top_show = sorted_sigs.len().min(25);
+            sb.push_str(&format!("## 去重异常签名 Top {top_show}\n```text\n"));
+            for sg in sorted_sigs.iter().take(25) {
+                let t_range = format!(
+                    "{}..{}",
+                    sg.first_utc.format("%H:%M:%S"),
+                    sg.last_utc.format("%H:%M:%S")
+                );
+                let ops: Vec<&str> = sg.op_ids.iter().take(2).map(String::as_str).collect();
+                let op_frag = if ops.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | op={}", ops.join(","))
+                };
+                sb.push_str(&format!(
+                    "[x{} | {} | {t_range}{op_frag}] {}\n",
+                    sg.count, sg.domain, sg.sample
+                ));
+            }
+            sb.push_str("```\n");
+
+            let mut corr_spikes: Vec<&SpikeRow> = spike_rows
+                .iter()
+                .filter(|sp| {
+                    sorted_sigs.iter().any(|sg| {
+                        (sp.utc - sg.last_utc).num_minutes().abs() <= 15
+                            || (sp.utc - sg.first_utc).num_minutes().abs() <= 15
+                    })
+                })
+                .collect();
+            corr_spikes.sort_by_key(|a| std::cmp::Reverse(a.utc));
+            corr_spikes.truncate(5);
+            if !corr_spikes.is_empty() {
+                sb.push_str("\n## 关联硬件突刺现场 (±15 分钟)\n```text\n");
+                for cs in corr_spikes {
+                    let ts_s = cs.obj.get("ts").and_then(Value::as_str).unwrap_or("");
+                    let trig_s = val_str_arr(&cs.obj, "triggers").join(",");
+                    let m_part = cs
+                        .obj
+                        .get("mem")
+                        .map(|m| {
+                            format!(
+                                "MEM={}GB(Commit={}%,Standby={}GB,rtOk={})",
+                                m.get("usedGb").and_then(Value::as_f64).unwrap_or(0.0),
+                                m.get("commitPct").and_then(Value::as_f64).unwrap_or(0.0),
+                                m.get("standbyGb").and_then(Value::as_f64).unwrap_or(0.0),
+                                m.get("rtOk").and_then(Value::as_bool).unwrap_or(false)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let c_part = cs
+                        .obj
+                        .get("cpu")
+                        .map(|c| {
+                            format!(
+                                "CPU={}% (Q={})",
+                                c.get("loadPct").and_then(Value::as_f64).unwrap_or(0.0),
+                                c.get("queue").and_then(Value::as_i64).unwrap_or(0)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let g_part = cs
+                        .obj
+                        .get("gpu")
+                        .map(|g| {
+                            format!(
+                                "GPU={}C/{}%",
+                                g.get("tempC").and_then(Value::as_f64).unwrap_or(0.0),
+                                g.get("vramPct").and_then(Value::as_f64).unwrap_or(0.0)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let d_part = cs
+                        .obj
+                        .get("disk")
+                        .map(|d| {
+                            format!(
+                                "DiskLat={}ms",
+                                d.get("maxLatMs").and_then(Value::as_f64).unwrap_or(0.0)
+                            )
+                        })
+                        .unwrap_or_default();
+                    sb.push_str(&format!(
+                        "[{ts_s} | {trig_s}] {m_part} {c_part} {g_part} {d_part}\n"
+                    ));
+                }
+                sb.push_str("```\n");
+            }
+
+            sb.push_str(&format!("\n## 降噪上下文切片 (±{adj_days} 天)\n"));
+            let mut win_items: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&log_dir) {
+                let mut local_cands = Vec::new();
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !matches!(ext, "log" | "jsonl")
+                        || matches!(
+                            name,
+                            "maintenance.log"
+                                | "audit.log"
+                                | "boot-snapshots.jsonl"
+                                | "resource-spikes.jsonl"
+                        )
+                    {
+                        continue;
+                    }
+                    if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
+                        let dt = DateTime::<Utc>::from(mt);
+                        if dt >= win_start && dt <= win_end {
+                            local_cands.push((dt, p));
+                        }
+                    }
+                }
+                local_cands.sort_by_key(|a| std::cmp::Reverse(a.0));
+                win_items.extend(local_cands.into_iter().take(6));
+            }
+            for rep_name in ["audit-latest.md", "autogc-latest.md"] {
+                let rp = rep_dir.join(rep_name);
+                if let Ok(mt) = std::fs::metadata(&rp).and_then(|m| m.modified()) {
+                    let dt = DateTime::<Utc>::from(mt);
+                    if dt >= win_start && dt <= win_end {
+                        win_items.push((dt, rp));
+                    }
+                }
+            }
+            if !skip_external {
+                for ext_raw in &cfg.distill.external_read_only_sources {
+                    let ep = PathBuf::from(expand_env_vars(ext_raw));
+                    if let Ok(mt) = std::fs::metadata(&ep).and_then(|m| m.modified()) {
+                        let dt = DateTime::<Utc>::from(mt);
+                        if dt >= win_start && dt <= win_end {
+                            win_items.push((dt, ep));
+                        }
+                    }
+                }
+            }
+            win_items.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let mut seen_win_paths: HashSet<String> = HashSet::new();
+            win_items
+                .retain(|(_, p)| seen_win_paths.insert(p.to_string_lossy().to_ascii_lowercase()));
+
+            for (dt, wf) in win_items.into_iter().take(max_files) {
+                if sb.len() >= max_bytes.saturating_sub(2048) {
+                    break;
+                }
+                let raw_lines: Vec<String> = read_tail_lines(&wf, tail_lines)
+                    .into_iter()
+                    .filter(|l| {
+                        !l.is_empty()
+                            && !noise_rx.is_match(l)
+                            && ext_noise_rx.as_ref().is_none_or(|rx| !rx.is_match(l))
+                    })
+                    .collect();
+                if raw_lines.is_empty() {
+                    continue;
+                }
+                let wf_name = wf.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                sb.push_str(&format!(
+                    "### {wf_name} ({})\n```text\n",
+                    dt.format("%Y-%m-%dT%H:%M:%SZ")
+                ));
+                for rl in raw_lines {
+                    let lu = get_line_utc(&rl, dt);
+                    if lu >= win_start && lu <= win_end {
+                        sb.push_str(&redact_text(&rl));
+                        sb.push('\n');
+                    }
+                    if sb.len() >= max_bytes.saturating_sub(512) {
+                        break;
+                    }
+                }
+                sb.push_str("```\n");
+            }
+
+            write_atomic_utf8(&bundle_path, &sb)?;
+            seen_keys.insert(dk_low.clone());
+            seen_stats.insert(
+                dk_low.clone(),
+                DistillStatsEntry {
+                    hits_raw: grp.raw_hits,
+                    hits_unique: sorted_sigs.len(),
+                    updated_utc: now_utc_str.clone(),
+                },
+            );
+            created += 1;
+            inc_meta_map.insert(
+                dk_low,
+                IncidentMeta {
+                    id: dk.clone(),
+                    day: grp.day_str.clone(),
+                    origin: grp.origin.clone(),
+                    domains: dom_list,
+                    hits_raw: grp.raw_hits,
+                    hits_unique: sorted_sigs.len(),
+                    top_signature: top_sig,
+                    bundle_file: bundle_name,
+                    mtime_utc: now_utc_str,
+                },
+            );
+        }
+
+        // Enforce maxBundleCount cap
+        if let Ok(rd) = std::fs::read_dir(&inc_dir) {
+            let mut bundles: Vec<(std::time::SystemTime, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    if p.is_file() && name.starts_with("incident-") && name.ends_with(".md") {
+                        let mt = e
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        Some((mt, p))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            bundles.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, old_p) in bundles.into_iter().skip(cfg.distill.max_bundle_count) {
+                let _ = std::fs::remove_file(old_p);
+            }
+        }
+
+        let live_bundle_names: HashSet<String> = std::fs::read_dir(&inc_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if e.path().is_file() && name.starts_with("incident-") && name.ends_with(".md") {
+                    Some(name.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut live_meta: Vec<IncidentMeta> = inc_meta_map
+            .into_values()
+            .filter(|im| live_bundle_names.contains(&im.bundle_file.to_ascii_lowercase()))
+            .collect();
+        live_meta.sort_by(|a, b| b.day.cmp(&a.day));
+
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut extracted_days: Vec<String> = seen_keys.into_iter().collect();
+        extracted_days.sort();
+        let mut stats_btree = BTreeMap::new();
+        for (k, v) in seen_stats {
+            stats_btree.insert(k, v);
+        }
+        let idx_out = DistillIndex {
+            schema: 2,
+            updated_utc: now_iso.clone(),
+            extracted_days,
+            extracted_stats: stats_btree,
+        };
+        let mut idx_json = serde_json::to_string_pretty(&idx_out)?;
+        idx_json.push('\n');
+        write_atomic_utf8(&idx_path, &idx_json)?;
+
+        let s_idx_out = IncidentsIndex {
+            schema: 3,
+            updated_utc: now_iso,
+            total_bundles: live_meta.len(),
+            incidents: live_meta,
+        };
+        let mut s_idx_json = serde_json::to_string_pretty(&s_idx_out)?;
+        s_idx_json.push('\n');
+        write_atomic_utf8(&s_idx_path, &s_idx_json)?;
+
+        Ok(())
+    })?;
+
+    Ok(DistillSummary {
+        bundles_created: created,
+        anomalies_seen: seen,
+        skipped_existing: skipped,
+        structured_index: s_idx_path.display().to_string(),
+    })
+}
+

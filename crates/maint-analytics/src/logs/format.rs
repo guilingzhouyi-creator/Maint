@@ -1,0 +1,230 @@
+use super::helpers::trim_char_limit;
+use super::types::LogAnalyticsReport;
+use serde_json::{json, Map, Value};
+
+/// Compact JSON summary matching `Get-MaintLogs.ps1 -AgentSummary` (under 4300 chars when unfiltered by OpId).
+#[must_use]
+pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String {
+    let mut dom_summary = Map::new();
+    for (k, v) in &an.by_domain {
+        dom_summary.insert(
+            k.clone(),
+            Value::String(format!("{}/{}", v.warn_error, v.total)),
+        );
+    }
+    let mut clusters: Vec<Value> = an
+        .warn_error_clusters
+        .iter()
+        .take(6)
+        .map(|c| {
+            let f_hms = c.first_ts.get(11..19).unwrap_or(&c.first_ts);
+            let l_hms = c.last_ts.get(11..19).unwrap_or(&c.last_ts);
+            let mut m = Map::new();
+            m.insert("id".to_owned(), json!(c.sig_id));
+            m.insert("dom".to_owned(), json!(c.domain));
+            m.insert("lvl".to_owned(), json!(c.level));
+            m.insert("cnt".to_owned(), json!(c.count));
+            m.insert("span".to_owned(), json!(format!("{f_hms}..{l_hms}")));
+            m.insert("op".to_owned(), json!(c.latest_op_id));
+            m.insert("msg".to_owned(), json!(trim_char_limit(&c.sample_msg, 200)));
+            if !c.hint_cmd.is_empty() && c.hint_cmd != an.top_next_cmd {
+                m.insert("next".to_owned(), json!(c.hint_cmd));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut ext_anoms: Vec<Value> = an
+        .external_anomalies
+        .iter()
+        .take(4)
+        .map(|ea| {
+            json!({
+                "orig": ea.origin,
+                "dom": ea.domain,
+                "cnt": ea.count,
+                "ts": ea.last_ts,
+                "msg": trim_char_limit(&ea.sample, 160),
+            })
+        })
+        .collect();
+    let mut spikes: Vec<Value> = an
+        .correlated_spikes
+        .iter()
+        .take(4)
+        .map(|sp| {
+            json!({
+                "ts": sp.ts,
+                "trig": sp.triggers.join(","),
+                "memGb": sp.mem_used_gb,
+                "comP": sp.commit_pct,
+                "rtOk": sp.rt_ok,
+                "cpuP": sp.cpu_pct,
+                "gpuC": sp.gpu_temp_c,
+                "dLat": sp.disk_lat_ms,
+            })
+        })
+        .collect();
+    let mut incidents: Vec<Value> = an
+        .recent_incidents
+        .iter()
+        .take(4)
+        .map(|inc| {
+            json!({
+                "day": inc.day,
+                "orig": inc.origin,
+                "raw": inc.hits_raw,
+                "uniq": inc.hits_unique,
+                "file": inc.bundle_file,
+            })
+        })
+        .collect();
+
+    let build_json = |cl: &[Value], ea: &[Value], sp: &[Value], inc: &[Value]| -> String {
+        let mut root = Map::new();
+        root.insert("v".to_owned(), json!(an.schema_version));
+        root.insert("contract".to_owned(), json!(an.contract));
+        root.insert("hours".to_owned(), json!(an.window_hours));
+        root.insert("verdict".to_owned(), json!(an.triage_verdict));
+        root.insert("events".to_owned(), json!(an.total_matched_events));
+        root.insert("warnErr".to_owned(), json!(an.warn_error_count));
+        root.insert("uniqClust".to_owned(), json!(an.unique_clusters_count));
+        root.insert("byDomWarn".to_owned(), Value::Object(dom_summary.clone()));
+        root.insert("clusters".to_owned(), Value::Array(cl.to_vec()));
+        root.insert("extAnoms".to_owned(), Value::Array(ea.to_vec()));
+        root.insert("spikes".to_owned(), Value::Array(sp.to_vec()));
+        root.insert("incidents".to_owned(), Value::Array(inc.to_vec()));
+        root.insert("nextCmd".to_owned(), json!(an.top_next_cmd));
+        if !op_id.is_empty() {
+            root.insert("opId".to_owned(), json!(op_id));
+            let tr: Vec<String> = an
+                .op_trace
+                .iter()
+                .take(25)
+                .map(|t| {
+                    let hms = t.ts.get(11..19).unwrap_or(&t.ts);
+                    format!("{hms} [{}|{}] {}", t.level, t.component, t.message)
+                })
+                .collect();
+            root.insert("opTrace".to_owned(), json!(tr));
+        }
+        serde_json::to_string(&Value::Object(root)).unwrap_or_default()
+    };
+
+    let mut out_txt = build_json(&clusters, &ext_anoms, &spikes, &incidents);
+    if op_id.is_empty() && out_txt.chars().count() > 4300 {
+        ext_anoms.truncate(2);
+        spikes.truncate(3);
+        incidents.truncate(3);
+        clusters.truncate(5);
+        out_txt = build_json(&clusters, &ext_anoms, &spikes, &incidents);
+    }
+    out_txt
+}
+
+/// Human-readable Markdown report matching `Get-MaintLogs.ps1` default output.
+#[must_use]
+pub fn format_logs_markdown(an: &LogAnalyticsReport, op_id: &str) -> String {
+    let mut lines = Vec::new();
+    let warn_c = an.by_level.get("WARN").copied().unwrap_or(0);
+    let err_c = an.by_level.get("ERROR").copied().unwrap_or(0);
+    lines.push(format!(
+        "# PC-Maintenance 结构化日志排查报告 (v{} · 最近 {}h · UTC)",
+        an.schema_version, an.window_hours
+    ));
+    lines.push(format!(
+        "- **状态裁决**：**{}** ｜ 匹配事件：{} ｜ WARN={} ｜ ERROR={} ｜ 去重告警簇=**{}** ｜ 外部异常={}",
+        an.triage_verdict,
+        an.total_matched_events,
+        warn_c,
+        err_c,
+        an.unique_clusters_count,
+        an.external_anomalies.len()
+    ));
+    if !an.by_domain.is_empty() {
+        let d_txt: Vec<String> = an
+            .by_domain
+            .iter()
+            .map(|(k, v)| format!("{k}:{}/{}", v.warn_error, v.total))
+            .collect();
+        lines.push(format!(
+            "- **领域分布 (warnErr/total)**：{}",
+            d_txt.join(", ")
+        ));
+    }
+    if !an.warn_error_clusters.is_empty() {
+        lines.push(format!(
+            "## 去重告警簇 Top {}",
+            an.warn_error_clusters.len()
+        ));
+        for cl in &an.warn_error_clusters {
+            lines.push(format!(
+                "- **[{}|{}|{}]** x{} ({} .. {}, op={}): {}",
+                cl.level,
+                cl.domain,
+                cl.sig_id,
+                cl.count,
+                cl.first_ts,
+                cl.last_ts,
+                cl.latest_op_id,
+                cl.sample_msg
+            ));
+            lines.push(format!("  - 下一步：`{}`", cl.hint_cmd));
+        }
+    }
+    if !an.external_anomalies.is_empty() {
+        lines.push(format!(
+            "## 外部只读源异常 ({})",
+            an.external_anomalies.len()
+        ));
+        for ea in &an.external_anomalies {
+            lines.push(format!(
+                "- [{}|{}] x{} ({}): {}",
+                ea.origin, ea.domain, ea.count, ea.last_ts, ea.sample
+            ));
+        }
+    }
+    if !an.correlated_spikes.is_empty() {
+        lines.push(format!(
+            "## 关联硬件突刺现场 (Top {})",
+            an.correlated_spikes.len()
+        ));
+        for sp in &an.correlated_spikes {
+            lines.push(format!(
+                "- [{} | {}] MEM={}GB(Commit={}%,rtOk={}) CPU={}% GPU={}C DiskLat={}ms",
+                sp.ts,
+                sp.triggers.join(","),
+                sp.mem_used_gb.unwrap_or(0.0),
+                sp.commit_pct.unwrap_or(0.0),
+                sp.rt_ok.unwrap_or(false),
+                sp.cpu_pct.unwrap_or(0.0),
+                sp.gpu_temp_c.unwrap_or(0.0),
+                sp.disk_lat_ms.unwrap_or(0.0)
+            ));
+        }
+    }
+    if !op_id.is_empty() && !an.op_trace.is_empty() {
+        lines.push(format!("## OpId 全链路追踪 ({op_id})"));
+        for tr in &an.op_trace {
+            lines.push(format!(
+                "- {} [{}|{}|{}] {}",
+                tr.ts, tr.level, tr.component, tr.event, tr.message
+            ));
+        }
+    }
+    if !an.recent_incidents.is_empty() {
+        lines.push("## 事故提纯包索引".to_owned());
+        for inc in &an.recent_incidents {
+            lines.push(format!(
+                "- [{}|{}] raw={} -> unique={} | `{}` :: {}",
+                inc.day,
+                inc.origin,
+                inc.hits_raw,
+                inc.hits_unique,
+                inc.bundle_file,
+                inc.top_signature
+            ));
+        }
+    }
+    lines.join("\n")
+}
+

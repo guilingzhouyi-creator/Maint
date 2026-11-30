@@ -1,0 +1,600 @@
+use chrono::{DateTime, Duration, Utc};
+use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
+use maint_win32::filesystem_ntfs::{get_dir_stats_fast, is_file_locked};
+use maint_win32::memory_pdh::round_n;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+/// Evaluate R: drive watermark level against configured Yellow/Red thresholds.
+#[must_use]
+pub fn evaluate_r_watermark(r_free_gb: Option<f64>, cfg: &AutoGcCfg) -> &'static str {
+    let yellow = if cfg.watermark_yellow_gb > 0.0 {
+        cfg.watermark_yellow_gb
+    } else {
+        35.0
+    };
+    let red = if cfg.watermark_red_gb > 0.0 {
+        cfg.watermark_red_gb
+    } else {
+        22.0
+    };
+    match r_free_gb {
+        Some(r) if r < red => "RED",
+        Some(r) if r < yellow => "YELLOW",
+        _ => "GREEN",
+    }
+}
+
+pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64 {
+    match watermark {
+        "RED" => {
+            if cfg.sccache_cap_red_gb > 0.0 {
+                cfg.sccache_cap_red_gb
+            } else {
+                4.0
+            }
+        }
+        "YELLOW" => {
+            if cfg.sccache_cap_yellow_gb > 0.0 {
+                cfg.sccache_cap_yellow_gb
+            } else {
+                8.0
+            }
+        }
+        _ => {
+            if cfg.sccache_cap_green_gb > 0.0 {
+                cfg.sccache_cap_green_gb
+            } else {
+                12.0
+            }
+        }
+    }
+}
+
+pub(super) fn append_gc_log(log_path: &Path, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "{}Z {line}", Utc::now().format("%Y-%m-%dT%H:%M:%S"));
+    }
+}
+
+pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String, f64> {
+    let Some(dev_root) = dev_root else {
+        return BTreeMap::new();
+    };
+    let folders = [
+        ".vscode",
+        "cargo-build",
+        "cargo-build-nightly",
+        "CODE",
+        "dev-memory",
+        "electron-cache",
+        "go",
+        "go-build",
+        "gradle",
+        "node-gyp",
+        "npm-cache",
+        "playwright",
+        "pnpm-store",
+        "sccache",
+        "uv-cache",
+    ];
+    let pairs: Vec<(String, f64)> = folders
+        .par_iter()
+        .map(|name| {
+            let p = dev_root.join(name);
+            let gb = if p.is_dir() {
+                round_n(
+                    get_dir_stats_fast(&p, true).physical_bytes as f64 / 1_073_741_824.0,
+                    3,
+                )
+            } else {
+                0.0
+            };
+            ((*name).to_owned(), gb)
+        })
+        .collect();
+    pairs.into_iter().collect()
+}
+
+pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(String, PathBuf)> {
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut scan_roots: Vec<(PathBuf, usize)> = policy
+        .code_roots
+        .iter()
+        .map(|r| (PathBuf::from(expand_env_vars(r)), 6usize))
+        .collect();
+    let worktrees = home.join(r".gemini\antigravity\worktrees");
+    if worktrees.is_dir() {
+        scan_roots.push((worktrees, 6usize));
+    }
+    for (root, depth) in scan_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let it = WalkDir::new(&root)
+            .max_depth(depth)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let nm = e.file_name().to_str().unwrap_or("");
+                !matches!(nm, "target" | "node_modules" | ".git" | ".venv" | "dist")
+            });
+        for ent in it.flatten() {
+            if !ent.file_type().is_file() {
+                continue;
+            }
+            if ent
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Cargo.toml"))
+            {
+                let p = ent.path().to_path_buf();
+                let key = p.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    manifests.push(p);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for mf in manifests {
+        let Some(parent) = mf.parent() else {
+            continue;
+        };
+        if let Ok(raw) = fs::read_to_string(&mf) {
+            let mut in_pkg = false;
+            let mut pkg_name = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cargo")
+                .to_owned();
+            for line in raw.lines() {
+                let tr = line.trim();
+                if tr.starts_with('[') {
+                    in_pkg = tr == "[package]";
+                    continue;
+                }
+                if in_pkg && tr.starts_with("name") {
+                    if let Some((_, rhs)) = tr.split_once('=') {
+                        let clean = rhs.trim().trim_matches('"').trim_matches('\'');
+                        if !clean.is_empty() {
+                            pkg_name = clean.to_owned();
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push((pkg_name, parent.to_path_buf()));
+        }
+    }
+    out
+}
+
+pub(super) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for profile in ["debug", "release"] {
+        let fp = bucket.join(profile).join(".fingerprint");
+        if let Ok(rd) = fs::read_dir(&fp) {
+            for ent in rd.flatten() {
+                if !ent.path().is_dir() {
+                    continue;
+                }
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                if let Some((stem, _)) = nm.rsplit_once('-') {
+                    if !stem.is_empty() && !names.contains(&stem.to_owned()) {
+                        names.push(stem.to_owned());
+                    }
+                }
+            }
+        }
+        let deps_dir = bucket.join(profile).join("deps");
+        if let Ok(rd) = fs::read_dir(&deps_dir) {
+            for ent in rd.flatten() {
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                if (nm.ends_with(".pdb") || nm.ends_with(".exe")) && !nm.starts_with("lib") {
+                    if let Some((stem, _)) = nm.rsplit_once('-') {
+                        if !stem.is_empty() && !names.contains(&stem.to_owned()) {
+                            names.push(stem.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+pub(super) fn match_bucket_manifest<'a>(
+    bucket: &Path,
+    live_roots: &'a [(String, PathBuf)],
+) -> Option<&'a (String, PathBuf)> {
+    // 1. Check `.cargo_vcs_info` / `debug/.fingerprint` crate names against live `[package] name`
+    let crates = bucket_top_level_crates(bucket);
+    for (pkg, mf_dir) in live_roots {
+        let norm_pkg = pkg.replace('-', "_");
+        if crates.iter().any(|c| c == pkg || c == &norm_pkg) {
+            return Some(
+                live_roots
+                    .iter()
+                    .find(|x| &x.1 == mf_dir)
+                    .unwrap_or(&live_roots[0]),
+            );
+        }
+    }
+    None
+}
+
+pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateTime<Utc>) {
+    let mut newest: Option<DateTime<Utc>> = None;
+    for ent in WalkDir::new(dir).max_depth(max_depth).into_iter().flatten() {
+        if let Ok(m) = ent.metadata() {
+            if let Ok(t) = m.modified() {
+                let dt: DateTime<Utc> = t.into();
+                if newest.is_none_or(|prev| dt > prev) {
+                    newest = Some(dt);
+                }
+            }
+        }
+    }
+    let dt = newest.unwrap_or_else(Utc::now);
+    let age_days = ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0;
+    (round_n(age_days, 1), dt)
+}
+
+pub(super) fn is_bucket_locked(dir: &Path, cargo_busy: bool) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let lock_f = dir.join(".cargo-lock");
+    if lock_f.is_file() && is_file_locked(&lock_f) {
+        return true;
+    }
+    let pm = dir.join("debug").join("rust-analyzer-proc-macro-srv.exe");
+    if pm.is_file() && is_file_locked(&pm) {
+        return true;
+    }
+    cargo_busy
+}
+
+/// Collect redundant per-crate Rust incremental sessions (keeping newest N + recent active window) and stale `tmp/` entries.
+#[must_use]
+pub fn collect_redundant_incremental_sessions(
+    bucket: &Path,
+    min_age_hours: f64,
+    keep_per_crate: usize,
+) -> (u64, Vec<PathBuf>) {
+    let mut victims: Vec<PathBuf> = Vec::new();
+    let keep_n = keep_per_crate.max(1);
+    let cutoff = Utc::now() - Duration::seconds((min_age_hours.max(0.0) * 3600.0) as i64);
+    let tmp_cutoff = Utc::now() - Duration::hours(24);
+
+    if let Ok(rd_prof) = fs::read_dir(bucket) {
+        for prof_ent in rd_prof.flatten() {
+            let prof_p = prof_ent.path();
+            if prof_ent.file_type().map_or(true, |t| !t.is_dir() || t.is_symlink()) {
+                continue;
+            }
+            let incr_dir = prof_p.join("incremental");
+            if incr_dir.is_dir() {
+                let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> =
+                    BTreeMap::new();
+                if let Ok(rd_sess) = fs::read_dir(&incr_dir) {
+                    for ent in rd_sess.flatten() {
+                        if ent.file_type().map_or(true, |t| !t.is_dir() || t.is_symlink()) {
+                            continue;
+                        }
+                        let sp = ent.path();
+                        let nm = ent.file_name().to_string_lossy().into_owned();
+                        let stem = nm
+                            .rsplit_once('-')
+                            .map_or(nm.as_str(), |(s, _)| s)
+                            .to_owned();
+                        let dt = ent
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .map(DateTime::<Utc>::from)
+                            .unwrap_or_else(Utc::now);
+                        by_crate.entry(stem).or_default().push((dt, sp));
+                    }
+                }
+                for mut list in by_crate.into_values() {
+                    list.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    for (dt, sp) in list.into_iter().skip(keep_n) {
+                        if dt < cutoff {
+                            victims.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tmp_dir = bucket.join("tmp");
+    if tmp_dir.is_dir() {
+        if let Ok(rd_tmp) = fs::read_dir(&tmp_dir) {
+            for ent in rd_tmp.flatten() {
+                if ent.file_type().is_ok_and(|t| t.is_symlink()) {
+                    continue;
+                }
+                let dt = ent
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                if dt < tmp_cutoff {
+                    victims.push(ent.path());
+                }
+            }
+        }
+    }
+
+    let mut freed = 0u64;
+    for v in &victims {
+        freed = freed.saturating_add(get_dir_stats_fast(v, true).physical_bytes);
+    }
+    (freed, victims)
+}
+
+/// Discover active `Cargo\registry\src` unpacked source caches (`CARGO_HOME`, `<dev_root>\cargo`, `%USERPROFILE%\.cargo`).
+#[must_use]
+pub fn discover_cargo_registry_src_roots(home: &Path, dev_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(ch) = std::env::var_os("CARGO_HOME") {
+        let p = PathBuf::from(ch);
+        if !p.as_os_str().is_empty() {
+            candidates.push(p.join(r"registry\src"));
+        }
+    }
+    if let Some(dr) = dev_root {
+        candidates.push(dr.join(r"cargo\registry\src"));
+    }
+    candidates.push(home.join(r".cargo\registry\src"));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for p in candidates {
+        if !p.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let key = canon.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub(super) fn collect_sccache_lru_candidates(
+    root: &Path,
+    cap_gb: f64,
+    min_age_hours: f64,
+) -> (u64, u64, Vec<PathBuf>) {
+    if !root.is_dir() {
+        return (0, 0, Vec::new());
+    }
+    let mut total_bytes = 0u64;
+    let cutoff = Utc::now() - Duration::seconds((min_age_hours * 3600.0) as i64);
+    let mut cold_files: Vec<(i64, u64, PathBuf)> = Vec::new();
+    for ent in WalkDir::new(root).into_iter().flatten() {
+        if !ent.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        if let Ok(mt) = meta.modified() {
+            let dt: DateTime<Utc> = mt.into();
+            if dt < cutoff {
+                cold_files.push((dt.timestamp(), len, ent.path().to_path_buf()));
+            }
+        }
+    }
+    let cap_bytes = (cap_gb * 1_073_741_824.0) as u64;
+    if total_bytes <= cap_bytes {
+        return (total_bytes, 0, Vec::new());
+    }
+    cold_files.sort_by_key(|x| x.0);
+    let need_free = total_bytes.saturating_sub(cap_bytes);
+    let mut freed = 0u64;
+    let mut victims = Vec::new();
+    for (_, sz, p) in cold_files {
+        if freed >= need_free {
+            break;
+        }
+        freed = freed.saturating_add(sz);
+        victims.push(p);
+    }
+    (total_bytes, freed, victims)
+}
+
+pub(super) fn prune_gradle_old_versions(dir: &Path, keep_n: usize) -> (u64, Vec<PathBuf>) {
+    if !dir.is_dir() {
+        return (0, Vec::new());
+    }
+    let mut subs: Vec<(DateTime<Utc>, u64, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let (_, dt) = latest_write_age_days(&p, 2);
+                let b = get_dir_stats_fast(&p, true).physical_bytes;
+                subs.push((dt, b, p));
+            }
+        }
+    }
+    if subs.len() <= keep_n {
+        return (0, Vec::new());
+    }
+    subs.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut bytes = 0u64;
+    let mut victims = Vec::new();
+    for (_, b, p) in subs.into_iter().skip(keep_n) {
+        bytes = bytes.saturating_add(b);
+        victims.push(p);
+    }
+    (bytes, victims)
+}
+
+pub(super) struct DormantToolEntry {
+    pub(super) label: String,
+    pub(super) path: PathBuf,
+    pub(super) logical_bytes: u64,
+    pub(super) age_days: f64,
+    pub(super) dt: DateTime<Utc>,
+    pub(super) scope: &'static str,
+}
+
+pub(super) fn scan_dormant_tools(
+    home: &Path,
+    localapp: &str,
+    appdata: &str,
+    dev_root: Option<&Path>,
+) -> Vec<DormantToolEntry> {
+    let min_bytes: u64 = 64 * 1024 * 1024;
+    let min_age_days = 30.0_f64;
+    let skip_dot: HashSet<&'static str> = [
+        ".cargo",
+        ".rustup",
+        ".gemini",
+        ".codex",
+        ".claude",
+        ".config",
+        ".local",
+        ".vscode",
+        ".ssh",
+        ".gnupg",
+        ".cache",
+        ".git",
+        ".npm",
+        ".pnpm-store",
+    ]
+    .into_iter()
+    .collect();
+    let skip_appdata: HashSet<&'static str> = [
+        "microsoft",
+        "windows",
+        "temp",
+        "packages",
+        "programs",
+        "d3dscache",
+        "crashdumps",
+        "antigravityproxypair",
+        "pc-maintenance",
+        "wsl",
+        "nvidia",
+        "nvidia corporation",
+        "squirreltemp",
+        "peerdistrep",
+        "antigravity",
+        "code",
+        "qq",
+        "tencent",
+        "bilibili",
+    ]
+    .into_iter()
+    .collect();
+    let skip_r: HashSet<&'static str> = [
+        "code",
+        "dev-memory",
+        "cargo-build",
+        "cargo-build-nightly",
+        "sccache",
+        "uv-cache",
+        "npm-cache",
+        "pnpm-store",
+        "gradle",
+        "$recycle.bin",
+        "system volume information",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut check_dirs: Vec<(String, PathBuf, &'static str)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(home) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            let low = nm.to_ascii_lowercase();
+            if nm.starts_with('.') && !skip_dot.contains(low.as_str()) {
+                check_dirs.push((format!("~\\{nm}"), p, "DotRoot"));
+            }
+        }
+    }
+    let mut scan_roots: Vec<(PathBuf, String, &'static str)> = vec![
+        (
+            PathBuf::from(localapp).join("Programs"),
+            "Programs\\".to_owned(),
+            "Programs",
+        ),
+        (
+            PathBuf::from(localapp),
+            "LocalAppData\\".to_owned(),
+            "AppData",
+        ),
+        (
+            PathBuf::from(appdata),
+            "Roaming\\".to_owned(),
+            "AppData",
+        ),
+    ];
+    if let Some(dr) = dev_root {
+        let p = dr.to_string_lossy();
+        let pfx = format!("{}\\", p.trim_end_matches(['\\', '/']));
+        scan_roots.push((dr.to_path_buf(), pfx, "DevDrive"));
+    }
+    for (base, prefix, scope) in scan_roots {
+        if let Ok(rd) = fs::read_dir(&base) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                let low = nm.to_ascii_lowercase();
+                if (scope == "DevDrive" && skip_r.contains(low.as_str()))
+                    || (scope != "DevDrive" && skip_appdata.contains(low.as_str()))
+                {
+                    continue;
+                }
+                check_dirs.push((format!("{prefix}{nm}"), p, scope));
+            }
+        }
+    }
+
+    let mut out: Vec<DormantToolEntry> = check_dirs
+        .into_par_iter()
+        .filter_map(|(label, p, scope)| {
+            let stats = get_dir_stats_fast(&p, false);
+            if stats.logical_bytes < min_bytes {
+                return None;
+            }
+            let (age_days, dt) = latest_write_age_days(&p, 3);
+            if age_days < min_age_days {
+                return None;
+            }
+            Some(DormantToolEntry {
+                label,
+                path: p,
+                logical_bytes: stats.logical_bytes,
+                age_days,
+                dt,
+                scope,
+            })
+        })
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.logical_bytes));
+    out
+}

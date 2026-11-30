@@ -4,6 +4,7 @@ pub mod autogc;
 pub mod charts;
 pub mod clean;
 pub mod context_telemetry;
+pub mod discovery;
 pub mod gc;
 pub mod governor;
 pub mod logs;
@@ -12,6 +13,7 @@ pub mod sessions_antigravity;
 pub mod sessions_core;
 pub mod sessions_other;
 pub mod sessions_pipeline;
+pub mod shared;
 pub mod usage_ledger;
 
 #[cfg(test)]
@@ -20,9 +22,10 @@ mod tests {
     use super::gc::{gc_clean_category_name, gc_drive_key, write_maint_gc_event, GcLedgerEvent};
     use super::memcache::save_maint_runtime_trend_entry;
     use super::sessions_core::{
-        extract_engineering_artifacts, normalize_to_repo_root, redact_secret_text,
-        strip_boilerplate,
+        extract_engineering_artifacts, normalize_to_repo_root_with, redact_secret_text,
+        strip_boilerplate, ExtractArtifactsInput, WorkspaceNormCfg,
     };
+    use maint_core::config::WorkspaceAliasCfg;
     use super::usage_ledger::{build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats};
     use chrono::Utc;
     use serde_json::json;
@@ -56,19 +59,32 @@ mod tests {
         assert!(cleaned.contains("CON-PORT-04"));
         let redacted = redact_secret_text(&cleaned, 400, true);
         assert!(!redacted.contains("supersecret123456"));
+        let norm_cfg = WorkspaceNormCfg {
+            aliases: vec![WorkspaceAliasCfg {
+                from: "c:/legacy_ws/extensions/webgames".to_owned(),
+                to: "R:/Workspaces/extensions/WebGames".to_owned(),
+            }],
+            code_roots: vec![r"R:\Workspaces".to_owned()],
+            extra_roots: Vec::new(),
+        };
         assert_eq!(
-            normalize_to_repo_root(r"C:\CODE_game-development\vscode-extensions\WebGames\src"),
-            r"r:\CODE\vscode-extensions\WebGames"
+            normalize_to_repo_root_with(r"C:\legacy_ws\extensions\WebGames\src", &norm_cfg),
+            r"r:\Workspaces\extensions\WebGames"
         );
-        let art = extract_engineering_artifacts(
-            &[redacted],
-            &["## 架构结论\nFixed `WinDivert` bind inside `crates/maint-core/src/lib.rs` and `CON-PORT-04`.".to_owned()],
-            &[],
-            &[],
-            r"r:\CODE\vscode-extensions",
-            "架构设计重构",
-            &[],
+        assert_eq!(
+            normalize_to_repo_root_with(r"R:\Workspaces\demo-app\src\main.rs", &norm_cfg),
+            r"r:\Workspaces\demo-app"
         );
+        let art = extract_engineering_artifacts(&ExtractArtifactsInput {
+            aliases: &norm_cfg.aliases,
+            user_msgs: &[redacted],
+            assistant_msgs: &["## 架构结论\nFixed `WinDivert` bind inside `crates/maint-core/src/lib.rs` and `CON-PORT-04`.".to_owned()],
+            commands: &[],
+            raw_paths: &[],
+            workspace: r"r:\Workspaces\extensions",
+            title: "架构设计重构",
+            errors: &[],
+        });
         assert_eq!(art.kind_hint, "architecture");
         assert!(art.signal_score >= 40);
     }

@@ -1,0 +1,486 @@
+use super::runtime_guards::{
+    build_governor_spike_record, govern_inference_daemon, govern_wsl_idle, hours_since, load_state,
+    minutes_since, process_age_minutes, prune_orphans_and_idle_daemons, run_temp_micro_hygiene,
+    update_pid_trackers, GovernorOpts, GovernorSpikeInput, GovernorTickReport,
+};
+use crate::autogc::{run_auto_gc, AutoGcOpts};
+use crate::gc::{write_maint_gc_event, GcLedgerEvent};
+use crate::logs::{invoke_maint_log_distill, invoke_maint_log_retention};
+use crate::memcache::{build_maint_mem_cache_report, save_maint_runtime_trend_entry};
+use chrono::{DateTime, Utc};
+use maint_core::config::{or_pos_f64, or_pos_u32, Policy};
+use maint_core::error::Result;
+use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
+use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_win32::filesystem_ntfs::query_drive_free_gb;
+use maint_win32::memory_pdh::{
+    compute_mem_cache_delta, compute_top_io_rates, query_os_memory_quick, round_n,
+    snapshot_process_io_bytes, snapshot_processes, PdhSampler, WinProcessInfo,
+};
+use maint_win32::os_env::write_maint_event;
+use maint_win32::sync::with_named_mutex;
+use maint_win32::sys_info::{query_os_boot_and_uptime, query_pagefile_usage};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickReport> {
+    let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    let out_dir = opts
+        .out_dir_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| policy.resolved_output_dir());
+    let log_dir = out_dir.join("logs");
+    let rep_dir = out_dir.join("reports");
+    fs::create_dir_all(&log_dir)?;
+    fs::create_dir_all(&rep_dir)?;
+
+    let mtx = named_mutex_key("RuntimeGovernor");
+    with_named_mutex(&mtx, 15_000, || {
+        let op_id = new_op_id("gov");
+        let state_path = log_dir.join("runtime-governor-state.json");
+        let mut state = load_state(&state_path);
+
+        if opts.wsl_only || opts.inference_only {
+            let procs = snapshot_processes(false);
+            let os_mem = query_os_memory_quick()?;
+            let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let inf_action = if opts.inference_only {
+                govern_inference_daemon(
+                    &policy,
+                    os_mem.commit_pct,
+                    &procs,
+                    &mut state,
+                    opts.dry_run,
+                )
+                .0
+            } else {
+                "skipped".to_owned()
+            };
+            let wsl_action = if opts.wsl_only && !opts.skip_wsl {
+                if opts.immediate_if_idle {
+                    state.wsl_idle_streak = or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
+                    state.wsl_last_active_utc = None;
+                }
+                govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
+            } else {
+                "skipped".to_owned()
+            };
+            state.last_checked_utc = Some(now_iso.clone());
+            if !opts.dry_run {
+                let mut s_json = serde_json::to_string_pretty(&state)?;
+                s_json.push('\n');
+                write_atomic_utf8(&state_path, &s_json)?;
+            }
+            return Ok(GovernorTickReport {
+                ts: now_iso,
+                op_id,
+                reason: opts.reason.to_owned(),
+                dry_run: opts.dry_run,
+                commit_pct: os_mem.commit_pct,
+                used_gb: os_mem.used_gb,
+                standby_gb: 0.0,
+                copy_hit_delta_pct: None,
+                soft_hit_pct: None,
+                cache_regime: "TARGETED_TICK".to_owned(),
+                inf_action,
+                wsl_action,
+                orphans_pruned: 0,
+                temp_hygiene_mb: 0.0,
+                leak_alerts: Vec::new(),
+                spike_triggers: Vec::new(),
+                trend_rows: 0,
+                memcache_rebuilt: false,
+                log_distill_ran: false,
+                auto_gc_triggered: false,
+            });
+        }
+
+        let sampler = PdhSampler::open_system_monitor(false).ok();
+        let io_pre = snapshot_process_io_bytes();
+        let io_t0 = Instant::now();
+        let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
+        if t0.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let procs = snapshot_processes(true);
+        let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
+        let os_mem = query_os_memory_quick()?;
+        let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
+        let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
+        let t1 = sampler.as_ref().and_then(|s| s.collect().ok());
+
+        let delta = match (&t0, &t1) {
+            (Some(s0), Some(s1)) => compute_mem_cache_delta(
+                s0,
+                s1,
+                os_mem.available_gb,
+                os_mem.commit_pct,
+                &policy.runtime_monitoring,
+            ),
+            _ => {
+                // Fallback synthetic delta when PDH unavailable
+                compute_mem_cache_delta(
+                    &Default::default(),
+                    &Default::default(),
+                    os_mem.available_gb,
+                    os_mem.commit_pct,
+                    &policy.runtime_monitoring,
+                )
+            }
+        };
+
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let (inf_action, vram_recl_mb, inf_vram_res_mb) =
+            govern_inference_daemon(&policy, os_mem.commit_pct, &procs, &mut state, opts.dry_run);
+        let (orphans_pruned, mem_recl_mb) =
+            prune_orphans_and_idle_daemons(&policy, &procs, opts.dry_run);
+        let temp_hyg_mb = run_temp_micro_hygiene(&policy, &procs, &mut state, opts.dry_run);
+        let leak_alerts = update_pid_trackers(&policy, &procs, &mut state, &now_iso);
+        let wsl_action = if opts.skip_wsl {
+            "skipped".to_owned()
+        } else {
+            if opts.immediate_if_idle {
+                state.wsl_idle_streak = state
+                    .wsl_idle_streak
+                    .max(or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3));
+                state.wsl_last_active_utc = None;
+            }
+            govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
+        };
+
+        let mut spike_triggers: Vec<String> = Vec::new();
+        let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);
+        if os_mem.commit_pct >= commit_warn {
+            spike_triggers.push(format!("HIGH_COMMIT({}%)", os_mem.commit_pct));
+        }
+        if delta.standby_squeezed {
+            spike_triggers.push(format!("STANDBY_SQUEEZE({}GB)", delta.standby_gb));
+        }
+        if matches!(
+            delta.cache_regime.as_str(),
+            "HARD_FAULT_BURST" | "REPURPOSE_THRASH"
+        ) {
+            spike_triggers.push(delta.cache_regime.clone());
+        }
+        if !leak_alerts.is_empty() {
+            spike_triggers.push(format!("PID_GROWTH({})", leak_alerts.len()));
+        }
+
+        let sys_drv = policy.resolved_system_drive();
+        let dev_drv_opt = policy.resolved_dev_drive_prefix();
+        let c_free = query_drive_free_gb(&sys_drv);
+        let r_free = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
+        let comp_mb = procs
+            .iter()
+            .find(|p| p.name_lower.starts_with("memory compression"))
+            .map(|p| round_n(p.working_set_mb, 1))
+            .unwrap_or(0.0);
+        let msmp_priv_mb = procs
+            .iter()
+            .filter(|p| p.name_lower.starts_with("msmpeng"))
+            .map(|p| p.private_mb)
+            .fold(0.0_f64, f64::max);
+        let mut by_priv_desc: Vec<&WinProcessInfo> = procs.iter().collect();
+        by_priv_desc.sort_by(|a, b| b.private_mb.total_cmp(&a.private_mb));
+        let top3: Vec<String> = by_priv_desc
+            .iter()
+            .take(3)
+            .map(|p| {
+                format!(
+                    "{}#{}:{}M",
+                    p.name.trim_end_matches(".exe"),
+                    p.pid,
+                    round_n(p.private_mb, 1)
+                )
+            })
+            .collect();
+        let mut fam_map: BTreeMap<String, f64> = BTreeMap::new();
+        for p in &procs {
+            let fam = crate::shared::classify_process_family(&p.name).to_owned();
+            *fam_map.entry(fam).or_insert(0.0) += p.private_mb;
+        }
+        let mut fam_vec: Vec<(String, f64)> = fam_map.into_iter().collect();
+        fam_vec.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top_fam3: Vec<String> = fam_vec
+            .into_iter()
+            .take(3)
+            .map(|(f, m)| format!("{f}:{}M", round_n(m, 1)))
+            .collect();
+
+        let top_io3 = compute_top_io_rates(&io_pre, &procs, io_elapsed_sec);
+        let static_cnt = procs
+            .iter()
+            .filter(|p| {
+                p.create_filetime_100ns != 0
+                    && process_age_minutes(p.create_filetime_100ns) >= up_min * 0.9
+            })
+            .count();
+
+        let trend_entry = json!({
+            "ts": now_iso,
+            "reason": opts.reason,
+            "usedGb": os_mem.used_gb,
+            "freeGb": os_mem.available_gb,
+            "freeZeroGb": delta.free_zero_gb,
+            "standbyGb": delta.standby_gb,
+            "standbyCoreMb": delta.standby_core_mb,
+            "standbySqueezed": delta.standby_squeezed,
+            "modifiedMb": delta.modified_mb,
+            "sysCacheMb": delta.sys_cache_mb,
+            "compMb": comp_mb,
+            "commitPct": os_mem.commit_pct,
+            "nonPagedGb": os_mem.non_paged_gb,
+            "pfUsedMb": pf_used_mb,
+            "pfPeakMb": pf_peak_mb,
+            "pagesInSec": delta.pages_input_per_sec,
+            "repurposedSec": delta.repurposed_per_sec,
+            "copyActive": delta.copy_read_active,
+            "copyHitPct": delta.copy_read_hit_pct,
+            "copyHitDeltaPct": delta.copy_read_hit_delta_pct,
+            "copyBootPct": delta.copy_read_boot_pct,
+            "copyOpsSec": delta.copy_read_ops_per_sec,
+            "softHitPct": delta.soft_fault_hit_pct,
+            "softBootPct": delta.soft_fault_boot_pct,
+            "regime": delta.cache_regime,
+            "infState": inf_action,
+            "vramResMb": round_n(inf_vram_res_mb, 1),
+            "leakCnt": leak_alerts.len(),
+            "staticCnt": static_cnt,
+            "orphans": orphans_pruned,
+            "tempCleanMb": temp_hyg_mb,
+            "msMpPrivMb": round_n(msmp_priv_mb, 1),
+            "cFreeGb": c_free,
+            "rFreeGb": r_free,
+            "top3": top3,
+            "topFam3": top_fam3,
+            "topIo3": top_io3,
+            "bootTimeUtc": boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "uptimeHours": up_hr,
+        });
+
+        let trend_rows = if !opts.dry_run {
+            let max_r = if policy.runtime_monitoring.trend_max_rows > 0 {
+                policy.runtime_monitoring.trend_max_rows
+            } else {
+                2000
+            };
+            let min_iv = if policy.runtime_monitoring.trend_min_interval_sec > 0.0 {
+                policy.runtime_monitoring.trend_min_interval_sec
+            } else {
+                240.0
+            };
+            save_maint_runtime_trend_entry(
+                &rep_dir.join("runtime-trend.jsonl"),
+                &trend_entry,
+                max_r,
+                min_iv,
+            )
+            .map(|r| r.rows)
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        if !opts.dry_run && !spike_triggers.is_empty() {
+            let cool_m = if policy.runtime_monitoring.spike_alert_cooldown_minutes > 0.0 {
+                policy.runtime_monitoring.spike_alert_cooldown_minutes
+            } else {
+                15.0
+            };
+            let cooled =
+                minutes_since(state.last_spike_alert_utc.as_deref()).is_none_or(|m| m >= cool_m);
+            if cooled {
+                let spike_rec = build_governor_spike_record(&GovernorSpikeInput {
+                    now_iso: &now_iso,
+                    triggers: &spike_triggers,
+                    os_mem: &os_mem,
+                    delta: &delta,
+                    comp_mb,
+                    pf_used_mb,
+                    by_priv_desc: &by_priv_desc,
+                    top_fam3: &top_fam3,
+                    top_io3: &top_io3,
+                    spike_free_gb: policy.inference_governance.governor_spike_free_gb,
+                });
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_dir.join("resource-spikes.jsonl"))
+                {
+                    let _ = writeln!(
+                        f,
+                        "{}",
+                        serde_json::to_string(&spike_rec).unwrap_or_default()
+                    );
+                }
+                state.last_spike_alert_utc = Some(now_iso.clone());
+            }
+        }
+
+        if !opts.dry_run
+            && (mem_recl_mb > 0.0 || vram_recl_mb > 0.0 || orphans_pruned > 0 || temp_hyg_mb >= 0.1)
+        {
+            let _ = write_maint_gc_event(
+                &out_dir,
+                opts.main_dir,
+                GcLedgerEvent {
+                    schema: 1,
+                    event_id: format!("governor|{op_id}"),
+                    ts: now_iso.clone(),
+                    day: Utc::now().format("%Y-%m-%d").to_string(),
+                    source: "governor".to_owned(),
+                    mode: "AUTO".to_owned(),
+                    op_id: op_id.clone(),
+                    log_ref: r"logs\maintenance.jsonl".to_owned(),
+                    realm: if temp_hyg_mb >= 0.1 && mem_recl_mb == 0.0 {
+                        "DISK".to_owned()
+                    } else {
+                        "MEM".to_owned()
+                    },
+                    disk_reclaimed_mb: temp_hyg_mb,
+                    mem_reclaimed_mb: mem_recl_mb,
+                    vram_reclaimed_mb: vram_recl_mb,
+                    orphans_pruned: orphans_pruned as i64,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Periodic MemCache trend rebuild (15m) & Log distill (6h)
+        let mc_path = rep_dir.join("mem-cache-trend-latest.json");
+        let mc_iv_m = if policy.runtime_monitoring.memcache_report_interval_minutes > 0.0 {
+            policy.runtime_monitoring.memcache_report_interval_minutes
+        } else {
+            15.0
+        };
+        let need_mc = opts.force_memcache_report
+            || !mc_path.is_file()
+            || fs::metadata(&mc_path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mt| {
+                    (Utc::now() - DateTime::<Utc>::from(mt)).num_minutes() as f64 >= mc_iv_m
+                });
+        let memcache_rebuilt = if !opts.dry_run && need_mc {
+            build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, Some(&trend_entry)).is_ok()
+        } else {
+            false
+        };
+
+        let inc_idx = out_dir.join(r"incidents\incidents-index.json");
+        let ld_iv_h = if policy.runtime_monitoring.log_distill_interval_hours > 0.0 {
+            policy.runtime_monitoring.log_distill_interval_hours
+        } else {
+            6.0
+        };
+        let need_ld = opts.force_log_distill
+            || !inc_idx.is_file()
+            || fs::metadata(&inc_idx)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mt| {
+                    (Utc::now() - DateTime::<Utc>::from(mt)).num_minutes() as f64 >= ld_iv_h * 60.0
+                });
+        let log_distill_ran = if !opts.dry_run && need_ld {
+            let _ = invoke_maint_log_distill(Some(&out_dir), opts.main_dir, false);
+            let _ = invoke_maint_log_retention(Some(&out_dir), opts.main_dir, false);
+            true
+        } else {
+            false
+        };
+
+        // Watermark AutoGc trigger
+        let mut auto_gc_triggered = false;
+        if !opts.dry_run && policy.autogc.governor_auto_trigger {
+            let c_free_val = c_free.unwrap_or(999.0);
+            let r_trig =
+                r_free.is_some_and(|r| r < or_pos_f64(policy.autogc.auto_prune_r_drive_below_gb, 25.0));
+            let c_trig = c_free_val < or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
+            let cool_h = if r_trig {
+                or_pos_f64(policy.autogc.governor_r_yellow_cooldown_hours, 4.0)
+            } else {
+                or_pos_f64(policy.autogc.governor_c_low_cooldown_hours, 12.0)
+            };
+            let cooled = hours_since(state.last_auto_gc_utc.as_deref()).is_none_or(|h| h >= cool_h);
+            if (r_trig || c_trig) && cooled {
+                let _ = run_auto_gc(&AutoGcOpts {
+                    main_dir: opts.main_dir,
+                    out_dir_override: Some(&out_dir),
+                    approve: false,
+                    auto_safe_tier1: true,
+                    dry_run: false,
+                    include_dormant_scan: false,
+                    force_cargo_sweep: false,
+                    auto_compact_cold: true,
+                    skip_context_audit: true,
+                    ids: Vec::new(),
+                    categories: Vec::new(),
+                    compact_only: false,
+                    include_soft_locked: false,
+                });
+                state.last_auto_gc_utc = Some(now_iso.clone());
+                auto_gc_triggered = true;
+            }
+        }
+
+        state.last_checked_utc = Some(now_iso.clone());
+        if !opts.dry_run {
+            let mut s_json = serde_json::to_string_pretty(&state)?;
+            s_json.push('\n');
+            write_atomic_utf8(&state_path, &s_json)?;
+        }
+
+        let summary_msg = format!(
+            "reason={} dryRun={} commit={}% used={}G standby={}G regime={} inf={} wsl={}",
+            opts.reason,
+            opts.dry_run,
+            os_mem.commit_pct,
+            os_mem.used_gb,
+            delta.standby_gb,
+            delta.cache_regime,
+            inf_action,
+            wsl_action
+        );
+        if !opts.dry_run {
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(&out_dir),
+                main_dir: opts.main_dir,
+                component: "governor",
+                event: "governor_tick",
+                message: &summary_msg,
+                level: if spike_triggers.is_empty() {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                },
+                op_id: &op_id,
+                data: None,
+            });
+        }
+
+        Ok(GovernorTickReport {
+            ts: now_iso,
+            op_id,
+            reason: opts.reason.to_owned(),
+            dry_run: opts.dry_run,
+            commit_pct: os_mem.commit_pct,
+            used_gb: os_mem.used_gb,
+            standby_gb: delta.standby_gb,
+            copy_hit_delta_pct: delta.copy_read_hit_delta_pct,
+            soft_hit_pct: delta.soft_fault_hit_pct,
+            cache_regime: delta.cache_regime,
+            inf_action,
+            wsl_action,
+            orphans_pruned,
+            temp_hygiene_mb: temp_hyg_mb,
+            leak_alerts,
+            spike_triggers,
+            trend_rows,
+            memcache_rebuilt,
+            log_distill_ran,
+            auto_gc_triggered,
+        })
+    })
+}

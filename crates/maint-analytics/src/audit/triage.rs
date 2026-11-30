@@ -1,0 +1,132 @@
+use super::runner::AuditConstraintRow;
+use serde_json::{json, Value};
+
+fn action_entry(
+    id: &str,
+    tier: &str,
+    reason: String,
+    cli_args: Vec<String>,
+    plan_target: Option<&str>,
+) -> Value {
+    json!({
+        "id": id,
+        "tier": tier,
+        "reason": reason,
+        "cliArgs": cli_args,
+        "planTarget": plan_target,
+    })
+}
+
+/// Derive concrete, agent-executable `triage.nextActions` from constraint failures and cleanable disk totals.
+#[must_use]
+pub fn build_next_actions(
+    constraints: &[AuditConstraintRow],
+    totals: &Value,
+    sys_drv: &str,
+) -> Vec<Value> {
+    let mut actions: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut push_unique = |act: Value| {
+        let key = act
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !key.is_empty() && seen_ids.insert(key) {
+            actions.push(act);
+        }
+    };
+
+    let cleanable_bytes = totals
+        .get("cleanableBytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if cleanable_bytes > 500 * 1_048_576 {
+        let mb = (cleanable_bytes as f64 / 1_048_576.0).round() as u64;
+        push_unique(action_entry(
+            "clean.plan_safe",
+            "T1_USER_AUTO_SAFE",
+            format!("{sys_drv} cleanable cache reached {mb}MB (>500MB)"),
+            vec![
+                "clean".to_owned(),
+                "--categories".to_owned(),
+                "A1,A3,A4,A8,A12,A13,A15".to_owned(),
+            ],
+            Some("clean"),
+        ));
+    }
+
+    for row in constraints.iter().filter(|c| !c.pass) {
+        match row.id.as_str() {
+            "CON-DISK-01" | "CON-DISK-02" => {
+                push_unique(action_entry(
+                    "autogc.dry_run",
+                    "T1_USER_AUTO_SAFE",
+                    format!("{}: {}", row.id, row.detail),
+                    vec!["autogc".to_owned(), "--dry-run".to_owned()],
+                    Some("autogc"),
+                ));
+            }
+            "CON-AGENT-01" => {
+                push_unique(action_entry(
+                    "distill.clean",
+                    "T1_USER_AUTO_SAFE",
+                    format!("{}: {}", row.id, row.detail),
+                    vec!["distill".to_owned(), "--mode".to_owned(), "clean".to_owned()],
+                    Some("autogc"),
+                ));
+            }
+            "CON-PORT-01" | "CON-PORT-02" | "CON-PORT-03" | "CON-PORT-04" => {
+                push_unique(action_entry(
+                    "net.verify",
+                    "T0_READONLY",
+                    format!("{}: {}", row.id, row.detail),
+                    vec!["net-verify".to_owned()],
+                    None,
+                ));
+            }
+            "CON-ELEV-01" | "CON-DISK-03" | "CON-MEM-01" => {
+                push_unique(action_entry(
+                    "elevated.inspect_uac",
+                    row.tier.as_str(),
+                    format!("{}: {}", row.id, row.detail),
+                    vec!["audit".to_owned(), "--scope".to_owned(), "Security".to_owned()],
+                    None,
+                ));
+            }
+            "CON-LOG-01" => {
+                push_unique(action_entry(
+                    "logs.distill",
+                    "T1_USER_AUTO_SAFE",
+                    format!("{}: {}", row.id, row.detail),
+                    vec!["report".to_owned(), "logs".to_owned(), "--hours".to_owned(), "24".to_owned()],
+                    None,
+                ));
+            }
+            "CON-INF-01" | "CON-WSL-01" => {
+                push_unique(action_entry(
+                    "governor.once",
+                    "T1_USER_AUTO_SAFE",
+                    format!("{}: {}", row.id, row.detail),
+                    vec![
+                        "governor".to_owned(),
+                        "--once".to_owned(),
+                        "--dry-run".to_owned(),
+                    ],
+                    None,
+                ));
+            }
+            _ => {
+                push_unique(action_entry(
+                    &format!("inspect.{}", row.id.to_ascii_lowercase()),
+                    row.tier.as_str(),
+                    format!("{}: {}", row.id, row.detail),
+                    vec!["audit".to_owned(), "--scope".to_owned(), "Quick".to_owned()],
+                    None,
+                ));
+            }
+        }
+    }
+
+    actions
+}

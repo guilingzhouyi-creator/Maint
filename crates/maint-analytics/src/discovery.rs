@@ -1,0 +1,183 @@
+use maint_core::capabilities::{
+    build_capability_registry, CapabilityRegistry, DiscoveredAgentStore, DiscoveredVolume,
+    GpuCapability, ProbeSnapshot, ProxyCapability,
+};
+use maint_core::config::{expand_env_vars, Policy};
+use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
+use maint_win32::filesystem_ntfs::query_fixed_volumes;
+use maint_win32::memory_pdh::snapshot_processes;
+use maint_win32::nvml::query_nvidia_nvml;
+use maint_win32::os_env::decode_win_cli_bytes;
+use maint_win32::wmi_storage::query_video_controllers;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Parse UTF-16LE (default `wsl.exe --list --quiet`) or UTF-8 stdout into clean distro names.
+#[must_use]
+pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
+    let text = if raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || raw.contains(&0)) {
+        let slice = if raw.starts_with(&[0xFF, 0xFE]) {
+            &raw[2..]
+        } else {
+            raw
+        };
+        let u16s: Vec<u16> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        decode_win_cli_bytes(raw)
+    };
+    text.lines()
+        .map(|l| l.trim().trim_start_matches('\u{FEFF}'))
+        .filter(|l| !l.is_empty() && !l.contains("has no installed distributions"))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Probe installed WSL distributions on this machine without hardcoding `"Ubuntu"`.
+#[must_use]
+pub fn discover_wsl_distros() -> Vec<String> {
+    let Ok(out) = Command::new("wsl.exe")
+        .args(["--list", "--quiet"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_wsl_distro_list(&out.stdout)
+}
+
+/// Resolve `"auto"` or empty WSL distro name against discovered installations.
+#[must_use]
+pub fn resolve_wsl_distro(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        discover_wsl_distros().into_iter().next()
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Probe host capabilities (volumes, GPU, WSL, proxy stack, AI agent stores, memory bridge) cleanly.
+#[must_use]
+pub fn probe_capabilities(
+    explicit_home: Option<&Path>,
+    explicit_out_dir: Option<&Path>,
+) -> CapabilityRegistry {
+    let exe_p = std::env::current_exe().ok();
+    let res = resolve_maint_home(explicit_home, exe_p.as_deref());
+    let policy = Policy::load_from_main_dir(&res.main_dir).ok();
+    let out_dir = resolve_out_dir_from_home(&res.main_dir, explicit_out_dir);
+    let sys_drv = policy
+        .as_ref()
+        .map_or_else(
+            || {
+                std::env::var("SystemDrive")
+                    .unwrap_or_else(|_| "C:".to_owned())
+                    .trim_end_matches(['\\', '/'])
+                    .to_owned()
+            },
+            Policy::resolved_system_drive,
+        );
+
+    let volumes: Vec<DiscoveredVolume> = query_fixed_volumes()
+        .into_iter()
+        .map(|v| {
+            let is_sys = v.drive.eq_ignore_ascii_case(&sys_drv);
+            let fs_low = v.fs.to_ascii_lowercase();
+            DiscoveredVolume {
+                is_dev_drive: fs_low == "refs",
+                is_system: is_sys,
+                drive: v.drive,
+                filesystem: v.fs,
+                size_gb: v.size_gb,
+                free_gb: v.free_gb,
+            }
+        })
+        .collect();
+
+    let nv = query_nvidia_nvml();
+    let adapters = query_video_controllers();
+    let gpu = GpuCapability {
+        present: nv.is_some() || !adapters.is_empty(),
+        adapter_names: adapters.into_iter().map(|a| a.name).collect(),
+        nvml_available: nv.is_some(),
+    };
+
+    let setup_dir = policy.as_ref().map_or_else(
+        || PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\AntigravityProxyPair\setup")),
+        Policy::resolved_proxy_setup_dir,
+    );
+    let ports_present = setup_dir.join("ports.json").is_file();
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+    let bridge_present = [
+        PathBuf::from(pf).join(r"ProxyBridge\ProxyBridge_CLI.exe"),
+        setup_dir.join("ProxyBridge_CLI.exe"),
+        setup_dir.parent().map_or_else(PathBuf::new, |p| p.join("ProxyBridge_CLI.exe")),
+    ]
+    .into_iter()
+    .any(|p| p.is_file());
+    let procs = snapshot_processes(false);
+    let clash_detected = procs.iter().any(|p| {
+        p.name_lower.contains("verge-mihomo")
+            || p.name_lower.contains("clash-verge")
+            || p.name_lower.contains("clash")
+    });
+    let proxy_enabled = policy.as_ref().is_none_or(|p| p.network_profile.enabled);
+    let proxy_stack = ProxyCapability {
+        configured: proxy_enabled && ports_present,
+        ports_json_present: ports_present,
+        bridge_exe_present: bridge_present,
+        clash_detected,
+    };
+
+    let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let localapp = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default());
+    let store_candidates = [
+        ("antigravity", home_dir.join(r".gemini\antigravity")),
+        ("antigravity-ide", home_dir.join(r".gemini\antigravity-ide")),
+        ("codex", home_dir.join(".codex")),
+        ("codex-vscode", home_dir.join(".codex-vscode")),
+        ("opencode", home_dir.join(r".local\share\opencode")),
+        ("zcode", home_dir.join(".zcode")),
+        ("workbuddy", home_dir.join(".workbuddy")),
+        ("dsh", home_dir.join(".dsh")),
+        ("claude", home_dir.join(".claude")),
+        ("gemini-cli", localapp.join("gemini-cli")),
+    ];
+    let agent_stores: Vec<DiscoveredAgentStore> = store_candidates
+        .into_iter()
+        .map(|(id, p)| DiscoveredAgentStore {
+            id: id.to_owned(),
+            present: p.is_dir(),
+            path: p.display().to_string(),
+        })
+        .collect();
+
+    let memory_bridge_available = policy
+        .as_ref()
+        .is_some_and(|p| p.resolved_memory_bridge_script(&res.main_dir).is_some());
+
+    build_capability_registry(ProbeSnapshot {
+        maint_home: res.main_dir,
+        home_source: res.source.to_owned(),
+        out_dir,
+        system_drive: sys_drv,
+        volumes,
+        wsl_distros: discover_wsl_distros(),
+        gpu,
+        proxy_stack,
+        agent_stores,
+        memory_bridge_available,
+    })
+}
