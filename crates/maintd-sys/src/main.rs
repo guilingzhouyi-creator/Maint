@@ -2,16 +2,17 @@
 
 use chrono::Utc;
 use clap::Parser;
-use maint_core::config::{expand_env_vars, PortsConfig};
-use maint_core::logging::{
-    is_current_process_admin, new_op_id, rotate_log_file, write_maint_event, LogLevel, MaintEvent,
-};
-use maint_core::sync::{write_atomic_utf8, NamedEvent, NamedMutex};
+use maint_core::config::{expand_env_vars, or_pos_u32, or_pos_u64, Policy, PortsConfig};
+use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
+use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
+use maint_core::sync::write_atomic_utf8;
 use maint_win32::doh::{apply_proxy_hardening, ensure_doh_tick};
 use maint_win32::network_win::{
-    query_service_state, start_service_by_name, tcp_connect_probe, test_socks5_upstream,
-    IpInterfaceWatcher, WinServiceState,
+    is_clash_gui_proc, query_service_state, start_service_by_name, tcp_connect_probe,
+    test_socks5_upstream, IpInterfaceWatcher, WinServiceState,
 };
+use maint_win32::os_env::{is_current_process_admin, write_maint_event};
+use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{enable_ctrl_c_handler, install_shutdown_event, stop_requested};
 use maint_win32::{snapshot_processes, terminate_process_pid};
 use serde::Serialize;
@@ -94,13 +95,77 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-fn resolve_proxy_root(cli_root: Option<PathBuf>) -> PathBuf {
-    cli_root
-        .unwrap_or_else(|| PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\AntigravityProxyPair")))
+fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let t = raw.trim();
+    if t.is_empty() {
+        fallback
+    } else {
+        t
+    }
+}
+
+fn is_configured_upstream(name_lower: &str, cfg_names: &[String]) -> bool {
+    if cfg_names.is_empty() {
+        is_clash_gui_proc(name_lower)
+    } else {
+        cfg_names
+            .iter()
+            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
+    }
+}
+
+fn is_configured_bridge(name_lower: &str, cfg_names: &[String]) -> bool {
+    if cfg_names.is_empty() {
+        is_proxybridge_proc(name_lower)
+    } else {
+        cfg_names
+            .iter()
+            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
+    }
+}
+
+fn resolve_proxy_root(cli_root: Option<PathBuf>, policy: &Policy) -> PathBuf {
+    cli_root.unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)))
 }
 
 fn resolve_main_dir(cli_main: Option<PathBuf>) -> PathBuf {
-    cli_main.unwrap_or_else(|| PathBuf::from(r"C:\Maintenance"))
+    resolve_maint_home(
+        cli_main.as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+    .main_dir
+}
+
+struct SysStateSnap<'a> {
+    uptime_sec: u64,
+    status: &'a str,
+    bridge_enabled: bool,
+    bridge_port: u16,
+    upstream_port: u16,
+    port_ready: Option<bool>,
+    rapid_fails: u32,
+    fault_notified: bool,
+}
+
+fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
+    let val = serde_json::json!({
+        "schema": 1,
+        "daemon": "maintd-sys",
+        "il": "High",
+        "pid": std::process::id(),
+        "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "uptimeSec": snap.uptime_sec,
+        "status": snap.status,
+        "bridgeEnabled": snap.bridge_enabled,
+        "bridgePort": snap.bridge_port,
+        "upstreamPort": snap.upstream_port,
+        "portReady": snap.port_ready,
+        "rapidFails": snap.rapid_fails,
+        "faultNotified": snap.fault_notified,
+    });
+    if let Ok(js) = serde_json::to_string_pretty(&val) {
+        let _ = write_atomic_utf8(path, &format!("{js}\n"));
+    }
 }
 
 fn verify_admin_or_exit(self_test: bool) -> bool {
@@ -292,10 +357,6 @@ fn detect_huorong_active() -> bool {
         .any(|p| p.name_lower.contains("hipsmain") || p.name_lower.contains("sysdiag"))
 }
 
-fn is_clash_gui_proc(name_lower: &str) -> bool {
-    matches!(name_lower, "clash-verge" | "clash-verge.exe" | "clash.exe")
-}
-
 fn is_proxybridge_proc(name_lower: &str) -> bool {
     matches!(name_lower, "proxybridge_cli" | "proxybridge_cli.exe")
 }
@@ -314,10 +375,15 @@ fn spawn_doh_guard_thread(setup_dir: PathBuf, archive_dir: PathBuf, wake: Arc<Na
 
 fn main() {
     let args = Args::parse();
-    let root = resolve_proxy_root(args.root_dir);
-    let setup_dir = root.join("setup");
-    let archive_dir = setup_dir.join("archive");
     let main_dir = resolve_main_dir(args.main_dir);
+    let policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
+    let root = resolve_proxy_root(args.root_dir.clone(), &policy);
+    let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
+        root.join("setup")
+    } else {
+        policy.resolved_proxy_setup_dir()
+    };
+    let archive_dir = setup_dir.join("archive");
     let svc_log = root.join("service.log");
 
     if !verify_admin_or_exit(args.self_test) {
@@ -352,7 +418,11 @@ fn main() {
         return;
     }
 
-    let Ok(Some(_sup_mtx)) = NamedMutex::acquire_single_instance(SUPERVISOR_MUTEX) else {
+    let sup_mutex_name = non_empty_or(&policy.network_profile.supervisor_mutex, SUPERVISOR_MUTEX);
+    let wake_ev_name = non_empty_or(&policy.network_profile.sys_wake_event, DOH_WAKE_EVENT);
+    let stop_ev_name = non_empty_or(&policy.network_profile.sys_stop_event, SYS_STOP_EVENT);
+
+    let Ok(Some(_sup_mtx)) = NamedMutex::acquire_single_instance(sup_mutex_name) else {
         append_svc_log(
             &svc_log,
             "INFO",
@@ -363,7 +433,7 @@ fn main() {
 
     enable_ctrl_c_handler();
     let stop_ev = Arc::new(
-        NamedEvent::create_auto_reset(SYS_STOP_EVENT).unwrap_or_else(|_| {
+        NamedEvent::create_auto_reset(stop_ev_name).unwrap_or_else(|_| {
             match NamedEvent::create_auto_reset("Local\\MaintSysStopFallback") {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
@@ -373,7 +443,7 @@ fn main() {
     install_shutdown_event(Arc::clone(&stop_ev));
 
     let wake_ev = Arc::new(
-        NamedEvent::create_auto_reset(DOH_WAKE_EVENT).unwrap_or_else(|_| {
+        NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
             match NamedEvent::create_auto_reset("Local\\MaintSysDohFallback") {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
@@ -405,21 +475,50 @@ fn main() {
         return;
     }
 
-    let ports_cfg = PortsConfig::load(&setup_dir.join("ports.json")).unwrap_or_default();
-    let upstream_port = ports_cfg
-        .roles
-        .get("upstream")
-        .or_else(|| ports_cfg.roles.get("clash_mixed"))
-        .map(|r| r.port)
+    let ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+    let up_role = non_empty_or(&policy.network_profile.upstream_role, "upstream");
+    let br_role = non_empty_or(&policy.network_profile.bridge_role, "bridge");
+    let upstream_port = ports_cfg_opt
+        .as_ref()
+        .and_then(|c| {
+            c.roles
+                .get(up_role)
+                .or_else(|| c.roles.get("clash_mixed"))
+                .map(|r| r.port)
+        })
         .filter(|&p| p > 0)
-        .unwrap_or(8329);
-    let bridge_port = ports_cfg
-        .roles
-        .get("bridge")
-        .or_else(|| ports_cfg.roles.get("proxy_bridge_socks"))
-        .map(|r| r.port)
+        .unwrap_or(0);
+    let bridge_port = ports_cfg_opt
+        .as_ref()
+        .and_then(|c| {
+            c.roles
+                .get(br_role)
+                .or_else(|| c.roles.get("proxy_bridge_socks"))
+                .map(|r| r.port)
+        })
         .filter(|&p| p > 0)
-        .unwrap_or(34010);
+        .unwrap_or(0);
+    let bridge_enabled = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+    if !bridge_enabled {
+        append_svc_log(
+            &svc_log,
+            "INFO",
+            "ProxyBridge supervision disabled (network_profile disabled or ports.json missing)",
+        );
+    }
+
+    let backoff_sched: Vec<u64> = if policy.daemon_schedule.backoff_sec.is_empty() {
+        BACKOFF_SCHEDULE_SEC.to_vec()
+    } else {
+        policy.daemon_schedule.backoff_sec.clone()
+    };
+    let stable_req = or_pos_u32(
+        policy.daemon_schedule.stable_polls_after_start,
+        STABLE_POLLS_AFTER_START,
+    );
+    let cb_after = or_pos_u32(policy.daemon_schedule.circuit_break_after, CIRCUIT_BREAK_AFTER);
+    let hb_sec = or_pos_u64(policy.daemon_schedule.sys_heartbeat_sec, 900);
+    let base_poll_ms = or_pos_u32(policy.daemon_schedule.poll_sleep_ms, 3000);
 
     let bridge_log = root.join("bridge.log");
     let bridge_err = root.join("bridge-error.log");
@@ -432,13 +531,61 @@ fn main() {
     let mut last_port_ready: Option<bool> = None;
     let mut last_hb = Instant::now();
     let started_at = Instant::now();
+    let state_path = resolve_out_dir_from_home(&main_dir, None)
+        .join("state")
+        .join("daemon-sys-state.json");
+    write_sys_state_snapshot(
+        &state_path,
+        &SysStateSnap {
+            uptime_sec: 0,
+            status: if bridge_enabled { "online" } else { "idle_disabled" },
+            bridge_enabled,
+            bridge_port,
+            upstream_port,
+            port_ready: None,
+            rapid_fails: 0,
+            fault_notified: false,
+        },
+    );
 
     while !stop_requested() {
+        if !bridge_enabled {
+            if last_hb.elapsed().as_secs() >= hb_sec {
+                write_sys_state_snapshot(
+                    &state_path,
+                    &SysStateSnap {
+                        uptime_sec: started_at.elapsed().as_secs(),
+                        status: "idle_disabled",
+                        bridge_enabled: false,
+                        bridge_port,
+                        upstream_port,
+                        port_ready: None,
+                        rapid_fails: 0,
+                        fault_notified: false,
+                    },
+                );
+                append_svc_log(
+                    &svc_log,
+                    "INFO",
+                    &format!(
+                        "event=heartbeat uptime_min={} proxy_supervision=SKIPPED",
+                        started_at.elapsed().as_secs() / 60,
+                    ),
+                );
+                last_hb = Instant::now();
+            }
+            let _ = stop_ev.wait(base_poll_ms);
+            continue;
+        }
         let procs = snapshot_processes(false);
-        let clash_gui_running = procs.iter().any(|p| is_clash_gui_proc(&p.name_lower));
+        let clash_gui_running = procs.iter().any(|p| {
+            is_configured_upstream(&p.name_lower, &policy.network_profile.upstream_process_names)
+        });
         let bridge_pids: Vec<u32> = procs
             .iter()
-            .filter(|p| is_proxybridge_proc(&p.name_lower))
+            .filter(|p| {
+                is_configured_bridge(&p.name_lower, &policy.network_profile.bridge_process_names)
+            })
             .map(|p| p.pid)
             .collect();
 
@@ -505,11 +652,11 @@ fn main() {
             last_port_ready = Some(port_ready);
         }
 
-        let mut next_wait_ms = 3000u32;
+        let mut next_wait_ms = base_poll_ms;
         if port_ready {
             port_down_streak = 0;
             stable_hits = stable_hits.saturating_add(1);
-            if stable_hits >= STABLE_POLLS_AFTER_START && (rapid_fails > 0 || fault_notified) {
+            if stable_hits >= stable_req && (rapid_fails > 0 || fault_notified) {
                 append_svc_log(
                     &svc_log,
                     "INFO",
@@ -578,9 +725,9 @@ fn main() {
                         } else {
                             rapid_fails = rapid_fails.saturating_add(1);
                             let idx = (rapid_fails.saturating_sub(1) as usize)
-                                .min(BACKOFF_SCHEDULE_SEC.len() - 1);
-                            let wait_sec = BACKOFF_SCHEDULE_SEC[idx];
-                            if rapid_fails >= CIRCUIT_BREAK_AFTER && !fault_notified {
+                                .min(backoff_sched.len() - 1);
+                            let wait_sec = backoff_sched[idx];
+                            if rapid_fails >= cb_after && !fault_notified {
                                 fault_notified = true;
                                 let hr = detect_huorong_active();
                                 append_svc_log(
@@ -605,13 +752,26 @@ fn main() {
             }
         }
 
-        if last_hb.elapsed().as_secs() >= 900 {
+        if last_hb.elapsed().as_secs() >= hb_sec {
             let up_ok = test_socks5_upstream("127.0.0.1", upstream_port, 400);
+            write_sys_state_snapshot(
+                &state_path,
+                &SysStateSnap {
+                    uptime_sec: started_at.elapsed().as_secs(),
+                    status: "online",
+                    bridge_enabled,
+                    bridge_port,
+                    upstream_port,
+                    port_ready: last_port_ready,
+                    rapid_fails,
+                    fault_notified,
+                },
+            );
             append_svc_log(
                 &svc_log,
                 "INFO",
                 &format!(
-                    "event=heartbeat uptime_min={} port34010={port_ready} upstream8329={up_ok} inst={} rapid_fails={rapid_fails}",
+                    "event=heartbeat uptime_min={} bridge_port={bridge_port} bridge_ready={port_ready} upstream_port={upstream_port} upstream_ok={up_ok} inst={} rapid_fails={rapid_fails}",
                     started_at.elapsed().as_secs() / 60,
                     bridge_pids.len()
                 ),
@@ -629,6 +789,19 @@ fn main() {
         .map(|p| p.pid)
         .collect();
     stop_all_bridges(&mut child, &final_pids);
+    write_sys_state_snapshot(
+        &state_path,
+        &SysStateSnap {
+            uptime_sec: started_at.elapsed().as_secs(),
+            status: "stopped",
+            bridge_enabled,
+            bridge_port,
+            upstream_port,
+            port_ready: Some(false),
+            rapid_fails,
+            fault_notified,
+        },
+    );
     append_svc_log(&svc_log, "INFO", "maintd-sys shutdown complete");
 }
 

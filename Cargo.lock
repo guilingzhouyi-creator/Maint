@@ -500,12 +500,15 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "hex",
  "maint-analytics",
  "maint-core",
  "maint-win32",
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
  "winreg",
 ]
@@ -526,8 +529,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "windows-sys",
- "winreg",
 ]
 
 [[package]]

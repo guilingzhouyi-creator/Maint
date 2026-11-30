@@ -3,18 +3,21 @@ use maint_analytics::gc::{
     build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent, GcLedgerItem,
 };
 use maint_core::config::{expand_env_vars, Policy};
+use maint_core::discovery::resolve_maint_home;
 use maint_core::error::{MaintError, Result};
-use maint_core::logging::{
-    decode_win_cli_bytes, is_current_process_admin, new_op_id, write_maint_event, LogLevel,
-    MaintEvent,
-};
+use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::write_atomic_utf8;
+use maint_win32::os_env::{decode_win_cli_bytes, is_current_process_admin, write_maint_event};
 use maint_win32::doh::apply_proxy_hardening;
-use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_physical_file_size, query_drive_free_gb, remove_tree_safe,
-};
+use maint_win32::filesystem_ntfs::{get_dir_stats_fast, get_physical_file_size, query_drive_free_gb, remove_tree_safe};
 use maint_win32::memory_pdh::{round_n, snapshot_processes, terminate_process_pid};
 use maint_win32::sys_info::{query_defender_telemetry, shell_execute_elevated};
+use maint_win32::win_tasks::{
+    delete_scheduled_task, run_scheduled_task, set_scheduled_task_enabled, stop_scheduled_task,
+};
+use maint_win32::wmi_storage::{
+    configure_defender_exclusions_and_cpu, query_mmagent_status, query_volumes_devdrive_info,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -123,6 +126,37 @@ fn is_safe_task_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '-' | '_' | '.' | ' '))
 }
 
+fn is_safe_defender_exclusion(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() >= 4
+        && s.len() <= 260
+        && !s.contains(['\'', '"', '`', ';', '|', '&', '$', '\r', '\n', '*', '?'])
+        && !matches!(s.trim_end_matches(['\\', '/']).len(), 0..=2)
+}
+
+fn is_allowed_git_repo(repo_dir: &Path, main_dir: &Path, policy: &Policy) -> bool {
+    let norm_target = maint_core::config::normalize_win_path(repo_dir).to_ascii_lowercase();
+    if norm_target.is_empty() {
+        return false;
+    }
+    let norm_main = maint_core::config::normalize_win_path(main_dir).to_ascii_lowercase();
+    if norm_target == norm_main {
+        return true;
+    }
+    for raw_root in &policy.code_roots {
+        let exp = expand_env_vars(raw_root);
+        let root_norm = maint_core::config::normalize_win_path(Path::new(&exp)).to_ascii_lowercase();
+        if root_norm.is_empty() {
+            continue;
+        }
+        if norm_target == root_norm || norm_target.starts_with(&format!("{root_norm}\\")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
     if !p.is_dir() {
         return 0.0;
@@ -163,15 +197,13 @@ fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wait_stop_resident_daemons(bin_dir: &Path) {
-    for tn in [
-        r"\ProxyBridge-Supervisor",
-        r"\PC-Maintenance-RuntimeGovernor",
-    ] {
-        let _ = Command::new("schtasks.exe")
-            .args(["/end", "/tn", tn])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+fn wait_stop_resident_daemons(bin_dir: &Path, sup_task: Option<&str>) {
+    let mut tasks = vec![r"\PC-Maintenance-RuntimeGovernor"];
+    if let Some(st) = sup_task.map(str::trim).filter(|s| !s.is_empty() && is_safe_task_name(s)) {
+        tasks.insert(0, st);
+    }
+    for tn in tasks {
+        let _ = stop_scheduled_task(tn);
     }
     for attempt in 0..30 {
         let procs = snapshot_processes(false);
@@ -206,18 +238,15 @@ fn wait_stop_resident_daemons(bin_dir: &Path) {
     }
 }
 
-fn ensure_start_resident_daemons(executed: &mut Vec<String>) {
-    let tasks = [
-        (r"\ProxyBridge-Supervisor", "maintd-sys"),
-        (r"\PC-Maintenance-RuntimeGovernor", "maintd-user"),
-    ];
+fn ensure_start_resident_daemons(executed: &mut Vec<String>, sup_task: Option<&str>) {
+    let mut tasks = vec![(r"\PC-Maintenance-RuntimeGovernor", "maintd-user")];
+    if let Some(st) = sup_task.map(str::trim).filter(|s| !s.is_empty() && is_safe_task_name(s)) {
+        tasks.insert(0, (st, "maintd-sys"));
+    }
     for (tn, stem) in tasks {
         let mut alive = false;
         for try_idx in 0..3 {
-            let _ = Command::new("schtasks.exe")
-                .args(["/run", "/tn", tn])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            let _ = run_scheduled_task(tn);
             for _ in 0..8 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 if snapshot_processes(false)
@@ -252,7 +281,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     let raw = fs::read_to_string(plan_path)?;
     let plan: UacPlan = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
     let main_dir = if plan.main_dir.trim().is_empty() {
-        PathBuf::from(r"C:\Maintenance")
+        resolve_maint_home(None, std::env::current_exe().ok().as_deref()).main_dir
     } else {
         PathBuf::from(&plan.main_dir)
     };
@@ -264,8 +293,11 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         plan.op_id.clone()
     };
 
-    let c_before = query_drive_free_gb("C:");
-    let r_before = query_drive_free_gb("R:");
+    let sys_drv = policy.resolved_system_drive();
+    let sys_key = sys_drv.trim_end_matches(':').to_owned();
+    let dev_drv_opt = policy.resolved_dev_drive_prefix();
+    let c_before = query_drive_free_gb(&sys_drv);
+    let r_before = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
     let mut executed = Vec::new();
     let mut errors = Vec::new();
     let mut tot_mb = 0.0_f64;
@@ -276,12 +308,12 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     let mut rec_reclaim = |id: &str, cat: &str, path: &Path, mb: f64| {
         if mb >= 0.05 {
             tot_mb += mb;
-            *by_drive.entry("C".to_owned()).or_insert(0.0) += mb;
+            *by_drive.entry(sys_key.clone()).or_insert(0.0) += mb;
             *by_cat.entry(cat.to_owned()).or_insert(0.0) += mb;
             items.push(GcLedgerItem {
                 id: id.to_owned(),
                 cat: cat.to_owned(),
-                drive: "C".to_owned(),
+                drive: sys_key.clone(),
                 mb,
                 target: path.display().to_string(),
             });
@@ -317,11 +349,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
 
     for tn in &plan.disable_tasks {
         if is_safe_task_name(tn) {
-            let ok = Command::new("schtasks.exe")
-                .args(["/Change", "/TN", tn.trim(), "/Disable"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = set_scheduled_task_enabled(tn.trim(), false).is_ok();
             executed.push(format!("DisableTask:{tn}={ok}"));
         } else {
             errors.push(format!("Rejected unsafe task name: {tn}"));
@@ -330,11 +358,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
 
     for tn in &plan.remove_tasks {
         if is_safe_task_name(tn) {
-            let ok = Command::new("schtasks.exe")
-                .args(["/Delete", "/TN", tn.trim(), "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = delete_scheduled_task(tn.trim()).is_ok();
             executed.push(format!("RemoveTask:{tn}={ok}"));
         } else {
             errors.push(format!("Rejected unsafe task name: {tn}"));
@@ -362,8 +386,10 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\",
                 )
             {
-                let _ = hklm.delete_subkey_all(sub);
-                executed.push(format!("PruneDeadHklm:{sub}"));
+                match hklm.delete_subkey_all(sub) {
+                    Ok(()) => executed.push(format!("PruneDeadHklm:{sub}")),
+                    Err(e) => errors.push(format!("PruneDeadHklm {sub}: {e}")),
+                }
             } else {
                 errors.push(format!("Disallowed HKLM uninstall path: {sub}"));
             }
@@ -376,7 +402,11 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .is_ok_and(|s| s.success());
-        executed.push(format!("VssCheck:{ok}"));
+        if ok {
+            executed.push("VssCheck:ok".to_owned());
+        } else {
+            errors.push("VssCheck failed".to_owned());
+        }
     }
 
     let snap_path = out_dir.join(r"reports\elevated-system-snapshot.json");
@@ -390,49 +420,39 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     let mut snap_touched = false;
 
     if plan.optimize_dev_drive_defender || !plan.extra_exclusions.is_empty() {
-        let mut excls: Vec<String> = policy
-            .system_tuning
-            .defender_dev_exclusions
-            .iter()
-            .map(|e| expand_env_vars(e))
-            .collect();
-        for x in &plan.extra_exclusions {
-            let ex = expand_env_vars(x);
-            if !ex.trim().is_empty() && !excls.contains(&ex) {
+        let mut excls: Vec<String> = Vec::new();
+        for raw_ex in &policy.system_tuning.defender_dev_exclusions {
+            let ex = expand_env_vars(raw_ex);
+            if is_safe_defender_exclusion(&ex) && !excls.contains(&ex) {
                 excls.push(ex);
             }
         }
-        let quoted: Vec<String> = excls
-            .iter()
-            .map(|p| format!("'{}'", p.replace('\'', "''")))
-            .collect();
-        if !quoted.is_empty() {
-            let factor = policy.system_tuning.defender_scan_cpu_factor.clamp(10, 50);
-            let ps_script = format!(
-                "Add-MpPreference -ExclusionPath @({}) -ErrorAction SilentlyContinue; Set-MpPreference -ScanAvgCPULoadFactor {factor} -ErrorAction SilentlyContinue",
-                quoted.join(",")
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+        for x in &plan.extra_exclusions {
+            let ex = expand_env_vars(x);
+            if !is_safe_defender_exclusion(&ex) {
+                errors.push(format!("Rejected unsafe Defender exclusion: {x}"));
+            } else if !excls.contains(&ex) {
+                excls.push(ex);
+            }
+        }
+        if !excls.is_empty() {
+            let factor = policy.system_tuning.defender_scan_cpu_factor.clamp(10, 50) as u8;
+            if let Err(e) = configure_defender_exclusions_and_cpu(&excls, factor) {
+                errors.push(format!("Defender preference update failed: {e}"));
+            }
         }
         let mut dev_drives = serde_json::Map::new();
-        for drv in ["C:", "R:", "E:"] {
-            if let Ok(out) = Command::new("fsutil.exe")
-                .args(["devdrv", "query", drv])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
-                combined.extend_from_slice(&out.stdout);
-                combined.extend_from_slice(&out.stderr);
-                let txt = decode_win_cli_bytes(&combined)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                dev_drives.insert(drv.to_owned(), json!(txt));
-            }
+        for v in query_volumes_devdrive_info() {
+            dev_drives.insert(
+                v.drive_letter.clone(),
+                json!({
+                    "filesystem": v.filesystem,
+                    "fileSystemType": v.file_system_type,
+                    "volumeFlags": v.volume_flags,
+                    "healthStatus": v.health_status,
+                    "isDevDrive": v.is_dev_drive,
+                }),
+            );
         }
         let def = query_defender_telemetry();
         if let Some(m) = snap_obj.as_object_mut() {
@@ -463,38 +483,40 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     if plan.tune_memory_agent || plan.system_hygiene {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let mut mm_reg_val = serde_json::Value::Null;
-        if let Ok(mm) = hklm.open_subkey_with_flags(
+        match hklm.open_subkey_with_flags(
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
             KEY_READ | KEY_WRITE,
         ) {
-            let dpe = u32::from(policy.system_tuning.disable_paging_executive);
-            let _ = mm.set_value("DisablePagingExecutive", &dpe);
-            let _ = mm.set_value("LargeSystemCache", &0u32);
-            mm_reg_val = json!({
-                "disablePagingExecutive": mm.get_value::<u32, _>("DisablePagingExecutive").ok(),
-                "largeSystemCache": mm.get_value::<u32, _>("LargeSystemCache").ok(),
-                "clearPageFileAtShutdown": mm.get_value::<u32, _>("ClearPageFileAtShutdown").ok(),
-                "pagingFiles": mm.get_value::<Vec<String>, _>("PagingFiles").unwrap_or_default(),
-            });
+            Ok(mm) => {
+                let dpe = u32::from(policy.system_tuning.disable_paging_executive);
+                if let Err(e) = mm.set_value("DisablePagingExecutive", &dpe) {
+                    errors.push(format!("Set DisablePagingExecutive: {e}"));
+                }
+                if let Err(e) = mm.set_value("LargeSystemCache", &0u32) {
+                    errors.push(format!("Set LargeSystemCache: {e}"));
+                }
+                mm_reg_val = json!({
+                    "disablePagingExecutive": mm.get_value::<u32, _>("DisablePagingExecutive").ok(),
+                    "largeSystemCache": mm.get_value::<u32, _>("LargeSystemCache").ok(),
+                    "clearPageFileAtShutdown": mm.get_value::<u32, _>("ClearPageFileAtShutdown").ok(),
+                    "pagingFiles": mm.get_value::<Vec<String>, _>("PagingFiles").unwrap_or_default(),
+                });
+            }
+            Err(e) => errors.push(format!("Open Memory Management registry failed: {e}")),
         }
-        if let Ok(pwr) = hklm.open_subkey_with_flags(
+        match hklm.open_subkey_with_flags(
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
             KEY_READ | KEY_WRITE,
         ) {
-            let _ = pwr.set_value("HiberbootEnabled", &0u32);
+            Ok(pwr) => {
+                if let Err(e) = pwr.set_value("HiberbootEnabled", &0u32) {
+                    errors.push(format!("Set HiberbootEnabled: {e}"));
+                }
+            }
+            Err(e) => errors.push(format!("Open Power registry failed: {e}")),
         }
         if plan.tune_memory_agent {
-            let mm_agent_val = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-MMAgent | Select-Object MemoryCompression,PageCombining,ApplicationLaunchPrefetching,OperationAPI,MaxOperationAPIFiles | ConvertTo-Json -Compress",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .ok()
-                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+            let mm_agent_val = query_mmagent_status();
             if let Some(m) = snap_obj.as_object_mut() {
                 m.insert("schema".to_owned(), json!(1));
                 m.insert(
@@ -505,11 +527,11 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                     m.insert(
                         "mmAgent".to_owned(),
                         json!({
-                            "memoryCompression": ma.get("MemoryCompression").and_then(|v| v.as_bool()),
-                            "pageCombining": ma.get("PageCombining").and_then(|v| v.as_bool()),
-                            "applicationLaunchPrefetching": ma.get("ApplicationLaunchPrefetching").and_then(|v| v.as_bool()),
-                            "operationAPI": ma.get("OperationAPI").and_then(|v| v.as_bool()),
-                            "maxOperationAPIFiles": ma.get("MaxOperationAPIFiles").and_then(|v| v.as_u64()),
+                            "memoryCompression": ma.memory_compression,
+                            "pageCombining": ma.page_combining,
+                            "applicationLaunchPrefetching": ma.application_launch_prefetching,
+                            "operationAPI": ma.operation_api,
+                            "maxOperationAPIFiles": ma.max_operation_api_files,
                         }),
                     );
                 }
@@ -534,21 +556,39 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
         {
-            let _ = Command::new("wsl.exe")
+            match Command::new("wsl.exe")
                 .arg("--shutdown")
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output()
+            {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => errors.push(format!(
+                    "wsl --shutdown failed: {}",
+                    decode_win_cli_bytes(&o.stderr).trim()
+                )),
+                Err(e) => errors.push(format!("wsl --shutdown spawn failed: {e}")),
+            }
             let before_b = get_physical_file_size(&vp).unwrap_or(0);
             let script = format!(
                 "select vdisk file=\"{}\"\nattach vdisk readonly\ncompact vdisk\ndetach vdisk\n",
                 vp.display()
             );
             let tmp_s = out_dir.join("logs").join("diskpart-compact.txt");
-            if write_atomic_utf8(&tmp_s, &script).is_ok() {
-                let _ = Command::new("diskpart.exe")
+            if let Err(e) = write_atomic_utf8(&tmp_s, &script) {
+                errors.push(format!("Write diskpart script failed: {e}"));
+            } else {
+                match Command::new("diskpart.exe")
                     .args(["/s", &tmp_s.to_string_lossy()])
                     .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => errors.push(format!(
+                        "diskpart compact failed: {}",
+                        decode_win_cli_bytes(&o.stderr).trim()
+                    )),
+                    Err(e) => errors.push(format!("diskpart spawn failed: {e}")),
+                }
                 let _ = fs::remove_file(&tmp_s);
             }
             let after_b = get_physical_file_size(&vp).unwrap_or(before_b);
@@ -565,8 +605,12 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         }
     }
 
+    let sup_task_opt = policy
+        .network_profile
+        .enabled
+        .then_some(policy.network_profile.supervisor_task_name.as_str());
     if plan.restart_daemons {
-        wait_stop_resident_daemons(&main_dir.join("bin"));
+        wait_stop_resident_daemons(&main_dir.join("bin"), sup_task_opt);
     }
 
     for sp in &plan.sync_pairs {
@@ -583,50 +627,73 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     }
 
     if plan.restart_daemons {
-        ensure_start_resident_daemons(&mut executed);
+        ensure_start_resident_daemons(&mut executed, sup_task_opt);
     }
 
     if let Some(ref note) = plan.manual_log_note {
         let man = PathBuf::from(expand_env_vars(&policy.manual_path));
         if man.is_file() && !note.trim().is_empty() {
-            if let Ok(cur) = fs::read_to_string(&man) {
-                let stamp = Utc::now().format("%Y-%m-%d").to_string();
-                let updated = format!("<!-- maint-update: {stamp} {note} -->\n{cur}");
-                let _ = write_atomic_utf8(&man, &updated);
-                executed.push("ManualLog:updated".to_owned());
+            match fs::read_to_string(&man) {
+                Ok(cur) => {
+                    let stamp = Utc::now().format("%Y-%m-%d").to_string();
+                    let updated = format!("<!-- maint-update: {stamp} {note} -->\n{cur}");
+                    match write_atomic_utf8(&man, &updated) {
+                        Ok(()) => executed.push("ManualLog:updated".to_owned()),
+                        Err(e) => errors.push(format!("ManualLog write failed: {e}")),
+                    }
+                }
+                Err(e) => errors.push(format!("ManualLog read failed: {e}")),
             }
         }
     }
 
     for gc in &plan.git_commits {
-        let repo = Path::new(&gc.repo_dir);
+        let repo = PathBuf::from(expand_env_vars(&gc.repo_dir));
+        if !is_allowed_git_repo(&repo, &main_dir, &policy) {
+            errors.push(format!("Rejected disallowed git repo outside code_roots: {}", gc.repo_dir));
+            continue;
+        }
+        let repo_str = repo.display().to_string();
         if repo.join(".git").is_dir() && !gc.message.trim().is_empty() {
             if gc.add_all {
-                let _ = Command::new("git.exe")
-                    .args(["-C", &gc.repo_dir, "add", "-A"])
+                match Command::new("git.exe")
+                    .args(["-C", &repo_str, "add", "-A"])
                     .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        errors.push(format!(
+                            "GitAdd {repo_str}: {}",
+                            decode_win_cli_bytes(&o.stderr).trim()
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        errors.push(format!("GitAdd {repo_str}: {e}"));
+                        continue;
+                    }
+                }
             }
             let out = Command::new("git.exe")
-                .args(["-C", &gc.repo_dir, "commit", "-m", &gc.message])
+                .args(["-C", &repo_str, "commit", "-m", &gc.message])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             match out {
                 Ok(o) if o.status.success() => {
-                    executed.push(format!("GitCommit:{}=ok", gc.repo_dir))
+                    executed.push(format!("GitCommit:{repo_str}=ok"))
                 }
                 Ok(o) => errors.push(format!(
-                    "GitCommit {}: {}",
-                    gc.repo_dir,
+                    "GitCommit {repo_str}: {}",
                     decode_win_cli_bytes(&o.stderr).trim()
                 )),
-                Err(e) => errors.push(format!("GitCommit {}: {e}", gc.repo_dir)),
+                Err(e) => errors.push(format!("GitCommit {repo_str}: {e}")),
             }
         }
     }
 
-    let c_after = query_drive_free_gb("C:");
-    let r_after = query_drive_free_gb("R:");
+    let c_after = query_drive_free_gb(&sys_drv);
+    let r_after = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
     if tot_mb >= 0.1 {
         let _ = write_maint_gc_event(
             &out_dir,
@@ -721,5 +788,28 @@ mod tests {
         assert!(!is_valid_msi_guid("bad & whoami"));
         assert!(is_safe_task_name(r"\ProxyBridge-Supervisor"));
         assert!(!is_safe_task_name("task & cmd /c calc"));
+        assert!(is_safe_defender_exclusion(r"R:\CODE\repo"));
+        assert!(!is_safe_defender_exclusion(r"C:\"));
+        assert!(!is_safe_defender_exclusion("bad';rm -rf"));
+
+        let policy = Policy {
+            code_roots: vec![r"R:\CODE".to_owned()],
+            ..Default::default()
+        };
+        assert!(is_allowed_git_repo(
+            Path::new(r"R:\CODE\pc-maintenance-rs"),
+            Path::new(r"C:\Maintenance"),
+            &policy
+        ));
+        assert!(is_allowed_git_repo(
+            Path::new(r"C:\Maintenance"),
+            Path::new(r"C:\Maintenance"),
+            &policy
+        ));
+        assert!(!is_allowed_git_repo(
+            Path::new(r"C:\Windows\System32"),
+            Path::new(r"C:\Maintenance"),
+            &policy
+        ));
     }
 }

@@ -1,0 +1,658 @@
+use crate::protocol::{print_value, CliOutputFormat};
+use chrono::{DateTime, Duration, Utc};
+use clap::ValueEnum;
+use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
+use maint_analytics::clean::{run_clean, CleanOpts};
+use maint_core::config::Policy;
+use maint_core::error::{MaintError, Result};
+use maint_core::sync::write_atomic_utf8;
+use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const PLAN_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_TTL_MINUTES: i64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliPlanTarget {
+    Clean,
+    Autogc,
+    All,
+}
+
+impl CliPlanTarget {
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Autogc => "autogc",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PlanStep {
+    #[serde(rename = "stepId")]
+    pub step_id: String,
+    pub kind: String,
+    pub tier: String,
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    #[serde(rename = "targetPath")]
+    pub target_path: String,
+    #[serde(rename = "estimatedMb")]
+    pub estimated_mb: f64,
+    #[serde(rename = "safeAuto")]
+    pub safe_auto: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct MaintPlan {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(rename = "planId")]
+    pub plan_id: String,
+    #[serde(rename = "createdAtUtc")]
+    pub created_at_utc: String,
+    #[serde(rename = "expiresAtUtc")]
+    pub expires_at_utc: String,
+    #[serde(rename = "maintHome")]
+    pub maint_home: String,
+    #[serde(rename = "outDir")]
+    pub out_dir: String,
+    pub target: String,
+    pub steps: Vec<PlanStep>,
+    #[serde(rename = "fingerprintSha256")]
+    pub fingerprint_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RollbackItem {
+    #[serde(rename = "stepId")]
+    pub step_id: String,
+    #[serde(rename = "originalPath")]
+    pub original_path: String,
+    #[serde(rename = "quarantinedPath")]
+    pub quarantined_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RollbackReceipt {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(rename = "planId")]
+    pub plan_id: String,
+    #[serde(rename = "appliedAtUtc")]
+    pub applied_at_utc: String,
+    pub items: Vec<RollbackItem>,
+}
+
+fn is_safe_plan_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn compute_steps_sha256(steps: &[PlanStep]) -> Result<String> {
+    let raw = serde_json::to_vec(steps)?;
+    let mut hasher = Sha256::new();
+    hasher.update(raw);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn quarantine_root(out_dir: &Path, plan_id: &str) -> PathBuf {
+    out_dir.join("quarantine").join(plan_id)
+}
+
+fn move_to_or_from_quarantine(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if src.is_dir() {
+        copy_dir_recursive(src, dst)?;
+        fs::remove_dir_all(src)?;
+    } else {
+        fs::copy(src, dst)?;
+        fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let ent = entry?;
+        let p = ent.path();
+        let target = dst.join(ent.file_name());
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if meta.is_file() {
+            fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build an immutable, fingerprinted, short-TTL remediation plan without side effects.
+pub(crate) fn build_plan_from_scan(
+    main_dir: &Path,
+    out_dir: &Path,
+    target: CliPlanTarget,
+    categories: &[String],
+    max_temp_days: i64,
+) -> Result<MaintPlan> {
+    let policy = Policy::load_from_main_dir(main_dir)?;
+    let now = Utc::now();
+    let plan_id = format!("plan-{}-{}", now.format("%Y%m%dT%H%M%SZ"), std::process::id());
+    let mut steps = Vec::new();
+    let mut next_idx = 1usize;
+
+    if matches!(target, CliPlanTarget::Clean | CliPlanTarget::All) {
+        let cats = if categories.is_empty() {
+            vec![
+                "A1".to_owned(),
+                "A3".to_owned(),
+                "A4".to_owned(),
+                "A8".to_owned(),
+                "A12".to_owned(),
+                "A13".to_owned(),
+                "A15".to_owned(),
+            ]
+        } else {
+            categories.to_vec()
+        };
+        let rep = run_clean(CleanOpts {
+            main_dir,
+            out_dir_override: Some(out_dir),
+            categories: cats,
+            paths: Vec::new(),
+            approve: false,
+            max_temp_days,
+        })?;
+        for act in rep.actions {
+            if act.before_mb <= 0.0 {
+                continue;
+            }
+            let p = Path::new(&act.target);
+            if policy.is_protected_path(p) {
+                continue;
+            }
+            steps.push(PlanStep {
+                step_id: format!("S{next_idx:03}"),
+                kind: "QuarantineClean".to_owned(),
+                tier: "T1_USER_AUTO_SAFE".to_owned(),
+                action_id: act.category,
+                target_path: act.target,
+                estimated_mb: act.before_mb,
+                safe_auto: true,
+            });
+            next_idx += 1;
+        }
+    }
+
+    if matches!(target, CliPlanTarget::Autogc | CliPlanTarget::All) {
+        let ag = run_auto_gc(&AutoGcOpts {
+            main_dir,
+            out_dir_override: Some(out_dir),
+            approve: false,
+            auto_safe_tier1: false,
+            dry_run: true,
+            include_dormant_scan: false,
+            force_cargo_sweep: false,
+            auto_compact_cold: false,
+            skip_context_audit: true,
+            ids: Vec::new(),
+            categories: Vec::new(),
+            compact_only: false,
+            include_soft_locked: false,
+        })?;
+        for cand in ag.candidates {
+            if !cand.safe_auto || cand.locked || cand.reclaimable_bytes == 0 {
+                continue;
+            }
+            if cand.action_kind != "RemoveDir" {
+                continue;
+            }
+            let p = Path::new(&cand.path);
+            if policy.is_protected_path(p) {
+                continue;
+            }
+            steps.push(PlanStep {
+                step_id: format!("S{next_idx:03}"),
+                kind: "QuarantineClean".to_owned(),
+                tier: "T1_USER_AUTO_SAFE".to_owned(),
+                action_id: cand.id,
+                target_path: cand.path,
+                estimated_mb: cand.reclaimable_mb,
+                safe_auto: true,
+            });
+            next_idx += 1;
+        }
+    }
+
+    let fingerprint_sha256 = compute_steps_sha256(&steps)?;
+    Ok(MaintPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        plan_id,
+        created_at_utc: now.to_rfc3339(),
+        expires_at_utc: (now + Duration::minutes(DEFAULT_TTL_MINUTES)).to_rfc3339(),
+        maint_home: main_dir.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        target: target.as_str().to_owned(),
+        steps,
+        fingerprint_sha256,
+    })
+}
+
+fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
+    let raw = fs::read_to_string(plan_path).map_err(|source| MaintError::IoPath {
+        path: plan_path.to_path_buf(),
+        source,
+    })?;
+    let plan: MaintPlan = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+    if plan.schema_version != PLAN_SCHEMA_VERSION {
+        return Err(MaintError::InvalidConfig(format!(
+            "unsupported plan schemaVersion {}",
+            plan.schema_version
+        )));
+    }
+    if !is_safe_plan_id(&plan.plan_id) {
+        return Err(MaintError::InvalidConfig(format!(
+            "unsafe planId `{}`",
+            plan.plan_id
+        )));
+    }
+    let expected_fp = compute_steps_sha256(&plan.steps)?;
+    if !plan.fingerprint_sha256.eq_ignore_ascii_case(&expected_fp) {
+        return Err(MaintError::InvalidConfig(
+            "plan fingerprint mismatch (plan modified)".to_owned(),
+        ));
+    }
+    let exp_dt = DateTime::parse_from_rfc3339(&plan.expires_at_utc)
+        .map_err(|e| MaintError::InvalidConfig(format!("invalid expiresAtUtc: {e}")))?
+        .with_timezone(&Utc);
+    if Utc::now() > exp_dt {
+        return Err(MaintError::InvalidConfig(format!(
+            "plan `{}` expired at {}",
+            plan.plan_id, plan.expires_at_utc
+        )));
+    }
+    for s in &plan.steps {
+        if !matches!(s.kind.as_str(), "QuarantineClean" | "LzxCompress") {
+            return Err(MaintError::InvalidConfig(format!(
+                "disallowed plan step kind `{}`",
+                s.kind
+            )));
+        }
+        if !is_safe_plan_id(&s.step_id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "unsafe stepId `{}`",
+                s.step_id
+            )));
+        }
+    }
+    let policy = Policy::load_from_main_dir(Path::new(&plan.maint_home))?;
+    Ok((plan, policy))
+}
+
+/// Apply an approved plan by quarantining removable items or running LZX compression cleanly.
+pub(crate) fn apply_plan_file(
+    plan_path: &Path,
+    out_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+) -> Result<Value> {
+    let (plan, policy) = load_and_validate_plan(plan_path)?;
+    let effective_dry_run = dry_run || !approve;
+    let q_dir = quarantine_root(out_dir, &plan.plan_id);
+    let mut rollback_items = Vec::new();
+    let mut step_results = Vec::new();
+
+    for step in &plan.steps {
+        let target = Path::new(&step.target_path);
+        if policy.is_protected_path(target) {
+            return Err(MaintError::ProtectedPath {
+                path: step.target_path.clone(),
+            });
+        }
+        if !target.exists() {
+            step_results.push(json!({
+                "stepId": step.step_id,
+                "status": "SKIPPED_MISSING",
+                "target": step.target_path,
+            }));
+            continue;
+        }
+        if effective_dry_run {
+            step_results.push(json!({
+                "stepId": step.step_id,
+                "kind": step.kind,
+                "status": "DRYRUN",
+                "target": step.target_path,
+            }));
+            continue;
+        }
+        match step.kind.as_str() {
+            "QuarantineClean" => {
+                let dst = q_dir.join("items").join(&step.step_id);
+                move_to_or_from_quarantine(target, &dst)?;
+                rollback_items.push(RollbackItem {
+                    step_id: step.step_id.clone(),
+                    original_path: step.target_path.clone(),
+                    quarantined_path: dst.display().to_string(),
+                });
+                step_results.push(json!({
+                    "stepId": step.step_id,
+                    "status": "QUARANTINED",
+                    "target": step.target_path,
+                    "quarantinedPath": dst.display().to_string(),
+                }));
+            }
+            "LzxCompress" => {
+                if target.is_dir() {
+                    let sum = compress_path_tree_lzx(target, 4096);
+                    step_results.push(json!({
+                        "stepId": step.step_id,
+                        "status": "COMPRESSED",
+                        "compressedFiles": sum.files_compressed,
+                    }));
+                } else {
+                    let ok = compress_file_lzx(target)?;
+                    step_results.push(json!({
+                        "stepId": step.step_id,
+                        "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let receipt_path = q_dir.join("rollback.json");
+    if !effective_dry_run && !rollback_items.is_empty() {
+        let receipt = RollbackReceipt {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: plan.plan_id.clone(),
+            applied_at_utc: Utc::now().to_rfc3339(),
+            items: rollback_items,
+        };
+        let mut s = serde_json::to_string_pretty(&receipt)?;
+        s.push('\n');
+        write_atomic_utf8(&receipt_path, &s)?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "planId": plan.plan_id,
+        "dryRun": effective_dry_run,
+        "stepCount": step_results.len(),
+        "rollbackManifest": if !effective_dry_run && receipt_path.is_file() {
+            Some(receipt_path.display().to_string())
+        } else {
+            None
+        },
+        "steps": step_results,
+    }))
+}
+
+/// Restore quarantined items from a plan's `rollback.json` receipt.
+pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Result<Value> {
+    let raw = fs::read_to_string(plan_path).map_err(|source| MaintError::IoPath {
+        path: plan_path.to_path_buf(),
+        source,
+    })?;
+    let val: Value = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+    let plan_id = val
+        .get("planId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MaintError::InvalidConfig("missing planId".to_owned()))?;
+    if !is_safe_plan_id(plan_id) {
+        return Err(MaintError::InvalidConfig(format!("unsafe planId `{plan_id}`")));
+    }
+    let home_dir = val
+        .get("maintHome")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let policy = home_dir
+        .as_deref()
+        .and_then(|h| Policy::load_from_main_dir(h).ok())
+        .unwrap_or_default();
+
+    let receipt_path = quarantine_root(out_dir, plan_id).join("rollback.json");
+    if !receipt_path.is_file() {
+        return Ok(json!({
+            "ok": true,
+            "planId": plan_id,
+            "status": "NO_ROLLBACK_ITEMS",
+            "restored": 0,
+        }));
+    }
+    let rec_raw = fs::read_to_string(&receipt_path)?;
+    let receipt: RollbackReceipt =
+        serde_json::from_str(rec_raw.strip_prefix('\u{FEFF}').unwrap_or(&rec_raw))?;
+    let mut results = Vec::new();
+    let mut restored_cnt = 0usize;
+    let mut remaining = Vec::new();
+
+    for item in receipt.items {
+        let orig = Path::new(&item.original_path);
+        let quar = Path::new(&item.quarantined_path);
+        if policy.is_protected_path(orig) {
+            return Err(MaintError::ProtectedPath {
+                path: item.original_path,
+            });
+        }
+        if !quar.exists() {
+            results.push(json!({ "stepId": item.step_id, "status": "MISSING_QUARANTINE" }));
+            continue;
+        }
+        if orig.exists() {
+            results.push(json!({ "stepId": item.step_id, "status": "SKIPPED_TARGET_EXISTS" }));
+            remaining.push(item);
+            continue;
+        }
+        if dry_run {
+            results.push(json!({ "stepId": item.step_id, "status": "DRYRUN_RESTORE", "target": item.original_path }));
+            remaining.push(item);
+            continue;
+        }
+        move_to_or_from_quarantine(quar, orig)?;
+        restored_cnt += 1;
+        results.push(json!({ "stepId": item.step_id, "status": "RESTORED", "target": item.original_path }));
+    }
+
+    if !dry_run {
+        if remaining.is_empty() {
+            let _ = fs::remove_dir_all(quarantine_root(out_dir, plan_id));
+        } else {
+            let updated = RollbackReceipt {
+                schema_version: receipt.schema_version,
+                plan_id: receipt.plan_id,
+                applied_at_utc: receipt.applied_at_utc,
+                items: remaining,
+            };
+            let _ = write_atomic_utf8(&receipt_path, &serde_json::to_string_pretty(&updated)?);
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "planId": plan_id,
+        "dryRun": dry_run,
+        "restored": restored_cnt,
+        "items": results,
+    }))
+}
+
+pub(crate) struct PlanCmdOpts<'a> {
+    pub main_dir: &'a Path,
+    pub out_dir: &'a Path,
+    pub target: CliPlanTarget,
+    pub categories: &'a [String],
+    pub max_temp_days: i64,
+    pub out_file: Option<&'a Path>,
+    pub format: Option<CliOutputFormat>,
+    pub agent_summary: bool,
+}
+
+pub(crate) fn cmd_plan(opts: PlanCmdOpts<'_>) -> anyhow::Result<i32> {
+    let plan = build_plan_from_scan(
+        opts.main_dir,
+        opts.out_dir,
+        opts.target,
+        opts.categories,
+        opts.max_temp_days,
+    )?;
+    let saved_path = opts
+        .out_file
+        .map(PathBuf::from)
+        .unwrap_or_else(|| opts.out_dir.join("plans").join(format!("{}.json", plan.plan_id)));
+    let mut text = serde_json::to_string_pretty(&plan)?;
+    text.push('\n');
+    write_atomic_utf8(&saved_path, &text)?;
+    let out = json!({
+        "ok": true,
+        "planPath": saved_path.display().to_string(),
+        "plan": plan,
+    });
+    print_value(&out, opts.format, opts.agent_summary)?;
+    Ok(0)
+}
+
+pub(crate) fn cmd_apply_plan(
+    plan_path: &Path,
+    out_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+    format: Option<CliOutputFormat>,
+    agent_summary: bool,
+) -> anyhow::Result<i32> {
+    let val = apply_plan_file(plan_path, out_dir, dry_run, approve)?;
+    print_value(&val, format, agent_summary)?;
+    Ok(0)
+}
+
+pub(crate) fn cmd_rollback_plan(
+    plan_path: &Path,
+    out_dir: &Path,
+    dry_run: bool,
+    format: Option<CliOutputFormat>,
+    agent_summary: bool,
+) -> anyhow::Result<i32> {
+    let val = rollback_plan_file(plan_path, out_dir, dry_run)?;
+    print_value(&val, format, agent_summary)?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::capabilities::{build_capability_registry, init_maint_home, ProbeSnapshot};
+
+    #[test]
+    fn plan_apply_quarantine_and_rollback_cycle_is_lossless_and_guarded() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        let Some(dir) = td else { return };
+        let home = dir.path().join("home");
+        let out_dir = dir.path().join("out");
+        let target_file = dir.path().join("stale_temp_blob.bin");
+        assert!(fs::write(&target_file, b"recoverable-bytes-1234").is_ok());
+
+        let reg = build_capability_registry(ProbeSnapshot {
+            maint_home: home.clone(),
+            home_source: "test".to_owned(),
+            out_dir: out_dir.clone(),
+            system_drive: "C:".to_owned(),
+            ..Default::default()
+        });
+        assert!(init_maint_home(&home, &reg, true).is_ok());
+
+        let now = Utc::now();
+        let steps = vec![PlanStep {
+            step_id: "S001".to_owned(),
+            kind: "QuarantineClean".to_owned(),
+            tier: "T1_USER_AUTO_SAFE".to_owned(),
+            action_id: "A1".to_owned(),
+            target_path: target_file.display().to_string(),
+            estimated_mb: 0.01,
+            safe_auto: true,
+        }];
+        let fp = compute_steps_sha256(&steps).ok().unwrap_or_default();
+        let plan = MaintPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-unit-test-1".to_owned(),
+            created_at_utc: now.to_rfc3339(),
+            expires_at_utc: (now + Duration::minutes(15)).to_rfc3339(),
+            maint_home: home.display().to_string(),
+            out_dir: out_dir.display().to_string(),
+            target: "clean".to_owned(),
+            steps: steps.clone(),
+            fingerprint_sha256: fp.clone(),
+        };
+        let plan_path = out_dir.join("plan.json");
+        assert!(write_atomic_utf8(&plan_path, &serde_json::to_string_pretty(&plan).unwrap_or_default()).is_ok());
+
+        // Dry run without --approve does not move file
+        assert!(apply_plan_file(&plan_path, &out_dir, false, false).is_ok());
+        assert!(target_file.is_file());
+
+        // Approved apply moves to quarantine cleanly
+        assert!(apply_plan_file(&plan_path, &out_dir, false, true).is_ok());
+        assert!(!target_file.exists());
+
+        // Rollback restores original file losslessly
+        assert!(rollback_plan_file(&plan_path, &out_dir, false).is_ok());
+        assert_eq!(fs::read(&target_file).ok().as_deref(), Some(b"recoverable-bytes-1234".as_slice()));
+
+        // Expired plan fails cleanly with exit code 30 (InvalidConfig)
+        let expired = MaintPlan {
+            expires_at_utc: (now - Duration::minutes(1)).to_rfc3339(),
+            ..plan
+        };
+        let exp_path = out_dir.join("expired.json");
+        assert!(write_atomic_utf8(&exp_path, &serde_json::to_string(&expired).unwrap_or_default()).is_ok());
+        let err = apply_plan_file(&exp_path, &out_dir, false, true);
+        assert_eq!(err.err().map(|e| e.exit_code()), Some(30));
+
+        // Disallowed step kind fails cleanly with exit code 30
+        let bad_steps = vec![PlanStep {
+            step_id: "S999".to_owned(),
+            kind: "ArbitraryShellExec".to_owned(),
+            tier: "T4".to_owned(),
+            action_id: "X".to_owned(),
+            target_path: target_file.display().to_string(),
+            estimated_mb: 0.0,
+            safe_auto: false,
+        }];
+        let bad_fp = compute_steps_sha256(&bad_steps).ok().unwrap_or_default();
+        let bad_plan = MaintPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-unit-test-bad".to_owned(),
+            created_at_utc: now.to_rfc3339(),
+            expires_at_utc: (now + Duration::minutes(15)).to_rfc3339(),
+            maint_home: home.display().to_string(),
+            out_dir: out_dir.display().to_string(),
+            target: "clean".to_owned(),
+            steps: bad_steps,
+            fingerprint_sha256: bad_fp,
+        };
+        let bad_path = out_dir.join("bad.json");
+        assert!(write_atomic_utf8(&bad_path, &serde_json::to_string(&bad_plan).unwrap_or_default()).is_ok());
+        let bad_err = apply_plan_file(&bad_path, &out_dir, false, true);
+        assert_eq!(bad_err.err().map(|e| e.exit_code()), Some(30));
+    }
+}

@@ -1,0 +1,210 @@
+use clap::ValueEnum;
+use maint_core::error::{MaintError, MaintErrorEnvelope};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+/// Unified machine/human output selector accepted globally via `--format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliOutputFormat {
+    Json,
+    Jsonl,
+    Md,
+    Human,
+}
+
+pub(crate) fn render_value<T: Serialize + ?Sized>(
+    val: &T,
+    format: Option<CliOutputFormat>,
+    compact_legacy: bool,
+) -> anyhow::Result<String> {
+    match format {
+        Some(CliOutputFormat::Jsonl) => Ok(serde_json::to_string(val)?),
+        Some(CliOutputFormat::Json) => Ok(serde_json::to_string_pretty(val)?),
+        Some(CliOutputFormat::Md | CliOutputFormat::Human) => Ok(serde_json::to_string_pretty(val)?),
+        None => {
+            if compact_legacy {
+                Ok(serde_json::to_string(val)?)
+            } else {
+                Ok(serde_json::to_string_pretty(val)?)
+            }
+        }
+    }
+}
+
+pub(crate) fn print_value<T: Serialize + ?Sized>(
+    val: &T,
+    format: Option<CliOutputFormat>,
+    compact_legacy: bool,
+) -> anyhow::Result<()> {
+    println!("{}", render_value(val, format, compact_legacy)?);
+    Ok(())
+}
+
+/// Detect before full `clap` parsing whether caller requested machine JSON output.
+#[must_use]
+pub(crate) fn args_want_json(args: &[String]) -> bool {
+    let mut it = args.iter().peekable();
+    while let Some(arg) = it.next() {
+        if arg == "--agent-summary" || arg == "--json-only" {
+            return true;
+        }
+        if arg == "--format" {
+            if let Some(next) = it.peek() {
+                if next.eq_ignore_ascii_case("json") || next.eq_ignore_ascii_case("jsonl") {
+                    return true;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            if val.eq_ignore_ascii_case("json") || val.eq_ignore_ascii_case("jsonl") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Emit a typed error (JSON envelope when machine mode requested, plain text otherwise) and return semantic exit code.
+#[must_use]
+pub(crate) fn emit_cli_error(err: &anyhow::Error, wants_json: bool) -> i32 {
+    let env: MaintErrorEnvelope = if let Some(me) = err.downcast_ref::<MaintError>() {
+        me.to_envelope()
+    } else {
+        MaintErrorEnvelope {
+            ok: false,
+            exit_code: 1,
+            error_code: "E_RUNTIME".to_owned(),
+            message: err.to_string(),
+            retryable: false,
+            hint: "Inspect runtime logs via `maint report logs --hours 24`".to_owned(),
+        }
+    };
+    if wants_json {
+        if let Ok(js) = serde_json::to_string(&env) {
+            println!("{js}");
+        } else {
+            eprintln!("maint error: {}", env.message);
+        }
+    } else {
+        eprintln!("maint error [{}]: {}", env.error_code, env.message);
+    }
+    env.exit_code
+}
+
+/// Emit `MaintErrorEnvelope` for argument/parse errors with exit code `30`.
+#[must_use]
+pub(crate) fn emit_parse_error(msg: &str, wants_json: bool) -> i32 {
+    let env = MaintErrorEnvelope {
+        ok: false,
+        exit_code: 30,
+        error_code: "E_INVALID_ARGS".to_owned(),
+        message: msg.trim().to_owned(),
+        retryable: false,
+        hint: "Run `maint --help` or `maint schema` for command contract".to_owned(),
+    };
+    if wants_json {
+        if let Ok(js) = serde_json::to_string(&env) {
+            println!("{js}");
+        }
+    } else {
+        eprintln!("{msg}");
+    }
+    30
+}
+
+/// Return machine-readable schema metadata for all CLI commands or a targeted command.
+#[must_use]
+pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
+    let exit_codes = json!({
+        "0": "Healthy / succeeded cleanly",
+        "1": "Unhandled runtime or Win32/IO failure",
+        "10": "Audit or verification constraint breach (`verdict != HEALTHY`)",
+        "20": "Missing Administrator privilege or protected path blocked (`E_REQUIRES_ADMIN` / `E_PROTECTED_PATH`)",
+        "30": "Invalid CLI argument, expired/tampered plan, or config schema violation (`E_INVALID_CONFIG`)"
+    });
+    let global_flags = json!([
+        "--home <DIR>",
+        "--out-dir <DIR>",
+        "--format <json|jsonl|md|human>",
+        "--agent-summary",
+        "--dry-run",
+        "--approve",
+        "--quiet"
+    ]);
+    let all_commands = vec![
+        json!({ "name": "init", "tier": "T1_USER_AUTO_SAFE", "args": ["--discover", "--force"], "summary": "Bootstrap standalone config and discover host capabilities" }),
+        json!({ "name": "audit", "tier": "T0_READONLY", "args": ["--scope <Quick|Full|Security|Network|Context>", "--no-wsl", "--json-only", "--include-context"], "summary": "Read-only hardware, memory, port, security, agent, and context audit" }),
+        json!({ "name": "governor", "tier": "T1_USER_AUTO_SAFE", "args": ["--once", "--reason <STR>", "--force-memcache-report", "--force-log-distill", "--skip-wsl", "--wsl-only", "--inference-only", "--immediate-if-idle"], "summary": "Single-tick memory/cache/WSL/inference governor" }),
+        json!({ "name": "autogc", "tier": "T1_USER_AUTO_SAFE", "args": ["--all-safe", "--auto-safe-tier1", "--include-dormant-scan", "--force-cargo-sweep", "--auto-compact-cold", "--compact-only", "--include-soft-locked", "--skip-context-audit", "--ids <CSV>", "--categories <CSV>"], "summary": "DevDrive/toolchain/session GC & NTFS LZX compaction" }),
+        json!({ "name": "clean", "tier": "T1_USER_AUTO_SAFE", "args": ["--categories <CSV>", "--paths <PATH>...", "--max-temp-days <N>"], "summary": "Declarative Tier-1 safe cache cleanup (respects protected_prefixes)" }),
+        json!({ "name": "capabilities", "tier": "T0_READONLY", "args": [], "summary": "Discover volumes, GPU/NVML, WSL distros, proxy stack, agent stores, and rule catalogs" }),
+        json!({ "name": "schema", "tier": "T0_READONLY", "args": ["[COMMAND]"], "summary": "Emit machine-readable CLI schema and exit code contract" }),
+        json!({ "name": "plan", "tier": "T0_READONLY", "args": ["--target <clean|autogc|all>", "--categories <CSV>", "--out <FILE>", "--max-temp-days <N>"], "summary": "Generate SHA-256 fingerprinted, short-TTL remediation plan JSON" }),
+        json!({ "name": "apply", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Validate TTL/fingerprint and execute reversible quarantined plan steps (requires --approve)" }),
+        json!({ "name": "rollback", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Restore quarantined items from an applied plan rollback manifest" }),
+        json!({ "name": "daemon status", "tier": "T0_READONLY", "args": [], "summary": "Read live mutex status and High/Medium daemon JSON state snapshots" }),
+        json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": [], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP server" }),
+    ];
+
+    if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = needle.to_ascii_lowercase();
+        let matched: Vec<Value> = all_commands
+            .into_iter()
+            .filter(|c| {
+                c.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&lower) || n.contains(&lower))
+            })
+            .collect();
+        return json!({
+            "schemaVersion": 1,
+            "filter": needle,
+            "exitCodes": exit_codes,
+            "globalFlags": global_flags,
+            "commands": matched,
+        });
+    }
+
+    json!({
+        "schemaVersion": 1,
+        "exitCodes": exit_codes,
+        "globalFlags": global_flags,
+        "errorEnvelopeSchema": {
+            "ok": false,
+            "exitCode": "i32 (1|10|20|30)",
+            "errorCode": "string",
+            "message": "string",
+            "retryable": "bool",
+            "hint": "string"
+        },
+        "commands": all_commands,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_envelope_maps_semantic_exit_codes_cleanly() {
+        let admin = MaintError::RequiresAdmin { op: "harden" };
+        assert_eq!(admin.exit_code(), 20);
+        assert_eq!(admin.to_envelope().error_code, "E_REQUIRES_ADMIN");
+
+        let cfg = MaintError::InvalidConfig("bad threshold".to_owned());
+        assert_eq!(cfg.exit_code(), 30);
+        assert_eq!(cfg.to_envelope().error_code, "E_INVALID_CONFIG");
+
+        let prot = MaintError::ProtectedPath {
+            path: r"C:\Windows".to_owned(),
+        };
+        assert_eq!(prot.exit_code(), 20);
+    }
+
+    #[test]
+    fn args_want_json_detects_format_and_legacy_flags() {
+        assert!(args_want_json(&["maint".into(), "--format".into(), "jsonl".into()]));
+        assert!(args_want_json(&["maint".into(), "--format=json".into()]));
+        assert!(args_want_json(&["maint".into(), "audit".into(), "--agent-summary".into()]));
+        assert!(!args_want_json(&["maint".into(), "--format".into(), "md".into()]));
+    }
+}

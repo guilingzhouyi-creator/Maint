@@ -2,17 +2,23 @@
 
 use chrono::Utc;
 use clap::Parser;
+use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
-use maint_core::config::{expand_env_vars, PortsConfig};
-use maint_core::logging::{new_op_id, rotate_log_file, write_maint_event, LogLevel, MaintEvent};
-use maint_core::sync::{write_atomic_utf8, NamedEvent, NamedMutex};
+use maint_core::config::{expand_env_vars, or_pos_u32, or_pos_u64, Policy, PortsConfig};
+use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
+use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
+use maint_core::sync::write_atomic_utf8;
 use maint_win32::network_win::{
-    broadcast_setting_change, notify_wininet_proxy_changed, tcp_connect_probe,
+    broadcast_setting_change, is_clash_gui_proc, notify_wininet_proxy_changed, tcp_connect_probe,
     test_socks5_upstream, winhttp_request,
 };
+use maint_win32::os_env::write_maint_event;
+use maint_win32::reg_helpers::{reg_del_if_present, reg_set_str_if_diff};
+use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::snapshot_processes;
 use maint_win32::sys_info::{enable_ctrl_c_handler, install_shutdown_event, stop_requested};
-use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz};
+use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
+use maint_win32::win_tasks::run_scheduled_task;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -78,20 +84,6 @@ fn append_user_log(log_path: &Path, level: &str, msg: &str) {
     }
 }
 
-fn reg_set_str_if_diff(key: &RegKey, name: &str, want: &str) -> bool {
-    if key.get_value::<String, _>(name).ok().as_deref() == Some(want) {
-        return false;
-    }
-    key.set_value(name, &want).is_ok()
-}
-
-fn reg_del_if_present(key: &RegKey, name: &str) -> bool {
-    if key.get_value::<String, _>(name).is_ok() {
-        return key.delete_value(name).is_ok();
-    }
-    false
-}
-
 fn dedup_semicolon_list(raw: &str) -> String {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -103,8 +95,28 @@ fn dedup_semicolon_list(raw: &str) -> String {
     out.join(";")
 }
 
+fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let t = raw.trim();
+    if t.is_empty() {
+        fallback
+    } else {
+        t
+    }
+}
+
+fn is_configured_upstream_proc(name_lower: &str, names: &[String]) -> bool {
+    if names.is_empty() {
+        is_clash_gui_proc(name_lower)
+    } else {
+        names
+            .iter()
+            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
+    }
+}
+
 fn sync_wsl_timezone(
     iana: &str,
+    wsl_distro: Option<&str>,
     archive_dir: &Path,
     log_path: &Path,
     last_file_tz: &mut String,
@@ -124,6 +136,10 @@ fn sync_wsl_timezone(
         }
         *last_file_tz = iana.to_owned();
     }
+    let Some(distro) = wsl_distro.map(str::trim).filter(|s| !s.is_empty()) else {
+        last_live_tz.clear();
+        return;
+    };
     let out = Command::new("wsl.exe")
         .args(["-l", "--running", "--quiet"])
         .env("WSL_UTF8", "1")
@@ -133,22 +149,26 @@ fn sync_wsl_timezone(
         return;
     };
     let running = String::from_utf8_lossy(&o.stdout);
-    let ubuntu_up = running
+    let distro_up = running
         .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("Ubuntu"));
-    if ubuntu_up {
+        .any(|l| l.trim().eq_ignore_ascii_case(distro));
+    if distro_up {
         if *last_live_tz != iana && !dry_run {
             let cmd_str = "[ -e \"/usr/share/zoneinfo/$1\" ] && ln -snf \"/usr/share/zoneinfo/$1\" /etc/localtime && printf \"%s\\n\" \"$1\" > /etc/timezone";
             let ok = Command::new("wsl.exe")
                 .args([
-                    "-d", "Ubuntu", "-u", "root", "-e", "bash", "-c", cmd_str, "_", iana,
+                    "-d", distro, "-u", "root", "-e", "bash", "-c", cmd_str, "_", iana,
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .is_ok_and(|s| s.success());
             if ok {
                 *last_live_tz = iana.to_owned();
-                append_user_log(log_path, "INFO", &format!("WSL2 timezone synced to {iana}"));
+                append_user_log(
+                    log_path,
+                    "INFO",
+                    &format!("WSL2 ({distro}) timezone synced to {iana}"),
+                );
             }
         }
     } else {
@@ -156,14 +176,24 @@ fn sync_wsl_timezone(
     }
 }
 
-fn apply_user_proxy_state(
+struct ProxyStateCtx<'a> {
     enable: bool,
     upstream_port: u16,
-    archive_dir: &Path,
-    log_path: &Path,
-    last_file_tz: &mut String,
-    last_live_tz: &mut String,
-) {
+    wsl_proxy_script: &'a str,
+    fallback_iana_tz: Option<&'a str>,
+    wsl_distro: Option<&'a str>,
+    archive_dir: &'a Path,
+    log_path: &'a Path,
+    last_file_tz: &'a mut String,
+    last_live_tz: &'a mut String,
+}
+
+fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
+    let enable = ctx.enable;
+    let upstream_port = ctx.upstream_port;
+    let wsl_proxy_script = ctx.wsl_proxy_script;
+    let archive_dir = ctx.archive_dir;
+    let log_path = ctx.log_path;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let proxy_url = format!("http://127.0.0.1:{upstream_port}");
     let mut env_changed = false;
@@ -176,7 +206,7 @@ fn apply_user_proxy_state(
                 ("ALL_PROXY", proxy_url.as_str()),
                 ("NO_PROXY", "localhost,127.0.0.1,192.168.*,10.*"),
                 ("NODE_OPTIONS", "--use-env-proxy"),
-                ("BASH_ENV", WSL_PROXY_SCRIPT),
+                ("BASH_ENV", wsl_proxy_script),
             ] {
                 if reg_set_str_if_diff(&env_k, k, v) {
                     env_changed = true;
@@ -197,7 +227,7 @@ fn apply_user_proxy_state(
                     env_changed = true;
                 }
             }
-            if env_k.get_value::<String, _>("BASH_ENV").ok().as_deref() == Some(WSL_PROXY_SCRIPT)
+            if env_k.get_value::<String, _>("BASH_ENV").ok().as_deref() == Some(wsl_proxy_script)
                 && reg_del_if_present(&env_k, "BASH_ENV")
             {
                 env_changed = true;
@@ -288,25 +318,31 @@ fn apply_user_proxy_state(
     }
 
     if !enable {
-        sync_wsl_timezone(
-            "Asia/Shanghai",
-            archive_dir,
-            log_path,
-            last_file_tz,
-            last_live_tz,
-            false,
-        );
-        let cur = query_current_windows_tz();
-        if !cur.eq_ignore_ascii_case("China Standard Time") {
-            let _ = Command::new("tzutil.exe")
-                .args(["/s", "China Standard Time"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            append_user_log(
+        if let Some(fb_iana) = ctx
+            .fallback_iana_tz
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sync_wsl_timezone(
+                fb_iana,
+                ctx.wsl_distro,
+                archive_dir,
                 log_path,
-                "INFO",
-                &format!("Cascade DOWN: timezone {cur} -> China Standard Time"),
+                ctx.last_file_tz,
+                ctx.last_live_tz,
+                false,
             );
+            if let Some(fb_win_tz) = iana_to_windows_tz(fb_iana) {
+                let cur = query_current_windows_tz();
+                if !cur.eq_ignore_ascii_case(fb_win_tz) {
+                    let ok = set_windows_tz(fb_win_tz);
+                    append_user_log(
+                        log_path,
+                        "INFO",
+                        &format!("Cascade DOWN: timezone {cur} -> {fb_win_tz} ok={ok}"),
+                    );
+                }
+            }
         }
     }
 
@@ -331,36 +367,31 @@ fn apply_user_proxy_state(
     }
 }
 
-fn probe_exit_geoip(upstream_port: u16) -> Option<(String, String)> {
+fn probe_exit_geoip(upstream_port: u16, endpoints: &[String]) -> Option<(String, String)> {
     let px = format!("127.0.0.1:{upstream_port}");
-    if let Ok(resp) = winhttp_request(
-        "GET",
-        "http://ip-api.com/json/?fields=status,country,city,timezone,query",
-        Some(&px),
-        None,
-        3000,
-    ) {
-        if (200..300).contains(&resp.status) {
-            if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
-                if v.get("status").and_then(Value::as_str) == Some("success") {
-                    if let (Some(ip), Some(iana)) = (
-                        v.get("query").and_then(Value::as_str),
-                        v.get("timezone").and_then(Value::as_str),
-                    ) {
-                        return Some((ip.to_owned(), iana.to_owned()));
-                    }
-                }
-            }
+    for url in endpoints {
+        let u = url.trim();
+        if u.is_empty() {
+            continue;
         }
-    }
-    if let Ok(resp) = winhttp_request("GET", "https://ipinfo.io/json", Some(&px), None, 3500) {
-        if (200..300).contains(&resp.status) {
-            if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
-                if let (Some(ip), Some(iana)) = (
-                    v.get("ip").and_then(Value::as_str),
-                    v.get("timezone").and_then(Value::as_str),
-                ) {
-                    return Some((ip.to_owned(), iana.to_owned()));
+        if let Ok(resp) = winhttp_request("GET", u, Some(&px), None, 3500) {
+            if (200..300).contains(&resp.status) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
+                    if let Some(st) = v.get("status").and_then(Value::as_str) {
+                        if st != "success" {
+                            continue;
+                        }
+                    }
+                    let ip_opt = v
+                        .get("query")
+                        .or_else(|| v.get("ip"))
+                        .and_then(Value::as_str);
+                    let iana_opt = v.get("timezone").and_then(Value::as_str);
+                    if let (Some(ip), Some(iana)) = (ip_opt, iana_opt) {
+                        if !ip.trim().is_empty() && !iana.trim().is_empty() {
+                            return Some((ip.to_owned(), iana.to_owned()));
+                        }
+                    }
                 }
             }
         }
@@ -368,45 +399,94 @@ fn probe_exit_geoip(upstream_port: u16) -> Option<(String, String)> {
     None
 }
 
-fn is_clash_gui_proc(name_lower: &str) -> bool {
-    matches!(name_lower, "clash-verge" | "clash-verge.exe" | "clash.exe")
+fn write_user_state_snapshot(
+    path: &Path,
+    uptime_sec: u64,
+    status: &str,
+    proxy_active: bool,
+    clash_online: Option<bool>,
+    last_exit_ip: &str,
+    target_win_tz: Option<&str>,
+) {
+    let val = serde_json::json!({
+        "schema": 1,
+        "daemon": "maintd-user",
+        "il": "Medium",
+        "pid": std::process::id(),
+        "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "uptimeSec": uptime_sec,
+        "status": status,
+        "proxyActive": proxy_active,
+        "clashOnline": clash_online,
+        "lastExitIp": last_exit_ip,
+        "targetWinTz": target_win_tz,
+        "currentWinTz": query_current_windows_tz(),
+    });
+    if let Ok(js) = serde_json::to_string_pretty(&val) {
+        let _ = write_atomic_utf8(path, &format!("{js}\n"));
+    }
 }
 
 fn main() {
     let args = Args::parse();
+    let exe_p = std::env::current_exe().ok();
+    let main_dir = resolve_maint_home(args.main_dir.as_deref(), exe_p.as_deref()).main_dir;
+    let policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
     let root = args
         .root_dir
-        .unwrap_or_else(|| PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\AntigravityProxyPair")));
-    let setup_dir = root.join("setup");
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)));
+    let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
+        root.join("setup")
+    } else {
+        policy.resolved_proxy_setup_dir()
+    };
     let archive_dir = setup_dir.join("archive");
-    let main_dir = args
-        .main_dir
-        .unwrap_or_else(|| PathBuf::from(r"C:\Maintenance"));
     let tz_log = root.join("timezone-cascade.log");
 
-    let ports_cfg = PortsConfig::load(&setup_dir.join("ports.json")).unwrap_or_default();
-    let upstream_port = ports_cfg
-        .roles
-        .get("upstream")
-        .or_else(|| ports_cfg.roles.get("clash_mixed"))
-        .map(|r| r.port)
+    let ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+    let up_role = non_empty_or(&policy.network_profile.upstream_role, "upstream");
+    let br_role = non_empty_or(&policy.network_profile.bridge_role, "bridge");
+    let upstream_port = ports_cfg_opt
+        .as_ref()
+        .and_then(|c| {
+            c.roles
+                .get(up_role)
+                .or_else(|| c.roles.get("clash_mixed"))
+                .map(|r| r.port)
+        })
         .filter(|&p| p > 0)
-        .unwrap_or(8329);
-    let bridge_port = ports_cfg
-        .roles
-        .get("bridge")
-        .or_else(|| ports_cfg.roles.get("proxy_bridge_socks"))
-        .map(|r| r.port)
+        .unwrap_or(0);
+    let bridge_port = ports_cfg_opt
+        .as_ref()
+        .and_then(|c| {
+            c.roles
+                .get(br_role)
+                .or_else(|| c.roles.get("proxy_bridge_socks"))
+                .map(|r| r.port)
+        })
         .filter(|&p| p > 0)
-        .unwrap_or(34010);
+        .unwrap_or(0);
+    let proxy_active = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+    let sup_mutex_name = non_empty_or(&policy.network_profile.supervisor_mutex, SUP_MUTEX);
+    let tz_mutex_name = non_empty_or(&policy.network_profile.tz_mutex, TZ_MUTEX);
+    let user_mutex_name = non_empty_or(&policy.network_profile.user_daemon_mutex, USER_DAEMON_MUTEX);
+    let wake_ev_name = non_empty_or(&policy.network_profile.user_wake_event, USER_WAKE_EVENT);
+    let stop_ev_name = non_empty_or(&policy.network_profile.user_stop_event, USER_STOP_EVENT);
+    let sup_task_name = non_empty_or(
+        &policy.network_profile.supervisor_task_name,
+        r"\ProxyBridge-Supervisor",
+    );
+    let wsl_proxy_script = non_empty_or(&policy.network_profile.wsl_proxy_script, WSL_PROXY_SCRIPT);
+    let wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
 
     if args.self_test {
         let out = UserSelfTest {
             ok: true,
-            clash_upstream: test_socks5_upstream("127.0.0.1", upstream_port, 400),
-            bridge_port_open: tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
+            clash_upstream: upstream_port > 0 && test_socks5_upstream("127.0.0.1", upstream_port, 400),
+            bridge_port_open: bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
             current_tz: query_current_windows_tz(),
-            supervisor_alive: NamedMutex::is_existing(SUP_MUTEX),
+            supervisor_alive: NamedMutex::is_existing(sup_mutex_name),
         };
         if let Ok(js) = serde_json::to_string(&out) {
             let mut line = js;
@@ -416,16 +496,16 @@ fn main() {
         return;
     }
 
-    let Ok(Some(_tz_mtx)) = NamedMutex::acquire_single_instance(TZ_MUTEX) else {
+    let Ok(Some(_tz_mtx)) = NamedMutex::acquire_single_instance(tz_mutex_name) else {
         return;
     };
-    let Ok(Some(_usr_mtx)) = NamedMutex::acquire_single_instance(USER_DAEMON_MUTEX) else {
+    let Ok(Some(_usr_mtx)) = NamedMutex::acquire_single_instance(user_mutex_name) else {
         return;
     };
 
     enable_ctrl_c_handler();
     let stop_ev = Arc::new(
-        NamedEvent::create_auto_reset(USER_STOP_EVENT).unwrap_or_else(|_| {
+        NamedEvent::create_auto_reset(stop_ev_name).unwrap_or_else(|_| {
             match NamedEvent::create_auto_reset("Local\\PCMaintStopFallback") {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
@@ -435,7 +515,7 @@ fn main() {
     install_shutdown_event(Arc::clone(&stop_ev));
 
     let wake_ev = Arc::new(
-        NamedEvent::create_auto_reset(USER_WAKE_EVENT).unwrap_or_else(|_| {
+        NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
             match NamedEvent::create_auto_reset("Local\\PCMaintWakeFallback") {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
@@ -479,7 +559,19 @@ fn main() {
     );
 
     let started_at = Instant::now();
+    let state_path = resolve_out_dir_from_home(&main_dir, None)
+        .join("state")
+        .join("daemon-user-state.json");
     let mut last_clash_state: Option<bool> = None;
+    write_user_state_snapshot(
+        &state_path,
+        0,
+        "online",
+        proxy_active,
+        None,
+        "",
+        None,
+    );
     let mut down_count = 0u32;
     let mut target_win_tz: Option<String> = None;
     let mut last_exit_ip = String::new();
@@ -490,125 +582,132 @@ fn main() {
     let mut last_gov = Instant::now() - std::time::Duration::from_secs(600);
     let mut last_hb = Instant::now();
 
+    let geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 60);
+    let gov_interval_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
+    let hb_interval_sec = or_pos_u64(policy.daemon_schedule.user_heartbeat_sec, 1800);
+    let poll_sleep_ms = or_pos_u32(policy.daemon_schedule.poll_sleep_ms, 3000);
+
     while !stop_requested() {
-        let clash_proc = snapshot_processes(false)
-            .iter()
-            .any(|p| is_clash_gui_proc(&p.name_lower));
-        let port_alive = clash_proc && test_socks5_upstream("127.0.0.1", upstream_port, 900);
+        let port_alive = if proxy_active {
+            let clash_proc = snapshot_processes(false).iter().any(|p| {
+                is_configured_upstream_proc(&p.name_lower, &policy.network_profile.upstream_process_names)
+            });
+            let alive_now = clash_proc && test_socks5_upstream("127.0.0.1", upstream_port, 900);
 
-        let effective_up: Option<bool> = if port_alive {
-            down_count = 0;
-            Some(true)
-        } else {
-            down_count = down_count.saturating_add(1);
-            let thresh = if clash_proc { 6 } else { 2 };
-            if last_clash_state.is_none() && started_at.elapsed().as_secs() < 30 {
-                None
-            } else if down_count >= thresh {
-                Some(false)
+            let effective_up: Option<bool> = if alive_now {
+                down_count = 0;
+                Some(true)
             } else {
-                last_clash_state
-            }
-        };
-
-        if let Some(up_now) = effective_up {
-            if last_clash_state != Some(up_now) {
-                last_clash_state = Some(up_now);
-                if !args.dry_run {
-                    apply_user_proxy_state(
-                        up_now,
-                        upstream_port,
-                        &archive_dir,
-                        &tz_log,
-                        &mut last_wsl_file_tz,
-                        &mut last_wsl_live_tz,
-                    );
-                }
-                if up_now {
-                    last_geo = Instant::now() - std::time::Duration::from_secs(120);
+                down_count = down_count.saturating_add(1);
+                let thresh = if clash_proc { 6 } else { 2 };
+                if last_clash_state.is_none() && started_at.elapsed().as_secs() < 30 {
+                    None
+                } else if down_count >= thresh {
+                    Some(false)
                 } else {
-                    target_win_tz = None;
-                    last_exit_ip.clear();
+                    last_clash_state
                 }
-            }
-        }
+            };
 
-        if clash_proc
-            && !tcp_connect_probe("127.0.0.1", bridge_port, 400).0
-            && !NamedMutex::is_existing(SUP_MUTEX)
-            && last_sup_poke.elapsed().as_secs() >= 15
-            && !args.dry_run
-        {
-            let _ = Command::new("schtasks.exe")
-                .args(["/Run", "/TN", r"\ProxyBridge-Supervisor"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            last_sup_poke = Instant::now();
-            append_user_log(
-                &tz_log,
-                "INFO",
-                "Poked \\ProxyBridge-Supervisor because bridge mutex absent",
-            );
-        }
-
-        if last_clash_state == Some(true) {
-            if let Some(ref want_tz) = target_win_tz {
-                let cur_tz = query_current_windows_tz();
-                if !cur_tz.eq_ignore_ascii_case(want_tz) && !args.dry_run {
-                    let _ = Command::new("tzutil.exe")
-                        .args(["/s", want_tz])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                    append_user_log(
-                        &tz_log,
-                        "WARN",
-                        &format!("timezone_drift {cur_tz} -> {want_tz}"),
-                    );
-                }
-            }
-
-            if last_geo.elapsed().as_secs() >= 60 {
-                if let Some((exit_ip, iana)) = probe_exit_geoip(upstream_port) {
-                    sync_wsl_timezone(
-                        &iana,
-                        &archive_dir,
-                        &tz_log,
-                        &mut last_wsl_file_tz,
-                        &mut last_wsl_live_tz,
-                        args.dry_run,
-                    );
-                    if let Some(win_tz) = iana_to_windows_tz(&iana) {
-                        target_win_tz = Some(win_tz.to_owned());
-                        let cur_tz = query_current_windows_tz();
-                        if !cur_tz.eq_ignore_ascii_case(win_tz) && !args.dry_run {
-                            let _ = Command::new("tzutil.exe")
-                                .args(["/s", win_tz])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .output();
-                            append_user_log(
-                                &tz_log,
-                                "INFO",
-                                &format!(
-                                    "node_tz_sync ip={exit_ip} iana={iana} {cur_tz} -> {win_tz}"
-                                ),
-                            );
-                        } else if last_exit_ip != exit_ip {
-                            append_user_log(
-                                &tz_log,
-                                "INFO",
-                                &format!("node_alive ip={exit_ip} iana={iana} tz={cur_tz}"),
-                            );
-                        }
+            if let Some(up_now) = effective_up {
+                if last_clash_state != Some(up_now) {
+                    last_clash_state = Some(up_now);
+                    if !args.dry_run {
+                        apply_user_proxy_state(ProxyStateCtx {
+                            enable: up_now,
+                            upstream_port,
+                            wsl_proxy_script,
+                            fallback_iana_tz: policy.network_profile.fallback_iana_tz.as_deref(),
+                            wsl_distro: wsl_distro.as_deref(),
+                            archive_dir: &archive_dir,
+                            log_path: &tz_log,
+                            last_file_tz: &mut last_wsl_file_tz,
+                            last_live_tz: &mut last_wsl_live_tz,
+                        });
                     }
-                    last_exit_ip = exit_ip;
+                    if up_now {
+                        last_geo = Instant::now() - std::time::Duration::from_secs(geo_poll_sec * 2);
+                    } else {
+                        target_win_tz = None;
+                        last_exit_ip.clear();
+                    }
                 }
-                last_geo = Instant::now();
             }
-        }
+
+            if clash_proc
+                && !tcp_connect_probe("127.0.0.1", bridge_port, 400).0
+                && !NamedMutex::is_existing(sup_mutex_name)
+                && last_sup_poke.elapsed().as_secs() >= 15
+                && !args.dry_run
+            {
+                let _ = run_scheduled_task(sup_task_name);
+                last_sup_poke = Instant::now();
+                append_user_log(
+                    &tz_log,
+                    "INFO",
+                    &format!("Poked {sup_task_name} because bridge mutex absent"),
+                );
+            }
+
+            if last_clash_state == Some(true) {
+                if let Some(ref want_tz) = target_win_tz {
+                    let cur_tz = query_current_windows_tz();
+                    if !cur_tz.eq_ignore_ascii_case(want_tz) && !args.dry_run {
+                        let ok = set_windows_tz(want_tz);
+                        append_user_log(
+                            &tz_log,
+                            "WARN",
+                            &format!("timezone_drift {cur_tz} -> {want_tz} ok={ok}"),
+                        );
+                    }
+                }
+
+                if last_geo.elapsed().as_secs() >= geo_poll_sec {
+                    if let Some((exit_ip, iana)) =
+                        probe_exit_geoip(upstream_port, &policy.network_profile.geoip_endpoints)
+                    {
+                        sync_wsl_timezone(
+                            &iana,
+                            wsl_distro.as_deref(),
+                            &archive_dir,
+                            &tz_log,
+                            &mut last_wsl_file_tz,
+                            &mut last_wsl_live_tz,
+                            args.dry_run,
+                        );
+                        if let Some(win_tz) = iana_to_windows_tz(&iana) {
+                            target_win_tz = Some(win_tz.to_owned());
+                            let cur_tz = query_current_windows_tz();
+                            if !cur_tz.eq_ignore_ascii_case(win_tz) && !args.dry_run {
+                                let ok = set_windows_tz(win_tz);
+                                append_user_log(
+                                    &tz_log,
+                                    "INFO",
+                                    &format!(
+                                        "node_tz_sync ip={exit_ip} iana={iana} {cur_tz} -> {win_tz} ok={ok}"
+                                    ),
+                                );
+                            } else if last_exit_ip != exit_ip {
+                                append_user_log(
+                                    &tz_log,
+                                    "INFO",
+                                    &format!("node_alive ip={exit_ip} iana={iana} tz={cur_tz}"),
+                                );
+                            }
+                        }
+                        last_exit_ip = exit_ip;
+                    }
+                    last_geo = Instant::now();
+                }
+            }
+            alive_now
+        } else {
+            false
+        };
 
         let wake_triggered = wake_ev.wait(0);
         if !args.skip_governor
-            && (wake_triggered || last_gov.elapsed().as_secs() >= 300)
+            && (wake_triggered || last_gov.elapsed().as_secs() >= gov_interval_sec)
             && main_dir.join(r"config\policy.json").is_file()
         {
             let _ = run_runtime_governor(&GovernorOpts {
@@ -626,13 +725,22 @@ fn main() {
             last_gov = Instant::now();
         }
 
-        if last_hb.elapsed().as_secs() >= 1800 {
-            let bridge_ok = tcp_connect_probe("127.0.0.1", bridge_port, 300).0;
+        if last_hb.elapsed().as_secs() >= hb_interval_sec {
+            let bridge_ok = bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 300).0;
+            write_user_state_snapshot(
+                &state_path,
+                started_at.elapsed().as_secs(),
+                "online",
+                proxy_active,
+                last_clash_state,
+                &last_exit_ip,
+                target_win_tz.as_deref(),
+            );
             append_user_log(
                 &tz_log,
                 "INFO",
                 &format!(
-                    "event=heartbeat uptime_min={} clash_up={port_alive} bridge={bridge_ok} exit_ip='{last_exit_ip}' tz={}",
+                    "event=heartbeat uptime_min={} proxy_active={proxy_active} clash_up={port_alive} bridge={bridge_ok} exit_ip='{last_exit_ip}' tz={}",
                     started_at.elapsed().as_secs() / 60,
                     query_current_windows_tz()
                 ),
@@ -640,9 +748,18 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        let _ = stop_ev.wait(3000);
+        let _ = stop_ev.wait(poll_sleep_ms);
     }
 
+    write_user_state_snapshot(
+        &state_path,
+        started_at.elapsed().as_secs(),
+        "stopped",
+        proxy_active,
+        Some(false),
+        &last_exit_ip,
+        target_win_tz.as_deref(),
+    );
     append_user_log(&tz_log, "INFO", "maintd-user shutdown complete");
 }
 
