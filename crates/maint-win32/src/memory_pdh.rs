@@ -504,7 +504,7 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(s)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MemCacheDelta {
     pub window_sec: f64,
     pub available_gb: f64,
@@ -727,7 +727,7 @@ fn nz(v: f64, fallback: f64) -> f64 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WinProcessInfo {
     pub pid: u32,
     pub ppid: u32,
@@ -1093,4 +1093,82 @@ pub fn terminate_process_pid(pid: u32) -> bool {
         let _ = CloseHandle(h);
         ok
     }
+}
+
+/// Fast snapshot of cumulative per-PID I/O transfer bytes (`ReadTransferCount + WriteTransferCount`).
+#[must_use]
+pub fn snapshot_process_io_bytes() -> HashMap<u32, u64> {
+    let mut map = HashMap::with_capacity(256);
+    // SAFETY: read-only process enumeration snapshot closed immediately below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
+        return map;
+    }
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `pe.dwSize` initialized; `snap` valid.
+    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+        loop {
+            let pid = pe.th32ProcessID;
+            if pid > 4 {
+                // SAFETY: limited query-only handle closed immediately.
+                let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !h.is_null() {
+                    let mut io = IO_COUNTERS::default();
+                    // SAFETY: `h` open handle and `io` stack struct.
+                    if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
+                        map.insert(
+                            pid,
+                            io.ReadTransferCount.saturating_add(io.WriteTransferCount),
+                        );
+                    }
+                    // SAFETY: closes handle opened above.
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+            // SAFETY: continues iteration over valid snapshot.
+            if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: closes snapshot handle acquired above.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    map
+}
+
+/// Compute top 3 per-process delta I/O transfer rates (`Name#pid:XX.XMBs`) across an elapsed sample interval.
+#[must_use]
+pub fn compute_top_io_rates(
+    pre_bytes: &HashMap<u32, u64>,
+    procs: &[WinProcessInfo],
+    elapsed_sec: f64,
+) -> Vec<String> {
+    let dt = elapsed_sec.max(0.05);
+    let mut rates: Vec<(f64, u32, &str)> = procs
+        .iter()
+        .filter_map(|p| {
+            let prev = pre_bytes.get(&p.pid).copied()?;
+            let cur = p.io_read_bytes.saturating_add(p.io_write_bytes);
+            let delta = cur.saturating_sub(prev);
+            let mb_sec = round_n((delta as f64 / 1_048_576.0) / dt, 1);
+            if mb_sec >= 0.1 {
+                Some((mb_sec, p.pid, p.name.trim_end_matches(".exe")))
+            } else {
+                None
+            }
+        })
+        .collect();
+    rates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rates
+        .into_iter()
+        .take(3)
+        .map(|(rate, pid, name)| format!("{name}#{pid}:{rate}MBs"))
+        .collect()
 }

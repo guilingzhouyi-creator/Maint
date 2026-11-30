@@ -1376,8 +1376,7 @@ pub fn get_maint_log_analytics(
         .first()
         .map(|c| c.hint_cmd.clone())
         .unwrap_or_else(|| {
-            r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Quick -NoWsl -AgentSummary"
-                .to_owned()
+            r"C:\Maintenance\bin\maint.exe audit --scope Quick --no-wsl --agent-summary".to_owned()
         });
 
     Ok(LogAnalyticsReport {

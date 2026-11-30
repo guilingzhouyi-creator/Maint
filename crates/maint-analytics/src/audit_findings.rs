@@ -358,6 +358,17 @@ pub fn scan_audit_findings(
             false,
         ),
         sp(
+            "A4",
+            "R盘 cargo registry",
+            dev_root.join(r"cargo\registry"),
+            "按R1",
+            false,
+            false,
+            false,
+            "[R盘DevDrive]",
+            true,
+        ),
+        sp(
             "A8",
             "WinGet Packages(受控只报)",
             PathBuf::from(&localapp).join(r"Microsoft\WinGet\Packages"),

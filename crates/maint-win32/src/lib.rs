@@ -17,10 +17,10 @@ pub use filesystem_ntfs::{
     query_drive_free_gb, query_fixed_volumes, remove_tree_safe, DirStats, VolumeSpaceInfo,
 };
 pub use memory_pdh::{
-    compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
-    query_process_command_line, query_visible_window_pids, round_n, snapshot_processes,
-    terminate_process_pid, CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick, PdhSampler,
-    PerfSnapshot, WinProcessInfo,
+    compute_mem_cache_delta, compute_top_io_rates, query_cpu_hardware_info, query_os_memory_quick,
+    query_process_command_line, query_visible_window_pids, round_n, snapshot_process_io_bytes,
+    snapshot_processes, terminate_process_pid, CpuHwInfo, DiskRawSample, MemCacheDelta,
+    OsMemoryQuick, PdhSampler, PerfSnapshot, WinProcessInfo,
 };
 pub use network_win::{
     base64url_no_pad, broadcast_setting_change, build_dns_a_query, notify_wininet_proxy_changed,
@@ -116,5 +116,30 @@ mod tests {
         assert!(up_min >= 0.0 && up_hr >= 0.0);
         let (pf_cur, pf_peak) = query_pagefile_usage();
         assert!(pf_peak >= pf_cur);
+    }
+
+    #[test]
+    fn compute_top_io_rates_ranks_delta_mb_per_sec() {
+        let mut pre = std::collections::HashMap::new();
+        pre.insert(10, 10 * 1_048_576);
+        pre.insert(20, 500 * 1_048_576);
+        let procs = vec![
+            WinProcessInfo {
+                pid: 10,
+                name: "rustc".to_owned(),
+                io_read_bytes: 35 * 1_048_576,
+                io_write_bytes: 0,
+                ..Default::default()
+            },
+            WinProcessInfo {
+                pid: 20,
+                name: "idle_huge_total".to_owned(),
+                io_read_bytes: 500 * 1_048_576,
+                io_write_bytes: 0,
+                ..Default::default()
+            },
+        ];
+        let rates = compute_top_io_rates(&pre, &procs, 0.5);
+        assert_eq!(rates, vec!["rustc#10:50MBs".to_owned()]);
     }
 }

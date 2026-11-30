@@ -1447,7 +1447,7 @@ pub fn get_maint_mem_cache_analytics(
             code: "MC-CACHE-THRASH".to_owned(),
             sev: "S2_MEDIUM".to_owned(),
             msg: format!("近2h检测到多次硬缺页/缓存抖动 (2h CACHE_MISS={recent_2h_cache_miss}次, Thrash窗口={thrash_in_2h}次, 2h峰值PagesIn={pin2h_disp}, 2h Standby最低={sb2h_disp}; 24h峰值={max_pages_in}/s)"),
-            cmd: r"pwsh -NoProfile -File C:\Maintenance\actions\Invoke-RuntimeGovernor.ps1 -AgentSummary".to_owned(),
+            cmd: r"C:\Maintenance\bin\maint.exe governor --once".to_owned(),
         });
     } else if max_rep_sec.is_some_and(|r| r >= cfg.rep_thrash_lim) && sb_squeeze_cnt > 0 {
         insights.push(McInsight {
@@ -1467,7 +1467,7 @@ pub fn get_maint_mem_cache_analytics(
                 code: "MC-LOW-COPYHIT".to_owned(),
                 sev: "S2_MEDIUM".to_owned(),
                 msg: format!("活跃文件缓存命中偏低 (均值={avg_c}%, P10={}%, <{}% 共{low_copy_hit_cnt}点; 主关联进程={top_d})", p10_copy_hit.unwrap_or(0.0), cfg.copy_warn_pct),
-                cmd: r"pwsh -NoProfile -File C:\Maintenance\actions\Invoke-MemCacheReport.ps1 -AgentSummary".to_owned(),
+                cmd: r"C:\Maintenance\bin\maint.exe report memcache --agent-summary".to_owned(),
             });
         }
     }
@@ -1477,7 +1477,7 @@ pub fn get_maint_mem_cache_analytics(
                 code: "MC-LOW-SOFTHIT".to_owned(),
                 sev: "S2_MEDIUM".to_owned(),
                 msg: format!("Standby/Modified 物理页软命中率偏低 (均值={avg_s}% < {}%), 硬读盘比例升高", cfg.soft_warn_pct),
-                cmd: r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Quick -NoWsl -AgentSummary".to_owned(),
+                cmd: r"C:\Maintenance\bin\maint.exe audit --scope Quick --no-wsl --agent-summary".to_owned(),
             });
         }
     }
@@ -1498,7 +1498,7 @@ pub fn get_maint_mem_cache_analytics(
             code: "MC-STANDBY-SQUEEZE".to_owned(),
             sev: "S2_MEDIUM".to_owned(),
             msg: format!("Standby 缓存余量受压 (当前={latest_sb_disp}, 2h最低={sb2h_disp}, 挤压次数={sb_squeeze_cnt}{runway_str})"),
-            cmd: r"pwsh -NoProfile -File C:\Maintenance\actions\Invoke-RuntimeGovernor.ps1 -AgentSummary".to_owned(),
+            cmd: r"C:\Maintenance\bin\maint.exe governor --once".to_owned(),
         });
     } else if hours_to_standby_4.is_some_and(|h| h <= 4.0) {
         insights.push(McInsight {
@@ -1528,7 +1528,7 @@ pub fn get_maint_mem_cache_analytics(
                 used_slope_2h.unwrap_or(0.0),
                 eff_commit_slope.unwrap_or(0.0)
             ),
-            cmd: r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Quick -NoWsl -AgentSummary".to_owned(),
+            cmd: r"C:\Maintenance\bin\maint.exe audit --scope Quick --no-wsl --agent-summary".to_owned(),
         });
     } else if used_slope_2h.is_some_and(|s| s >= cfg.creep_slope_lim * 2.0)
         && !is_tail_recovering
@@ -1983,7 +1983,7 @@ pub fn build_maint_mem_cache_report(
         ));
     }
     md.push(format!(
-        "- **机读契约与产物**：紧凑 CLI 入口 `pwsh -NoProfile -File C:\\Maintenance\\actions\\Invoke-MemCacheReport.ps1 -AgentSummary` ｜ JSON `{}` ｜ 原始流 `{}\\runtime-trend.jsonl`",
+        "- **机读契约与产物**：紧凑 CLI 入口 `C:\\Maintenance\\bin\\maint.exe report memcache --agent-summary` ｜ JSON `{}` ｜ 原始流 `{}\\runtime-trend.jsonl`",
         json_path.display(),
         rep_dir.display()
     ));

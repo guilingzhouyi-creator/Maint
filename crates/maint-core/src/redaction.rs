@@ -140,23 +140,15 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 #[must_use]
 pub fn domain_hint_cmd(domain: &str) -> &'static str {
     match domain {
-        "MEM" => {
-            r"pwsh -NoProfile -File C:\Maintenance\actions\Get-MaintLogs.ps1 -Domain MEM -AgentSummary"
-        }
+        "MEM" => r"C:\Maintenance\bin\maint.exe report logs --domain MEM --agent-summary",
         "CPU" | "GPU" => {
-            r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Quick -NoWsl -AgentSummary"
+            r"C:\Maintenance\bin\maint.exe audit --scope Quick --no-wsl --agent-summary"
         }
-        "DISK" => {
-            r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Full -AgentSummary"
-        }
-        "NET" => r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Network",
-        "UAC" => r"pwsh -NoProfile -File C:\Maintenance\Invoke-Audit.ps1 -Scope Security -NoWsl",
-        "AGENT" => {
-            r"pwsh -NoProfile -File C:\Maintenance\actions\Get-MaintLogs.ps1 -Domain AGENT -AgentSummary"
-        }
-        _ => {
-            r"pwsh -NoProfile -File C:\Maintenance\actions\Get-MaintLogs.ps1 -Hours 24 -AgentSummary"
-        }
+        "DISK" => r"C:\Maintenance\bin\maint.exe audit --scope Full --agent-summary",
+        "NET" => r"C:\Maintenance\bin\maint.exe audit --scope Network",
+        "UAC" => r"C:\Maintenance\bin\maint.exe audit --scope Security --no-wsl",
+        "AGENT" => r"C:\Maintenance\bin\maint.exe report logs --domain AGENT --agent-summary",
+        _ => r"C:\Maintenance\bin\maint.exe report logs --hours 24 --agent-summary",
     }
 }
 

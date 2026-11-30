@@ -358,6 +358,115 @@ fn is_bucket_locked(dir: &Path, cargo_busy: bool) -> bool {
     cargo_busy
 }
 
+/// Collect redundant per-crate Rust incremental sessions (keeping newest N + recent active window) and stale `tmp/` entries.
+#[must_use]
+pub fn collect_redundant_incremental_sessions(
+    bucket: &Path,
+    min_age_hours: f64,
+    keep_per_crate: usize,
+) -> (u64, Vec<PathBuf>) {
+    let mut victims: Vec<PathBuf> = Vec::new();
+    let keep_n = keep_per_crate.max(1);
+    let cutoff = Utc::now() - Duration::seconds((min_age_hours.max(0.0) * 3600.0) as i64);
+    let tmp_cutoff = Utc::now() - Duration::hours(24);
+
+    if let Ok(rd_prof) = fs::read_dir(bucket) {
+        for prof_ent in rd_prof.flatten() {
+            let prof_p = prof_ent.path();
+            if prof_ent.file_type().map_or(true, |t| !t.is_dir() || t.is_symlink()) {
+                continue;
+            }
+            let incr_dir = prof_p.join("incremental");
+            if incr_dir.is_dir() {
+                let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> =
+                    BTreeMap::new();
+                if let Ok(rd_sess) = fs::read_dir(&incr_dir) {
+                    for ent in rd_sess.flatten() {
+                        if ent.file_type().map_or(true, |t| !t.is_dir() || t.is_symlink()) {
+                            continue;
+                        }
+                        let sp = ent.path();
+                        let nm = ent.file_name().to_string_lossy().into_owned();
+                        let stem = nm
+                            .rsplit_once('-')
+                            .map_or(nm.as_str(), |(s, _)| s)
+                            .to_owned();
+                        let dt = ent
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .map(DateTime::<Utc>::from)
+                            .unwrap_or_else(Utc::now);
+                        by_crate.entry(stem).or_default().push((dt, sp));
+                    }
+                }
+                for mut list in by_crate.into_values() {
+                    list.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    for (dt, sp) in list.into_iter().skip(keep_n) {
+                        if dt < cutoff {
+                            victims.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tmp_dir = bucket.join("tmp");
+    if tmp_dir.is_dir() {
+        if let Ok(rd_tmp) = fs::read_dir(&tmp_dir) {
+            for ent in rd_tmp.flatten() {
+                if ent.file_type().is_ok_and(|t| t.is_symlink()) {
+                    continue;
+                }
+                let dt = ent
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                if dt < tmp_cutoff {
+                    victims.push(ent.path());
+                }
+            }
+        }
+    }
+
+    let mut freed = 0u64;
+    for v in &victims {
+        freed = freed.saturating_add(get_dir_stats_fast(v, true).physical_bytes);
+    }
+    (freed, victims)
+}
+
+/// Discover all active `Cargo\registry\src` unpacked source caches (`CARGO_HOME`, `R:\cargo`, `%USERPROFILE%\.cargo`).
+#[must_use]
+pub fn discover_cargo_registry_src_roots(home: &Path, dev_root: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(ch) = std::env::var_os("CARGO_HOME") {
+        let p = PathBuf::from(ch);
+        if !p.as_os_str().is_empty() {
+            candidates.push(p.join(r"registry\src"));
+        }
+    }
+    candidates.push(dev_root.join(r"cargo\registry\src"));
+    candidates.push(home.join(r".cargo\registry\src"));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for p in candidates {
+        if !p.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let key = canon.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn collect_sccache_lru_candidates(
     root: &Path,
     cap_gb: f64,
@@ -661,7 +770,7 @@ fn run_auto_gc_inner(
     let cargo_busy = procs.iter().any(|p| {
         matches!(
             p.name_lower.as_str(),
-            "cargo" | "cargo.exe" | "rustc" | "rustc.exe" | "rust-analyzer" | "rust-analyzer.exe"
+            "cargo" | "cargo.exe" | "rustc" | "rustc.exe"
         )
     });
     let ra_busy = procs.iter().any(|p| {
@@ -749,46 +858,88 @@ fn run_auto_gc_inner(
             if let Some((pkg, mf_dir)) = matched {
                 let cap_bytes = cap_mb * 1_048_576;
                 let excess_bytes = b_stats.physical_bytes.saturating_sub(cap_bytes);
-                if excess_bytes == 0 && !opts.force_cargo_sweep {
-                    continue;
+                if excess_bytes > 0 || opts.force_cargo_sweep {
+                    let id = alloc_id();
+                    candidates.push(AutoGcCandidate {
+                        id,
+                        category: "CargoSweep".to_owned(),
+                        title: format!("Cargo构建裁枝: {pkg} [R:]"),
+                        path: bkt.display().to_string(),
+                        total_bytes: None,
+                        total_gb: tot_gb,
+                        total_mb: tot_mb,
+                        reclaimable_bytes: excess_bytes,
+                        reclaimable_gb: round_n(excess_bytes as f64 / 1_073_741_824.0, 2),
+                        reclaimable_mb: round_n(excess_bytes as f64 / 1_048_576.0, 1),
+                        safe_auto: !locked,
+                        locked,
+                        soft_locked: false,
+                        reason: format!(
+                            "{}; 源码={}",
+                            if excess_bytes > 0 {
+                                format!(
+                                    "超上限({}GB)可裁 {:.2}GB",
+                                    cap_mb / 1024,
+                                    excess_bytes as f64 / 1_073_741_824.0
+                                )
+                            } else {
+                                "强制 Cargo sweep".to_owned()
+                            },
+                            mf_dir.display()
+                        ),
+                        action_kind: "CargoSweep".to_owned(),
+                        action_meta: json!({
+                            "manifestDir": mf_dir.display().to_string(),
+                            "capMb": cap_mb,
+                            "targetDir": bkt.display().to_string(),
+                            "days": sweep_days,
+                        }),
+                        executed: false,
+                    });
                 }
-                let id = alloc_id();
-                candidates.push(AutoGcCandidate {
-                    id,
-                    category: "CargoSweep".to_owned(),
-                    title: format!("Cargo构建裁枝: {pkg} [R:]"),
-                    path: bkt.display().to_string(),
-                    total_bytes: None,
-                    total_gb: tot_gb,
-                    total_mb: tot_mb,
-                    reclaimable_bytes: excess_bytes,
-                    reclaimable_gb: round_n(excess_bytes as f64 / 1_073_741_824.0, 2),
-                    reclaimable_mb: round_n(excess_bytes as f64 / 1_048_576.0, 1),
-                    safe_auto: !locked,
-                    locked,
-                    soft_locked: false,
-                    reason: format!(
-                        "{}; 源码={}",
-                        if excess_bytes > 0 {
-                            format!(
-                                "超上限({}GB)可裁 {:.2}GB",
-                                cap_mb / 1024,
-                                excess_bytes as f64 / 1_073_741_824.0
-                            )
-                        } else {
-                            "强制 Cargo sweep".to_owned()
-                        },
-                        mf_dir.display()
-                    ),
-                    action_kind: "CargoSweep".to_owned(),
-                    action_meta: json!({
-                        "manifestDir": mf_dir.display().to_string(),
-                        "capMb": cap_mb,
-                        "targetDir": bkt.display().to_string(),
-                        "days": sweep_days,
-                    }),
-                    executed: false,
-                });
+                let (inc_recl, inc_victims) =
+                    collect_redundant_incremental_sessions(&bkt, 6.0, 1);
+                if inc_recl >= 64 * 1024 * 1024 && !inc_victims.is_empty() {
+                    let id = alloc_id();
+                    let samples: Vec<String> = inc_victims
+                        .iter()
+                        .take(3)
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    sidecar.insert(
+                        id.clone(),
+                        inc_victims
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect(),
+                    );
+                    candidates.push(AutoGcCandidate {
+                        id: id.clone(),
+                        category: "IncrementalPrune".to_owned(),
+                        title: format!("Rust冗余增量会话裁枝: {pkg} [R:]"),
+                        path: bkt.display().to_string(),
+                        total_bytes: None,
+                        total_gb: tot_gb,
+                        total_mb: tot_mb,
+                        reclaimable_bytes: inc_recl,
+                        reclaimable_gb: round_n(inc_recl as f64 / 1_073_741_824.0, 2),
+                        reclaimable_mb: round_n(inc_recl as f64 / 1_048_576.0, 1),
+                        safe_auto: !locked,
+                        locked,
+                        soft_locked: false,
+                        reason: format!(
+                            "保留每crate最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
+                            inc_victims.len()
+                        ),
+                        action_kind: "RemovePathsSidecar".to_owned(),
+                        action_meta: json!({
+                            "pathCount": inc_victims.len(),
+                            "samplePaths": samples,
+                            "sidecarRef": format!("autogc-paths.json#{id}"),
+                        }),
+                        executed: false,
+                    });
+                }
             } else {
                 let is_orphan = age_days >= 3.0;
                 let recl_b = if is_orphan { b_stats.physical_bytes } else { 0 };
@@ -817,20 +968,58 @@ fn run_auto_gc_inner(
                     action_meta: json!({ "targetDir": bkt.display().to_string(), "ageDays": age_days }),
                     executed: false,
                 });
+                if !is_orphan {
+                    let (inc_recl, inc_victims) =
+                        collect_redundant_incremental_sessions(&bkt, 6.0, 1);
+                    if inc_recl >= 64 * 1024 * 1024 && !inc_victims.is_empty() {
+                        let sid = alloc_id();
+                        sidecar.insert(
+                            sid.clone(),
+                            inc_victims
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect(),
+                        );
+                        candidates.push(AutoGcCandidate {
+                            id: sid.clone(),
+                            category: "IncrementalPrune".to_owned(),
+                            title: format!("Rust冗余增量会话裁枝: {rel_tag} [R:]"),
+                            path: bkt.display().to_string(),
+                            total_bytes: None,
+                            total_gb: tot_gb,
+                            total_mb: tot_mb,
+                            reclaimable_bytes: inc_recl,
+                            reclaimable_gb: round_n(inc_recl as f64 / 1_073_741_824.0, 2),
+                            reclaimable_mb: round_n(inc_recl as f64 / 1_048_576.0, 1),
+                            safe_auto: !locked,
+                            locked,
+                            soft_locked: false,
+                            reason: format!(
+                                "保留最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
+                                inc_victims.len()
+                            ),
+                            action_kind: "RemovePathsSidecar".to_owned(),
+                            action_meta: json!({
+                                "pathCount": inc_victims.len(),
+                                "sidecarRef": format!("autogc-paths.json#{sid}"),
+                            }),
+                            executed: false,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // 2. Cargo registry\src unpacked cache
-    let reg_src = home.join(r".cargo\registry\src");
-    if reg_src.is_dir() {
-        let b = get_dir_stats_fast(&reg_src, false).logical_bytes;
+    // 2. Cargo registry\src unpacked cache across CARGO_HOME, R:\cargo, and ~/.cargo
+    for reg_src in discover_cargo_registry_src_roots(&home, &dev_root) {
+        let b = get_dir_stats_fast(&reg_src, true).physical_bytes;
         if b > 50 * 1024 * 1024 {
             let id = alloc_id();
             candidates.push(AutoGcCandidate {
                 id,
                 category: "ToolchainCache".to_owned(),
-                title: "Cargo已解压源码缓存(registry\\src)".to_owned(),
+                title: format!("Cargo已解压源码缓存(registry\\src: {})", reg_src.display()),
                 path: reg_src.display().to_string(),
                 total_bytes: None,
                 total_gb: round_n(b as f64 / 1_073_741_824.0, 2),
@@ -1430,6 +1619,26 @@ mod tests {
                     assert!(dir.path().join(r"reports\autogc-latest.json").is_file());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn incremental_session_dedup_keeps_newest_and_prunes_older_duplicates() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let incr = dir.path().join(r"debug\incremental");
+            let old_s = incr.join("my_crate-old00001");
+            let new_s = incr.join("my_crate-new00002");
+            let _ = fs::create_dir_all(&old_s);
+            let _ = fs::create_dir_all(&new_s);
+            let payload = vec![0u8; 4096];
+            let _ = fs::write(old_s.join("dep.bin"), &payload);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = fs::write(new_s.join("dep.bin"), &payload);
+            let (bytes, victims) = collect_redundant_incremental_sessions(dir.path(), 0.0, 1);
+            assert!(bytes >= 4096);
+            assert_eq!(victims, vec![old_s]);
         }
     }
 }

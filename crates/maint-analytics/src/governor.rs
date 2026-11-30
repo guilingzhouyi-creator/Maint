@@ -12,8 +12,9 @@ use maint_core::logging::{
 use maint_core::sync::{named_mutex_key, with_named_mutex, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::{is_file_locked, query_drive_free_gb, remove_tree_safe};
 use maint_win32::memory_pdh::{
-    compute_mem_cache_delta, query_os_memory_quick, round_n, snapshot_processes,
-    terminate_process_pid, PdhSampler, WinProcessInfo,
+    compute_mem_cache_delta, compute_top_io_rates, query_os_memory_quick, round_n,
+    snapshot_process_io_bytes, snapshot_processes, terminate_process_pid, MemCacheDelta,
+    OsMemoryQuick, PdhSampler, WinProcessInfo,
 };
 use maint_win32::network_win::winhttp_request;
 use maint_win32::sys_info::{query_os_boot_and_uptime, query_pagefile_usage};
@@ -24,6 +25,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct GovernorOpts<'a> {
@@ -382,6 +384,72 @@ fn run_temp_micro_hygiene(
     round_n(freed_bytes as f64 / 1_048_576.0, 2)
 }
 
+struct GovernorSpikeInput<'a> {
+    now_iso: &'a str,
+    triggers: &'a [String],
+    os_mem: &'a OsMemoryQuick,
+    delta: &'a MemCacheDelta,
+    comp_mb: f64,
+    pf_used_mb: u64,
+    by_priv_desc: &'a [&'a WinProcessInfo],
+    top_fam3: &'a [String],
+    top_io3: &'a [String],
+    spike_free_gb: f64,
+}
+
+fn build_governor_spike_record(inp: &GovernorSpikeInput<'_>) -> Value {
+    let top_runtime: Vec<Value> = inp
+        .by_priv_desc
+        .iter()
+        .filter(|p| p.pid > 4 && !matches!(p.name_lower.as_str(), "idle" | "system" | "registry"))
+        .take(4)
+        .map(|p| {
+            json!({
+                "family": p.name.trim_end_matches(".exe"),
+                "cnt": 1,
+                "pid": p.pid,
+                "privMb": round_n(p.private_mb, 1),
+                "wsMb": round_n(p.working_set_mb, 1),
+            })
+        })
+        .collect();
+    let hard_fault_spike = matches!(
+        inp.delta.cache_regime.as_str(),
+        "HARD_FAULT_BURST" | "REPURPOSE_THRASH" | "STANDBY_SQUEEZE"
+    );
+    let rt_ok = !hard_fault_spike
+        && inp.os_mem.available_gb >= inp.spike_free_gb.max(3.0)
+        && inp.triggers.iter().all(|t| !t.starts_with("HIGH_COMMIT"));
+    json!({
+        "ts": inp.now_iso,
+        "source": "runtime-governor",
+        "triggers": inp.triggers,
+        "mem": {
+            "usedGb": inp.os_mem.used_gb,
+            "commitPct": inp.os_mem.commit_pct,
+            "freeGb": inp.os_mem.available_gb,
+            "standbyGb": inp.delta.standby_gb,
+            "freeZeroGb": inp.delta.free_zero_gb,
+            "compMb": inp.comp_mb,
+            "sysCacheMb": inp.delta.sys_cache_mb,
+            "pfUsedMb": inp.pf_used_mb,
+            "pagesInSec": inp.delta.pages_input_per_sec,
+            "repurposedSec": inp.delta.repurposed_per_sec,
+            "copyActive": inp.delta.copy_read_active,
+            "copyOpsSec": inp.delta.copy_read_ops_per_sec,
+            "copyHitPct": inp.delta.copy_read_hit_pct,
+            "copyHitDeltaPct": inp.delta.copy_read_hit_delta_pct,
+            "softHitPct": inp.delta.soft_fault_hit_pct,
+            "regime": inp.delta.cache_regime,
+            "rtOk": rt_ok,
+            "topRuntime": top_runtime,
+            "topFam3": inp.top_fam3,
+            "topIo3": inp.top_io3,
+        },
+        "gpu": Value::Null,
+    })
+}
+
 /// Evaluate rolling PID private-memory leak slope across recent tracker samples.
 #[must_use]
 pub fn evaluate_pid_leak_growth(
@@ -583,11 +651,14 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         }
 
         let sampler = PdhSampler::open_system_monitor(false).ok();
+        let io_pre = snapshot_process_io_bytes();
+        let io_t0 = Instant::now();
         let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
         if t0.is_some() {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         let procs = snapshot_processes(true);
+        let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
         let os_mem = query_os_memory_quick()?;
         let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
         let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
@@ -693,28 +764,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .map(|(f, m)| format!("{f}:{}M", round_n(m, 1)))
             .collect();
 
-        let mut by_io_desc: Vec<&WinProcessInfo> = procs
-            .iter()
-            .filter(|p| p.io_read_bytes.saturating_add(p.io_write_bytes) > 0)
-            .collect();
-        by_io_desc.sort_by(|a, b| {
-            b.io_read_bytes
-                .saturating_add(b.io_write_bytes)
-                .cmp(&a.io_read_bytes.saturating_add(a.io_write_bytes))
-        });
-        let top_io3: Vec<String> = by_io_desc
-            .into_iter()
-            .take(3)
-            .map(|p| {
-                let io_mb = (p.io_read_bytes.saturating_add(p.io_write_bytes)) as f64 / 1_048_576.0;
-                format!(
-                    "{}#{}:{}M",
-                    p.name.trim_end_matches(".exe"),
-                    p.pid,
-                    round_n(io_mb, 1)
-                )
-            })
-            .collect();
+        let top_io3 = compute_top_io_rates(&io_pre, &procs, io_elapsed_sec);
         let static_cnt = procs
             .iter()
             .filter(|p| {
@@ -797,19 +847,17 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             let cooled =
                 minutes_since(state.last_spike_alert_utc.as_deref()).is_none_or(|m| m >= cool_m);
             if cooled {
-                let top: Vec<Value> = procs
-                    .iter()
-                    .take(5)
-                    .map(|p| json!({ "pid": p.pid, "name": p.name, "privMb": round_n(p.private_mb, 1) }))
-                    .collect();
-                let spike_rec = json!({
-                    "ts": now_iso,
-                    "triggers": spike_triggers,
-                    "memUsedGb": os_mem.used_gb,
-                    "commitPct": os_mem.commit_pct,
-                    "standbyGb": delta.standby_gb,
-                    "cacheRegime": delta.cache_regime,
-                    "topProcs": top,
+                let spike_rec = build_governor_spike_record(&GovernorSpikeInput {
+                    now_iso: &now_iso,
+                    triggers: &spike_triggers,
+                    os_mem: &os_mem,
+                    delta: &delta,
+                    comp_mb,
+                    pf_used_mb,
+                    by_priv_desc: &by_priv_desc,
+                    top_fam3: &top_fam3,
+                    top_io3: &top_io3,
+                    spike_free_gb: policy.inference_governance.governor_spike_free_gb,
                 });
                 if let Ok(mut f) = OpenOptions::new()
                     .create(true)
@@ -1029,8 +1077,55 @@ mod tests {
                     .path()
                     .join(r"logs\runtime-governor-state.json")
                     .exists());
-                assert!(!dir.path().join(r"logs\runtime-trend.jsonl").exists());
+                    assert!(!dir.path().join(r"logs\runtime-trend.jsonl").exists());
+                }
             }
         }
+
+    #[test]
+    fn governor_spike_record_uses_sorted_runtime_and_mem_wrapper() {
+        let idle = WinProcessInfo {
+            pid: 0,
+            name: "Idle".to_owned(),
+            name_lower: "idle".to_owned(),
+            private_mb: 0.1,
+            ..Default::default()
+        };
+        let heavy = WinProcessInfo {
+            pid: 4242,
+            name: "Antigravity".to_owned(),
+            name_lower: "antigravity".to_owned(),
+            private_mb: 1850.5,
+            working_set_mb: 1920.0,
+            ..Default::default()
+        };
+        let os_mem = OsMemoryQuick {
+            used_gb: 20.0,
+            available_gb: 11.8,
+            commit_pct: 55.0,
+            ..Default::default()
+        };
+        let delta = MemCacheDelta {
+            standby_gb: 10.2,
+            cache_regime: "HEALTHY_WARM".to_owned(),
+            ..Default::default()
+        };
+        let ranked = vec![&heavy, &idle];
+        let rec = build_governor_spike_record(&GovernorSpikeInput {
+            now_iso: "2026-11-30T10:00:00Z",
+            triggers: &["PID_GROWTH(1)".to_owned()],
+            os_mem: &os_mem,
+            delta: &delta,
+            comp_mb: 400.0,
+            pf_used_mb: 64,
+            by_priv_desc: &ranked,
+            top_fam3: &["Antigravity:1850.5M".to_owned()],
+            top_io3: &["rustc#4242:120.5MBs".to_owned()],
+            spike_free_gb: 3.0,
+        });
+        assert_eq!(rec["source"], "runtime-governor");
+        assert_eq!(rec["mem"]["topRuntime"][0]["family"], "Antigravity");
+        assert_eq!(rec["mem"]["topRuntime"][0]["pid"], 4242);
+        assert_eq!(rec["mem"]["topIo3"][0], "rustc#4242:120.5MBs");
     }
 }

@@ -22,6 +22,55 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decode a local VS Code `file:///` URI (`file:///c%3A/...`) into a Windows `PathBuf`, ignoring remote/virtual URIs.
+#[must_use]
+pub fn decode_vscode_file_uri(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    let prefix = trimmed.get(..8)?;
+    if !prefix.eq_ignore_ascii_case("file:///") {
+        return None;
+    }
+    let decoded = percent_decode_utf8(&trimmed[8..]);
+    let rel = decoded.trim_start_matches('/');
+    let win_p = rel.replace('/', "\\");
+    let b = win_p.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return None;
+    }
+    if b.len() > 2 && b[2] != b'\\' {
+        return None;
+    }
+    Some(PathBuf::from(win_p))
+}
+
 #[derive(Debug, Clone)]
 pub struct CleanOpts<'a> {
     pub main_dir: &'a Path,
@@ -282,10 +331,18 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(
                                     raw.strip_prefix('\u{FEFF}').unwrap_or(&raw),
                                 ) {
-                                    if let Some(folder) = v.get("folder").and_then(|x| x.as_str()) {
-                                        if let Some(stripped) = folder.strip_prefix("file:///") {
-                                            let win_p = stripped.replace('/', "\\");
-                                            if !win_p.is_empty() && !Path::new(&win_p).exists() {
+                                    let uri_opt = v
+                                        .get("folder")
+                                        .and_then(|x| x.as_str())
+                                        .or_else(|| v.get("workspace").and_then(|x| x.as_str()));
+                                    if let Some(uri) = uri_opt {
+                                        if let Some(target_path) = decode_vscode_file_uri(uri) {
+                                            let drive_ok = target_path
+                                                .to_str()
+                                                .and_then(|s| s.get(..2))
+                                                .map(|drv| PathBuf::from(format!("{drv}\\")).is_dir())
+                                                .unwrap_or(false);
+                                            if drive_ok && !target_path.exists() {
                                                 remove_safe("A3", &d, false);
                                             }
                                         }
@@ -510,4 +567,26 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         log_path: log_file.display().to_string(),
         actions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_vscode_file_uri_handles_percent_encoding_and_ignores_remote() {
+        assert_eq!(
+            decode_vscode_file_uri("file:///c%3A/CODE_game-development/Small_WarThunder"),
+            Some(PathBuf::from(r"c:\CODE_game-development\Small_WarThunder"))
+        );
+        assert_eq!(
+            decode_vscode_file_uri("file:///d%3A/my%20docs/%E4%B8%AD%E6%96%87"),
+            Some(PathBuf::from("d:\\my docs\\中文"))
+        );
+        assert_eq!(
+            decode_vscode_file_uri("vscode-remote://wsl+Ubuntu/home/guiling/dev"),
+            None
+        );
+        assert_eq!(decode_vscode_file_uri("untitled:workspace"), None);
+    }
 }

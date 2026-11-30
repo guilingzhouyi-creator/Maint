@@ -1753,7 +1753,7 @@ pub fn get_maint_gc_analytics(
                     live_r.unwrap_or(0.0),
                     r_burn_per_day.unwrap_or(0.0)
                 ),
-                cmd: r#"pwsh -NoProfile -File "$env:LOCALAPPDATA\PC-Maintenance\Invoke-AutoGc.ps1" -AgentSummary"#.to_owned(),
+                cmd: r"C:\Maintenance\bin\maint.exe autogc --agent-summary".to_owned(),
             });
         }
     }
@@ -1766,7 +1766,7 @@ pub fn get_maint_gc_analytics(
                     "当前存在可直接清理的安全待回收缓存 {safe}GB（总可回收 {}GB）",
                     pending_total_gb.unwrap_or(safe)
                 ),
-                cmd: r#"pwsh -NoProfile -File "$env:LOCALAPPDATA\PC-Maintenance\Invoke-AutoGc.ps1" -AllSafe -Approve -AgentSummary"#.to_owned(),
+                cmd: r"C:\Maintenance\bin\maint.exe autogc --all-safe --approve --agent-summary".to_owned(),
             });
         }
     }
@@ -2103,7 +2103,7 @@ pub fn build_maint_gc_trend_report(
         }
     }
     md.push(format!(
-        "- **机读契约与产物**：紧凑 CLI 入口 `pwsh -NoProfile -File C:\\Maintenance\\actions\\Invoke-GcReport.ps1 -AgentSummary` ｜ JSON `{}` ｜ 台账 `{}`",
+        "- **机读契约与产物**：紧凑 CLI 入口 `C:\\Maintenance\\bin\\maint.exe report gc --agent-summary` ｜ JSON `{}` ｜ 台账 `{}`",
         json_path.display(),
         ledger_path.display()
     ));

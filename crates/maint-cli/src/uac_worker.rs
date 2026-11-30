@@ -72,6 +72,8 @@ pub struct UacPlan {
     pub proxy_hardening: bool,
     #[serde(rename = "syncPairs")]
     pub sync_pairs: Vec<SyncPair>,
+    #[serde(rename = "restartDaemons")]
+    pub restart_daemons: bool,
     #[serde(rename = "manualLogNote")]
     pub manual_log_note: Option<String>,
     #[serde(rename = "gitCommits")]
@@ -484,6 +486,19 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         }
     }
 
+    if plan.restart_daemons {
+        for tn in [
+            r"\ProxyBridge-Supervisor",
+            r"\PC-Maintenance-RuntimeGovernor",
+        ] {
+            let _ = Command::new("schtasks.exe")
+                .args(["/end", "/tn", tn])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+
     for sp in &plan.sync_pairs {
         let src = PathBuf::from(expand_env_vars(&sp.src));
         let dst = PathBuf::from(expand_env_vars(&sp.dst));
@@ -494,6 +509,20 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                 src.display(),
                 dst.display()
             )),
+        }
+    }
+
+    if plan.restart_daemons {
+        for tn in [
+            r"\ProxyBridge-Supervisor",
+            r"\PC-Maintenance-RuntimeGovernor",
+        ] {
+            let ok = Command::new("schtasks.exe")
+                .args(["/run", "/tn", tn])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success());
+            executed.push(format!("RestartDaemon:{tn}={ok}"));
         }
     }
 
