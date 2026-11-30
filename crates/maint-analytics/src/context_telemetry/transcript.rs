@@ -9,8 +9,12 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+const TRANSCRIPT_CACHE_VER: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(super) struct TranscriptCacheEntry {
+    #[serde(default)]
+    pub schema: u32,
     pub size: u64,
     pub mtime: f64,
     pub steps: usize,
@@ -18,6 +22,12 @@ pub(super) struct TranscriptCacheEntry {
     pub sum_in: i64,
     #[serde(rename = "sumCache")]
     pub sum_cache: i64,
+    #[serde(rename = "agyFastCalls", default)]
+    pub agy_fast_calls: usize,
+    #[serde(rename = "agyFastLogicalOps", default)]
+    pub agy_fast_logical_ops: usize,
+    #[serde(rename = "agyFastCliCalls", default)]
+    pub agy_fast_cli_calls: usize,
     #[serde(rename = "skillReads")]
     pub skill_reads: BTreeMap<String, usize>,
     #[serde(rename = "subagentCalls")]
@@ -26,8 +36,31 @@ pub(super) struct TranscriptCacheEntry {
     pub mcp_calls: BTreeMap<String, usize>,
 }
 
+fn count_agy_fast_logical_ops(tool_name: &str, args: &Value) -> usize {
+    if tool_name.ends_with("batch_search") || tool_name == "batch_search" {
+        return args.get("queries").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+    }
+    if tool_name.ends_with("apply_edits") || tool_name == "apply_edits" {
+        return args.get("edits").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+    }
+    if tool_name.ends_with("run_checks") || tool_name == "run_checks" {
+        return args.get("commands").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+    }
+    if tool_name.ends_with("quick_outline") || tool_name == "quick_outline" {
+        return args.get("paths").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+    }
+    if tool_name.ends_with("read_slices") || tool_name == "read_slices" {
+        let o = args.get("outlines").and_then(Value::as_array).map_or(0, Vec::len);
+        let s = args.get("slices").and_then(Value::as_array).map_or(0, Vec::len);
+        let lr = args.get("lineRanges").and_then(Value::as_array).map_or(0, Vec::len);
+        return (o + s + lr).max(1);
+    }
+    1
+}
+
 pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> TranscriptCacheEntry {
     let mut rec = TranscriptCacheEntry {
+        schema: TRANSCRIPT_CACHE_VER,
         size,
         mtime,
         ..Default::default()
@@ -88,7 +121,19 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
                         .trim_matches('"')
                         .to_owned();
                     if !sn.is_empty() {
-                        *rec.mcp_calls.entry(sn).or_insert(0) += 1;
+                        *rec.mcp_calls.entry(sn.clone()).or_insert(0) += 1;
+                    }
+                    if sn == "agy-fast_fast" {
+                        rec.agy_fast_calls += 1;
+                        let tn = val_str(args, "ToolName").unwrap_or_default();
+                        let a_val = args.get("Arguments").unwrap_or(&Value::Null);
+                        rec.agy_fast_logical_ops += count_agy_fast_logical_ops(&tn, a_val);
+                    }
+                }
+                "run_command" => {
+                    let cmd = val_str(args, "CommandLine").unwrap_or_default();
+                    if cmd.contains("mcp-server.mjs") && cmd.contains("--cli") {
+                        rec.agy_fast_cli_calls += 1;
                     }
                 }
                 other if other.starts_with("mcp_") => {
@@ -98,6 +143,10 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
                         if !srv.is_empty() {
                             *rec.mcp_calls.entry(srv.to_owned()).or_insert(0) += 1;
                         }
+                    }
+                    if other.starts_with("mcp_agy-fast_fast_") {
+                        rec.agy_fast_calls += 1;
+                        rec.agy_fast_logical_ops += count_agy_fast_logical_ops(other, args);
                     }
                 }
                 _ => {}
@@ -113,6 +162,9 @@ pub(super) struct TranscriptAgg {
     pub(super) steps_30d: usize,
     pub(super) sum_in_30d: i64,
     pub(super) sum_cache_30d: i64,
+    pub(super) agy_fast_calls_30d: usize,
+    pub(super) agy_fast_ops_30d: usize,
+    pub(super) agy_fast_cli_30d: usize,
     pub(super) skill_all: HashMap<String, usize>,
     pub(super) skill_30d: HashMap<String, usize>,
     pub(super) skill_14d: HashMap<String, usize>,
@@ -144,6 +196,9 @@ pub(super) fn collect_transcript_telemetry(
         steps_30d: 0,
         sum_in_30d: 0,
         sum_cache_30d: 0,
+        agy_fast_calls_30d: 0,
+        agy_fast_ops_30d: 0,
+        agy_fast_cli_30d: 0,
         skill_all: HashMap::new(),
         skill_30d: HashMap::new(),
         skill_14d: HashMap::new(),
@@ -182,7 +237,13 @@ pub(super) fn collect_transcript_telemetry(
                 .unwrap_or("")
                 .to_owned();
             let rec = match cache.get(&cid) {
-                Some(c) if c.size == sz && (c.mtime - mt).abs() < 0.01 => c.clone(),
+                Some(c)
+                    if c.schema == TRANSCRIPT_CACHE_VER
+                        && c.size == sz
+                        && (c.mtime - mt).abs() < 0.01 =>
+                {
+                    c.clone()
+                }
                 _ => {
                     parsed_fresh += 1;
                     parse_one_transcript(&tpath, sz, mt)
@@ -199,6 +260,9 @@ pub(super) fn collect_transcript_telemetry(
                 agg.steps_30d += rec.steps;
                 agg.sum_in_30d += rec.sum_in;
                 agg.sum_cache_30d += rec.sum_cache;
+                agg.agy_fast_calls_30d += rec.agy_fast_calls;
+                agg.agy_fast_ops_30d += rec.agy_fast_logical_ops;
+                agg.agy_fast_cli_30d += rec.agy_fast_cli_calls;
             }
             for (sk, cnt) in &rec.skill_reads {
                 *agg.skill_all.entry(sk.clone()).or_insert(0) += *cnt;

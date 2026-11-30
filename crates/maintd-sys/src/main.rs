@@ -530,6 +530,7 @@ fn main() {
     let mut stable_hits = 0u32;
     let mut last_port_ready: Option<bool> = None;
     let mut last_hb = Instant::now();
+    let mut last_snap = Instant::now();
     let started_at = Instant::now();
     let state_path = resolve_out_dir_from_home(&main_dir, None)
         .join("state")
@@ -550,7 +551,7 @@ fn main() {
 
     while !stop_requested() {
         if !bridge_enabled {
-            if last_hb.elapsed().as_secs() >= hb_sec {
+            if last_snap.elapsed().as_secs() >= 60 {
                 write_sys_state_snapshot(
                     &state_path,
                     &SysStateSnap {
@@ -564,6 +565,9 @@ fn main() {
                         fault_notified: false,
                     },
                 );
+                last_snap = Instant::now();
+            }
+            if last_hb.elapsed().as_secs() >= hb_sec {
                 append_svc_log(
                     &svc_log,
                     "INFO",
@@ -639,6 +643,7 @@ fn main() {
         }
 
         forward_engine_errors(&bridge_err, &mut err_offset, &svc_log);
+        let mut state_changed = false;
         let (port_ready, probe_ms) = tcp_connect_probe("127.0.0.1", bridge_port, 800);
         if last_port_ready != Some(port_ready) {
             append_svc_log(
@@ -650,6 +655,7 @@ fn main() {
                 ),
             );
             last_port_ready = Some(port_ready);
+            state_changed = true;
         }
 
         let mut next_wait_ms = base_poll_ms;
@@ -752,8 +758,7 @@ fn main() {
             }
         }
 
-        if last_hb.elapsed().as_secs() >= hb_sec {
-            let up_ok = test_socks5_upstream("127.0.0.1", upstream_port, 400);
+        if state_changed || last_snap.elapsed().as_secs() >= 60 {
             write_sys_state_snapshot(
                 &state_path,
                 &SysStateSnap {
@@ -767,6 +772,10 @@ fn main() {
                     fault_notified,
                 },
             );
+            last_snap = Instant::now();
+        }
+        if last_hb.elapsed().as_secs() >= hb_sec {
+            let up_ok = test_socks5_upstream("127.0.0.1", upstream_port, 400);
             append_svc_log(
                 &svc_log,
                 "INFO",

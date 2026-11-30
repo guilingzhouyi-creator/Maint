@@ -215,7 +215,58 @@ pub fn summarize_tool_call(
     let mut target: Option<String> = None;
     if let Some(val) = args_val {
         if let Some(obj) = val.as_object() {
-            for k in [
+            if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+                let first_p = edits
+                    .first()
+                    .and_then(|e| e.get("path").or_else(|| e.get("Path")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let s = if first_p.is_empty() {
+                    format!("{} edit(s)", edits.len())
+                } else {
+                    format!("{} edit(s): {first_p}", edits.len())
+                };
+                target = Some(redact_secret_text(&s, 120, true));
+            } else if let Some(cmds) = obj.get("commands").and_then(Value::as_array) {
+                let first_c = cmds
+                    .first()
+                    .and_then(|c| c.get("command").or_else(|| c.as_str().map(|_| c)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let s = if first_c.is_empty() {
+                    format!("{} cmd(s)", cmds.len())
+                } else {
+                    format!("{} cmd(s): {first_c}", cmds.len())
+                };
+                target = Some(redact_secret_text(&s, 120, true));
+            } else if let Some(qs) = obj.get("queries").and_then(Value::as_array) {
+                let first_q = qs
+                    .first()
+                    .and_then(|q| q.get("pattern"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let s = if first_q.is_empty() {
+                    format!("{} query(ies)", qs.len())
+                } else {
+                    format!("{} query(ies): {first_q}", qs.len())
+                };
+                target = Some(redact_secret_text(&s, 120, true));
+            } else if let Some(ps) = obj
+                .get("paths")
+                .or_else(|| obj.get("outlines"))
+                .or_else(|| obj.get("lineRanges"))
+                .and_then(Value::as_array)
+            {
+                let first_p = ps.first().and_then(Value::as_str).unwrap_or("");
+                let s = if first_p.is_empty() {
+                    format!("{} path(s)", ps.len())
+                } else {
+                    format!("{} path(s): {first_p}", ps.len())
+                };
+                target = Some(redact_secret_text(&s, 120, true));
+            }
+            if target.is_none() {
+                for k in [
                 "CommandLine",
                 "command",
                 "Path",
@@ -240,6 +291,7 @@ pub fn summarize_tool_call(
                         break;
                     }
                 }
+            }
             }
             if target.is_none() {
                 for (k, v) in obj {

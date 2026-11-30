@@ -90,7 +90,9 @@ pub struct DevMemorySyncCfg {
     pub enabled: bool,
     pub min_signal_score: u32,
     pub max_insert_per_run: usize,
+    pub projects_dir: String,
     pub core_repos: Vec<String>,
+    pub noise_keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

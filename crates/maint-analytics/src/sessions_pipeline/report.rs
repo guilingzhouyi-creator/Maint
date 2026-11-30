@@ -29,7 +29,6 @@ pub(super) struct ReportBuildInput<'a> {
     pub home: &'a Path,
     pub out_dir: &'a Path,
     pub sess_dir: &'a Path,
-    pub main_dir: Option<&'a Path>,
     pub policy: Option<&'a Policy>,
     pub now_ts: f64,
     pub ledger_path: &'a Path,
@@ -42,7 +41,6 @@ pub(super) struct ReportBuildInput<'a> {
 
 fn collect_devmem_summary(
     policy: Option<&Policy>,
-    main_dir: Option<&Path>,
 ) -> (i64, Vec<Value>) {
     let devmem_dir_opt: Option<PathBuf> = std::env::var("DEV_MEMORY_PROJECTS_DIR")
         .ok()
@@ -53,15 +51,20 @@ fn collect_devmem_summary(
                 if !p.memory_bridge_active() {
                     return None;
                 }
-                main_dir
-                    .and_then(|md| p.resolved_memory_bridge_script(md))
-                    .and_then(|sc| {
-                        sc.parent()
-                            .and_then(|sp| sp.parent())
-                            .map(|root| root.join("projects"))
-                    })
-                    .or_else(|| p.resolved_dev_drive().map(|d| d.join(r"dev-memory\projects")))
+                let cfg_dir = p.dev_memory_sync.projects_dir.trim();
+                if !cfg_dir.is_empty() {
+                    let expanded = maint_core::config::expand_env_vars(cfg_dir);
+                    if !expanded.trim().is_empty() {
+                        return Some(PathBuf::from(expanded));
+                    }
+                }
+                p.resolved_dev_drive()
+                    .map(|d| d.join(r"dev-memory\projects"))
             })
+        })
+        .or_else(|| {
+            let fallback = PathBuf::from(r"R:\dev-memory\projects");
+            fallback.is_dir().then_some(fallback)
         });
     let mut devmem_dbs = Vec::new();
     let mut devmem_total_active = 0i64;
@@ -198,7 +201,8 @@ pub(super) fn build_unified_reports_and_summary(
     }
 
     let top_ws = aggregate_top_workspaces(inp.all_rows);
-    let (devmem_total_active, devmem_dbs) = collect_devmem_summary(inp.policy, inp.main_dir);
+    let (devmem_total_active, devmem_dbs) = collect_devmem_summary(inp.policy);
+    let (mp_mem_total, mp_mem_global, mp_mem_project) = collect_magpie_memory_counts(inp.home);
     let high_sig_total = inp
         .all_rows
         .iter()
@@ -329,6 +333,11 @@ pub(super) fn build_unified_reports_and_summary(
             "activeTotal": devmem_total_active,
             "projectDbs": devmem_dbs,
         },
+        "magpieMemory": {
+            "entries": mp_mem_total,
+            "globalCount": mp_mem_global,
+            "projectCount": mp_mem_project,
+        },
         "topWorkspaces": top_ws,
     });
 
@@ -365,7 +374,7 @@ pub(super) fn build_unified_reports_and_summary(
             fmt_commas_usd(t30.cost_usd),
         ),
         format!(
-            "- Dev-Memory 状态：现存活跃工程记忆 **{devmem_total_active}** 条（{} 个项目库）",
+            "- Dev-Memory 状态：现存活跃工程记忆 **{devmem_total_active}** 条（{} 个项目库）｜ Magpie 记忆索引：**{mp_mem_total}** 条（只读计数：工程={mp_mem_project} / 全局={mp_mem_global}）",
             devmem_dbs.len()
         ),
         String::new(),
@@ -483,4 +492,56 @@ pub(super) fn build_unified_reports_and_summary(
         lzx_est_saved_mb,
         lzx_pending_paths,
     })
+}
+
+fn collect_magpie_memory_counts(home: &Path) -> (usize, usize, usize) {
+    let idx_p = home.join(".config").join("magpie").join("memory").join("index.json");
+    let Ok(raw) = std::fs::read_to_string(&idx_p) else {
+        return (0, 0, 0);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+    else {
+        return (0, 0, 0);
+    };
+    let Some(files) = val.get("files").and_then(Value::as_object) else {
+        return (0, 0, 0);
+    };
+    let mut tot = 0usize;
+    let mut glob = 0usize;
+    let mut proj = 0usize;
+    for entry in files.values() {
+        let scope = entry
+            .get("memory")
+            .and_then(|m| m.get("scope"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        tot += 1;
+        if scope.starts_with("project:") {
+            proj += 1;
+        } else {
+            glob += 1;
+        }
+    }
+    (tot, glob, proj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_magpie_memory_counts_aggregates_only_without_exposing_text() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let mdir = td.path().join(".config").join("magpie").join("memory");
+        assert!(std::fs::create_dir_all(&mdir).is_ok());
+        let idx = serde_json::json!({
+            "version": 1,
+            "files": {
+                "m1.md": { "memory": { "scope": "global", "text": "secret preference" } },
+                "m2.md": { "memory": { "scope": "project:github.com/a/b", "text": "repo fact" } }
+            }
+        });
+        assert!(std::fs::write(mdir.join("index.json"), idx.to_string()).is_ok());
+        assert_eq!(collect_magpie_memory_counts(td.path()), (2, 1, 1));
+    }
 }

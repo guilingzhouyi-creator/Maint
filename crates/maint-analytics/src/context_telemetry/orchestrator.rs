@@ -312,6 +312,11 @@ pub fn build_context_analytics(
         recs.push(
             "RTK config.toml or active filters.toml missing; restore tuned RTK rules.".to_owned(),
         );
+    } else if !rtk_ctx.filters_trusted {
+        recs.push(
+            "RTK filters.toml is untrusted in trusted_filters.json (0 custom filters active); run 'rtk trust --yes'."
+                .to_owned(),
+        );
     }
     if !rtk_ctx.leaks.is_empty() {
         let top_leak: Vec<String> = rtk_ctx
@@ -380,6 +385,14 @@ pub fn build_context_analytics(
             "avgInputTokens30d": avg_in,
             "avgCacheReadTokens30d": avg_cache,
             "cacheHitRatioPct30d": hit_pct,
+            "agyFastCalls30d": agg.agy_fast_calls_30d,
+            "agyFastLogicalOps30d": agg.agy_fast_ops_30d,
+            "agyFastCliCalls30d": agg.agy_fast_cli_30d,
+            "agyFastAvgPack30d": if agg.agy_fast_calls_30d > 0 {
+                round_n(agg.agy_fast_ops_30d as f64 / agg.agy_fast_calls_30d as f64, 2)
+            } else {
+                0.0
+            },
         }),
         skill_usage,
         subagent_usage: sub_usage,

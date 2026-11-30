@@ -4,8 +4,9 @@ use maint_core::config::expand_env_vars;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -26,6 +27,10 @@ pub struct RtkLeaksAudit {
     pub config_exists: bool,
     #[serde(rename = "activeFilters")]
     pub active_filters: usize,
+    #[serde(rename = "filtersTrusted")]
+    pub filters_trusted: bool,
+    #[serde(rename = "trustedFiltersCount")]
+    pub trusted_filters_count: usize,
     #[serde(rename = "commands30d")]
     pub commands_30d: i64,
     #[serde(rename = "outputTokens30d")]
@@ -119,6 +124,8 @@ pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
                 .count()
         })
         .unwrap_or(0);
+    let trust_path = local_app.join("rtk").join("trusted_filters.json");
+    let (filters_trusted, trusted_filters_count) = check_rtk_filter_trust(&flt_path, &trust_path);
 
     let gain_json = run_rtk_gain_json();
     let summary_val = gain_json.as_ref().and_then(|g| g.get("summary"));
@@ -163,6 +170,8 @@ pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
             exists: false,
             config_exists: cfg_exists,
             active_filters,
+            filters_trusted,
+            trusted_filters_count,
             commands_30d: 0,
             output_tokens_30d: 0,
             saved_pct_30d: 0.0,
@@ -256,6 +265,8 @@ pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
         exists: true,
         config_exists: cfg_exists,
         active_filters,
+        filters_trusted,
+        trusted_filters_count,
         commands_30d: tot_cmd,
         output_tokens_30d: tot_out,
         saved_pct_30d: sav_pct,
@@ -280,6 +291,66 @@ pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
         recall_count: recalls_tot,
         recall_rate_pct: recall_pct,
         leaks,
+    }
+}
+
+pub(super) fn check_rtk_filter_trust(flt_path: &Path, trust_path: &Path) -> (bool, usize) {
+    let Ok(raw_trust) = std::fs::read_to_string(trust_path) else {
+        return (false, 0);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw_trust.strip_prefix('\u{FEFF}').unwrap_or(&raw_trust))
+    else {
+        return (false, 0);
+    };
+    let Some(trusted_map) = val.get("trusted").and_then(Value::as_object) else {
+        return (false, 0);
+    };
+    let cnt = trusted_map.len();
+    let Ok(bytes) = std::fs::read(flt_path) else {
+        return (false, cnt);
+    };
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    let flt_canon = std::fs::canonicalize(flt_path)
+        .unwrap_or_else(|_| flt_path.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let flt_norm = flt_canon.strip_prefix(r"\\?\").unwrap_or(&flt_canon);
+    let matched = trusted_map.iter().any(|(k, entry)| {
+        let kl = k.to_ascii_lowercase();
+        let kn = kl.strip_prefix(r"\\?\").unwrap_or(&kl);
+        kn == flt_norm
+            && entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&actual_sha))
+    });
+    (matched, cnt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_rtk_filter_trust_verifies_sha256_and_empty_store() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let flt = td.path().join("filters.toml");
+        let trust = td.path().join("trusted_filters.json");
+        assert!(std::fs::write(&flt, "schema_version = 1\n").is_ok());
+        assert!(std::fs::write(&trust, r#"{"version":1,"trusted":{}}"#).is_ok());
+        assert_eq!(check_rtk_filter_trust(&flt, &trust), (false, 0));
+
+        let sha = hex::encode(Sha256::digest(b"schema_version = 1\n"));
+        let canon = std::fs::canonicalize(&flt)
+            .unwrap_or_else(|_| flt.clone())
+            .to_string_lossy()
+            .into_owned();
+        let payload = serde_json::json!({
+            "version": 1,
+            "trusted": { canon: { "sha256": sha, "trusted_at": "2026-11-30T00:00:00Z" } }
+        });
+        assert!(std::fs::write(&trust, payload.to_string()).is_ok());
+        assert_eq!(check_rtk_filter_trust(&flt, &trust), (true, 1));
     }
 }
 

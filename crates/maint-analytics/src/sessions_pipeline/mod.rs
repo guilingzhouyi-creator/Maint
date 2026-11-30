@@ -165,6 +165,10 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         hot_days,
         comp_days,
         policy_cfg: cfg,
+        noise_keywords: opts
+            .policy
+            .map(|p| p.dev_memory_sync.noise_keywords.as_slice())
+            .unwrap_or(&[]),
         gob_stems: &gob_stems,
         mp_distill_ids: &mp_distill_ids,
         distilled_root: &distilled_root,
@@ -215,7 +219,6 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         home: opts.home,
         out_dir: opts.out_dir,
         sess_dir: &sess_dir,
-        main_dir: opts.main_dir,
         policy: opts.policy,
         now_ts,
         ledger_path: &ledger_path,

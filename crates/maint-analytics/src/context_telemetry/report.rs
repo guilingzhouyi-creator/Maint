@@ -105,6 +105,7 @@ pub fn invoke_context_audit(
     let drifted = val_bool(drift, "drifted").unwrap_or(true);
     let rtk_cfg_ok = val_bool(rtk, "configExists").unwrap_or(false);
     let rtk_flt = val_i64(rtk, "activeFilters").unwrap_or(0);
+    let rtk_trusted = val_bool(rtk, "filtersTrusted").unwrap_or(false);
     let rtk_all_pct = val_f64(rtk, "allTimeSavedPct").unwrap_or(0.0);
     let rtk_30_pct = val_f64(rtk, "savedPct30d").unwrap_or(0.0);
     let rtk_7_pct = val_f64(rtk, "savedPct7d");
@@ -113,6 +114,7 @@ pub fn invoke_context_audit(
         && rtk.is_object()
         && rtk_cfg_ok
         && rtk_flt > 0
+        && rtk_trusted
         && stale_mcp_count == 0;
     let con03 = ContextConstraint {
         id: "CON-CTX-03".to_owned(),
@@ -120,7 +122,7 @@ pub fn invoke_context_audit(
         sev: if con03_pass { "S0_INFO" } else { "S2_MEDIUM" }.to_owned(),
         tier: "T0_READONLY".to_owned(),
         detail: format!(
-            "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt}, rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={}%)",
+            "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt} (trusted={rtk_trusted}), rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={}%)",
             val_i64(drift, "ruleBytes").unwrap_or(0),
             val_i64(drift, "devmemRuleBytes").unwrap_or(0),
             rtk_7_pct.map_or_else(|| "null".to_owned(), |v| v.to_string())
@@ -274,8 +276,16 @@ pub fn invoke_context_audit(
         } else {
             String::new()
         };
+        let af_ver = val_str(drift, "version").unwrap_or_else(|| "unknown".to_owned());
+        let af_upd = val_str(drift, "autoUpdate").unwrap_or_else(|| "unknown".to_owned());
+        let af_spills = val_i64(drift, "spillsCount").unwrap_or(0);
+        let af_spill_mb = round_n(val_i64(drift, "spillsBytes").unwrap_or(0) as f64 / 1_048_576.0, 2);
+        let af_calls = val_i64(tel, "agyFastCalls30d").unwrap_or(0);
+        let af_ops = val_i64(tel, "agyFastLogicalOps30d").unwrap_or(0);
+        let af_cli = val_i64(tel, "agyFastCliCalls30d").unwrap_or(0);
+        let af_pack = val_f64(tel, "agyFastAvgPack30d").unwrap_or(0.0);
         md.push(format!(
-            "- **插件与 RTK/Magpie 联动 (`CON-CTX-03`: {})**：`agy-fast`={}B / `dev-memory`={}B ｜ 废弃 MCP={stale_mcp_count} ｜ `rtk` 全量省 **{}** tok (**{rtk_all_pct}%**, oversized={}), 30d=**{rtk_30_pct}%**, 7d=**{}%**, recall={}%{bili_txt}",
+            "- **插件与 RTK/Magpie 联动 (`CON-CTX-03`: {})**：`agy-fast` v{af_ver} ({}B, autoUpdate={af_upd}, 30d={af_calls}次/{af_ops}ops={af_pack}x, cli={af_cli}, spills={af_spills}/{af_spill_mb}MB) / `dev-memory`={}B ｜ 废弃 MCP={stale_mcp_count} ｜ `rtk` 全量省 **{}** tok (**{rtk_all_pct}%**, oversized={}), 30d=**{rtk_30_pct}%**, 7d=**{}%**, trusted={rtk_trusted}, recall={}%{bili_txt}",
             con03.pass,
             val_i64(drift, "ruleBytes").unwrap_or(0),
             val_i64(drift, "devmemRuleBytes").unwrap_or(0),

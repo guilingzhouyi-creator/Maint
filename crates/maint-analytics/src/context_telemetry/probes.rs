@@ -100,6 +100,14 @@ pub struct PluginRuleSize {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgyFastDrift {
+    #[serde(rename = "version", skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(rename = "autoUpdate", skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<String>,
+    #[serde(rename = "spillsCount")]
+    pub spills_count: usize,
+    #[serde(rename = "spillsBytes")]
+    pub spills_bytes: u64,
     #[serde(rename = "eagerTools")]
     pub eager_tools: Vec<String>,
     #[serde(rename = "ruleBytes")]
@@ -166,6 +174,30 @@ pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
     let rule_bytes = std::fs::metadata(pdir.join("rules").join("AGENTS.md"))
         .map(|m| m.len())
         .unwrap_or(0);
+    let version = std::fs::read_to_string(pdir.join("plugin.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+        .and_then(|v| val_str(&v, "version"));
+
+    let cache_dir = cfg_dir
+        .parent()
+        .map(|g| g.join("cache").join("agy-fast"))
+        .unwrap_or_default();
+    let auto_update = std::fs::read_to_string(cache_dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+        .and_then(|v| val_str(&v, "autoUpdate"));
+    let (mut spills_count, mut spills_bytes) = (0usize, 0u64);
+    if let Ok(rd) = std::fs::read_dir(cache_dir.join("spills")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                spills_count += 1;
+                spills_bytes =
+                    spills_bytes.saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
 
     let dm_dir = cfg_dir.join("plugins").join("dev-memory");
     let devmem_eager_tools = read_eager(&dm_dir.join("mcp_config.json"), "devmem");
@@ -173,19 +205,80 @@ pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
         .map(|m| m.len())
         .unwrap_or(0);
 
-    let drifted = eager_tools.iter().any(|t| t == "read_slices")
-        || rule_bytes > 1200
+    let has_core_eager = ["batch_search", "apply_edits", "run_checks"]
+        .iter()
+        .all(|req| eager_tools.iter().any(|t| t == req));
+    let drifted = !has_core_eager
+        || rule_bytes > 6500
         || devmem_eager_tools
             .iter()
             .any(|t| t == "devmem_supersede" || t == "devmem_stats")
-        || devmem_rule_bytes > 1400;
+        || devmem_rule_bytes > 1600;
 
     AgyFastDrift {
+        version,
+        auto_update,
+        spills_count,
+        spills_bytes,
         eager_tools,
         rule_bytes,
         devmem_eager_tools,
         devmem_rule_bytes,
         drifted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_agy_fast_drift_accepts_v033_five_eager_tools_and_slim_rules() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let cfg = td.path();
+        let af = cfg.join("plugins").join("agy-fast");
+        let af_rules = af.join("rules");
+        let dm = cfg.join("plugins").join("dev-memory");
+        let dm_rules = dm.join("rules");
+        assert!(std::fs::create_dir_all(&af_rules).is_ok());
+        assert!(std::fs::create_dir_all(&dm_rules).is_ok());
+
+        let af_mcp = serde_json::json!({
+            "mcpServers": {
+                "fast": {
+                    "tools": {
+                        "batch_search": { "eager": true },
+                        "apply_edits": { "eager": true },
+                        "read_slices": { "eager": true },
+                        "quick_outline": { "eager": true },
+                        "run_checks": { "eager": true }
+                    }
+                }
+            }
+        });
+        assert!(std::fs::write(af.join("mcp_config.json"), af_mcp.to_string()).is_ok());
+        assert!(std::fs::write(af.join("plugin.json"), r#"{"version":"0.3.3"}"#).is_ok());
+        assert!(std::fs::write(af_rules.join("AGENTS.md"), "x".repeat(6236)).is_ok());
+
+        let dm_mcp = serde_json::json!({
+            "mcpServers": {
+                "devmem": {
+                    "tools": {
+                        "devmem_preflight": { "eager": true },
+                        "devmem_recall": { "eager": true },
+                        "devmem_record": { "eager": true },
+                        "devmem_supersede": { "eager": false }
+                    }
+                }
+            }
+        });
+        assert!(std::fs::write(dm.join("mcp_config.json"), dm_mcp.to_string()).is_ok());
+        assert!(std::fs::write(dm_rules.join("AGENTS.md"), "y".repeat(1237)).is_ok());
+
+        let res = check_agy_fast_drift(cfg);
+        assert!(!res.drifted);
+        assert_eq!(res.version.as_deref(), Some("0.3.3"));
+        assert_eq!(res.rule_bytes, 6236);
     }
 }
 
@@ -305,7 +398,56 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
         }
     }
 
-    let active_mcp = ["agy-fast_fast", "dev-memory_devmem", "magpie"];
+    let mut active_mcp: BTreeSet<String> = ["agy-fast_fast", "dev-memory_devmem", "magpie", "pc-maintenance"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let cfg_dir = home.join(".gemini").join("config");
+    let mut disabled_plugins: BTreeSet<String> = BTreeSet::new();
+    if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("config.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)) {
+            if let Some(pls) = v.get("plugins").and_then(Value::as_object) {
+                for (pname, meta) in pls {
+                    if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        disabled_plugins.insert(pname.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("mcp_config.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)) {
+            if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+                for k in srvs.keys() {
+                    active_mcp.insert(k.clone());
+                }
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(cfg_dir.join("plugins")) {
+        for ent in rd.flatten() {
+            let pdir = ent.path();
+            if !pdir.is_dir() {
+                continue;
+            }
+            let pname = ent.file_name().to_string_lossy().into_owned();
+            if disabled_plugins.contains(&pname) {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(pdir.join("mcp_config.json")) {
+                if let Ok(v) =
+                    serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+                {
+                    if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+                        for sk in srvs.keys() {
+                            active_mcp.insert(format!("{pname}_{sk}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mcp_dir = home.join(".gemini").join("antigravity").join("mcp");
     let mut stale_dirs = Vec::new();
     let mut total_mcp_bytes = 0u64;
@@ -325,7 +467,7 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_owned();
-            if !active_mcp.contains(&name.as_str()) {
+            if !active_mcp.contains(&name) {
                 stale_dirs.push(name);
             }
         }

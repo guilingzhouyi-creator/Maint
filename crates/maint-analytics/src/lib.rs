@@ -84,6 +84,7 @@ mod tests {
             workspace: r"r:\Workspaces\extensions",
             title: "架构设计重构",
             errors: &[],
+            noise_keywords: &[],
         });
         assert_eq!(art.kind_hint, "architecture");
         assert!(art.signal_score >= 40);

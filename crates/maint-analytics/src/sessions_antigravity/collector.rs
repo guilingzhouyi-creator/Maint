@@ -27,6 +27,7 @@ pub struct AntigravityCollectCtx<'a> {
     pub mode: &'a str,
     pub hot_days: i64,
     pub policy_cfg: &'a GeminiGovCfg,
+    pub noise_keywords: &'a [String],
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
@@ -429,6 +430,8 @@ pub fn collect_antigravity_family(
             let mut user_msgs = Vec::new();
             let mut assistant_msgs = Vec::new();
             let mut errors = Vec::new();
+            let mut tool_paths: Vec<String> = Vec::new();
+            let mut tool_cmds: Vec<String> = Vec::new();
             let mut raw_turns: Vec<RawTurn> = Vec::new();
             let mut models_cnt: HashMap<String, usize> = HashMap::new();
             let mut req_cnt = 0i64;
@@ -489,12 +492,15 @@ pub fn collect_antigravity_family(
                         if let Some(tcs) = rec.get("tool_calls").and_then(Value::as_array) {
                             for tc in tcs {
                                 if tc.is_object() {
-                                    t_sums.push(summarize_tool_call(
-                                        &val_str(tc, "name").unwrap_or_default(),
-                                        tc.get("args"),
-                                        "",
-                                        "",
-                                    ));
+                                    let tc_name = val_str(tc, "name").unwrap_or_default();
+                                    let tc_args = tc.get("args");
+                                    extract_tool_call_artifacts(
+                                        &tc_name,
+                                        tc_args,
+                                        &mut tool_paths,
+                                        &mut tool_cmds,
+                                    );
+                                    t_sums.push(summarize_tool_call(&tc_name, tc_args, "", ""));
                                 }
                             }
                         }
@@ -524,20 +530,31 @@ pub fn collect_antigravity_family(
             let a_tail = assistant_msgs.len().saturating_sub(6);
             texts_for_ws.extend(assistant_msgs[a_tail..].iter().cloned());
             texts_for_ws.extend(sc.db_m.cmds.iter().cloned());
-            let (ws_can, raw_p) = infer_workspace_from_texts_with(
+            texts_for_ws.extend(tool_cmds.iter().cloned());
+            let mut explicit_ws = sm.workspaces.clone();
+            explicit_ws.extend(tool_paths.iter().take(24).cloned());
+            let (ws_can, mut raw_p) = infer_workspace_from_texts_with(
                 &texts_for_ws,
-                &sm.workspaces,
+                &explicit_ws,
                 ctx.workspace_norm,
             );
+            raw_p.extend(tool_paths);
+            let mut merged_cmds = sc.db_m.cmds.clone();
+            for tc in tool_cmds {
+                if !merged_cmds.contains(&tc) {
+                    merged_cmds.push(tc);
+                }
+            }
             let art = extract_engineering_artifacts(&ExtractArtifactsInput {
                 aliases: &ctx.workspace_norm.aliases,
                 user_msgs: &user_msgs,
                 assistant_msgs: &assistant_msgs,
-                commands: &sc.db_m.cmds,
+                commands: &merged_cmds,
                 raw_paths: &raw_p,
                 workspace: &ws_can,
                 title: &sm.title,
                 errors: &errors,
+                noise_keywords: ctx.noise_keywords,
             });
             let title_eff = {
                 let t = redact_secret_text(&sm.title, 160, true);
@@ -761,4 +778,144 @@ pub fn collect_antigravity_family(
         candidates: cands,
     };
     (rows, stats)
+}
+
+pub(super) fn strip_rtk_wrapper(cmd: &str) -> String {
+    let t = cmd.trim();
+    for pfx in ["rtk err ", "rtk test ", "rtk bypass ", "rtk "] {
+        if let Some(rest) = t.strip_prefix(pfx) {
+            return rest.trim().to_owned();
+        }
+    }
+    t.to_owned()
+}
+
+pub(super) fn extract_tool_call_artifacts(
+    name: &str,
+    args_opt: Option<&Value>,
+    paths_out: &mut Vec<String>,
+    cmds_out: &mut Vec<String>,
+) {
+    let Some(obj) = args_opt.and_then(Value::as_object) else {
+        return;
+    };
+    let push_path = |raw: &str, out: &mut Vec<String>| {
+        let tr = raw.trim();
+        if !tr.is_empty() && tr != "." && out.len() < 120 {
+            out.push(tr.to_owned());
+        }
+    };
+    let push_cmd = |raw: &str, out: &mut Vec<String>| {
+        let clean = strip_rtk_wrapper(raw);
+        if !clean.is_empty() && out.len() < 60 {
+            out.push(clean);
+        }
+    };
+    if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
+        push_path(cwd, paths_out);
+    }
+    for k in ["Path", "AbsolutePath", "TargetFile", "SearchPath", "path", "file"] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            push_path(s, paths_out);
+        }
+    }
+    for k in ["CommandLine", "command", "verify"] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            push_cmd(s, cmds_out);
+        }
+    }
+    if name.contains("apply_edits") {
+        if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+            for ed in edits {
+                if let Some(p) = ed
+                    .get("path")
+                    .or_else(|| ed.get("Path"))
+                    .and_then(Value::as_str)
+                {
+                    push_path(p, paths_out);
+                }
+            }
+        }
+    } else if name.contains("batch_search") {
+        if let Some(qs) = obj.get("queries").and_then(Value::as_array) {
+            for q in qs {
+                if let Some(p) = q.get("path").and_then(Value::as_str) {
+                    push_path(p, paths_out);
+                }
+            }
+        }
+    } else if name.contains("run_checks") {
+        if let Some(cmds) = obj.get("commands").and_then(Value::as_array) {
+            for c in cmds {
+                if let Some(s) = c.get("command").or_else(|| c.as_str().map(|_| c)).and_then(Value::as_str) {
+                    push_cmd(s, cmds_out);
+                }
+            }
+        }
+    } else if name.contains("quick_outline") || name.contains("read_slices") {
+        for key in ["paths", "outlines", "lineRanges"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let p = if key == "lineRanges" {
+                            // strip trailing :start-end while keeping Windows C:\ drive prefix
+                            if let Some(idx) = s.rfind(':') {
+                                if idx > 2 { &s[..idx] } else { s }
+                            } else {
+                                s
+                            }
+                        } else {
+                            s
+                        };
+                        push_path(p, paths_out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_tool_call_artifacts_unpacks_agy_fast_and_strips_rtk_prefix() {
+        let mut paths = Vec::new();
+        let mut cmds = Vec::new();
+
+        let apply_args = serde_json::json!({
+            "cwd": "R:/CODE/pc-maintenance-rs",
+            "edits": [
+                { "path": "crates/maint-core/src/lib.rs" },
+                { "path": "crates/maint-cli/src/main.rs" }
+            ],
+            "verify": "rtk err cargo test --workspace"
+        });
+        extract_tool_call_artifacts(
+            "mcp_agy-fast_fast_apply_edits",
+            Some(&apply_args),
+            &mut paths,
+            &mut cmds,
+        );
+
+        let check_args = serde_json::json!({
+            "commands": [
+                { "name": "clippy", "command": "rtk cargo clippy" },
+                { "name": "gate", "command": "npm run review:gate" }
+            ]
+        });
+        extract_tool_call_artifacts(
+            "mcp_agy-fast_fast_run_checks",
+            Some(&check_args),
+            &mut paths,
+            &mut cmds,
+        );
+
+        assert!(paths.iter().any(|p| p.contains("maint-core/src/lib.rs")));
+        assert!(paths.iter().any(|p| p.contains("maint-cli/src/main.rs")));
+        assert!(cmds.iter().any(|c| c == "cargo test --workspace"));
+        assert!(cmds.iter().any(|c| c == "cargo clippy"));
+        assert!(cmds.iter().any(|c| c == "npm run review:gate"));
+    }
 }

@@ -581,6 +581,7 @@ fn main() {
     let mut last_sup_poke = Instant::now() - std::time::Duration::from_secs(120);
     let mut last_gov = Instant::now() - std::time::Duration::from_secs(600);
     let mut last_hb = Instant::now();
+    let mut last_snap = Instant::now();
 
     let geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 60);
     let gov_interval_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
@@ -588,6 +589,7 @@ fn main() {
     let poll_sleep_ms = or_pos_u32(policy.daemon_schedule.poll_sleep_ms, 3000);
 
     while !stop_requested() {
+        let mut state_changed = false;
         let port_alive = if proxy_active {
             let clash_proc = snapshot_processes(false).iter().any(|p| {
                 is_configured_upstream_proc(&p.name_lower, &policy.network_profile.upstream_process_names)
@@ -612,6 +614,7 @@ fn main() {
             if let Some(up_now) = effective_up {
                 if last_clash_state != Some(up_now) {
                     last_clash_state = Some(up_now);
+                    state_changed = true;
                     if !args.dry_run {
                         apply_user_proxy_state(ProxyStateCtx {
                             enable: up_now,
@@ -722,11 +725,11 @@ fn main() {
                 inference_only: false,
                 immediate_if_idle: false,
             });
-            last_gov = Instant::now();
-        }
+                    last_gov = Instant::now();
+                    state_changed = true;
+                }
 
-        if last_hb.elapsed().as_secs() >= hb_interval_sec {
-            let bridge_ok = bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 300).0;
+        if state_changed || last_snap.elapsed().as_secs() >= 60 {
             write_user_state_snapshot(
                 &state_path,
                 started_at.elapsed().as_secs(),
@@ -736,6 +739,11 @@ fn main() {
                 &last_exit_ip,
                 target_win_tz.as_deref(),
             );
+            last_snap = Instant::now();
+        }
+
+        if last_hb.elapsed().as_secs() >= hb_interval_sec {
+            let bridge_ok = bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 300).0;
             append_user_log(
                 &tz_log,
                 "INFO",

@@ -357,6 +357,7 @@ pub fn collect_workbuddy_or_dsh(
                 workspace: &ws_inf,
                 title: &title_found,
                 errors: &[],
+                noise_keywords: &[],
             });
             let title_eff = {
                 let t = redact_secret_text(&title_found, 160, true);

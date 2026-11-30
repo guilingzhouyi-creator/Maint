@@ -572,6 +572,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 workspace: &ws_inferred,
                 title: &it.sm.title,
                 errors: &[],
+                noise_keywords: &[],
             });
             let title_eff = {
                 let t = redact_secret_text(&it.sm.title, 160, true);

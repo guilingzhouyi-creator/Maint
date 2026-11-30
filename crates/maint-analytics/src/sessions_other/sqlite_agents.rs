@@ -319,6 +319,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                         workspace: &ws_inf,
                         title: &title_str,
                         errors: &[],
+                        noise_keywords: &[],
                     });
                     let m_len = msg_roles.len();
                     let digest = DistilledDigest {

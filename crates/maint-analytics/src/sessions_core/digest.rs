@@ -144,13 +144,26 @@ pub fn normalize_to_repo_root_with(path_str: &str, cfg: &WorkspaceNormCfg) -> St
     }
     let p_slash = p.replace('\\', "/");
     let low = p_slash.to_ascii_lowercase();
-    if let Some((_, tail)) = low.split_once("/.gemini/antigravity/worktrees/") {
+    if let Some((_, tail)) = low
+        .split_once("/.gemini/antigravity/worktrees/")
+        .or_else(|| low.split_once("/workbuddy/worktrees/"))
+        .or_else(|| low.split_once("/.workbuddy/worktrees/"))
+    {
         let seg = tail.trim_start_matches('/').split('/').next().unwrap_or("");
         if !seg.is_empty() {
             for cr in &cfg.code_roots {
                 let cand = Path::new(cr).join(seg);
                 if cand.is_dir() {
                     return cand.display().to_string();
+                }
+                // Check one level deeper (e.g. R:\CODE\vscode-extensions\WebGames)
+                if let Ok(rd) = std::fs::read_dir(cr) {
+                    for ent in rd.flatten() {
+                        let sub = ent.path().join(seg);
+                        if sub.is_dir() {
+                            return sub.display().to_string();
+                        }
+                    }
                 }
             }
             return format!("(worktree:{seg})");
@@ -262,6 +275,7 @@ pub struct ExtractArtifactsInput<'a> {
     pub workspace: &'a str,
     pub title: &'a str,
     pub errors: &'a [String],
+    pub noise_keywords: &'a [String],
 }
 
 /// Extract headings, workspace-relative paths, domain symbols, signal score (0..100) and conclusions.
@@ -276,6 +290,7 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
         workspace,
         title,
         errors,
+        noise_keywords,
     } = inp;
     let mut all_parts: Vec<&str> = Vec::with_capacity(2 + user_msgs.len() + 6 + commands.len());
     all_parts.push(title);
@@ -511,7 +526,7 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     } else if !headings.is_empty() {
         score += 5;
     }
-    if [
+    const DEFAULT_NOISE: &[&str] = &[
         "超星",
         "学习通",
         "chaoxing.com",
@@ -519,10 +534,16 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
         "期末作业",
         "adb操作手机",
         "discord plugins",
-    ]
-    .iter()
-    .any(|k| low_blob.contains(k))
-    {
+    ];
+    let hit_noise = if noise_keywords.is_empty() {
+        DEFAULT_NOISE.iter().any(|k| low_blob.contains(k))
+    } else {
+        noise_keywords
+            .iter()
+            .filter(|k| !k.trim().is_empty())
+            .any(|k| low_blob.contains(&k.to_ascii_lowercase()))
+    };
+    if hit_noise {
         score = (score - 60).max(0);
     }
 
