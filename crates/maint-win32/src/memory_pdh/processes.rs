@@ -1,0 +1,470 @@
+pub use maint_core::math::round_n;
+use std::collections::HashMap;
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::{
+    GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, TerminateProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE,
+};
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct WinProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub name_lower: String,
+    pub private_mb: f64,
+    pub working_set_mb: f64,
+    pub peak_ws_mb: f64,
+    pub handle_count: u32,
+    pub threads: u32,
+    pub create_filetime_100ns: u64,
+    pub cpu_total_ms: f64,
+    pub io_read_bytes: u64,
+    pub io_write_bytes: u64,
+    pub exe_path: String,
+}
+
+/// Fast single-pass kernel + ToolHelp snapshot covering Protected/System processes plus I/O & paths.
+pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
+    let mut ppid_map: HashMap<u32, (u32, String)> = HashMap::with_capacity(384);
+    // SAFETY: snapshot read-only process list; closed at end of block.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && snap != (-1isize as HANDLE) {
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `pe.dwSize` set to struct size; `snap` valid.
+        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+            loop {
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let nm = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                ppid_map.insert(pe.th32ProcessID, (pe.th32ParentProcessID, nm));
+                // SAFETY: `pe` continues iteration on valid snapshot.
+                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                    break;
+                }
+            }
+        }
+        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+    }
+
+    let mut out = query_nt_processes(&ppid_map);
+    if out.is_empty() {
+        for (&pid, &(ppid, ref nm)) in &ppid_map {
+            out.push(WinProcessInfo {
+                pid,
+                ppid,
+                name: nm.clone(),
+                name_lower: nm.to_ascii_lowercase(),
+                private_mb: 0.0,
+                working_set_mb: 0.0,
+                peak_ws_mb: 0.0,
+                handle_count: 0,
+                threads: 0,
+                create_filetime_100ns: 0,
+                cpu_total_ms: 0.0,
+                io_read_bytes: 0,
+                io_write_bytes: 0,
+                exe_path: String::new(),
+            });
+        }
+    }
+
+    if include_io_and_paths {
+        let mut path_buf = [0u16; 512];
+        for p in &mut out {
+            if p.pid <= 4 {
+                continue;
+            }
+            // SAFETY: requests query-limited info only (no write/VM rights).
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid) };
+            if h.is_null() {
+                continue;
+            }
+            let mut io = IO_COUNTERS::default();
+            // SAFETY: `h` is open valid process handle, `io` is stack-allocated.
+            if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
+                p.io_read_bytes = io.ReadTransferCount;
+                p.io_write_bytes = io.WriteTransferCount;
+            }
+            let mut plen = path_buf.len() as u32;
+            // SAFETY: `h` valid, `path_buf` mutable slice of `plen` elements.
+            if unsafe { QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut plen) } != 0 {
+                p.exe_path = String::from_utf16_lossy(&path_buf[..plen as usize]);
+            }
+            // Fill CPU/memory if NtQuery fell back.
+            if p.cpu_total_ms <= 0.0 {
+                let (mut ct, mut et, mut kt, mut ut) = unsafe {
+                    (
+                        std::mem::zeroed(),
+                        std::mem::zeroed(),
+                        std::mem::zeroed(),
+                        std::mem::zeroed(),
+                    )
+                };
+                // SAFETY: `h` valid, all FILETIME out pointers initialized on stack.
+                if unsafe { GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut) } != 0 {
+                    let k100 = ((kt.dwHighDateTime as u64) << 32) | (kt.dwLowDateTime as u64);
+                    let u100 = ((ut.dwHighDateTime as u64) << 32) | (ut.dwLowDateTime as u64);
+                    p.cpu_total_ms = (k100 + u100) as f64 / 10_000.0;
+                    if p.create_filetime_100ns == 0 {
+                        p.create_filetime_100ns =
+                            ((ct.dwHighDateTime as u64) << 32) | (ct.dwLowDateTime as u64);
+                    }
+                }
+            }
+            if p.private_mb <= 0.0 {
+                let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: `pmc.cb` equals `PROCESS_MEMORY_COUNTERS_EX` size.
+                if unsafe {
+                    GetProcessMemoryInfo(
+                        h,
+                        (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        pmc.cb,
+                    )
+                } != 0
+                {
+                    p.private_mb = round_n(pmc.PrivateUsage as f64 / 1_048_576.0, 1);
+                    p.working_set_mb = round_n(pmc.WorkingSetSize as f64 / 1_048_576.0, 1);
+                    p.peak_ws_mb = round_n(pmc.PeakWorkingSetSize as f64 / 1_048_576.0, 1);
+                }
+            }
+            if p.handle_count == 0 {
+                let mut hc = 0u32;
+                // SAFETY: `h` valid handle, `hc` stack pointer.
+                if unsafe { GetProcessHandleCount(h, &mut hc) } != 0 {
+                    p.handle_count = hc;
+                }
+            }
+            // SAFETY: closes handle acquired from `OpenProcess`.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    out
+}
+
+fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessInfo> {
+    let mut cap = 512usize * 1024;
+    let mut buf: Vec<u8> = vec![0u8; cap];
+    let mut ret_len = 0u32;
+    loop {
+        // SAFETY: `buf` holds `cap` writable bytes; `SystemProcessInformation` writes linked records.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buf.as_mut_ptr().cast(),
+                cap as u32,
+                &mut ret_len,
+            )
+        };
+        if status == 0 {
+            break;
+        }
+        // STATUS_INFO_LENGTH_MISMATCH = 0xC0000004 (i32 = -1073741820)
+        if status == -1_073_741_820i32 && (ret_len as usize) > cap {
+            cap = (ret_len as usize) + 65_536;
+            buf.resize(cap, 0);
+            continue;
+        }
+        return Vec::new();
+    }
+
+    let mut result = Vec::with_capacity(384);
+    let mut off = 0usize;
+    while off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() <= buf.len() {
+        // SAFETY: alignment and bounds verified above; `read_unaligned` prevents unaligned UB on arbitrary offsets.
+        let spi = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<SYSTEM_PROCESS_INFORMATION>())
+        };
+        let pid = spi.UniqueProcessId as usize as u32;
+        let (ppid, fallback_name) = ppid_map
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| (spi.Reserved2 as usize as u32, String::new()));
+
+        let name = if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
+            let bptr = spi.ImageName.Buffer as usize;
+            let base_ptr = buf.as_ptr() as usize;
+            let wchar_cnt = (spi.ImageName.Length as usize) / 2;
+            if bptr >= base_ptr && bptr + wchar_cnt * 2 <= base_ptr + buf.len() {
+                // SAFETY: `ImageName.Buffer` points inside our live `buf` within checked bounds.
+                let slice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
+                String::from_utf16_lossy(slice)
+            } else {
+                fallback_name
+            }
+        } else if pid == 0 {
+            "Idle".to_owned()
+        } else {
+            fallback_name
+        };
+
+        // NT `SYSTEM_PROCESS_INFORMATION` Reserved1[24..48]: CreateTime(24..32), UserTime(32..40), KernelTime(40..48).
+        let create_ft = i64::from_le_bytes([
+            spi.Reserved1[24],
+            spi.Reserved1[25],
+            spi.Reserved1[26],
+            spi.Reserved1[27],
+            spi.Reserved1[28],
+            spi.Reserved1[29],
+            spi.Reserved1[30],
+            spi.Reserved1[31],
+        ])
+        .max(0) as u64;
+        let user_100 = i64::from_le_bytes([
+            spi.Reserved1[32],
+            spi.Reserved1[33],
+            spi.Reserved1[34],
+            spi.Reserved1[35],
+            spi.Reserved1[36],
+            spi.Reserved1[37],
+            spi.Reserved1[38],
+            spi.Reserved1[39],
+        ])
+        .max(0);
+        let kern_100 = i64::from_le_bytes([
+            spi.Reserved1[40],
+            spi.Reserved1[41],
+            spi.Reserved1[42],
+            spi.Reserved1[43],
+            spi.Reserved1[44],
+            spi.Reserved1[45],
+            spi.Reserved1[46],
+            spi.Reserved1[47],
+        ])
+        .max(0);
+
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        result.push(WinProcessInfo {
+            pid,
+            ppid,
+            name_lower: name.to_ascii_lowercase(),
+            name: stem.to_owned(),
+            private_mb: round_n(spi.PrivatePageCount as f64 / 1_048_576.0, 1),
+            working_set_mb: round_n(spi.WorkingSetSize as f64 / 1_048_576.0, 1),
+            peak_ws_mb: round_n(spi.PeakWorkingSetSize as f64 / 1_048_576.0, 1),
+            handle_count: spi.HandleCount,
+            threads: spi.NumberOfThreads,
+            create_filetime_100ns: create_ft,
+            cpu_total_ms: (user_100 + kern_100) as f64 / 10_000.0,
+            io_read_bytes: 0,
+            io_write_bytes: 0,
+            exe_path: String::new(),
+        });
+
+        if spi.NextEntryOffset == 0 {
+            break;
+        }
+        off = off.saturating_add(spi.NextEntryOffset as usize);
+    }
+    result
+}
+
+/// Enumerate PIDs owning at least one visible top-level window (fast `MainWindowHandle != 0` equivalent).
+#[must_use]
+pub fn query_visible_window_pids() -> std::collections::HashSet<u32> {
+    let mut set = std::collections::HashSet::with_capacity(64);
+    unsafe extern "system" fn enum_cb(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        lparam: windows_sys::Win32::Foundation::LPARAM,
+    ) -> i32 {
+        // SAFETY: callback lparam passes non-null `&mut HashSet<u32>` owned by stack frame above.
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid > 4 {
+                    let set_ref = &mut *(lparam as *mut std::collections::HashSet<u32>);
+                    set_ref.insert(pid);
+                }
+            }
+        }
+        1
+    }
+    // SAFETY: `set` lives on stack for entire synchronous `EnumWindows` execution.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_cb),
+            (&mut set as *mut std::collections::HashSet<u32>) as isize,
+        );
+    }
+    set
+}
+
+/// Lazily retrieve a process's command line via `NtQueryInformationProcess(ProcessCommandLineInformation)`.
+#[must_use]
+pub fn query_process_command_line(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` works without VM read rights on Win8.1+.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u8; 8192];
+    let mut ret_len = 0u32;
+    // SAFETY: `h` valid handle; `buf` large enough for `UNICODE_STRING` + command line.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            h,
+            ProcessCommandLineInformation,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut ret_len,
+        )
+    };
+    // SAFETY: always close handle immediately.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if status != 0 || ret_len < 16 {
+        return None;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UnicodeStrPrefix {
+        len: u16,
+        max_len: u16,
+        _pad: u32,
+        buf_ptr: usize,
+    }
+    // SAFETY: at least `size_of::<UnicodeStrPrefix>()` bytes validated via `ret_len >= 16`.
+    let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<UnicodeStrPrefix>()) };
+    let base = buf.as_ptr() as usize;
+    let wchars = (hdr.len as usize) / 2;
+    if hdr.buf_ptr >= base && hdr.buf_ptr + wchars * 2 <= base + buf.len() {
+        // SAFETY: validated `buf_ptr` lies entirely inside `buf`.
+        let slice = unsafe { std::slice::from_raw_parts(hdr.buf_ptr as *const u16, wchars) };
+        Some(String::from_utf16_lossy(slice))
+    } else {
+        None
+    }
+}
+
+/// Force-terminate a single process PID (best-effort, returns true on TerminateProcess success).
+#[must_use]
+pub fn terminate_process_pid(pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    // SAFETY: requests terminate right only; closed before return.
+    let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    // SAFETY: `h` valid `PROCESS_TERMINATE` handle.
+    unsafe {
+        let ok = TerminateProcess(h, 1) != 0;
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+
+/// Fast snapshot of cumulative per-PID I/O transfer bytes (`ReadTransferCount + WriteTransferCount`).
+#[must_use]
+pub fn snapshot_process_io_bytes() -> HashMap<u32, u64> {
+    let mut map = HashMap::with_capacity(256);
+    // SAFETY: read-only process enumeration snapshot closed immediately below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
+        return map;
+    }
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `pe.dwSize` initialized; `snap` valid.
+    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+        loop {
+            let pid = pe.th32ProcessID;
+            if pid > 4 {
+                // SAFETY: limited query-only handle closed immediately.
+                let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !h.is_null() {
+                    let mut io = IO_COUNTERS::default();
+                    // SAFETY: `h` open handle and `io` stack struct.
+                    if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
+                        map.insert(
+                            pid,
+                            io.ReadTransferCount.saturating_add(io.WriteTransferCount),
+                        );
+                    }
+                    // SAFETY: closes handle opened above.
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+            // SAFETY: continues iteration over valid snapshot.
+            if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: closes snapshot handle acquired above.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    map
+}
+
+/// Compute top 3 per-process delta I/O transfer rates (`Name#pid:XX.XMBs`) across an elapsed sample interval.
+#[must_use]
+pub fn compute_top_io_rates(
+    pre_bytes: &HashMap<u32, u64>,
+    procs: &[WinProcessInfo],
+    elapsed_sec: f64,
+) -> Vec<String> {
+    let dt = elapsed_sec.max(0.05);
+    let mut rates: Vec<(f64, u32, &str)> = procs
+        .iter()
+        .filter_map(|p| {
+            let prev = pre_bytes.get(&p.pid).copied()?;
+            let cur = p.io_read_bytes.saturating_add(p.io_write_bytes);
+            let delta = cur.saturating_sub(prev);
+            let mb_sec = round_n((delta as f64 / 1_048_576.0) / dt, 1);
+            if mb_sec >= 0.1 {
+                Some((mb_sec, p.pid, p.name.trim_end_matches(".exe")))
+            } else {
+                None
+            }
+        })
+        .collect();
+    rates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rates
+        .into_iter()
+        .take(3)
+        .map(|(rate, pid, name)| format!("{name}#{pid}:{rate}MBs"))
+        .collect()
+}

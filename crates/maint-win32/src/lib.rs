@@ -3,9 +3,14 @@ pub mod filesystem_ntfs;
 pub mod memory_pdh;
 pub mod network_win;
 pub mod nvml;
+pub mod os_env;
+pub mod reg_helpers;
+pub mod sync;
 pub mod sys_info;
 pub mod tz_lookup;
+pub mod win_tasks;
 pub mod wmi_storage;
+pub mod wof;
 
 pub use doh::{
     apply_proxy_hardening, doh_guard_decision, ensure_doh_tick, restore_dns_baseline,
@@ -23,22 +28,42 @@ pub use memory_pdh::{
     OsMemoryQuick, PdhSampler, PerfSnapshot, WinProcessInfo,
 };
 pub use network_win::{
-    base64url_no_pad, broadcast_setting_change, build_dns_a_query, notify_wininet_proxy_changed,
-    probe_dns_udp_server, query_active_adapters, query_best_ipv4_interface_index,
-    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
-    query_udp_v4_table, start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
-    test_socks5_upstream, winhttp_request, DefaultRouteRow, HttpResponse, IpInterfaceWatcher,
-    NetworkAdapterInfo, TcpRow, TcpStatsSummary, UdpEndpointRow, WinServiceState,
+    adapter_dns_by_family, flush_dns_resolver_cache, set_interface_dns_servers,
+    set_service_demand_start,
+    base64url_no_pad, broadcast_setting_change, build_dns_a_query, is_clash_gui_proc,
+    notify_wininet_proxy_changed, probe_dns_udp_server, query_active_adapters,
+    query_best_ipv4_interface_index, query_default_routes, query_listening_port_set,
+    query_service_state, query_tcp_table, query_udp_v4_table, start_service_by_name,
+    tcp_connect_probe, test_doh_template_endpoint, test_socks5_upstream, winhttp_request,
+    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary,
+    UdpEndpointRow, WinServiceState,
 };
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
+pub use os_env::{
+    decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, write_maint_event,
+    Win32PrivilegePort,
+};
+pub use reg_helpers::{
+    reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
+};
+pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{
     enable_ctrl_c_handler, find_path_executables, install_shutdown_event, query_defender_telemetry,
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
     shell_execute_elevated, stop_requested, DefenderTelemetry,
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
+pub use win_tasks::{
+    delete_scheduled_task, query_all_tasks, run_scheduled_task, set_scheduled_task_enabled,
+    stop_scheduled_task, ScheduledTaskInfo,
+};
 pub use wmi_storage::{
-    query_physical_disks_health, query_video_controllers, PhysicalDiskHealth, VideoAdapterStatus,
+    configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,
+    query_video_controllers, query_volumes_devdrive_info, MmAgentStatus, PhysicalDiskHealth,
+    VideoAdapterStatus, VolumeDevDriveInfo,
+};
+pub use wof::{
+    compress_file_lzx, compress_path_tree_lzx, query_volume_fs_flags_by_handle, LzxCompressSummary,
 };
 
 #[cfg(test)]

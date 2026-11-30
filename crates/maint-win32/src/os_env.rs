@@ -1,0 +1,234 @@
+use crate::sync::Win32LockPort;
+use maint_core::error::Result;
+use maint_core::logging::{write_maint_event_with, MaintEvent};
+use maint_core::pal::PrivilegePort;
+use std::sync::OnceLock;
+use windows_sys::Win32::Globalization::{
+    GetACP, GetOEMCP, MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,
+};
+use windows_sys::Win32::Security::{
+    AllocateAndInitializeSid, CheckTokenMembership, FreeSid, SID_IDENTIFIER_AUTHORITY,
+};
+use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+use winreg::enums::HKEY_LOCAL_MACHINE;
+use winreg::RegKey;
+
+const SECURITY_BUILTIN_DOMAIN_RID_U32: u32 = 0x0000_0020;
+const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
+
+/// Switch attached Windows console code pages to UTF-8 (65001) so CLI text renders cleanly in cmd/PS5.1.
+pub fn enable_utf8_console() {
+    // SAFETY: `SetConsoleOutputCP` and `SetConsoleCP` take a scalar codepage ID with no pointer arguments.
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+        let _ = SetConsoleCP(65001);
+    }
+}
+
+fn try_decode_mbcs(bytes: &[u8], codepage: u32, flags: u32) -> Option<String> {
+    let Ok(in_len) = i32::try_from(bytes.len()) else {
+        return None;
+    };
+    if in_len == 0 {
+        return Some(String::new());
+    }
+    // SAFETY: probe pass with `cchWideChar = 0` computes required UTF-16 units without writing.
+    let wide_len = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            in_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if wide_len <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    // SAFETY: `wide` holds `wide_len` elements and `bytes` holds `in_len` bytes.
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            in_len,
+            wide.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn decode_utf16le_bytes(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .collect();
+    String::from_utf16_lossy(&units).replace('\0', "")
+}
+
+fn system_nls_codepages() -> (u32, u32) {
+    static NLS: OnceLock<(u32, u32)> = OnceLock::new();
+    *NLS.get_or_init(|| {
+        let mut oem = 0u32;
+        let mut acp = 0u32;
+        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage")
+        {
+            oem = k
+                .get_value::<String, _>("OEMCP")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            acp = k
+                .get_value::<String, _>("ACP")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+        }
+        // SAFETY: scalar Win32 queries with no preconditions.
+        unsafe {
+            if oem == 0 {
+                oem = GetOEMCP();
+            }
+            if acp == 0 {
+                acp = GetACP();
+            }
+        }
+        (oem, acp)
+    })
+}
+
+/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, OS OEMCP/ACP, and ACP.
+#[must_use]
+pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16le_bytes(rest);
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let pairs = bytes.len() / 2;
+        let nul_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let non_nul_even = bytes.iter().step_by(2).filter(|&&b| b != 0).count();
+        if non_nul_even > 0 && nul_odd * 2 >= pairs {
+            return decode_utf16le_bytes(bytes);
+        }
+    }
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(utf8_s) = std::str::from_utf8(clean) {
+        return utf8_s.to_owned();
+    }
+    let (nls_oem, nls_acp) = system_nls_codepages();
+    for &cp in &[nls_oem, nls_acp] {
+        if cp != 0 && cp != 65001 {
+            if let Some(s) = try_decode_mbcs(clean, cp, MB_ERR_INVALID_CHARS) {
+                return s;
+            }
+        }
+    }
+    // SAFETY: scalar Win32 query.
+    let active_oem = unsafe { GetOEMCP() };
+    // SAFETY: scalar Win32 query.
+    let active_acp = unsafe { GetACP() };
+    if active_oem != 65001 {
+        if let Some(s) = try_decode_mbcs(clean, CP_OEMCP, MB_ERR_INVALID_CHARS) {
+            return s;
+        }
+    }
+    if active_acp != 65001 {
+        if let Some(s) = try_decode_mbcs(clean, CP_ACP, MB_ERR_INVALID_CHARS)
+            .or_else(|| try_decode_mbcs(clean, CP_ACP, 0))
+        {
+            return s;
+        }
+    }
+    if nls_oem != 0 && nls_oem != 65001 {
+        if let Some(s) = try_decode_mbcs(clean, nls_oem, 0) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(clean).into_owned()
+}
+
+/// Check whether current process token holds builtin Administrators membership (`IsInRole`).
+#[must_use]
+pub fn is_current_process_admin() -> bool {
+    let nt_auth = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 5],
+    };
+    let mut admin_sid: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: valid SECURITY_NT_AUTHORITY `[0,0,0,0,0,5]` and two subauthorities (`SECURITY_BUILTIN_DOMAIN_RID`, `DOMAIN_ALIAS_RID_ADMINS`).
+    let alloc_ok = unsafe {
+        AllocateAndInitializeSid(
+            &nt_auth,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID_U32,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut admin_sid,
+        ) != 0
+    };
+    if !alloc_ok || admin_sid.is_null() {
+        return false;
+    }
+    let mut is_member: i32 = 0;
+    // SAFETY: `admin_sid` was initialized above; `FreeSid` matches `AllocateAndInitializeSid`.
+    unsafe {
+        let ok = CheckTokenMembership(std::ptr::null_mut(), admin_sid, &mut is_member) != 0;
+        FreeSid(admin_sid);
+        ok && is_member != 0
+    }
+}
+
+/// Win32 [`PrivilegePort`] checking Administrators SID membership.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32PrivilegePort;
+
+impl PrivilegePort for Win32PrivilegePort {
+    fn is_elevated(&self) -> bool {
+        is_current_process_admin()
+    }
+}
+
+/// Append a redacted JSONL + aligned text event guarded by Win32 `CentralLog` named mutex.
+pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
+    write_maint_event_with(ev, &Win32LockPort, is_current_process_admin())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_cli_decoder_preserves_utf8_utf16_and_oem_bytes() {
+        assert_eq!(
+            decode_win_cli_bytes("受信任的开发人员驱动器".as_bytes()),
+            "受信任的开发人员驱动器"
+        );
+        // UTF-16LE "OK\n" without BOM
+        assert_eq!(decode_win_cli_bytes(&[b'O', 0, b'K', 0, b'\n', 0]), "OK\n");
+        // CP936 (GBK) bytes never produce U+FFFD replacement chars on Windows
+        let gbk_bytes = [0xD5u8, 0xE2, 0xB2, 0xBB, 0xCA, 0xC7];
+        let decoded = decode_win_cli_bytes(&gbk_bytes);
+        assert!(!decoded.is_empty());
+        assert!(
+            !decoded.contains('\u{FFFD}'),
+            "got replacement in {decoded}"
+        );
+    }
+}

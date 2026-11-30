@@ -28,15 +28,104 @@ pub fn query_current_windows_tz() -> String {
     String::from_utf16_lossy(&dtzi.StandardName[..std_len])
 }
 
-/// Set active Windows TimeZone via `tzutil.exe /s` (called only on actual TZ change).
-pub fn set_windows_tz(win_tz: &str) -> bool {
-    if win_tz.trim().is_empty() {
+struct TokenHandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for TokenHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owns token handle opened by `OpenProcessToken`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+fn enable_time_zone_privilege() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        SE_TIME_ZONE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut tok = std::ptr::null_mut();
+    // SAFETY: queries current process token with privilege-adjust access.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) }
+        == 0
+    {
         return false;
     }
-    std::process::Command::new("tzutil.exe")
-        .args(["/s", win_tz])
-        .status()
-        .is_ok_and(|s| s.success())
+    let _guard = TokenHandleGuard(tok);
+    let mut luid = LUID::default();
+    // SAFETY: `SE_TIME_ZONE_NAME` is NUL-terminated Win32 privilege constant.
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_TIME_ZONE_NAME, &mut luid) } == 0 {
+        return false;
+    }
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: `tp` holds single initialized `LUID_AND_ATTRIBUTES`.
+    let ok = unsafe {
+        AdjustTokenPrivileges(
+            tok,
+            0,
+            &tp,
+            std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: `AdjustTokenPrivileges` signals partial assignment via `GetLastError()`.
+    ok != 0 && unsafe { GetLastError() } == 0
+}
+
+fn find_dynamic_tz_by_key(
+    target: &str,
+) -> Option<windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION> {
+    use windows_sys::Win32::System::Time::{
+        EnumDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION,
+    };
+    let needle = target.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut idx = 0u32;
+    loop {
+        let mut dtzi = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        // SAFETY: passes initialized zeroed struct to `EnumDynamicTimeZoneInformation`.
+        let rc = unsafe { EnumDynamicTimeZoneInformation(idx, &mut dtzi) };
+        if rc != 0 {
+            return None;
+        }
+        let end = dtzi
+            .TimeZoneKeyName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dtzi.TimeZoneKeyName.len());
+        let key = String::from_utf16_lossy(&dtzi.TimeZoneKeyName[..end]);
+        if key.eq_ignore_ascii_case(needle) {
+            return Some(dtzi);
+        }
+        idx = idx.saturating_add(1);
+        if idx > 1024 {
+            return None;
+        }
+    }
+}
+
+/// Set active Windows TimeZone natively via `SeTimeZonePrivilege` + `SetDynamicTimeZoneInformation`.
+pub fn set_windows_tz(win_tz: &str) -> bool {
+    let Some(dtzi) = find_dynamic_tz_by_key(win_tz) else {
+        return false;
+    };
+    if !enable_time_zone_privilege() {
+        return false;
+    }
+    // SAFETY: `dtzi` populated cleanly by `EnumDynamicTimeZoneInformation`.
+    unsafe { windows_sys::Win32::System::Time::SetDynamicTimeZoneInformation(&dtzi) != 0 }
 }
 
 /// CLDR `windowsZones` canonical IANA TimeZone -> Windows TimeZone ID lookup table.
@@ -153,3 +242,18 @@ const CLDR_IANA_TO_WINDOWS: &[(&str, &str)] = &[
     ("Africa/Johannesburg", "South Africa Standard Time"),
     ("Africa/Cairo", "Egypt Standard Time"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_and_dynamic_tz_enum_behave_safely() {
+        assert_eq!(iana_to_windows_tz("Asia/Shanghai"), Some("China Standard Time"));
+        assert_eq!(iana_to_windows_tz("UTC"), Some("UTC"));
+        assert_eq!(iana_to_windows_tz("Invalid/Zone_999"), None);
+        assert!(find_dynamic_tz_by_key("UTC").is_some());
+        assert!(!set_windows_tz(""));
+        assert!(!set_windows_tz("NonExistent/Zone_999"));
+    }
+}

@@ -1,0 +1,440 @@
+use super::common::{
+    append_dns_log, delete_doh_well_known_server, enforce_browser_policies, ensure_doh_template,
+    find_primary_adapter, test_dns_resolve_udp_or_os, DnsAppliedState, DnsBaseline,
+};
+use crate::network_win::{
+    adapter_dns_by_family, broadcast_setting_change, flush_dns_resolver_cache,
+    notify_wininet_proxy_changed, query_active_adapters, reset_winhttp_default_proxy,
+    set_interface_dns_servers, test_doh_template_endpoint,
+};
+use crate::os_env::is_current_process_admin;
+use chrono::Utc;
+use maint_core::config::DnsDohConfig;
+use maint_core::error::Result;
+use maint_core::sync::write_atomic_utf8;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
+use winreg::RegKey;
+
+#[derive(Debug, Clone)]
+pub struct DohApplyOpts {
+    pub server: String,
+    pub secondary: String,
+    pub template: String,
+    pub ipv6_server: String,
+    pub ipv6_secondary: String,
+    pub ipv6_template: String,
+    pub probe_timeout_sec: u64,
+    pub new_baseline: bool,
+    pub baseline_only: bool,
+    pub quiet: bool,
+}
+
+impl Default for DohApplyOpts {
+    fn default() -> Self {
+        Self {
+            server: "1.12.12.12".to_owned(),
+            secondary: "120.53.53.53".to_owned(),
+            template: "https://doh.pub/dns-query".to_owned(),
+            ipv6_server: String::new(),
+            ipv6_secondary: String::new(),
+            ipv6_template: String::new(),
+            probe_timeout_sec: 12,
+            new_baseline: false,
+            baseline_only: false,
+            quiet: false,
+        }
+    }
+}
+
+/// Apply DoH resolver with baseline capture, RFC8484 preflight & auto-rollback.
+pub fn set_doh_resolver(
+    setup_dir: &Path,
+    archive_dir: &Path,
+    mut opts: DohApplyOpts,
+) -> Result<i32> {
+    let baseline_file = archive_dir.join("dns-baseline.json");
+    let applied_file = archive_dir.join("dns-applied.json");
+    let config_file = archive_dir.join("dns-doh-config.json");
+    let flag_file = archive_dir.join("dns-doh-disabled.flag");
+    let log_file = archive_dir.join("dns-switch.log");
+    let _ = fs::create_dir_all(archive_dir);
+
+    if !is_current_process_admin() {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "done",
+            "exit=2 reason=not_admin",
+            "ERROR",
+        );
+        return Ok(2);
+    }
+    let Some(adapter) = find_primary_adapter() else {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "done",
+            "exit=2 reason=no_default_route",
+            "ERROR",
+        );
+        return Ok(2);
+    };
+    append_dns_log(
+        &log_file,
+        "DNS",
+        "dns_switch",
+        "start",
+        &format!("adapter={} iface=\"{}\"", adapter.if_index, adapter.name),
+        "INFO",
+    );
+
+    if !baseline_file.is_file() || opts.new_baseline {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let guid_braced = if adapter.guid.starts_with('{') {
+            adapter.guid.clone()
+        } else {
+            format!("{{{}}}", adapter.guid)
+        };
+        let static4 = hklm
+            .open_subkey(format!(
+                r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid_braced}"
+            ))
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("NameServer").ok())
+            .unwrap_or_default();
+        let static6 = hklm
+            .open_subkey(format!(
+                r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{guid_braced}"
+            ))
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("NameServer").ok())
+            .unwrap_or_default();
+        let (v4, v6) = adapter_dns_by_family(&adapter.dns_servers);
+        let bl = DnsBaseline {
+            schema: 2,
+            captured_at: format!("{}Z", Utc::now().format("%Y-%m-%d %H:%M:%S")),
+            interface_index: adapter.if_index,
+            interface_alias: adapter.name.clone(),
+            interface_guid: adapter.guid.clone(),
+            network_profile: String::new(),
+            gateway: adapter.gateways.first().cloned().unwrap_or_default(),
+            ipv4_mode: if static4.is_empty() { "dhcp" } else { "static" }.to_owned(),
+            ipv6_mode: if static6.is_empty() { "dhcp" } else { "static" }.to_owned(),
+            static_name_server: static4,
+            static_name_server6: static6,
+            ipv4: v4.clone(),
+            ipv6: v6,
+        };
+        if let Ok(js) = serde_json::to_string_pretty(&bl) {
+            let _ = write_atomic_utf8(&baseline_file, &format!("{js}\n"));
+        }
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "baseline",
+            &format!(
+                "mode=captured gateway=\"{}\" ipv4Mode={}",
+                bl.gateway, bl.ipv4_mode
+            ),
+            "INFO",
+        );
+    }
+
+    if opts.baseline_only {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "done",
+            "exit=0 reason=baseline_only",
+            "INFO",
+        );
+        return Ok(0);
+    }
+
+    let probe_timeout_ms =
+        (opts.probe_timeout_sec.saturating_mul(1000)).min(i32::MAX as u64) as i32;
+    if !test_doh_template_endpoint(&opts.template, probe_timeout_ms) {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "preflight",
+            &format!("family=ipv4 template=\"{}\" result=fail", opts.template),
+            "ERROR",
+        );
+        return Ok(3);
+    }
+    if !opts.ipv6_server.is_empty()
+        && !opts.ipv6_template.is_empty()
+        && !test_doh_template_endpoint(&opts.ipv6_template, probe_timeout_ms)
+    {
+        opts.ipv6_server.clear();
+    }
+
+    ensure_doh_template(&opts.server, &opts.template, &log_file, "dns_switch");
+    if !opts.secondary.is_empty() {
+        ensure_doh_template(&opts.secondary, &opts.template, &log_file, "dns_switch");
+    }
+
+    let mut v4_apply = vec![opts.server.clone()];
+    if !opts.secondary.is_empty() {
+        v4_apply.push(opts.secondary.clone());
+    }
+    let _ = set_interface_dns_servers(&adapter.guid, false, &v4_apply);
+
+    let mut v6_applied = Vec::new();
+    if !opts.ipv6_server.is_empty() {
+        ensure_doh_template(
+            &opts.ipv6_server,
+            &opts.ipv6_template,
+            &log_file,
+            "dns_switch",
+        );
+        v6_applied.push(opts.ipv6_server.clone());
+        if !opts.ipv6_secondary.is_empty() {
+            v6_applied.push(opts.ipv6_secondary.clone());
+        }
+        let _ = set_interface_dns_servers(&adapter.guid, true, &v6_applied);
+    }
+    let _ = flush_dns_resolver_cache();
+
+    let applied = DnsAppliedState {
+        schema: 1,
+        applied_at: format!("{}Z", Utc::now().format("%Y-%m-%d %H:%M:%S")),
+        interface_index: adapter.if_index,
+        ipv4: vec![opts.server.clone(), opts.secondary.clone()],
+        ipv6: v6_applied,
+        template: opts.template.clone(),
+        ipv6_template: opts.ipv6_template.clone(),
+    };
+    if let Ok(js) = serde_json::to_string_pretty(&applied) {
+        let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
+    }
+
+    let prev_rot = DnsDohConfig::load(&config_file).ok().map(|c| c.rotation);
+    let new_cfg = DnsDohConfig {
+        schema: 1,
+        server: opts.server.clone(),
+        secondary: opts.secondary.clone(),
+        template: opts.template.clone(),
+        ipv6: opts.ipv6_server.clone(),
+        ipv6_secondary: opts.ipv6_secondary.clone(),
+        ipv6_template: opts.ipv6_template.clone(),
+        rotation: prev_rot.unwrap_or_default(),
+    };
+    if let Ok(js) = serde_json::to_string_pretty(&new_cfg) {
+        let _ = write_atomic_utf8(&config_file, &format!("{js}\n"));
+    }
+    let _ = fs::remove_file(&flag_file);
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let ok = test_dns_resolve_udp_or_os(&[opts.server.clone()], "example.com")
+        && test_dns_resolve_udp_or_os(&[opts.server.clone()], "www.baidu.com");
+    if !ok {
+        let _ = restore_dns_baseline(
+            setup_dir,
+            archive_dir,
+            DohRestoreOpts {
+                quiet: opts.quiet,
+                full: false,
+                ..Default::default()
+            },
+        );
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "done",
+            "exit=1 reason=verify_failed",
+            "ERROR",
+        );
+        return Ok(1);
+    }
+    append_dns_log(&log_file, "DNS", "dns_switch", "done", "exit=0", "INFO");
+    Ok(0)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DohRestoreOpts {
+    pub quiet: bool,
+    pub full: bool,
+    pub fallback_iana_tz: Option<String>,
+}
+
+/// Restore OS DNS settings back to `dns-baseline.json` (or DHCP) and opt out via `dns-doh-disabled.flag`.
+pub fn restore_dns_baseline(
+    _setup_dir: &Path,
+    archive_dir: &Path,
+    opts: DohRestoreOpts,
+) -> Result<i32> {
+    let baseline_file = archive_dir.join("dns-baseline.json");
+    let applied_file = archive_dir.join("dns-applied.json");
+    let config_file = archive_dir.join("dns-doh-config.json");
+    let flag_file = archive_dir.join("dns-doh-disabled.flag");
+    let wsl_flag_file = archive_dir.join("wsl-proxy-disabled.flag");
+    let tz_iana_file = archive_dir.join("current-tz.iana");
+    let log_file = archive_dir.join("dns-restore.log");
+    let _ = fs::create_dir_all(archive_dir);
+
+    if !is_current_process_admin() {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_restore",
+            "done",
+            "exit=2 reason=not_admin",
+            "ERROR",
+        );
+        return Ok(2);
+    }
+
+    let baseline: Option<DnsBaseline> = fs::read_to_string(&baseline_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
+    let adapter = if let Some(ref bl) = baseline {
+        query_active_adapters()
+            .into_iter()
+            .find(|a| a.if_index == bl.interface_index)
+            .or_else(find_primary_adapter)
+    } else {
+        find_primary_adapter()
+    };
+    let Some(adapter) = adapter else {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_restore",
+            "done",
+            "exit=2 reason=no_adapter",
+            "ERROR",
+        );
+        return Ok(2);
+    };
+
+    let st4 = baseline
+        .as_ref()
+        .map(|b| b.static_name_server.trim().to_owned())
+        .unwrap_or_default();
+    let ips4: Vec<String> = st4
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let _ = set_interface_dns_servers(&adapter.guid, false, &ips4);
+
+    let v6mode = baseline
+        .as_ref()
+        .map(|b| b.ipv6_mode.as_str())
+        .unwrap_or("dhcp");
+    let ips6: Vec<String> = if v6mode == "static" {
+        baseline
+            .as_ref()
+            .and_then(|b| b.ipv6.first())
+            .cloned()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let _ = set_interface_dns_servers(&adapter.guid, true, &ips6);
+
+    let mut servers: HashSet<String> = HashSet::new();
+    if let Ok(raw) = fs::read_to_string(&applied_file) {
+        if let Ok(ap) =
+            serde_json::from_str::<DnsAppliedState>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+        {
+            for s in ap.ipv4.into_iter().chain(ap.ipv6) {
+                if !s.is_empty() {
+                    servers.insert(s);
+                }
+            }
+        }
+    }
+    if let Ok(cfg) = DnsDohConfig::load(&config_file) {
+        for s in cfg.rotation.sets {
+            if !s.server.is_empty() {
+                servers.insert(s.server);
+            }
+        }
+        if !cfg.ipv6.is_empty() {
+            servers.insert(cfg.ipv6);
+        }
+    }
+    if servers.is_empty() {
+        for s in ["1.12.12.12", "2400:3200::1", "223.5.5.5", "120.53.53.53"] {
+            servers.insert(s.to_owned());
+        }
+    }
+    for s in servers {
+        delete_doh_well_known_server(&s);
+    }
+    let _ = enforce_browser_policies(&mut |_| {});
+
+    if opts.full {
+        let _ = reset_winhttp_default_proxy();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(env_k) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
+            for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_OPTIONS"] {
+                let _ = env_k.delete_value(v);
+            }
+            if env_k.get_value::<String, _>("BASH_ENV").ok().as_deref()
+                == Some("/etc/profile.d/wsl_proxy.sh")
+            {
+                let _ = env_k.delete_value("BASH_ENV");
+            }
+        }
+        let stamp = format!(
+            "{}Z user rollback\n",
+            Utc::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        let _ = write_atomic_utf8(&wsl_flag_file, &stamp);
+        if let Some(fb_iana) = opts
+            .fallback_iana_tz
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write_atomic_utf8(&tz_iana_file, &format!("{fb_iana}\n"));
+        } else {
+            let _ = fs::remove_file(&tz_iana_file);
+        }
+    }
+
+    let stamp = format!(
+        "{}Z user rollback\n",
+        Utc::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    let _ = write_atomic_utf8(&flag_file, &stamp);
+    let _ = flush_dns_resolver_cache();
+    if let Ok(ie) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        KEY_READ | KEY_WRITE,
+    ) {
+        if ie.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1 {
+            let _ = ie.set_value("ProxyEnable", &0u32);
+        }
+    }
+    notify_wininet_proxy_changed();
+    broadcast_setting_change("Environment");
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let ok = test_dns_resolve_udp_or_os(&[], "example.com")
+        || test_dns_resolve_udp_or_os(&[], "www.baidu.com");
+    append_dns_log(
+        &log_file,
+        "DNS",
+        "dns_restore",
+        "done",
+        if ok { "exit=0" } else { "exit=1" },
+        if ok { "INFO" } else { "ERROR" },
+    );
+    let _ = opts.quiet;
+    Ok(if ok { 0 } else { 1 })
+}

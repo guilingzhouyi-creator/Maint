@@ -1,12 +1,17 @@
 use std::path::Path;
-use windows::core::BSTR;
+use maint_core::error::{MaintError, Result};
+use windows::core::{Interface, BSTR, PCWSTR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_UI4};
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows::Win32::System::Variant::{
+    VariantClear, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4,
+    VT_UNKNOWN,
+};
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
 
@@ -29,6 +34,36 @@ pub struct VideoAdapterStatus {
     pub driver: String,
     pub status: String,
     pub vram_mb: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeDevDriveInfo {
+    pub drive_letter: String,
+    pub filesystem: String,
+    pub file_system_type: i64,
+    pub volume_flags: u32,
+    pub health_status: i64,
+    pub is_dev_drive: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MmAgentStatus {
+    pub memory_compression: bool,
+    pub page_combining: bool,
+    pub application_launch_prefetching: bool,
+    pub operation_api: bool,
+    pub max_operation_api_files: u64,
+}
+
+struct VariantGuard(VARIANT);
+
+impl Drop for VariantGuard {
+    fn drop(&mut self) {
+        // SAFETY: frees owned COM VARIANT members (`BSTR`/`SAFEARRAY`/`IUnknown`) once.
+        unsafe {
+            let _ = VariantClear(&mut self.0);
+        }
+    }
 }
 
 struct ComGuard(bool);
@@ -63,6 +98,12 @@ fn i64_or_default(v: &VARIANT, default: i64) -> i64 {
             v.Anonymous.Anonymous.Anonymous.lVal as i64
         } else if vt == VT_UI4 {
             v.Anonymous.Anonymous.Anonymous.ulVal as i64
+        } else if vt == VT_I2 {
+            v.Anonymous.Anonymous.Anonymous.iVal as i64
+        } else if vt == VT_UI2 {
+            v.Anonymous.Anonymous.Anonymous.uiVal as i64
+        } else if vt == VT_UI1 {
+            v.Anonymous.Anonymous.Anonymous.bVal as i64
         } else if vt == VT_BOOL {
             i64::from(bool::from(v.Anonymous.Anonymous.Anonymous.boolVal))
         } else if vt == VT_BSTR {
@@ -113,20 +154,20 @@ fn get_prop_i64(obj: &IWbemClassObject, name: &str, default: i64) -> i64 {
     default
 }
 
-/// Query hardware storage health from `root\Microsoft\Windows\Storage` (`MSFT_PhysicalDisk`).
-#[must_use]
-pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
-    let _com = init_com_security_guard();
-    let mut out = Vec::new();
-    // SAFETY: scoped WMI COM calls strictly read-only with bounded enumerator iteration.
-    unsafe {
-        let Ok(locator): windows::core::Result<IWbemLocator> =
-            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-        else {
-            return out;
-        };
-        let ns = BSTR::from(r"root\Microsoft\Windows\Storage");
-        let Ok(svc) = locator.ConnectServer(
+fn connect_wmi_namespace(ns_str: &str) -> std::result::Result<IWbemServices, MaintError> {
+    // SAFETY: local in-proc WMI locator + service connection on caller-initialized COM apartment.
+    let locator: IWbemLocator =
+        unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
+            MaintError::Win32 {
+                api: "CoCreateInstance(WbemLocator)",
+                code: e.code().0 as u32,
+                detail: e.to_string(),
+            }
+        })?;
+    let ns = BSTR::from(ns_str);
+    // SAFETY: `ns` is valid WMI namespace BSTR.
+    let svc = unsafe {
+        locator.ConnectServer(
             &ns,
             &BSTR::new(),
             &BSTR::new(),
@@ -134,10 +175,16 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
             0,
             &BSTR::new(),
             None,
-        ) else {
-            return out;
-        };
-        let _ = CoSetProxyBlanket(
+        )
+    }
+    .map_err(|e| MaintError::Win32 {
+        api: "IWbemLocator::ConnectServer",
+        code: e.code().0 as u32,
+        detail: format!("{ns_str}: {e}"),
+    })?;
+    // SAFETY: applies standard WMI impersonation/auth proxy blanket on `svc`.
+    let _ = unsafe {
+        CoSetProxyBlanket(
             &svc,
             RPC_C_AUTHN_WINNT_U32,
             RPC_C_AUTHZ_NONE_U32,
@@ -146,7 +193,21 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
             RPC_C_IMP_LEVEL_IMPERSONATE,
             None,
             EOAC_NONE,
-        );
+        )
+    };
+    Ok(svc)
+}
+
+/// Query hardware storage health from `root\Microsoft\Windows\Storage` (`MSFT_PhysicalDisk`).
+#[must_use]
+pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
+    let _com = init_com_security_guard();
+    let mut out = Vec::new();
+    let Ok(svc) = connect_wmi_namespace(r"root\Microsoft\Windows\Storage") else {
+        return out;
+    };
+    // SAFETY: scoped WMI COM calls strictly read-only with bounded enumerator iteration.
+    unsafe {
         let wql = BSTR::from("WQL");
         let q = BSTR::from("SELECT DeviceId, FriendlyName, MediaType, BusType, Size, HealthStatus FROM MSFT_PhysicalDisk");
         let Ok(enm) = svc.ExecQuery(
@@ -213,35 +274,11 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
 pub fn query_video_controllers() -> Vec<VideoAdapterStatus> {
     let _com = init_com_security_guard();
     let mut out = Vec::new();
+    let Ok(svc) = connect_wmi_namespace(r"root\cimv2") else {
+        return out;
+    };
     // SAFETY: scoped read-only WMI COM query on local CIMv2 namespace.
     unsafe {
-        let Ok(locator): windows::core::Result<IWbemLocator> =
-            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-        else {
-            return out;
-        };
-        let ns = BSTR::from(r"root\cimv2");
-        let Ok(svc) = locator.ConnectServer(
-            &ns,
-            &BSTR::new(),
-            &BSTR::new(),
-            &BSTR::new(),
-            0,
-            &BSTR::new(),
-            None,
-        ) else {
-            return out;
-        };
-        let _ = CoSetProxyBlanket(
-            &svc,
-            RPC_C_AUTHN_WINNT_U32,
-            RPC_C_AUTHZ_NONE_U32,
-            None,
-            RPC_C_AUTHN_LEVEL_CALL,
-            RPC_C_IMP_LEVEL_IMPERSONATE,
-            None,
-            EOAC_NONE,
-        );
         let wql = BSTR::from("WQL");
         let q =
             BSTR::from("SELECT Name, DriverVersion, Status, AdapterRAM FROM Win32_VideoController");
@@ -272,4 +309,301 @@ pub fn query_video_controllers() -> Vec<VideoAdapterStatus> {
     }
     let _ = Path::new("");
     out
+}
+
+/// Query mounted volumes from `MSFT_Volume` combined with `GetVolumeInformationByHandleW` Dev Drive detection.
+#[must_use]
+pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
+    let _com = init_com_security_guard();
+    let mut out = Vec::new();
+    let Ok(svc) = connect_wmi_namespace(r"root\Microsoft\Windows\Storage") else {
+        return out;
+    };
+    let wql = BSTR::from("WQL");
+    let q = BSTR::from("SELECT DriveLetter, FileSystem, FileSystemType, HealthStatus FROM MSFT_Volume");
+    // SAFETY: read-only Storage WMI enumeration.
+    let Ok(enm) = (unsafe {
+        svc.ExecQuery(
+            &wql,
+            &q,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+    }) else {
+        return out;
+    };
+    loop {
+        let mut objs: [Option<IWbemClassObject>; 1] = [None];
+        let mut ret = 0u32;
+        // SAFETY: iterates returned WMI instances cleanly until exhausted.
+        let ok = unsafe { enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_ok() && ret > 0 };
+        if !ok {
+            break;
+        }
+        let Some(obj) = &objs[0] else {
+            continue;
+        };
+        let dl_raw = get_prop_str(obj, "DriveLetter");
+        let dl_char = dl_raw
+            .chars()
+            .find(|c| c.is_ascii_alphabetic())
+            .or_else(|| {
+                let code = get_prop_i64(obj, "DriveLetter", 0);
+                u32::try_from(code)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| c.is_ascii_alphabetic())
+            });
+        let Some(ch) = dl_char else {
+            continue;
+        };
+        let drive_letter = format!("{}:", ch.to_ascii_uppercase());
+        let mut filesystem = get_prop_str(obj, "FileSystem");
+        let file_system_type = get_prop_i64(obj, "FileSystemType", 0);
+        let health_status = get_prop_i64(obj, "HealthStatus", 5);
+        let root_str = format!("{drive_letter}\\");
+        let (fs_handle, volume_flags) = crate::wof::query_volume_fs_flags_by_handle(Path::new(&root_str))
+            .unwrap_or_else(|| (filesystem.clone(), 0));
+        if filesystem.is_empty() && !fs_handle.is_empty() {
+            filesystem = fs_handle;
+        }
+        let is_dev_drive = file_system_type == 15 || filesystem.eq_ignore_ascii_case("ReFS");
+        out.push(VolumeDevDriveInfo {
+            drive_letter,
+            filesystem,
+            file_system_type,
+            volume_flags,
+            health_status,
+            is_dev_drive,
+        });
+    }
+    out.sort_by(|a, b| a.drive_letter.cmp(&b.drive_letter));
+    out
+}
+
+/// Configure Windows Defender path exclusions (`Add`) and CPU scan cap (`Set`) natively via `MSFT_MpPreference` WMI.
+pub fn configure_defender_exclusions_and_cpu(exclusions: &[String], cpu_factor: u8) -> Result<()> {
+    let _com = init_com_security_guard();
+    let svc = connect_wmi_namespace(r"root\Microsoft\Windows\Defender")?;
+    let cls_name = BSTR::from("MSFT_MpPreference");
+    let mut cls_opt: Option<IWbemClassObject> = None;
+    // SAFETY: queries Defender `MSFT_MpPreference` class schema from open WMI namespace.
+    unsafe {
+        svc.GetObject(
+            &cls_name,
+            WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+            Some(&mut cls_opt),
+            None,
+        )
+    }
+    .map_err(|e| MaintError::Win32 {
+        api: "IWbemServices::GetObject(MSFT_MpPreference)",
+        code: e.code().0 as u32,
+        detail: e.to_string(),
+    })?;
+    let cls = cls_opt.ok_or_else(|| MaintError::Win32 {
+        api: "IWbemServices::GetObject(MSFT_MpPreference)",
+        code: 0,
+        detail: "missing MSFT_MpPreference class object".to_owned(),
+    })?;
+
+    if !exclusions.is_empty() {
+        let m_add: Vec<u16> = "Add".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut in_sig: Option<IWbemClassObject> = None;
+        // SAFETY: reads parameter signature of `MSFT_MpPreference::Add`.
+        unsafe { cls.GetMethod(PCWSTR(m_add.as_ptr()), 0, &mut in_sig, std::ptr::null_mut()) }
+            .map_err(|e| MaintError::Win32 {
+                api: "MSFT_MpPreference::GetMethod(Add)",
+                code: e.code().0 as u32,
+                detail: e.to_string(),
+            })?;
+        if let Some(sig) = in_sig {
+            // SAFETY: spawns method input instance from signature.
+            let in_inst = unsafe { sig.SpawnInstance(0) }.map_err(|e| MaintError::Win32 {
+                api: "MSFT_MpPreference::Add::SpawnInstance",
+                code: e.code().0 as u32,
+                detail: e.to_string(),
+            })?;
+            // SAFETY: allocates 1D SAFEARRAY of `BSTR`; wrapped immediately into `VariantGuard`.
+            let psa = unsafe { SafeArrayCreateVector(VT_BSTR, 0, exclusions.len() as u32) };
+            if psa.is_null() {
+                return Err(MaintError::Win32 {
+                    api: "SafeArrayCreateVector",
+                    code: 0,
+                    detail: "allocated null SAFEARRAY".to_owned(),
+                });
+            }
+            let mut arr_var = VARIANT::default();
+            // SAFETY: initialize `VARIANT` fields cleanly; `VariantGuard` destroys `psa`.
+            unsafe {
+                let inner = &mut *arr_var.Anonymous.Anonymous;
+                inner.vt = windows::Win32::System::Variant::VARENUM(VT_ARRAY.0 | VT_BSTR.0);
+                inner.Anonymous.parray = psa;
+            }
+            let _var_guard = VariantGuard(arr_var);
+            for (idx, item) in exclusions.iter().enumerate() {
+                let b = BSTR::from(item.as_str());
+                let i = idx as i32;
+                // SAFETY: `SafeArrayPutElement` copies the supplied BSTR string internally for `VT_BSTR`.
+                unsafe { SafeArrayPutElement(psa, &i, b.as_ptr().cast()) }.map_err(|e| {
+                    MaintError::Win32 {
+                        api: "SafeArrayPutElement",
+                        code: e.code().0 as u32,
+                        detail: e.to_string(),
+                    }
+                })?;
+            }
+            let prop_excl: Vec<u16> = "ExclusionPath"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: writes `ExclusionPath` string-array VARIANT onto WMI method instance.
+            unsafe { in_inst.Put(PCWSTR(prop_excl.as_ptr()), 0, &_var_guard.0, 0) }.map_err(
+                |e| MaintError::Win32 {
+                    api: "IWbemClassObject::Put(ExclusionPath)",
+                    code: e.code().0 as u32,
+                    detail: e.to_string(),
+                },
+            )?;
+            // SAFETY: invokes `MSFT_MpPreference::Add` synchronously.
+            unsafe {
+                svc.ExecMethod(
+                    &cls_name,
+                    &BSTR::from("Add"),
+                    Default::default(),
+                    None,
+                    &in_inst,
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| MaintError::Win32 {
+                api: "ExecMethod(MSFT_MpPreference::Add)",
+                code: e.code().0 as u32,
+                detail: e.to_string(),
+            })?;
+        }
+    }
+
+    let m_set: Vec<u16> = "Set".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut set_sig: Option<IWbemClassObject> = None;
+    // SAFETY: reads parameter signature of `MSFT_MpPreference::Set`.
+    unsafe { cls.GetMethod(PCWSTR(m_set.as_ptr()), 0, &mut set_sig, std::ptr::null_mut()) }
+        .map_err(|e| MaintError::Win32 {
+            api: "MSFT_MpPreference::GetMethod(Set)",
+            code: e.code().0 as u32,
+            detail: e.to_string(),
+        })?;
+    if let Some(sig) = set_sig {
+        // SAFETY: spawns method input instance from signature.
+        let in_inst = unsafe { sig.SpawnInstance(0) }.map_err(|e| MaintError::Win32 {
+            api: "MSFT_MpPreference::Set::SpawnInstance",
+            code: e.code().0 as u32,
+            detail: e.to_string(),
+        })?;
+        let mut cpu_var = VARIANT::default();
+        // SAFETY: `VT_UI1` (`u8`) scalar value without heap allocation.
+        unsafe {
+            let inner = &mut *cpu_var.Anonymous.Anonymous;
+            inner.vt = VT_UI1;
+            inner.Anonymous.bVal = cpu_factor.clamp(10, 50);
+        }
+        let prop_cpu: Vec<u16> = "ScanAvgCPULoadFactor"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: assigns `ScanAvgCPULoadFactor` parameter cleanly.
+        unsafe { in_inst.Put(PCWSTR(prop_cpu.as_ptr()), 0, &cpu_var, 0) }.map_err(|e| {
+            MaintError::Win32 {
+                api: "IWbemClassObject::Put(ScanAvgCPULoadFactor)",
+                code: e.code().0 as u32,
+                detail: e.to_string(),
+            }
+        })?;
+        // SAFETY: invokes `MSFT_MpPreference::Set` synchronously.
+        unsafe {
+            svc.ExecMethod(
+                &cls_name,
+                &BSTR::from("Set"),
+                Default::default(),
+                None,
+                &in_inst,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| MaintError::Win32 {
+            api: "ExecMethod(MSFT_MpPreference::Set)",
+            code: e.code().0 as u32,
+            detail: e.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Query Windows Memory Management Agent state directly via `Root\Microsoft\Windows\PS_MMAgent::Get`.
+#[must_use]
+pub fn query_mmagent_status() -> Option<MmAgentStatus> {
+    let _com = init_com_security_guard();
+    let svc = connect_wmi_namespace(r"Root\Microsoft\Windows\PS_MMAgent").ok()?;
+    let cls = BSTR::from("PS_MMAgent");
+    let method = BSTR::from("Get");
+    let mut out_params: Option<IWbemClassObject> = None;
+    // SAFETY: calls parameterless read-only CIM method `PS_MMAgent::Get`.
+    unsafe {
+        svc.ExecMethod(
+            &cls,
+            &method,
+            Default::default(),
+            None,
+            None,
+            Some(&mut out_params),
+            None,
+        )
+    }
+    .ok()?;
+    let out_obj = out_params?;
+    let prop: Vec<u16> = "cmdletOutput"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut v = VARIANT::default();
+    // SAFETY: reads `cmdletOutput` embedded CIM object from `Get` output instance.
+    let get_ok = unsafe {
+        out_obj
+            .Get(PCWSTR(prop.as_ptr()), 0, &mut v, None, None)
+            .is_ok()
+    };
+    if !get_ok {
+        return None;
+    }
+    let _guard = VariantGuard(v);
+    // SAFETY: checks `VT_UNKNOWN` union field cleanly and casts embedded `IWbemClassObject`.
+    let inst: IWbemClassObject = unsafe {
+        let inner = &*(_guard.0.Anonymous.Anonymous);
+        if inner.vt != VT_UNKNOWN {
+            return None;
+        }
+        inner.Anonymous.punkVal.as_ref()?.cast().ok()?
+    };
+    Some(MmAgentStatus {
+        memory_compression: get_prop_i64(&inst, "MemoryCompression", 0) != 0,
+        page_combining: get_prop_i64(&inst, "PageCombining", 0) != 0,
+        application_launch_prefetching: get_prop_i64(&inst, "ApplicationLaunchPrefetching", 0) != 0,
+        operation_api: get_prop_i64(&inst, "OperationAPI", 0) != 0,
+        max_operation_api_files: get_prop_i64(&inst, "MaxOperationAPIFiles", 0).max(0) as u64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wmi_readonly_volume_and_mmagent_queries_execute_safely() {
+        let vols = query_volumes_devdrive_info();
+        assert!(!vols.is_empty());
+        let _mm = query_mmagent_status();
+    }
 }

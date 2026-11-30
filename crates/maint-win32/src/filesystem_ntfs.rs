@@ -254,14 +254,31 @@ pub fn is_file_locked(path: &Path) -> bool {
         .is_err()
 }
 
-/// Safe bounded removal matching `Remove-TreeFast`, strictly guarded by `Policy::ensure_unprotected`.
+/// Safe bounded removal matching `Remove-TreeFast`, guarded against protected prefixes,
+/// ancestor directories of protected prefixes, and NTFS reparse points / symlinks.
 pub fn remove_tree_safe(policy: &Policy, target: &Path, contents_only: bool) -> Result<u32> {
-    policy.ensure_unprotected(target)?;
-    if !target.exists() {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        policy.ensure_unprotected(target)?;
         return Ok(0);
+    };
+    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || meta.file_type().is_symlink();
+    if is_reparse {
+        return Err(MaintError::ProtectedPath {
+            path: format!("reparse point/symlink refused: {}", target.display()),
+        });
     }
+    if contents_only {
+        policy.ensure_unprotected(target)?;
+    } else if meta.is_dir() {
+        policy.ensure_safe_to_delete_tree(target)?;
+    } else {
+        policy.ensure_unprotected(target)?;
+    }
+
     let mut skipped = 0u32;
-    if target.is_file() {
+    if meta.is_file() {
         if std::fs::remove_file(target).is_err() {
             skipped += 1;
         }
@@ -278,21 +295,32 @@ pub fn remove_tree_safe(policy: &Policy, target: &Path, contents_only: bool) -> 
                 continue;
             };
             let p = de.path();
-            if policy.is_protected_path(&p) {
+            let Ok(cmeta) = std::fs::symlink_metadata(&p) else {
+                skipped += 1;
+                continue;
+            };
+            let child_reparse = (cmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || cmeta.file_type().is_symlink();
+            if child_reparse {
                 skipped += 1;
                 continue;
             }
-            let is_dir = de.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let is_link = de.file_type().map(|t| t.is_symlink()).unwrap_or(false);
-            if is_link {
-                continue;
-            }
-            if is_dir {
+            if cmeta.is_dir() {
+                if policy.ensure_safe_to_delete_tree(&p).is_err() {
+                    skipped += 1;
+                    continue;
+                }
                 if std::fs::remove_dir_all(&p).is_err() {
                     skipped += 1;
                 }
-            } else if std::fs::remove_file(&p).is_err() {
-                skipped += 1;
+            } else {
+                if policy.is_protected_path(&p) {
+                    skipped += 1;
+                    continue;
+                }
+                if std::fs::remove_file(&p).is_err() {
+                    skipped += 1;
+                }
             }
         }
         return Ok(skipped);
@@ -412,4 +440,38 @@ pub fn join_nonempty_children(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|e| e.ok().map(|x| x.path()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_tree_safe_blocks_ancestors_and_preserves_protected_descendants() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(root) = td {
+            let parent = root.path().join("parent");
+            let protected = parent.join("keep");
+            let safe_sub = parent.join("temp_trash");
+            assert!(std::fs::create_dir_all(&protected).is_ok());
+            assert!(std::fs::create_dir_all(&safe_sub).is_ok());
+            assert!(std::fs::write(protected.join("keep.txt"), "important").is_ok());
+            assert!(std::fs::write(safe_sub.join("old.tmp"), "trash").is_ok());
+
+            let policy = Policy {
+                protected_prefixes: vec![protected.display().to_string()],
+                ..Default::default()
+            };
+            // Recursive delete on ancestor dir must fail closed
+            assert!(remove_tree_safe(&policy, &parent, false).is_err());
+            assert!(protected.join("keep.txt").is_file());
+
+            // Contents-only cleanup skips protected subdir but cleans safe sibling
+            let res = remove_tree_safe(&policy, &parent, true);
+            assert!(res.is_ok());
+            assert!(protected.join("keep.txt").is_file());
+            assert!(!safe_sub.exists());
+        }
+    }
 }

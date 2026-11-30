@@ -1,0 +1,268 @@
+use std::path::{Path, PathBuf};
+
+use maint_core::error::{MaintError, Result};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_COMPRESSION_NOT_BENEFICIAL, ERROR_INVALID_FUNCTION,
+    ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetCompressedFileSizeW, GetVolumeInformationByHandleW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_SET_EXTERNAL_BACKING,
+    WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
+};
+
+const WOF_PROVIDER_FILE: u32 = 2;
+const FILE_PROVIDER_COMPRESSION_LZX: u32 = 1;
+
+#[repr(C)]
+struct WofFileProviderInput {
+    wof: WOF_EXTERNAL_INFO,
+    provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
+}
+
+struct FileHandleGuard(HANDLE);
+
+impl Drop for FileHandleGuard {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+            // SAFETY: owns a valid Win32 file/directory handle opened by `CreateFileW`.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Summary metrics for an in-process WOF LZX tree compression pass.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LzxCompressSummary {
+    pub files_scanned: u64,
+    pub files_compressed: u64,
+    pub files_skipped: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+impl LzxCompressSummary {
+    /// Bytes reclaimed on disk across compressed files.
+    #[must_use]
+    pub fn bytes_saved(self) -> u64 {
+        self.bytes_before.saturating_sub(self.bytes_after)
+    }
+}
+
+fn to_wide_z(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide
+}
+
+fn compressed_file_size(path: &Path) -> u64 {
+    let wide = to_wide_z(path);
+    let mut high = 0u32;
+    // SAFETY: `wide` is NUL-terminated path and `high` points to valid `u32`.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX {
+        // SAFETY: querying last Win32 error immediately after `GetCompressedFileSizeW`.
+        let err = unsafe { GetLastError() };
+        if err != 0 {
+            return std::fs::metadata(path).map_or(0, |m| m.len());
+        }
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// Query filesystem name and volume flags directly via an open handle (`GetVolumeInformationByHandleW`).
+pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
+    let wide = to_wide_z(path);
+    // SAFETY: read-only handle open with `FILE_FLAG_BACKUP_SEMANTICS` for files or directories.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = FileHandleGuard(h);
+    let mut fs_buf = [0u16; 64];
+    let mut flags = 0u32;
+    // SAFETY: valid open handle and initialized output buffers.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            h,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        ) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some((String::from_utf16_lossy(&fs_buf[..end]), flags))
+}
+
+/// Apply native NTFS/WOF LZX file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)`.
+///
+/// Returns `Ok(true)` when newly compressed, `Ok(false)` when compression is not beneficial or
+/// unsupported on the underlying filesystem, and `Err(...)` on access/I/O failures.
+pub fn compress_file_lzx(path: &Path) -> Result<bool> {
+    let wide = to_wide_z(path);
+    // SAFETY: `wide` is NUL-terminated path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        // SAFETY: captures Win32 open error for diagnostics.
+        let code = unsafe { GetLastError() };
+        return Err(MaintError::Win32 {
+            api: "CreateFileW(LZX)",
+            code,
+            detail: path.display().to_string(),
+        });
+    }
+    let _guard = FileHandleGuard(h);
+
+    let input = WofFileProviderInput {
+        wof: WOF_EXTERNAL_INFO {
+            Version: WOF_CURRENT_VERSION,
+            Provider: WOF_PROVIDER_FILE,
+        },
+        provider: FILE_PROVIDER_EXTERNAL_INFO_V1 {
+            Version: FILE_PROVIDER_CURRENT_VERSION,
+            Algorithm: FILE_PROVIDER_COMPRESSION_LZX,
+            Flags: 0,
+        },
+    };
+    let mut bytes_returned = 0u32;
+    // SAFETY: `input` is `#[repr(C)]` matching `WOF_EXTERNAL_INFO` + `FILE_PROVIDER_EXTERNAL_INFO_V1`.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_SET_EXTERNAL_BACKING,
+            (&raw const input).cast(),
+            std::mem::size_of::<WofFileProviderInput>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    // SAFETY: immediately captures IOCTL failure status.
+    let code = unsafe { GetLastError() };
+    if matches!(
+        code,
+        ERROR_COMPRESSION_NOT_BENEFICIAL | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED
+    ) {
+        return Ok(false);
+    }
+    Err(MaintError::Win32 {
+        api: "DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)",
+        code,
+        detail: path.display().to_string(),
+    })
+}
+
+/// Walk `root` iteratively (skipping reparse points/symlinks) and apply LZX compression to files >= `min_bytes`.
+pub fn compress_path_tree_lzx(root: &Path, min_bytes: u64) -> LzxCompressSummary {
+    let mut summary = LzxCompressSummary::default();
+    if !root.exists() {
+        return summary;
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 48 {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    continue;
+                }
+            }
+            if meta.is_dir() {
+                stack.push((p, depth + 1));
+                continue;
+            }
+            if !meta.is_file() || meta.len() < min_bytes || meta.permissions().readonly() {
+                continue;
+            }
+            summary.files_scanned += 1;
+            let before = compressed_file_size(&p);
+            summary.bytes_before = summary.bytes_before.saturating_add(before);
+            match compress_file_lzx(&p) {
+                Ok(true) => {
+                    summary.files_compressed += 1;
+                    summary.bytes_after = summary.bytes_after.saturating_add(compressed_file_size(&p));
+                }
+                _ => {
+                    summary.files_skipped += 1;
+                    summary.bytes_after = summary.bytes_after.saturating_add(before);
+                }
+            }
+        }
+    }
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_file_lzx_handles_compressible_file_and_missing_path() {
+        let dir = std::env::temp_dir().join(format!("maint_wof_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("compressible.txt");
+        let payload = vec![b'A'; 64 * 1024];
+        assert!(std::fs::write(&target, payload).is_ok());
+
+        let res = compress_file_lzx(&target);
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+        if let Some((fs, _flags)) = query_volume_fs_flags_by_handle(&target) {
+            if fs.eq_ignore_ascii_case("NTFS") {
+                assert_eq!(res.ok(), Some(true));
+                assert!(compressed_file_size(&target) < 64 * 1024);
+            }
+        }
+
+        let missing = dir.join("does_not_exist.bin");
+        assert!(compress_file_lzx(&missing).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
