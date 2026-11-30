@@ -7,7 +7,7 @@ use crate::network_win::{
 use chrono::{Datelike, Duration, NaiveDateTime, Utc};
 use maint_core::config::{DnsDohConfig, DnsHealthState, PortsConfig};
 use maint_core::error::{MaintError, Result};
-use maint_core::logging::{is_current_process_admin, rotate_log_file};
+use maint_core::logging::{decode_win_cli_bytes, is_current_process_admin, rotate_log_file};
 use maint_core::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -369,7 +369,7 @@ fn query_adapter_dns_via_netsh(iface_name: &str, ipv6: bool) -> Vec<String> {
     let Ok(out) = out else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = decode_win_cli_bytes(&out.stdout);
     let mut list = Vec::new();
     for line in text.lines() {
         for tok in line.split_whitespace() {
@@ -1356,7 +1356,7 @@ fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
     else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = decode_win_cli_bytes(&out.stdout);
     let mut ranges = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();

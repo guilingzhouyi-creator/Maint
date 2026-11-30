@@ -2,7 +2,9 @@ use crate::charts::{parse_utc_flex, val_f64, val_str, val_str_arr};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use maint_core::config::{expand_env_vars, LoggingPolicy};
 use maint_core::error::Result;
-use maint_core::logging::{compress_file_to_gz, get_line_utc, read_any_log_lines, rotate_log_file};
+use maint_core::logging::{
+    compress_file_to_gz, decode_win_cli_bytes, get_line_utc, read_any_log_lines, rotate_log_file,
+};
 use maint_core::redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text, sha1_hex8,
 };
@@ -45,7 +47,7 @@ fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
     if f.read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&buf);
+    let text = decode_win_cli_bytes(&buf);
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let mut lines: Vec<String> = if len > seek_back {
         // Drop potentially partial first line after mid-file seek

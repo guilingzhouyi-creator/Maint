@@ -5,7 +5,8 @@ use maint_analytics::gc::{
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::{
-    is_current_process_admin, new_op_id, write_maint_event, LogLevel, MaintEvent,
+    decode_win_cli_bytes, is_current_process_admin, new_op_id, write_maint_event, LogLevel,
+    MaintEvent,
 };
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::doh::apply_proxy_hardening;
@@ -342,14 +343,13 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
             {
-                let txt = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                )
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+                let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
+                combined.extend_from_slice(&out.stdout);
+                combined.extend_from_slice(&out.stderr);
+                let txt = decode_win_cli_bytes(&combined)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 dev_drives.insert(drv.to_owned(), json!(txt));
             }
         }
@@ -441,7 +441,9 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         executed.push("TuneMemoryAgent+SystemHygiene:ok".to_owned());
     }
     if snap_touched {
-        let _ = write_atomic_utf8(&snap_path, &serde_json::to_string_pretty(&snap_obj)?);
+        let mut s = serde_json::to_string_pretty(&snap_obj)?;
+        s.push('\n');
+        let _ = write_atomic_utf8(&snap_path, &s);
     }
 
     for raw_v in &plan.vhdx_paths {
@@ -527,7 +529,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
                 Ok(o) => errors.push(format!(
                     "GitCommit {}: {}",
                     gc.repo_dir,
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    decode_win_cli_bytes(&o.stderr).trim()
                 )),
                 Err(e) => errors.push(format!("GitCommit {}: {e}", gc.repo_dir)),
             }

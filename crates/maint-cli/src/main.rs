@@ -19,7 +19,7 @@ use maint_analytics::usage_ledger::{
     IngestStats,
 };
 use maint_core::config::{expand_env_vars, Policy};
-use maint_core::logging::is_current_process_admin;
+use maint_core::logging::{decode_win_cli_bytes, enable_utf8_console, is_current_process_admin};
 use maint_core::sync::{write_atomic_utf8, NamedEvent, NamedMutex};
 use maint_win32::doh::{
     apply_proxy_hardening, doh_guard_decision, ensure_doh_tick, restore_dns_baseline,
@@ -316,6 +316,7 @@ fn resolve_out_dir(main_dir: &Path, ov: Option<&PathBuf>) -> PathBuf {
 }
 
 fn main() {
+    enable_utf8_console();
     let cli = Cli::parse();
     let code = match run_cli(cli) {
         Ok(c) => c,
@@ -645,7 +646,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             }
             let pol_p = main_dir.join(r"config\policy.json");
             let mut cmd = Command::new(py);
-            cmd.arg(script)
+            cmd.env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .arg(script)
                 .arg("--out-dir")
                 .arg(&out_dir)
                 .arg("--policy-json")
@@ -662,10 +665,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 cmd.arg("--wake-gpu");
             }
             let out = cmd.output()?;
-            let stdout_s = String::from_utf8_lossy(&out.stdout);
-            let stderr_s = String::from_utf8_lossy(&out.stderr);
+            let stdout_s = decode_win_cli_bytes(&out.stdout);
+            let stderr_s = decode_win_cli_bytes(&out.stderr);
             let combined = if stderr_s.trim().is_empty() {
-                stdout_s.to_string()
+                stdout_s.clone()
             } else {
                 format!("{stdout_s}\n[stderr]\n{stderr_s}")
             };

@@ -13,12 +13,102 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use windows_sys::Win32::Globalization::{
+    MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,
+};
 use windows_sys::Win32::Security::{
     AllocateAndInitializeSid, CheckTokenMembership, FreeSid, SID_IDENTIFIER_AUTHORITY,
 };
+use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
 
 const SECURITY_BUILTIN_DOMAIN_RID_U32: u32 = 0x0000_0020;
 const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
+
+/// Switch attached Windows console code pages to UTF-8 (65001) so CLI Chinese text renders cleanly in cmd/PS5.1.
+pub fn enable_utf8_console() {
+    // SAFETY: `SetConsoleOutputCP` and `SetConsoleCP` take a scalar codepage ID with no pointer arguments.
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+        let _ = SetConsoleCP(65001);
+    }
+}
+
+fn try_decode_mbcs(bytes: &[u8], codepage: u32, flags: u32) -> Option<String> {
+    let Ok(in_len) = i32::try_from(bytes.len()) else {
+        return None;
+    };
+    if in_len == 0 {
+        return Some(String::new());
+    }
+    // SAFETY: probe pass with `cchWideChar = 0` computes required UTF-16 units without writing.
+    let wide_len = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            in_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if wide_len <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    // SAFETY: `wide` holds `wide_len` elements and `bytes` holds `in_len` bytes.
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            in_len,
+            wide.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn decode_utf16le_bytes(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .collect();
+    String::from_utf16_lossy(&units).replace('\0', "")
+}
+
+/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, Windows OEMCP, and ACP.
+#[must_use]
+pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16le_bytes(rest);
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let pairs = bytes.len() / 2;
+        let nul_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let non_nul_even = bytes.iter().step_by(2).filter(|&&b| b != 0).count();
+        if non_nul_even > 0 && nul_odd * 2 >= pairs {
+            return decode_utf16le_bytes(bytes);
+        }
+    }
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(utf8_s) = std::str::from_utf8(clean) {
+        return utf8_s.to_owned();
+    }
+    try_decode_mbcs(clean, CP_OEMCP, MB_ERR_INVALID_CHARS)
+        .or_else(|| try_decode_mbcs(clean, CP_ACP, MB_ERR_INVALID_CHARS))
+        .or_else(|| try_decode_mbcs(clean, CP_ACP, 0))
+        .unwrap_or_else(|| String::from_utf8_lossy(clean).into_owned())
+}
 
 /// Check whether current process token holds builtin Administrators membership (`IsInRole`).
 #[must_use]
@@ -418,4 +508,27 @@ pub fn get_line_utc(line: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_cli_decoder_preserves_utf8_utf16_and_oem_bytes() {
+        assert_eq!(
+            decode_win_cli_bytes("受信任的开发人员驱动器".as_bytes()),
+            "受信任的开发人员驱动器"
+        );
+        // UTF-16LE "OK\n" without BOM
+        assert_eq!(decode_win_cli_bytes(&[b'O', 0, b'K', 0, b'\n', 0]), "OK\n");
+        // CP936 (GBK) bytes never produce U+FFFD replacement chars on Windows
+        let gbk_bytes = [0xD5u8, 0xE2, 0xB2, 0xBB, 0xCA, 0xC7];
+        let decoded = decode_win_cli_bytes(&gbk_bytes);
+        assert!(!decoded.is_empty());
+        assert!(
+            !decoded.contains('\u{FFFD}'),
+            "got replacement in {decoded}"
+        );
+    }
 }

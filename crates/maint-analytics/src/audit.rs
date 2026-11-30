@@ -8,7 +8,9 @@ use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, DnsDohConfig, DnsHealthState, Policy, PortsConfig};
 use maint_core::error::Result;
-use maint_core::logging::{new_op_id, write_maint_event, LogLevel, MaintEvent};
+use maint_core::logging::{
+    decode_win_cli_bytes, new_op_id, write_maint_event, LogLevel, MaintEvent,
+};
 use maint_core::sync::{write_atomic_utf8, NamedMutex};
 use maint_win32::doh::{doh_guard_decision, verify_ports_contract};
 use maint_win32::filesystem_ntfs::{
@@ -501,11 +503,12 @@ fn run_wsl_audit_script(distro: &str) -> Option<(f64, f64)> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(WSL_AUDIT_SH.as_bytes());
     }
-    let mut out_s = String::new();
+    let mut raw_buf = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out_s);
+        let _ = stdout.read_to_end(&mut raw_buf);
     }
     let _ = child.wait();
+    let out_s = decode_win_cli_bytes(&raw_buf);
     let mut m3 = None;
     let mut m4 = 0.0_f64;
     for line in out_s.lines() {
@@ -602,7 +605,8 @@ fn build_security_section(main_dir: &Path) -> Value {
                 .args(["/query", "/fo", "CSV", "/nh"])
                 .output()
             {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let dec = decode_win_cli_bytes(&out.stdout);
+                for line in dec.lines() {
                     let cols: Vec<&str> =
                         line.split("\",\"").map(|s| s.trim_matches('"')).collect();
                     if let Some(tn) = cols.first() {

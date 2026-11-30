@@ -1,6 +1,7 @@
 use crate::charts::{fmt_commas_u64, fmt_commas_usd, parse_utc_flex, round_n};
 use chrono::{DateTime, Utc};
 use maint_core::error::Result;
+use maint_core::logging::decode_win_cli_bytes;
 use maint_core::sync::write_atomic_utf8;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -161,7 +162,7 @@ pub fn pull_magpie_usage_csv(magpie_bin: &str, window: &str, timeout_sec: f64) -
     if !exited_ok {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decode_win_cli_bytes(&bytes);
     let head: String = text.chars().take(500).collect();
     if head.contains("input_tokens") {
         text

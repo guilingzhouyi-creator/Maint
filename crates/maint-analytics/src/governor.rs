@@ -6,7 +6,9 @@ use crate::memcache::{build_maint_mem_cache_report, save_maint_runtime_trend_ent
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::error::Result;
-use maint_core::logging::{new_op_id, write_maint_event, LogLevel, MaintEvent};
+use maint_core::logging::{
+    decode_win_cli_bytes, new_op_id, write_maint_event, LogLevel, MaintEvent,
+};
 use maint_core::sync::{named_mutex_key, with_named_mutex, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::{is_file_locked, query_drive_free_gb, remove_tree_safe};
 use maint_win32::memory_pdh::{
@@ -466,7 +468,7 @@ fn govern_wsl_idle(
         .output();
     let busy = match probe {
         Ok(out) if out.status.success() => {
-            let txt = String::from_utf8_lossy(&out.stdout);
+            let txt = decode_win_cli_bytes(&out.stdout);
             let mut lines = txt.lines();
             let load_1m = lines
                 .next()
