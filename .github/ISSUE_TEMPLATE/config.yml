@@ -1,5 +1,1 @@
-blank_issues_enabled: false
-contact_links:
-  - name: Telemetry & Protocol Contract
-    url: https://github.com/OWNER/REPO/blob/main/docs/agent-telemetry-contract.md
-    about: Inspect CLI exit codes, schema contracts, and CON-* rules first.
+blank_issues_enabled: true

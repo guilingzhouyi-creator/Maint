@@ -79,27 +79,28 @@ All metrics below are verified on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`
 | Benchmark | Measured p50 | Hard SLA Ceiling | What It Protects |
 | :--- | ---: | ---: | :--- |
 | `scan_zone_select_interleaved` | **0.32 us** | 25 us | 4-zone TTL + battery/fullscreen scheduler |
-| `query_power_and_idle_status` | **0.69 us** | 250 us | AC/battery, `GetLastInputInfo`, fullscreen query |
-| `redact_text_mixed_4_lines` | **3.62 us** | 80 us | Bearer/API-key/URL credential redaction |
-| `sessions_extract_artifacts` | **19.20 us** | 250 us | Boilerplate strip + artifact extraction |
-| `query_os_memory_quick` | **22.08 us** | 500 us | Handles, threads, commit peak, system cache |
-| `policy_overlay_deep_merge` | **78.27 us** | 1,500 us | SSOT `policy.json` + `.local.json` overlay load |
-| `usage_ledger_query_analytics_1k` | **1.18 ms** | 15 ms | SQLite multi-window aggregation across 1k calls |
-| `pdh_sampler_collect_once` | **4.77 ms** | 25 ms | Live PDH CPU/Pool/Disk/GPU counter collect |
-| `snapshot_processes_nt` | **11.75 ms** | 50 ms | Full NT process table + `GetGuiResources` + page faults |
-| `memcache_3072_report_build` | **17.88 ms** | 90 ms | Full 3,072-row OLS/quantile/ASCII trend report |
+| `query_power_and_idle_status` | **0.68 us** | 250 us | AC/battery, `GetLastInputInfo`, fullscreen query |
+| `redact_text_mixed_4_lines` | **3.71 us** | 80 us | Bearer/API-key/URL credential redaction |
+| `sessions_extract_artifacts` | **19.42 us** | 250 us | Boilerplate strip + artifact extraction |
+| `query_os_memory_quick` | **22.35 us** | 500 us | Handles, threads, commit peak, system cache |
+| `policy_overlay_deep_merge` | **87.29 us** | 1,500 us | SSOT `policy.json` + `.local.json` overlay load |
+| `usage_ledger_query_analytics_1k` | **1.53 ms** | 15 ms | SQLite multi-window aggregation across 1k calls |
+| `pdh_sampler_collect_once` | **4.80 ms** | 25 ms | Live PDH CPU/Pool/Disk/GPU counter collect |
+| `snapshot_processes_nt` | **14.20 ms** | 50 ms | Full NT process table + `GetGuiResources` + page faults |
+| `memcache_3072_report_build` | **20.41 ms** | 90 ms | Full 3,072-row OLS/quantile/ASCII trend report |
 
 ### Layer 2 & 3 — Release CLI SLA & Stripped Binary Footprint
 
 | Artifact / Command | Measured p50 / Size | Hard SLA Ceiling | Notes |
 | :--- | ---: | ---: | :--- |
-| `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **8.72 / 7.05 / 2.76 MiB** | 11 / 9 / 4 MB | `DebugDirectory == 0`, zero `.pdb`, zero `self-test` |
-| `maint.exe mcp-serve` (`initialize` + `tools/list`) | **12.28 ms** | 300 ms | Synchronous cold-start stdio JSON-RPC 2.0 |
-| `maint.exe audit --scope Network --no-wsl` | **146.83 ms** | 600 ms | Focused network & DoH governance check |
-| `maint.exe audit --scope Context --no-wsl` | **35.77 ms** | 700 ms | Cached context & MCP bloat check (`253 ms` cold) |
-| `maint.exe audit --scope Security --no-wsl` | **383.28 ms** | 1,200 ms | Elevated task & elevation-hygiene check |
-| `maint.exe audit --scope Quick --no-wsl` | **3.14 s** | 6.5 s | Zoned interleaved host health audit |
-| `maint.exe autogc --dry-run --interleaved` | **3.61 s** | 7.5 s | Zoned disk/cache GC dry-run (`20.1s` legacy baseline) |
+| `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.09 / 7.06 / 2.75 MiB** | 11 / 9 / 4 MB | `DebugDirectory == 0`, zero `.pdb`, zero `self-test` |
+| `maint.exe mcp-serve` (`initialize` + `tools/list`) | **25.02 ms** | 300 ms | Synchronous cold-start stdio JSON-RPC 2.0 |
+| `maint.exe audit --scope Network --no-wsl` | **178.93 ms** | 600 ms | Focused network & DoH governance check |
+| `maint.exe audit --scope Context --no-wsl` | **47.31 ms** | 700 ms | Cached context & MCP bloat check |
+| `maint.exe audit --scope Security --no-wsl` | **397.72 ms** | 1,200 ms | Elevated task & elevation-hygiene check |
+| `maint.exe audit --scope Quick --no-wsl` | **1.01 s** | 2.5 s | Zoned interleaved host health + parallel WMI/PDH probe |
+| `maint.exe governor --once --dry-run` | **1.13 s** | 2.6 s | Loopback port pre-check + full PDH/ETW tick |
+| `maint.exe autogc --dry-run --interleaved` | **3.47 s** | 6.0 s | Zoned disk/cache GC dry-run (`20.1s` legacy baseline) |
 
 ---
 

@@ -57,10 +57,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $rel = Join-Path $PWD 'target\release'
           $maint = Join-Path $rel 'maint.exe'
-          $sbx = Join-Path $env:TEMP ('ci_maint_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+          $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $sbx = Join-Path $env:TEMP ('ci_maint_' + $id)
+          $sbxOut = Join-Path $env:TEMP ('ci_maint_out_' + $id)
           try {
-            & $maint deploy --source-bin-dir $rel --target $sbx --cleanup-legacy-shims
+            & $maint --out-dir $sbxOut deploy --source-bin-dir $rel --target $sbx --cleanup-legacy-shims
             if ($LASTEXITCODE -ne 0) { throw "Native maint deploy & verify-prod failed (exit=$LASTEXITCODE)" }
           } finally {
             Remove-Item -LiteralPath $sbx -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $sbxOut -Recurse -Force -ErrorAction SilentlyContinue
           }

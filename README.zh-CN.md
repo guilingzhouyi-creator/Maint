@@ -79,27 +79,28 @@ flowchart LR
 | 基准项 | 实测 p50 | 硬性 SLA 上限 | 守护的核心路径 |
 | :--- | ---: | ---: | :--- |
 | `scan_zone_select_interleaved` | **0.32 us** | 25 us | 4 区域 TTL 与电池/全屏退避调度 |
-| `query_power_and_idle_status` | **0.69 us** | 250 us | AC/电池、`GetLastInputInfo`、全屏状态探测 |
-| `redact_text_mixed_4_lines` | **3.62 us** | 80 us | Bearer / API Key / URL 凭证正则脱敏 |
-| `sessions_extract_artifacts` | **19.20 us** | 250 us | 模板剥离与工程产物提纯 |
-| `query_os_memory_quick` | **22.08 us** | 500 us | 系统句柄、线程、峰值提交、系统缓存读取 |
-| `policy_overlay_deep_merge` | **78.27 us** | 1,500 us | SSOT `policy.json` + `.local.json` 叠加加载 |
-| `usage_ledger_query_analytics_1k` | **1.18 ms** | 15 ms | SQLite 千行多窗口 Token 聚合查询 |
-| `pdh_sampler_collect_once` | **4.77 ms** | 25 ms | 实时 PDH CPU/内核池/磁盘/GPU 采样 |
-| `snapshot_processes_nt` | **11.75 ms** | 50 ms | NT 进程全表 + `GetGuiResources` + 硬/软缺页统计 |
-| `memcache_3072_report_build` | **17.88 ms** | 90 ms | 3,072 行 OLS 斜率/分位/ASCII 曲线报告构建 |
+| `query_power_and_idle_status` | **0.68 us** | 250 us | AC/电池、`GetLastInputInfo`、全屏状态探测 |
+| `redact_text_mixed_4_lines` | **3.71 us** | 80 us | Bearer / API Key / URL 凭证正则脱敏 |
+| `sessions_extract_artifacts` | **19.42 us** | 250 us | 模板剥离与工程产物提纯 |
+| `query_os_memory_quick` | **22.35 us** | 500 us | 系统句柄、线程、峰值提交、系统缓存读取 |
+| `policy_overlay_deep_merge` | **87.29 us** | 1,500 us | SSOT `policy.json` + `.local.json` 叠加加载 |
+| `usage_ledger_query_analytics_1k` | **1.53 ms** | 15 ms | SQLite 千行多窗口 Token 聚合查询 |
+| `pdh_sampler_collect_once` | **4.80 ms** | 25 ms | 实时 PDH CPU/内核池/磁盘/GPU 采样 |
+| `snapshot_processes_nt` | **14.20 ms** | 50 ms | NT 进程全表 + `GetGuiResources` + 硬/软缺页统计 |
+| `memcache_3072_report_build` | **20.41 ms** | 90 ms | 3,072 行 OLS 斜率/分位/ASCII 曲线报告构建 |
 
 ### 第二、三层 — Release CLI SLA 与二进制体量预算
 
 | 产物 / 命令场景 | 实测 p50 / 体积 | 硬性 SLA 上限 | 说明 |
 | :--- | ---: | ---: | :--- |
-| `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **8.72 / 7.05 / 2.76 MiB** | 11 / 9 / 4 MB | PE `DebugDirectory == 0`、零 `.pdb`、零 `self-test` 路由 |
-| `maint.exe mcp-serve`（`initialize` + `tools/list`） | **12.28 ms** | 300 ms | stdio JSON-RPC 2.0 冷启动握手 |
-| `maint.exe audit --scope Network --no-wsl` | **146.83 ms** | 600 ms | 窄域网络端口与 DoH 治理巡检 |
-| `maint.exe audit --scope Context --no-wsl` | **35.77 ms** | 700 ms | 缓存命中上下文/MCP 审计（冷启动首次 `253 ms`） |
-| `maint.exe audit --scope Security --no-wsl` | **383.28 ms** | 1,200 ms | 计划任务与提权脚本卫生巡检 |
-| `maint.exe audit --scope Quick --no-wsl` | **3.14 s** | 6.5 s | 区域化交叉定频健康巡检 |
-| `maint.exe autogc --dry-run --interleaved` | **3.61 s** | 7.5 s | 交叉区域 AutoGC 干跑（较 `20.1s` 旧基线提速 ~5.5x） |
+| `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.09 / 7.06 / 2.75 MiB** | 11 / 9 / 4 MB | PE `DebugDirectory == 0`、零 `.pdb`、零 `self-test` 路由 |
+| `maint.exe mcp-serve`（`initialize` + `tools/list`） | **25.02 ms** | 300 ms | stdio JSON-RPC 2.0 冷启动握手 |
+| `maint.exe audit --scope Network --no-wsl` | **178.93 ms** | 600 ms | 窄域网络端口与 DoH 治理巡检 |
+| `maint.exe audit --scope Context --no-wsl` | **47.31 ms** | 700 ms | 缓存命中上下文/MCP 审计 |
+| `maint.exe audit --scope Security --no-wsl` | **397.72 ms** | 1,200 ms | 计划任务与提权脚本卫生巡检 |
+| `maint.exe audit --scope Quick --no-wsl` | **1.01 s** | 2.5 s | 区域化交叉定频健康巡检 + 并行 WMI/PDH 重叠采样 |
+| `maint.exe governor --once --dry-run` | **1.13 s** | 2.6 s | 环回端口前置嗅探 + 完整 PDH/ETW 单轮决策 |
+| `maint.exe autogc --dry-run --interleaved` | **3.47 s** | 6.0 s | 交叉区域 AutoGC 干跑（较 `20.1s` 旧基线提速 ~5.8x） |
 
 ---
 

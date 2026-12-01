@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updatedAtUtc": "2026-12-01T04:24:41Z",
+  "updatedAtUtc": "2026-12-01T05:02:50Z",
   "tolerance": {
     "microRegressionPct": 50.0,
     "microMinDeltaUs": 150.0,
@@ -9,7 +9,7 @@
   },
   "binaries": {
     "maint.exe": {
-      "baselineBytes": 9500672,
+      "baselineBytes": 9527808,
       "maxBytes": 11000000
     },
     "maintd-sys.exe": {
@@ -17,130 +17,130 @@
       "maxBytes": 4000000
     },
     "maintd-user.exe": {
-      "baselineBytes": 7394304,
+      "baselineBytes": 7407616,
       "maxBytes": 9000000
     }
   },
   "microbenchmarks": {
     "anomaly_signature_1k_lines": {
-      "baselineUs": 4260.4,
+      "baselineUs": 4040.2,
       "maxUs": 15000.0
     },
     "boot_snapshot_envelope_merge": {
-      "baselineUs": 5210.4,
+      "baselineUs": 6293.5,
       "maxUs": 35000.0
     },
     "memcache_3072_report_build": {
-      "baselineUs": 22144.35,
+      "baselineUs": 20409.75,
       "maxUs": 90000.0
     },
     "pdh_sampler_collect_once": {
-      "baselineUs": 5011.1,
+      "baselineUs": 4795.1,
       "maxUs": 25000.0
     },
     "policy_overlay_deep_merge": {
-      "baselineUs": 77.09,
+      "baselineUs": 87.29,
       "maxUs": 1500.0
     },
     "query_os_memory_quick": {
-      "baselineUs": 22.96,
+      "baselineUs": 22.35,
       "maxUs": 500.0
     },
     "query_power_and_idle_status": {
-      "baselineUs": 0.69,
+      "baselineUs": 0.68,
       "maxUs": 250.0
     },
     "redact_text_mixed_4_lines": {
-      "baselineUs": 3.68,
+      "baselineUs": 3.71,
       "maxUs": 80.0
     },
     "rolling_store_3072_append_capped": {
-      "baselineUs": 8785.8,
+      "baselineUs": 8975.55,
       "maxUs": 45000.0
     },
     "scan_zone_select_interleaved": {
-      "baselineUs": 0.33,
+      "baselineUs": 0.32,
       "maxUs": 25.0
     },
     "sessions_extract_artifacts": {
-      "baselineUs": 19.2,
+      "baselineUs": 19.42,
       "maxUs": 250.0
     },
     "snapshot_processes_nt": {
-      "baselineUs": 13953.5,
+      "baselineUs": 14199.55,
       "maxUs": 50000.0
     },
     "usage_ledger_idempotent_reingest_1k": {
-      "baselineUs": 1426.0,
+      "baselineUs": 1202.55,
       "maxUs": 15000.0
     },
     "usage_ledger_query_analytics_1k": {
-      "baselineUs": 1427.9,
+      "baselineUs": 1531.7,
       "maxUs": 15000.0
     }
   },
   "sandboxCli": {
     "cli_capabilities_jsonl": {
-      "baselineMs": 146.1,
+      "baselineMs": 145.67,
       "maxMs": 300.0
     },
     "cli_help": {
-      "baselineMs": 22.5,
+      "baselineMs": 24.01,
       "maxMs": 200.0
     },
     "cli_schema_audit": {
-      "baselineMs": 24.84,
+      "baselineMs": 23.62,
       "maxMs": 200.0
     },
     "mcp_serve_init_list": {
-      "baselineMs": 23.94,
+      "baselineMs": 25.02,
       "maxMs": 300.0
     },
     "sandbox_audit_quick": {
-      "baselineMs": 3118.05,
-      "maxMs": 5500.0
+      "baselineMs": 1029.38,
+      "maxMs": 2500.0
     },
     "sandbox_init_discover": {
-      "baselineMs": 141.53,
+      "baselineMs": 148.46,
       "maxMs": 2500.0
     },
     "sandbox_memcache_3072_report": {
-      "baselineMs": 47.66,
+      "baselineMs": 46.02,
       "maxMs": 750.0
     },
     "sandbox_plan_clean": {
-      "baselineMs": 559.21,
+      "baselineMs": 501.06,
       "maxMs": 2000.0
     }
   },
   "liveHostReadOnly": {
     "live_audit_context": {
-      "baselineMs": 45.74,
+      "baselineMs": 47.31,
       "maxMs": 700.0
     },
     "live_audit_network": {
-      "baselineMs": 173.97,
+      "baselineMs": 178.93,
       "maxMs": 600.0
     },
     "live_audit_quick_interleaved": {
-      "baselineMs": 3099.28,
-      "maxMs": 6500.0
+      "baselineMs": 1011.88,
+      "maxMs": 2500.0
     },
     "live_audit_security": {
-      "baselineMs": 421.54,
+      "baselineMs": 397.72,
       "maxMs": 1200.0
     },
     "live_autogc_interleaved_dry": {
-      "baselineMs": 4826.09,
-      "maxMs": 7500.0
+      "baselineMs": 3472.46,
+      "maxMs": 6000.0
     },
     "live_context_summary": {
-      "baselineMs": 35.41,
+      "baselineMs": 35.65,
       "maxMs": 350.0
     },
     "live_governor_dry": {
-      "baselineMs": 3218.96,
-      "maxMs": 5500.0
+      "baselineMs": 1133.21,
+      "maxMs": 2600.0
     }
   }
 }

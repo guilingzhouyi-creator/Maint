@@ -12,6 +12,7 @@ flowchart LR
     P1 --> P3["Phase 3: Adaptive & Zoned<br/>Fixed-anchor 3s/9s + 4-Zone cache<br/>0..15m boot spike + full user-mode"]
     P3 --> P4["Phase 4: Zero-Regression & OSS<br/>3-layer benchmark SLA gate<br/>Bilingual GitHub storefront"]
     P4 --> P5["Phase 5: Zero-Shim Single Bundle<br/>deploy / verify-prod / bench / tasks in Rust<br/>Windowless daemons & clean Win10/11 UX"]
+    P5 --> P6["Phase 6: 3x Hot-Path Speedup & Generalization<br/>Loopback pre-check + parallel HW probes<br/>Zero hardcoded paths & clean modular crates"]
 ```
 
 ---
@@ -45,6 +46,11 @@ flowchart LR
 - **Single-Bundle Internalization**: Retired peripheral PowerShell shims (`Invoke-Audit.ps1`, `actions/*.ps1`, `%LOCALAPPDATA%\PC-Maintenance\Invoke-AutoGc.ps1`, `deploy-prod.ps1`, `Test-ProdDeployment.ps1`, `Invoke-BenchSuite.ps1`) by embedding `maint deploy`, `maint verify-prod` (with native PE32+ parser `maint_win32::pe_audit`), `maint bench`, `maint tasks <status|install|uninstall>` (via native COM `ITaskFolder::RegisterTask`), and direct CLI flags on `maint uac-batch`.
 - **Root-Cause Elimination of Boot Console Flashing**: Replaced console-subsystem `maint.exe` Scheduled Task targets and missing `CREATE_NO_WINDOW` flags with windowless `#![windows_subsystem = "windows"]` trampolines (`maintd-user.exe --bg-exec ...` & `maintd-sys.exe --bg-doh-nudge`) and hidden task registrations.
 - **Machine-Agnostic Windows Generalization**: Auto-generated full 22-rule `GovernanceMatrix::default_baseline()` and capability-conditioned `ElevationRegistry::default_for_capabilities(...)` (zero `.ps1` stubs, zero third-party OEM task placeholders), dynamic `user_daemon_task_name` lookup in `uac_worker`, and graceful `SKIPPED` behavior for optional components (`ProxyBridge`, `Dev Drive`, `WSL`, `magpie`, `rtk`, `devmem_bridge.py`).
+
+### Phase 6 — Loopback Stall Elimination, Parallel Hardware Telemetry & Strict Path Generalization
+- **~3x Latency Reduction (`~3.1s -> ~1.0s`)**: Added `< 0.5 ms` `is_loopback_http_reachable` pre-check before local WinHTTP inference probes (eliminating Windows ~2,000 ms closed-port TCP SYN retry stalls and fixing `/health/health` normalization) and overlapped `snapshot_processes` / WMI / NVML queries inside `std::thread::scope` during the `500 ms`–`2000 ms` PDH sample window in [`audit/hw_probe.rs`](../crates/maint-analytics/src/audit/hw_probe.rs).
+- **Bounded Subprocesses & Modular Decomposition**: Replaced unbounded `npm` / `uv` / `cargo-cache` / `pnpm` subprocess `.output()` calls with timeout-enforced `run_command_bounded`, centralized UTF-8 BOM stripping/JSON parsing in `maint-core`, split oversized `uac_worker.rs` and `audit/runner.rs` cleanly with zero `too_many_lines` suppressions on both orchestrators, and extracted boot-boundary unit tests.
+- **Zero-Leak Portability & Sandbox Isolation**: Removed hardcoded fallback `127.0.0.1:3435` probes, `C:\Maintenance` CLI deploy default, `C:\Windows\...` paths, and `OWNER/REPO` placeholders; routed host-specific `dev_drive_root` into `policy.local.json` overlay instead of core `policy.json`; and threaded `--out-dir` isolation cleanly through `deploy` and `verify-prod`.
 
 ---
 
