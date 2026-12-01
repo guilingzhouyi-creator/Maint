@@ -698,13 +698,14 @@ fn main() {
                 }
             }
 
-            if clash_proc
-                && started_at.elapsed().as_secs() >= 30
-                && !tcp_connect_probe("127.0.0.1", bridge_port, 400).0
-                && !NamedMutex::is_existing(sup_mutex_name)
-                && last_sup_poke.elapsed().as_secs() >= 30
-                && !args.dry_run
-            {
+            if should_nudge_supervisor_on_boot(
+                clash_proc,
+                started_at.elapsed().as_secs(),
+                last_sup_poke.elapsed().as_secs(),
+                args.dry_run,
+                || tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
+                || NamedMutex::is_existing(sup_mutex_name),
+            ) {
                 let _ = run_scheduled_task(sup_task_name);
                 last_sup_poke = Instant::now();
                 append_user_log(
@@ -793,15 +794,12 @@ fn main() {
             let rec_sec = rep_res
                 .as_ref()
                 .map_or(gov_interval_sec, |r| r.recommended_next_sec.max(30));
-            active_gov_iv_sec = if boot_spike_win_sec > 0 && up_sec_now <= boot_spike_win_sec {
-                if up_sec_now <= 300 {
-                    boot_spike_iv.min(rec_sec)
-                } else {
-                    boot_spike_iv.saturating_mul(3).min(rec_sec)
-                }
-            } else {
-                rec_sec
-            };
+            active_gov_iv_sec = compute_boot_adaptive_interval_sec(
+                boot_spike_win_sec,
+                up_sec_now,
+                boot_spike_iv,
+                rec_sec,
+            );
             let step = std::time::Duration::from_secs(active_gov_iv_sec);
             let after_tick = Instant::now();
             next_gov_at =
@@ -865,9 +863,108 @@ fn main() {
     append_user_log(&tz_log, "INFO", "maintd-user shutdown complete");
 }
 
+fn should_nudge_supervisor_on_boot<FReach, FMutex>(
+    clash_proc: bool,
+    started_elapsed_sec: u64,
+    last_poke_elapsed_sec: u64,
+    dry_run: bool,
+    bridge_reachable: FReach,
+    sup_mutex_alive: FMutex,
+) -> bool
+where
+    FReach: FnOnce() -> bool,
+    FMutex: FnOnce() -> bool,
+{
+    clash_proc
+        && started_elapsed_sec >= 30
+        && last_poke_elapsed_sec >= 30
+        && !dry_run
+        && !bridge_reachable()
+        && !sup_mutex_alive()
+}
+
+fn compute_boot_adaptive_interval_sec(
+    boot_spike_win_sec: u64,
+    up_sec_now: u64,
+    boot_spike_iv: u64,
+    recommended_sec: u64,
+) -> u64 {
+    if boot_spike_win_sec > 0 && up_sec_now <= boot_spike_win_sec {
+        if up_sec_now <= 300 {
+            boot_spike_iv.min(recommended_sec)
+        } else {
+            boot_spike_iv.saturating_mul(3).min(recommended_sec)
+        }
+    } else {
+        recommended_sec
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_boot_nudge_enforces_30s_startup_grace_and_cooldown() {
+        assert!(!should_nudge_supervisor_on_boot(
+            true,
+            29,
+            60,
+            false,
+            || false,
+            || false
+        ));
+        assert!(should_nudge_supervisor_on_boot(
+            true,
+            30,
+            30,
+            false,
+            || false,
+            || false
+        ));
+        assert!(!should_nudge_supervisor_on_boot(
+            true,
+            45,
+            29,
+            false,
+            || false,
+            || false
+        ));
+        assert!(!should_nudge_supervisor_on_boot(
+            true,
+            45,
+            45,
+            false,
+            || true,
+            || false
+        ));
+        assert!(!should_nudge_supervisor_on_boot(
+            true,
+            45,
+            45,
+            false,
+            || false,
+            || true
+        ));
+        assert!(!should_nudge_supervisor_on_boot(
+            false,
+            45,
+            45,
+            false,
+            || false,
+            || false
+        ));
+    }
+
+    #[test]
+    fn boot_adaptive_interval_steps_from_60s_to_180s_to_normal() {
+        assert_eq!(compute_boot_adaptive_interval_sec(900, 120, 60, 300), 60);
+        assert_eq!(compute_boot_adaptive_interval_sec(900, 300, 60, 300), 60);
+        assert_eq!(compute_boot_adaptive_interval_sec(900, 301, 60, 300), 180);
+        assert_eq!(compute_boot_adaptive_interval_sec(900, 900, 60, 300), 180);
+        assert_eq!(compute_boot_adaptive_interval_sec(900, 901, 60, 300), 300);
+        assert_eq!(compute_boot_adaptive_interval_sec(0, 60, 60, 300), 300);
+    }
 
     #[test]
     fn iana_lookup_integrates_with_cascade_mapper() {

@@ -704,9 +704,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
         } => {
             if let Some(plan_path) = plan {
                 if g_dry {
-                    let raw = fs::read_to_string(&plan_path)?;
-                    let val: Value =
-                        serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+                    let val: Value = maint_core::sync::read_json_no_bom(&plan_path)?;
                     print_value(&val, g_fmt, g_agent)?;
                     return Ok(0);
                 }
@@ -767,6 +765,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
         } => {
             let rep = run_verify_prod(&VerifyProdOpts {
                 main_dir: main_dir.clone(),
+                out_dir_override: cli.out_dir.clone(),
                 expect_daemons,
                 expect_network_proxy,
                 allow_legacy_shims,
@@ -805,7 +804,8 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
         } => {
             let rep = run_deploy(&DeployOpts {
                 source_bin_dir,
-                target_home: target,
+                target_home: target.unwrap_or_else(|| main_dir.clone()),
+                out_dir_override: cli.out_dir.clone(),
                 site_overlay_dir,
                 git_commit_msg,
                 include_devmem_bridge,
@@ -819,11 +819,24 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             if g_fmt.is_some() || g_agent || rep.dry_run {
                 print_value(&rep, g_fmt, g_agent)?;
             } else if let Some(ref v) = rep.verify {
-                println!(
-                    "PROD_VERIFY_PASS home={} asserts={} logsBytes={}",
-                    v.home, v.asserts, v.logs_bytes
-                );
-                println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+                if v.ok {
+                    println!(
+                        "PROD_VERIFY_PASS home={} asserts={} logsBytes={}",
+                        v.home, v.asserts, v.logs_bytes
+                    );
+                    println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+                } else {
+                    for err in &v.errors {
+                        eprintln!("{err}");
+                    }
+                    println!(
+                        "PROD_VERIFY_FAIL home={} asserts={} errors={}",
+                        v.home,
+                        v.asserts,
+                        v.errors.len()
+                    );
+                    println!("DEPLOY_PROD_FAIL target={}", rep.target_home);
+                }
             } else {
                 println!("DEPLOY_PROD_PASS target={}", rep.target_home);
             }

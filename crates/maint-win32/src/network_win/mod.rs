@@ -15,9 +15,10 @@ pub use dns_config::{
 };
 pub use firewall::{delete_firewall_rule, set_firewall_rule_remote_addresses};
 pub use probe_tables::{
-    base64url_no_pad, build_dns_a_query, is_clash_gui_proc, is_loopback_ip, probe_dns_udp_server,
-    query_listening_port_set, query_tcp_table, query_udp_v4_table, tcp_connect_probe,
-    test_socks5_upstream, TcpRow, TcpStatsSummary, UdpEndpointRow,
+    base64url_no_pad, build_dns_a_query, is_clash_gui_proc, is_loopback_http_reachable,
+    is_loopback_ip, parse_loopback_http_port, probe_dns_udp_server, query_listening_port_set,
+    query_tcp_table, query_udp_v4_table, tcp_connect_probe, test_socks5_upstream, TcpRow,
+    TcpStatsSummary, UdpEndpointRow,
 };
 pub use services::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, WinServiceState,

@@ -6,9 +6,9 @@ use crate::uac_worker::{
 use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::sync::write_atomic_utf8;
-use maint_win32::snapshot_process_names;
+use maint_win32::memory_pdh::snapshot_processes;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -23,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(crate) struct DeployOpts {
     pub source_bin_dir: Option<PathBuf>,
     pub target_home: PathBuf,
+    pub out_dir_override: Option<PathBuf>,
     pub site_overlay_dir: Option<PathBuf>,
     pub git_commit_msg: Option<String>,
     pub include_devmem_bridge: bool,
@@ -216,6 +217,19 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     });
 
     if let Some(ref root) = repo_root {
+        let overlay_has_readme = opts
+            .site_overlay_dir
+            .as_ref()
+            .is_some_and(|d| d.join("README.md").is_file());
+        if !overlay_has_readme && !opts.target_home.join("README.md").is_file() {
+            let readme_stage = stage_dir.join("README.md");
+            let stub_readme = "# PC-Maintenance Runtime Home\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
+            write_atomic_utf8(&readme_stage, stub_readme)?;
+            sync_pairs.push(SyncPair {
+                src: readme_stage.display().to_string(),
+                dst: opts.target_home.join("README.md").display().to_string(),
+            });
+        }
         let doc_src = root.join(r"docs\agent-telemetry-contract.md");
         if doc_src.is_file() {
             let doc_stage = stage_doc.join("agent-telemetry-contract.md");
@@ -249,7 +263,9 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     if !opts.target_home.join(r"config\policy.json").is_file() {
-        let cap = probe_capabilities(Some(stage_dir), None);
+        let mut cap = probe_capabilities(Some(stage_dir), opts.out_dir_override.as_deref());
+        cap.maint_home = opts.target_home.display().to_string();
+        cap.out_dir = r"%LOCALAPPDATA%\PC-Maintenance".to_owned();
         let _ = init_maint_home(stage_dir, &cap, true)?;
         for cfg_name in [
             "policy.json",
@@ -263,6 +279,20 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                     .target_home
                     .join("config")
                     .join(cfg_name)
+                    .display()
+                    .to_string(),
+            });
+        }
+        let overlay_has_local = opts
+            .site_overlay_dir
+            .as_ref()
+            .is_some_and(|d| d.join("policy.local.json").is_file());
+        if !overlay_has_local && stage_cfg.join("policy.local.json").is_file() {
+            sync_pairs.push(SyncPair {
+                src: stage_cfg.join("policy.local.json").display().to_string(),
+                dst: opts
+                    .target_home
+                    .join(r"config\policy.local.json")
                     .display()
                     .to_string(),
             });
@@ -301,9 +331,13 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         remove_dirs.push("tests".to_owned());
     }
     let mut remove_files = Vec::new();
-    for stale in [r"bin\maint.old-sync", r"bin\maint.tmp-sync"] {
-        if opts.target_home.join(stale).is_file() {
-            remove_files.push(stale.to_owned());
+    if let Ok(rd) = fs::read_dir(opts.target_home.join("bin")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".old-sync") || low.ends_with(".tmp-sync") {
+                remove_files.push(format!("bin\\{name}"));
+            }
         }
     }
     if opts.cleanup_legacy_shims {
@@ -315,12 +349,22 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    let target_procs = snapshot_process_names();
+    let target_bin_dir = opts.target_home.join("bin");
+    let target_bin_norm = normalize_win_path(&target_bin_dir).to_ascii_lowercase();
+    let target_bin_prefix = format!("{target_bin_norm}\\");
+    let target_procs = snapshot_processes(true);
     let has_resident_daemons = target_procs.iter().any(|p| {
-        matches!(
+        if !matches!(
             p.name_lower.trim_end_matches(".exe"),
             "maintd-sys" | "maintd-user"
-        )
+        ) {
+            return false;
+        }
+        if p.exe_path.trim().is_empty() {
+            return target_bin_dir.join(&p.name).is_file();
+        }
+        let exe_norm = normalize_win_path(Path::new(&p.exe_path)).to_ascii_lowercase();
+        exe_norm.starts_with(&target_bin_prefix)
     });
     let mut git_commits = Vec::new();
     if opts.target_home.join(".git").exists() {
@@ -340,6 +384,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         schema: 2,
         op_id: format!("deploy-{stamp}"),
         main_dir: opts.target_home.display().to_string(),
+        out_dir_override: opts
+            .out_dir_override
+            .as_ref()
+            .map(|p| p.display().to_string()),
         optimize_dev_drive_defender: opts.optimize_dev_drive_defender,
         restart_daemons: has_resident_daemons,
         install_tasks: opts.install_tasks,
@@ -386,9 +434,11 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     if opts.cleanup_legacy_shims {
-        let local_shim = PathBuf::from(expand_env_vars(
-            r"%LOCALAPPDATA%\PC-Maintenance\Invoke-AutoGc.ps1",
-        ));
+        let shim_dir = opts
+            .out_dir_override
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\PC-Maintenance")));
+        let local_shim = shim_dir.join("Invoke-AutoGc.ps1");
         if local_shim.is_file() {
             let _ = fs::remove_file(&local_shim);
         }
@@ -405,6 +455,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let pol_after = Policy::load_from_main_dir(&opts.target_home).unwrap_or_default();
     let verify = run_verify_prod(&VerifyProdOpts {
         main_dir: opts.target_home.clone(),
+        out_dir_override: opts.out_dir_override.clone(),
         expect_daemons: has_resident_daemons,
         expect_network_proxy: has_resident_daemons && pol_after.network_profile.enabled,
         allow_legacy_shims: !opts.cleanup_legacy_shims,

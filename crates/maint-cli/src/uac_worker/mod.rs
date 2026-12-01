@@ -1,32 +1,37 @@
+mod fs_ops;
+mod git_ops;
+
+pub use git_ops::GitCommitSpec;
+
 use chrono::Utc;
+use fs_ops::{
+    ensure_start_resident_daemons, execute_elevated_cache_cleanup, execute_scoped_removals,
+    is_safe_task_name, sync_file_pair, wait_stop_resident_daemons, ReclaimAccumulator,
+};
+use git_ops::execute_git_commit;
 use maint_analytics::gc::{
     build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent, GcLedgerItem,
 };
-use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
+use maint_core::config::{expand_env_vars, Policy};
 use maint_core::discovery::resolve_maint_home;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
-use maint_core::sync::write_atomic_utf8;
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::doh::apply_proxy_hardening;
-use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_physical_file_size, query_drive_free_gb, remove_tree_safe,
-};
-use maint_win32::memory_pdh::{round_n, snapshot_process_names, terminate_process_pid};
+use maint_win32::filesystem_ntfs::{get_physical_file_size, query_drive_free_gb};
+use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::{decode_win_cli_bytes, is_current_process_admin, write_maint_event};
 use maint_win32::sys_info::{query_defender_telemetry, shell_execute_elevated};
-use maint_win32::win_tasks::{
-    delete_scheduled_task, run_scheduled_task, set_scheduled_task_enabled, stop_scheduled_task,
-};
+use maint_win32::win_tasks::{delete_scheduled_task, set_scheduled_task_enabled};
 use maint_win32::wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_volumes_devdrive_info,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
@@ -48,6 +53,8 @@ pub struct UacPlan {
     pub op_id: String,
     #[serde(rename = "mainDir")]
     pub main_dir: String,
+    #[serde(rename = "outDirOverride", default)]
+    pub out_dir_override: Option<String>,
     #[serde(rename = "sysTemp")]
     pub sys_temp: bool,
     #[serde(rename = "winUpdate")]
@@ -94,16 +101,6 @@ pub struct UacPlan {
     pub git_commits: Vec<GitCommitSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct GitCommitSpec {
-    #[serde(rename = "repoDir")]
-    pub repo_dir: String,
-    pub message: String,
-    #[serde(rename = "addAll", alias = "add_all")]
-    pub add_all: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UacDoneReport {
     pub ok: bool,
@@ -129,15 +126,6 @@ fn is_valid_msi_guid(s: &str) -> bool {
     })
 }
 
-fn is_safe_task_name(s: &str) -> bool {
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 200
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '-' | '_' | '.' | ' '))
-}
-
 fn is_safe_defender_exclusion(raw: &str) -> bool {
     let s = raw.trim();
     !s.is_empty()
@@ -145,584 +133,6 @@ fn is_safe_defender_exclusion(raw: &str) -> bool {
         && s.len() <= 260
         && !s.contains(['\'', '"', '`', ';', '|', '&', '$', '\r', '\n', '*', '?'])
         && !matches!(s.trim_end_matches(['\\', '/']).len(), 0..=2)
-}
-
-fn is_allowed_git_repo(repo_dir: &Path, main_dir: &Path, policy: &Policy) -> bool {
-    let norm_target = maint_core::config::normalize_win_path(repo_dir).to_ascii_lowercase();
-    if norm_target.is_empty() {
-        return false;
-    }
-    let norm_main = maint_core::config::normalize_win_path(main_dir).to_ascii_lowercase();
-    if norm_target == norm_main {
-        return true;
-    }
-    for raw_root in &policy.code_roots {
-        let exp = expand_env_vars(raw_root);
-        let root_norm =
-            maint_core::config::normalize_win_path(Path::new(&exp)).to_ascii_lowercase();
-        if root_norm.is_empty() {
-            continue;
-        }
-        if norm_target == root_norm || norm_target.starts_with(&format!("{root_norm}\\")) {
-            return true;
-        }
-    }
-    false
-}
-
-fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
-    if !p.is_dir() {
-        return 0.0;
-    }
-    let before = get_dir_stats_fast(p, false).logical_bytes;
-    let _ = remove_tree_safe(policy, p, true);
-    let after = get_dir_stats_fast(p, false).logical_bytes;
-    round_n(before.saturating_sub(after) as f64 / 1_048_576.0, 2)
-}
-
-fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
-    if !src.is_file() {
-        return Err(MaintError::IoPath {
-            path: src.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "sync source missing"),
-        });
-    }
-    if let Some(par) = dst.parent() {
-        fs::create_dir_all(par)?;
-    }
-    let old = dst.with_extension("old-sync");
-    let mut old_target = old.clone();
-    if fs::symlink_metadata(&old).is_ok() {
-        if let Err(err) = fs::remove_file(&old) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                let _ = maint_win32::schedule_delete_on_reboot(&old);
-                old_target = dst.with_extension(format!("{}.old-sync", std::process::id()));
-                let _ = fs::remove_file(&old_target);
-            }
-        }
-    }
-    let tmp = dst.with_extension("tmp-sync");
-    if let Err(err) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    if dst.exists() {
-        if let Err(err) = fs::rename(dst, &old_target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        if let Err(e) = fs::rename(&tmp, dst) {
-            let _ = fs::rename(&old_target, dst);
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Err(err) = fs::remove_file(&old_target) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                let _ = maint_win32::schedule_delete_on_reboot(&old_target);
-            }
-        }
-    } else if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
-fn wait_stop_resident_daemons(bin_dir: &Path, user_task: &str, sup_task: Option<&str>) {
-    let mut tasks = Vec::new();
-    if is_safe_task_name(user_task) {
-        tasks.push(user_task.trim());
-    }
-    if let Some(st) = sup_task
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && is_safe_task_name(s))
-    {
-        tasks.insert(0, st);
-    }
-    for tn in tasks {
-        let _ = stop_scheduled_task(tn);
-    }
-    for attempt in 0..30 {
-        let procs = snapshot_process_names();
-        let alive: Vec<u32> = procs
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.name_lower.as_str(),
-                    "maintd-sys" | "maintd-sys.exe" | "maintd-user" | "maintd-user.exe"
-                )
-            })
-            .map(|p| p.pid)
-            .collect();
-        if alive.is_empty() {
-            break;
-        }
-        if attempt == 12 {
-            for pid in alive {
-                let _ = terminate_process_pid(pid);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let _ = maint_core::sync::sweep_stale_sync_artifacts_in(
-        bin_dir,
-        std::time::Duration::from_secs(60),
-    );
-}
-
-fn ensure_start_resident_daemons(
-    executed: &mut Vec<String>,
-    user_task: &str,
-    sup_task: Option<&str>,
-) {
-    let mut tasks = Vec::new();
-    if is_safe_task_name(user_task) {
-        tasks.push((user_task.trim(), "maintd-user"));
-    }
-    if let Some(st) = sup_task
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && is_safe_task_name(s))
-    {
-        tasks.insert(0, (st, "maintd-sys"));
-    }
-    for (tn, stem) in tasks {
-        let mut alive = false;
-        for try_idx in 0..3 {
-            let _ = run_scheduled_task(tn);
-            for _ in 0..8 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                if snapshot_process_names()
-                    .iter()
-                    .any(|p| p.name_lower.trim_end_matches(".exe") == stem)
-                {
-                    alive = true;
-                    break;
-                }
-            }
-            if alive {
-                break;
-            }
-            if try_idx < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-            }
-        }
-        executed.push(format!("RestartDaemon:{tn}={alive}"));
-    }
-}
-
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
-}
-
-fn fold_cur_dir_only(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        if !matches!(comp, Component::CurDir) {
-            out.push(comp);
-        }
-    }
-    out
-}
-
-fn check_inner_remove_guards(
-    base_lower: &str,
-    target_lower: &str,
-    policy: &Policy,
-    raw: &str,
-) -> Result<()> {
-    let base_prefix = format!("{base_lower}\\");
-    if target_lower == base_lower || !target_lower.starts_with(&base_prefix) {
-        return Err(MaintError::ProtectedPath {
-            path: format!("remove path outside main_dir refused: {raw}"),
-        });
-    }
-
-    let rel_lower = &target_lower[base_prefix.len()..];
-    if rel_lower.is_empty()
-        || rel_lower
-            .split('\\')
-            .any(|seg| seg.trim_end_matches(['.', ' ']) == ".git")
-    {
-        return Err(MaintError::ProtectedPath {
-            path: format!("refusing .git removal inside main_dir: {raw}"),
-        });
-    }
-
-    for raw_pref in &policy.protected_prefixes {
-        let exp_pref = expand_env_vars(raw_pref);
-        let pref_path = Path::new(&exp_pref);
-        let pref_lower = normalize_win_path(pref_path).to_ascii_lowercase();
-        let mut pref_candidates = Vec::with_capacity(2);
-        if !pref_lower.is_empty() && pref_lower.len() > 3 {
-            pref_candidates.push(pref_lower);
-        }
-        if let Ok(canon_pref) = fs::canonicalize(pref_path) {
-            let canon_pref_lower = normalize_win_path(&canon_pref).to_ascii_lowercase();
-            if !canon_pref_lower.is_empty()
-                && canon_pref_lower.len() > 3
-                && !pref_candidates.contains(&canon_pref_lower)
-            {
-                pref_candidates.push(canon_pref_lower);
-            }
-        }
-        for pref in pref_candidates {
-            if pref == base_lower || base_lower.starts_with(&format!("{pref}\\")) {
-                continue;
-            }
-            if pref.starts_with(&base_prefix)
-                && (target_lower == pref
-                    || target_lower.starts_with(&format!("{pref}\\"))
-                    || pref.starts_with(&format!("{target_lower}\\")))
-            {
-                return Err(MaintError::ProtectedPath {
-                    path: format!("remove path conflicts with inner protected prefix: {raw}"),
-                });
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_scoped_remove_path(main_dir: &Path, policy: &Policy, raw: &str) -> Result<PathBuf> {
-    let expanded = expand_env_vars(raw);
-    let trimmed = expanded.trim();
-    if trimmed.is_empty() {
-        return Err(MaintError::ProtectedPath {
-            path: "empty remove path refused".to_owned(),
-        });
-    }
-    let raw_path = Path::new(trimmed);
-    let mut has_prefix = false;
-    let mut has_root = false;
-    for comp in raw_path.components() {
-        match comp {
-            Component::ParentDir => {
-                return Err(MaintError::ProtectedPath {
-                    path: format!("parent traversal refused: {raw}"),
-                });
-            }
-            Component::Prefix(p) => {
-                if !matches!(p.kind(), std::path::Prefix::Disk(_)) {
-                    return Err(MaintError::ProtectedPath {
-                        path: format!("non-disk path prefix refused: {raw}"),
-                    });
-                }
-                has_prefix = true;
-            }
-            Component::RootDir => has_root = true,
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                if s.is_empty()
-                    || s == ".."
-                    || s.contains(':')
-                    || s.trim_end_matches(['.', ' ']) != s
-                {
-                    return Err(MaintError::ProtectedPath {
-                        path: format!("unsafe path segment refused: {raw}"),
-                    });
-                }
-            }
-        }
-    }
-    if has_prefix != has_root {
-        return Err(MaintError::ProtectedPath {
-            path: format!("ambiguous rooted/drive-relative path refused: {raw}"),
-        });
-    }
-
-    let main_abs = fold_cur_dir_only(&std::path::absolute(main_dir)?);
-    let cand_abs = if raw_path.is_absolute() {
-        fold_cur_dir_only(&std::path::absolute(raw_path)?)
-    } else {
-        fold_cur_dir_only(&main_abs.join(raw_path))
-    };
-
-    let norm_main = normalize_win_path(&main_abs);
-    let norm_target = normalize_win_path(&cand_abs);
-    if norm_main.len() <= 3 {
-        return Err(MaintError::ProtectedPath {
-            path: format!("refusing scoped removal under root main_dir: {norm_main}"),
-        });
-    }
-    let main_lower = norm_main.to_ascii_lowercase();
-    let target_lower = norm_target.to_ascii_lowercase();
-    check_inner_remove_guards(&main_lower, &target_lower, policy, raw)?;
-
-    let main_exists = match fs::symlink_metadata(&main_abs) {
-        Ok(main_meta) => {
-            if is_reparse_or_symlink(&main_meta) {
-                return Err(MaintError::ProtectedPath {
-                    path: format!(
-                        "reparse point/symlink main_dir refused: {}",
-                        main_abs.display()
-                    ),
-                });
-            }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
-
-    if !main_exists {
-        return Ok(cand_abs);
-    }
-
-    let rel_lower = &target_lower[main_lower.len() + 1..];
-    let mut walk = main_abs.clone();
-    let mut deepest_existing = main_abs.clone();
-    let mut missing_tail: Vec<&str> = Vec::new();
-    let mut hit_missing = false;
-    for seg in rel_lower.split('\\').filter(|s| !s.is_empty()) {
-        if hit_missing {
-            missing_tail.push(seg);
-            continue;
-        }
-        walk.push(seg);
-        match fs::symlink_metadata(&walk) {
-            Ok(meta) => {
-                if is_reparse_or_symlink(&meta) {
-                    return Err(MaintError::ProtectedPath {
-                        path: format!("reparse point/symlink refused: {}", walk.display()),
-                    });
-                }
-                deepest_existing = walk.clone();
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                hit_missing = true;
-                missing_tail.push(seg);
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    let canon_main = fs::canonicalize(&main_abs)?;
-    let canon_main_lower = normalize_win_path(&canon_main).to_ascii_lowercase();
-
-    if !hit_missing && fs::symlink_metadata(&cand_abs).is_ok() {
-        let canon_target = fs::canonicalize(&cand_abs)?;
-        let canon_target_lower = normalize_win_path(&canon_target).to_ascii_lowercase();
-        check_inner_remove_guards(&canon_main_lower, &canon_target_lower, policy, raw)?;
-        return Ok(canon_target);
-    }
-
-    let canon_anc = fs::canonicalize(&deepest_existing)?;
-    let canon_anc_lower = normalize_win_path(&canon_anc).to_ascii_lowercase();
-    let canon_main_prefix = format!("{canon_main_lower}\\");
-    if canon_anc_lower != canon_main_lower && !canon_anc_lower.starts_with(&canon_main_prefix) {
-        return Err(MaintError::ProtectedPath {
-            path: format!("canonical ancestor escapes main_dir: {raw}"),
-        });
-    }
-    let mut canon_virtual = canon_anc;
-    for seg in missing_tail {
-        canon_virtual.push(seg);
-    }
-    let canon_virtual_lower = normalize_win_path(&canon_virtual).to_ascii_lowercase();
-    check_inner_remove_guards(&canon_main_lower, &canon_virtual_lower, policy, raw)?;
-    Ok(canon_virtual)
-}
-
-fn is_forbidden_remove_name(name: &std::ffi::OsStr) -> bool {
-    let s = name.to_string_lossy();
-    let trimmed = s.trim_end_matches(['.', ' ']);
-    trimmed.len() != s.len() || trimmed.eq_ignore_ascii_case(".git")
-}
-
-fn remove_dir_no_reparse(dir: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
-    if is_reparse_or_symlink(&meta) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("reparse point/symlink refused: {}", dir.display()),
-        ));
-    }
-    let Some(dir_name) = dir.file_name() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("root directory refused: {}", dir.display()),
-        ));
-    };
-    if is_forbidden_remove_name(dir_name) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "protected or trailing-dot/space directory refused: {}",
-                dir.display()
-            ),
-        ));
-    }
-    for ent_res in fs::read_dir(dir)? {
-        let ent = ent_res?;
-        let child = ent.path();
-        let cmeta = fs::symlink_metadata(&child)?;
-        if is_reparse_or_symlink(&cmeta) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("reparse point/symlink refused: {}", child.display()),
-            ));
-        }
-        if is_forbidden_remove_name(&ent.file_name()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "protected or trailing-dot/space entry refused: {}",
-                    child.display()
-                ),
-            ));
-        }
-        if cmeta.is_dir() {
-            remove_dir_no_reparse(&child)?;
-        } else {
-            fs::remove_file(&child)?;
-        }
-    }
-    fs::remove_dir(dir)
-}
-
-fn execute_scoped_removals(
-    main_dir: &Path,
-    policy: &Policy,
-    remove_files: &[String],
-    remove_dirs: &[String],
-    executed: &mut Vec<String>,
-    errors: &mut Vec<String>,
-) {
-    for raw in remove_files {
-        let target = match validate_scoped_remove_path(main_dir, policy, raw) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(format!("RemoveFile {raw}: {e}"));
-                continue;
-            }
-        };
-        match fs::symlink_metadata(&target) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                executed.push(format!("RemoveFile:{}=absent", target.display()));
-            }
-            Err(e) => errors.push(format!("RemoveFile {}: {e}", target.display())),
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    errors.push(format!(
-                        "RemoveFile {}: target is not a regular file",
-                        target.display()
-                    ));
-                } else if let Err(e) = fs::remove_file(&target) {
-                    errors.push(format!("RemoveFile {}: {e}", target.display()));
-                } else {
-                    executed.push(format!("RemoveFile:{}=ok", target.display()));
-                }
-            }
-        }
-    }
-
-    for raw in remove_dirs {
-        let target = match validate_scoped_remove_path(main_dir, policy, raw) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(format!("RemoveDir {raw}: {e}"));
-                continue;
-            }
-        };
-        match fs::symlink_metadata(&target) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                executed.push(format!("RemoveDir:{}=absent", target.display()));
-            }
-            Err(e) => errors.push(format!("RemoveDir {}: {e}", target.display())),
-            Ok(meta) => {
-                if !meta.is_dir() {
-                    errors.push(format!(
-                        "RemoveDir {}: target is not a directory",
-                        target.display()
-                    ));
-                } else if let Err(e) = remove_dir_no_reparse(&target) {
-                    errors.push(format!("RemoveDir {}: {e}", target.display()));
-                } else {
-                    executed.push(format!("RemoveDir:{}=ok", target.display()));
-                }
-            }
-        }
-    }
-}
-
-fn git_output_indicates_clean(stdout: &str, stderr: &str) -> bool {
-    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    combined.contains("nothing to commit")
-        || combined.contains("nothing added to commit")
-        || combined.contains("no changes added to commit")
-        || combined.contains("working tree clean")
-}
-
-fn execute_git_commit(
-    gc: &GitCommitSpec,
-    main_dir: &Path,
-    policy: &Policy,
-) -> std::result::Result<Option<String>, String> {
-    let repo = PathBuf::from(expand_env_vars(&gc.repo_dir));
-    if !is_allowed_git_repo(&repo, main_dir, policy) {
-        return Err(format!(
-            "Rejected disallowed git repo outside code_roots: {}",
-            gc.repo_dir
-        ));
-    }
-    let repo_str = repo.display().to_string();
-    if !repo.join(".git").is_dir() || gc.message.trim().is_empty() {
-        return Ok(None);
-    }
-    if gc.add_all {
-        match Command::new("git.exe")
-            .args(["-C", &repo_str, "add", "-A"])
-            .env("LC_ALL", "C")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                return Err(format!(
-                    "GitAdd {repo_str}: {}",
-                    decode_win_cli_bytes(&o.stderr).trim()
-                ));
-            }
-            Err(e) => return Err(format!("GitAdd {repo_str}: {e}")),
-        }
-    }
-    if let Ok(st) = Command::new("git.exe")
-        .args(["-C", &repo_str, "status", "--porcelain"])
-        .env("LC_ALL", "C")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        if st.status.success() && decode_win_cli_bytes(&st.stdout).trim().is_empty() {
-            return Ok(Some(format!("GitCommit:{repo_str}=clean")));
-        }
-    }
-    let out = Command::new("git.exe")
-        .args(["-C", &repo_str, "commit", "-m", &gc.message])
-        .env("LC_ALL", "C")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => Ok(Some(format!("GitCommit:{repo_str}=ok"))),
-        Ok(o) => {
-            let stdout_s = decode_win_cli_bytes(&o.stdout);
-            let stderr_s = decode_win_cli_bytes(&o.stderr);
-            if git_output_indicates_clean(&stdout_s, &stderr_s) {
-                Ok(Some(format!("GitCommit:{repo_str}=clean")))
-            } else {
-                let detail = if stderr_s.trim().is_empty() {
-                    stdout_s.trim().to_owned()
-                } else {
-                    stderr_s.trim().to_owned()
-                };
-                Err(format!("GitCommit {repo_str}: {detail}"))
-            }
-        }
-        Err(e) => Err(format!("GitCommit {repo_str}: {e}")),
-    }
 }
 
 /// Execute allowlisted elevated plan (`maint.exe uac-worker --plan <json>`). Requires Administrator token.
@@ -737,17 +147,22 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     execute_uac_plan_inner(plan_path)
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
-    let raw = fs::read_to_string(plan_path)?;
-    let plan: UacPlan = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+    let plan: UacPlan = read_json_no_bom(plan_path)?;
     let main_dir = if plan.main_dir.trim().is_empty() {
         resolve_maint_home(None, std::env::current_exe().ok().as_deref()).main_dir
     } else {
         PathBuf::from(&plan.main_dir)
     };
     let mut policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
-    let mut out_dir = policy.resolved_output_dir();
+    let out_override = plan
+        .out_dir_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(expand_env_vars(s)));
+    let mut out_dir = out_override
+        .clone()
+        .unwrap_or_else(|| policy.resolved_output_dir());
     let op_id = if plan.op_id.trim().is_empty() {
         new_op_id("uac")
     } else {
@@ -766,48 +181,86 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     let mut by_cat: BTreeMap<String, f64> = BTreeMap::new();
     let mut items: Vec<GcLedgerItem> = Vec::new();
 
-    let mut rec_reclaim = |id: &str, cat: &str, path: &Path, mb: f64| {
-        if mb >= 0.05 {
-            tot_mb += mb;
-            *by_drive.entry(sys_key.clone()).or_insert(0.0) += mb;
-            *by_cat.entry(cat.to_owned()).or_insert(0.0) += mb;
-            items.push(GcLedgerItem {
-                id: id.to_owned(),
-                cat: cat.to_owned(),
-                drive: sys_key.clone(),
-                mb,
-                target: path.display().to_string(),
-            });
-        }
-    };
-
-    if plan.sys_temp {
-        let stp = Path::new(r"C:\Windows\Temp");
-        let mb = clean_tree_mb(&policy, stp);
-        rec_reclaim("A1-SYS", "System Temp", stp, mb);
-        executed.push(format!("SysTemp:{mb}MB"));
+    {
+        let mut reclaim = ReclaimAccumulator {
+            sys_key: &sys_key,
+            tot_mb: &mut tot_mb,
+            by_drive: &mut by_drive,
+            by_cat: &mut by_cat,
+            items: &mut items,
+        };
+        execute_elevated_cache_cleanup(&plan, &policy, &mut reclaim, &mut executed);
+        apply_task_and_msi_actions(&plan, &mut executed, &mut errors);
+        apply_system_tuning(&plan, &policy, &out_dir, &mut executed, &mut errors);
+        compact_plan_vhdx(&plan, &out_dir, &mut reclaim, &mut executed, &mut errors);
     }
 
-    if plan.win_update {
-        let wud = Path::new(r"C:\Windows\SoftwareDistribution\Download");
-        let mb = clean_tree_mb(&policy, wud);
-        rec_reclaim("A8-WUD", "Windows Update", wud, mb);
-        executed.push(format!("WinUpdate:{mb}MB"));
-    }
-
-    if plan.nvidia_cache {
-        let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let appdata = std::env::var("APPDATA").unwrap_or_default();
-        for p in [
-            Path::new(&localapp).join(r"NVIDIA\DXCache"),
-            Path::new(&appdata).join(r"NVIDIA\ComputeCache"),
-        ] {
-            let mb = clean_tree_mb(&policy, &p);
-            rec_reclaim("A2-NV", "NVIDIA Cache", &p, mb);
-            executed.push(format!("NvidiaCache:{mb}MB"));
+    if plan.proxy_hardening {
+        match apply_proxy_hardening() {
+            Ok(msgs) => executed.push(format!("ProxyHardening:{}", msgs.join(","))),
+            Err(e) => errors.push(format!("ProxyHardening failed: {e}")),
         }
     }
 
+    if plan.restart_daemons {
+        let sup_task_opt = policy
+            .network_profile
+            .enabled
+            .then_some(policy.network_profile.supervisor_task_name.as_str());
+        wait_stop_resident_daemons(
+            &main_dir.join("bin"),
+            &policy.daemon_schedule.user_daemon_task_name,
+            sup_task_opt,
+        );
+    }
+
+    sync_plan_files_and_reload(
+        &plan,
+        &main_dir,
+        out_override.as_deref(),
+        &mut policy,
+        &mut out_dir,
+        &mut executed,
+        &mut errors,
+    );
+
+    if !plan.remove_files.is_empty() || !plan.remove_dirs.is_empty() {
+        execute_scoped_removals(
+            &main_dir,
+            &policy,
+            &plan.remove_files,
+            &plan.remove_dirs,
+            &mut executed,
+            &mut errors,
+        );
+    }
+
+    apply_tasks_and_restart(&plan, &main_dir, &policy, &mut executed, &mut errors);
+    apply_manual_note_and_git(&plan, &main_dir, &policy, &mut executed, &mut errors);
+
+    record_uac_ledger_and_done(
+        plan_path,
+        &main_dir,
+        &out_dir,
+        &op_id,
+        &sys_drv,
+        dev_drv_opt.as_deref(),
+        c_before,
+        r_before,
+        tot_mb,
+        by_drive,
+        by_cat,
+        items,
+        executed,
+        errors,
+    )
+}
+
+fn apply_task_and_msi_actions(
+    plan: &UacPlan,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     for tn in &plan.disable_tasks {
         if is_safe_task_name(tn) {
             let ok = set_scheduled_task_enabled(tn.trim(), false).is_ok();
@@ -816,7 +269,6 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             errors.push(format!("Rejected unsafe task name: {tn}"));
         }
     }
-
     for tn in &plan.remove_tasks {
         if is_safe_task_name(tn) {
             let ok = delete_scheduled_task(tn.trim()).is_ok();
@@ -825,7 +277,6 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             errors.push(format!("Rejected unsafe task name: {tn}"));
         }
     }
-
     for code in &plan.uninstall_msi_codes {
         if is_valid_msi_guid(code) {
             let ok = Command::new("msiexec.exe")
@@ -838,7 +289,6 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             errors.push(format!("Invalid MSI GUID: {code}"));
         }
     }
-
     if !plan.prune_dead_hklm.is_empty() {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         for sub in &plan.prune_dead_hklm {
@@ -856,7 +306,6 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             }
         }
     }
-
     if plan.vss_check {
         let ok = Command::new("vssadmin.exe")
             .args(["list", "shadowstorage"])
@@ -869,15 +318,18 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             errors.push("VssCheck failed".to_owned());
         }
     }
+}
 
+fn apply_system_tuning(
+    plan: &UacPlan,
+    policy: &Policy,
+    out_dir: &Path,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     let snap_path = out_dir.join(r"reports\elevated-system-snapshot.json");
-    let mut snap_obj = fs::read_to_string(&snap_path)
-        .ok()
-        .and_then(|raw| {
-            serde_json::from_str::<serde_json::Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-                .ok()
-        })
-        .unwrap_or_else(|| json!({ "schema": 1 }));
+    let mut snap_obj =
+        read_json_no_bom::<Value>(&snap_path).unwrap_or_else(|_| json!({ "schema": 1 }));
     let mut snap_touched = false;
 
     if plan.optimize_dev_drive_defender || !plan.extra_exclusions.is_empty() {
@@ -922,10 +374,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
                 "ts".to_owned(),
                 json!(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
             );
-            m.insert(
-                "devDrives".to_owned(),
-                serde_json::Value::Object(dev_drives),
-            );
+            m.insert("devDrives".to_owned(), Value::Object(dev_drives));
             m.insert(
                 "defender".to_owned(),
                 json!({
@@ -943,7 +392,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
 
     if plan.tune_memory_agent || plan.system_hygiene {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        let mut mm_reg_val = serde_json::Value::Null;
+        let mut mm_reg_val = Value::Null;
         match hklm.open_subkey_with_flags(
             r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
             KEY_READ | KEY_WRITE,
@@ -1004,12 +453,22 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         }
         executed.push("TuneMemoryAgent+SystemHygiene:ok".to_owned());
     }
-    if snap_touched {
-        let mut s = serde_json::to_string_pretty(&snap_obj)?;
-        s.push('\n');
-        let _ = write_atomic_utf8(&snap_path, &s);
-    }
 
+    if snap_touched {
+        if let Ok(mut s) = serde_json::to_string_pretty(&snap_obj) {
+            s.push('\n');
+            let _ = write_atomic_utf8(&snap_path, &s);
+        }
+    }
+}
+
+fn compact_plan_vhdx(
+    plan: &UacPlan,
+    out_dir: &Path,
+    reclaim: &mut ReclaimAccumulator<'_>,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     for raw_v in &plan.vhdx_paths {
         let vp = PathBuf::from(expand_env_vars(raw_v));
         if vp.is_file()
@@ -1054,30 +513,21 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             }
             let after_b = get_physical_file_size(&vp).unwrap_or(before_b);
             let mb = round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 2);
-            rec_reclaim("M2-VHDX", "WSL VHDX Compact", &vp, mb);
+            reclaim.record("M2-VHDX", "WSL VHDX Compact", &vp, mb);
             executed.push(format!("VhdxCompact:{mb}MB"));
         }
     }
+}
 
-    if plan.proxy_hardening {
-        match apply_proxy_hardening() {
-            Ok(msgs) => executed.push(format!("ProxyHardening:{}", msgs.join(","))),
-            Err(e) => errors.push(format!("ProxyHardening failed: {e}")),
-        }
-    }
-
-    if plan.restart_daemons {
-        let sup_task_opt = policy
-            .network_profile
-            .enabled
-            .then_some(policy.network_profile.supervisor_task_name.as_str());
-        wait_stop_resident_daemons(
-            &main_dir.join("bin"),
-            &policy.daemon_schedule.user_daemon_task_name,
-            sup_task_opt,
-        );
-    }
-
+fn sync_plan_files_and_reload(
+    plan: &UacPlan,
+    main_dir: &Path,
+    out_override: Option<&Path>,
+    policy: &mut Policy,
+    out_dir: &mut PathBuf,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     for sp in &plan.sync_pairs {
         let src = PathBuf::from(expand_env_vars(&sp.src));
         let dst = PathBuf::from(expand_env_vars(&sp.dst));
@@ -1090,29 +540,27 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             )),
         }
     }
-
     if !plan.sync_pairs.is_empty() {
-        if let Ok(reloaded) = Policy::load_from_main_dir(&main_dir) {
-            policy = reloaded;
-            out_dir = policy.resolved_output_dir();
+        if let Ok(reloaded) = Policy::load_from_main_dir(main_dir) {
+            *policy = reloaded;
+            *out_dir = out_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| policy.resolved_output_dir());
         }
     }
+}
 
-    if !plan.remove_files.is_empty() || !plan.remove_dirs.is_empty() {
-        execute_scoped_removals(
-            &main_dir,
-            &policy,
-            &plan.remove_files,
-            &plan.remove_dirs,
-            &mut executed,
-            &mut errors,
-        );
-    }
-
+fn apply_tasks_and_restart(
+    plan: &UacPlan,
+    main_dir: &Path,
+    policy: &Policy,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     if plan.install_tasks {
         match crate::ops_tasks::run_tasks_install(
-            &main_dir,
-            &policy,
+            main_dir,
+            policy,
             plan.install_elevated_tasks,
             false,
         ) {
@@ -1130,19 +578,26 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             Err(e) => errors.push(format!("InstallTasks failed: {e}")),
         }
     }
-
     if plan.restart_daemons {
         let sup_task_opt = policy
             .network_profile
             .enabled
             .then_some(policy.network_profile.supervisor_task_name.as_str());
         ensure_start_resident_daemons(
-            &mut executed,
+            executed,
             &policy.daemon_schedule.user_daemon_task_name,
             sup_task_opt,
         );
     }
+}
 
+fn apply_manual_note_and_git(
+    plan: &UacPlan,
+    main_dir: &Path,
+    policy: &Policy,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
     if let Some(ref note) = plan.manual_log_note {
         let man = PathBuf::from(expand_env_vars(&policy.manual_path));
         if man.is_file() && !note.trim().is_empty() {
@@ -1159,21 +614,38 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             }
         }
     }
-
     for gc in &plan.git_commits {
-        match execute_git_commit(gc, &main_dir, &policy) {
+        match execute_git_commit(gc, main_dir, policy) {
             Ok(Some(msg)) => executed.push(msg),
             Ok(None) => {}
             Err(err) => errors.push(err),
         }
     }
+}
 
-    let c_after = query_drive_free_gb(&sys_drv);
-    let r_after = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
+#[allow(clippy::too_many_arguments)]
+fn record_uac_ledger_and_done(
+    plan_path: &Path,
+    main_dir: &Path,
+    out_dir: &Path,
+    op_id: &str,
+    sys_drv: &str,
+    dev_drv_opt: Option<&str>,
+    c_before: Option<f64>,
+    r_before: Option<f64>,
+    tot_mb: f64,
+    by_drive: BTreeMap<String, f64>,
+    by_cat: BTreeMap<String, f64>,
+    items: Vec<GcLedgerItem>,
+    executed: Vec<String>,
+    errors: Vec<String>,
+) -> Result<UacDoneReport> {
+    let c_after = query_drive_free_gb(sys_drv);
+    let r_after = dev_drv_opt.and_then(query_drive_free_gb);
     if tot_mb >= 0.1 {
         let _ = write_maint_gc_event(
-            &out_dir,
-            &main_dir,
+            out_dir,
+            main_dir,
             GcLedgerEvent {
                 schema: 1,
                 event_id: format!("uac|{op_id}"),
@@ -1181,7 +653,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
                 day: Utc::now().format("%Y-%m-%d").to_string(),
                 source: "uac".to_owned(),
                 mode: "ELEVATED".to_owned(),
-                op_id: op_id.clone(),
+                op_id: op_id.to_owned(),
                 log_ref: r"logs\maintenance.jsonl".to_owned(),
                 realm: "DISK".to_owned(),
                 disk_reclaimed_mb: round_n(tot_mb, 2),
@@ -1195,7 +667,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
                 ..Default::default()
             },
         );
-        let _ = build_maint_gc_trend_report(&out_dir, &main_dir, false);
+        let _ = build_maint_gc_trend_report(out_dir, main_dir, false);
     }
 
     let summary_msg = format!(
@@ -1206,8 +678,8 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         round_n(tot_mb, 1)
     );
     let _ = write_maint_event(MaintEvent {
-        out_dir: Some(&out_dir),
-        main_dir: &main_dir,
+        out_dir: Some(out_dir),
+        main_dir,
         component: "uac-worker",
         event: "uac_done",
         message: &summary_msg,
@@ -1216,13 +688,13 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         } else {
             LogLevel::Warn
         },
-        op_id: &op_id,
+        op_id,
         data: None,
     });
 
     let done = UacDoneReport {
         ok: errors.is_empty(),
-        op_id,
+        op_id: op_id.to_owned(),
         executed,
         errors,
         reclaimed_mb: round_n(tot_mb, 2),
@@ -1257,6 +729,8 @@ pub fn launch_uac_batch(plan_path: &Path, timeout_sec: u32) -> Result<UacDoneRep
 
 #[cfg(test)]
 mod tests {
+    use super::fs_ops::{remove_dir_no_reparse, validate_scoped_remove_path};
+    use super::git_ops::is_allowed_git_repo;
     use super::*;
 
     #[test]
@@ -1273,19 +747,16 @@ mod tests {
             code_roots: vec![r"R:\CODE".to_owned()],
             ..Default::default()
         };
+        let home = Path::new(r"Z:\MaintHome");
         assert!(is_allowed_git_repo(
             Path::new(r"R:\CODE\pc-maintenance-rs"),
-            Path::new(r"C:\Maintenance"),
+            home,
             &policy
         ));
-        assert!(is_allowed_git_repo(
-            Path::new(r"C:\Maintenance"),
-            Path::new(r"C:\Maintenance"),
-            &policy
-        ));
+        assert!(is_allowed_git_repo(home, home, &policy));
         assert!(!is_allowed_git_repo(
             Path::new(r"C:\Windows\System32"),
-            Path::new(r"C:\Maintenance"),
+            home,
             &policy
         ));
     }
@@ -1381,7 +852,6 @@ mod tests {
             .output();
         let junction_created = mk.is_ok_and(|o| o.status.success());
 
-        // main_dir itself is inside protected_prefixes (matching production Policy)
         let policy = Policy {
             protected_prefixes: vec![
                 main_dir.display().to_string(),
@@ -1418,7 +888,7 @@ mod tests {
             &[
                 r"bin\maint.old-sync".to_owned(),
                 "absent.txt".to_owned(),
-                "tests".to_owned(), // type mismatch: dir given to removeFiles
+                "tests".to_owned(),
                 r"..\outside_secret\keep.txt".to_owned(),
                 r"\Windows\System32\drivers\etc\hosts".to_owned(),
                 r"C:\Windows\System32\cmd.exe".to_owned(),
@@ -1467,8 +937,6 @@ mod tests {
             assert!(errors.iter().any(|s| s.contains("reparse point")));
         }
 
-        // Also confirm remove_dir_no_reparse independently rejects trailing-dot/space aliases
-        // even if called directly without validate_scoped_remove_path.
         assert!(remove_dir_no_reparse(&main_dir.join(".git.")).is_err());
         assert!(remove_dir_no_reparse(&main_dir.join("config.")).is_err());
         assert!(git_dir.join("HEAD").is_file());
@@ -1478,7 +946,7 @@ mod tests {
     #[test]
     fn git_commit_spec_serializes_add_all_camel_case_and_accepts_both_aliases() {
         let spec = GitCommitSpec {
-            repo_dir: r"C:\Maintenance".to_owned(),
+            repo_dir: r"Z:\MaintHome".to_owned(),
             message: "sync".to_owned(),
             add_all: true,
         };
@@ -1491,7 +959,7 @@ mod tests {
             assert!(de_camel.is_ok_and(|g| g.add_all));
         }
         let de_snake = serde_json::from_str::<GitCommitSpec>(
-            r#"{"repoDir":"C:\\Maintenance","message":"sync","add_all":true}"#,
+            r#"{"repoDir":"Z:\\MaintHome","message":"sync","add_all":true}"#,
         );
         assert!(de_snake.is_ok_and(|g| g.add_all));
     }
@@ -1544,7 +1012,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Dirty repo with add_all: true -> =ok
         let r1 = execute_git_commit(
             &GitCommitSpec {
                 repo_dir: repo.display().to_string(),
@@ -1557,7 +1024,6 @@ mod tests {
         assert!(r1.is_ok(), "initial commit failed: {r1:?}");
         assert!(r1.ok().flatten().is_some_and(|s| s.ends_with("=ok")));
 
-        // 2. Clean repo with add_all: true -> =clean
         let r2 = execute_git_commit(
             &GitCommitSpec {
                 repo_dir: repo.display().to_string(),
@@ -1569,7 +1035,6 @@ mod tests {
         );
         assert!(r2.ok().flatten().is_some_and(|s| s.ends_with("=clean")));
 
-        // 3. Unstaged modification with add_all: false -> =clean (no changes added to commit)
         assert!(fs::write(repo.join("README.md"), "modified-unstaged\n").is_ok());
         let r3 = execute_git_commit(
             &GitCommitSpec {
@@ -1583,7 +1048,6 @@ mod tests {
         assert!(r3.is_ok(), "unstaged commit returned err: {r3:?}");
         assert!(r3.ok().flatten().is_some_and(|s| s.ends_with("=clean")));
 
-        // 4. Disallowed repo outside code_roots -> Err
         let r4 = execute_git_commit(
             &GitCommitSpec {
                 repo_dir: r"C:\Windows\System32".to_owned(),

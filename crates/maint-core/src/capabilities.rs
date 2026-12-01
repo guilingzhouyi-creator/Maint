@@ -176,20 +176,26 @@ pub fn init_maint_home(
 ) -> Result<InitReport> {
     let cfg_dir = main_dir.join("config");
     fs::create_dir_all(&cfg_dir)?;
+    let home_ref = if registry.maint_home.trim().is_empty() {
+        main_dir
+    } else {
+        Path::new(&registry.maint_home)
+    };
 
     let mut written = Vec::new();
     let mut skipped = Vec::new();
 
+    // Keep core policy.json machine-agnostic; host-specific Dev Drive roots go into policy.local.json.
     let mut policy = Policy {
         version: "2.0".to_owned(),
         output_dir: registry.out_dir.clone(),
         system_drive: registry.system_drive.clone(),
-        dev_drive_root: registry.dev_drive_root.clone().unwrap_or_default(),
+        dev_drive_root: String::new(),
         elevation_registry_path: r"config\elevation-registry.json".to_owned(),
         logging_policy_path: r"config\logging-policy.json".to_owned(),
         governance_matrix_path: r"config\governance-matrix.json".to_owned(),
         protected_prefixes: vec![
-            main_dir.display().to_string(),
+            home_ref.display().to_string(),
             r"%USERPROFILE%\Documents".to_owned(),
             r"%USERPROFILE%\Downloads".to_owned(),
         ],
@@ -251,7 +257,7 @@ pub fn init_maint_home(
                 "{}\n",
                 serde_json::to_string_pretty(&ElevationRegistry::default_for_capabilities(
                     registry.proxy_stack.configured,
-                    main_dir,
+                    home_ref,
                 ))?
             ),
         ),
@@ -271,6 +277,25 @@ pub fn init_maint_home(
         } else {
             write_atomic_utf8(&p, &body)?;
             written.push(p.display().to_string());
+        }
+    }
+
+    if let Some(ref dev_root) = registry.dev_drive_root {
+        let trimmed = dev_root.trim();
+        if !trimmed.is_empty() {
+            let local_p = cfg_dir.join("policy.local.json");
+            if !local_p.exists() || force {
+                let local_body = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dev_drive_root": trimmed,
+                    }))?
+                );
+                write_atomic_utf8(&local_p, &local_body)?;
+                written.push(local_p.display().to_string());
+            } else {
+                skipped.push(local_p.display().to_string());
+            }
         }
     }
 

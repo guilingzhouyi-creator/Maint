@@ -1,9 +1,32 @@
 use crate::error::{MaintError, Result};
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+
+/// Strip optional UTF-8 BOM (`U+FEFF`) cleanly from text loaded across Windows tools/PowerShell.
+#[inline]
+#[must_use]
+pub fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{FEFF}').unwrap_or(s)
+}
+
+/// Read UTF-8 file text while stripping an optional leading BOM.
+pub fn read_utf8_no_bom(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(strip_utf8_bom(&raw).to_owned())
+}
+
+/// Read and deserialize a JSON file while stripping an optional leading UTF-8 BOM.
+pub fn read_json_no_bom<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let text = read_utf8_no_bom(path)?;
+    Ok(serde_json::from_str(&text)?)
+}
 
 /// Derive PowerShell-compatible `Local\PCMaint_<hash16>` mutex name for file keys (`Save-MaintRuntimeTrendEntry`).
 #[must_use]

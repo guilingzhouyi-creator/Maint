@@ -3,6 +3,7 @@ use maint_core::config::{or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, WinProcessInfo};
+use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -231,4 +232,48 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
         "startupOffenders": startup_offenders,
         "bootSamplesCount": 1u64,
     })
+}
+
+/// Outcome of probing a configured inference health endpoint.
+pub enum InferenceProbeError {
+    /// Loopback port not listening or transport timed out / refused.
+    Unreachable,
+    /// Endpoint returned a non-2xx HTTP status code.
+    HttpStatus(u32),
+    /// Endpoint responded 2xx but payload was not valid JSON.
+    InvalidJson,
+}
+
+/// Normalize configured inference endpoint URL (strip trailing `/` and `/health`), returning `None` when unconfigured.
+#[must_use]
+pub fn resolve_inference_base_url(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = if lower.ends_with("/health") {
+        &trimmed[..trimmed.len() - 7]
+    } else {
+        trimmed
+    };
+    let clean = base.trim_end_matches('/');
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+/// Probe `<base_url>/health` after fast loopback port pre-check to avoid Windows ~2s TCP SYN stall on closed localhost ports.
+pub fn probe_inference_health(
+    base_url: &str,
+    timeout_ms: i32,
+) -> std::result::Result<Value, InferenceProbeError> {
+    let health_url = format!("{base_url}/health");
+    if !is_loopback_http_reachable(&health_url) {
+        return Err(InferenceProbeError::Unreachable);
+    }
+    let resp = winhttp_request("GET", &health_url, None, None, timeout_ms)
+        .map_err(|_| InferenceProbeError::Unreachable)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(InferenceProbeError::HttpStatus(resp.status));
+    }
+    serde_json::from_slice::<Value>(&resp.body).map_err(|_| InferenceProbeError::InvalidJson)
 }

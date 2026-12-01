@@ -237,7 +237,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .count();
 
         let boot_win_max = policy.daemon_schedule.boot_spike_window_min as f64;
-        if !opts.dry_run && boot_win_max > 0.0 && up_min <= boot_win_max {
+        if !opts.dry_run && in_boot_spike_window(boot_win_max, up_min) {
             let hib = query_hiberboot_enabled().unwrap_or(0);
             let sysm = query_sysmain_state();
             let boot_payload =
@@ -590,4 +590,25 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             cpu_util_pct: delta.cpu_util_pct,
         })
     })
+}
+
+/// Return `true` when OS uptime is within the configured boot spike capture window (`0..=boot_spike_window_min`).
+#[must_use]
+pub fn in_boot_spike_window(boot_spike_window_min: f64, uptime_min: f64) -> bool {
+    boot_spike_window_min > 0.0 && uptime_min >= 0.0 && uptime_min <= boot_spike_window_min
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_boot_spike_window;
+
+    #[test]
+    fn boot_spike_window_respects_lower_upper_and_disabled_bounds() {
+        assert!(in_boot_spike_window(15.0, 0.0));
+        assert!(in_boot_spike_window(15.0, 14.99));
+        assert!(in_boot_spike_window(15.0, 15.0));
+        assert!(!in_boot_spike_window(15.0, 15.01));
+        assert!(!in_boot_spike_window(0.0, 5.0));
+        assert!(!in_boot_spike_window(15.0, -0.1));
+    }
 }

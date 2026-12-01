@@ -13,6 +13,51 @@ pub fn is_loopback_ip(ip: &str) -> bool {
     ip == "127.0.0.1" || ip == "::1" || ip.starts_with("127.")
 }
 
+/// Extract port from a local loopback HTTP(S) URL (`127.0.0.1`, `localhost`, `[::1]`). Returns `None` for non-loopback hosts.
+#[must_use]
+pub fn parse_loopback_http_port(url: &str) -> Option<u16> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if let Some(after_v6) = host_port.strip_prefix("[::1]:") {
+        return after_v6.parse::<u16>().ok().filter(|&p| p > 0);
+    }
+    if host_port.eq_ignore_ascii_case("[::1]") {
+        return Some(if trimmed.starts_with("https://") {
+            443
+        } else {
+            80
+        });
+    }
+    let (host, port_str) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host.starts_with("127."))
+    {
+        return None;
+    }
+    match port_str {
+        Some(ps) => ps.parse::<u16>().ok().filter(|&p| p > 0),
+        None => Some(if trimmed.starts_with("https://") {
+            443
+        } else {
+            80
+        }),
+    }
+}
+
+/// Fast `<0.5ms` kernel TCP listener pre-check for loopback HTTP URLs to avoid ~2s Windows TCP SYN timeouts when idle.
+#[must_use]
+pub fn is_loopback_http_reachable(url: &str) -> bool {
+    match parse_loopback_http_port(url) {
+        Some(port) => query_listening_port_set().contains(&port),
+        None => true,
+    }
+}
+
 /// Shared matcher identifying Clash GUI/core binaries across daemons.
 #[inline]
 #[must_use]

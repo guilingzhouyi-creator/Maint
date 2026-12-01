@@ -1,5 +1,6 @@
 pub mod docs;
 pub mod evaluator;
+mod hw_probe;
 pub mod net_sec;
 pub mod report;
 pub mod rules;

@@ -14,6 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyProdOpts {
     pub main_dir: PathBuf,
+    pub out_dir_override: Option<PathBuf>,
     pub expect_daemons: bool,
     pub expect_network_proxy: bool,
     pub allow_legacy_shims: bool,
@@ -305,9 +306,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         r"bin\maint-build-manifest.json",
     ] {
         let fp = home.join(rel);
-        let parsed = fs::read_to_string(&fp).ok().and_then(|raw| {
-            serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)).ok()
-        });
+        let parsed = maint_core::sync::read_json_no_bom::<Value>(&fp).ok();
         check(
             parsed.is_some(),
             format!("Missing or invalid JSON: {}", fp.display()),
@@ -321,16 +320,13 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
             format!("{core_rel} must stay machine-agnostic (no R:\\, C:\\CODE, or dev-memory)"),
         );
     }
-    if let Ok(man_raw) = fs::read_to_string(bin_dir.join("maint-build-manifest.json")) {
-        if let Ok(mv) =
-            serde_json::from_str::<Value>(man_raw.strip_prefix('\u{FEFF}').unwrap_or(&man_raw))
-        {
-            check(
-                mv.get("sourceWorkspace").is_none()
-                    || mv.get("sourceWorkspace") == Some(&Value::Null),
-                "maint-build-manifest.json must omit dev sourceWorkspace".to_owned(),
-            );
-        }
+    if let Ok(mv) =
+        maint_core::sync::read_json_no_bom::<Value>(&bin_dir.join("maint-build-manifest.json"))
+    {
+        check(
+            mv.get("sourceWorkspace").is_none() || mv.get("sourceWorkspace") == Some(&Value::Null),
+            "maint-build-manifest.json must omit dev sourceWorkspace".to_owned(),
+        );
     }
 
     // 4. Read-only protocol, schema, network, and doc contracts
@@ -551,19 +547,38 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         .is_ok_and(|(c, txt)| *c == 0 && txt.lines().filter(|l| !l.trim().is_empty()).count() == 2);
     check(mcp_ok, "maint mcp-serve failed".to_owned());
 
-    let logs = run_cmd_capture(
-        &maint_exe,
-        &[
-            "--home",
-            &home_str,
-            "report",
-            "logs",
-            "--hours",
-            "24",
-            "--no-external",
-            "--agent-summary",
-        ],
-    );
+    let logs = if let Some(ref ov) = opts.out_dir_override {
+        let ov_str = ov.display().to_string();
+        run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "--out-dir",
+                &ov_str,
+                "report",
+                "logs",
+                "--hours",
+                "24",
+                "--no-external",
+                "--agent-summary",
+            ],
+        )
+    } else {
+        run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "report",
+                "logs",
+                "--hours",
+                "24",
+                "--no-external",
+                "--agent-summary",
+            ],
+        )
+    };
     let mut logs_bytes = 0usize;
     let logs_ok = logs.as_ref().is_ok_and(|(c, txt)| {
         let t = txt.trim();
@@ -606,6 +621,7 @@ mod tests {
 
         let rep = run_verify_prod(&VerifyProdOpts {
             main_dir: home.to_path_buf(),
+            out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
             allow_legacy_shims: false,

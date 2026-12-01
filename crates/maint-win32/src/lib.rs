@@ -33,18 +33,19 @@ pub use memory_pdh::{
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
-    flush_dns_resolver_cache, is_clash_gui_proc, notify_wininet_proxy_changed,
-    probe_dns_udp_server, query_active_adapters, query_best_ipv4_interface_index,
-    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
-    query_udp_v4_table, set_interface_dns_servers, set_service_demand_start, start_service_by_name,
-    tcp_connect_probe, test_doh_template_endpoint, test_socks5_upstream, winhttp_request,
-    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary,
-    UdpEndpointRow, WinServiceState,
+    flush_dns_resolver_cache, is_clash_gui_proc, is_loopback_http_reachable,
+    notify_wininet_proxy_changed, parse_loopback_http_port, probe_dns_udp_server,
+    query_active_adapters, query_best_ipv4_interface_index, query_default_routes,
+    query_listening_port_set, query_service_state, query_tcp_table, query_udp_v4_table,
+    set_interface_dns_servers, set_service_demand_start, start_service_by_name, tcp_connect_probe,
+    test_doh_template_endpoint, test_socks5_upstream, winhttp_request, DefaultRouteRow,
+    HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary, UdpEndpointRow,
+    WinServiceState,
 };
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
-    decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, write_maint_event,
-    Win32PrivilegePort,
+    decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, run_command_bounded,
+    write_maint_event, Win32PrivilegePort,
 };
 pub use pe_audit::{inspect_pe_bytes, verify_stripped_pe32_plus, PeAuditInfo};
 pub use reg_helpers::{
@@ -75,6 +76,27 @@ pub use wof::{
 mod tests {
     use super::*;
     use maint_core::config::RuntimeMonCfg;
+
+    #[test]
+    fn loopback_http_port_parser_distinguishes_local_and_remote_urls() {
+        assert_eq!(
+            parse_loopback_http_port("http://127.0.0.1:3435/health"),
+            Some(3435)
+        );
+        assert_eq!(
+            parse_loopback_http_port("http://localhost:8080"),
+            Some(8080)
+        );
+        assert_eq!(
+            parse_loopback_http_port("https://[::1]:8443/v1"),
+            Some(8443)
+        );
+        assert_eq!(
+            parse_loopback_http_port("https://api.example.com:443"),
+            None
+        );
+        assert!(is_loopback_http_reachable("https://api.example.com/health"));
+    }
 
     #[test]
     fn memory_and_cpu_win32_queries_return_valid_live_host_values() {

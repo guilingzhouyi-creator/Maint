@@ -35,14 +35,29 @@ pub use redaction::{
 };
 pub use store::RollingStore;
 pub use sync::{
-    named_mutex_key, path_mutex_name, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in,
-    write_atomic_utf8,
+    named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom, strip_utf8_bom,
+    sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn bom_helpers_strip_leading_bom_and_parse_json() {
+        assert_eq!(strip_utf8_bom("\u{FEFF}{\"ok\":true}"), "{\"ok\":true}");
+        assert_eq!(strip_utf8_bom("plain"), "plain");
+        if let Ok(td) = tempfile::tempdir() {
+            let jp = td.path().join("bom.json");
+            assert!(std::fs::write(&jp, "\u{FEFF}{\"k\":42}\n").is_ok());
+            let v: Result<serde_json::Value> = read_json_no_bom(&jp);
+            assert_eq!(
+                v.ok().and_then(|x| x.get("k").and_then(|k| k.as_i64())),
+                Some(42)
+            );
+        }
+    }
 
     #[test]
     fn redaction_strips_credentials_and_tokens() {

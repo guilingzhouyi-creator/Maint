@@ -1,4 +1,5 @@
 use crate::charts::{parse_utc_flex, val_f64};
+use crate::shared::{probe_inference_health, resolve_inference_base_url, InferenceProbeError};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, Policy};
 use maint_win32::filesystem_ntfs::{is_file_locked, remove_tree_safe};
@@ -154,10 +155,8 @@ pub(super) fn govern_inference_daemon(
     dry_run: bool,
 ) -> (String, f64, f64) {
     let ig = &policy.inference_governance;
-    let endpoint = if ig.endpoint.trim().is_empty() {
-        "http://127.0.0.1:3435"
-    } else {
-        ig.endpoint.trim_end_matches('/')
+    let Some(endpoint) = resolve_inference_base_url(&ig.endpoint) else {
+        return ("standby".to_owned(), 0.0, 0.0);
     };
     let pid_path = if !ig.pid_file.trim().is_empty() {
         Some(PathBuf::from(expand_env_vars(&ig.pid_file)))
@@ -165,27 +164,29 @@ pub(super) fn govern_inference_daemon(
         None
     };
 
-    let health_url = format!("{endpoint}/health");
-    let Ok(resp) = winhttp_request("GET", &health_url, None, None, 1200) else {
-        // Stale PID cleanup if /health unreachable and PID absent from live processes
-        if let Some(ref pf) = pid_path {
-            if pf.is_file() {
-                let alive_pid = fs::read_to_string(pf)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .is_some_and(|pid| procs.iter().any(|p| p.pid == pid));
-                if !alive_pid && !dry_run {
-                    let _ = fs::remove_file(pf);
+    let hv = match probe_inference_health(&endpoint, 1200) {
+        Ok(v) => v,
+        Err(InferenceProbeError::Unreachable) => {
+            // Stale PID cleanup if /health unreachable and PID absent from live processes
+            if let Some(ref pf) = pid_path {
+                if pf.is_file() {
+                    let alive_pid = fs::read_to_string(pf)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .is_some_and(|pid| procs.iter().any(|p| p.pid == pid));
+                    if !alive_pid && !dry_run {
+                        let _ = fs::remove_file(pf);
+                    }
                 }
             }
+            return ("standby".to_owned(), 0.0, 0.0);
         }
-        return ("standby".to_owned(), 0.0, 0.0);
-    };
-    if !(200..300).contains(&resp.status) {
-        return ("unhealthy_http".to_owned(), 0.0, 0.0);
-    }
-    let Ok(hv) = serde_json::from_slice::<Value>(&resp.body) else {
-        return ("invalid_health_json".to_owned(), 0.0, 0.0);
+        Err(InferenceProbeError::HttpStatus(_)) => {
+            return ("unhealthy_http".to_owned(), 0.0, 0.0);
+        }
+        Err(InferenceProbeError::InvalidJson) => {
+            return ("invalid_health_json".to_owned(), 0.0, 0.0);
+        }
     };
 
     let active_req = hv

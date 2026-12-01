@@ -12,7 +12,7 @@ use maint_core::sync::write_atomic_utf8;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_fast, is_file_locked, query_drive_free_gb, remove_tree_safe,
 };
-use maint_win32::os_env::write_maint_event;
+use maint_win32::os_env::{run_command_bounded, write_maint_event};
 use maint_win32::snapshot_process_names;
 use regex::Regex;
 use serde::Serialize;
@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration as StdDuration;
 
 /// Decode a local VS Code `file:///` URI (`file:///c%3A/...`) into a Windows `PathBuf`, ignoring remote/virtual URIs.
 #[must_use]
@@ -365,22 +365,12 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
         ctx.remove_safe("A4", &pip_dir, true);
         ctx.remove_safe("A4", Path::new(&uv_cache), true);
     } else {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("npm")
-            .args(["cache", "verify"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let cmd_timeout = StdDuration::from_secs(25);
+        let _ = run_command_bounded("npm", &["cache", "verify"], cmd_timeout);
         ctx.remove_safe("A4", &Path::new(&npm_cache).join("_npx"), true);
-        let _ = Command::new("uv")
-            .args(["cache", "prune"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let _ = run_command_bounded("uv", &["cache", "prune"], cmd_timeout);
         if !ctx.is_cargo {
-            let _ = Command::new("cargo-cache")
-                .arg("-a")
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            let _ = run_command_bounded("cargo-cache", &["-a"], cmd_timeout);
         }
     }
     ctx.remove_safe("A4", &Path::new(ctx.home).join(r"scoop\cache"), true);
@@ -440,11 +430,7 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
 fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
     ctx.remove_safe("A13", &Path::new(ctx.home).join(r".rustup\tmp"), true);
     if !ctx.dry_run {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("pnpm")
-            .args(["store", "prune"])
-            .creation_flags(0x0800_0000)
-            .output();
+        let _ = run_command_bounded("pnpm", &["store", "prune"], StdDuration::from_secs(25));
     }
 }
 

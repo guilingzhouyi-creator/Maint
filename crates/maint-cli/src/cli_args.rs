@@ -260,8 +260,8 @@ pub(crate) enum Cmd {
     Deploy {
         #[arg(long)]
         source_bin_dir: Option<PathBuf>,
-        #[arg(long, default_value = r"C:\Maintenance")]
-        target: PathBuf,
+        #[arg(long)]
+        target: Option<PathBuf>,
         #[arg(long)]
         site_overlay_dir: Option<PathBuf>,
         #[arg(long)]

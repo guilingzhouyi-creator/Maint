@@ -2,7 +2,43 @@ use crate::sync::Win32LockPort;
 use maint_core::error::Result;
 use maint_core::logging::{write_maint_event_with, MaintEvent};
 use maint_core::pal::PrivilegePort;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Spawn a non-windowed external command with bounded wall-clock timeout (kills runaway/stalled child processes).
+#[must_use]
+pub fn run_command_bounded(exe: &str, args: &[&str], timeout: Duration) -> Option<bool> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st.success()),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(false);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return Some(false);
+            }
+        }
+    }
+}
 use windows_sys::Win32::Globalization::{
     GetACP, GetOEMCP, MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,
 };
