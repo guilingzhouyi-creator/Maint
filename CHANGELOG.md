@@ -5,6 +5,20 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-01
+
+### Added
+- **core,cli,docs**: Stage 12 traceable release dossiers, commit-body changelog synthesis, and production deployment ledger (`516a5c5`)
+  - Extract non-trailer bullet details from commit bodies in maint_core::changelog
+  - Add maint_core::release_report with ReleaseDossier, git diff numstat aggregation, cargo test count parsing, and DeploymentLedgerEntry
+  - Wire objective gate/artifact/bench capture into maint release (docs/releases/vX.Y.Z.md & dist/RELEASE-REPORT-vX.Y.Z.md)
+  - Extend maint deploy and verify-prod to atomically maintain releases/deployments.jsonl, releases/README.md, and SHA-256 parity
+  - Add maint changelog report, maint releases list|show, MCP tool maint_releases, and backfill v0.2.0-v0.2.4 dossiers
+
+### Fixed
+- **cli**: include exact failing metrics in release bench gate error (`01fda6d`)
+  - Report layer, metric, measured value, and max SLA on benchmark gate failure
+
 ## [0.2.4] - 2026-12-01
 
 ### Added
