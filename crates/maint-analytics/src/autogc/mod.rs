@@ -5,12 +5,9 @@ pub mod scanners;
 
 pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 
-pub use runner::{
-    run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport,
-};
+pub use runner::{run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
 pub use scanners::{
-    collect_redundant_incremental_sessions, discover_cargo_registry_src_roots,
-    evaluate_r_watermark,
+    collect_redundant_incremental_sessions, discover_cargo_registry_src_roots, evaluate_r_watermark,
 };
 
 #[cfg(test)]
@@ -57,22 +54,24 @@ mod tests {
                 approve: false,
                 auto_safe_tier1: false,
                 dry_run: true,
-                    include_dormant_scan: false,
-                    force_cargo_sweep: false,
-                    auto_compact_cold: false,
-                    skip_context_audit: true,
-                    ids: Vec::new(),
-                    categories: Vec::new(),
-                    compact_only: false,
-                    include_soft_locked: false,
-                });
-                assert!(res.is_ok());
-                if let Ok(rep) = res {
-                    assert_eq!(rep.schema_version, "2.2");
-                    assert_eq!(rep.mode, "DRY_RUN");
-                    assert!(rep.executed.is_empty());
-                    assert!(dir.path().join(r"reports\autogc-latest.json").is_file());
-                }
+                include_dormant_scan: false,
+                force_cargo_sweep: false,
+                auto_compact_cold: false,
+                skip_context_audit: true,
+                ids: Vec::new(),
+                categories: Vec::new(),
+                compact_only: false,
+                include_soft_locked: false,
+                interleaved: false,
+                all_zones: false,
+            });
+            assert!(res.is_ok());
+            if let Ok(rep) = res {
+                assert_eq!(rep.schema_version, "2.2");
+                assert_eq!(rep.mode, "DRY_RUN");
+                assert!(rep.executed.is_empty());
+                assert!(dir.path().join(r"reports\autogc-latest.json").is_file());
+            }
         }
     }
 
@@ -88,7 +87,20 @@ mod tests {
             let _ = fs::create_dir_all(&new_s);
             let payload = vec![0u8; 4096];
             let _ = fs::write(old_s.join("dep.bin"), &payload);
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+                if let Ok(dir_h) = fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&old_s)
+                {
+                    let _ = dir_h.set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+                    );
+                }
+            }
             let _ = fs::write(new_s.join("dep.bin"), &payload);
             let (bytes, victims) = collect_redundant_incremental_sessions(dir.path(), 0.0, 1);
             assert!(bytes >= 4096);
@@ -133,15 +145,29 @@ mod tests {
             categories: Vec::new(),
             compact_only: false,
             include_soft_locked: false,
+            interleaved: false,
+            all_zones: false,
         };
-        assert!(!executors::can_execute_candidate(&opts_tier1, &pol, &tier2_cand));
+        assert!(!executors::can_execute_candidate(
+            &opts_tier1,
+            &pol,
+            &tier2_cand
+        ));
 
         let mut opts_approved = opts_tier1.clone();
         opts_approved.approve = true;
-        assert!(executors::can_execute_candidate(&opts_approved, &pol, &tier2_cand));
+        assert!(executors::can_execute_candidate(
+            &opts_approved,
+            &pol,
+            &tier2_cand
+        ));
 
         let mut opts_dry = opts_approved;
         opts_dry.dry_run = true;
-        assert!(!executors::can_execute_candidate(&opts_dry, &pol, &tier2_cand));
+        assert!(!executors::can_execute_candidate(
+            &opts_dry,
+            &pol,
+            &tier2_cand
+        ));
     }
 }

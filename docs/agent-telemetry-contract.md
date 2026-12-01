@@ -1,6 +1,6 @@
 # Agent Telemetry, Error Envelope & Protocol Contract
 
-Reference specification for [`../README.md`](../README.md) built from `R:\CODE\pc-maintenance-rs`.
+Reference specification for [`../README.md`](../README.md) (`pc-maintenance-rs` workspace).
 
 ## 1. Exit Codes, Error Envelope & Global CLI Flags
 

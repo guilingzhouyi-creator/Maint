@@ -34,7 +34,6 @@ pub struct IncidentMeta {
     pub mtime_utc: String,
 }
 
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct DistillStatsEntry {
@@ -93,7 +92,6 @@ pub(super) struct SpikeRow {
     pub(super) obj: Value,
 }
 
-
 pub(super) struct ClusterAccum {
     pub(super) sig_id: String,
     pub(super) domain: String,
@@ -108,7 +106,6 @@ pub(super) struct ClusterAccum {
     pub(super) sample_msg: String,
     pub(super) hint_cmd: String,
 }
-
 
 #[derive(Debug, Clone, Default)]
 pub struct LogFilterOpts {
@@ -257,14 +254,12 @@ pub struct LogAnalyticsReport {
     pub top_next_cmd: String,
 }
 
-
 #[derive(Debug, Clone, Serialize)]
 pub struct BootSnapshotSaveResult {
     pub changed: bool,
     pub rows: usize,
     pub before: usize,
 }
-
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RetentionSummary {
@@ -275,4 +270,3 @@ pub struct RetentionSummary {
     #[serde(rename = "savedKb")]
     pub saved_kb: f64,
 }
-

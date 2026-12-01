@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 /// Derive PowerShell-compatible `Local\PCMaint_<hash16>` mutex name for file keys (`Save-MaintRuntimeTrendEntry`).
 #[must_use]
@@ -75,4 +76,117 @@ pub fn write_atomic_utf8(path: &Path, content: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Best-effort cleanup of stale sync staging artifacts in `dir`:
+/// - unlocked `*.old-sync` files are removed immediately regardless of age
+/// - `*.tmp-sync` files are removed only when `age >= max_age` (preserving concurrent copies)
+#[must_use]
+pub fn sweep_stale_sync_artifacts_in(dir: &Path, max_age: Duration) -> usize {
+    if !dir.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for ent in rd.flatten() {
+        let name_lower = ent.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_old_sync = name_lower.ends_with(".old-sync");
+        let is_tmp_sync = name_lower.ends_with(".tmp-sync");
+        if !is_old_sync && !is_tmp_sync {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+        }
+        if is_old_sync {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(mtime).is_ok_and(|age| age >= max_age)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Best-effort cleanup of stale `*.old-sync` (immediate) and `*.tmp-sync` (>= 60s) in `<exe_dir>`.
+#[must_use]
+pub fn sweep_stale_sync_artifacts() -> usize {
+    let Ok(exe) = std::env::current_exe() else {
+        return 0;
+    };
+    let Some(dir) = exe.parent() else {
+        return 0;
+    };
+    sweep_stale_sync_artifacts_in(dir, Duration::from_secs(60))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_stale_sync_artifacts_handles_old_tmp_dirs_and_missing_dirs() {
+        let missing = Path::new(r"Z:\nonexistent-maint-sweep-dir-000");
+        assert_eq!(
+            sweep_stale_sync_artifacts_in(missing, Duration::from_secs(60)),
+            0
+        );
+
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let dir = td.path();
+        let old_file = dir.join("maint.old-sync");
+        let fresh_tmp = dir.join("fresh.tmp-sync");
+        let stale_tmp = dir.join("stale.tmp-sync");
+        let prod_file = dir.join("maint.exe");
+        let old_dir = dir.join("dir.old-sync");
+        let tmp_dir = dir.join("dir.tmp-sync");
+
+        assert!(std::fs::write(&old_file, b"old").is_ok());
+        assert!(std::fs::write(&fresh_tmp, b"fresh").is_ok());
+        assert!(std::fs::write(&stale_tmp, b"stale").is_ok());
+        assert!(std::fs::write(&prod_file, b"exe").is_ok());
+        assert!(std::fs::create_dir(&old_dir).is_ok());
+        assert!(std::fs::create_dir(&tmp_dir).is_ok());
+
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        if let Ok(f) = OpenOptions::new().write(true).open(&stale_tmp) {
+            assert!(f.set_modified(old_time).is_ok());
+        } else {
+            return;
+        }
+
+        let swept = sweep_stale_sync_artifacts_in(dir, Duration::from_secs(60));
+        assert_eq!(swept, 2);
+        assert!(!old_file.exists());
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.is_file());
+        assert!(prod_file.is_file());
+        assert!(old_dir.is_dir());
+        assert!(tmp_dir.is_dir());
+    }
 }

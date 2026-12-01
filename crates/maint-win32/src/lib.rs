@@ -18,22 +18,24 @@ pub use doh::{
     PortsVerifyReport,
 };
 pub use filesystem_ntfs::{
-    get_dir_stats_fast, get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed,
-    query_drive_free_gb, query_fixed_volumes, remove_tree_safe, DirStats, VolumeSpaceInfo,
+    get_dir_stats_fast, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
+    is_ntfs_or_wof_compressed, query_drive_free_gb, query_fixed_volumes, remove_tree_safe,
+    schedule_delete_on_reboot, DirStats, VolumeSpaceInfo,
 };
 pub use memory_pdh::{
-    compute_mem_cache_delta, compute_top_io_rates, query_cpu_hardware_info, query_os_memory_quick,
-    query_process_command_line, query_visible_window_pids, round_n, snapshot_process_io_bytes,
-    snapshot_processes, terminate_process_pid, CpuHwInfo, DiskRawSample, MemCacheDelta,
-    OsMemoryQuick, PdhSampler, PerfSnapshot, WinProcessInfo,
+    compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
+    query_cpu_hardware_info, query_os_memory_quick, query_power_and_idle_status,
+    query_process_command_line, query_visible_window_pids, round_n, snapshot_proc_perf_baseline,
+    snapshot_process_io_bytes, snapshot_process_names, snapshot_processes, terminate_process_pid,
+    CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot,
+    PowerAndIdleStatus, ProcPerfBaseline, ProcPerfRates, WinProcessInfo, WinProcessName,
 };
 pub use network_win::{
-    adapter_dns_by_family, flush_dns_resolver_cache, set_interface_dns_servers,
-    set_service_demand_start,
-    base64url_no_pad, broadcast_setting_change, build_dns_a_query, is_clash_gui_proc,
-    notify_wininet_proxy_changed, probe_dns_udp_server, query_active_adapters,
-    query_best_ipv4_interface_index, query_default_routes, query_listening_port_set,
-    query_service_state, query_tcp_table, query_udp_v4_table, start_service_by_name,
+    adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
+    flush_dns_resolver_cache, is_clash_gui_proc, notify_wininet_proxy_changed,
+    probe_dns_udp_server, query_active_adapters, query_best_ipv4_interface_index,
+    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
+    query_udp_v4_table, set_interface_dns_servers, set_service_demand_start, start_service_by_name,
     tcp_connect_probe, test_doh_template_endpoint, test_socks5_upstream, winhttp_request,
     DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary,
     UdpEndpointRow, WinServiceState,
@@ -78,7 +80,10 @@ mod tests {
         if let Ok(m) = mem {
             assert!(m.total_gb >= 4.0);
             assert!(m.commit_pct > 0.0 && m.commit_pct <= 100.0);
+            assert!(m.handle_count > 0 && m.process_count > 0 && m.thread_count > 0);
         }
+        let pwr = query_power_and_idle_status();
+        assert!(pwr.battery_pct.is_none_or(|b| b <= 100));
         let cpu = query_cpu_hardware_info();
         assert!(cpu.logical_procs >= 1);
         assert!(cpu.cores >= 1);
@@ -108,8 +113,30 @@ mod tests {
         let procs = snapshot_processes(false);
         let me = std::process::id();
         assert!(procs.iter().any(|p| p.pid == me));
+        let names = snapshot_process_names();
+        assert!(names.iter().any(|p| p.pid == me));
         let vols = query_fixed_volumes();
         assert!(vols.iter().any(|v| v.drive.eq_ignore_ascii_case("C:")));
+    }
+
+    #[test]
+    fn dir_stats_parallel_matches_single_threaded_stats() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let sub1 = td.path().join("alpha");
+        let sub2 = td.path().join("beta").join("nested");
+        assert!(std::fs::create_dir_all(&sub1).is_ok());
+        assert!(std::fs::create_dir_all(&sub2).is_ok());
+        assert!(std::fs::write(td.path().join("root.bin"), [1u8; 512]).is_ok());
+        assert!(std::fs::write(sub1.join("a.bin"), [2u8; 2048]).is_ok());
+        assert!(std::fs::write(sub2.join("b.bin"), [3u8; 10240]).is_ok());
+
+        let seq = get_dir_stats_fast(td.path(), true);
+        let par = get_dir_stats_parallel(td.path(), true);
+        assert_eq!(seq.file_count, 3);
+        assert_eq!(par.file_count, seq.file_count);
+        assert_eq!(par.logical_bytes, seq.logical_bytes);
+        assert_eq!(par.physical_bytes, seq.physical_bytes);
+        assert_eq!(par.max_write_ft, seq.max_write_ft);
     }
 
     #[test]
@@ -166,5 +193,31 @@ mod tests {
         ];
         let rates = compute_top_io_rates(&pre, &procs, 0.5);
         assert_eq!(rates, vec!["rustc#10:50MBs".to_owned()]);
+
+        let mut pbase = std::collections::HashMap::new();
+        pbase.insert(
+            10u32,
+            ProcPerfBaseline {
+                cpu_total_ms: 100.0,
+                page_faults: 500,
+                io_bytes: 0,
+            },
+        );
+        let mut cur = vec![WinProcessInfo {
+            pid: 10,
+            name: "alpha.exe".to_owned(),
+            cpu_total_ms: 500.0,
+            page_faults: 1500,
+            io_read_bytes: 1_048_576,
+            gdi_objects: 350,
+            user_objects: 50,
+            ..Default::default()
+        }];
+        cur[0].io_write_bytes = 0;
+        let deltas = compute_proc_perf_deltas(&pbase, &cur, 1.0, 2);
+        assert_eq!(deltas.top_io3, vec!["alpha#10:1MBs"]);
+        assert_eq!(deltas.top_cpu3, vec!["alpha#10:20%"]);
+        assert_eq!(deltas.top_faults3, vec!["alpha#10:1000/s"]);
+        assert_eq!(deltas.top_gui3, vec!["alpha#10:G350+U50"]);
     }
 }

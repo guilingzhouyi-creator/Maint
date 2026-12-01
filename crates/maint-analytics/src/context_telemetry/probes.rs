@@ -398,10 +398,15 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
         }
     }
 
-    let mut active_mcp: BTreeSet<String> = ["agy-fast_fast", "dev-memory_devmem", "magpie", "pc-maintenance"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let mut active_mcp: BTreeSet<String> = [
+        "agy-fast_fast",
+        "dev-memory_devmem",
+        "magpie",
+        "pc-maintenance",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     let cfg_dir = home.join(".gemini").join("config");
     let mut disabled_plugins: BTreeSet<String> = BTreeSet::new();
     if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("config.json")) {
@@ -422,6 +427,18 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
                     active_mcp.insert(k.clone());
                 }
             }
+        }
+    }
+    if active_mcp.contains("magpie") {
+        for bundled in [
+            "fetch",
+            "magpie-artifacts",
+            "magpie-memory",
+            "magpie-plugin",
+            "sequential-thinking",
+            "time",
+        ] {
+            active_mcp.insert(bundled.to_owned());
         }
     }
     if let Ok(rd) = std::fs::read_dir(cfg_dir.join("plugins")) {
@@ -571,7 +588,6 @@ pub fn audit_system_and_gc_state(out_dir: &Path) -> SystemSyncAudit {
     }
     info
 }
-
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceSkillItem {
@@ -743,3 +759,34 @@ pub fn audit_workspace_context(ws_root: &Path) -> WorkspaceContextFull {
     }
 }
 
+#[cfg(test)]
+mod mcp_audit_tests {
+    use super::*;
+
+    #[test]
+    fn audit_magpie_and_mcp_allows_bundled_magpie_namespaces_but_flags_stale_dirs() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let home = td.path();
+        let mcp_root = home.join(".gemini").join("antigravity").join("mcp");
+        let cfg_dir = home.join(".gemini").join("config");
+        assert!(std::fs::create_dir_all(cfg_dir.join("plugins")).is_ok());
+        assert!(std::fs::write(
+            cfg_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"magpie":{}}}"#,
+        )
+        .is_ok());
+        for d in [
+            "magpie",
+            "magpie-artifacts",
+            "magpie-memory",
+            "fetch",
+            "time",
+            "reverse-kit_rev",
+        ] {
+            assert!(std::fs::create_dir_all(mcp_root.join(d)).is_ok());
+        }
+        let res = audit_magpie_and_mcp(home);
+        assert_eq!(res.mcp_schema_dir_count, 6);
+        assert_eq!(res.stale_mcp_dirs, vec!["reverse-kit_rev".to_owned()]);
+    }
+}

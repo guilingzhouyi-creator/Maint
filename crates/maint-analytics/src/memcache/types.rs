@@ -11,7 +11,6 @@ pub struct TrendSaveResult {
     pub rows: usize,
 }
 
-
 #[derive(Debug, Clone)]
 pub(super) struct TrendPt {
     pub(super) ts: String,
@@ -217,6 +216,14 @@ pub struct McBootBaseline {
     pub hiberboot_enabled: Option<i64>,
     #[serde(rename = "coreTop")]
     pub core_top: String,
+    #[serde(rename = "peakUsedGb", skip_serializing_if = "Option::is_none")]
+    pub peak_used_gb: Option<f64>,
+    #[serde(rename = "peakCommitPct", skip_serializing_if = "Option::is_none")]
+    pub peak_commit_pct: Option<f64>,
+    #[serde(rename = "peakBootCpuPct", skip_serializing_if = "Option::is_none")]
+    pub peak_boot_cpu_pct: Option<f64>,
+    #[serde(rename = "startupOffenders", skip_serializing_if = "Vec::is_empty")]
+    pub startup_offenders: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,10 +373,8 @@ pub struct MemCacheAnalytics {
     pub next_actions: Vec<McNextAction>,
 }
 
-
 pub struct BuiltMemCacheReport {
     pub analytics: MemCacheAnalytics,
     pub json_path: PathBuf,
     pub md_path: PathBuf,
 }
-

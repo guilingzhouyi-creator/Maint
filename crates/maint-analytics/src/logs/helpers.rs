@@ -75,7 +75,6 @@ pub(super) fn read_first_lines(path: &Path, count: usize) -> String {
     parts.join("\n")
 }
 
-
 pub(super) fn noise_context_rx() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
     #[allow(clippy::expect_used)]
@@ -96,7 +95,10 @@ pub(super) fn junk_legacy_rx() -> &'static Regex {
     })
 }
 
-pub(super) fn resolve_log_dirs(out_dir: Option<&Path>, cfg: &LoggingPolicy) -> (PathBuf, PathBuf, PathBuf) {
+pub(super) fn resolve_log_dirs(
+    out_dir: Option<&Path>,
+    cfg: &LoggingPolicy,
+) -> (PathBuf, PathBuf, PathBuf) {
     match out_dir {
         Some(base) => (
             base.join("logs"),
@@ -161,4 +163,3 @@ pub(super) fn load_spike_rows(log_dir: &Path) -> Vec<SpikeRow> {
     }
     out
 }
-

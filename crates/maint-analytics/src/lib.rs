@@ -9,6 +9,7 @@ pub mod gc;
 pub mod governor;
 pub mod logs;
 pub mod memcache;
+pub mod scan_zones;
 pub mod sessions_antigravity;
 pub mod sessions_core;
 pub mod sessions_other;
@@ -25,9 +26,9 @@ mod tests {
         extract_engineering_artifacts, normalize_to_repo_root_with, redact_secret_text,
         strip_boilerplate, ExtractArtifactsInput, WorkspaceNormCfg,
     };
-    use maint_core::config::WorkspaceAliasCfg;
     use super::usage_ledger::{build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats};
     use chrono::Utc;
+    use maint_core::config::WorkspaceAliasCfg;
     use serde_json::json;
     use tempfile::tempdir;
 

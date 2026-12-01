@@ -61,7 +61,10 @@ pub(super) fn append_gc_log(log_path: &Path, line: &str) {
     }
 }
 
-pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String, f64> {
+pub(super) fn scan_r_drive_breakdown_skip(
+    dev_root: Option<&Path>,
+    skip_folders: &[&str],
+) -> BTreeMap<String, f64> {
     let Some(dev_root) = dev_root else {
         return BTreeMap::new();
     };
@@ -84,6 +87,7 @@ pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String
     ];
     let pairs: Vec<(String, f64)> = folders
         .par_iter()
+        .filter(|name| !skip_folders.iter().any(|s| s.eq_ignore_ascii_case(name)))
         .map(|name| {
             let p = dev_root.join(name);
             let gb = if p.is_dir() {
@@ -100,9 +104,12 @@ pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String
     pairs.into_iter().collect()
 }
 
+#[allow(dead_code)]
+pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String, f64> {
+    scan_r_drive_breakdown_skip(dev_root, &[])
+}
+
 pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(String, PathBuf)> {
-    let mut manifests: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
     let mut scan_roots: Vec<(PathBuf, usize)> = policy
         .code_roots
         .iter()
@@ -112,33 +119,69 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
     if worktrees.is_dir() {
         scan_roots.push((worktrees, 6usize));
     }
+
+    let mut level_dirs: Vec<(PathBuf, usize)> = Vec::new();
+    let mut direct_manifests: Vec<PathBuf> = Vec::new();
     for (root, depth) in scan_roots {
         if !root.is_dir() {
             continue;
         }
-        let it = WalkDir::new(&root)
-            .max_depth(depth)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                let nm = e.file_name().to_str().unwrap_or("");
-                !matches!(nm, "target" | "node_modules" | ".git" | ".venv" | "dist")
-            });
-        for ent in it.flatten() {
-            if !ent.file_type().is_file() {
-                continue;
-            }
-            if ent
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("Cargo.toml"))
-            {
-                let p = ent.path().to_path_buf();
-                let key = p.to_string_lossy().to_ascii_lowercase();
-                if seen.insert(key) {
-                    manifests.push(p);
+        let top_mf = root.join("Cargo.toml");
+        if top_mf.is_file() {
+            direct_manifests.push(top_mf);
+        }
+        if depth > 1 {
+            if let Ok(rd) = fs::read_dir(&root) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                        continue;
+                    }
+                    let nm = ent.file_name().to_string_lossy().into_owned();
+                    if matches!(
+                        nm.as_str(),
+                        "target" | "node_modules" | ".git" | ".venv" | "dist"
+                    ) {
+                        continue;
+                    }
+                    level_dirs.push((p, depth - 1));
                 }
             }
+        }
+    }
+
+    let parallel_manifests: Vec<PathBuf> = level_dirs
+        .into_par_iter()
+        .flat_map(|(sub_root, sub_depth)| {
+            let mut found = Vec::new();
+            let it = WalkDir::new(&sub_root)
+                .max_depth(sub_depth)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    let nm = e.file_name().to_str().unwrap_or("");
+                    !matches!(nm, "target" | "node_modules" | ".git" | ".venv" | "dist")
+                });
+            for ent in it.flatten() {
+                if ent.file_type().is_file()
+                    && ent
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Cargo.toml"))
+                {
+                    found.push(ent.path().to_path_buf());
+                }
+            }
+            found
+        })
+        .collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    for p in direct_manifests.into_iter().chain(parallel_manifests) {
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            manifests.push(p);
         }
     }
     let mut out = Vec::new();
@@ -276,16 +319,21 @@ pub fn collect_redundant_incremental_sessions(
     if let Ok(rd_prof) = fs::read_dir(bucket) {
         for prof_ent in rd_prof.flatten() {
             let prof_p = prof_ent.path();
-            if prof_ent.file_type().map_or(true, |t| !t.is_dir() || t.is_symlink()) {
+            if prof_ent
+                .file_type()
+                .map_or(true, |t| !t.is_dir() || t.is_symlink())
+            {
                 continue;
             }
             let incr_dir = prof_p.join("incremental");
             if incr_dir.is_dir() {
-                let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> =
-                    BTreeMap::new();
+                let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> = BTreeMap::new();
                 if let Ok(rd_sess) = fs::read_dir(&incr_dir) {
                     for ent in rd_sess.flatten() {
-                        if ent.file_type().map_or(true, |t| !t.is_dir() || t.is_symlink()) {
+                        if ent
+                            .file_type()
+                            .map_or(true, |t| !t.is_dir() || t.is_symlink())
+                        {
                             continue;
                         }
                         let sp = ent.path();
@@ -335,10 +383,10 @@ pub fn collect_redundant_incremental_sessions(
         }
     }
 
-    let mut freed = 0u64;
-    for v in &victims {
-        freed = freed.saturating_add(get_dir_stats_fast(v, true).physical_bytes);
-    }
+    let freed: u64 = victims
+        .par_iter()
+        .map(|v| get_dir_stats_fast(v, true).physical_bytes)
+        .sum();
     (freed, victims)
 }
 
@@ -380,24 +428,66 @@ pub(super) fn collect_sccache_lru_candidates(
     if !root.is_dir() {
         return (0, 0, Vec::new());
     }
-    let mut total_bytes = 0u64;
     let cutoff = Utc::now() - Duration::seconds((min_age_hours * 3600.0) as i64);
-    let mut cold_files: Vec<(i64, u64, PathBuf)> = Vec::new();
-    for ent in WalkDir::new(root).into_iter().flatten() {
-        if !ent.file_type().is_file() {
-            continue;
-        }
-        let Ok(meta) = ent.metadata() else {
-            continue;
-        };
-        let len = meta.len();
-        total_bytes = total_bytes.saturating_add(len);
-        if let Ok(mt) = meta.modified() {
-            let dt: DateTime<Utc> = mt.into();
-            if dt < cutoff {
-                cold_files.push((dt.timestamp(), len, ent.path().to_path_buf()));
+    let mut total_bytes = 0u64;
+    let mut top_cold: Vec<(i64, u64, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs.push(p);
+            } else if ft.is_file() {
+                if let Ok(meta) = ent.metadata() {
+                    let len = meta.len();
+                    total_bytes = total_bytes.saturating_add(len);
+                    if let Ok(mt) = meta.modified() {
+                        let dt: DateTime<Utc> = mt.into();
+                        if dt < cutoff {
+                            top_cold.push((dt.timestamp(), len, p));
+                        }
+                    }
+                }
             }
         }
+    }
+
+    type SccacheShardScan = (u64, Vec<(i64, u64, PathBuf)>);
+    let shard_results: Vec<SccacheShardScan> = subdirs
+        .into_par_iter()
+        .map(|sub| {
+            let mut sub_tot = 0u64;
+            let mut sub_cold = Vec::new();
+            for ent in WalkDir::new(sub).follow_links(false).into_iter().flatten() {
+                if !ent.file_type().is_file() {
+                    continue;
+                }
+                let Ok(meta) = ent.metadata() else {
+                    continue;
+                };
+                let len = meta.len();
+                sub_tot = sub_tot.saturating_add(len);
+                if let Ok(mt) = meta.modified() {
+                    let dt: DateTime<Utc> = mt.into();
+                    if dt < cutoff {
+                        sub_cold.push((dt.timestamp(), len, ent.path().to_path_buf()));
+                    }
+                }
+            }
+            (sub_tot, sub_cold)
+        })
+        .collect();
+
+    let mut cold_files = top_cold;
+    for (st, sc) in shard_results {
+        total_bytes = total_bytes.saturating_add(st);
+        cold_files.extend(sc);
     }
     let cap_bytes = (cap_gb * 1_073_741_824.0) as u64;
     if total_bytes <= cap_bytes {
@@ -544,11 +634,7 @@ pub(super) fn scan_dormant_tools(
             "LocalAppData\\".to_owned(),
             "AppData",
         ),
-        (
-            PathBuf::from(appdata),
-            "Roaming\\".to_owned(),
-            "AppData",
-        ),
+        (PathBuf::from(appdata), "Roaming\\".to_owned(), "AppData"),
     ];
     if let Some(dr) = dev_root {
         let p = dr.to_string_lossy();

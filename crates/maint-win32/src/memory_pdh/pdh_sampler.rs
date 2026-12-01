@@ -46,6 +46,9 @@ pub struct PerfSnapshot {
     pub modified_bytes: f64,
     pub free_zero_bytes: f64,
     pub sys_cache_res_bytes: f64,
+    pub pool_nonpaged_bytes: f64,
+    pub pool_paged_bytes: f64,
+    pub write_copies: i64,
     pub pages_input: i64,
     pub pages_output: i64,
     pub page_reads: i64,
@@ -64,6 +67,8 @@ pub struct PerfSnapshot {
     pub proc_perf_base: i64,
     pub proc_queue_len: i64,
     pub ctx_switches: i64,
+    pub gpu_dedicated_bytes: i64,
+    pub gpu_shared_bytes: i64,
     pub disks: HashMap<String, DiskRawSample>,
 }
 
@@ -97,6 +102,8 @@ impl PdhSampler {
             ("mod_list", r"\Memory\Modified Page List Bytes", false),
             ("free_zero", r"\Memory\Free & Zero Page List Bytes", false),
             ("sys_cache", r"\Memory\System Cache Resident Bytes", false),
+            ("pool_np", r"\Memory\Pool Nonpaged Bytes", false),
+            ("pool_pg", r"\Memory\Pool Paged Bytes", false),
             ("pin", r"\Memory\Pages Input/sec", false),
             ("pout", r"\Memory\Pages Output/sec", false),
             ("pread", r"\Memory\Page Reads/sec", false),
@@ -104,15 +111,18 @@ impl PdhSampler {
             ("cfault", r"\Memory\Cache Faults/sec", false),
             ("dzfault", r"\Memory\Demand Zero Faults/sec", false),
             ("repurp", r"\Memory\Transition Pages RePurposed/sec", false),
+            ("wcopy", r"\Memory\Write Copies/sec", false),
             ("copy_hit", r"\Cache\Copy Read Hits %", false),
+            (
+                "cpu_time",
+                r"\Processor Information(_Total)\% Processor Time",
+                false,
+            ),
+            ("gpu_ded", r"\GPU Adapter Memory(*)\Dedicated Usage", true),
+            ("gpu_shr", r"\GPU Adapter Memory(*)\Shared Usage", true),
         ];
         if include_cpu_and_disk {
             paths.extend_from_slice(&[
-                (
-                    "cpu_time",
-                    r"\Processor Information(_Total)\% Processor Time",
-                    false,
-                ),
                 (
                     "cpu_priv",
                     r"\Processor Information(_Total)\% Privileged Time",
@@ -174,7 +184,11 @@ impl PdhSampler {
         let mut snap = PerfSnapshot::default();
         for &(key, ch, is_arr) in &self.counters {
             if is_arr {
-                collect_disk_array(key, ch, &mut snap.disks);
+                match key {
+                    "gpu_ded" => snap.gpu_dedicated_bytes = collect_sum_array(ch),
+                    "gpu_shr" => snap.gpu_shared_bytes = collect_sum_array(ch),
+                    _ => collect_disk_array(key, ch, &mut snap.disks),
+                }
                 continue;
             }
             let r = read_raw_scalar(ch);
@@ -192,6 +206,8 @@ impl PdhSampler {
                 "mod_list" => snap.modified_bytes = r.first as f64,
                 "free_zero" => snap.free_zero_bytes = r.first as f64,
                 "sys_cache" => snap.sys_cache_res_bytes = r.first as f64,
+                "pool_np" => snap.pool_nonpaged_bytes = r.first as f64,
+                "pool_pg" => snap.pool_paged_bytes = r.first as f64,
                 "pin" => snap.pages_input = r.first,
                 "pout" => snap.pages_output = r.first,
                 "pread" => snap.page_reads = r.first,
@@ -199,6 +215,7 @@ impl PdhSampler {
                 "cfault" => snap.cache_faults = r.first,
                 "dzfault" => snap.demand_zero_faults = r.first,
                 "repurp" => snap.repurposed_pages = r.first,
+                "wcopy" => snap.write_copies = r.first,
                 "copy_hit" => {
                     snap.copy_read_hits = r.first;
                     snap.copy_read_base = r.second;
@@ -221,6 +238,41 @@ impl PdhSampler {
         }
         Ok(snap)
     }
+}
+
+fn collect_sum_array(ch: PDH_HCOUNTER) -> i64 {
+    let mut buf_sz = 0u32;
+    let mut item_cnt = 0u32;
+    // SAFETY: probe buffer size for wildcard PDH counter array.
+    let rc =
+        unsafe { PdhGetRawCounterArrayW(ch, &mut buf_sz, &mut item_cnt, std::ptr::null_mut()) };
+    if rc != PDH_MORE_DATA || buf_sz == 0 {
+        return 0;
+    }
+    let elem_sz = std::mem::size_of::<PDH_RAW_COUNTER_ITEM_W>().max(1);
+    let len = (buf_sz as usize) / elem_sz + 8;
+    let mut raw_bytes: Vec<u8> = vec![0u8; len * elem_sz];
+    let mut act_sz = raw_bytes.len() as u32;
+    // SAFETY: `raw_bytes` buffer is sized generously >= requested `buf_sz`.
+    let rc2 = unsafe {
+        PdhGetRawCounterArrayW(
+            ch,
+            &mut act_sz,
+            &mut item_cnt,
+            raw_bytes.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(),
+        )
+    };
+    if rc2 != 0 || item_cnt == 0 {
+        return 0;
+    }
+    let items_ptr = raw_bytes.as_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>();
+    // SAFETY: `PdhGetRawCounterArrayW` populated `item_cnt` valid items inside `raw_bytes`.
+    let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_cnt as usize) };
+    let mut sum = 0i64;
+    for it in slice {
+        sum = sum.saturating_add(it.RawValue.FirstValue.max(0));
+    }
+    sum
 }
 
 impl Drop for PdhSampler {
@@ -353,6 +405,12 @@ pub struct MemCacheDelta {
     pub copy_read_hit_delta_pct: Option<f64>,
     pub copy_read_hit_pct: Option<f64>,
     pub copy_read_boot_pct: Option<f64>,
+    pub cpu_util_pct: Option<f64>,
+    pub write_copies_per_sec: f64,
+    pub pool_nonpaged_mb: f64,
+    pub pool_paged_mb: f64,
+    pub gpu_dedicated_mb: f64,
+    pub gpu_shared_mb: f64,
     pub cache_regime: String,
 }
 
@@ -400,7 +458,8 @@ pub fn compute_mem_cache_delta(
         mut cache_f_sec,
         mut dz_sec,
         mut rep_sec,
-    ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        mut wcopy_sec,
+    ) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let mut soft_active = false;
     let mut soft_hit_pct = None;
 
@@ -412,6 +471,7 @@ pub fn compute_mem_cache_delta(
         let d_cf = (t1.cache_faults - t0.cache_faults).max(0) as f64;
         let d_dz = (t1.demand_zero_faults - t0.demand_zero_faults).max(0) as f64;
         let d_rep = (t1.repurposed_pages - t0.repurposed_pages).max(0) as f64;
+        let d_wc = (t1.write_copies - t0.write_copies).max(0) as f64;
 
         pages_in_sec = round_n(d_pin / win_sec, 1);
         pages_out_sec = round_n(d_pout / win_sec, 1);
@@ -420,6 +480,7 @@ pub fn compute_mem_cache_delta(
         cache_f_sec = round_n(d_cf / win_sec, 1);
         dz_sec = round_n(d_dz / win_sec, 1);
         rep_sec = round_n(d_rep / win_sec, 1);
+        wcopy_sec = round_n(d_wc / win_sec, 1);
 
         if (d_tr + d_pr) >= 5.0 {
             soft_active = true;
@@ -429,6 +490,16 @@ pub fn compute_mem_cache_delta(
             ));
         }
     }
+    let cpu_util_pct = if t1.cpu_ts_100ns > t0.cpu_ts_100ns {
+        let dt_100ns = (t1.cpu_ts_100ns - t0.cpu_ts_100ns) as f64;
+        Some(round_n(
+            (100.0 * (1.0 - (t1.proc_time - t0.proc_time).max(0) as f64 / dt_100ns))
+                .clamp(0.0, 100.0),
+            1,
+        ))
+    } else {
+        None
+    };
 
     let copy_read_boot_pct = if t1.copy_read_base > 0 {
         Some(round_n(
@@ -537,6 +608,12 @@ pub fn compute_mem_cache_delta(
         copy_read_hit_delta_pct: copy_hit_delta_pct,
         copy_read_hit_pct: copy_hit_pct,
         copy_read_boot_pct,
+        cpu_util_pct,
+        write_copies_per_sec: wcopy_sec,
+        pool_nonpaged_mb: round_n(t1.pool_nonpaged_bytes / m, 1),
+        pool_paged_mb: round_n(t1.pool_paged_bytes / m, 1),
+        gpu_dedicated_mb: round_n(t1.gpu_dedicated_bytes as f64 / m, 1),
+        gpu_shared_mb: round_n(t1.gpu_shared_bytes as f64 / m, 1),
         cache_regime,
     }
 }

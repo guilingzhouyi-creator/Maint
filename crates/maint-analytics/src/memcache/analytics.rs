@@ -2,9 +2,7 @@ use super::trend_io::{
     avg_opt, max_opt, min_opt, ols_slope_per_hour, parse_trend_row, read_jsonl_safe,
     resolve_boot_segment,
 };
-use super::types::{
-    McSlopes, McSpikeRecord, McSummary, McThresholds, MemCacheAnalytics, TrendPt,
-};
+use super::types::{McSlopes, McSpikeRecord, McSummary, McThresholds, MemCacheAnalytics, TrendPt};
 use crate::charts::{parse_utc_flex, quantile, round_n, val_f64, val_str, val_str_arr};
 use chrono::{Duration, Utc};
 use maint_core::config::Policy;
@@ -272,7 +270,6 @@ pub fn get_maint_mem_cache_analytics(
         }
     });
 
-
     let ser = super::series::build_series_and_drivers(
         &win_trend,
         &all_trend,
@@ -390,4 +387,3 @@ pub fn get_maint_mem_cache_analytics(
         next_actions,
     })
 }
-

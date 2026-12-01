@@ -79,7 +79,6 @@ impl Default for GcLedgerEvent {
     }
 }
 
-
 #[derive(Debug, Clone, Serialize)]
 pub struct GcDriveTotals {
     #[serde(rename = "C_Gb")]
@@ -275,11 +274,9 @@ pub struct GcAnalytics {
     pub insights: Vec<GcInsight>,
 }
 
-
 pub struct BuiltGcTrendReport {
     pub analytics: GcAnalytics,
     pub json_path: PathBuf,
     pub md_path: PathBuf,
     pub ledger_path: PathBuf,
 }
-

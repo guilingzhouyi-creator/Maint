@@ -10,13 +10,11 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
-};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Threading::{
-    GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, TerminateProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE,
+    GetGuiResources, GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, TerminateProcess, GR_GDIOBJECTS, GR_USEROBJECTS, IO_COUNTERS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -38,7 +36,57 @@ pub struct WinProcessInfo {
     pub cpu_total_ms: f64,
     pub io_read_bytes: u64,
     pub io_write_bytes: u64,
+    pub page_faults: u32,
+    pub gdi_objects: u32,
+    pub user_objects: u32,
     pub exe_path: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WinProcessName {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub name_lower: String,
+}
+
+/// Lightweight ToolHelp process enumeration returning PID, PPID, and executable name without `NtQuerySystemInformation`.
+#[must_use]
+pub fn snapshot_process_names() -> Vec<WinProcessName> {
+    let mut out = Vec::with_capacity(384);
+    // SAFETY: read-only ToolHelp snapshot closed before return.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && snap != (-1isize as HANDLE) {
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `pe.dwSize` initialized; `snap` valid.
+        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+            loop {
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                out.push(WinProcessName {
+                    pid: pe.th32ProcessID,
+                    ppid: pe.th32ParentProcessID,
+                    name_lower: name.to_ascii_lowercase(),
+                    name,
+                });
+                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                    break;
+                }
+            }
+        }
+        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+    }
+    out
 }
 
 /// Fast single-pass kernel + ToolHelp snapshot covering Protected/System processes plus I/O & paths.
@@ -90,6 +138,9 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
                 cpu_total_ms: 0.0,
                 io_read_bytes: 0,
                 io_write_bytes: 0,
+                page_faults: 0,
+                gdi_objects: 0,
+                user_objects: 0,
                 exe_path: String::new(),
             });
         }
@@ -155,6 +206,7 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
                     p.private_mb = round_n(pmc.PrivateUsage as f64 / 1_048_576.0, 1);
                     p.working_set_mb = round_n(pmc.WorkingSetSize as f64 / 1_048_576.0, 1);
                     p.peak_ws_mb = round_n(pmc.PeakWorkingSetSize as f64 / 1_048_576.0, 1);
+                    p.page_faults = pmc.PageFaultCount;
                 }
             }
             if p.handle_count == 0 {
@@ -163,6 +215,11 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
                 if unsafe { GetProcessHandleCount(h, &mut hc) } != 0 {
                     p.handle_count = hc;
                 }
+            }
+            // SAFETY: read-only GDI/USER object counts on limited query handle.
+            unsafe {
+                p.gdi_objects = GetGuiResources(h, GR_GDIOBJECTS);
+                p.user_objects = GetGuiResources(h, GR_USEROBJECTS);
             }
             // SAFETY: closes handle acquired from `OpenProcess`.
             unsafe {
@@ -279,6 +336,10 @@ fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessI
             cpu_total_ms: (user_100 + kern_100) as f64 / 10_000.0,
             io_read_bytes: 0,
             io_write_bytes: 0,
+            // NT `SYSTEM_PROCESS_INFORMATION::Reserved4` between `VirtualSize` and `PeakWorkingSetSize` is `PageFaultCount`.
+            page_faults: spi.Reserved4,
+            gdi_objects: 0,
+            user_objects: 0,
             exe_path: String::new(),
         });
 
@@ -467,4 +528,128 @@ pub fn compute_top_io_rates(
         .take(3)
         .map(|(rate, pid, name)| format!("{name}#{pid}:{rate}MBs"))
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcPerfBaseline {
+    pub cpu_total_ms: f64,
+    pub page_faults: u32,
+    pub io_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProcPerfRates {
+    pub top_io3: Vec<String>,
+    pub top_cpu3: Vec<String>,
+    pub top_faults3: Vec<String>,
+    pub top_gui3: Vec<String>,
+    pub io_bytes_map: HashMap<u32, u64>,
+}
+
+/// Single-pass user-mode baseline for CPU ms, page faults, and cumulative I/O transfer bytes.
+#[must_use]
+pub fn snapshot_proc_perf_baseline() -> HashMap<u32, ProcPerfBaseline> {
+    let mut cur = snapshot_processes(false);
+    let io_map = snapshot_process_io_bytes();
+    let mut out = HashMap::with_capacity(cur.len());
+    for p in cur.drain(..) {
+        if p.pid <= 4 {
+            continue;
+        }
+        out.insert(
+            p.pid,
+            ProcPerfBaseline {
+                cpu_total_ms: p.cpu_total_ms,
+                page_faults: p.page_faults,
+                io_bytes: io_map.get(&p.pid).copied().unwrap_or(0),
+            },
+        );
+    }
+    out
+}
+
+/// Compute top CPU%, page-faults/sec, I/O MB/s, and GUI (GDI+USER) object holders from two snapshots.
+#[must_use]
+pub fn compute_proc_perf_deltas(
+    pre: &HashMap<u32, ProcPerfBaseline>,
+    procs: &[WinProcessInfo],
+    elapsed_sec: f64,
+    logical_cores: u32,
+) -> ProcPerfRates {
+    let dt = elapsed_sec.max(0.05);
+    let cores = f64::from(logical_cores.max(1));
+    let mut io_rates: Vec<(f64, u32, &str)> = Vec::new();
+    let mut cpu_rates: Vec<(f64, u32, &str)> = Vec::new();
+    let mut fault_rates: Vec<(f64, u32, &str)> = Vec::new();
+    let mut gui_ranks: Vec<(u32, u32, u32, u32, &str)> = Vec::new();
+    let mut io_bytes_map = HashMap::with_capacity(pre.len());
+
+    for (&pid, b) in pre {
+        io_bytes_map.insert(pid, b.io_bytes);
+    }
+
+    for p in procs {
+        if p.pid <= 4 {
+            continue;
+        }
+        let stem = p.name.trim_end_matches(".exe");
+        let gui_tot = p.gdi_objects.saturating_add(p.user_objects);
+        if gui_tot >= 300 {
+            gui_ranks.push((gui_tot, p.gdi_objects, p.user_objects, p.pid, stem));
+        }
+        let Some(prev) = pre.get(&p.pid) else {
+            continue;
+        };
+        let cur_io = p.io_read_bytes.saturating_add(p.io_write_bytes);
+        let d_io = cur_io.saturating_sub(prev.io_bytes);
+        let mb_sec = round_n((d_io as f64 / 1_048_576.0) / dt, 1);
+        if mb_sec >= 0.1 {
+            io_rates.push((mb_sec, p.pid, stem));
+        }
+        if p.cpu_total_ms > prev.cpu_total_ms {
+            let cpu_pct = round_n(
+                ((p.cpu_total_ms - prev.cpu_total_ms) / (dt * 1000.0 * cores) * 100.0)
+                    .clamp(0.0, 100.0),
+                1,
+            );
+            if cpu_pct >= 0.5 {
+                cpu_rates.push((cpu_pct, p.pid, stem));
+            }
+        }
+        if p.page_faults > prev.page_faults {
+            let fps = round_n(f64::from(p.page_faults - prev.page_faults) / dt, 0);
+            if fps >= 100.0 {
+                fault_rates.push((fps, p.pid, stem));
+            }
+        }
+    }
+
+    io_rates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    cpu_rates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    fault_rates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    gui_ranks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
+
+    ProcPerfRates {
+        top_io3: io_rates
+            .into_iter()
+            .take(3)
+            .map(|(r, pid, nm)| format!("{nm}#{pid}:{r}MBs"))
+            .collect(),
+        top_cpu3: cpu_rates
+            .into_iter()
+            .take(3)
+            .map(|(r, pid, nm)| format!("{nm}#{pid}:{r}%"))
+            .collect(),
+        top_faults3: fault_rates
+            .into_iter()
+            .take(3)
+            .map(|(r, pid, nm)| format!("{nm}#{pid}:{r}/s"))
+            .collect(),
+        top_gui3: gui_ranks
+            .into_iter()
+            .take(3)
+            .map(|(_, gdi, usr, pid, nm)| format!("{nm}#{pid}:G{gdi}+U{usr}"))
+            .collect(),
+        io_bytes_map,
+    }
 }

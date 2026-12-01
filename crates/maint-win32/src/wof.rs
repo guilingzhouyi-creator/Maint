@@ -10,11 +10,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_SET_EXTERNAL_BACKING,
     WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const WOF_PROVIDER_FILE: u32 = 2;
 const FILE_PROVIDER_COMPRESSION_LZX: u32 = 1;
@@ -228,7 +228,8 @@ pub fn compress_path_tree_lzx(root: &Path, min_bytes: u64) -> LzxCompressSummary
             match compress_file_lzx(&p) {
                 Ok(true) => {
                     summary.files_compressed += 1;
-                    summary.bytes_after = summary.bytes_after.saturating_add(compressed_file_size(&p));
+                    summary.bytes_after =
+                        summary.bytes_after.saturating_add(compressed_file_size(&p));
                 }
                 _ => {
                     summary.files_skipped += 1;

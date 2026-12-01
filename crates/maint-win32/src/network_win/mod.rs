@@ -13,6 +13,7 @@ pub use dns_config::{
     adapter_dns_by_family, flush_dns_resolver_cache, parse_guid, set_interface_dns_servers,
     set_service_demand_start,
 };
+pub use firewall::{delete_firewall_rule, set_firewall_rule_remote_addresses};
 pub use probe_tables::{
     base64url_no_pad, build_dns_a_query, is_clash_gui_proc, is_loopback_ip, probe_dns_udp_server,
     query_listening_port_set, query_tcp_table, query_udp_v4_table, tcp_connect_probe,
@@ -21,7 +22,6 @@ pub use probe_tables::{
 pub use services::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, WinServiceState,
 };
-pub use firewall::{delete_firewall_rule, set_firewall_rule_remote_addresses};
 pub use winhttp::{
     broadcast_setting_change, notify_wininet_proxy_changed, reset_winhttp_default_proxy,
     test_doh_template_endpoint, winhttp_request, HttpResponse,

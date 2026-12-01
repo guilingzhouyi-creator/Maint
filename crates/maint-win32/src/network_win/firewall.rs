@@ -1,8 +1,7 @@
 use windows::core::{BSTR, HRESULT};
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, NetFwPolicy2};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
 const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106u32 as i32);
@@ -28,9 +27,9 @@ where
     }
     let _guard = ComGuard(hr.is_ok());
     // SAFETY: creates local `NetFwPolicy2` COM instance to inspect/update Windows Firewall rules.
-    let Ok(policy) =
-        (unsafe { CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) })
-    else {
+    let Ok(policy) = (unsafe {
+        CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
+    }) else {
         return false;
     };
     f(&policy).is_ok()

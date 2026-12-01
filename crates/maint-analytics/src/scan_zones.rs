@@ -1,0 +1,435 @@
+use crate::audit_findings::AuditFinding;
+use crate::autogc::AutoGcCandidate;
+use chrono::{DateTime, Utc};
+use maint_core::config::ScanZoneCfg;
+use maint_core::error::Result;
+use maint_core::sync::write_atomic_utf8;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ScanZone {
+    OsTemp,
+    DevDrive,
+    AiAgents,
+    CachesBlindspot,
+}
+
+impl ScanZone {
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::OsTemp,
+            Self::DevDrive,
+            Self::AiAgents,
+            Self::CachesBlindspot,
+        ]
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OsTemp => "os_temp",
+            Self::DevDrive => "dev_drive",
+            Self::AiAgents => "ai_agents",
+            Self::CachesBlindspot => "caches_blindspot",
+        }
+    }
+
+    #[must_use]
+    pub fn ttl_hours(self, cfg: &ScanZoneCfg) -> f64 {
+        let raw = match self {
+            Self::OsTemp => cfg.os_temp_ttl_hours,
+            Self::DevDrive => cfg.dev_drive_ttl_hours,
+            Self::AiAgents => cfg.ai_agents_ttl_hours,
+            Self::CachesBlindspot => cfg.caches_blindspot_ttl_hours,
+        };
+        if raw > 0.0 {
+            raw
+        } else {
+            match self {
+                Self::OsTemp => 6.0,
+                Self::DevDrive | Self::AiAgents => 12.0,
+                Self::CachesBlindspot => 24.0,
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_heavy(self) -> bool {
+        matches!(self, Self::DevDrive | Self::CachesBlindspot)
+    }
+
+    #[must_use]
+    pub const fn uses_dev_drive(self) -> bool {
+        matches!(self, Self::DevDrive)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ZoneAuditCacheEntry {
+    pub scanned_utc: String,
+    pub duration_ms: u64,
+    pub c_free_gb: Option<f64>,
+    pub r_free_gb: Option<f64>,
+    pub findings: Vec<AuditFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ZoneAutoGcCacheEntry {
+    pub scanned_utc: String,
+    pub duration_ms: u64,
+    pub c_free_gb: Option<f64>,
+    pub r_free_gb: Option<f64>,
+    pub r_breakdown: BTreeMap<String, f64>,
+    pub candidates: Vec<AutoGcCandidate>,
+    pub sidecar: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanZoneCacheStore {
+    pub schema: u32,
+    pub next_audit_cursor: usize,
+    pub next_autogc_cursor: usize,
+    pub audit: BTreeMap<String, ZoneAuditCacheEntry>,
+    pub autogc: BTreeMap<String, ZoneAutoGcCacheEntry>,
+}
+
+impl Default for ScanZoneCacheStore {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            next_audit_cursor: 0,
+            next_autogc_cursor: 0,
+            audit: BTreeMap::new(),
+            autogc: BTreeMap::new(),
+        }
+    }
+}
+
+impl ScanZoneCacheStore {
+    #[must_use]
+    pub fn cache_path(out_dir: &Path) -> PathBuf {
+        out_dir.join("state").join("scan-zones-cache.json")
+    }
+
+    #[must_use]
+    pub fn load(out_dir: &Path) -> Self {
+        let p = Self::cache_path(out_dir);
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_atomic(&self, out_dir: &Path) -> Result<()> {
+        let p = Self::cache_path(out_dir);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut raw = serde_json::to_string_pretty(self)?;
+        raw.push('\n');
+        write_atomic_utf8(&p, &raw)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ZoneSelection {
+    pub scan_zones: Vec<ScanZone>,
+    pub cached_zones: Vec<ScanZone>,
+    pub deferred_zones: Vec<ScanZone>,
+}
+
+impl ZoneSelection {
+    #[must_use]
+    pub fn scan_set(&self) -> HashSet<ScanZone> {
+        self.scan_zones.iter().copied().collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ZoneProbeInput<'a> {
+    pub cfg: &'a ScanZoneCfg,
+    pub now_utc: DateTime<Utc>,
+    pub c_free_gb: f64,
+    pub r_free_gb: Option<f64>,
+    pub force_all: bool,
+    pub emergency: bool,
+    pub defer_heavy: bool,
+    pub has_dev_drive: bool,
+}
+
+pub trait ZoneMetaView {
+    fn scanned_utc(&self) -> &str;
+    fn prev_c_free(&self) -> Option<f64>;
+    fn prev_r_free(&self) -> Option<f64>;
+}
+
+impl ZoneMetaView for ZoneAuditCacheEntry {
+    fn scanned_utc(&self) -> &str {
+        &self.scanned_utc
+    }
+    fn prev_c_free(&self) -> Option<f64> {
+        self.c_free_gb
+    }
+    fn prev_r_free(&self) -> Option<f64> {
+        self.r_free_gb
+    }
+}
+
+impl ZoneMetaView for ZoneAutoGcCacheEntry {
+    fn scanned_utc(&self) -> &str {
+        &self.scanned_utc
+    }
+    fn prev_c_free(&self) -> Option<f64> {
+        self.c_free_gb
+    }
+    fn prev_r_free(&self) -> Option<f64> {
+        self.r_free_gb
+    }
+}
+
+#[must_use]
+pub fn select_interleaved_zones<T: ZoneMetaView>(
+    cache: &BTreeMap<String, T>,
+    cursor: &mut usize,
+    input: &ZoneProbeInput<'_>,
+) -> ZoneSelection {
+    let all: Vec<ScanZone> = ScanZone::all()
+        .into_iter()
+        .filter(|z| !z.uses_dev_drive() || input.has_dev_drive)
+        .collect();
+    if all.is_empty() {
+        return ZoneSelection::default();
+    }
+
+    if input.force_all || input.emergency || !input.cfg.interleaved_enabled {
+        return ZoneSelection {
+            scan_zones: all,
+            cached_zones: Vec::new(),
+            deferred_zones: Vec::new(),
+        };
+    }
+
+    let delta_thresh = if input.cfg.volume_delta_reprobe_gb > 0.0 {
+        input.cfg.volume_delta_reprobe_gb
+    } else {
+        0.5
+    };
+    let max_pick = input.cfg.interleaved_max_zones_per_run.max(1);
+    let len = all.len();
+    let start = *cursor % len;
+
+    let mut scan_zones = Vec::new();
+    let mut cached_zones = Vec::new();
+    let mut deferred_zones = Vec::new();
+    let mut last_picked_offset: Option<usize> = None;
+
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        let zone = all[idx];
+        let ttl = zone.ttl_hours(input.cfg);
+        let entry = cache.get(zone.as_str());
+
+        let (age_h, vol_changed) = match entry {
+            Some(ent) => {
+                let elapsed = DateTime::parse_from_rfc3339(ent.scanned_utc())
+                    .map(|dt| {
+                        (input.now_utc - dt.with_timezone(&Utc)).num_seconds() as f64 / 3600.0
+                    })
+                    .unwrap_or(ttl + 1.0);
+                let prev_vol = if zone.uses_dev_drive() {
+                    ent.prev_r_free()
+                } else {
+                    ent.prev_c_free()
+                };
+                let cur_vol = if zone.uses_dev_drive() {
+                    input.r_free_gb
+                } else {
+                    Some(input.c_free_gb)
+                };
+                let d_vol = match (prev_vol, cur_vol) {
+                    (Some(a), Some(b)) => (a - b).abs() >= delta_thresh,
+                    _ => false,
+                };
+                (elapsed, d_vol)
+            }
+            None => (ttl + 1.0, false),
+        };
+
+        let is_due = entry.is_none() || age_h >= ttl || vol_changed;
+        if is_due && scan_zones.len() < max_pick {
+            if input.defer_heavy && zone.is_heavy() && entry.is_some() && age_h < ttl * 2.0 {
+                deferred_zones.push(zone);
+                cached_zones.push(zone);
+            } else {
+                scan_zones.push(zone);
+                last_picked_offset = Some(offset);
+            }
+        } else if entry.is_some() {
+            cached_zones.push(zone);
+        } else {
+            deferred_zones.push(zone);
+        }
+    }
+
+    if let Some(off) = last_picked_offset {
+        *cursor = (start + off + 1) % len;
+    }
+
+    ZoneSelection {
+        scan_zones,
+        cached_zones,
+        deferred_zones,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn interleaved_zones_rotate_fairly_and_reuse_fresh_cache() {
+        let now = Utc::now();
+        let cfg = ScanZoneCfg::default();
+        let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
+        for z in ScanZone::all() {
+            cache.insert(
+                z.as_str().to_owned(),
+                ZoneAuditCacheEntry {
+                    scanned_utc: (now - Duration::hours(25)).to_rfc3339(),
+                    duration_ms: 50,
+                    c_free_gb: Some(160.0),
+                    r_free_gb: Some(40.0),
+                    findings: Vec::new(),
+                },
+            );
+        }
+
+        let mut cursor = 0usize;
+        let p1 = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+            },
+        );
+        assert_eq!(p1.scan_zones, vec![ScanZone::OsTemp]);
+        assert_eq!(p1.cached_zones.len(), 3);
+        assert_eq!(cursor, 1);
+
+        // Next call skips fresh OsTemp and advances cleanly to DevDrive.
+        if let Some(e) = cache.get_mut(ScanZone::OsTemp.as_str()) {
+            e.scanned_utc = now.to_rfc3339();
+        }
+        let p2 = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+            },
+        );
+        assert_eq!(p2.scan_zones, vec![ScanZone::DevDrive]);
+        assert_eq!(cursor, 2);
+
+        // Battery/fullscreen deferral skips heavy CachesBlindspot unless >=2x overdue.
+        for z in [ScanZone::OsTemp, ScanZone::DevDrive, ScanZone::AiAgents] {
+            if let Some(e) = cache.get_mut(z.as_str()) {
+                e.scanned_utc = now.to_rfc3339();
+            }
+        }
+        if let Some(e) = cache.get_mut(ScanZone::CachesBlindspot.as_str()) {
+            e.scanned_utc = (now - Duration::hours(26)).to_rfc3339();
+        }
+        cursor = 3;
+        let deferred = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: true,
+                has_dev_drive: true,
+            },
+        );
+        assert!(deferred.scan_zones.is_empty());
+        assert!(deferred.deferred_zones.contains(&ScanZone::CachesBlindspot));
+    }
+
+    #[test]
+    fn emergency_or_volume_delta_overrides_cache_appropriately() {
+        let now = Utc::now();
+        let cfg = ScanZoneCfg::default();
+        let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
+        for z in ScanZone::all() {
+            cache.insert(
+                z.as_str().to_owned(),
+                ZoneAuditCacheEntry {
+                    scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
+                    duration_ms: 50,
+                    c_free_gb: Some(160.0),
+                    r_free_gb: Some(40.0),
+                    findings: Vec::new(),
+                },
+            );
+        }
+        let mut cursor = 0usize;
+        // Drop R: by 2.0 GB (> 0.5 GB delta_thresh) -> DevDrive immediately selected despite 10m age.
+        let picked = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(38.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+            },
+        );
+        assert_eq!(picked.scan_zones, vec![ScanZone::DevDrive]);
+
+        // Emergency scans all zones immediately.
+        let emerg = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(18.0),
+                force_all: false,
+                emergency: true,
+                defer_heavy: true,
+                has_dev_drive: true,
+            },
+        );
+        assert_eq!(emerg.scan_zones.len(), 4);
+    }
+}

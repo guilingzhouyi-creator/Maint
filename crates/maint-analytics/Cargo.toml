@@ -3,13 +3,19 @@ name = "maint-analytics"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+bench = false
+
+[[test]]
+name = "ssot_drift"
+bench = false
+
 [lints]
 workspace = true
 
 [dependencies]
 maint-core = { workspace = true, features = ["sqlite"] }
 maint-win32.workspace = true
-anyhow.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 hex.workspace = true
@@ -20,8 +26,12 @@ ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-thiserror.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+maint-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+
+[[bench]]
+name = "analytics_hotpaths"
+harness = false

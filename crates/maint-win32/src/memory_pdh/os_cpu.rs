@@ -1,12 +1,15 @@
 use maint_core::error::{MaintError, Result};
 pub use maint_core::math::round_n;
-use windows_sys::Win32::Foundation::GetLastError;
-use windows_sys::Win32::System::ProcessStatus::{
-    GetPerformanceInfo, PERFORMANCE_INFORMATION,
-};
+use windows_sys::Win32::Foundation::{GetLastError, RECT};
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformation, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    GetLogicalProcessorInformation, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
 };
 use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
@@ -18,9 +21,15 @@ pub struct OsMemoryQuick {
     pub used_gb: f64,
     pub commit_gb: f64,
     pub commit_limit_gb: f64,
+    pub commit_peak_gb: f64,
     pub commit_pct: f64,
     pub non_paged_gb: f64,
     pub paged_gb: f64,
+    pub kernel_total_gb: f64,
+    pub system_cache_gb: f64,
+    pub handle_count: u32,
+    pub process_count: u32,
+    pub thread_count: u32,
     pub pagefile_alloc_mb: u64,
     pub pagefile_used_mb: u64,
 }
@@ -52,18 +61,46 @@ pub fn query_os_memory_quick() -> Result<OsMemoryQuick> {
     let total_gb = round_n(ms.ullTotalPhys as f64 / g, 2);
     let available_gb = round_n(ms.ullAvailPhys as f64 / g, 2);
     let used_gb = round_n((total_gb - available_gb).max(0.0), 2);
-    let (commit_gb, commit_limit_gb, non_paged_gb, paged_gb) = if pi_ok && pi.PageSize > 0 {
+    let (
+        commit_gb,
+        commit_limit_gb,
+        commit_peak_gb,
+        non_paged_gb,
+        paged_gb,
+        kernel_total_gb,
+        system_cache_gb,
+        handle_count,
+        process_count,
+        thread_count,
+    ) = if pi_ok && pi.PageSize > 0 {
         let ps = pi.PageSize as f64;
         (
             round_n((pi.CommitTotal as f64 * ps) / g, 2),
             round_n((pi.CommitLimit as f64 * ps) / g, 2),
+            round_n((pi.CommitPeak as f64 * ps) / g, 2),
             round_n((pi.KernelNonpaged as f64 * ps) / g, 2),
             round_n((pi.KernelPaged as f64 * ps) / g, 2),
+            round_n((pi.KernelTotal as f64 * ps) / g, 2),
+            round_n((pi.SystemCache as f64 * ps) / g, 2),
+            pi.HandleCount,
+            pi.ProcessCount,
+            pi.ThreadCount,
         )
     } else {
         let tot_c = round_n(ms.ullTotalPageFile as f64 / g, 2);
         let avail_c = round_n(ms.ullAvailPageFile as f64 / g, 2);
-        (round_n((tot_c - avail_c).max(0.0), 2), tot_c, 0.0, 0.0)
+        (
+            round_n((tot_c - avail_c).max(0.0), 2),
+            tot_c,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            0,
+        )
     };
     let commit_pct = if commit_limit_gb > 0.0 {
         round_n((commit_gb / commit_limit_gb) * 100.0, 1)
@@ -82,12 +119,99 @@ pub fn query_os_memory_quick() -> Result<OsMemoryQuick> {
         used_gb,
         commit_gb,
         commit_limit_gb,
+        commit_peak_gb,
         commit_pct,
         non_paged_gb,
         paged_gb,
+        kernel_total_gb,
+        system_cache_gb,
+        handle_count,
+        process_count,
+        thread_count,
         pagefile_alloc_mb: pf_alloc_mb,
         pagefile_used_mb: 0,
     })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PowerAndIdleStatus {
+    pub on_ac_power: bool,
+    pub battery_pct: Option<u8>,
+    pub power_saver: bool,
+    pub user_idle_sec: Option<u64>,
+    pub foreground_fullscreen: bool,
+}
+
+/// Query AC/battery state, user keyboard/mouse idle seconds, and non-desktop fullscreen foreground activity.
+#[must_use]
+pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    let mut on_ac_power = true;
+    let mut battery_pct = None;
+    let mut power_saver = false;
+    // SAFETY: `sps` is stack-allocated `SYSTEM_POWER_STATUS`.
+    if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
+        on_ac_power = sps.ACLineStatus != 0;
+        if sps.BatteryLifePercent <= 100 {
+            battery_pct = Some(sps.BatteryLifePercent);
+        }
+        power_saver = (sps.SystemStatusFlag & 1) != 0;
+    }
+
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `lii.cbSize` initialized; `GetTickCount64` monotonic since boot.
+    let user_idle_sec = if unsafe { GetLastInputInfo(&mut lii) } != 0 {
+        let now_ticks = unsafe { GetTickCount64() } as u32;
+        Some(u64::from(now_ticks.wrapping_sub(lii.dwTime)) / 1000)
+    } else {
+        None
+    };
+
+    let mut foreground_fullscreen = false;
+    // SAFETY: read-only window & screen metrics queries.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if !hwnd.is_null() {
+        let mut cls = [0u16; 64];
+        // SAFETY: `cls` buffer holds 64 UTF-16 code units.
+        let clen = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+        let cname = if clen > 0 {
+            String::from_utf16_lossy(&cls[..clen as usize])
+        } else {
+            String::new()
+        };
+        if !matches!(
+            cname.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            let mut rc = RECT::default();
+            // SAFETY: `rc` is stack-allocated `RECT`.
+            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                // SAFETY: metric indices are standard constants.
+                let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+                if sw > 0
+                    && sh > 0
+                    && rc.left <= 0
+                    && rc.top <= 0
+                    && rc.right >= sw
+                    && rc.bottom >= sh
+                {
+                    foreground_fullscreen = true;
+                }
+            }
+        }
+    }
+
+    PowerAndIdleStatus {
+        on_ac_power,
+        battery_pct,
+        power_saver,
+        user_idle_sec,
+        foreground_fullscreen,
+    }
 }
 
 #[derive(Debug, Clone, Default)]

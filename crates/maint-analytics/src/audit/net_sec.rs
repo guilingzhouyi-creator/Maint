@@ -6,7 +6,9 @@ use maint_core::math::round_n;
 use maint_win32::doh::verify_ports_contract;
 use maint_win32::filesystem_ntfs::get_physical_file_size;
 use maint_win32::memory_pdh::WinProcessInfo;
-use maint_win32::network_win::{query_active_adapters, query_service_state, query_tcp_table, WinServiceState};
+use maint_win32::network_win::{
+    query_active_adapters, query_service_state, query_tcp_table, WinServiceState,
+};
 use maint_win32::os_env::decode_win_cli_bytes;
 use maint_win32::sync::NamedMutex;
 use maint_win32::sys_info::query_defender_telemetry;
@@ -175,16 +177,15 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
 
     let (tcp_rows, tcp_stats) = query_tcp_table();
     let mut wildcard_ports: Vec<u16> = Vec::new();
-    let loopback_only_ports: HashSet<u16> =
-        if let Ok(pc) = PortsConfig::load(&ports_path) {
-            pc.roles
-                .values()
-                .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
-                .map(|r| r.port)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+    let loopback_only_ports: HashSet<u16> = if let Ok(pc) = PortsConfig::load(&ports_path) {
+        pc.roles
+            .values()
+            .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
+            .map(|r| r.port)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     for r in &tcp_rows {
         if r.state == 2
             && (r.local_addr == "0.0.0.0" || r.local_addr == "::")
@@ -312,7 +313,9 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-            n.starts_with("maint_uac_") || n.starts_with("maint-uac-") || n.starts_with("elev-worker-")
+            n.starts_with("maint_uac_")
+                || n.starts_with("maint-uac-")
+                || n.starts_with("elev-worker-")
         })
         .count();
 

@@ -1,6 +1,6 @@
 use super::ingest::{now_unix_secs, IngestStats};
 use super::queries::{
-    cache_hit_pct, query_window_stats, AgentTokenRow, BuiltTokenAnalytics, DailyTokenRow,
+    cache_hit_pct, query_all_window_stats, AgentTokenRow, BuiltTokenAnalytics, DailyTokenRow,
     FallbackUnindexed, ModelTokenRow, MonthlyTokenRow, TokenAnalyticsReport, WorkspaceTokenRow,
 };
 use crate::charts::fmt_commas_u64;
@@ -20,45 +20,16 @@ pub fn build_token_analytics(
     now_ts: Option<f64>,
 ) -> Result<BuiltTokenAnalytics> {
     let now_epoch = now_ts.unwrap_or_else(now_unix_secs);
-    let all_time = query_window_stats(con, 0.0)?;
-    let win_24h = query_window_stats(con, now_epoch - 86_400.0)?;
-    let win_7d = query_window_stats(con, now_epoch - 7.0 * 86_400.0)?;
-    let win_30d = query_window_stats(con, now_epoch - 30.0 * 86_400.0)?;
-
-    let mut indexed_sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
-    {
-        let mut st = con.prepare("SELECT DISTINCT session FROM api_calls WHERE session != ''")?;
-        let iter = st.query_map([], |r| r.get::<_, String>(0))?;
-        for s in iter.flatten() {
-            indexed_sessions.insert(s);
-        }
-    }
-    let mut fb_cnt = 0usize;
-    let (mut fb_req, mut fb_in, mut fb_out, mut fb_cache) = (0i64, 0i64, 0i64, 0i64);
-    {
-        let mut st = con.prepare(
-            "SELECT session, in_tokens, out_tokens, cache_tokens, requests \
-             FROM session_rollups WHERE (in_tokens > 0 OR out_tokens > 0 OR cache_tokens > 0)",
-        )?;
-        let iter = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        for (sid, it, ot, ct, req) in iter.flatten() {
-            if !indexed_sessions.contains(&sid.to_ascii_lowercase()) {
-                fb_cnt += 1;
-                fb_req += req;
-                fb_in += it;
-                fb_out += ot;
-                fb_cache += ct;
-            }
-        }
-    }
+    let win_all = query_all_window_stats(
+        con,
+        now_epoch - 30.0 * 86_400.0,
+        now_epoch - 7.0 * 86_400.0,
+        now_epoch - 86_400.0,
+    )?;
+    let all_time = win_all.all_time;
+    let win_30d = win_all.last30d;
+    let win_7d = win_all.last7d;
+    let win_24h = win_all.last24h;
 
     let mut by_agent = Vec::new();
     {
@@ -186,6 +157,7 @@ pub fn build_token_analytics(
         cr_tok: i64,
         cost: f64,
     }
+    let mut indexed_sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ws_agg: HashMap<String, WsAcc> = HashMap::new();
     {
         let mut st = con.prepare(
@@ -204,6 +176,7 @@ pub fn build_token_analytics(
             ))
         })?;
         for (sid, reqs, i_t, o_t, cr_t, cost) in iter.flatten() {
+            indexed_sessions.insert(sid.to_ascii_lowercase());
             let ws_n = ws_map
                 .get(&sid)
                 .cloned()
@@ -222,6 +195,32 @@ pub fn build_token_analytics(
             acc.out_tok += o_t;
             acc.cr_tok += cr_t;
             acc.cost += cost;
+        }
+    }
+    let mut fb_cnt = 0usize;
+    let (mut fb_req, mut fb_in, mut fb_out, mut fb_cache) = (0i64, 0i64, 0i64, 0i64);
+    {
+        let mut st = con.prepare(
+            "SELECT session, in_tokens, out_tokens, cache_tokens, requests \
+             FROM session_rollups WHERE (in_tokens > 0 OR out_tokens > 0 OR cache_tokens > 0)",
+        )?;
+        let iter = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for (sid, it, ot, ct, req) in iter.flatten() {
+            if !indexed_sessions.contains(&sid.to_ascii_lowercase()) {
+                fb_cnt += 1;
+                fb_req += req;
+                fb_in += it;
+                fb_out += ot;
+                fb_cache += ct;
+            }
         }
     }
     let mut by_workspace: Vec<WorkspaceTokenRow> = ws_agg

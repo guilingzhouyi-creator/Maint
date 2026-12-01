@@ -6,9 +6,17 @@ edition.workspace = true
 [[bin]]
 name = "maint"
 path = "src/main.rs"
+bench = false
+
+[[test]]
+name = "standalone_init"
+bench = false
 
 [lints]
 workspace = true
+
+[features]
+testing = ["maint-core/testing"]
 
 [dependencies]
 maint-core.workspace = true
@@ -18,11 +26,9 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-thiserror.workspace = true
 winreg.workspace = true
 
 [dev-dependencies]

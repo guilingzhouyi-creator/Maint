@@ -5,9 +5,9 @@ use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::Policy;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
-use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::sys_info::find_path_executables;
+use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -62,8 +62,7 @@ pub(super) fn can_execute_candidate(
 ) -> bool {
     let allow_exec =
         !opts.dry_run && (opts.approve || opts.auto_safe_tier1 || policy.autogc.auto_safe_tier1);
-    let id_match =
-        opts.ids.is_empty() || opts.ids.iter().any(|i| i.eq_ignore_ascii_case(&cand.id));
+    let id_match = opts.ids.is_empty() || opts.ids.iter().any(|i| i.eq_ignore_ascii_case(&cand.id));
     let cat_match = opts.categories.is_empty()
         || opts
             .categories
@@ -248,56 +247,56 @@ pub(super) fn execute_candidates_and_lzx(
             sidecar.insert(id.clone(), paths.clone());
             let mut ex = false;
             let mut saved_mb = 0.0;
-                        if !opts.dry_run && (opts.approve || opts.auto_compact_cold) {
-                            let saved_b = compact_paths_lzx(policy, &paths, log_file);
-                            saved_mb = round_n(saved_b as f64 / 1_048_576.0, 1);
-                            ex = true;
-                            executed.push(AutoGcExecutedEntry {
-                                id: id.clone(),
-                                status: "EXECUTED".to_owned(),
-                                reclaimed_mb: saved_mb,
-                            });
-                            if saved_mb > 0.0 {
-                                total_reclaimed_mb += saved_mb;
-                                *by_drive.entry("LZX".to_owned()).or_insert(0.0) += saved_mb;
-                                *by_cat.entry("LZX Compact".to_owned()).or_insert(0.0) += saved_mb;
-                            }
-                        }
-                        let show_mb = if ex { saved_mb } else { est_mb };
-                        candidates.push(AutoGcCandidate {
-                            id: id.clone(),
-                            category: "MagpieArchiveCompact".to_owned(),
-                            title: format!("冷会话/存档 LZX 无损压缩 ({} 文件)", paths.len()),
-                            path: home
-                                .join(r".config\magpie\request-archive")
-                                .display()
-                                .to_string(),
-                            total_bytes: None,
-                            total_gb: round_n(show_mb / 1024.0, 2),
-                            total_mb: show_mb,
-                            reclaimable_bytes: if ex {
-                                0
-                            } else {
-                                (show_mb * 1_048_576.0) as u64
-                            },
-                            reclaimable_gb: if ex {
-                                0.0
-                            } else {
-                                round_n(show_mb / 1024.0, 2)
-                            },
-                            reclaimable_mb: if ex { 0.0 } else { show_mb },
-                            safe_auto: true,
-                            locked: false,
-                            soft_locked: false,
-                            reason: "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned(),
-                            action_kind: "CompactNtfsPaths".to_owned(),
-                            action_meta: json!({
-                                "pathCount": paths.len(),
-                                "samplePaths": paths.iter().take(3).cloned().collect::<Vec<_>>(),
-                                "sidecarRef": format!("autogc-paths.json#{id}"),
-                            }),
-                            executed: ex,
-                        });
+            if !opts.dry_run && (opts.approve || opts.auto_compact_cold) {
+                let saved_b = compact_paths_lzx(policy, &paths, log_file);
+                saved_mb = round_n(saved_b as f64 / 1_048_576.0, 1);
+                ex = true;
+                executed.push(AutoGcExecutedEntry {
+                    id: id.clone(),
+                    status: "EXECUTED".to_owned(),
+                    reclaimed_mb: saved_mb,
+                });
+                if saved_mb > 0.0 {
+                    total_reclaimed_mb += saved_mb;
+                    *by_drive.entry("LZX".to_owned()).or_insert(0.0) += saved_mb;
+                    *by_cat.entry("LZX Compact".to_owned()).or_insert(0.0) += saved_mb;
+                }
+            }
+            let show_mb = if ex { saved_mb } else { est_mb };
+            candidates.push(AutoGcCandidate {
+                id: id.clone(),
+                category: "MagpieArchiveCompact".to_owned(),
+                title: format!("冷会话/存档 LZX 无损压缩 ({} 文件)", paths.len()),
+                path: home
+                    .join(r".config\magpie\request-archive")
+                    .display()
+                    .to_string(),
+                total_bytes: None,
+                total_gb: round_n(show_mb / 1024.0, 2),
+                total_mb: show_mb,
+                reclaimable_bytes: if ex {
+                    0
+                } else {
+                    (show_mb * 1_048_576.0) as u64
+                },
+                reclaimable_gb: if ex {
+                    0.0
+                } else {
+                    round_n(show_mb / 1024.0, 2)
+                },
+                reclaimable_mb: if ex { 0.0 } else { show_mb },
+                safe_auto: true,
+                locked: false,
+                soft_locked: false,
+                reason: "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned(),
+                action_kind: "CompactNtfsPaths".to_owned(),
+                action_meta: json!({
+                    "pathCount": paths.len(),
+                    "samplePaths": paths.iter().take(3).cloned().collect::<Vec<_>>(),
+                    "sidecarRef": format!("autogc-paths.json#{id}"),
+                }),
+                executed: ex,
+            });
         }
     }
     ExecOutcome {

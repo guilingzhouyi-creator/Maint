@@ -39,9 +39,7 @@ pub(super) struct ReportBuildInput<'a> {
     pub tok_res: &'a BuiltTokenAnalytics,
 }
 
-fn collect_devmem_summary(
-    policy: Option<&Policy>,
-) -> (i64, Vec<Value>) {
+fn collect_devmem_summary(policy: Option<&Policy>) -> (i64, Vec<Value>) {
     let devmem_dir_opt: Option<PathBuf> = std::env::var("DEV_MEMORY_PROJECTS_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -61,10 +59,6 @@ fn collect_devmem_summary(
                 p.resolved_dev_drive()
                     .map(|d| d.join(r"dev-memory\projects"))
             })
-        })
-        .or_else(|| {
-            let fallback = PathBuf::from(r"R:\dev-memory\projects");
-            fallback.is_dir().then_some(fallback)
         });
     let mut devmem_dbs = Vec::new();
     let mut devmem_total_active = 0i64;
@@ -495,7 +489,11 @@ pub(super) fn build_unified_reports_and_summary(
 }
 
 fn collect_magpie_memory_counts(home: &Path) -> (usize, usize, usize) {
-    let idx_p = home.join(".config").join("magpie").join("memory").join("index.json");
+    let idx_p = home
+        .join(".config")
+        .join("magpie")
+        .join("memory")
+        .join("index.json");
     let Ok(raw) = std::fs::read_to_string(&idx_p) else {
         return (0, 0, 0);
     };

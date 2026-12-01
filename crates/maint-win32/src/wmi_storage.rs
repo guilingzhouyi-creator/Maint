@@ -1,5 +1,5 @@
-use std::path::Path;
 use maint_core::error::{MaintError, Result};
+use std::path::Path;
 use windows::core::{Interface, BSTR, PCWSTR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -156,14 +156,14 @@ fn get_prop_i64(obj: &IWbemClassObject, name: &str, default: i64) -> i64 {
 
 fn connect_wmi_namespace(ns_str: &str) -> std::result::Result<IWbemServices, MaintError> {
     // SAFETY: local in-proc WMI locator + service connection on caller-initialized COM apartment.
-    let locator: IWbemLocator =
-        unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
-            MaintError::Win32 {
-                api: "CoCreateInstance(WbemLocator)",
-                code: e.code().0 as u32,
-                detail: e.to_string(),
-            }
-        })?;
+    let locator: IWbemLocator = unsafe {
+        CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+    }
+    .map_err(|e| MaintError::Win32 {
+        api: "CoCreateInstance(WbemLocator)",
+        code: e.code().0 as u32,
+        detail: e.to_string(),
+    })?;
     let ns = BSTR::from(ns_str);
     // SAFETY: `ns` is valid WMI namespace BSTR.
     let svc = unsafe {
@@ -320,7 +320,8 @@ pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
         return out;
     };
     let wql = BSTR::from("WQL");
-    let q = BSTR::from("SELECT DriveLetter, FileSystem, FileSystemType, HealthStatus FROM MSFT_Volume");
+    let q =
+        BSTR::from("SELECT DriveLetter, FileSystem, FileSystemType, HealthStatus FROM MSFT_Volume");
     // SAFETY: read-only Storage WMI enumeration.
     let Ok(enm) = (unsafe {
         svc.ExecQuery(
@@ -362,8 +363,9 @@ pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
         let file_system_type = get_prop_i64(obj, "FileSystemType", 0);
         let health_status = get_prop_i64(obj, "HealthStatus", 5);
         let root_str = format!("{drive_letter}\\");
-        let (fs_handle, volume_flags) = crate::wof::query_volume_fs_flags_by_handle(Path::new(&root_str))
-            .unwrap_or_else(|| (filesystem.clone(), 0));
+        let (fs_handle, volume_flags) =
+            crate::wof::query_volume_fs_flags_by_handle(Path::new(&root_str))
+                .unwrap_or_else(|| (filesystem.clone(), 0));
         if filesystem.is_empty() && !fs_handle.is_empty() {
             filesystem = fs_handle;
         }
@@ -391,7 +393,7 @@ pub fn configure_defender_exclusions_and_cpu(exclusions: &[String], cpu_factor: 
     unsafe {
         svc.GetObject(
             &cls_name,
-            WBEM_FLAG_RETURN_IMMEDIATELY,
+            Default::default(),
             None,
             Some(&mut cls_opt),
             None,
@@ -489,12 +491,19 @@ pub fn configure_defender_exclusions_and_cpu(exclusions: &[String], cpu_factor: 
     let m_set: Vec<u16> = "Set".encode_utf16().chain(std::iter::once(0)).collect();
     let mut set_sig: Option<IWbemClassObject> = None;
     // SAFETY: reads parameter signature of `MSFT_MpPreference::Set`.
-    unsafe { cls.GetMethod(PCWSTR(m_set.as_ptr()), 0, &mut set_sig, std::ptr::null_mut()) }
-        .map_err(|e| MaintError::Win32 {
-            api: "MSFT_MpPreference::GetMethod(Set)",
-            code: e.code().0 as u32,
-            detail: e.to_string(),
-        })?;
+    unsafe {
+        cls.GetMethod(
+            PCWSTR(m_set.as_ptr()),
+            0,
+            &mut set_sig,
+            std::ptr::null_mut(),
+        )
+    }
+    .map_err(|e| MaintError::Win32 {
+        api: "MSFT_MpPreference::GetMethod(Set)",
+        code: e.code().0 as u32,
+        detail: e.to_string(),
+    })?;
     if let Some(sig) = set_sig {
         // SAFETY: spawns method input instance from signature.
         let in_inst = unsafe { sig.SpawnInstance(0) }.map_err(|e| MaintError::Win32 {

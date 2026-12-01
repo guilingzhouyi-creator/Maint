@@ -13,28 +13,116 @@ pub struct ConstraintSpec {
 
 /// Complete SSOT catalog of all `CON-*` constraint IDs verified against `governance-matrix.json`.
 pub const CONSTRAINT_SPECS: &[ConstraintSpec] = &[
-    ConstraintSpec { id: "CON-DISK-01", default_fail_sev: "S2_MEDIUM", action_tier: "T2" },
-    ConstraintSpec { id: "CON-DISK-02", default_fail_sev: "S2_MEDIUM", action_tier: "T2_USER_APPROVAL_GATED" },
-    ConstraintSpec { id: "CON-DISK-03", default_fail_sev: "S2_MEDIUM", action_tier: "T3_ELEVATED_BATCH" },
-    ConstraintSpec { id: "CON-CPU-01", default_fail_sev: "S2_MEDIUM", action_tier: "T0_READONLY" },
-    ConstraintSpec { id: "CON-GPU-01", default_fail_sev: "S2_MEDIUM", action_tier: "T0_READONLY" },
-    ConstraintSpec { id: "CON-MEM-01", default_fail_sev: "S2_MEDIUM", action_tier: "T3_ELEVATED_BATCH" },
-    ConstraintSpec { id: "CON-MEM-02", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-MEM-03", default_fail_sev: "S2_MEDIUM", action_tier: "T0_READONLY" },
-    ConstraintSpec { id: "CON-MEM-04", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-PORT-01", default_fail_sev: "S3_HIGH", action_tier: "T0_READONLY" },
-    ConstraintSpec { id: "CON-PORT-02", default_fail_sev: "S3_HIGH", action_tier: "T3_ELEVATED_BATCH" },
-    ConstraintSpec { id: "CON-PORT-03", default_fail_sev: "S3_HIGH", action_tier: "T3_ELEVATED_BATCH" },
-    ConstraintSpec { id: "CON-PORT-04", default_fail_sev: "S4_CRITICAL", action_tier: "T3_ELEVATED_BATCH" },
-    ConstraintSpec { id: "CON-ELEV-01", default_fail_sev: "S3_HIGH", action_tier: "T3_ELEVATED_BATCH" },
-    ConstraintSpec { id: "CON-ELEV-02", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-LOG-01", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-AGENT-01", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-AGENT-02", default_fail_sev: "S2_MEDIUM", action_tier: "T0_READONLY" },
-    ConstraintSpec { id: "CON-INF-01", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-WSL-01", default_fail_sev: "S2_MEDIUM", action_tier: "T1_USER_AUTO_SAFE" },
-    ConstraintSpec { id: "CON-CTX-01", default_fail_sev: "S2_MEDIUM", action_tier: "T0_READONLY" },
-    ConstraintSpec { id: "CON-CTX-02", default_fail_sev: "S1_LOW", action_tier: "T0_READONLY" },
+    ConstraintSpec {
+        id: "CON-DISK-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T2",
+    },
+    ConstraintSpec {
+        id: "CON-DISK-02",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T2_USER_APPROVAL_GATED",
+    },
+    ConstraintSpec {
+        id: "CON-DISK-03",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T3_ELEVATED_BATCH",
+    },
+    ConstraintSpec {
+        id: "CON-CPU-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T0_READONLY",
+    },
+    ConstraintSpec {
+        id: "CON-GPU-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T0_READONLY",
+    },
+    ConstraintSpec {
+        id: "CON-MEM-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T3_ELEVATED_BATCH",
+    },
+    ConstraintSpec {
+        id: "CON-MEM-02",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-MEM-03",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T0_READONLY",
+    },
+    ConstraintSpec {
+        id: "CON-MEM-04",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-PORT-01",
+        default_fail_sev: "S3_HIGH",
+        action_tier: "T0_READONLY",
+    },
+    ConstraintSpec {
+        id: "CON-PORT-02",
+        default_fail_sev: "S3_HIGH",
+        action_tier: "T3_ELEVATED_BATCH",
+    },
+    ConstraintSpec {
+        id: "CON-PORT-03",
+        default_fail_sev: "S3_HIGH",
+        action_tier: "T3_ELEVATED_BATCH",
+    },
+    ConstraintSpec {
+        id: "CON-PORT-04",
+        default_fail_sev: "S4_CRITICAL",
+        action_tier: "T3_ELEVATED_BATCH",
+    },
+    ConstraintSpec {
+        id: "CON-ELEV-01",
+        default_fail_sev: "S3_HIGH",
+        action_tier: "T3_ELEVATED_BATCH",
+    },
+    ConstraintSpec {
+        id: "CON-ELEV-02",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-LOG-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-AGENT-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-AGENT-02",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T0_READONLY",
+    },
+    ConstraintSpec {
+        id: "CON-INF-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-WSL-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T1_USER_AUTO_SAFE",
+    },
+    ConstraintSpec {
+        id: "CON-CTX-01",
+        default_fail_sev: "S2_MEDIUM",
+        action_tier: "T0_READONLY",
+    },
+    ConstraintSpec {
+        id: "CON-CTX-02",
+        default_fail_sev: "S1_LOW",
+        action_tier: "T0_READONLY",
+    },
 ];
 
 #[must_use]

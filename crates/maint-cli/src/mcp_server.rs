@@ -135,13 +135,18 @@ fn dispatch_tool_call(
                 quiet: true,
                 agent_summary: true,
                 include_context,
+                all_zones: false,
             })
             .map_err(|e| (-32000, e.to_string()))?;
             serde_json::from_str::<Value>(&res.agent_summary_json)
                 .map_err(|e| (-32000, e.to_string()))
         }
         "maint_plan" => {
-            let tgt = match args.get("target").and_then(Value::as_str).unwrap_or("clean") {
+            let tgt = match args
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("clean")
+            {
                 "autogc" => CliPlanTarget::Autogc,
                 "all" => CliPlanTarget::All,
                 _ => CliPlanTarget::Clean,
@@ -168,7 +173,10 @@ fn dispatch_tool_call(
                 .get("planPath")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing planPath".to_owned()))?;
-            let approve = args.get("approve").and_then(Value::as_bool).unwrap_or(false);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
             apply_plan_file(Path::new(plan_path), out_dir, dry_run, approve)
                 .map_err(|e| (-32000, e.to_string()))
@@ -219,11 +227,7 @@ fn dispatch_tool_call(
 }
 
 /// Handle a single decoded JSON-RPC 2.0 request/notification value. Returns `None` for notifications.
-pub(crate) fn handle_jsonrpc_value(
-    req: &Value,
-    main_dir: &Path,
-    out_dir: &Path,
-) -> Option<Value> {
+pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id_opt = req.get("id").cloned();
     let is_notif = id_opt.is_none() || id_opt.as_ref().is_some_and(Value::is_null);

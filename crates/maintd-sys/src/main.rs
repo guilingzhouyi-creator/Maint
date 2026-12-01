@@ -14,7 +14,8 @@ use maint_win32::network_win::{
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{enable_ctrl_c_handler, install_shutdown_event, stop_requested};
-use maint_win32::{snapshot_processes, terminate_process_pid};
+use maint_win32::{snapshot_process_names, terminate_process_pid};
+#[cfg(feature = "testing")]
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -42,6 +43,7 @@ const CIRCUIT_BREAK_AFTER: u32 = 5;
     about = "Elevated ProxyBridge Supervisor + Event DoH Guard"
 )]
 struct Args {
+    #[cfg(feature = "testing")]
     #[arg(long)]
     self_test: bool,
     #[arg(long)]
@@ -54,6 +56,7 @@ struct Args {
     skip_doh: bool,
 }
 
+#[cfg(feature = "testing")]
 #[derive(Debug, Serialize)]
 struct SelfTestResult {
     ok: bool,
@@ -129,11 +132,7 @@ fn resolve_proxy_root(cli_root: Option<PathBuf>, policy: &Policy) -> PathBuf {
 }
 
 fn resolve_main_dir(cli_main: Option<PathBuf>) -> PathBuf {
-    resolve_maint_home(
-        cli_main.as_deref(),
-        std::env::current_exe().ok().as_deref(),
-    )
-    .main_dir
+    resolve_maint_home(cli_main.as_deref(), std::env::current_exe().ok().as_deref()).main_dir
 }
 
 struct SysStateSnap<'a> {
@@ -168,8 +167,14 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     }
 }
 
+#[cfg(feature = "testing")]
 fn verify_admin_or_exit(self_test: bool) -> bool {
     self_test || is_current_process_admin()
+}
+
+#[cfg(not(feature = "testing"))]
+fn verify_admin_or_exit() -> bool {
+    is_current_process_admin()
 }
 
 fn resolve_bridge_exe(root: &Path, setup_dir: &Path) -> Option<PathBuf> {
@@ -352,7 +357,7 @@ fn forward_engine_errors(bridge_err: &Path, offset: &mut u64, svc_log: &Path) {
 }
 
 fn detect_huorong_active() -> bool {
-    snapshot_processes(false)
+    snapshot_process_names()
         .iter()
         .any(|p| p.name_lower.contains("hipsmain") || p.name_lower.contains("sysdiag"))
 }
@@ -374,6 +379,7 @@ fn spawn_doh_guard_thread(setup_dir: PathBuf, archive_dir: PathBuf, wake: Arc<Na
 }
 
 fn main() {
+    let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let args = Args::parse();
     let main_dir = resolve_main_dir(args.main_dir);
     let policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
@@ -386,7 +392,11 @@ fn main() {
     let archive_dir = setup_dir.join("archive");
     let svc_log = root.join("service.log");
 
-    if !verify_admin_or_exit(args.self_test) {
+    #[cfg(feature = "testing")]
+    let allow_run = verify_admin_or_exit(args.self_test);
+    #[cfg(not(feature = "testing"))]
+    let allow_run = verify_admin_or_exit();
+    if !allow_run {
         append_svc_log(
             &svc_log,
             "ERROR",
@@ -395,6 +405,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    #[cfg(feature = "testing")]
     if args.self_test {
         let ports_ok = PortsConfig::load(&setup_dir.join("ports.json")).is_ok();
         let exe_ok = resolve_bridge_exe(&root, &setup_dir).is_some();
@@ -516,9 +527,14 @@ fn main() {
         policy.daemon_schedule.stable_polls_after_start,
         STABLE_POLLS_AFTER_START,
     );
-    let cb_after = or_pos_u32(policy.daemon_schedule.circuit_break_after, CIRCUIT_BREAK_AFTER);
+    let cb_after = or_pos_u32(
+        policy.daemon_schedule.circuit_break_after,
+        CIRCUIT_BREAK_AFTER,
+    );
     let hb_sec = or_pos_u64(policy.daemon_schedule.sys_heartbeat_sec, 900);
     let base_poll_ms = or_pos_u32(policy.daemon_schedule.poll_sleep_ms, 3000);
+    let stable_poll_ms = or_pos_u32(policy.daemon_schedule.stable_poll_sleep_ms, 9000);
+    let snap_interval_sec = or_pos_u64(policy.daemon_schedule.state_snapshot_interval_sec, 300);
 
     let bridge_log = root.join("bridge.log");
     let bridge_err = root.join("bridge-error.log");
@@ -539,7 +555,11 @@ fn main() {
         &state_path,
         &SysStateSnap {
             uptime_sec: 0,
-            status: if bridge_enabled { "online" } else { "idle_disabled" },
+            status: if bridge_enabled {
+                "online"
+            } else {
+                "idle_disabled"
+            },
             bridge_enabled,
             bridge_port,
             upstream_port,
@@ -551,7 +571,7 @@ fn main() {
 
     while !stop_requested() {
         if !bridge_enabled {
-            if last_snap.elapsed().as_secs() >= 60 {
+            if last_snap.elapsed().as_secs() >= snap_interval_sec {
                 write_sys_state_snapshot(
                     &state_path,
                     &SysStateSnap {
@@ -578,12 +598,15 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            let _ = stop_ev.wait(base_poll_ms);
+            let _ = stop_ev.wait(stable_poll_ms);
             continue;
         }
-        let procs = snapshot_processes(false);
+        let procs = snapshot_process_names();
         let clash_gui_running = procs.iter().any(|p| {
-            is_configured_upstream(&p.name_lower, &policy.network_profile.upstream_process_names)
+            is_configured_upstream(
+                &p.name_lower,
+                &policy.network_profile.upstream_process_names,
+            )
         });
         let bridge_pids: Vec<u32> = procs
             .iter()
@@ -601,11 +624,11 @@ fn main() {
                     "Clash GUI exited; waiting 5s grace before stopping ProxyBridge",
                 );
                 let _ = stop_ev.wait(5000);
-                let still_up = snapshot_processes(false)
+                let still_up = snapshot_process_names()
                     .iter()
                     .any(|p| is_clash_gui_proc(&p.name_lower));
                 if !still_up {
-                    let cur_pids: Vec<u32> = snapshot_processes(false)
+                    let cur_pids: Vec<u32> = snapshot_process_names()
                         .iter()
                         .filter(|p| is_proxybridge_proc(&p.name_lower))
                         .map(|p| p.pid)
@@ -617,7 +640,7 @@ fn main() {
                     append_svc_log(&svc_log, "INFO", "ProxyBridge stopped after Clash exit");
                 }
             }
-            let _ = stop_ev.wait(3000);
+            let _ = stop_ev.wait(stable_poll_ms);
             continue;
         }
 
@@ -670,6 +693,9 @@ fn main() {
                 );
                 rapid_fails = 0;
                 fault_notified = false;
+            }
+            if stable_hits >= stable_req && rapid_fails == 0 && !state_changed {
+                next_wait_ms = stable_poll_ms;
             }
             if bridge_pids.len() > 1 {
                 let keep_pid = child
@@ -758,7 +784,7 @@ fn main() {
             }
         }
 
-        if state_changed || last_snap.elapsed().as_secs() >= 60 {
+        if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
             write_sys_state_snapshot(
                 &state_path,
                 &SysStateSnap {
@@ -792,7 +818,7 @@ fn main() {
     }
 
     let _ = wake_ev.signal();
-    let final_pids: Vec<u32> = snapshot_processes(false)
+    let final_pids: Vec<u32> = snapshot_process_names()
         .iter()
         .filter(|p| is_proxybridge_proc(&p.name_lower))
         .map(|p| p.pid)
@@ -818,10 +844,26 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "testing")]
     #[test]
     fn non_admin_guard_contract_blocks_unprivileged_daemon_unless_self_test() {
         assert!(verify_admin_or_exit(true));
         assert_eq!(verify_admin_or_exit(false), is_current_process_admin());
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[test]
+    fn non_admin_guard_contract_requires_admin_without_testing_feature() {
+        assert_eq!(verify_admin_or_exit(), is_current_process_admin());
+    }
+
+    #[test]
+    fn cli_parser_contract_gates_self_test_flag() {
+        let parsed = Args::try_parse_from(["maintd-sys", "--self-test"]);
+        #[cfg(feature = "testing")]
+        assert!(parsed.is_ok());
+        #[cfg(not(feature = "testing"))]
+        assert!(parsed.is_err());
     }
 
     #[test]

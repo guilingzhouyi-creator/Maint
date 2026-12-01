@@ -279,7 +279,10 @@ pub fn invoke_context_audit(
         let af_ver = val_str(drift, "version").unwrap_or_else(|| "unknown".to_owned());
         let af_upd = val_str(drift, "autoUpdate").unwrap_or_else(|| "unknown".to_owned());
         let af_spills = val_i64(drift, "spillsCount").unwrap_or(0);
-        let af_spill_mb = round_n(val_i64(drift, "spillsBytes").unwrap_or(0) as f64 / 1_048_576.0, 2);
+        let af_spill_mb = round_n(
+            val_i64(drift, "spillsBytes").unwrap_or(0) as f64 / 1_048_576.0,
+            2,
+        );
         let af_calls = val_i64(tel, "agyFastCalls30d").unwrap_or(0);
         let af_ops = val_i64(tel, "agyFastLogicalOps30d").unwrap_or(0);
         let af_cli = val_i64(tel, "agyFastCliCalls30d").unwrap_or(0);

@@ -105,6 +105,14 @@ pub struct GovernorTickReport {
     pub log_distill_ran: bool,
     #[serde(rename = "autoGcTriggered")]
     pub auto_gc_triggered: bool,
+    #[serde(rename = "recommendedNextSec")]
+    pub recommended_next_sec: u64,
+    #[serde(rename = "onAcPower")]
+    pub on_ac_power: bool,
+    #[serde(rename = "userIdleSec")]
+    pub user_idle_sec: Option<u64>,
+    #[serde(rename = "cpuUtilPct")]
+    pub cpu_util_pct: Option<f64>,
 }
 
 pub(super) fn load_state(path: &Path) -> GovernorState {
@@ -390,7 +398,9 @@ pub(super) fn run_temp_micro_hygiene(
         for ent in rd.flatten() {
             let p = ent.path();
             let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if !crate::shared::is_proc_macro_temp_dir(nm, p.is_dir()) && !nm.starts_with("rust-analyzer") {
+            if !crate::shared::is_proc_macro_temp_dir(nm, p.is_dir())
+                && !nm.starts_with("rust-analyzer")
+            {
                 continue;
             }
             if ra_busy {
@@ -594,7 +604,8 @@ pub(super) fn govern_wsl_idle(
         return "active".to_owned();
     }
     state.wsl_idle_streak = state.wsl_idle_streak.saturating_add(1);
-    let min_probes = maint_core::config::or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
+    let min_probes =
+        maint_core::config::or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
     let min_idle_m = if policy.wsl_governor.idle_shutdown_minutes > 0.0 {
         policy.wsl_governor.idle_shutdown_minutes
     } else {

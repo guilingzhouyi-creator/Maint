@@ -149,6 +149,82 @@ pub struct WindowTokenStats {
     pub credits: f64,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct AllWindowTokenStats {
+    pub(super) all_time: WindowTokenStats,
+    pub(super) last30d: WindowTokenStats,
+    pub(super) last7d: WindowTokenStats,
+    pub(super) last24h: WindowTokenStats,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_win_stats(
+    reqs: i64,
+    errs: i64,
+    i_t: i64,
+    o_t: i64,
+    cr_t: i64,
+    cw_t: i64,
+    r_t: i64,
+    cost: f64,
+    cred: f64,
+) -> WindowTokenStats {
+    WindowTokenStats {
+        requests: reqs,
+        ok_requests: (reqs - errs).max(0),
+        error_requests: errs,
+        in_tokens: i_t,
+        out_tokens: o_t,
+        cache_read_tokens: cr_t,
+        cache_write_tokens: cw_t,
+        reasoning_tokens: r_t,
+        cache_hit_pct: cache_hit_pct(i_t, cr_t),
+        cost_usd: round_n(cost, 4),
+        credits: round_n(cred, 4),
+    }
+}
+
+/// Compute all 4 time-window aggregations (`all`, `30d`, `7d`, `24h`) in a single pass over `api_calls`.
+pub(super) fn query_all_window_stats(
+    con: &Connection,
+    min_30d: f64,
+    min_7d: f64,
+    min_24h: f64,
+) -> Result<AllWindowTokenStats> {
+    con.query_row(
+        "SELECT \
+         COUNT(*), COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(credits),0.0), \
+         COALESCE(SUM(CASE WHEN epoch >= ?1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 AND is_error=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN input_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN output_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN reasoning_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN cost_usd ELSE 0.0 END),0.0), COALESCE(SUM(CASE WHEN epoch >= ?1 THEN credits ELSE 0.0 END),0.0), \
+         COALESCE(SUM(CASE WHEN epoch >= ?2 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 AND is_error=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN input_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN output_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN reasoning_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN cost_usd ELSE 0.0 END),0.0), COALESCE(SUM(CASE WHEN epoch >= ?2 THEN credits ELSE 0.0 END),0.0), \
+         COALESCE(SUM(CASE WHEN epoch >= ?3 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 AND is_error=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN input_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN output_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN cache_read_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN cache_write_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN reasoning_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN cost_usd ELSE 0.0 END),0.0), COALESCE(SUM(CASE WHEN epoch >= ?3 THEN credits ELSE 0.0 END),0.0) \
+         FROM api_calls",
+        params![min_30d, min_7d, min_24h],
+        |r| {
+            let slice = |base: usize| -> rusqlite::Result<WindowTokenStats> {
+                Ok(build_win_stats(
+                    r.get(base)?,
+                    r.get(base + 1)?,
+                    r.get(base + 2)?,
+                    r.get(base + 3)?,
+                    r.get(base + 4)?,
+                    r.get(base + 5)?,
+                    r.get(base + 6)?,
+                    r.get(base + 7)?,
+                    r.get(base + 8)?,
+                ))
+            };
+            Ok(AllWindowTokenStats {
+                all_time: slice(0)?,
+                last30d: slice(9)?,
+                last7d: slice(18)?,
+                last24h: slice(27)?,
+            })
+        },
+    )
+    .map_err(Into::into)
+}
+
+#[allow(dead_code)]
 pub(super) fn query_window_stats(con: &Connection, min_epoch: f64) -> Result<WindowTokenStats> {
     con.query_row(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END),0), \
@@ -158,28 +234,17 @@ pub(super) fn query_window_stats(con: &Connection, min_epoch: f64) -> Result<Win
          FROM api_calls WHERE epoch >= ?1",
         params![min_epoch],
         |r| {
-            let reqs: i64 = r.get(0)?;
-            let errs: i64 = r.get(1)?;
-            let i_t: i64 = r.get(2)?;
-            let o_t: i64 = r.get(3)?;
-            let cr_t: i64 = r.get(4)?;
-            let cw_t: i64 = r.get(5)?;
-            let r_t: i64 = r.get(6)?;
-            let cost: f64 = r.get(7)?;
-            let cred: f64 = r.get(8)?;
-            Ok(WindowTokenStats {
-                requests: reqs,
-                ok_requests: (reqs - errs).max(0),
-                error_requests: errs,
-                in_tokens: i_t,
-                out_tokens: o_t,
-                cache_read_tokens: cr_t,
-                cache_write_tokens: cw_t,
-                reasoning_tokens: r_t,
-                cache_hit_pct: cache_hit_pct(i_t, cr_t),
-                cost_usd: round_n(cost, 4),
-                credits: round_n(cred, 4),
-            })
+            Ok(build_win_stats(
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
         },
     )
     .map_err(Into::into)
@@ -311,4 +376,109 @@ pub struct BuiltTokenAnalytics {
     pub report: TokenAnalyticsReport,
     pub json_path: PathBuf,
     pub md_path: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_ledger::ingest::open_ledger;
+
+    #[test]
+    fn single_pass_window_query_matches_individual_window_queries() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let Ok(con) = open_ledger(&td.path().join("ledger.sqlite")) else {
+            return;
+        };
+        let now = 1_800_000_000.0_f64;
+        let samples = [
+            (
+                "k1",
+                now - 3600.0,
+                "2026-11-30",
+                "2026-11",
+                100i64,
+                20i64,
+                300i64,
+                0.01,
+                0i64,
+            ),
+            (
+                "k2",
+                now - 3.0 * 86_400.0,
+                "2026-11-27",
+                "2026-11",
+                200,
+                40,
+                500,
+                0.02,
+                1,
+            ),
+            (
+                "k3",
+                now - 15.0 * 86_400.0,
+                "2026-11-15",
+                "2026-11",
+                400,
+                80,
+                900,
+                0.04,
+                0,
+            ),
+            (
+                "k4",
+                now - 45.0 * 86_400.0,
+                "2026-10-16",
+                "2026-10",
+                800,
+                160,
+                1000,
+                0.08,
+                0,
+            ),
+        ];
+        for (k, ep, day, mo, it, ot, cr, cost, err) in samples {
+            assert!(con
+                .execute(
+                    "INSERT INTO api_calls (call_key, ts, epoch, day, month, source, agent, model, provider, session, input_tokens, output_tokens, cache_read_tokens, cost_usd, is_error) \
+                     VALUES (?1, 't', ?2, ?3, ?4, 'gw', 'agy', 'm', 'p', 's1', ?5, ?6, ?7, ?8, ?9)",
+                    params![k, ep, day, mo, it, ot, cr, cost, err],
+                )
+                .is_ok());
+        }
+        let Ok(all_res) = query_all_window_stats(
+            &con,
+            now - 30.0 * 86_400.0,
+            now - 7.0 * 86_400.0,
+            now - 86_400.0,
+        ) else {
+            return;
+        };
+        let ref_all = query_window_stats(&con, 0.0).ok();
+        let ref_30d = query_window_stats(&con, now - 30.0 * 86_400.0).ok();
+        let ref_7d = query_window_stats(&con, now - 7.0 * 86_400.0).ok();
+        let ref_24h = query_window_stats(&con, now - 86_400.0).ok();
+        assert_eq!(
+            all_res.all_time.requests,
+            ref_all.as_ref().map_or(-1, |x| x.requests)
+        );
+        assert_eq!(
+            all_res.all_time.in_tokens,
+            ref_all.as_ref().map_or(-1, |x| x.in_tokens)
+        );
+        assert_eq!(
+            all_res.last30d.requests,
+            ref_30d.as_ref().map_or(-1, |x| x.requests)
+        );
+        assert_eq!(
+            all_res.last7d.error_requests,
+            ref_7d.as_ref().map_or(-1, |x| x.error_requests)
+        );
+        assert_eq!(
+            all_res.last24h.in_tokens,
+            ref_24h.as_ref().map_or(-1, |x| x.in_tokens)
+        );
+        assert!(
+            (all_res.last30d.cost_usd - ref_30d.as_ref().map_or(0.0, |x| x.cost_usd)).abs() < 1e-6
+        );
+    }
 }

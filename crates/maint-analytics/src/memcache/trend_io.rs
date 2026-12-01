@@ -14,7 +14,6 @@ pub(super) fn read_jsonl_safe(path: &Path) -> Vec<Value> {
     RollingStore::<Value>::new(path, 0).read_all()
 }
 
-
 /// Append or dedup-replace latest scheduled entry into `runtime-trend.jsonl`, keeping at most `max_rows` lines.
 pub fn save_maint_runtime_trend_entry(
     trend_path: &Path,
@@ -144,7 +143,6 @@ pub fn save_maint_runtime_trend_entry(
     })
 }
 
-
 pub(super) fn resolve_boot_segment(sorted: &[TrendPt], lookback_hours: i64) -> &[TrendPt] {
     let Some(last) = sorted.last() else {
         return &[];
@@ -206,7 +204,6 @@ where
     }
     Some(round_n(num / den, 3))
 }
-
 
 pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt> {
     let dt = val_str(tr, "ts").and_then(|s| parse_utc_flex(&s))?;
@@ -306,7 +303,6 @@ pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt>
     })
 }
 
-
 pub(super) fn avg_opt(vals: &[f64], digits: i32) -> Option<f64> {
     if vals.is_empty() {
         None
@@ -331,4 +327,3 @@ pub(super) fn max_opt(vals: &[f64], digits: i32) -> Option<f64> {
         .reduce(f64::max)
         .map(|v| round_n(v, digits))
 }
-

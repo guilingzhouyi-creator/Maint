@@ -37,22 +37,56 @@ pub(super) struct TranscriptCacheEntry {
 }
 
 fn count_agy_fast_logical_ops(tool_name: &str, args: &Value) -> usize {
+    let parsed_storage: Option<Value> = match args {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+        _ => None,
+    };
+    let effective = parsed_storage.as_ref().unwrap_or(args);
     if tool_name.ends_with("batch_search") || tool_name == "batch_search" {
-        return args.get("queries").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+        return effective
+            .get("queries")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len)
+            .max(1);
     }
     if tool_name.ends_with("apply_edits") || tool_name == "apply_edits" {
-        return args.get("edits").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+        if let Some(arr) = effective.get("edits").and_then(Value::as_array) {
+            return arr.len().max(1);
+        }
+        if let Some(edits_str) = effective.get("edits").and_then(Value::as_str) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(edits_str) {
+                return arr.len().max(1);
+            }
+        }
+        return 1;
     }
     if tool_name.ends_with("run_checks") || tool_name == "run_checks" {
-        return args.get("commands").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+        return effective
+            .get("commands")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len)
+            .max(1);
     }
     if tool_name.ends_with("quick_outline") || tool_name == "quick_outline" {
-        return args.get("paths").and_then(Value::as_array).map_or(1, Vec::len).max(1);
+        return effective
+            .get("paths")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len)
+            .max(1);
     }
     if tool_name.ends_with("read_slices") || tool_name == "read_slices" {
-        let o = args.get("outlines").and_then(Value::as_array).map_or(0, Vec::len);
-        let s = args.get("slices").and_then(Value::as_array).map_or(0, Vec::len);
-        let lr = args.get("lineRanges").and_then(Value::as_array).map_or(0, Vec::len);
+        let o = effective
+            .get("outlines")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let s = effective
+            .get("slices")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let lr = effective
+            .get("lineRanges")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         return (o + s + lr).max(1);
     }
     1
@@ -209,8 +243,10 @@ pub(super) fn collect_transcript_telemetry(
         mcp_all: HashMap::new(),
         mcp_30d: HashMap::new(),
     };
-    let mut parsed_fresh = 0usize;
-
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache_exists = cache_path.is_file();
+    let mut entries: Vec<(String, std::path::PathBuf, u64, f64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&brain_dir) {
         for ent in rd.flatten() {
             let conv_dir = ent.path();
@@ -236,6 +272,14 @@ pub(super) fn collect_transcript_telemetry(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_owned();
+            entries.push((cid, tpath, sz, mt));
+        }
+    }
+
+    let fresh_counter = AtomicUsize::new(0);
+    let resolved: Vec<(String, f64, TranscriptCacheEntry)> = entries
+        .into_par_iter()
+        .map(|(cid, tpath, sz, mt)| {
             let rec = match cache.get(&cid) {
                 Some(c)
                     if c.schema == TRANSCRIPT_CACHE_VER
@@ -245,54 +289,83 @@ pub(super) fn collect_transcript_telemetry(
                     c.clone()
                 }
                 _ => {
-                    parsed_fresh += 1;
+                    fresh_counter.fetch_add(1, Ordering::Relaxed);
                     parse_one_transcript(&tpath, sz, mt)
                 }
             };
-            new_cache.insert(cid, rec.clone());
+            (cid, mt, rec)
+        })
+        .collect();
+    let parsed_fresh = fresh_counter.load(Ordering::Relaxed);
 
-            let age_days = (now - mt) / 86_400.0;
-            let in_roll = age_days <= rolling_days as f64;
-            let in_recent = age_days <= recent_days as f64;
-            agg.sessions_total += 1;
+    for (cid, mt, rec) in resolved {
+        new_cache.insert(cid, rec.clone());
+        let age_days = (now - mt) / 86_400.0;
+        let in_roll = age_days <= rolling_days as f64;
+        let in_recent = age_days <= recent_days as f64;
+        agg.sessions_total += 1;
+        if in_roll {
+            agg.sessions_30d += 1;
+            agg.steps_30d += rec.steps;
+            agg.sum_in_30d += rec.sum_in;
+            agg.sum_cache_30d += rec.sum_cache;
+            agg.agy_fast_calls_30d += rec.agy_fast_calls;
+            agg.agy_fast_ops_30d += rec.agy_fast_logical_ops;
+            agg.agy_fast_cli_30d += rec.agy_fast_cli_calls;
+        }
+        for (sk, cnt) in &rec.skill_reads {
+            *agg.skill_all.entry(sk.clone()).or_insert(0) += *cnt;
+            *agg.skill_sessions.entry(sk.clone()).or_insert(0) += 1;
             if in_roll {
-                agg.sessions_30d += 1;
-                agg.steps_30d += rec.steps;
-                agg.sum_in_30d += rec.sum_in;
-                agg.sum_cache_30d += rec.sum_cache;
-                agg.agy_fast_calls_30d += rec.agy_fast_calls;
-                agg.agy_fast_ops_30d += rec.agy_fast_logical_ops;
-                agg.agy_fast_cli_30d += rec.agy_fast_cli_calls;
+                *agg.skill_30d.entry(sk.clone()).or_insert(0) += *cnt;
             }
-            for (sk, cnt) in &rec.skill_reads {
-                *agg.skill_all.entry(sk.clone()).or_insert(0) += *cnt;
-                *agg.skill_sessions.entry(sk.clone()).or_insert(0) += 1;
-                if in_roll {
-                    *agg.skill_30d.entry(sk.clone()).or_insert(0) += *cnt;
-                }
-                if in_recent {
-                    *agg.skill_14d.entry(sk.clone()).or_insert(0) += *cnt;
-                }
+            if in_recent {
+                *agg.skill_14d.entry(sk.clone()).or_insert(0) += *cnt;
             }
-            for (sb, cnt) in &rec.subagent_calls {
-                *agg.sub_all.entry(sb.clone()).or_insert(0) += *cnt;
-                *agg.sub_sessions.entry(sb.clone()).or_insert(0) += 1;
-                if in_roll {
-                    *agg.sub_30d.entry(sb.clone()).or_insert(0) += *cnt;
-                }
+        }
+        for (sb, cnt) in &rec.subagent_calls {
+            *agg.sub_all.entry(sb.clone()).or_insert(0) += *cnt;
+            *agg.sub_sessions.entry(sb.clone()).or_insert(0) += 1;
+            if in_roll {
+                *agg.sub_30d.entry(sb.clone()).or_insert(0) += *cnt;
             }
-            for (mc, cnt) in &rec.mcp_calls {
-                *agg.mcp_all.entry(mc.clone()).or_insert(0) += *cnt;
-                if in_roll {
-                    *agg.mcp_30d.entry(mc.clone()).or_insert(0) += *cnt;
-                }
+        }
+        for (mc, cnt) in &rec.mcp_calls {
+            *agg.mcp_all.entry(mc.clone()).or_insert(0) += *cnt;
+            if in_roll {
+                *agg.mcp_30d.entry(mc.clone()).or_insert(0) += *cnt;
             }
         }
     }
 
-    if let Ok(js) = serde_json::to_string(&new_cache) {
-        let _ = write_atomic_utf8(cache_path, &js);
+    if parsed_fresh > 0 || !cache_exists || new_cache.len() != cache.len() {
+        if let Ok(js) = serde_json::to_string(&new_cache) {
+            let _ = write_atomic_utf8(cache_path, &js);
+        }
     }
     (agg, parsed_fresh)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::count_agy_fast_logical_ops;
+    use serde_json::json;
+
+    #[test]
+    fn count_agy_fast_logical_ops_handles_both_object_and_stringified_arguments() {
+        assert_eq!(
+            count_agy_fast_logical_ops(
+                "batch_search",
+                &json!("{\"queries\":[{\"type\":\"text\",\"pattern\":\"a\"},{\"type\":\"glob\",\"pattern\":\"*\"}]}")
+            ),
+            2
+        );
+        assert_eq!(
+            count_agy_fast_logical_ops(
+                "apply_edits",
+                &json!({"edits": "[{\"path\":\"a.rs\",\"hunks\":[]},{\"path\":\"b.rs\",\"hunks\":[]},{\"path\":\"c.rs\",\"hunks\":[]}]"})
+            ),
+            3
+        );
+    }
+}

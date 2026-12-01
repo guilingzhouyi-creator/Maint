@@ -101,4 +101,3 @@ pub(super) fn extract_uuid_from_filename(name: &str) -> Option<String> {
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_ascii_lowercase())
 }
-

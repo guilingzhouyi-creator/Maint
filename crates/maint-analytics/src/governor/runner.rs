@@ -5,21 +5,26 @@ use super::runtime_guards::{
 };
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
-use crate::logs::{invoke_maint_log_distill, invoke_maint_log_retention};
+use crate::logs::{
+    invoke_maint_log_distill, invoke_maint_log_retention, save_maint_boot_snapshot_entry,
+};
 use crate::memcache::{build_maint_mem_cache_report, save_maint_runtime_trend_entry};
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, or_pos_u32, Policy};
+use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::{
-    compute_mem_cache_delta, compute_top_io_rates, query_os_memory_quick, round_n,
-    snapshot_process_io_bytes, snapshot_processes, PdhSampler, WinProcessInfo,
+    compute_mem_cache_delta, compute_proc_perf_deltas, query_os_memory_quick,
+    query_power_and_idle_status, round_n, snapshot_proc_perf_baseline, snapshot_processes,
+    PdhSampler, WinProcessInfo,
 };
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sync::with_named_mutex;
-use maint_win32::sys_info::{query_os_boot_and_uptime, query_pagefile_usage};
+use maint_win32::sys_info::{
+    query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -62,7 +67,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             };
             let wsl_action = if opts.wsl_only && !opts.skip_wsl {
                 if opts.immediate_if_idle {
-                    state.wsl_idle_streak = or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
+                    state.wsl_idle_streak =
+                        or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
                     state.wsl_last_active_utc = None;
                 }
                 govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
@@ -96,11 +102,15 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 memcache_rebuilt: false,
                 log_distill_ran: false,
                 auto_gc_triggered: false,
+                recommended_next_sec: or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300),
+                on_ac_power: query_power_and_idle_status().on_ac_power,
+                user_idle_sec: None,
+                cpu_util_pct: None,
             });
         }
 
         let sampler = PdhSampler::open_system_monitor(false).ok();
-        let io_pre = snapshot_process_io_bytes();
+        let perf_pre = snapshot_proc_perf_baseline();
         let io_t0 = Instant::now();
         let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
         if t0.is_some() {
@@ -109,6 +119,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let procs = snapshot_processes(true);
         let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
         let os_mem = query_os_memory_quick()?;
+        let pwr_idle = query_power_and_idle_status();
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
         let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
         let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
         let t1 = sampler.as_ref().and_then(|s| s.collect().ok());
@@ -144,9 +158,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "skipped".to_owned()
         } else {
             if opts.immediate_if_idle {
-                state.wsl_idle_streak = state
-                    .wsl_idle_streak
-                    .max(or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3));
+                state.wsl_idle_streak = state.wsl_idle_streak.max(or_pos_u32(
+                    policy.wsl_governor.min_consecutive_idle_probes,
+                    3,
+                ));
                 state.wsl_last_active_utc = None;
             }
             govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
@@ -211,7 +226,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .map(|(f, m)| format!("{f}:{}M", round_n(m, 1)))
             .collect();
 
-        let top_io3 = compute_top_io_rates(&io_pre, &procs, io_elapsed_sec);
+        let perf_rates = compute_proc_perf_deltas(&perf_pre, &procs, io_elapsed_sec, logical_cores);
+        let top_io3 = perf_rates.top_io3;
         let static_cnt = procs
             .iter()
             .filter(|p| {
@@ -220,7 +236,36 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             })
             .count();
 
-        let trend_entry = json!({
+        let boot_win_max = policy.daemon_schedule.boot_spike_window_min as f64;
+        if !opts.dry_run && boot_win_max > 0.0 && up_min <= boot_win_max {
+            let hib = query_hiberboot_enabled().unwrap_or(0);
+            let sysm = query_sysmain_state();
+            let boot_payload =
+                crate::shared::build_boot_snapshot_payload(&crate::shared::BootSnapshotInput {
+                    policy: &policy,
+                    procs: &procs,
+                    os_mem: &os_mem,
+                    mc_delta: &delta,
+                    boot_utc,
+                    now_iso: &now_iso,
+                    uptime_hours: up_hr,
+                    pagefile_used_mb: pf_used_mb,
+                    pagefile_peak_mb: pf_peak_mb,
+                    hiberboot: hib,
+                    sysmain: &sysm,
+                    cpu_pct: delta.cpu_util_pct,
+                    boot_win_max_min: boot_win_max,
+                });
+            let _ = save_maint_boot_snapshot_entry(
+                &log_dir.join("boot-snapshots.jsonl"),
+                Some(&boot_payload),
+                120,
+                90,
+            );
+        }
+
+        let mut trend_map = serde_json::Map::new();
+        let trend_part1 = json!({
             "ts": now_iso,
             "reason": opts.reason,
             "usedGb": os_mem.used_gb,
@@ -231,13 +276,32 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "standbySqueezed": delta.standby_squeezed,
             "modifiedMb": delta.modified_mb,
             "sysCacheMb": delta.sys_cache_mb,
+            "sysCacheGb": os_mem.system_cache_gb,
             "compMb": comp_mb,
             "commitPct": os_mem.commit_pct,
+            "commitPeakGb": os_mem.commit_peak_gb,
             "nonPagedGb": os_mem.non_paged_gb,
+            "kernelTotGb": os_mem.kernel_total_gb,
+            "poolNpMb": delta.pool_nonpaged_mb,
+            "poolPgMb": delta.pool_paged_mb,
+            "osProcs": os_mem.process_count,
+            "osHandles": os_mem.handle_count,
+            "osThreads": os_mem.thread_count,
             "pfUsedMb": pf_used_mb,
             "pfPeakMb": pf_peak_mb,
             "pagesInSec": delta.pages_input_per_sec,
             "repurposedSec": delta.repurposed_per_sec,
+            "wcopySec": delta.write_copies_per_sec,
+        });
+        let trend_part2 = json!({
+            "cpuPct": delta.cpu_util_pct,
+            "gpuDedMb": delta.gpu_dedicated_mb,
+            "gpuShrMb": delta.gpu_shared_mb,
+            "onAc": pwr_idle.on_ac_power,
+            "battPct": pwr_idle.battery_pct,
+            "pwrSaver": pwr_idle.power_saver,
+            "idleSec": pwr_idle.user_idle_sec,
+            "fullscreen": pwr_idle.foreground_fullscreen,
             "copyActive": delta.copy_read_active,
             "copyHitPct": delta.copy_read_hit_pct,
             "copyHitDeltaPct": delta.copy_read_hit_delta_pct,
@@ -258,9 +322,18 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "top3": top3,
             "topFam3": top_fam3,
             "topIo3": top_io3,
+            "topCpu3": perf_rates.top_cpu3,
+            "topFaults3": perf_rates.top_faults3,
+            "topGui3": perf_rates.top_gui3,
             "bootTimeUtc": boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             "uptimeHours": up_hr,
         });
+        for part in [trend_part1, trend_part2] {
+            if let serde_json::Value::Object(m) = part {
+                trend_map.extend(m);
+            }
+        }
+        let trend_entry = serde_json::Value::Object(trend_map);
 
         let trend_rows = if !opts.dry_run {
             let max_r = if policy.runtime_monitoring.trend_max_rows > 0 {
@@ -395,8 +468,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let mut auto_gc_triggered = false;
         if !opts.dry_run && policy.autogc.governor_auto_trigger {
             let c_free_val = c_free.unwrap_or(999.0);
-            let r_trig =
-                r_free.is_some_and(|r| r < or_pos_f64(policy.autogc.auto_prune_r_drive_below_gb, 25.0));
+            let r_trig = r_free
+                .is_some_and(|r| r < or_pos_f64(policy.autogc.auto_prune_r_drive_below_gb, 25.0));
             let c_trig = c_free_val < or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
             let cool_h = if r_trig {
                 or_pos_f64(policy.autogc.governor_r_yellow_cooldown_hours, 4.0)
@@ -419,6 +492,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     categories: Vec::new(),
                     compact_only: false,
                     include_soft_locked: false,
+                    interleaved: !r_trig,
+                    all_zones: false,
                 });
                 state.last_auto_gc_utc = Some(now_iso.clone());
                 auto_gc_triggered = true;
@@ -460,6 +535,34 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             });
         }
 
+        let normal_iv = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
+        let idle_iv = or_pos_u64(policy.daemon_schedule.governor_idle_interval_sec, 600);
+        let pressure_iv = or_pos_u64(policy.daemon_schedule.governor_pressure_interval_sec, 120);
+        let recommended_next_sec = if !pwr_idle.on_ac_power
+            || pwr_idle.power_saver
+            || (pwr_idle.foreground_fullscreen
+                && os_mem.commit_pct < 75.0
+                && spike_triggers.is_empty())
+        {
+            idle_iv
+        } else if os_mem.commit_pct >= 75.0
+            || !spike_triggers.is_empty()
+            || inf_action == "active"
+            || matches!(
+                delta.cache_regime.as_str(),
+                "HARD_FAULT_BURST" | "REPURPOSE_THRASH" | "STANDBY_SQUEEZE" | "COLD_SCAN_LOW_HIT"
+            )
+        {
+            pressure_iv
+        } else if os_mem.commit_pct < 60.0
+            && delta.cache_regime == "HEALTHY_WARM"
+            && pwr_idle.user_idle_sec.is_some_and(|s| s >= 180)
+        {
+            idle_iv
+        } else {
+            normal_iv
+        };
+
         Ok(GovernorTickReport {
             ts: now_iso,
             op_id,
@@ -481,6 +584,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             memcache_rebuilt,
             log_distill_ran,
             auto_gc_triggered,
+            recommended_next_sec,
+            on_ac_power: pwr_idle.on_ac_power,
+            user_idle_sec: pwr_idle.user_idle_sec,
+            cpu_util_pct: delta.cpu_util_pct,
         })
     })
 }

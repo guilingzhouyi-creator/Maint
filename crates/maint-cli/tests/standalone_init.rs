@@ -54,23 +54,28 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
     }
 
     // 2. Verify `MAINT_HOME` environment variable discovery without explicit `--home`
-    let self_out = Command::new(exe)
+    let cap_env_out = Command::new(exe)
         .env("MAINT_HOME", home)
-        .arg("self-test")
+        .args(["--format", "jsonl", "capabilities"])
         .output();
-    assert!(self_out.is_ok(), "failed to spawn maint self-test");
-    let Ok(self_res) = self_out else {
+    assert!(cap_env_out.is_ok(), "failed to spawn maint capabilities");
+    let Ok(cap_env_res) = cap_env_out else {
         return;
     };
-    assert!(self_res.status.success());
-    let self_json: Result<Value, _> = serde_json::from_slice(&self_res.stdout);
-    assert!(self_json.is_ok());
-    if let Ok(v) = self_json {
+    assert!(cap_env_res.status.success());
+    let cap_env_json: Result<Value, _> = serde_json::from_slice(&cap_env_res.stdout);
+    assert!(cap_env_json.is_ok());
+    if let Ok(v) = cap_env_json {
         assert_eq!(
             v.get("homeSource").and_then(Value::as_str),
             Some("env:MAINT_HOME")
         );
         assert_eq!(v.get("initialized").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            v.pointer("/capabilities/homeSource")
+                .and_then(Value::as_str),
+            Some("env:MAINT_HOME")
+        );
     }
 
     // 3. Verify Quick audit runs cleanly against the isolated fresh home without host coupling
@@ -147,9 +152,9 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
         let parsed: Result<Value, _> = serde_json::from_str(line.trim());
         assert!(parsed.is_ok(), "capabilities JSONL parse failed: {line}");
         assert_eq!(
-            parsed
-                .ok()
-                .and_then(|v| v.pointer("/catalogs/constraintCount").and_then(Value::as_u64)),
+            parsed.ok().and_then(|v| v
+                .pointer("/catalogs/constraintCount")
+                .and_then(Value::as_u64)),
             Some(22)
         );
     }
@@ -208,14 +213,21 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
 
     // 7. Invalid CLI args with `--format json` emit exit 30 + MaintErrorEnvelope
     let bad_out = Command::new(exe)
-        .args(["--format", "json", "clean", "--include-protected-exceptions"])
+        .args([
+            "--format",
+            "json",
+            "clean",
+            "--include-protected-exceptions",
+        ])
         .output();
     assert!(bad_out.is_ok());
     if let Ok(bo) = bad_out {
         assert_eq!(bo.status.code(), Some(30));
         let env_v: Result<Value, _> = serde_json::from_slice(&bo.stdout);
         assert_eq!(
-            env_v.ok().and_then(|v| v.get("exitCode").and_then(Value::as_i64)),
+            env_v
+                .ok()
+                .and_then(|v| v.get("exitCode").and_then(Value::as_i64)),
             Some(30)
         );
     }

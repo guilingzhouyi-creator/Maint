@@ -49,8 +49,13 @@ fn enable_time_zone_privilege() -> bool {
 
     let mut tok = std::ptr::null_mut();
     // SAFETY: queries current process token with privilege-adjust access.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) }
-        == 0
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut tok,
+        )
+    } == 0
     {
         return false;
     }
@@ -249,7 +254,10 @@ mod tests {
 
     #[test]
     fn lookup_and_dynamic_tz_enum_behave_safely() {
-        assert_eq!(iana_to_windows_tz("Asia/Shanghai"), Some("China Standard Time"));
+        assert_eq!(
+            iana_to_windows_tz("Asia/Shanghai"),
+            Some("China Standard Time")
+        );
         assert_eq!(iana_to_windows_tz("UTC"), Some("UTC"));
         assert_eq!(iana_to_windows_tz("Invalid/Zone_999"), None);
         assert!(find_dynamic_tz_by_key("UTC").is_some());

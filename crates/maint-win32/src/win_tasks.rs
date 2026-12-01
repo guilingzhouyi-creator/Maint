@@ -2,8 +2,7 @@ use maint_core::error::{MaintError, Result};
 use windows::core::{BSTR, HRESULT};
 use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::TaskScheduler::{
     IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_ENUM_HIDDEN,
@@ -44,13 +43,11 @@ fn connect_task_service() -> Result<(ComGuard, ITaskService)> {
     }
     let guard = ComGuard(need_uninit);
     // SAFETY: local in-proc COM creation for `TaskScheduler`.
-    let svc: ITaskService =
-        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
-            MaintError::Win32 {
-                api: "CoCreateInstance(TaskScheduler)",
-                code: e.code().0 as u32,
-                detail: e.to_string(),
-            }
+    let svc: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| MaintError::Win32 {
+            api: "CoCreateInstance(TaskScheduler)",
+            code: e.code().0 as u32,
+            detail: e.to_string(),
         })?;
     let empty = VARIANT::default();
     // SAFETY: local machine connection with empty credential variants.
@@ -73,7 +70,10 @@ fn split_task_path(raw: &str) -> (&str, &str) {
     }
 }
 
-fn resolve_task_folder_and_leaf(svc: &ITaskService, task_path: &str) -> Result<(ITaskFolder, String)> {
+fn resolve_task_folder_and_leaf(
+    svc: &ITaskService,
+    task_path: &str,
+) -> Result<(ITaskFolder, String)> {
     let (dir, leaf) = split_task_path(task_path);
     let b_dir = BSTR::from(dir);
     // SAFETY: `b_dir` valid BSTR folder path (`\` or `\Sub`).
@@ -108,14 +108,16 @@ fn collect_folder_tasks(folder: &ITaskFolder, out: &mut Vec<ScheduledTaskInfo>, 
                     let idx = VARIANT::from(i);
                     if let Ok(t) = tasks.get_Item(&idx) {
                         let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
-                        let uri = t.Path().map(|b| b.to_string()).unwrap_or_else(|_| name.clone());
-                        let enabled = t
-                            .Enabled()
-                            .is_ok_and(|b: VARIANT_BOOL| b == VARIANT_TRUE);
-                        let highest_run_level = t.Definition().and_then(|d| d.Principal()).is_ok_and(|p| {
-                            let mut rl = TASK_RUNLEVEL_TYPE::default();
-                            p.RunLevel(&mut rl).is_ok() && rl == TASK_RUNLEVEL_HIGHEST
-                        });
+                        let uri = t
+                            .Path()
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|_| name.clone());
+                        let enabled = t.Enabled().is_ok_and(|b: VARIANT_BOOL| b == VARIANT_TRUE);
+                        let highest_run_level =
+                            t.Definition().and_then(|d| d.Principal()).is_ok_and(|p| {
+                                let mut rl = TASK_RUNLEVEL_TYPE::default();
+                                p.RunLevel(&mut rl).is_ok() && rl == TASK_RUNLEVEL_HIGHEST
+                            });
                         if !uri.is_empty() {
                             out.push(ScheduledTaskInfo {
                                 uri,

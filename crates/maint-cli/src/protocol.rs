@@ -20,7 +20,9 @@ pub(crate) fn render_value<T: Serialize + ?Sized>(
     match format {
         Some(CliOutputFormat::Jsonl) => Ok(serde_json::to_string(val)?),
         Some(CliOutputFormat::Json) => Ok(serde_json::to_string_pretty(val)?),
-        Some(CliOutputFormat::Md | CliOutputFormat::Human) => Ok(serde_json::to_string_pretty(val)?),
+        Some(CliOutputFormat::Md | CliOutputFormat::Human) => {
+            Ok(serde_json::to_string_pretty(val)?)
+        }
         None => {
             if compact_legacy {
                 Ok(serde_json::to_string(val)?)
@@ -202,9 +204,21 @@ mod tests {
 
     #[test]
     fn args_want_json_detects_format_and_legacy_flags() {
-        assert!(args_want_json(&["maint".into(), "--format".into(), "jsonl".into()]));
+        assert!(args_want_json(&[
+            "maint".into(),
+            "--format".into(),
+            "jsonl".into()
+        ]));
         assert!(args_want_json(&["maint".into(), "--format=json".into()]));
-        assert!(args_want_json(&["maint".into(), "audit".into(), "--agent-summary".into()]));
-        assert!(!args_want_json(&["maint".into(), "--format".into(), "md".into()]));
+        assert!(args_want_json(&[
+            "maint".into(),
+            "audit".into(),
+            "--agent-summary".into()
+        ]));
+        assert!(!args_want_json(&[
+            "maint".into(),
+            "--format".into(),
+            "md".into()
+        ]));
     }
 }

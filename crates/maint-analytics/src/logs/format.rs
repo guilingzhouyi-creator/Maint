@@ -227,4 +227,3 @@ pub fn format_logs_markdown(an: &LogAnalyticsReport, op_id: &str) -> String {
     }
     lines.join("\n")
 }
-

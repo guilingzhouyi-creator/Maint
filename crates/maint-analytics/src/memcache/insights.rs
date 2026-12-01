@@ -1,7 +1,5 @@
 use super::trend_io::min_opt;
-use super::types::{
-    McDriver, McInsight, McNextAction, McSpikeRecord, McThresholds, TrendPt,
-};
+use super::types::{McDriver, McInsight, McNextAction, McSpikeRecord, McThresholds, TrendPt};
 use crate::charts::{round_n, val_bool};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -108,8 +106,12 @@ pub(super) fn build_insights_and_verdict(inp: &InsightsInput<'_>) -> InsightsOut
         insights.push(McInsight {
             code: "MC-COMPRESSION-OFF".to_owned(),
             sev: "S2_MEDIUM".to_owned(),
-            msg: "Windows 内存压缩 (MMAgent MemoryCompression) 当前关闭，高负载时易放大硬换页".to_owned(),
-            cmd: format!("{} uac-batch --plan <tune-memory-plan.json>", maint_core::discovery::maint_exe_display()),
+            msg: "Windows 内存压缩 (MMAgent MemoryCompression) 当前关闭，高负载时易放大硬换页"
+                .to_owned(),
+            cmd: format!(
+                "{} uac-batch --plan <tune-memory-plan.json>",
+                maint_core::discovery::maint_exe_display()
+            ),
         });
     }
     let pin2h_disp = max_pages_in_2h.map_or_else(|| "n/a".to_owned(), |v| format!("{v}/s"));
@@ -148,8 +150,14 @@ pub(super) fn build_insights_and_verdict(inp: &InsightsInput<'_>) -> InsightsOut
             insights.push(McInsight {
                 code: "MC-LOW-SOFTHIT".to_owned(),
                 sev: "S2_MEDIUM".to_owned(),
-                msg: format!("Standby/Modified 物理页软命中率偏低 (均值={avg_s}% < {}%), 硬读盘比例升高", cfg.soft_warn_pct),
-                cmd: format!("{} audit --scope Quick --no-wsl --agent-summary", maint_core::discovery::maint_exe_display()),
+                msg: format!(
+                    "Standby/Modified 物理页软命中率偏低 (均值={avg_s}% < {}%), 硬读盘比例升高",
+                    cfg.soft_warn_pct
+                ),
+                cmd: format!(
+                    "{} audit --scope Quick --no-wsl --agent-summary",
+                    maint_core::discovery::maint_exe_display()
+                ),
             });
         }
     }
@@ -200,7 +208,10 @@ pub(super) fn build_insights_and_verdict(inp: &InsightsInput<'_>) -> InsightsOut
                 used_slope_2h.unwrap_or(0.0),
                 eff_commit_slope.unwrap_or(0.0)
             ),
-            cmd: format!("{} audit --scope Quick --no-wsl --agent-summary", maint_core::discovery::maint_exe_display()),
+            cmd: format!(
+                "{} audit --scope Quick --no-wsl --agent-summary",
+                maint_core::discovery::maint_exe_display()
+            ),
         });
     } else if used_slope_2h.is_some_and(|s| s >= cfg.creep_slope_lim * 2.0)
         && !is_tail_recovering
@@ -267,7 +278,6 @@ pub(super) fn build_insights_and_verdict(inp: &InsightsInput<'_>) -> InsightsOut
             });
         }
     }
-
 
     InsightsOutput {
         insights,

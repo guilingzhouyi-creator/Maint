@@ -2,12 +2,15 @@ use super::evaluator::classify_constraints;
 use super::net_sec::{
     build_network_section, build_security_section, find_largest_wsl_vhdx, run_wsl_audit_script,
 };
-use crate::audit_findings::scan_audit_findings;
+use crate::audit_findings::{scan_audit_findings_zoned, summarize_audit_findings, AuditFinding};
 use crate::charts::{parse_utc_flex, val_f64, val_str};
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::build_maint_gc_trend_report;
 use crate::logs::{get_maint_log_analytics, save_maint_boot_snapshot_entry, LogFilterOpts};
 use crate::memcache::build_maint_mem_cache_report;
+use crate::scan_zones::{
+    select_interleaved_zones, ScanZone, ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
+};
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::Utc;
 use maint_core::config::{or_pos_f64, Policy};
@@ -16,8 +19,8 @@ use maint_core::logging::new_op_id;
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, query_fixed_volumes};
 use maint_win32::memory_pdh::{
-    compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick, snapshot_processes,
-    PdhSampler,
+    compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
+    query_power_and_idle_status, snapshot_processes, PdhSampler,
 };
 use maint_win32::network_win::winhttp_request;
 use maint_win32::nvml::query_nvidia_nvml;
@@ -64,6 +67,7 @@ pub struct AuditOpts<'a> {
     pub quiet: bool,
     pub agent_summary: bool,
     pub include_context: bool,
+    pub all_zones: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,31 +114,69 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let home_str = std::env::var("USERPROFILE").unwrap_or_default();
     let home = PathBuf::from(&home_str);
 
-    // 1. Live baseline telemetry (PDH window 2000ms on Full, 500ms otherwise)
-    let sample_ms = if opts.scope == AuditScope::Full {
-        2000
+    // 1. Live baseline telemetry (skip PDH 500ms sleep & WMI hardware probes on Security/Network/Context scopes)
+    let is_focused_domain = matches!(
+        opts.scope,
+        AuditScope::Security | AuditScope::Network | AuditScope::Context
+    );
+    let (t0, t1, procs, cpu_hw, adapters_v, phys_disks, nv) = if is_focused_domain {
+        let p = if opts.scope == AuditScope::Network {
+            snapshot_processes(false)
+        } else {
+            Vec::new()
+        };
+        (
+            None,
+            None,
+            p,
+            maint_win32::CpuHwInfo::default(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
     } else {
-        500
+        let sample_ms = if opts.scope == AuditScope::Full {
+            2000
+        } else {
+            500
+        };
+        let sampler = PdhSampler::open_system_monitor(true).ok();
+        let s0 = sampler.as_ref().and_then(|s| s.collect().ok());
+        if s0.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(sample_ms));
+        }
+        let p = snapshot_processes(opts.scope == AuditScope::Full);
+        let s1 = sampler.as_ref().and_then(|s| s.collect().ok());
+        (
+            s0,
+            s1,
+            p,
+            query_cpu_hardware_info(),
+            query_video_controllers(),
+            query_physical_disks_health(),
+            query_nvidia_nvml(),
+        )
     };
-    let sampler = PdhSampler::open_system_monitor(true).ok();
-    let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
-    if t0.is_some() {
-        std::thread::sleep(std::time::Duration::from_millis(sample_ms));
-    }
-    let procs = snapshot_processes(opts.scope == AuditScope::Full);
-    let t1 = sampler.as_ref().and_then(|s| s.collect().ok());
 
     let os_mem = query_os_memory_quick()?;
-    let cpu_hw = query_cpu_hardware_info();
     let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
     let _ = up_min;
-    let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
-    let hiberboot = query_hiberboot_enabled().unwrap_or(0);
-    let sysmain = query_sysmain_state();
-    let nv = query_nvidia_nvml();
-    let adapters_v = query_video_controllers();
-    let phys_disks = query_physical_disks_health();
-    let volumes = query_fixed_volumes();
+    let (pf_used_mb, pf_peak_mb, hiberboot, sysmain) = if is_focused_domain {
+        (0u64, 0u64, 0u32, String::new())
+    } else {
+        let (pu, pp) = query_pagefile_usage();
+        (
+            pu,
+            pp,
+            query_hiberboot_enabled().unwrap_or(0),
+            query_sysmain_state(),
+        )
+    };
+    let volumes = if is_focused_domain {
+        Vec::new()
+    } else {
+        query_fixed_volumes()
+    };
     let sys_drv = policy.resolved_system_drive();
     let dev_drv_path = policy.resolved_dev_drive();
     let dev_drv_prefix = dev_drv_path.as_ref().and_then(|p| {
@@ -143,7 +185,9 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
             .then(|| format!("{}:", (b[0] as char).to_ascii_uppercase()))
     });
-    let c_vol = volumes.iter().find(|v| v.drive.eq_ignore_ascii_case(&sys_drv));
+    let c_vol = volumes
+        .iter()
+        .find(|v| v.drive.eq_ignore_ascii_case(&sys_drv));
     let r_vol = dev_drv_prefix
         .as_deref()
         .and_then(|drv| volumes.iter().find(|v| v.drive.eq_ignore_ascii_case(drv)));
@@ -298,7 +342,11 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     rt_families.truncate(8);
 
     // M2/M3/M5
-    let m2_info = find_largest_wsl_vhdx(&localapp);
+    let m2_info = if is_focused_domain {
+        None
+    } else {
+        find_largest_wsl_vhdx(&localapp)
+    };
     let wsl_snap = if !opts.no_wsl && opts.scope == AuditScope::Full && vmmem_running {
         crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro)
             .and_then(|d| run_wsl_audit_script(&d))
@@ -309,14 +357,18 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let m4_dev = wsl_snap.as_ref().map(|w| w.dev_gb);
     let m5_wsl_mb = wsl_snap.as_ref().and_then(|w| w.oc_mb);
     let m5_wsl_events = wsl_snap.as_ref().and_then(|w| w.oc_events);
-    let oc_mb = round_n(
-        home.join(r".local\share\opencode\opencode.db")
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0) as f64
-            / 1_048_576.0,
-        1,
-    );
+    let oc_mb = if is_focused_domain {
+        0.0
+    } else {
+        round_n(
+            home.join(r".local\share\opencode\opencode.db")
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0) as f64
+                / 1_048_576.0,
+            1,
+        )
+    };
 
     // CPU & Disk summary from PDH raw counter delta
     let (load_pct, kernel_pct, intr_pct, dpc_pct, q_len, ctx_s, cur_mhz, max_busy, max_q, max_lat) =
@@ -398,8 +450,117 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         };
     let clk_ratio = round_n(f64::from(cur_mhz) / f64::from(cpu_hw.max_mhz.max(1)), 2);
 
-    // Findings & domains
-    let findings_sum = scan_audit_findings(&policy, &procs, opts.scope == AuditScope::Full);
+    // Findings & domains (skipped when focused scope excludes filesystem findings; Quick uses interleaved zoning)
+    let findings_sum = if is_focused_domain {
+        crate::audit_findings::FindingsSummary {
+            totals: json!({
+                "cleanableBytes": 0u64,
+                "cleanableGb": 0.0,
+                "r1Gb": 0.0,
+                "r1DevDriveGb": 0.0,
+                "approvalGb": 0.0,
+                "totalFindingsCount": 0usize,
+            }),
+            findings: Vec::new(),
+        }
+    } else {
+        let mut zone_store = ScanZoneCacheStore::load(&out_dir);
+        let pwr_idle = query_power_and_idle_status();
+        let defer_heavy = (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
+            || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
+        let r_yellow = or_pos_f64(policy.autogc.watermark_yellow_gb, 35.0);
+        let c_healthy = or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
+        let emergency = c_free < c_healthy || (dev_drv_prefix.is_some() && r_free < r_yellow);
+        let force_all = opts.scope == AuditScope::Full || opts.all_zones;
+        let sel = select_interleaved_zones(
+            &zone_store.audit,
+            &mut zone_store.next_audit_cursor,
+            &ZoneProbeInput {
+                cfg: &policy.scan_zones,
+                now_utc,
+                c_free_gb: c_free,
+                r_free_gb: dev_drv_prefix.as_ref().map(|_| r_free),
+                force_all,
+                emergency,
+                defer_heavy,
+                has_dev_drive: dev_drv_prefix.is_some(),
+            },
+        );
+        let active_set = sel.scan_set();
+        let zone_sw = Instant::now();
+        let (_, scanned_map) = if active_set.is_empty() {
+            (
+                crate::audit_findings::FindingsSummary {
+                    totals: json!({}),
+                    findings: Vec::new(),
+                },
+                std::collections::BTreeMap::new(),
+            )
+        } else {
+            scan_audit_findings_zoned(
+                &policy,
+                &procs,
+                opts.scope == AuditScope::Full,
+                Some(&active_set),
+            )
+        };
+        let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
+        for z in &sel.scan_zones {
+            let z_items = scanned_map.get(z).cloned().unwrap_or_default();
+            zone_store.audit.insert(
+                z.as_str().to_owned(),
+                ZoneAuditCacheEntry {
+                    scanned_utc: now_iso.clone(),
+                    duration_ms: z_dur_ms,
+                    c_free_gb: Some(c_free),
+                    r_free_gb: dev_drv_prefix.as_ref().map(|_| r_free),
+                    findings: z_items,
+                },
+            );
+        }
+        if !sel.scan_zones.is_empty() {
+            let _ = zone_store.save_atomic(&out_dir);
+        }
+        let mut merged_items: Vec<AuditFinding> = Vec::new();
+        for z in ScanZone::all() {
+            if z.uses_dev_drive() && dev_drv_prefix.is_none() {
+                continue;
+            }
+            if let Some(ent) = zone_store.audit.get(z.as_str()) {
+                merged_items.extend(ent.findings.clone());
+            } else if let Some(z_items) = scanned_map.get(&z) {
+                merged_items.extend(z_items.clone());
+            }
+        }
+        let mut summary = summarize_audit_findings(&policy, merged_items);
+        if let Some(m) = summary.totals.as_object_mut() {
+            m.insert(
+                "zonesScanned".to_owned(),
+                json!(sel
+                    .scan_zones
+                    .iter()
+                    .map(|z| z.as_str())
+                    .collect::<Vec<_>>()),
+            );
+            m.insert(
+                "zonesCached".to_owned(),
+                json!(sel
+                    .cached_zones
+                    .iter()
+                    .map(|z| z.as_str())
+                    .collect::<Vec<_>>()),
+            );
+            m.insert(
+                "zonesDeferred".to_owned(),
+                json!(sel
+                    .deferred_zones
+                    .iter()
+                    .map(|z| z.as_str())
+                    .collect::<Vec<_>>()),
+            );
+        }
+        summary
+    };
     let cleanable_gb = val_f64(&findings_sum.totals, "cleanableGb").unwrap_or(0.0);
     let cleanable_bytes = findings_sum
         .totals
@@ -407,9 +568,9 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         .and_then(Value::as_u64)
         .unwrap_or((cleanable_gb * 1_073_741_824.0) as u64);
 
-    // Agent Sessions & Token stats
+    // Agent Sessions & Token stats (skipped on focused Security/Network/Context domains for <1s response)
     let sess_json_p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
-    if opts.scope == AuditScope::Full || !sess_json_p.is_file() {
+    if opts.scope == AuditScope::Full || (!is_focused_domain && !sess_json_p.is_file()) {
         let _ = run_unified_pipeline(&UnifiedPipelineOpts {
             mode: "audit-only",
             home: &home,
@@ -422,9 +583,13 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
             full_ledger_sync: false,
         });
     }
-    let sess_v: Option<Value> = fs::read_to_string(&sess_json_p)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
+    let sess_v: Option<Value> = if is_focused_domain {
+        None
+    } else {
+        fs::read_to_string(&sess_json_p)
+            .ok()
+            .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+    };
     let agent_phys_gb = sess_v
         .as_ref()
         .and_then(|v| v.pointer("/totals/physicalGb").and_then(Value::as_f64));
@@ -446,23 +611,36 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     } else {
         policy.inference_governance.endpoint.trim_end_matches('/')
     };
-    let inf_health = winhttp_request("GET", &format!("{inf_endpoint}/health"), None, None, 800)
-        .ok()
-        .filter(|r| (200..300).contains(&r.status))
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
-    let inf_pid_opt = (!policy.inference_governance.pid_file.trim().is_empty())
-        .then(|| PathBuf::from(maint_core::config::expand_env_vars(&policy.inference_governance.pid_file)));
+    let inf_health = if is_focused_domain {
+        None
+    } else {
+        winhttp_request("GET", &format!("{inf_endpoint}/health"), None, None, 800)
+            .ok()
+            .filter(|r| (200..300).contains(&r.status))
+            .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
+    };
+    let inf_pid_opt = (!policy.inference_governance.pid_file.trim().is_empty()).then(|| {
+        PathBuf::from(maint_core::config::expand_env_vars(
+            &policy.inference_governance.pid_file,
+        ))
+    });
     let cache_db_cand = inf_pid_opt
         .as_ref()
         .and_then(|p| p.parent().map(|d| d.join("inference_cache.db")))
         .filter(|p| p.is_file())
         .or_else(|| {
+            if !policy.memory_bridge_active() {
+                return None;
+            }
             dev_drv_path
                 .as_ref()
                 .map(|r| r.join(r"dev-memory\runtime\inference_cache.db"))
                 .filter(|p| p.is_file())
         })
         .or_else(|| {
+            if !policy.memory_bridge_active() {
+                return None;
+            }
             dev_drv_path
                 .as_ref()
                 .map(|r| r.join(r"dev-memory\cache.db"))
@@ -483,11 +661,18 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         opts.main_dir,
         &LogFilterOpts {
             hours: 24,
+            include_external: !is_focused_domain,
             ..Default::default()
         },
     )?;
-    let gc_built = build_maint_gc_trend_report(&out_dir, opts.main_dir, false).ok();
-    let mc_built = build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok();
+    let (gc_built, mc_built) = if is_focused_domain {
+        (None, None)
+    } else {
+        (
+            build_maint_gc_trend_report(&out_dir, opts.main_dir, false).ok(),
+            build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok(),
+        )
+    };
 
     let net_val = if matches!(opts.scope, AuditScope::Full | AuditScope::Network) {
         Some(build_network_section(&policy, &procs)?)
@@ -507,59 +692,59 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         None
     };
 
-
     let registry = super::rules::ConstraintRegistry::from_policy_and_dir(&policy, opts.main_dir);
-    let constraints = super::evaluator::evaluate_audit_constraints(&super::evaluator::AuditEvalInput {
-        registry: &registry,
-        scope: opts.scope,
-        policy: &policy,
-        log_dir: &log_dir,
-        rep_dir: &rep_dir,
-        now_utc,
-        sys_drv: &sys_drv,
-        c_free,
-        m2_info: m2_info.as_ref(),
-        m3_used,
-        m4_dev,
-        os_mem: &os_mem,
-        hiberboot,
-        core_boot_gb,
-        early_app_gb,
-        ghost_commits: &ghost_commits,
-        handle_leaks: &handle_leaks,
-        mc_delta: &mc_delta,
-        proc_priv_sum,
-        mc_built: mc_built.as_ref(),
-        cpu_hw: &cpu_hw,
-        q_len,
-        intr_pct,
-        dpc_pct,
-        load_pct,
-        clk_ratio,
-        cur_mhz,
-        adapters_v: &adapters_v,
-        nv: nv.as_ref(),
-        phys_disks: &phys_disks,
-        volumes: &volumes,
-        max_busy,
-        max_q,
-        max_lat,
-        agent_phys_gb,
-        uncomp_cold_mb,
-        safe_recl_mb,
-        sess_v: sess_v.as_ref(),
-        procs: &procs,
-        inf_health: inf_health.as_ref(),
-        cache_db_mb,
-        mcp_cnt,
-        llm_cnt,
-        vmmem_running,
-        vmmem_priv_mb,
-        net_val: net_val.as_ref(),
-        sec_val: sec_val.as_ref(),
-        ctx_val: ctx_val.as_ref(),
-        log_an: &log_an,
-    });
+    let constraints =
+        super::evaluator::evaluate_audit_constraints(&super::evaluator::AuditEvalInput {
+            registry: &registry,
+            scope: opts.scope,
+            policy: &policy,
+            log_dir: &log_dir,
+            rep_dir: &rep_dir,
+            now_utc,
+            sys_drv: &sys_drv,
+            c_free,
+            m2_info: m2_info.as_ref(),
+            m3_used,
+            m4_dev,
+            os_mem: &os_mem,
+            hiberboot,
+            core_boot_gb,
+            early_app_gb,
+            ghost_commits: &ghost_commits,
+            handle_leaks: &handle_leaks,
+            mc_delta: &mc_delta,
+            proc_priv_sum,
+            mc_built: mc_built.as_ref(),
+            cpu_hw: &cpu_hw,
+            q_len,
+            intr_pct,
+            dpc_pct,
+            load_pct,
+            clk_ratio,
+            cur_mhz,
+            adapters_v: &adapters_v,
+            nv: nv.as_ref(),
+            phys_disks: &phys_disks,
+            volumes: &volumes,
+            max_busy,
+            max_q,
+            max_lat,
+            agent_phys_gb,
+            uncomp_cold_mb,
+            safe_recl_mb,
+            sess_v: sess_v.as_ref(),
+            procs: &procs,
+            inf_health: inf_health.as_ref(),
+            cache_db_mb,
+            mcp_cnt,
+            llm_cnt,
+            vmmem_running,
+            vmmem_priv_mb,
+            net_val: net_val.as_ref(),
+            sec_val: sec_val.as_ref(),
+            ctx_val: ctx_val.as_ref(),
+            log_an: &log_an,
+        });
     let central_jsonl_kb = round_n(
         log_dir
             .join("maintenance.jsonl")
@@ -663,20 +848,30 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         );
     }
 
-    let _ = save_maint_boot_snapshot_entry(
-        &log_dir.join("boot-snapshots.jsonl"),
-        Some(&json!({
-            "bootTimeUtc": boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            "capturedAt": now_iso,
-            "uptimeHours": up_hr,
-            "coreBootPrivGb": core_boot_gb,
-            "earlyAppPrivGb": early_app_gb,
-            "bootWinPrivGb": round_n(core_boot_gb + early_app_gb, 2),
-            "bootWinProcs": boot_cnt,
-        })),
-        120,
-        90,
-    );
+    if !is_focused_domain {
+        let boot_payload =
+            crate::shared::build_boot_snapshot_payload(&crate::shared::BootSnapshotInput {
+                policy: &policy,
+                procs: &procs,
+                os_mem: &os_mem,
+                mc_delta: &mc_delta,
+                boot_utc,
+                now_iso: &now_iso,
+                uptime_hours: up_hr,
+                pagefile_used_mb: pf_used_mb,
+                pagefile_peak_mb: pf_peak_mb,
+                hiberboot,
+                sysmain: &sysmain,
+                cpu_pct: Some(load_pct),
+                boot_win_max_min: policy.daemon_schedule.boot_spike_window_min as f64,
+            });
+        let _ = save_maint_boot_snapshot_entry(
+            &log_dir.join("boot-snapshots.jsonl"),
+            Some(&boot_payload),
+            120,
+            90,
+        );
+    }
 
     let next_actions =
         super::triage::build_next_actions(&constraints, &findings_sum.totals, &sys_drv);

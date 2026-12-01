@@ -13,7 +13,7 @@ use maint_win32::filesystem_ntfs::{
     get_dir_stats_fast, is_file_locked, query_drive_free_gb, remove_tree_safe,
 };
 use maint_win32::os_env::write_maint_event;
-use maint_win32::snapshot_processes;
+use maint_win32::snapshot_process_names;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
@@ -181,7 +181,10 @@ impl<'a> CleanRunCtx<'a> {
         }
         let target_str = target.display().to_string();
         if self.dry_run {
-            append_line(self.log_file, &format!("DRYRUN {b_mb:>8.1} MB  {target_str}"));
+            append_line(
+                self.log_file,
+                &format!("DRYRUN {b_mb:>8.1} MB  {target_str}"),
+            );
             self.actions.push(CleanActionResult {
                 category: cur_cat.to_owned(),
                 target: target_str,
@@ -336,7 +339,12 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
         .unwrap_or_else(|| {
             ctx.dev_drv_opt
                 .map(|d| format!(r"{d}\npm-cache"))
-                .unwrap_or_else(|| Path::new(ctx.localapp).join("npm-cache").display().to_string())
+                .unwrap_or_else(|| {
+                    Path::new(ctx.localapp)
+                        .join("npm-cache")
+                        .display()
+                        .to_string()
+                })
         });
     let uv_cache = std::env::var("UV_CACHE_DIR")
         .ok()
@@ -344,7 +352,12 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
         .unwrap_or_else(|| {
             ctx.dev_drv_opt
                 .map(|d| format!(r"{d}\uv-cache"))
-                .unwrap_or_else(|| Path::new(ctx.localapp).join(r"uv\cache").display().to_string())
+                .unwrap_or_else(|| {
+                    Path::new(ctx.localapp)
+                        .join(r"uv\cache")
+                        .display()
+                        .to_string()
+                })
         });
     let pip_dir = Path::new(ctx.localapp).join(r"pip\cache");
     if ctx.dry_run {
@@ -439,15 +452,51 @@ fn clean_a15_scoped_dirs(ctx: &mut CleanRunCtx<'_>) {
 }
 
 pub const CLEANUP_RULES: &[CleanupRuleSpec] = &[
-    CleanupRuleSpec { id: "A1", action_tier: "T1_USER_AUTO_SAFE", run: clean_a1_temp },
-    CleanupRuleSpec { id: "A3", action_tier: "T1_USER_AUTO_SAFE", run: clean_a3_vscode },
-    CleanupRuleSpec { id: "A4", action_tier: "T1_USER_AUTO_SAFE", run: clean_a4_pkg_caches },
-    CleanupRuleSpec { id: "A8", action_tier: "T1_USER_AUTO_SAFE", run: clean_a8_updaters },
-    CleanupRuleSpec { id: "A10", action_tier: "T1_USER_AUTO_SAFE", run: clean_a10_ipch },
-    CleanupRuleSpec { id: "A12", action_tier: "T1_USER_AUTO_SAFE", run: clean_a12_dumps_and_agy },
-    CleanupRuleSpec { id: "A13", action_tier: "T1_USER_AUTO_SAFE", run: clean_a13_rustup_pnpm },
-    CleanupRuleSpec { id: "B4", action_tier: "T1_USER_AUTO_SAFE", run: clean_b4_codex },
-    CleanupRuleSpec { id: "A15", action_tier: "T1_USER_AUTO_SAFE", run: clean_a15_scoped_dirs },
+    CleanupRuleSpec {
+        id: "A1",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a1_temp,
+    },
+    CleanupRuleSpec {
+        id: "A3",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a3_vscode,
+    },
+    CleanupRuleSpec {
+        id: "A4",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a4_pkg_caches,
+    },
+    CleanupRuleSpec {
+        id: "A8",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a8_updaters,
+    },
+    CleanupRuleSpec {
+        id: "A10",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a10_ipch,
+    },
+    CleanupRuleSpec {
+        id: "A12",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a12_dumps_and_agy,
+    },
+    CleanupRuleSpec {
+        id: "A13",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a13_rustup_pnpm,
+    },
+    CleanupRuleSpec {
+        id: "B4",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_b4_codex,
+    },
+    CleanupRuleSpec {
+        id: "A15",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a15_scoped_dirs,
+    },
 ];
 
 /// Serial user-tier cleanup (`Invoke-Clean` parity) honoring `Policy::ensure_unprotected` strictly.
@@ -479,7 +528,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         ),
     );
 
-    let procs = snapshot_processes(false);
+    let procs = snapshot_process_names();
     let mut running_lower: HashSet<String> = HashSet::new();
     for p in &procs {
         running_lower.insert(p.name_lower.trim_end_matches(".exe").to_owned());

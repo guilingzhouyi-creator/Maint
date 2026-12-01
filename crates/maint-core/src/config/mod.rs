@@ -3,7 +3,9 @@ pub mod logging_cfg;
 pub mod network_cfg;
 pub mod policy;
 
-use std::path::Path;
+use crate::error::{MaintError, Result};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_OUT_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
 pub const DEFAULT_PROXYPAIR_DIR: &str = r"%LOCALAPPDATA%\AntigravityProxyPair";
@@ -21,31 +23,47 @@ pub use network_cfg::{
 pub use policy::{
     AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DevMemorySyncCfg,
     DohDefaultsCfg, GeminiGovCfg, InferenceGovCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy,
-    RuntimeMonCfg, SystemTuningCfg, ThresholdsCfg, WorkspaceAliasCfg, WslGovCfg,
+    RuntimeMonCfg, ScanZoneCfg, SystemTuningCfg, ThresholdsCfg, WorkspaceAliasCfg, WslGovCfg,
 };
 
 #[inline]
 #[must_use]
 pub fn or_pos_f64(val: f64, default: f64) -> f64 {
-    if val > 0.0 { val } else { default }
+    if val > 0.0 {
+        val
+    } else {
+        default
+    }
 }
 
 #[inline]
 #[must_use]
 pub fn or_pos_u32(val: u32, default: u32) -> u32 {
-    if val > 0 { val } else { default }
+    if val > 0 {
+        val
+    } else {
+        default
+    }
 }
 
 #[inline]
 #[must_use]
 pub fn or_pos_u64(val: u64, default: u64) -> u64 {
-    if val > 0 { val } else { default }
+    if val > 0 {
+        val
+    } else {
+        default
+    }
 }
 
 #[inline]
 #[must_use]
 pub fn or_pos_usize(val: usize, default: usize) -> usize {
-    if val > 0 { val } else { default }
+    if val > 0 {
+        val
+    } else {
+        default
+    }
 }
 
 /// Expand `%VAR%` environment placeholders using case-insensitive lookup matching Windows `[Environment]::ExpandEnvironmentVariables`.
@@ -104,5 +122,127 @@ pub fn normalize_win_path(p: &Path) -> String {
         stripped.trim_end_matches('\\').to_owned()
     } else {
         stripped.to_owned()
+    }
+}
+
+/// Derive optional site-local overlay path (`foo.json` -> `foo.local.json`).
+#[must_use]
+pub fn local_overlay_path(base_path: &Path) -> Option<PathBuf> {
+    let stem = base_path.file_stem()?.to_str()?;
+    let file_name = match base_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{stem}.local.{ext}"),
+        _ => format!("{stem}.local"),
+    };
+    Some(base_path.with_file_name(file_name))
+}
+
+/// Recursively deep-merge a JSON overlay (`overlay`) into `base`.
+/// Nested JSON objects merge key-by-key; arrays and scalars replace the base value.
+pub fn merge_json_overlay(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(over_map)) => {
+            for (k, v) in over_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_json_overlay(existing, v);
+                    }
+                    _ => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (base_slot, new_val) => *base_slot = new_val,
+    }
+}
+
+/// Read JSON from `base_path`, stripping optional UTF-8 BOM, and deep-merge any sibling `*.local.json` overlay.
+pub fn load_json_with_local_overlay(base_path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(base_path).map_err(|source| MaintError::IoPath {
+        path: base_path.to_path_buf(),
+        source,
+    })?;
+    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let mut root: Value = serde_json::from_str(trimmed)?;
+    if let Some(local_p) = local_overlay_path(base_path).filter(|p| p.is_file()) {
+        let local_text =
+            std::fs::read_to_string(&local_p).map_err(|source| MaintError::IoPath {
+                path: local_p.clone(),
+                source,
+            })?;
+        let local_trimmed = local_text.strip_prefix('\u{FEFF}').unwrap_or(&local_text);
+        let overlay: Value = serde_json::from_str(local_trimmed)?;
+        merge_json_overlay(&mut root, overlay);
+    }
+    Ok(root)
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use crate::config::{LoggingPolicy, Policy};
+
+    #[test]
+    fn policy_and_logging_load_merge_site_local_overlays_recursively() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let cfg_dir = td.path().join("config");
+        assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+
+        let base_pol = serde_json::json!({
+            "version": "2.0",
+            "system_drive": "C:",
+            "dev_drive_root": "",
+            "thresholds": {
+                "m1_healthy_gb": 100.0,
+                "m1_full_gb": 80.0
+            },
+            "code_roots": []
+        });
+        let local_pol = serde_json::json!({
+            "dev_drive_root": "D:\\",
+            "thresholds": {
+                "m1_full_gb": 75.0
+            },
+            "code_roots": ["D:\\Work"]
+        });
+        assert!(std::fs::write(cfg_dir.join("policy.json"), base_pol.to_string()).is_ok());
+        assert!(std::fs::write(cfg_dir.join("policy.local.json"), local_pol.to_string()).is_ok());
+
+        let loaded = Policy::load_from_main_dir(td.path());
+        assert!(loaded.is_ok(), "overlay policy failed: {:?}", loaded.err());
+        if let Ok(pol) = loaded {
+            assert_eq!(pol.version, "2.0");
+            assert_eq!(pol.dev_drive_root, r"D:\");
+            assert!((pol.thresholds.m1_healthy_gb - 100.0).abs() < 1e-6);
+            assert!((pol.thresholds.m1_full_gb - 75.0).abs() < 1e-6);
+            assert_eq!(pol.code_roots, vec![r"D:\Work".to_owned()]);
+        }
+
+        let base_log = serde_json::json!({
+            "schema": 3,
+            "distill": {
+                "enabled": true,
+                "adjacentDays": 3,
+                "externalReadOnlySources": ["%LOCALAPPDATA%\\base.log"]
+            }
+        });
+        let local_log = serde_json::json!({
+            "distill": {
+                "externalReadOnlySources": ["D:\\site\\extra.log"]
+            }
+        });
+        assert!(std::fs::write(cfg_dir.join("logging-policy.json"), base_log.to_string()).is_ok());
+        assert!(std::fs::write(
+            cfg_dir.join("logging-policy.local.json"),
+            local_log.to_string()
+        )
+        .is_ok());
+
+        let lp = LoggingPolicy::load_or_default(td.path());
+        assert!(lp.distill.enabled);
+        assert_eq!(lp.distill.adjacent_days, 3);
+        assert_eq!(
+            lp.distill.external_read_only_sources,
+            vec![r"D:\site\extra.log".to_owned()]
+        );
     }
 }

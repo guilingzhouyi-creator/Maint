@@ -156,7 +156,11 @@ pub(crate) fn build_plan_from_scan(
 ) -> Result<MaintPlan> {
     let policy = Policy::load_from_main_dir(main_dir)?;
     let now = Utc::now();
-    let plan_id = format!("plan-{}-{}", now.format("%Y%m%dT%H%M%SZ"), std::process::id());
+    let plan_id = format!(
+        "plan-{}-{}",
+        now.format("%Y%m%dT%H%M%SZ"),
+        std::process::id()
+    );
     let mut steps = Vec::new();
     let mut next_idx = 1usize;
 
@@ -218,6 +222,8 @@ pub(crate) fn build_plan_from_scan(
             categories: Vec::new(),
             compact_only: false,
             include_soft_locked: false,
+            interleaved: false,
+            all_zones: false,
         })?;
         for cand in ag.candidates {
             if !cand.safe_auto || cand.locked || cand.reclaimable_bytes == 0 {
@@ -420,7 +426,9 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
         .and_then(Value::as_str)
         .ok_or_else(|| MaintError::InvalidConfig("missing planId".to_owned()))?;
     if !is_safe_plan_id(plan_id) {
-        return Err(MaintError::InvalidConfig(format!("unsafe planId `{plan_id}`")));
+        return Err(MaintError::InvalidConfig(format!(
+            "unsafe planId `{plan_id}`"
+        )));
     }
     let home_dir = val
         .get("maintHome")
@@ -471,7 +479,9 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
         }
         move_to_or_from_quarantine(quar, orig)?;
         restored_cnt += 1;
-        results.push(json!({ "stepId": item.step_id, "status": "RESTORED", "target": item.original_path }));
+        results.push(
+            json!({ "stepId": item.step_id, "status": "RESTORED", "target": item.original_path }),
+        );
     }
 
     if !dry_run {
@@ -516,10 +526,11 @@ pub(crate) fn cmd_plan(opts: PlanCmdOpts<'_>) -> anyhow::Result<i32> {
         opts.categories,
         opts.max_temp_days,
     )?;
-    let saved_path = opts
-        .out_file
-        .map(PathBuf::from)
-        .unwrap_or_else(|| opts.out_dir.join("plans").join(format!("{}.json", plan.plan_id)));
+    let saved_path = opts.out_file.map(PathBuf::from).unwrap_or_else(|| {
+        opts.out_dir
+            .join("plans")
+            .join(format!("{}.json", plan.plan_id))
+    });
     let mut text = serde_json::to_string_pretty(&plan)?;
     text.push('\n');
     write_atomic_utf8(&saved_path, &text)?;
@@ -604,7 +615,11 @@ mod tests {
             fingerprint_sha256: fp.clone(),
         };
         let plan_path = out_dir.join("plan.json");
-        assert!(write_atomic_utf8(&plan_path, &serde_json::to_string_pretty(&plan).unwrap_or_default()).is_ok());
+        assert!(write_atomic_utf8(
+            &plan_path,
+            &serde_json::to_string_pretty(&plan).unwrap_or_default()
+        )
+        .is_ok());
 
         // Dry run without --approve does not move file
         assert!(apply_plan_file(&plan_path, &out_dir, false, false).is_ok());
@@ -616,7 +631,10 @@ mod tests {
 
         // Rollback restores original file losslessly
         assert!(rollback_plan_file(&plan_path, &out_dir, false).is_ok());
-        assert_eq!(fs::read(&target_file).ok().as_deref(), Some(b"recoverable-bytes-1234".as_slice()));
+        assert_eq!(
+            fs::read(&target_file).ok().as_deref(),
+            Some(b"recoverable-bytes-1234".as_slice())
+        );
 
         // Expired plan fails cleanly with exit code 30 (InvalidConfig)
         let expired = MaintPlan {
@@ -624,7 +642,11 @@ mod tests {
             ..plan
         };
         let exp_path = out_dir.join("expired.json");
-        assert!(write_atomic_utf8(&exp_path, &serde_json::to_string(&expired).unwrap_or_default()).is_ok());
+        assert!(write_atomic_utf8(
+            &exp_path,
+            &serde_json::to_string(&expired).unwrap_or_default()
+        )
+        .is_ok());
         let err = apply_plan_file(&exp_path, &out_dir, false, true);
         assert_eq!(err.err().map(|e| e.exit_code()), Some(30));
 
@@ -651,7 +673,11 @@ mod tests {
             fingerprint_sha256: bad_fp,
         };
         let bad_path = out_dir.join("bad.json");
-        assert!(write_atomic_utf8(&bad_path, &serde_json::to_string(&bad_plan).unwrap_or_default()).is_ok());
+        assert!(write_atomic_utf8(
+            &bad_path,
+            &serde_json::to_string(&bad_plan).unwrap_or_default()
+        )
+        .is_ok());
         let bad_err = apply_plan_file(&bad_path, &out_dir, false, true);
         assert_eq!(bad_err.err().map(|e| e.exit_code()), Some(30));
     }

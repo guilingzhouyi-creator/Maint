@@ -3,21 +3,25 @@ use super::scanners::{
     append_gc_log, bucket_top_level_crates, collect_redundant_incremental_sessions,
     collect_sccache_lru_candidates, discover_cargo_registry_src_roots, discover_live_cargo_roots,
     evaluate_r_watermark, is_bucket_locked, latest_write_age_days, match_bucket_manifest,
-    prune_gradle_old_versions, scan_dormant_tools, scan_r_drive_breakdown,
+    prune_gradle_old_versions, scan_dormant_tools, scan_r_drive_breakdown_skip,
     sccache_cap_for_watermark,
 };
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
+use crate::scan_zones::{
+    select_interleaved_zones, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry, ZoneProbeInput,
+};
 use chrono::Utc;
 use maint_core::config::{or_pos_f64, or_pos_usize, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, query_drive_free_gb, query_fixed_volumes};
-use maint_win32::memory_pdh::{round_n, snapshot_processes};
+use maint_win32::memory_pdh::{query_power_and_idle_status, round_n, snapshot_process_names};
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sync::with_named_mutex;
-use serde::Serialize;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,9 +43,11 @@ pub struct AutoGcOpts<'a> {
     pub categories: Vec<String>,
     pub compact_only: bool,
     pub include_soft_locked: bool,
+    pub interleaved: bool,
+    pub all_zones: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoGcCandidate {
     pub id: String,
     pub category: String,
@@ -159,9 +165,14 @@ fn run_auto_gc_inner(
     let dev_drv_opt = policy.resolved_dev_drive_prefix();
     let dev_tag = dev_drv_opt.as_deref().unwrap_or("DevDrive");
 
-    let procs = snapshot_processes(false);
-    let cargo_busy = crate::shared::is_cargo_or_rustc_running(&procs);
-    let ra_busy = crate::shared::is_rust_analyzer_running(&procs);
+    let procs = snapshot_process_names();
+    let cargo_busy = procs.iter().any(|p| {
+        matches!(
+            p.name_lower.trim_end_matches(".exe"),
+            "cargo" | "rustc" | "cargo-clippy" | "clippy-driver"
+        )
+    });
+    let ra_busy = procs.iter().any(|p| p.name_lower.contains("rust-analyzer"));
 
     let c_free = query_drive_free_gb(&sys_drv).unwrap_or(0.0);
     let r_free = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
@@ -172,13 +183,51 @@ fn run_auto_gc_inner(
         .map(|v| round_n(v.size_gb - v.free_gb, 2))
         .unwrap_or(0.0);
     let watermark = evaluate_r_watermark(r_free, &policy.autogc).to_owned();
-    let r_breakdown = scan_r_drive_breakdown(dev_root_opt.as_deref());
+    let pwr_idle = query_power_and_idle_status();
+    let defer_heavy = cargo_busy
+        || (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
+        || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
+    let mut zone_store = ScanZoneCacheStore::load(out_dir);
+    let use_interleaved = opts.interleaved
+        && !opts.all_zones
+        && watermark == "GREEN"
+        && !opts.force_cargo_sweep
+        && !opts.include_dormant_scan;
+    let zone_sel = select_interleaved_zones(
+        &zone_store.autogc,
+        &mut zone_store.next_autogc_cursor,
+        &ZoneProbeInput {
+            cfg: &policy.scan_zones,
+            now_utc: Utc::now(),
+            c_free_gb: c_free,
+            r_free_gb: r_free,
+            force_all: !use_interleaved,
+            emergency: watermark != "GREEN",
+            defer_heavy,
+            has_dev_drive: dev_root_opt.is_some(),
+        },
+    );
+    let active_zone_set = zone_sel.scan_set();
+    let want_zone = |z: ScanZone| active_zone_set.contains(&z);
+
+    let zone_sw = Instant::now();
+    let mut r_breakdown = if want_zone(ScanZone::DevDrive) {
+        scan_r_drive_breakdown_skip(dev_root_opt.as_deref(), &["cargo-build", "sccache"])
+    } else {
+        zone_store
+            .autogc
+            .get(ScanZone::DevDrive.as_str())
+            .map(|e| e.r_breakdown.clone())
+            .unwrap_or_default()
+    };
 
     append_gc_log(
         &log_file,
         &format!(
-            "=== AutoGc start mode={mode_str} watermark={watermark} cFree={c_free} devFree={:?} ===",
-            r_free
+            "=== AutoGc start mode={mode_str} watermark={watermark} cFree={c_free} devFree={:?} zonesScanned={:?} zonesCached={:?} ===",
+            r_free,
+            zone_sel.scan_zones.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
+            zone_sel.cached_zones.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
         ),
     );
 
@@ -191,138 +240,183 @@ fn run_auto_gc_inner(
         id
     };
 
-    // 1. Cargo buckets under R:\cargo-build\*\*
-    let live_roots = discover_live_cargo_roots(policy, &home);
-    if let Some(cargo_build_root) = dev_root_opt
-        .as_ref()
-        .map(|d| d.join("cargo-build"))
-        .filter(|p| p.is_dir())
-    {
-        let cap_mb = match watermark.as_str() {
-            "RED" => 4096u64,
-            "YELLOW" => 6144u64,
-            _ => 8192u64,
-        };
-        let sweep_days = if watermark == "GREEN" && !opts.force_cargo_sweep {
-            14
-        } else {
-            7
-        };
-        let mut buckets: Vec<PathBuf> = Vec::new();
-        if let Ok(l1) = fs::read_dir(&cargo_build_root) {
-            for e1 in l1.flatten() {
-                if !e1.path().is_dir() {
-                    continue;
-                }
-                if let Ok(l2) = fs::read_dir(e1.path()) {
-                    for e2 in l2.flatten() {
-                        if e2.path().is_dir() {
-                            buckets.push(e2.path());
+    // 1. Cargo buckets under <dev_root>\cargo-build\*\* (DevDrive zone: #1 + #2 + #3)
+    if want_zone(ScanZone::DevDrive) {
+        let live_roots = discover_live_cargo_roots(policy, &home);
+        if let Some(cargo_build_root) = dev_root_opt
+            .as_ref()
+            .map(|d| d.join("cargo-build"))
+            .filter(|p| p.is_dir())
+        {
+            let cap_mb = match watermark.as_str() {
+                "RED" => 4096u64,
+                "YELLOW" => 6144u64,
+                _ => 8192u64,
+            };
+            let sweep_days = if watermark == "GREEN" && !opts.force_cargo_sweep {
+                14
+            } else {
+                7
+            };
+            let mut buckets: Vec<PathBuf> = Vec::new();
+            if let Ok(l1) = fs::read_dir(&cargo_build_root) {
+                for e1 in l1.flatten() {
+                    if !e1.path().is_dir() {
+                        continue;
+                    }
+                    if let Ok(l2) = fs::read_dir(e1.path()) {
+                        for e2 in l2.flatten() {
+                            if e2.path().is_dir() {
+                                buckets.push(e2.path());
+                            }
                         }
                     }
                 }
             }
-        }
-        for bkt in buckets {
-            let b_stats = get_dir_stats_fast(&bkt, true);
-            if b_stats.physical_bytes < 512 * 1024 * 1024 {
-                continue;
-            }
-            let locked = is_bucket_locked(&bkt, cargo_busy);
-            let rel_tag = bkt
-                .strip_prefix(&cargo_build_root)
-                .map(|r| r.display().to_string())
-                .unwrap_or_else(|_| bkt.display().to_string());
-            let tot_gb = round_n(b_stats.physical_bytes as f64 / 1_073_741_824.0, 2);
-            let tot_mb = round_n(b_stats.physical_bytes as f64 / 1_048_576.0, 1);
-            let matched = match_bucket_manifest(&bkt, &live_roots);
-            let (age_days, _) = latest_write_age_days(&bkt, 2);
+            let scanned_buckets: Vec<_> = buckets
+                .into_par_iter()
+                .map(|bkt| {
+                    let b_stats = get_dir_stats_fast(&bkt, true);
+                    if b_stats.physical_bytes < 512 * 1024 * 1024 {
+                        return (b_stats.physical_bytes, None);
+                    }
+                    let locked = is_bucket_locked(&bkt, cargo_busy);
+                    let rel_tag = bkt
+                        .strip_prefix(&cargo_build_root)
+                        .map(|r| r.display().to_string())
+                        .unwrap_or_else(|_| bkt.display().to_string());
+                    let matched = match_bucket_manifest(&bkt, &live_roots).cloned();
+                    let (age_days, _) = latest_write_age_days(&bkt, 2);
+                    let is_orphan = matched.is_none() && age_days >= 3.0;
+                    let inc_res = if !is_orphan {
+                        collect_redundant_incremental_sessions(&bkt, 6.0, 1)
+                    } else {
+                        (0, Vec::new())
+                    };
+                    let crates_list = if matched.is_none() {
+                        bucket_top_level_crates(&bkt)
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        b_stats.physical_bytes,
+                        Some((
+                            bkt,
+                            b_stats,
+                            locked,
+                            rel_tag,
+                            matched,
+                            age_days,
+                            inc_res,
+                            crates_list,
+                        )),
+                    )
+                })
+                .collect();
+            let mut cargo_build_tot_bytes = 0u64;
+            for (phys, entry_opt) in scanned_buckets {
+                cargo_build_tot_bytes = cargo_build_tot_bytes.saturating_add(phys);
+                let Some((
+                    bkt,
+                    b_stats,
+                    locked,
+                    rel_tag,
+                    matched_owned,
+                    age_days,
+                    inc_res,
+                    crates_list,
+                )) = entry_opt
+                else {
+                    continue;
+                };
+                let tot_gb = round_n(b_stats.physical_bytes as f64 / 1_073_741_824.0, 2);
+                let tot_mb = round_n(b_stats.physical_bytes as f64 / 1_048_576.0, 1);
+                let matched = matched_owned.as_ref();
 
-            if let Some((pkg, mf_dir)) = matched {
-                let cap_bytes = cap_mb * 1_048_576;
-                let excess_bytes = b_stats.physical_bytes.saturating_sub(cap_bytes);
-                if excess_bytes > 0 || opts.force_cargo_sweep {
-                    let id = alloc_id();
-                    candidates.push(AutoGcCandidate {
-                        id,
-                        category: "CargoSweep".to_owned(),
-                        title: format!("Cargo构建裁枝: {pkg} [{dev_tag}]"),
-                        path: bkt.display().to_string(),
-                        total_bytes: None,
-                        total_gb: tot_gb,
-                        total_mb: tot_mb,
-                        reclaimable_bytes: excess_bytes,
-                        reclaimable_gb: round_n(excess_bytes as f64 / 1_073_741_824.0, 2),
-                        reclaimable_mb: round_n(excess_bytes as f64 / 1_048_576.0, 1),
-                        safe_auto: !locked,
-                        locked,
-                        soft_locked: false,
-                        reason: format!(
-                            "{}; 源码={}",
-                            if excess_bytes > 0 {
-                                format!(
-                                    "超上限({}GB)可裁 {:.2}GB",
-                                    cap_mb / 1024,
-                                    excess_bytes as f64 / 1_073_741_824.0
-                                )
-                            } else {
-                                "强制 Cargo sweep".to_owned()
-                            },
-                            mf_dir.display()
-                        ),
-                        action_kind: "CargoSweep".to_owned(),
-                        action_meta: json!({
-                            "manifestDir": mf_dir.display().to_string(),
-                            "capMb": cap_mb,
-                            "targetDir": bkt.display().to_string(),
-                            "days": sweep_days,
-                        }),
-                        executed: false,
-                    });
-                }
-                let (inc_recl, inc_victims) =
-                    collect_redundant_incremental_sessions(&bkt, 6.0, 1);
-                if inc_recl >= 64 * 1024 * 1024 && !inc_victims.is_empty() {
-                    let id = alloc_id();
-                    let samples: Vec<String> = inc_victims
-                        .iter()
-                        .take(3)
-                        .map(|p| p.display().to_string())
-                        .collect();
-                    sidecar.insert(
-                        id.clone(),
-                        inc_victims
+                if let Some((pkg, mf_dir)) = matched {
+                    let cap_bytes = cap_mb * 1_048_576;
+                    let excess_bytes = b_stats.physical_bytes.saturating_sub(cap_bytes);
+                    if excess_bytes > 0 || opts.force_cargo_sweep {
+                        let id = alloc_id();
+                        candidates.push(AutoGcCandidate {
+                            id,
+                            category: "CargoSweep".to_owned(),
+                            title: format!("Cargo构建裁枝: {pkg} [{dev_tag}]"),
+                            path: bkt.display().to_string(),
+                            total_bytes: None,
+                            total_gb: tot_gb,
+                            total_mb: tot_mb,
+                            reclaimable_bytes: excess_bytes,
+                            reclaimable_gb: round_n(excess_bytes as f64 / 1_073_741_824.0, 2),
+                            reclaimable_mb: round_n(excess_bytes as f64 / 1_048_576.0, 1),
+                            safe_auto: !locked,
+                            locked,
+                            soft_locked: false,
+                            reason: format!(
+                                "{}; 源码={}",
+                                if excess_bytes > 0 {
+                                    format!(
+                                        "超上限({}GB)可裁 {:.2}GB",
+                                        cap_mb / 1024,
+                                        excess_bytes as f64 / 1_073_741_824.0
+                                    )
+                                } else {
+                                    "强制 Cargo sweep".to_owned()
+                                },
+                                mf_dir.display()
+                            ),
+                            action_kind: "CargoSweep".to_owned(),
+                            action_meta: json!({
+                                "manifestDir": mf_dir.display().to_string(),
+                                "capMb": cap_mb,
+                                "targetDir": bkt.display().to_string(),
+                                "days": sweep_days,
+                            }),
+                            executed: false,
+                        });
+                    }
+                    let (inc_recl, inc_victims) = inc_res;
+                    if inc_recl >= 64 * 1024 * 1024 && !inc_victims.is_empty() {
+                        let id = alloc_id();
+                        let samples: Vec<String> = inc_victims
                             .iter()
+                            .take(3)
                             .map(|p| p.display().to_string())
-                            .collect(),
-                    );
+                            .collect();
+                        sidecar.insert(
+                            id.clone(),
+                            inc_victims
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect(),
+                        );
+                        candidates.push(build_candidate(CandidateSpec {
+                            id: id.clone(),
+                            category: "IncrementalPrune",
+                            title: format!("Rust冗余增量会话裁枝: {pkg} [{dev_tag}]"),
+                            path: &bkt,
+                            total_bytes_for_display: b_stats.physical_bytes,
+                            reclaimable_bytes: inc_recl,
+                            safe_auto: !locked,
+                            locked,
+                            reason: format!(
+                                "保留每crate最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
+                                inc_victims.len()
+                            ),
+                            action_kind: "RemovePathsSidecar",
+                            action_meta: json!({
+                                "pathCount": inc_victims.len(),
+                                "samplePaths": samples,
+                                "sidecarRef": format!("autogc-paths.json#{id}"),
+                            }),
+                        }));
+                    }
+                } else {
+                    let is_orphan = age_days >= 3.0;
+                    let recl_b = if is_orphan { b_stats.physical_bytes } else { 0 };
+                    let id = alloc_id();
+                    let crates = crates_list;
                     candidates.push(build_candidate(CandidateSpec {
-                        id: id.clone(),
-                        category: "IncrementalPrune",
-                        title: format!("Rust冗余增量会话裁枝: {pkg} [{dev_tag}]"),
-                        path: &bkt,
-                        total_bytes_for_display: b_stats.physical_bytes,
-                        reclaimable_bytes: inc_recl,
-                        safe_auto: !locked,
-                        locked,
-                        reason: format!(
-                            "保留每crate最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
-                            inc_victims.len()
-                        ),
-                        action_kind: "RemovePathsSidecar",
-                        action_meta: json!({
-                            "pathCount": inc_victims.len(),
-                            "samplePaths": samples,
-                            "sidecarRef": format!("autogc-paths.json#{id}"),
-                        }),
-                    }));
-                }
-            } else {
-                let is_orphan = age_days >= 3.0;
-                let recl_b = if is_orphan { b_stats.physical_bytes } else { 0 };
-                let id = alloc_id();
-                let crates = bucket_top_level_crates(&bkt);
-                candidates.push(build_candidate(CandidateSpec {
                     id,
                     category: if is_orphan {
                         "OrphanBucket"
@@ -339,91 +433,120 @@ fn run_auto_gc_inner(
                     action_kind: if is_orphan { "RemoveDir" } else { "None" },
                     action_meta: json!({ "targetDir": bkt.display().to_string(), "ageDays": age_days }),
                 }));
-                if !is_orphan {
-                    let (inc_recl, inc_victims) =
-                        collect_redundant_incremental_sessions(&bkt, 6.0, 1);
-                    if inc_recl >= 64 * 1024 * 1024 && !inc_victims.is_empty() {
-                        let sid = alloc_id();
-                        sidecar.insert(
-                            sid.clone(),
-                            inc_victims
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect(),
-                        );
-                        candidates.push(build_candidate(CandidateSpec {
-                            id: sid.clone(),
-                            category: "IncrementalPrune",
-                            title: format!("Rust冗余增量会话裁枝: {rel_tag} [{dev_tag}]"),
-                            path: &bkt,
-                            total_bytes_for_display: b_stats.physical_bytes,
-                            reclaimable_bytes: inc_recl,
-                            safe_auto: !locked,
-                            locked,
-                            reason: format!(
-                                "保留最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
-                                inc_victims.len()
-                            ),
-                            action_kind: "RemovePathsSidecar",
-                            action_meta: json!({
-                                "pathCount": inc_victims.len(),
-                                "sidecarRef": format!("autogc-paths.json#{sid}"),
-                            }),
-                        }));
+                    if !is_orphan {
+                        let (inc_recl, inc_victims) = inc_res;
+                        if inc_recl >= 64 * 1024 * 1024 && !inc_victims.is_empty() {
+                            let sid = alloc_id();
+                            sidecar.insert(
+                                sid.clone(),
+                                inc_victims
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect(),
+                            );
+                            candidates.push(build_candidate(CandidateSpec {
+                                id: sid.clone(),
+                                category: "IncrementalPrune",
+                                title: format!("Rust冗余增量会话裁枝: {rel_tag} [{dev_tag}]"),
+                                path: &bkt,
+                                total_bytes_for_display: b_stats.physical_bytes,
+                                reclaimable_bytes: inc_recl,
+                                safe_auto: !locked,
+                                locked,
+                                reason: format!(
+                                    "保留最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
+                                    inc_victims.len()
+                                ),
+                                action_kind: "RemovePathsSidecar",
+                                action_meta: json!({
+                                    "pathCount": inc_victims.len(),
+                                    "sidecarRef": format!("autogc-paths.json#{sid}"),
+                                }),
+                            }));
+                        }
                     }
                 }
             }
+            r_breakdown.insert(
+                "cargo-build".to_owned(),
+                round_n(cargo_build_tot_bytes as f64 / 1_073_741_824.0, 3),
+            );
+        } else if dev_root_opt.is_some() {
+            r_breakdown.entry("cargo-build".to_owned()).or_insert(0.0);
         }
-    }
 
-    // 2. Cargo registry\src unpacked cache across CARGO_HOME, <dev_root>\cargo, and ~/.cargo
-    for reg_src in discover_cargo_registry_src_roots(&home, dev_root_opt.as_deref()) {
-        let b = get_dir_stats_fast(&reg_src, true).physical_bytes;
-        if b > 50 * 1024 * 1024 {
-            let id = alloc_id();
-            candidates.push(AutoGcCandidate {
-                id,
-                category: "ToolchainCache".to_owned(),
-                title: format!("Cargo已解压源码缓存(registry\\src: {})", reg_src.display()),
-                path: reg_src.display().to_string(),
-                total_bytes: None,
-                total_gb: round_n(b as f64 / 1_073_741_824.0, 2),
-                total_mb: round_n(b as f64 / 1_048_576.0, 1),
-                reclaimable_bytes: b,
-                reclaimable_gb: round_n(b as f64 / 1_073_741_824.0, 2),
-                reclaimable_mb: round_n(b as f64 / 1_048_576.0, 1),
-                safe_auto: !cargo_busy,
-                locked: cargo_busy,
-                soft_locked: false,
-                reason: "可由 .crate 压缩包即时重解压，安全删除".to_owned(),
-                action_kind: "RemoveDir".to_owned(),
-                action_meta: json!({ "targetDir": reg_src.display().to_string() }),
-                executed: false,
-            });
+        // 2. Cargo registry\src unpacked cache across CARGO_HOME, <dev_root>\cargo, and ~/.cargo
+        for reg_src in discover_cargo_registry_src_roots(&home, dev_root_opt.as_deref()) {
+            let b = get_dir_stats_fast(&reg_src, true).physical_bytes;
+            if b > 50 * 1024 * 1024 {
+                let id = alloc_id();
+                candidates.push(AutoGcCandidate {
+                    id,
+                    category: "ToolchainCache".to_owned(),
+                    title: format!("Cargo已解压源码缓存(registry\\src: {})", reg_src.display()),
+                    path: reg_src.display().to_string(),
+                    total_bytes: None,
+                    total_gb: round_n(b as f64 / 1_073_741_824.0, 2),
+                    total_mb: round_n(b as f64 / 1_048_576.0, 1),
+                    reclaimable_bytes: b,
+                    reclaimable_gb: round_n(b as f64 / 1_073_741_824.0, 2),
+                    reclaimable_mb: round_n(b as f64 / 1_048_576.0, 1),
+                    safe_auto: !cargo_busy,
+                    locked: cargo_busy,
+                    soft_locked: false,
+                    reason: "可由 .crate 压缩包即时重解压，安全删除".to_owned(),
+                    action_kind: "RemoveDir".to_owned(),
+                    action_meta: json!({ "targetDir": reg_src.display().to_string() }),
+                    executed: false,
+                });
+            }
         }
-    }
 
-    // 3. sccache LRU trim
-    let sccache_dir_opt = std::env::var("SCCACHE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dev_root_opt.as_ref().map(|d| d.join("sccache")));
-    let sccache_cap = sccache_cap_for_watermark(&watermark, &policy.autogc);
-    let min_age_h = or_pos_f64(policy.autogc.sccache_min_file_age_hours, 12.0);
-    if let Some(sccache_dir) = sccache_dir_opt.filter(|p| p.is_dir()) {
-        let (sc_tot, sc_recl, sc_victims) =
-            collect_sccache_lru_candidates(&sccache_dir, sccache_cap, min_age_h);
-        if sc_recl > 64 * 1024 * 1024 && !sc_victims.is_empty() {
-            let id = alloc_id();
-            let samples: Vec<String> = sc_victims
-                .iter()
-                .take(3)
-                .map(|p| p.display().to_string())
-                .collect();
-            let all_paths: Vec<String> = sc_victims.iter().map(|p| p.display().to_string()).collect();
-            sidecar.insert(id.clone(), all_paths);
-            candidates.push(build_candidate(CandidateSpec {
+        // 3. sccache LRU trim
+        let sccache_dir_opt = std::env::var("SCCACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dev_root_opt.as_ref().map(|d| d.join("sccache")));
+        let sccache_cap = sccache_cap_for_watermark(&watermark, &policy.autogc);
+        let min_age_h = or_pos_f64(policy.autogc.sccache_min_file_age_hours, 12.0);
+        if let Some(sccache_dir) = sccache_dir_opt.filter(|p| p.is_dir()) {
+            let (sc_tot, sc_recl, sc_victims) =
+                collect_sccache_lru_candidates(&sccache_dir, sccache_cap, min_age_h);
+            if dev_root_opt
+                .as_ref()
+                .is_some_and(|d| d.join("sccache") == sccache_dir)
+            {
+                r_breakdown.insert(
+                    "sccache".to_owned(),
+                    round_n(sc_tot as f64 / 1_073_741_824.0, 3),
+                );
+            } else if let Some(ref d) = dev_root_opt {
+                let sub_sc = d.join("sccache");
+                if !r_breakdown.contains_key("sccache") {
+                    let gb = if sub_sc.is_dir() {
+                        round_n(
+                            get_dir_stats_fast(&sub_sc, true).physical_bytes as f64
+                                / 1_073_741_824.0,
+                            3,
+                        )
+                    } else {
+                        0.0
+                    };
+                    r_breakdown.insert("sccache".to_owned(), gb);
+                }
+            }
+            if sc_recl > 64 * 1024 * 1024 && !sc_victims.is_empty() {
+                let id = alloc_id();
+                let samples: Vec<String> = sc_victims
+                    .iter()
+                    .take(3)
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let all_paths: Vec<String> =
+                    sc_victims.iter().map(|p| p.display().to_string()).collect();
+                sidecar.insert(id.clone(), all_paths);
+                candidates.push(build_candidate(CandidateSpec {
                 id: id.clone(),
                 category: "SccacheTrim",
                 title: format!("{dev_tag} sccache LRU冷缓存裁枝 (目标<={sccache_cap}GB)"),
@@ -447,22 +570,27 @@ fn run_auto_gc_inner(
                     "sidecarRef": format!("autogc-paths.json#{id}"),
                 }),
             }));
+            }
         }
-    }
+    } // end ScanZone::DevDrive (#1 + #2 + #3)
 
-    // 4. Gradle old dists/caches + stale tool logs (`.workbuddy/logs`)
-    if let Some(gradle_dists) = dev_root_opt
-        .as_ref()
-        .map(|d| d.join(r"gradle\wrapper\dists"))
-        .filter(|p| p.is_dir())
-    {
-        let keep_gradle = or_pos_usize(policy.autogc.gradle_keep_versions, 2);
-        let (gr_recl, gr_victims) = prune_gradle_old_versions(&gradle_dists, keep_gradle);
-        if gr_recl > 32 * 1024 * 1024 {
-            let id = alloc_id();
-            let all_p: Vec<String> = gr_victims.iter().map(|p| p.display().to_string()).collect();
-            sidecar.insert(id.clone(), all_p);
-            candidates.push(build_candidate(CandidateSpec {
+    let dev_split_idx = candidates.len();
+
+    // 4. Gradle old dists/caches (CachesBlindspot) + stale tool logs `.workbuddy/logs` (AiAgents)
+    if want_zone(ScanZone::CachesBlindspot) {
+        if let Some(gradle_dists) = dev_root_opt
+            .as_ref()
+            .map(|d| d.join(r"gradle\wrapper\dists"))
+            .filter(|p| p.is_dir())
+        {
+            let keep_gradle = or_pos_usize(policy.autogc.gradle_keep_versions, 2);
+            let (gr_recl, gr_victims) = prune_gradle_old_versions(&gradle_dists, keep_gradle);
+            if gr_recl > 32 * 1024 * 1024 {
+                let id = alloc_id();
+                let all_p: Vec<String> =
+                    gr_victims.iter().map(|p| p.display().to_string()).collect();
+                sidecar.insert(id.clone(), all_p);
+                candidates.push(build_candidate(CandidateSpec {
                 id: id.clone(),
                 category: "GradleCache",
                 title: format!("Gradle 陈旧版本发行包 (保留最新 {keep_gradle} 版)"),
@@ -475,28 +603,32 @@ fn run_auto_gc_inner(
                 action_kind: "RemovePathsSidecar",
                 action_meta: json!({ "pathCount": gr_victims.len(), "sidecarRef": format!("autogc-paths.json#{id}") }),
             }));
+            }
         }
     }
 
-    let wb_logs = home.join(r".workbuddy\logs");
-    if wb_logs.is_dir() {
-        let (age, dt) = latest_write_age_days(&wb_logs, 2);
-        let b = get_dir_stats_fast(&wb_logs, false).logical_bytes;
-        if age >= 14.0 && b > 5 * 1024 * 1024 {
-            let id = alloc_id();
-            candidates.push(build_candidate(CandidateSpec {
-                id,
-                category: "ToolLogs",
-                title: ".workbuddy 陈旧日志 (>14d)".to_owned(),
-                path: &wb_logs,
-                total_bytes_for_display: b,
-                reclaimable_bytes: b,
-                safe_auto: true,
-                locked: false,
-                reason: format!("已停用工具日志(最近写入: {})", dt.format("%Y-%m-%dZ")),
-                action_kind: "RemoveDir",
-                action_meta: json!({ "targetDir": wb_logs.display().to_string() }),
-            }));
+    let ai_split_idx = candidates.len();
+    if want_zone(ScanZone::AiAgents) {
+        let wb_logs = home.join(r".workbuddy\logs");
+        if wb_logs.is_dir() {
+            let (age, dt) = latest_write_age_days(&wb_logs, 2);
+            let b = get_dir_stats_fast(&wb_logs, false).logical_bytes;
+            if age >= 14.0 && b > 5 * 1024 * 1024 {
+                let id = alloc_id();
+                candidates.push(build_candidate(CandidateSpec {
+                    id,
+                    category: "ToolLogs",
+                    title: ".workbuddy 陈旧日志 (>14d)".to_owned(),
+                    path: &wb_logs,
+                    total_bytes_for_display: b,
+                    reclaimable_bytes: b,
+                    safe_auto: true,
+                    locked: false,
+                    reason: format!("已停用工具日志(最近写入: {})", dt.format("%Y-%m-%dZ")),
+                    action_kind: "RemoveDir",
+                    action_meta: json!({ "targetDir": wb_logs.display().to_string() }),
+                }));
+            }
         }
     }
 
@@ -529,8 +661,85 @@ fn run_auto_gc_inner(
         }
     }
 
+    let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
+    let now_zone_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let cand_zones: Vec<ScanZone> = (0..candidates.len())
+        .map(|idx| {
+            if idx < dev_split_idx {
+                ScanZone::DevDrive
+            } else if idx >= ai_split_idx && candidates[idx].category == "ToolLogs" {
+                ScanZone::AiAgents
+            } else {
+                ScanZone::CachesBlindspot
+            }
+        })
+        .collect();
+    for &z in &zone_sel.scan_zones {
+        let mut z_cands = Vec::new();
+        let mut z_sidecar = BTreeMap::new();
+        for (idx, c) in candidates.iter().enumerate() {
+            if cand_zones.get(idx).copied() == Some(z) {
+                z_cands.push(c.clone());
+                if let Some(paths) = sidecar.get(&c.id) {
+                    z_sidecar.insert(c.id.clone(), paths.clone());
+                }
+            }
+        }
+        zone_store.autogc.insert(
+            z.as_str().to_owned(),
+            ZoneAutoGcCacheEntry {
+                scanned_utc: now_zone_iso.clone(),
+                duration_ms: z_dur_ms,
+                c_free_gb: Some(c_free),
+                r_free_gb: r_free,
+                r_breakdown: if z == ScanZone::DevDrive {
+                    r_breakdown.clone()
+                } else {
+                    BTreeMap::new()
+                },
+                candidates: z_cands,
+                sidecar: z_sidecar,
+            },
+        );
+    }
+    if !zone_sel.scan_zones.is_empty() {
+        let _ = zone_store.save_atomic(out_dir);
+    }
+    for z in &zone_sel.cached_zones {
+        if let Some(ent) = zone_store.autogc.get(z.as_str()) {
+            for cached_c in &ent.candidates {
+                if !Path::new(&cached_c.path).exists() {
+                    continue;
+                }
+                let mut cloned = cached_c.clone();
+                let old_id = cloned.id.clone();
+                let new_id = alloc_id();
+                cloned.id = new_id.clone();
+                if let Some(paths) = ent.sidecar.get(&old_id) {
+                    sidecar.insert(new_id.clone(), paths.clone());
+                    if let Some(meta_obj) = cloned.action_meta.as_object_mut() {
+                        if meta_obj.contains_key("sidecarRef") {
+                            meta_obj.insert(
+                                "sidecarRef".to_owned(),
+                                json!(format!("autogc-paths.json#{new_id}")),
+                            );
+                        }
+                    }
+                }
+                candidates.push(cloned);
+            }
+        }
+    }
+
     let exec_out = super::executors::execute_candidates_and_lzx(
-        opts, policy, &home, out_dir, &log_file, &mut candidates, &mut sidecar, &mut alloc_id,
+        opts,
+        policy,
+        &home,
+        out_dir,
+        &log_file,
+        &mut candidates,
+        &mut sidecar,
+        &mut alloc_id,
     );
     let executed = exec_out.executed;
     let ledger_items = exec_out.ledger_items;
@@ -630,13 +839,20 @@ fn run_auto_gc_inner(
         &serde_json::to_string(&report)?,
     )?;
 
+    let dev_free_display = if dev_drv_opt.is_some() {
+        format!("{dev_tag} 可用 **{:.2} GB**", r_after.unwrap_or(0.0))
+    } else {
+        "DevDrive 未配置".to_owned()
+    };
     let mut md = vec![
-        format!("# R:/Dev 自动化 GC 报告 (Schema {} · {})", report.schema_version, report.generated_at),
         format!(
-            "- 模式：**{}** ｜ 水位：**{}** ｜ C: 可用 **{c_after} GB** ｜ R: 可用 **{:.2} GB** ｜ 本次实收：**{:.1} MB**",
+            "# {dev_tag} 自动化 GC 报告 (Schema {} · {})",
+            report.schema_version, report.generated_at
+        ),
+        format!(
+            "- 模式：**{}** ｜ 水位：**{}** ｜ {sys_drv} 可用 **{c_after} GB** ｜ {dev_free_display} ｜ 本次实收：**{:.1} MB**",
             report.mode,
             report.watermark,
-            r_after.unwrap_or(0.0),
             total_reclaimed_mb
         ),
         String::new(),

@@ -14,6 +14,7 @@ use protocol::{args_want_json, emit_cli_error, emit_parse_error, CliOutputFormat
 
 fn main() {
     enable_utf8_console();
+    let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let raw_args: Vec<String> = std::env::args().collect();
     let pre_wants_json = args_want_json(&raw_args);
     let cli = match Cli::try_parse_from(&raw_args) {
@@ -120,12 +121,23 @@ mod tests {
         assert!(Cli::try_parse_from(["maint", "rollback", "--plan", "p.json"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "daemon", "status"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "mcp-serve"]).is_ok());
-        assert!(Cli::try_parse_from([
-            "maint",
-            "clean",
-            "--include-protected-exceptions"
-        ])
-        .is_err());
+        assert!(Cli::try_parse_from(["maint", "clean", "--include-protected-exceptions"]).is_err());
+    }
+
+    #[test]
+    fn cli_parser_contract_gates_self_test_routes() {
+        let p_self = Cli::try_parse_from(["maint", "self-test"]);
+        let p_doh = Cli::try_parse_from(["maint", "doh", "selftest"]);
+        #[cfg(feature = "testing")]
+        {
+            assert!(p_self.is_ok());
+            assert!(p_doh.is_ok());
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            assert!(p_self.is_err());
+            assert!(p_doh.is_err());
+        }
     }
 
     #[test]

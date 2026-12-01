@@ -39,10 +39,10 @@ pub fn build_maint_gc_trend_report(
     md.push(String::new());
 
     md.push("## 1. 核心累计指标总览 (Executive KPIs)".to_owned());
-    md.push("| 维度 | 累计总回收 | C: 系统盘 | R: Dev Drive | 其他 / LZX无损 | 近 24h | 近 7d | 当前实时水位 / 预测 |".to_owned());
+    md.push("| 维度 | 累计总回收 | 系统盘 | Dev Drive | 其他 / LZX无损 | 近 24h | 近 7d | 当前实时水位 / 预测 |".to_owned());
     md.push("|---|---:|---:|---:|---:|---:|---:|---|".to_owned());
     let mut live_disk_note = format!(
-        "C={}GB · R={}GB ({})",
+        "Sys={}GB · Dev={}GB ({})",
         s.live_c_free_gb
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
         s.live_r_free_gb
@@ -51,7 +51,7 @@ pub fn build_maint_gc_trend_report(
     );
     if let Some(days) = s.r_days_to_yellow {
         live_disk_note.push_str(&format!(
-            " · R耗率={}G/d, 预计{days}d触35G黄线",
+            " · Dev耗率={}G/d, 预计{days}d触黄线",
             s.r_burn_rate_gb_day.unwrap_or(0.0)
         ));
     }
@@ -103,18 +103,18 @@ pub fn build_maint_gc_trend_report(
         }));
         md.push(String::new());
         let max_daily = daily14.iter().map(|d| d.disk_gb).fold(1.0_f64, f64::max);
-        md.push("【柱图 B】按日磁盘回收增量对比 (Daily Reclaimed GB: C盘 vs R盘)".to_owned());
+        md.push("【柱图 B】按日磁盘回收增量对比 (Daily Reclaimed GB: Sys vs Dev)".to_owned());
         for row in daily14 {
             let bar = ascii_bar(row.disk_gb, max_daily, 24);
             md.push(format!(
-                "{} │ {bar} {:6.2} GB  (C:{:5.2}G | R:{:5.2}G | LZX:{:6.1}M)",
+                "{} │ {bar} {:6.2} GB  (Sys:{:5.2}G | Dev:{:5.2}G | LZX:{:6.1}M)",
                 row.day, row.disk_gb, row.c_gb, row.r_gb, row.lzx_mb
             ));
         }
         if r_fr_v.len() >= 2 {
             md.push(String::new());
             md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title: "【曲线 C】R: Dev Drive 可用空间趋势 (R_Free GB · 黄线预警 35 GB)",
+                title: "【曲线 C】Dev Drive 可用空间趋势 (Dev_Free GB · 黄线预警)",
                 labels: &r_fr_l,
                 values: &r_fr_v,
                 unit: "GB",
@@ -127,7 +127,7 @@ pub fn build_maint_gc_trend_report(
         if c_fr_v.len() >= 2 {
             md.push(String::new());
             md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title: "【曲线 D】C: 系统盘可用空间趋势 (C_Free GB · 健康线 100 GB)",
+                title: "【曲线 D】系统盘可用空间趋势 (Sys_Free GB · 健康线 100 GB)",
                 labels: &c_fr_l,
                 values: &c_fr_v,
                 unit: "GB",
@@ -143,7 +143,7 @@ pub fn build_maint_gc_trend_report(
 
     md.push("## 3. 可追溯统计表 (Traceable Analytics Tables)".to_owned());
     md.push("### 3.1 按日磁盘与内存 GC 累计统计表".to_owned());
-    md.push("| 日期 (UTC) | 当日磁盘回收 | C盘回收 | R盘回收 | LZX无损省 | 累计磁盘GC | 内存/VRAM释放 | 当日收尾可用 (C:/R:) | 次数(D/M) | 追溯标识 |".to_owned());
+    md.push("| 日期 (UTC) | 当日磁盘回收 | 系统盘回收 | Dev盘回收 | LZX无损省 | 累计磁盘GC | 内存/VRAM释放 | 当日收尾可用 (Sys/Dev) | 次数(D/M) | 追溯标识 |".to_owned());
     md.push("|---|---:|---:|---:|---:|---:|---:|:---:|:---:|---|".to_owned());
     for d in analytics.daily_series.iter().rev() {
         let mv_txt = if d.mem_mb > 0.0 || d.vram_mb > 0.0 {
@@ -207,7 +207,7 @@ pub fn build_maint_gc_trend_report(
 
     md.push("### 3.3 按执行器来源分层统计表".to_owned());
     md.push(
-        "| 执行来源 | 台账笔数 | 累计磁盘回收 | C盘 | R盘 | 累计内存回收 | 累计VRAM回收 |"
+        "| 执行来源 | 台账笔数 | 累计磁盘回收 | 系统盘 | Dev盘 | 累计内存回收 | 累计VRAM回收 |"
             .to_owned(),
     );
     md.push("|---|---:|---:|---:|---:|---:|---:|".to_owned());
@@ -220,7 +220,7 @@ pub fn build_maint_gc_trend_report(
     md.push(String::new());
 
     md.push("### 3.4 最近 20 次可执行追溯明细（精确关联 OpId 与原始日志）".to_owned());
-    md.push("| UTC 时间 | 来源 / 模式 | 驱动器/域 | 磁盘回收 | 内存/VRAM | 卷水位变化 (C / R) | Top 清理项 | OpId / 原始日志 |".to_owned());
+    md.push("| UTC 时间 | 来源 / 模式 | 驱动器/域 | 磁盘回收 | 内存/VRAM | 卷水位变化 (Sys / Dev) | Top 清理项 | OpId / 原始日志 |".to_owned());
     md.push("|---|---|---|---:|---:|---|---|---|".to_owned());
     for rr in &analytics.recent_runs {
         let d_val = if rr.disk_mb > 0.0 {

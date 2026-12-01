@@ -104,10 +104,18 @@ impl MaintError {
     #[must_use]
     pub fn to_envelope(&self) -> MaintErrorEnvelope {
         let hint = match self {
-            Self::RequiresAdmin { .. } => "Re-run elevated via `maint uac-batch` or Task Scheduler Highest IL",
-            Self::ProtectedPath { .. } => "Target falls inside `policy.protected_prefixes` and was refused",
-            Self::InvalidConfig(_) => "Check config/plan format using `maint schema` or `maint capabilities`",
-            Self::LockTimeout { .. } => "Another maintenance worker holds the named mutex; retry cleanly",
+            Self::RequiresAdmin { .. } => {
+                "Re-run elevated via `maint uac-batch` or Task Scheduler Highest IL"
+            }
+            Self::ProtectedPath { .. } => {
+                "Target falls inside `policy.protected_prefixes` and was refused"
+            }
+            Self::InvalidConfig(_) => {
+                "Check config/plan format using `maint schema` or `maint capabilities`"
+            }
+            Self::LockTimeout { .. } => {
+                "Another maintenance worker holds the named mutex; retry cleanly"
+            }
             _ => "Inspect runtime logs via `maint report logs --hours 24`",
         };
         MaintErrorEnvelope {

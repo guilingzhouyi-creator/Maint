@@ -9,7 +9,9 @@ use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, LoggingPolicy};
 use maint_core::error::Result;
 use maint_core::logging::{get_line_utc, read_any_log_lines};
-use maint_core::redaction::{anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text, sha1_hex8};
+use maint_core::redaction::{
+    anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text, sha1_hex8,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -433,4 +435,3 @@ pub fn get_maint_log_analytics(
         top_next_cmd: top_next,
     })
 }
-

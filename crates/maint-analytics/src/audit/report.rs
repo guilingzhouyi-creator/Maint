@@ -300,6 +300,8 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         "nextActions": next_actions,
         "cFreeGb": c_free,
         "rFreeGb": r_free,
+        "zonesScanned": findings_sum.totals.get("zonesScanned"),
+        "zonesCached": findings_sum.totals.get("zonesCached"),
         "memUsedGb": os_mem.used_gb,
         "commitPct": os_mem.commit_pct,
         "cacheRegime": mc_delta.cache_regime,

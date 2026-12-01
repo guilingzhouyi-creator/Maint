@@ -1,7 +1,10 @@
-use maint_core::config::Policy;
+use chrono::{DateTime, Utc};
+use maint_core::config::{or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
-use maint_win32::memory_pdh::WinProcessInfo;
+use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, WinProcessInfo};
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Unified runtime process-family normalization shared across `audit` and `governor`.
@@ -74,4 +77,158 @@ pub fn reclaim_tree_measured(
     let after = measure(target);
     let freed_mb = round_n(before.saturating_sub(after) as f64 / 1_048_576.0, 2);
     (freed_mb, skipped)
+}
+
+pub(crate) struct BootSnapshotInput<'a> {
+    pub policy: &'a Policy,
+    pub procs: &'a [WinProcessInfo],
+    pub os_mem: &'a OsMemoryQuick,
+    pub mc_delta: &'a MemCacheDelta,
+    pub boot_utc: DateTime<Utc>,
+    pub now_iso: &'a str,
+    pub uptime_hours: f64,
+    pub pagefile_used_mb: u64,
+    pub pagefile_peak_mb: u64,
+    pub hiberboot: u32,
+    pub sysmain: &'a str,
+    pub cpu_pct: Option<f64>,
+    pub boot_win_max_min: f64,
+}
+
+fn summarize_phase_families(
+    map: HashMap<String, (usize, f64, f64, f64, u32)>,
+    phase: &str,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = map
+        .into_iter()
+        .map(|(family, (cnt, priv_mb, ws_mb, max_off, handles))| {
+            json!({
+                "family": family,
+                "phase": phase,
+                "cnt": cnt,
+                "privMb": round_n(priv_mb, 1),
+                "wsMb": round_n(ws_mb, 1),
+                "maxOffMin": round_n(max_off, 2),
+                "handles": handles,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.get("privMb")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .total_cmp(&a.get("privMb").and_then(Value::as_f64).unwrap_or(0.0))
+    });
+    out.truncate(5);
+    out
+}
+
+/// Shared boot-window telemetry & startup-spike snapshot builder used by both `audit` and `governor`.
+#[must_use]
+pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value {
+    let core_win = or_pos_f64(inp.policy.thresholds.m6_core_window_minutes, 1.5);
+    let boot_win = or_pos_f64(inp.policy.thresholds.m6_boot_window_minutes, 5.0);
+    let startup_win = inp.boot_win_max_min.max(boot_win);
+
+    let mut comp_mb = 0.0_f64;
+    let mut core_priv = 0.0_f64;
+    let mut early_priv = 0.0_f64;
+    let mut boot_ws = 0.0_f64;
+    let mut boot_cnt = 0usize;
+    let mut core_fams: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
+    let mut early_fams: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
+    let mut offenders: Vec<(f64, String)> = Vec::new();
+
+    for p in inp.procs {
+        if p.name_lower.starts_with("memory compression") {
+            comp_mb = round_n(p.working_set_mb, 1);
+        }
+        if p.create_filetime_100ns == 0 {
+            continue;
+        }
+        let dt = crate::charts::filetime_to_utc(p.create_filetime_100ns);
+        let off_min = (dt - inp.boot_utc).num_seconds() as f64 / 60.0;
+        if !(-1.0..=startup_win).contains(&off_min) {
+            continue;
+        }
+        let fam = classify_process_family(&p.name).to_owned();
+        if off_min <= boot_win {
+            boot_cnt += 1;
+            boot_ws += p.working_set_mb;
+            let target_map = if off_min <= core_win {
+                core_priv += p.private_mb;
+                &mut core_fams
+            } else {
+                early_priv += p.private_mb;
+                &mut early_fams
+            };
+            let ent = target_map
+                .entry(fam.clone())
+                .or_insert((0, 0.0, 0.0, off_min, 0));
+            ent.0 += 1;
+            ent.1 += p.private_mb;
+            ent.2 += p.working_set_mb;
+            ent.3 = ent.3.max(off_min);
+            ent.4 = ent.4.saturating_add(p.handle_count);
+        }
+        if p.pid > 4 && p.peak_ws_mb.max(p.private_mb) >= 120.0 {
+            let off_sec = (dt - inp.boot_utc).num_seconds().max(0);
+            let peak_m = round_n(p.peak_ws_mb.max(p.private_mb), 1);
+            let label = format!(
+                "{}#{}({}s):{}M",
+                p.name.trim_end_matches(".exe"),
+                p.pid,
+                off_sec,
+                peak_m.round() as u64
+            );
+            offenders.push((peak_m, label));
+        }
+    }
+
+    offenders.sort_by(|a, b| b.0.total_cmp(&a.0));
+    offenders.truncate(6);
+    let startup_offenders: Vec<String> = offenders.into_iter().map(|(_, s)| s).collect();
+
+    let core_boot_gb = round_n(core_priv / 1024.0, 2);
+    let early_app_gb = round_n(early_priv / 1024.0, 2);
+    let boot_win_priv_gb = round_n(core_boot_gb + early_app_gb, 2);
+
+    json!({
+        "bootTimeUtc": inp.boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "capturedAt": inp.now_iso,
+        "uptimeHours": round_n(inp.uptime_hours, 2),
+        "usedGb": inp.os_mem.used_gb,
+        "availableGb": inp.os_mem.available_gb,
+        "freeZeroGb": inp.mc_delta.free_zero_gb,
+        "standbyGb": inp.mc_delta.standby_gb,
+        "standbyCoreMb": inp.mc_delta.standby_core_mb,
+        "modifiedMb": inp.mc_delta.modified_mb,
+        "sysCacheMb": inp.mc_delta.sys_cache_mb,
+        "compressedMb": comp_mb,
+        "commitPct": inp.os_mem.commit_pct,
+        "commitPeakGb": inp.os_mem.commit_peak_gb,
+        "nonPagedGb": inp.os_mem.non_paged_gb,
+        "pagedGb": inp.os_mem.paged_gb,
+        "pagefileUsedMb": inp.pagefile_used_mb,
+        "pagefilePeakMb": inp.pagefile_peak_mb,
+        "hiberbootEnabled": inp.hiberboot,
+        "sysMainState": inp.sysmain,
+        "processCount": inp.os_mem.process_count,
+        "handleCount": inp.os_mem.handle_count,
+        "threadCount": inp.os_mem.thread_count,
+        "bootWinProcs": boot_cnt,
+        "bootWinWsGb": round_n(boot_ws / 1024.0, 2),
+        "coreBootPrivGb": core_boot_gb,
+        "earlyAppPrivGb": early_app_gb,
+        "bootWinPrivGb": boot_win_priv_gb,
+        "coreTopFamilies": summarize_phase_families(core_fams, "core"),
+        "earlyTopFamilies": summarize_phase_families(early_fams, "early"),
+        "peakUsedGb": inp.os_mem.used_gb,
+        "peakCommitPct": inp.os_mem.commit_pct,
+        "peakCompressedMb": comp_mb,
+        "peakBootCpuPct": inp.cpu_pct,
+        "peakHandleCount": inp.os_mem.handle_count,
+        "startupOffenders": startup_offenders,
+        "bootSamplesCount": 1u64,
+    })
 }

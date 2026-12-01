@@ -5,7 +5,7 @@ use super::common::{
     DohGuardReport,
 };
 use super::resolver::{set_doh_resolver, DohApplyOpts};
-use crate::memory_pdh::snapshot_processes;
+use crate::memory_pdh::snapshot_process_names;
 use crate::network_win::{
     adapter_dns_by_family, flush_dns_resolver_cache, set_interface_dns_servers,
 };
@@ -40,7 +40,7 @@ pub fn ensure_doh_tick(
         compact_proxypair_logs(root_dir, archive_dir);
         let reload_flag = archive_dir.join("restart-mihomo.flag");
         if reload_flag.is_file() && fs::remove_file(&reload_flag).is_ok() {
-            for p in snapshot_processes(false) {
+            for p in snapshot_process_names() {
                 if p.name_lower == "verge-mihomo.exe" {
                     let _ = crate::memory_pdh::terminate_process_pid(p.pid);
                 }
@@ -66,7 +66,11 @@ pub fn ensure_doh_tick(
                 .as_ref()
                 .map(|b| b.port)
                 .filter(|&p| p > 0)?;
-            let u = pc.roles.get("upstream").map(|r| r.port).filter(|&p| p > 0)?;
+            let u = pc
+                .roles
+                .get("upstream")
+                .map(|r| r.port)
+                .filter(|&p| p > 0)?;
             Some((w, u))
         }) {
         let (aligned, pp_changed) = ensure_wsl_portproxy(wsl_p, up_p);

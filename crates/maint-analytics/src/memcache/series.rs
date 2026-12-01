@@ -442,10 +442,13 @@ pub(super) fn build_series_and_drivers(
                 sys_main_state: val_str(&b, "sysMainState").unwrap_or_default(),
                 hiberboot_enabled: crate::charts::val_i64(&b, "hiberbootEnabled"),
                 core_top,
+                peak_used_gb: val_f64(&b, "peakUsedGb"),
+                peak_commit_pct: val_f64(&b, "peakCommitPct"),
+                peak_boot_cpu_pct: val_f64(&b, "peakBootCpuPct"),
+                startup_offenders: crate::charts::val_str_arr(&b, "startupOffenders"),
             }
         })
         .collect();
-
 
     SeriesOutput {
         top_drivers,

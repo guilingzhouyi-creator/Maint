@@ -72,7 +72,11 @@ pub fn build_next_actions(
                     "distill.clean",
                     "T1_USER_AUTO_SAFE",
                     format!("{}: {}", row.id, row.detail),
-                    vec!["distill".to_owned(), "--mode".to_owned(), "clean".to_owned()],
+                    vec![
+                        "distill".to_owned(),
+                        "--mode".to_owned(),
+                        "clean".to_owned(),
+                    ],
                     Some("autogc"),
                 ));
             }
@@ -90,7 +94,11 @@ pub fn build_next_actions(
                     "elevated.inspect_uac",
                     row.tier.as_str(),
                     format!("{}: {}", row.id, row.detail),
-                    vec!["audit".to_owned(), "--scope".to_owned(), "Security".to_owned()],
+                    vec![
+                        "audit".to_owned(),
+                        "--scope".to_owned(),
+                        "Security".to_owned(),
+                    ],
                     None,
                 ));
             }
@@ -99,7 +107,12 @@ pub fn build_next_actions(
                     "logs.distill",
                     "T1_USER_AUTO_SAFE",
                     format!("{}: {}", row.id, row.detail),
-                    vec!["report".to_owned(), "logs".to_owned(), "--hours".to_owned(), "24".to_owned()],
+                    vec![
+                        "report".to_owned(),
+                        "logs".to_owned(),
+                        "--hours".to_owned(),
+                        "24".to_owned(),
+                    ],
                     None,
                 ));
             }

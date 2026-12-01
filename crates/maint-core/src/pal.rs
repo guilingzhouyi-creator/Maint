@@ -122,6 +122,7 @@ impl ClockPort for SystemClockPort {
 }
 
 /// Reusable deterministic test doubles available across workspace crates.
+#[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
     use parking_lot::Mutex;
@@ -157,7 +158,11 @@ pub mod testing {
         }
 
         pub fn insert_file(&self, path: impl AsRef<Path>, content: impl Into<String>) {
-            let key = path.as_ref().to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            let key = path
+                .as_ref()
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
             self.files.lock().insert(key, content.into());
         }
     }
@@ -168,7 +173,10 @@ pub mod testing {
         }
 
         fn is_dir(&self, path: &Path) -> bool {
-            let mut key = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            let mut key = path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
             if !key.ends_with('\\') {
                 key.push('\\');
             }
@@ -176,18 +184,26 @@ pub mod testing {
         }
 
         fn is_file(&self, path: &Path) -> bool {
-            let key = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            let key = path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
             self.files.lock().contains_key(&key)
         }
 
         fn read_to_string(&self, path: &Path) -> Result<String> {
-            let key = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-            self.files.lock().get(&key).cloned().ok_or_else(|| {
-                crate::error::MaintError::IoPath {
+            let key = path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            self.files
+                .lock()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| crate::error::MaintError::IoPath {
                     path: path.to_path_buf(),
                     source: std::io::Error::new(std::io::ErrorKind::NotFound, "mock missing"),
-                }
-            })
+                })
         }
     }
 
@@ -281,7 +297,9 @@ pub mod testing {
                 .lock()
                 .get(&(method.to_ascii_uppercase(), url.to_owned()))
                 .cloned()
-                .ok_or_else(|| crate::error::MaintError::InvalidConfig(format!("unmocked HTTP {method} {url}")))
+                .ok_or_else(|| {
+                    crate::error::MaintError::InvalidConfig(format!("unmocked HTTP {method} {url}"))
+                })
         }
     }
 
@@ -304,26 +322,33 @@ pub mod testing {
         }
 
         pub fn set_str(&self, key: &str, name: &str, val: &str) {
-            self.values
-                .lock()
-                .insert((key.to_ascii_lowercase(), name.to_owned()), FakeRegVal::Str(val.to_owned()));
+            self.values.lock().insert(
+                (key.to_ascii_lowercase(), name.to_owned()),
+                FakeRegVal::Str(val.to_owned()),
+            );
         }
 
         pub fn set_u32(&self, key: &str, name: &str, val: u32) {
-            self.values
-                .lock()
-                .insert((key.to_ascii_lowercase(), name.to_owned()), FakeRegVal::U32(val));
+            self.values.lock().insert(
+                (key.to_ascii_lowercase(), name.to_owned()),
+                FakeRegVal::U32(val),
+            );
         }
 
         pub fn set_u64(&self, key: &str, name: &str, val: u64) {
-            self.values
-                .lock()
-                .insert((key.to_ascii_lowercase(), name.to_owned()), FakeRegVal::U64(val));
+            self.values.lock().insert(
+                (key.to_ascii_lowercase(), name.to_owned()),
+                FakeRegVal::U64(val),
+            );
         }
 
         #[must_use]
         pub fn get_str(&self, key: &str, name: &str) -> Option<String> {
-            match self.values.lock().get(&(key.to_ascii_lowercase(), name.to_owned())) {
+            match self
+                .values
+                .lock()
+                .get(&(key.to_ascii_lowercase(), name.to_owned()))
+            {
                 Some(FakeRegVal::Str(s)) => Some(s.clone()),
                 _ => None,
             }
@@ -331,7 +356,11 @@ pub mod testing {
 
         #[must_use]
         pub fn get_u32(&self, key: &str, name: &str) -> Option<u32> {
-            match self.values.lock().get(&(key.to_ascii_lowercase(), name.to_owned())) {
+            match self
+                .values
+                .lock()
+                .get(&(key.to_ascii_lowercase(), name.to_owned()))
+            {
                 Some(FakeRegVal::U32(n)) => Some(*n),
                 _ => None,
             }
@@ -339,7 +368,11 @@ pub mod testing {
 
         #[must_use]
         pub fn get_u64(&self, key: &str, name: &str) -> Option<u64> {
-            match self.values.lock().get(&(key.to_ascii_lowercase(), name.to_owned())) {
+            match self
+                .values
+                .lock()
+                .get(&(key.to_ascii_lowercase(), name.to_owned()))
+            {
                 Some(FakeRegVal::U64(n)) => Some(*n),
                 _ => None,
             }

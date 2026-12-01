@@ -2,15 +2,17 @@ use chrono::Utc;
 use maint_analytics::gc::{
     build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent, GcLedgerItem,
 };
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::discovery::resolve_maint_home;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::write_atomic_utf8;
-use maint_win32::os_env::{decode_win_cli_bytes, is_current_process_admin, write_maint_event};
 use maint_win32::doh::apply_proxy_hardening;
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, get_physical_file_size, query_drive_free_gb, remove_tree_safe};
-use maint_win32::memory_pdh::{round_n, snapshot_processes, terminate_process_pid};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_fast, get_physical_file_size, query_drive_free_gb, remove_tree_safe,
+};
+use maint_win32::memory_pdh::{round_n, snapshot_process_names, terminate_process_pid};
+use maint_win32::os_env::{decode_win_cli_bytes, is_current_process_admin, write_maint_event};
 use maint_win32::sys_info::{query_defender_telemetry, shell_execute_elevated};
 use maint_win32::win_tasks::{
     delete_scheduled_task, run_scheduled_task, set_scheduled_task_enabled, stop_scheduled_task,
@@ -22,8 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
@@ -75,6 +78,10 @@ pub struct UacPlan {
     pub proxy_hardening: bool,
     #[serde(rename = "syncPairs")]
     pub sync_pairs: Vec<SyncPair>,
+    #[serde(rename = "removeFiles")]
+    pub remove_files: Vec<String>,
+    #[serde(rename = "removeDirs")]
+    pub remove_dirs: Vec<String>,
     #[serde(rename = "restartDaemons")]
     pub restart_daemons: bool,
     #[serde(rename = "manualLogNote")]
@@ -89,6 +96,7 @@ pub struct GitCommitSpec {
     #[serde(rename = "repoDir")]
     pub repo_dir: String,
     pub message: String,
+    #[serde(rename = "addAll", alias = "add_all")]
     pub add_all: bool,
 }
 
@@ -146,7 +154,8 @@ fn is_allowed_git_repo(repo_dir: &Path, main_dir: &Path, policy: &Policy) -> boo
     }
     for raw_root in &policy.code_roots {
         let exp = expand_env_vars(raw_root);
-        let root_norm = maint_core::config::normalize_win_path(Path::new(&exp)).to_ascii_lowercase();
+        let root_norm =
+            maint_core::config::normalize_win_path(Path::new(&exp)).to_ascii_lowercase();
         if root_norm.is_empty() {
             continue;
         }
@@ -178,35 +187,56 @@ fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
         fs::create_dir_all(par)?;
     }
     let old = dst.with_extension("old-sync");
-    if old.is_file() {
-        let _ = fs::remove_file(&old);
+    let mut old_target = old.clone();
+    if fs::symlink_metadata(&old).is_ok() {
+        if let Err(err) = fs::remove_file(&old) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let _ = maint_win32::schedule_delete_on_reboot(&old);
+                old_target = dst.with_extension(format!("{}.old-sync", std::process::id()));
+                let _ = fs::remove_file(&old_target);
+            }
+        }
     }
     let tmp = dst.with_extension("tmp-sync");
-    fs::copy(src, &tmp)?;
+    if let Err(err) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     if dst.exists() {
-        let _ = fs::remove_file(&old);
-        let _ = fs::rename(dst, &old);
+        if let Err(err) = fs::rename(dst, &old_target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         if let Err(e) = fs::rename(&tmp, dst) {
-            let _ = fs::rename(&old, dst);
+            let _ = fs::rename(&old_target, dst);
+            let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
-        let _ = fs::remove_file(&old);
-    } else {
-        fs::rename(&tmp, dst)?;
+        if let Err(err) = fs::remove_file(&old_target) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let _ = maint_win32::schedule_delete_on_reboot(&old_target);
+            }
+        }
+    } else if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(())
 }
 
 fn wait_stop_resident_daemons(bin_dir: &Path, sup_task: Option<&str>) {
     let mut tasks = vec![r"\PC-Maintenance-RuntimeGovernor"];
-    if let Some(st) = sup_task.map(str::trim).filter(|s| !s.is_empty() && is_safe_task_name(s)) {
+    if let Some(st) = sup_task
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_task_name(s))
+    {
         tasks.insert(0, st);
     }
     for tn in tasks {
         let _ = stop_scheduled_task(tn);
     }
     for attempt in 0..30 {
-        let procs = snapshot_processes(false);
+        let procs = snapshot_process_names();
         let alive: Vec<u32> = procs
             .iter()
             .filter(|p| {
@@ -228,19 +258,18 @@ fn wait_stop_resident_daemons(bin_dir: &Path, sup_task: Option<&str>) {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     std::thread::sleep(std::time::Duration::from_millis(250));
-    if let Ok(rd) = fs::read_dir(bin_dir) {
-        for ent in rd.flatten() {
-            let nm = ent.file_name().to_string_lossy().to_ascii_lowercase();
-            if nm.ends_with(".old-sync") || nm.ends_with(".tmp-sync") {
-                let _ = fs::remove_file(ent.path());
-            }
-        }
-    }
+    let _ = maint_core::sync::sweep_stale_sync_artifacts_in(
+        bin_dir,
+        std::time::Duration::from_secs(60),
+    );
 }
 
 fn ensure_start_resident_daemons(executed: &mut Vec<String>, sup_task: Option<&str>) {
     let mut tasks = vec![(r"\PC-Maintenance-RuntimeGovernor", "maintd-user")];
-    if let Some(st) = sup_task.map(str::trim).filter(|s| !s.is_empty() && is_safe_task_name(s)) {
+    if let Some(st) = sup_task
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_task_name(s))
+    {
         tasks.insert(0, (st, "maintd-sys"));
     }
     for (tn, stem) in tasks {
@@ -249,7 +278,7 @@ fn ensure_start_resident_daemons(executed: &mut Vec<String>, sup_task: Option<&s
             let _ = run_scheduled_task(tn);
             for _ in 0..8 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                if snapshot_processes(false)
+                if snapshot_process_names()
                     .iter()
                     .any(|p| p.name_lower.trim_end_matches(".exe") == stem)
                 {
@@ -268,8 +297,421 @@ fn ensure_start_resident_daemons(executed: &mut Vec<String>, sup_task: Option<&s
     }
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
+}
+
+fn fold_cur_dir_only(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp);
+        }
+    }
+    out
+}
+
+fn check_inner_remove_guards(
+    base_lower: &str,
+    target_lower: &str,
+    policy: &Policy,
+    raw: &str,
+) -> Result<()> {
+    let base_prefix = format!("{base_lower}\\");
+    if target_lower == base_lower || !target_lower.starts_with(&base_prefix) {
+        return Err(MaintError::ProtectedPath {
+            path: format!("remove path outside main_dir refused: {raw}"),
+        });
+    }
+
+    let rel_lower = &target_lower[base_prefix.len()..];
+    if rel_lower.is_empty()
+        || rel_lower
+            .split('\\')
+            .any(|seg| seg.trim_end_matches(['.', ' ']) == ".git")
+    {
+        return Err(MaintError::ProtectedPath {
+            path: format!("refusing .git removal inside main_dir: {raw}"),
+        });
+    }
+
+    for raw_pref in &policy.protected_prefixes {
+        let exp_pref = expand_env_vars(raw_pref);
+        let pref_path = Path::new(&exp_pref);
+        let pref_lower = normalize_win_path(pref_path).to_ascii_lowercase();
+        let mut pref_candidates = Vec::with_capacity(2);
+        if !pref_lower.is_empty() && pref_lower.len() > 3 {
+            pref_candidates.push(pref_lower);
+        }
+        if let Ok(canon_pref) = fs::canonicalize(pref_path) {
+            let canon_pref_lower = normalize_win_path(&canon_pref).to_ascii_lowercase();
+            if !canon_pref_lower.is_empty()
+                && canon_pref_lower.len() > 3
+                && !pref_candidates.contains(&canon_pref_lower)
+            {
+                pref_candidates.push(canon_pref_lower);
+            }
+        }
+        for pref in pref_candidates {
+            if pref == base_lower || base_lower.starts_with(&format!("{pref}\\")) {
+                continue;
+            }
+            if pref.starts_with(&base_prefix)
+                && (target_lower == pref
+                    || target_lower.starts_with(&format!("{pref}\\"))
+                    || pref.starts_with(&format!("{target_lower}\\")))
+            {
+                return Err(MaintError::ProtectedPath {
+                    path: format!("remove path conflicts with inner protected prefix: {raw}"),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_scoped_remove_path(main_dir: &Path, policy: &Policy, raw: &str) -> Result<PathBuf> {
+    let expanded = expand_env_vars(raw);
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() {
+        return Err(MaintError::ProtectedPath {
+            path: "empty remove path refused".to_owned(),
+        });
+    }
+    let raw_path = Path::new(trimmed);
+    let mut has_prefix = false;
+    let mut has_root = false;
+    for comp in raw_path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(MaintError::ProtectedPath {
+                    path: format!("parent traversal refused: {raw}"),
+                });
+            }
+            Component::Prefix(p) => {
+                if !matches!(p.kind(), std::path::Prefix::Disk(_)) {
+                    return Err(MaintError::ProtectedPath {
+                        path: format!("non-disk path prefix refused: {raw}"),
+                    });
+                }
+                has_prefix = true;
+            }
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty()
+                    || s == ".."
+                    || s.contains(':')
+                    || s.trim_end_matches(['.', ' ']) != s
+                {
+                    return Err(MaintError::ProtectedPath {
+                        path: format!("unsafe path segment refused: {raw}"),
+                    });
+                }
+            }
+        }
+    }
+    if has_prefix != has_root {
+        return Err(MaintError::ProtectedPath {
+            path: format!("ambiguous rooted/drive-relative path refused: {raw}"),
+        });
+    }
+
+    let main_abs = fold_cur_dir_only(&std::path::absolute(main_dir)?);
+    let cand_abs = if raw_path.is_absolute() {
+        fold_cur_dir_only(&std::path::absolute(raw_path)?)
+    } else {
+        fold_cur_dir_only(&main_abs.join(raw_path))
+    };
+
+    let norm_main = normalize_win_path(&main_abs);
+    let norm_target = normalize_win_path(&cand_abs);
+    if norm_main.len() <= 3 {
+        return Err(MaintError::ProtectedPath {
+            path: format!("refusing scoped removal under root main_dir: {norm_main}"),
+        });
+    }
+    let main_lower = norm_main.to_ascii_lowercase();
+    let target_lower = norm_target.to_ascii_lowercase();
+    check_inner_remove_guards(&main_lower, &target_lower, policy, raw)?;
+
+    let main_exists = match fs::symlink_metadata(&main_abs) {
+        Ok(main_meta) => {
+            if is_reparse_or_symlink(&main_meta) {
+                return Err(MaintError::ProtectedPath {
+                    path: format!(
+                        "reparse point/symlink main_dir refused: {}",
+                        main_abs.display()
+                    ),
+                });
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+
+    if !main_exists {
+        return Ok(cand_abs);
+    }
+
+    let rel_lower = &target_lower[main_lower.len() + 1..];
+    let mut walk = main_abs.clone();
+    let mut deepest_existing = main_abs.clone();
+    let mut missing_tail: Vec<&str> = Vec::new();
+    let mut hit_missing = false;
+    for seg in rel_lower.split('\\').filter(|s| !s.is_empty()) {
+        if hit_missing {
+            missing_tail.push(seg);
+            continue;
+        }
+        walk.push(seg);
+        match fs::symlink_metadata(&walk) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(MaintError::ProtectedPath {
+                        path: format!("reparse point/symlink refused: {}", walk.display()),
+                    });
+                }
+                deepest_existing = walk.clone();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hit_missing = true;
+                missing_tail.push(seg);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let canon_main = fs::canonicalize(&main_abs)?;
+    let canon_main_lower = normalize_win_path(&canon_main).to_ascii_lowercase();
+
+    if !hit_missing && fs::symlink_metadata(&cand_abs).is_ok() {
+        let canon_target = fs::canonicalize(&cand_abs)?;
+        let canon_target_lower = normalize_win_path(&canon_target).to_ascii_lowercase();
+        check_inner_remove_guards(&canon_main_lower, &canon_target_lower, policy, raw)?;
+        return Ok(canon_target);
+    }
+
+    let canon_anc = fs::canonicalize(&deepest_existing)?;
+    let canon_anc_lower = normalize_win_path(&canon_anc).to_ascii_lowercase();
+    let canon_main_prefix = format!("{canon_main_lower}\\");
+    if canon_anc_lower != canon_main_lower && !canon_anc_lower.starts_with(&canon_main_prefix) {
+        return Err(MaintError::ProtectedPath {
+            path: format!("canonical ancestor escapes main_dir: {raw}"),
+        });
+    }
+    let mut canon_virtual = canon_anc;
+    for seg in missing_tail {
+        canon_virtual.push(seg);
+    }
+    let canon_virtual_lower = normalize_win_path(&canon_virtual).to_ascii_lowercase();
+    check_inner_remove_guards(&canon_main_lower, &canon_virtual_lower, policy, raw)?;
+    Ok(canon_virtual)
+}
+
+fn is_forbidden_remove_name(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    let trimmed = s.trim_end_matches(['.', ' ']);
+    trimmed.len() != s.len() || trimmed.eq_ignore_ascii_case(".git")
+}
+
+fn remove_dir_no_reparse(dir: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("reparse point/symlink refused: {}", dir.display()),
+        ));
+    }
+    let Some(dir_name) = dir.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("root directory refused: {}", dir.display()),
+        ));
+    };
+    if is_forbidden_remove_name(dir_name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "protected or trailing-dot/space directory refused: {}",
+                dir.display()
+            ),
+        ));
+    }
+    for ent_res in fs::read_dir(dir)? {
+        let ent = ent_res?;
+        let child = ent.path();
+        let cmeta = fs::symlink_metadata(&child)?;
+        if is_reparse_or_symlink(&cmeta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("reparse point/symlink refused: {}", child.display()),
+            ));
+        }
+        if is_forbidden_remove_name(&ent.file_name()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "protected or trailing-dot/space entry refused: {}",
+                    child.display()
+                ),
+            ));
+        }
+        if cmeta.is_dir() {
+            remove_dir_no_reparse(&child)?;
+        } else {
+            fs::remove_file(&child)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+fn execute_scoped_removals(
+    main_dir: &Path,
+    policy: &Policy,
+    remove_files: &[String],
+    remove_dirs: &[String],
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    for raw in remove_files {
+        let target = match validate_scoped_remove_path(main_dir, policy, raw) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("RemoveFile {raw}: {e}"));
+                continue;
+            }
+        };
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                executed.push(format!("RemoveFile:{}=absent", target.display()));
+            }
+            Err(e) => errors.push(format!("RemoveFile {}: {e}", target.display())),
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    errors.push(format!(
+                        "RemoveFile {}: target is not a regular file",
+                        target.display()
+                    ));
+                } else if let Err(e) = fs::remove_file(&target) {
+                    errors.push(format!("RemoveFile {}: {e}", target.display()));
+                } else {
+                    executed.push(format!("RemoveFile:{}=ok", target.display()));
+                }
+            }
+        }
+    }
+
+    for raw in remove_dirs {
+        let target = match validate_scoped_remove_path(main_dir, policy, raw) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("RemoveDir {raw}: {e}"));
+                continue;
+            }
+        };
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                executed.push(format!("RemoveDir:{}=absent", target.display()));
+            }
+            Err(e) => errors.push(format!("RemoveDir {}: {e}", target.display())),
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    errors.push(format!(
+                        "RemoveDir {}: target is not a directory",
+                        target.display()
+                    ));
+                } else if let Err(e) = remove_dir_no_reparse(&target) {
+                    errors.push(format!("RemoveDir {}: {e}", target.display()));
+                } else {
+                    executed.push(format!("RemoveDir:{}=ok", target.display()));
+                }
+            }
+        }
+    }
+}
+
+fn git_output_indicates_clean(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("nothing to commit")
+        || combined.contains("nothing added to commit")
+        || combined.contains("no changes added to commit")
+        || combined.contains("working tree clean")
+}
+
+fn execute_git_commit(
+    gc: &GitCommitSpec,
+    main_dir: &Path,
+    policy: &Policy,
+) -> std::result::Result<Option<String>, String> {
+    let repo = PathBuf::from(expand_env_vars(&gc.repo_dir));
+    if !is_allowed_git_repo(&repo, main_dir, policy) {
+        return Err(format!(
+            "Rejected disallowed git repo outside code_roots: {}",
+            gc.repo_dir
+        ));
+    }
+    let repo_str = repo.display().to_string();
+    if !repo.join(".git").is_dir() || gc.message.trim().is_empty() {
+        return Ok(None);
+    }
+    if gc.add_all {
+        match Command::new("git.exe")
+            .args(["-C", &repo_str, "add", "-A"])
+            .env("LC_ALL", "C")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return Err(format!(
+                    "GitAdd {repo_str}: {}",
+                    decode_win_cli_bytes(&o.stderr).trim()
+                ));
+            }
+            Err(e) => return Err(format!("GitAdd {repo_str}: {e}")),
+        }
+    }
+    if let Ok(st) = Command::new("git.exe")
+        .args(["-C", &repo_str, "status", "--porcelain"])
+        .env("LC_ALL", "C")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if st.status.success() && decode_win_cli_bytes(&st.stdout).trim().is_empty() {
+            return Ok(Some(format!("GitCommit:{repo_str}=clean")));
+        }
+    }
+    let out = Command::new("git.exe")
+        .args(["-C", &repo_str, "commit", "-m", &gc.message])
+        .env("LC_ALL", "C")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(Some(format!("GitCommit:{repo_str}=ok"))),
+        Ok(o) => {
+            let stdout_s = decode_win_cli_bytes(&o.stdout);
+            let stderr_s = decode_win_cli_bytes(&o.stderr);
+            if git_output_indicates_clean(&stdout_s, &stderr_s) {
+                Ok(Some(format!("GitCommit:{repo_str}=clean")))
+            } else {
+                let detail = if stderr_s.trim().is_empty() {
+                    stdout_s.trim().to_owned()
+                } else {
+                    stderr_s.trim().to_owned()
+                };
+                Err(format!("GitCommit {repo_str}: {detail}"))
+            }
+        }
+        Err(e) => Err(format!("GitCommit {repo_str}: {e}")),
+    }
+}
+
 /// Execute allowlisted elevated plan (`maint.exe uac-worker --plan <json>`). Requires Administrator token.
-#[allow(clippy::too_many_lines)]
 pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     if !is_current_process_admin() {
         return Err(MaintError::Win32 {
@@ -278,6 +720,11 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
             detail: "uac-worker requires Administrator token".to_owned(),
         });
     }
+    execute_uac_plan_inner(plan_path)
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
     let raw = fs::read_to_string(plan_path)?;
     let plan: UacPlan = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
     let main_dir = if plan.main_dir.trim().is_empty() {
@@ -285,8 +732,8 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     } else {
         PathBuf::from(&plan.main_dir)
     };
-    let policy = Policy::load_from_main_dir(&main_dir)?;
-    let out_dir = policy.resolved_output_dir();
+    let mut policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
+    let mut out_dir = policy.resolved_output_dir();
     let op_id = if plan.op_id.trim().is_empty() {
         new_op_id("uac")
     } else {
@@ -605,11 +1052,11 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         }
     }
 
-    let sup_task_opt = policy
-        .network_profile
-        .enabled
-        .then_some(policy.network_profile.supervisor_task_name.as_str());
     if plan.restart_daemons {
+        let sup_task_opt = policy
+            .network_profile
+            .enabled
+            .then_some(policy.network_profile.supervisor_task_name.as_str());
         wait_stop_resident_daemons(&main_dir.join("bin"), sup_task_opt);
     }
 
@@ -626,7 +1073,29 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
         }
     }
 
+    if !plan.sync_pairs.is_empty() {
+        if let Ok(reloaded) = Policy::load_from_main_dir(&main_dir) {
+            policy = reloaded;
+            out_dir = policy.resolved_output_dir();
+        }
+    }
+
+    if !plan.remove_files.is_empty() || !plan.remove_dirs.is_empty() {
+        execute_scoped_removals(
+            &main_dir,
+            &policy,
+            &plan.remove_files,
+            &plan.remove_dirs,
+            &mut executed,
+            &mut errors,
+        );
+    }
+
     if plan.restart_daemons {
+        let sup_task_opt = policy
+            .network_profile
+            .enabled
+            .then_some(policy.network_profile.supervisor_task_name.as_str());
         ensure_start_resident_daemons(&mut executed, sup_task_opt);
     }
 
@@ -648,47 +1117,10 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     }
 
     for gc in &plan.git_commits {
-        let repo = PathBuf::from(expand_env_vars(&gc.repo_dir));
-        if !is_allowed_git_repo(&repo, &main_dir, &policy) {
-            errors.push(format!("Rejected disallowed git repo outside code_roots: {}", gc.repo_dir));
-            continue;
-        }
-        let repo_str = repo.display().to_string();
-        if repo.join(".git").is_dir() && !gc.message.trim().is_empty() {
-            if gc.add_all {
-                match Command::new("git.exe")
-                    .args(["-C", &repo_str, "add", "-A"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => {
-                        errors.push(format!(
-                            "GitAdd {repo_str}: {}",
-                            decode_win_cli_bytes(&o.stderr).trim()
-                        ));
-                        continue;
-                    }
-                    Err(e) => {
-                        errors.push(format!("GitAdd {repo_str}: {e}"));
-                        continue;
-                    }
-                }
-            }
-            let out = Command::new("git.exe")
-                .args(["-C", &repo_str, "commit", "-m", &gc.message])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            match out {
-                Ok(o) if o.status.success() => {
-                    executed.push(format!("GitCommit:{repo_str}=ok"))
-                }
-                Ok(o) => errors.push(format!(
-                    "GitCommit {repo_str}: {}",
-                    decode_win_cli_bytes(&o.stderr).trim()
-                )),
-                Err(e) => errors.push(format!("GitCommit {repo_str}: {e}")),
-            }
+        match execute_git_commit(gc, &main_dir, &policy) {
+            Ok(Some(msg)) => executed.push(msg),
+            Ok(None) => {}
+            Err(err) => errors.push(err),
         }
     }
 
@@ -760,12 +1192,13 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
 /// Launch single-UAC `maint.exe uac-worker` cleanly via `ShellExecuteExW(runas)`.
 pub fn launch_uac_batch(plan_path: &Path, timeout_sec: u32) -> Result<UacDoneReport> {
     let cur_exe = std::env::current_exe()?;
+    let abs_plan = std::path::absolute(plan_path)?;
     if is_current_process_admin() {
-        return run_uac_worker(plan_path);
+        return run_uac_worker(&abs_plan);
     }
-    let done_path = plan_path.with_extension("done");
+    let done_path = abs_plan.with_extension("done");
     let _ = fs::remove_file(&done_path);
-    let args = format!("uac-worker --plan \"{}\"", plan_path.display());
+    let args = format!("uac-worker --plan \"{}\"", abs_plan.display());
     let exit = shell_execute_elevated(&cur_exe, &args, timeout_sec.saturating_mul(1000))?;
     if !done_path.is_file() {
         return Err(MaintError::Win32 {
@@ -811,5 +1244,311 @@ mod tests {
             Path::new(r"C:\Maintenance"),
             &policy
         ));
+    }
+
+    #[test]
+    fn execute_uac_plan_inner_handles_missing_initial_policy_and_syncs_pairs() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let root = td.path();
+        let stage_dir = root.join("stage");
+        let main_dir = root.join("fresh_home");
+        let out_dir = root.join("data");
+        assert!(fs::create_dir_all(&stage_dir).is_ok());
+        assert!(fs::create_dir_all(&main_dir).is_ok());
+        assert!(fs::create_dir_all(&out_dir).is_ok());
+
+        let staged_pol = stage_dir.join("policy.json");
+        let target_pol = main_dir.join("config").join("policy.json");
+        let pol_json = serde_json::json!({
+            "output_dir": out_dir.display().to_string(),
+            "protected_prefixes": [main_dir.display().to_string()]
+        });
+        assert!(fs::write(&staged_pol, pol_json.to_string()).is_ok());
+
+        let plan_path = root.join("uac-plan.json");
+        let plan_json = serde_json::json!({
+            "schema": 1,
+            "opId": "test-fresh-sync",
+            "mainDir": main_dir.display().to_string(),
+            "syncPairs": [
+                {
+                    "src": staged_pol.display().to_string(),
+                    "dst": target_pol.display().to_string()
+                }
+            ]
+        });
+        assert!(fs::write(&plan_path, plan_json.to_string()).is_ok());
+
+        let rep = execute_uac_plan_inner(&plan_path);
+        assert!(rep.is_ok(), "execute_uac_plan_inner failed: {rep:?}");
+        if let Ok(done) = rep {
+            assert!(done.ok, "unexpected errors: {:?}", done.errors);
+            assert!(done.errors.is_empty());
+        }
+        assert!(target_pol.is_file());
+        assert!(plan_path.with_extension("done").is_file());
+    }
+
+    #[test]
+    fn remove_files_and_dirs_respect_main_dir_scope_protected_prefixes_and_junctions() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let root = td.path();
+        let main_dir = root.join("maint_home");
+        let bin_dir = main_dir.join("bin");
+        let tests_dir = main_dir.join("tests");
+        let inner_keep = main_dir.join("config");
+        let sub_dir = main_dir.join("sub");
+        let sub_keep = sub_dir.join("keep");
+        let git_dir = main_dir.join(".git");
+        let outside_dir = root.join("outside_secret");
+        let junction_target = root.join("junction_real");
+
+        assert!(fs::create_dir_all(&bin_dir).is_ok());
+        assert!(fs::create_dir_all(tests_dir.join("sub")).is_ok());
+        assert!(fs::create_dir_all(&inner_keep).is_ok());
+        assert!(fs::create_dir_all(&sub_keep).is_ok());
+        assert!(fs::create_dir_all(&git_dir).is_ok());
+        assert!(fs::create_dir_all(&outside_dir).is_ok());
+        assert!(fs::create_dir_all(&junction_target).is_ok());
+
+        let old_sync = bin_dir.join("maint.old-sync");
+        assert!(fs::write(&old_sync, b"stale").is_ok());
+        assert!(fs::write(tests_dir.join("Test.ps1"), b"test").is_ok());
+        assert!(fs::write(inner_keep.join("policy.json"), b"{}").is_ok());
+        assert!(fs::write(sub_keep.join("keep.txt"), b"subkeep").is_ok());
+        assert!(fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").is_ok());
+        assert!(fs::write(outside_dir.join("keep.txt"), b"keep").is_ok());
+        assert!(fs::write(junction_target.join("real.txt"), b"real").is_ok());
+
+        let junc_path = main_dir.join("link_out");
+        let mk = Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junc_path.to_string_lossy(),
+                &junction_target.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let junction_created = mk.is_ok_and(|o| o.status.success());
+
+        // main_dir itself is inside protected_prefixes (matching production Policy)
+        let policy = Policy {
+            protected_prefixes: vec![
+                main_dir.display().to_string(),
+                inner_keep.display().to_string(),
+                sub_keep.display().to_string(),
+            ],
+            ..Default::default()
+        };
+
+        let verbatim_outside = format!(r"\\?\{}\..\outside_secret", main_dir.display());
+        let verbatim_outside_file =
+            format!(r"\\?\{}\..\outside_secret\keep.txt", main_dir.display());
+
+        for bad in [
+            ".git.",
+            r".git.\HEAD",
+            r".git \HEAD",
+            "config.",
+            r"config.\policy.json",
+            r"config \policy.json",
+            "sub.",
+            verbatim_outside.as_str(),
+            verbatim_outside_file.as_str(),
+        ] {
+            let res = validate_scoped_remove_path(&main_dir, &policy, bad);
+            assert!(res.is_err(), "expected rejection for {bad}: {res:?}");
+        }
+
+        let mut executed = Vec::new();
+        let mut errors = Vec::new();
+        execute_scoped_removals(
+            &main_dir,
+            &policy,
+            &[
+                r"bin\maint.old-sync".to_owned(),
+                "absent.txt".to_owned(),
+                "tests".to_owned(), // type mismatch: dir given to removeFiles
+                r"..\outside_secret\keep.txt".to_owned(),
+                r"\Windows\System32\drivers\etc\hosts".to_owned(),
+                r"C:\Windows\System32\cmd.exe".to_owned(),
+                r"config\policy.json".to_owned(),
+                r".git\HEAD".to_owned(),
+                r".git.\HEAD".to_owned(),
+                r".git \HEAD".to_owned(),
+                r"config.\policy.json".to_owned(),
+                r"config \policy.json".to_owned(),
+                verbatim_outside_file,
+            ],
+            &[
+                tests_dir.display().to_string(),
+                "absent_dir".to_owned(),
+                ".".to_owned(),
+                ".git".to_owned(),
+                ".git.".to_owned(),
+                "config".to_owned(),
+                "config.".to_owned(),
+                "sub.".to_owned(),
+                verbatim_outside,
+                r"..\outside_secret".to_owned(),
+                junc_path.display().to_string(),
+            ],
+            &mut executed,
+            &mut errors,
+        );
+
+        assert!(!old_sync.exists());
+        assert!(!tests_dir.exists());
+        assert!(inner_keep.join("policy.json").is_file());
+        assert!(sub_keep.join("keep.txt").is_file());
+        assert!(git_dir.join("HEAD").is_file());
+        assert!(outside_dir.join("keep.txt").is_file());
+        assert!(junction_target.join("real.txt").is_file());
+        assert!(executed.iter().any(|s| s.ends_with("=absent")));
+        assert!(executed.iter().any(|s| s.ends_with("=ok")));
+        assert!(errors.iter().any(|s| s.contains("not a regular file")));
+        assert!(errors.iter().any(|s| s.contains("outside_secret")));
+        assert!(errors.iter().any(|s| s.contains("System32")));
+        assert!(errors.iter().any(|s| s.contains(".git")));
+        assert!(errors.iter().any(|s| s.contains("inner protected prefix")));
+        assert!(errors.iter().any(|s| s.contains("non-disk path prefix")));
+        assert!(errors.iter().any(|s| s.contains("unsafe path segment")));
+        if junction_created {
+            assert!(errors.iter().any(|s| s.contains("reparse point")));
+        }
+
+        // Also confirm remove_dir_no_reparse independently rejects trailing-dot/space aliases
+        // even if called directly without validate_scoped_remove_path.
+        assert!(remove_dir_no_reparse(&main_dir.join(".git.")).is_err());
+        assert!(remove_dir_no_reparse(&main_dir.join("config.")).is_err());
+        assert!(git_dir.join("HEAD").is_file());
+        assert!(inner_keep.join("policy.json").is_file());
+    }
+
+    #[test]
+    fn git_commit_spec_serializes_add_all_camel_case_and_accepts_both_aliases() {
+        let spec = GitCommitSpec {
+            repo_dir: r"C:\Maintenance".to_owned(),
+            message: "sync".to_owned(),
+            add_all: true,
+        };
+        let ser = serde_json::to_string(&spec);
+        assert!(ser.is_ok());
+        if let Ok(json_str) = ser {
+            assert!(json_str.contains(r#""addAll":true"#));
+            assert!(json_str.contains(r#""repoDir":"#));
+            let de_camel = serde_json::from_str::<GitCommitSpec>(&json_str);
+            assert!(de_camel.is_ok_and(|g| g.add_all));
+        }
+        let de_snake = serde_json::from_str::<GitCommitSpec>(
+            r#"{"repoDir":"C:\\Maintenance","message":"sync","add_all":true}"#,
+        );
+        assert!(de_snake.is_ok_and(|g| g.add_all));
+    }
+
+    #[test]
+    fn execute_git_commit_handles_clean_dirty_unstaged_and_disallowed_repos() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let root = td.path();
+        let main_dir = root.join("maint_home");
+        let repo = root.join("repo");
+        assert!(fs::create_dir_all(&main_dir).is_ok());
+        assert!(fs::create_dir_all(&repo).is_ok());
+
+        let init_out = Command::new("git.exe")
+            .args(["init", &repo.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let Ok(init_res) = init_out else {
+            return;
+        };
+        if !init_res.status.success() {
+            return;
+        }
+        let _ = Command::new("git.exe")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "config",
+                "user.email",
+                "test@example.com",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("git.exe")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "config",
+                "user.name",
+                "Maint Test",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        assert!(fs::write(repo.join("README.md"), "init\n").is_ok());
+        let policy = Policy {
+            code_roots: vec![root.display().to_string()],
+            ..Default::default()
+        };
+
+        // 1. Dirty repo with add_all: true -> =ok
+        let r1 = execute_git_commit(
+            &GitCommitSpec {
+                repo_dir: repo.display().to_string(),
+                message: "initial".to_owned(),
+                add_all: true,
+            },
+            &main_dir,
+            &policy,
+        );
+        assert!(r1.is_ok(), "initial commit failed: {r1:?}");
+        assert!(r1.ok().flatten().is_some_and(|s| s.ends_with("=ok")));
+
+        // 2. Clean repo with add_all: true -> =clean
+        let r2 = execute_git_commit(
+            &GitCommitSpec {
+                repo_dir: repo.display().to_string(),
+                message: "noop".to_owned(),
+                add_all: true,
+            },
+            &main_dir,
+            &policy,
+        );
+        assert!(r2.ok().flatten().is_some_and(|s| s.ends_with("=clean")));
+
+        // 3. Unstaged modification with add_all: false -> =clean (no changes added to commit)
+        assert!(fs::write(repo.join("README.md"), "modified-unstaged\n").is_ok());
+        let r3 = execute_git_commit(
+            &GitCommitSpec {
+                repo_dir: repo.display().to_string(),
+                message: "unstaged".to_owned(),
+                add_all: false,
+            },
+            &main_dir,
+            &policy,
+        );
+        assert!(r3.is_ok(), "unstaged commit returned err: {r3:?}");
+        assert!(r3.ok().flatten().is_some_and(|s| s.ends_with("=clean")));
+
+        // 4. Disallowed repo outside code_roots -> Err
+        let r4 = execute_git_commit(
+            &GitCommitSpec {
+                repo_dir: r"C:\Windows\System32".to_owned(),
+                message: "bad".to_owned(),
+                add_all: true,
+            },
+            &main_dir,
+            &policy,
+        );
+        assert!(r4.is_err());
     }
 }

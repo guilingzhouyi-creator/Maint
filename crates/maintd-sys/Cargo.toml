@@ -6,21 +6,23 @@ edition.workspace = true
 [[bin]]
 name = "maintd-sys"
 path = "src/main.rs"
+bench = false
 
 [lints]
 workspace = true
 
+[features]
+testing = ["maint-core/testing"]
+
 [dependencies]
 maint-core.workspace = true
 maint-win32.workspace = true
-anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
-thiserror.workspace = true
 winreg.workspace = true
 
 [dev-dependencies]

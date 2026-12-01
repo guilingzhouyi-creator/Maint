@@ -274,10 +274,16 @@ impl Default for NetworkProfileCfg {
 #[serde(default)]
 pub struct DaemonScheduleCfg {
     pub governor_interval_sec: u64,
+    pub governor_idle_interval_sec: u64,
+    pub governor_pressure_interval_sec: u64,
     pub geoip_poll_sec: u64,
     pub user_heartbeat_sec: u64,
     pub sys_heartbeat_sec: u64,
     pub poll_sleep_ms: u32,
+    pub stable_poll_sleep_ms: u32,
+    pub state_snapshot_interval_sec: u64,
+    pub boot_spike_window_min: u64,
+    pub boot_spike_interval_sec: u64,
     pub backoff_sec: Vec<u64>,
     pub circuit_break_after: u32,
     pub stable_polls_after_start: u32,
@@ -287,13 +293,49 @@ impl Default for DaemonScheduleCfg {
     fn default() -> Self {
         Self {
             governor_interval_sec: 300,
-            geoip_poll_sec: 60,
+            governor_idle_interval_sec: 600,
+            governor_pressure_interval_sec: 120,
+            geoip_poll_sec: 150,
             user_heartbeat_sec: 1800,
             sys_heartbeat_sec: 900,
             poll_sleep_ms: 3000,
+            stable_poll_sleep_ms: 9000,
+            state_snapshot_interval_sec: 300,
+            boot_spike_window_min: 15,
+            boot_spike_interval_sec: 60,
             backoff_sec: vec![3, 6, 12, 24, 48, 60],
             circuit_break_after: 5,
             stable_polls_after_start: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanZoneCfg {
+    pub interleaved_enabled: bool,
+    pub interleaved_max_zones_per_run: usize,
+    pub os_temp_ttl_hours: f64,
+    pub dev_drive_ttl_hours: f64,
+    pub ai_agents_ttl_hours: f64,
+    pub caches_blindspot_ttl_hours: f64,
+    pub volume_delta_reprobe_gb: f64,
+    pub defer_on_battery: bool,
+    pub defer_on_active_fullscreen: bool,
+}
+
+impl Default for ScanZoneCfg {
+    fn default() -> Self {
+        Self {
+            interleaved_enabled: true,
+            interleaved_max_zones_per_run: 1,
+            os_temp_ttl_hours: 6.0,
+            dev_drive_ttl_hours: 12.0,
+            ai_agents_ttl_hours: 12.0,
+            caches_blindspot_ttl_hours: 24.0,
+            volume_delta_reprobe_gb: 0.5,
+            defer_on_battery: true,
+            defer_on_active_fullscreen: true,
         }
     }
 }
@@ -359,6 +401,7 @@ pub struct Policy {
     pub wsl_governor: WslGovCfg,
     pub runtime_monitoring: RuntimeMonCfg,
     pub autogc: AutoGcCfg,
+    pub scan_zones: ScanZoneCfg,
     pub system_tuning: SystemTuningCfg,
     pub network_profile: NetworkProfileCfg,
     pub daemon_schedule: DaemonScheduleCfg,
@@ -376,15 +419,11 @@ fn validate_non_neg(name: &str, v: f64) -> Result<()> {
 }
 
 impl Policy {
-    /// Load and validate policy JSON from `<main_dir>\config\policy.json`.
+    /// Load and validate policy JSON from `<main_dir>\config\policy.json` (merging optional `policy.local.json`).
     pub fn load_from_main_dir(main_dir: &Path) -> Result<Self> {
         let p = main_dir.join("config").join("policy.json");
-        let text = std::fs::read_to_string(&p).map_err(|source| MaintError::IoPath {
-            path: p.clone(),
-            source,
-        })?;
-        let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        let parsed: Self = serde_json::from_str(trimmed)?;
+        let merged = super::load_json_with_local_overlay(&p)?;
+        let parsed: Self = serde_json::from_value(merged)?;
         parsed.validate()?;
         Ok(parsed)
     }
@@ -404,8 +443,31 @@ impl Policy {
             ("thresholds.m7_cpu_warn_pct", t.m7_cpu_warn_pct),
             ("thresholds.m8_temp_warn_c", t.m8_temp_warn_c),
             ("thresholds.m8_temp_high_c", t.m8_temp_high_c),
-            ("autogc.watermark_yellow_gb", self.autogc.watermark_yellow_gb),
+            (
+                "autogc.watermark_yellow_gb",
+                self.autogc.watermark_yellow_gb,
+            ),
             ("autogc.watermark_red_gb", self.autogc.watermark_red_gb),
+            (
+                "scan_zones.os_temp_ttl_hours",
+                self.scan_zones.os_temp_ttl_hours,
+            ),
+            (
+                "scan_zones.dev_drive_ttl_hours",
+                self.scan_zones.dev_drive_ttl_hours,
+            ),
+            (
+                "scan_zones.ai_agents_ttl_hours",
+                self.scan_zones.ai_agents_ttl_hours,
+            ),
+            (
+                "scan_zones.caches_blindspot_ttl_hours",
+                self.scan_zones.caches_blindspot_ttl_hours,
+            ),
+            (
+                "scan_zones.volume_delta_reprobe_gb",
+                self.scan_zones.volume_delta_reprobe_gb,
+            ),
         ] {
             validate_non_neg(name, v)?;
         }

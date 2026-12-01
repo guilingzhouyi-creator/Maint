@@ -128,15 +128,13 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
     if !snap.gpu.nvml_available {
         skipped.push(SkippedCapability {
             id: "nvml".to_owned(),
-            reason: "nvml.dll telemetry unavailable; NVIDIA GPU probes degraded/skipped"
-                .to_owned(),
+            reason: "nvml.dll telemetry unavailable; NVIDIA GPU probes degraded/skipped".to_owned(),
         });
     }
     if !snap.proxy_stack.configured {
         skipped.push(SkippedCapability {
             id: "proxy_stack".to_owned(),
-            reason: "ProxyBridge/ports.json not configured; proxy & DoH probes skipped"
-                .to_owned(),
+            reason: "ProxyBridge/ports.json not configured; proxy & DoH probes skipped".to_owned(),
         });
     }
     if !snap.memory_bridge_available {
@@ -234,6 +232,8 @@ pub fn init_maint_home(
     policy.autogc.auto_safe_tier1 = false;
     policy.autogc.watermark_yellow_gb = 35.0;
     policy.autogc.watermark_red_gb = 20.0;
+    policy.runtime_monitoring.trend_max_rows = 3072;
+    policy.runtime_monitoring.trend_min_interval_sec = 120.0;
     policy.validate()?;
 
     let files = [
@@ -243,7 +243,10 @@ pub fn init_maint_home(
         ),
         (
             "logging-policy.json",
-            format!("{}\n", serde_json::to_string_pretty(&LoggingPolicy::default())?),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&LoggingPolicy::default())?
+            ),
         ),
         (
             "elevation-registry.json",

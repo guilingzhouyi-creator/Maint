@@ -5,9 +5,7 @@ use crate::charts::{parse_utc_flex, val_f64};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::LoggingPolicy;
 use maint_core::error::Result;
-use maint_core::logging::{
-    compress_file_to_gz, get_line_utc, read_any_log_lines, rotate_log_file,
-};
+use maint_core::logging::{compress_file_to_gz, get_line_utc, read_any_log_lines, rotate_log_file};
 use maint_core::store::RollingStore;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::sync::with_named_mutex;
@@ -25,7 +23,113 @@ pub(super) fn format_boot_iso(raw: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-/// Deduplicate & bound `boot-snapshots.jsonl` keyed by `bootTimeUtc` keeping lowest `uptimeHours`.
+/// Merge two boot snapshot entries for the same `bootTimeUtc`, keeping earliest baseline + running peak envelopes.
+fn merge_boot_snapshot_rows(existing: Value, incoming: Value) -> Value {
+    let cur_up = val_f64(&existing, "uptimeHours").unwrap_or(f64::MAX);
+    let new_up = val_f64(&incoming, "uptimeHours").unwrap_or(f64::MAX);
+    let (mut base, other) = if new_up < cur_up {
+        (incoming.clone(), existing.clone())
+    } else {
+        (existing.clone(), incoming.clone())
+    };
+    let Some(base_obj) = base.as_object_mut() else {
+        return incoming;
+    };
+
+    // Backfill core baseline fields if the earlier row omitted them (e.g. legacy sparse row)
+    for k in [
+        "usedGb",
+        "availableGb",
+        "freeZeroGb",
+        "standbyGb",
+        "compressedMb",
+        "commitPct",
+        "nonPagedGb",
+        "pagedGb",
+        "pagefilePeakMb",
+        "hiberbootEnabled",
+        "sysMainState",
+        "coreTopFamilies",
+        "earlyTopFamilies",
+    ] {
+        let missing = match base_obj.get(k) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.is_empty(),
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(v) if k == "usedGb" => v.as_f64().is_some_and(|x| x <= 0.0),
+            _ => false,
+        };
+        if missing {
+            if let Some(ov) = other.get(k) {
+                base_obj.insert(k.to_owned(), ov.clone());
+            }
+        }
+    }
+
+    // Track peak envelopes across the boot window (up to ~15m uptime)
+    let max_f = |k1: &str, k2: &str| -> Option<f64> {
+        let a = val_f64(&existing, k1).or_else(|| val_f64(&existing, k2));
+        let b = val_f64(&incoming, k1).or_else(|| val_f64(&incoming, k2));
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    };
+    if let Some(v) = max_f("peakUsedGb", "usedGb") {
+        base_obj.insert("peakUsedGb".to_owned(), serde_json::json!(v));
+    }
+    if let Some(v) = max_f("peakCommitPct", "commitPct") {
+        base_obj.insert("peakCommitPct".to_owned(), serde_json::json!(v));
+    }
+    if let Some(v) = max_f("peakCompressedMb", "compressedMb") {
+        base_obj.insert("peakCompressedMb".to_owned(), serde_json::json!(v));
+    }
+    if let Some(v) = max_f("peakBootCpuPct", "peakBootCpuPct") {
+        base_obj.insert("peakBootCpuPct".to_owned(), serde_json::json!(v));
+    }
+    if let Some(v) = max_f("peakHandleCount", "handleCount") {
+        base_obj.insert("peakHandleCount".to_owned(), serde_json::json!(v as u64));
+    }
+    // Delayed session auto-starts inside 0..10m update earlyAppPrivGb if higher
+    if cur_up <= 0.25 && new_up <= 0.25 {
+        if let Some(e) = max_f("earlyAppPrivGb", "earlyAppPrivGb") {
+            base_obj.insert("earlyAppPrivGb".to_owned(), serde_json::json!(e));
+        }
+    }
+
+    // Union startup offenders keeping unique PIDs/entries up to 8
+    let mut offenders: Vec<String> = Vec::new();
+    for src in [&existing, &incoming] {
+        if let Some(arr) = src.get("startupOffenders").and_then(Value::as_array) {
+            for item in arr.iter().filter_map(Value::as_str) {
+                if !offenders.iter().any(|x| x == item) {
+                    offenders.push(item.to_owned());
+                }
+            }
+        }
+    }
+    if !offenders.is_empty() {
+        offenders.truncate(8);
+        base_obj.insert("startupOffenders".to_owned(), serde_json::json!(offenders));
+    }
+
+    let c1 = existing
+        .get("bootSamplesCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let c2 = incoming
+        .get("bootSamplesCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    base_obj.insert(
+        "bootSamplesCount".to_owned(),
+        serde_json::json!(c1.saturating_add(c2).min(30)),
+    );
+    base
+}
+
+/// Deduplicate & bound `boot-snapshots.jsonl` keyed by `bootTimeUtc` keeping earliest baseline + running peak envelopes.
 pub fn save_maint_boot_snapshot_entry(
     boot_snap_path: &Path,
     new_entry: Option<&Value>,
@@ -51,13 +155,9 @@ pub fn save_maint_boot_snapshot_entry(
                     }
                 }
             }
-            let new_up = val_f64(&row, "uptimeHours").unwrap_or(f64::MAX);
-            match by_boot.get(&b_iso) {
+            match by_boot.remove(&b_iso) {
                 Some(cur) => {
-                    let cur_up = val_f64(cur, "uptimeHours").unwrap_or(f64::MAX);
-                    if new_up < cur_up {
-                        by_boot.insert(b_iso, row);
-                    }
+                    by_boot.insert(b_iso, merge_boot_snapshot_rows(cur, row));
                 }
                 None => {
                     by_boot.insert(b_iso, row);
@@ -109,7 +209,11 @@ pub fn save_maint_boot_snapshot_entry(
     })
 }
 
-pub(super) fn trim_stream_older_than_days(path: &Path, days: i64, archive_sub_dir: &Path) -> Option<u64> {
+pub(super) fn trim_stream_older_than_days(
+    path: &Path,
+    days: i64,
+    archive_sub_dir: &Path,
+) -> Option<u64> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() < 4096 {
         return None;
@@ -156,7 +260,6 @@ pub(super) fn trim_stream_older_than_days(path: &Path, days: i64, archive_sub_di
     write_atomic_utf8(path, &keep_txt).ok()?;
     Some(saved)
 }
-
 
 /// Lifecycle retention engine v3 (`Invoke-MaintLogRetention`).
 pub fn invoke_maint_log_retention(
@@ -412,4 +515,63 @@ pub fn invoke_maint_log_retention(
         reclaimed,
         saved_kb: crate::charts::round_n(saved_bytes as f64 / 1024.0, 1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn boot_snapshots_merge_backfills_fields_and_preserves_peak_envelopes() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let p = td.path().join("boot-snapshots.jsonl");
+        let early_sparse = json!({
+            "bootTimeUtc": "2026-12-01T01:02:46Z",
+            "capturedAt": "2026-12-01T01:04:00Z",
+            "uptimeHours": 0.02,
+            "coreBootPrivGb": 1.05,
+            "earlyAppPrivGb": 0.04,
+            "usedGb": 0.0
+        });
+        let spike_frame = json!({
+            "bootTimeUtc": "2026-12-01T01:02:46Z",
+            "capturedAt": "2026-12-01T01:08:00Z",
+            "uptimeHours": 0.09,
+            "usedGb": 11.8,
+            "commitPct": 34.5,
+            "standbyGb": 7.2,
+            "earlyAppPrivGb": 2.4,
+            "peakUsedGb": 11.8,
+            "peakCommitPct": 34.5,
+            "startupOffenders": ["MsMpEng#120(25s):850M", "Antigravity#99(110s):1200M"],
+            "coreTopFamilies": [{"family": "MsMpEng", "privMb": 510.0}],
+            "hiberbootEnabled": 0,
+            "sysMainState": "Running/Automatic"
+        });
+        assert!(save_maint_boot_snapshot_entry(&p, Some(&early_sparse), 10, 30).is_ok());
+        let r2 = save_maint_boot_snapshot_entry(&p, Some(&spike_frame), 10, 30);
+        assert!(r2.is_ok());
+        if let Ok(res) = r2 {
+            assert_eq!(res.rows, 1);
+        }
+
+        let raw = std::fs::read_to_string(&p).ok();
+        assert!(raw.is_some());
+        let rows: Vec<Value> = raw
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["uptimeHours"], json!(0.02));
+        assert_eq!(row["coreBootPrivGb"], json!(1.05));
+        assert_eq!(row["earlyAppPrivGb"], json!(2.4));
+        assert_eq!(row["usedGb"], json!(11.8));
+        assert_eq!(row["peakUsedGb"], json!(11.8));
+        assert_eq!(row["peakCommitPct"], json!(34.5));
+        assert_eq!(row["sysMainState"], json!("Running/Automatic"));
+        assert_eq!(row["bootSamplesCount"], json!(2));
+    }
 }

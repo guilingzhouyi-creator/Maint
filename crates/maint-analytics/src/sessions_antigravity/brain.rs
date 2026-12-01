@@ -417,4 +417,3 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
     }
     res
 }
-

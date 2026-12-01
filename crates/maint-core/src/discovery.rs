@@ -96,7 +96,10 @@ pub fn default_user_maint_home() -> PathBuf {
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".local").join("share").join("pc-maintenance");
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("pc-maintenance");
         }
     }
     std::env::temp_dir().join("pc-maintenance")

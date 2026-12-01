@@ -465,4 +465,3 @@ pub fn collect_sqlite_opencode_or_zcode(
     };
     (rows, stats)
 }
-

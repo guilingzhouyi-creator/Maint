@@ -480,4 +480,3 @@ pub(super) fn inspect_agy_db(db_path: &Path, mtime_ns: u64, logical_sz: u64) -> 
     }
     info
 }
-

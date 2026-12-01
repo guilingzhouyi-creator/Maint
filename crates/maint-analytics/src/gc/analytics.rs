@@ -158,6 +158,10 @@ pub fn get_maint_gc_analytics(
     let mut src_acc: HashMap<String, SrcAcc> = HashMap::new();
     let (mut tot_disk_mb, mut tot_lzx_mb, mut tot_mem_mb, mut tot_vram_mb) = (0.0, 0.0, 0.0, 0.0);
     let mut tot_orphans = 0i64;
+    let sys_key = sys_drv.trim_end_matches(':');
+    let dev_key = dev_drv_opt
+        .as_deref()
+        .map_or("R", |d| d.trim_end_matches(':'));
     let (mut last24_disk_mb, mut last7d_disk_mb, mut last24_mem_mb, mut last7d_mem_mb) =
         (0.0, 0.0, 0.0, 0.0);
     let (mut disk_runs, mut mem_runs) = (0usize, 0usize);
@@ -206,10 +210,10 @@ pub fn get_maint_gc_analytics(
             }
             for (dk, &dv) in &e.by_drive_mb {
                 *drive_acc.entry(dk.clone()).or_insert(0.0) += dv;
-                if dk == "C" {
+                if dk == sys_key {
                     dm.c_mb += dv;
                     sa.c_mb += dv;
-                } else if dk == "R" {
+                } else if dk == dev_key {
                     dm.r_mb += dv;
                     sa.r_mb += dv;
                     if dv >= 50.0 {
@@ -349,7 +353,10 @@ pub fn get_maint_gc_analytics(
         });
     }
 
-    // R:\ burn rate & days to YELLOW (35 GB)
+    let yellow_thresh = pol_opt
+        .as_ref()
+        .map_or(35.0, |p| or_pos_f64(p.autogc.watermark_yellow_gb, 35.0));
+    // Configured secondary/Dev Drive burn rate & days to YELLOW threshold
     let mut ordered_vol: Vec<&VolPt> = vol_series
         .iter()
         .filter(|v| v.r_free.is_some() && (now_utc - v.dt).num_seconds() <= 7 * 86_400)
@@ -394,7 +401,7 @@ pub fn get_maint_gc_analytics(
             }
             if let Some(burn) = r_burn_per_day {
                 if burn > 0.01 {
-                    let headroom = live_r_v - 35.0;
+                    let headroom = live_r_v - yellow_thresh;
                     r_days_to_yellow = Some(if headroom <= 0.0 {
                         0.0
                     } else {
@@ -552,7 +559,10 @@ pub fn get_maint_gc_analytics(
                     "当前存在可直接清理的安全待回收缓存 {safe}GB（总可回收 {}GB）",
                     pending_total_gb.unwrap_or(safe)
                 ),
-                cmd: format!("{} autogc --all-safe --approve --agent-summary", maint_exe_display()),
+                cmd: format!(
+                    "{} autogc --all-safe --approve --agent-summary",
+                    maint_exe_display()
+                ),
             });
         }
     }
@@ -568,11 +578,13 @@ pub fn get_maint_gc_analytics(
         });
     }
 
-    let c_mb_tot = *drive_acc.get("C").unwrap_or(&0.0);
-    let r_mb_tot = *drive_acc.get("R").unwrap_or(&0.0);
-    let e_mb_tot = *drive_acc.get("E").unwrap_or(&0.0);
-    let d_mb_tot = *drive_acc.get("D").unwrap_or(&0.0);
-    let oth_mb_tot = *drive_acc.get("OTHER").unwrap_or(&0.0);
+    let c_mb_tot = *drive_acc.get(sys_key).unwrap_or(&0.0);
+    let r_mb_tot = *drive_acc.get(dev_key).unwrap_or(&0.0);
+    let other_mb_tot: f64 = drive_acc
+        .iter()
+        .filter(|(k, _)| k.as_str() != sys_key && k.as_str() != dev_key)
+        .map(|(_, v)| *v)
+        .sum();
 
     Ok(GcAnalytics {
         schema_version: "1.0".to_owned(),
@@ -589,7 +601,7 @@ pub fn get_maint_gc_analytics(
             cum_disk_mb: round_n(tot_disk_mb, 1),
             cum_c_gb: round_n(c_mb_tot / 1024.0, 2),
             cum_r_gb: round_n(r_mb_tot / 1024.0, 2),
-            cum_other_gb: round_n((e_mb_tot + d_mb_tot + oth_mb_tot) / 1024.0, 2),
+            cum_other_gb: round_n(other_mb_tot / 1024.0, 2),
             cum_lzx_gb: round_n(tot_lzx_mb / 1024.0, 2),
             cum_mem_gb: round_n(tot_mem_mb / 1024.0, 2),
             cum_vram_gb: round_n(tot_vram_mb / 1024.0, 2),
@@ -611,7 +623,7 @@ pub fn get_maint_gc_analytics(
         by_drive: GcDriveTotals {
             c_gb: round_n(c_mb_tot / 1024.0, 2),
             r_gb: round_n(r_mb_tot / 1024.0, 2),
-            other_gb: round_n((e_mb_tot + d_mb_tot + oth_mb_tot) / 1024.0, 2),
+            other_gb: round_n(other_mb_tot / 1024.0, 2),
         },
         by_source,
         by_category,

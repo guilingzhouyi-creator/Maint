@@ -103,6 +103,8 @@ pub(crate) enum Cmd {
         json_only: bool,
         #[arg(long)]
         include_context: bool,
+        #[arg(long)]
+        all_zones: bool,
     },
     Governor {
         #[arg(long)]
@@ -137,6 +139,10 @@ pub(crate) enum Cmd {
         compact_only: bool,
         #[arg(long)]
         include_soft_locked: bool,
+        #[arg(long)]
+        interleaved: bool,
+        #[arg(long)]
+        all_zones: bool,
         #[arg(long)]
         skip_context_audit: bool,
         #[arg(long, value_delimiter = ',')]
@@ -213,6 +219,7 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 180)]
         timeout_sec: u32,
     },
+    #[cfg(feature = "testing")]
     SelfTest,
 }
 
@@ -290,5 +297,6 @@ pub(crate) enum DohCmd {
         #[arg(long)]
         setup_dir: Option<PathBuf>,
     },
+    #[cfg(feature = "testing")]
     Selftest,
 }

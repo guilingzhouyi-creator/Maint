@@ -78,17 +78,15 @@ pub fn probe_capabilities(
     let res = resolve_maint_home(explicit_home, exe_p.as_deref());
     let policy = Policy::load_from_main_dir(&res.main_dir).ok();
     let out_dir = resolve_out_dir_from_home(&res.main_dir, explicit_out_dir);
-    let sys_drv = policy
-        .as_ref()
-        .map_or_else(
-            || {
-                std::env::var("SystemDrive")
-                    .unwrap_or_else(|_| "C:".to_owned())
-                    .trim_end_matches(['\\', '/'])
-                    .to_owned()
-            },
-            Policy::resolved_system_drive,
-        );
+    let sys_drv = policy.as_ref().map_or_else(
+        || {
+            std::env::var("SystemDrive")
+                .unwrap_or_else(|_| "C:".to_owned())
+                .trim_end_matches(['\\', '/'])
+                .to_owned()
+        },
+        Policy::resolved_system_drive,
+    );
 
     let volumes: Vec<DiscoveredVolume> = query_fixed_volumes()
         .into_iter()
@@ -115,7 +113,11 @@ pub fn probe_capabilities(
     };
 
     let setup_dir = policy.as_ref().map_or_else(
-        || PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\AntigravityProxyPair\setup")),
+        || {
+            PathBuf::from(expand_env_vars(
+                r"%LOCALAPPDATA%\AntigravityProxyPair\setup",
+            ))
+        },
         Policy::resolved_proxy_setup_dir,
     );
     let ports_present = setup_dir.join("ports.json").is_file();
@@ -123,7 +125,9 @@ pub fn probe_capabilities(
     let bridge_present = [
         PathBuf::from(pf).join(r"ProxyBridge\ProxyBridge_CLI.exe"),
         setup_dir.join("ProxyBridge_CLI.exe"),
-        setup_dir.parent().map_or_else(PathBuf::new, |p| p.join("ProxyBridge_CLI.exe")),
+        setup_dir
+            .parent()
+            .map_or_else(PathBuf::new, |p| p.join("ProxyBridge_CLI.exe")),
     ]
     .into_iter()
     .any(|p| p.is_file());

@@ -3,8 +3,8 @@ use super::helpers::{
     resolve_log_dirs, sanitize_origin, trim_char_limit,
 };
 use super::types::{
-    DayOriginGroup, DistillIndex, DistillStatsEntry, DistillSummary, IncidentMeta,
-    IncidentsIndex, SigAgg, SpikeRow,
+    DayOriginGroup, DistillIndex, DistillStatsEntry, DistillSummary, IncidentMeta, IncidentsIndex,
+    SigAgg, SpikeRow,
 };
 use crate::charts::val_str_arr;
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -588,4 +588,3 @@ pub fn invoke_maint_log_distill(
         structured_index: s_idx_path.display().to_string(),
     })
 }
-

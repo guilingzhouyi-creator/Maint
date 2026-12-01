@@ -1,4 +1,4 @@
-use super::types::{GcLedgerEvent};
+use super::types::GcLedgerEvent;
 use crate::charts::{parse_utc_flex, round_n};
 use chrono::{DateTime, Utc};
 use maint_core::config::LoggingPolicy;
@@ -358,4 +358,3 @@ pub(super) fn resolve_log_ts(line_ts: &str, path: &Path) -> DateTime<Utc> {
         .map(DateTime::<Utc>::from)
         .unwrap_or_else(Utc::now)
 }
-

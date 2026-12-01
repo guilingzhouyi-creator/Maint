@@ -184,15 +184,19 @@ impl Default for LoggingPolicy {
 }
 
 impl LoggingPolicy {
+    /// Load and validate logging policy from `path` (merging optional `*.local.json` sibling overlay).
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let merged = super::load_json_with_local_overlay(path)?;
+        let parsed: Self = serde_json::from_value(merged)?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
     #[must_use]
     pub fn load_or_default(main_dir: &Path) -> Self {
         let pol_p = main_dir.join("config").join("policy.json");
-        let cfg_rel = std::fs::read_to_string(&pol_p)
+        let cfg_rel = super::load_json_with_local_overlay(&pol_p)
             .ok()
-            .and_then(|s| {
-                serde_json::from_str::<serde_json::Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s))
-                    .ok()
-            })
             .and_then(|v| {
                 v.get("logging_policy_path")
                     .and_then(|x| x.as_str())
@@ -213,13 +217,7 @@ impl LoggingPolicy {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| main_dir.join("config").join("logging-policy.json"));
 
-        if let Ok(text) = std::fs::read_to_string(&candidate) {
-            let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            if let Ok(parsed) = serde_json::from_str::<Self>(trimmed) {
-                return parsed;
-            }
-        }
-        Self::default()
+        Self::load_from_path(&candidate).unwrap_or_default()
     }
 
     pub fn validate(&self) -> Result<()> {

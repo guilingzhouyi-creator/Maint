@@ -8,7 +8,6 @@ use super::digest::sha1_hex;
 
 pub const DISTILL_SCHEMA_VERSION: u32 = 3;
 
-
 pub(super) struct ExtractRegexes {
     kv_secret: Regex,
     sk: Regex,
@@ -267,31 +266,31 @@ pub fn summarize_tool_call(
             }
             if target.is_none() {
                 for k in [
-                "CommandLine",
-                "command",
-                "Path",
-                "AbsolutePath",
-                "TargetFile",
-                "SearchPath",
-                "path",
-                "file",
-                "Query",
-                "query",
-                "pattern",
-                "Description",
-                "Role",
-            ] {
-                if let Some(v) = obj.get(k) {
-                    let s = match v {
-                        Value::String(st) => st.clone(),
-                        _ => v.to_string(),
-                    };
-                    if !s.is_empty() && s != "null" {
-                        target = Some(redact_secret_text(&s, 120, true));
-                        break;
+                    "CommandLine",
+                    "command",
+                    "Path",
+                    "AbsolutePath",
+                    "TargetFile",
+                    "SearchPath",
+                    "path",
+                    "file",
+                    "Query",
+                    "query",
+                    "pattern",
+                    "Description",
+                    "Role",
+                ] {
+                    if let Some(v) = obj.get(k) {
+                        let s = match v {
+                            Value::String(st) => st.clone(),
+                            _ => v.to_string(),
+                        };
+                        if !s.is_empty() && s != "null" {
+                            target = Some(redact_secret_text(&s, 120, true));
+                            break;
+                        }
                     }
                 }
-            }
             }
             if target.is_none() {
                 for (k, v) in obj {

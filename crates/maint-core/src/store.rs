@@ -115,8 +115,9 @@ where
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             if len > 0 {
                 let mut last_byte = [0u8; 1];
-                let ends_lf =
-                    f.seek(SeekFrom::End(-1)).is_ok() && f.read_exact(&mut last_byte).is_ok() && last_byte[0] == b'\n';
+                let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
+                    && f.read_exact(&mut last_byte).is_ok()
+                    && last_byte[0] == b'\n';
                 if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
                     let mut lf_count = 0usize;
                     let mut buf = [0u8; 65_536];
@@ -128,7 +129,10 @@ where
                     }
                     if lf_count > 0 && (self.max_rows == 0 || lf_count < self.max_rows) {
                         drop(f);
-                        let mut af = OpenOptions::new().create(true).append(true).open(&self.path)?;
+                        let mut af = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&self.path)?;
                         af.write_all(format!("{line}\n").as_bytes())?;
                         return Ok(lf_count + 1);
                     }

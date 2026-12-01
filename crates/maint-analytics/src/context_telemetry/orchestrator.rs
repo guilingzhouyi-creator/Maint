@@ -1,7 +1,6 @@
 use super::probes::{
-    audit_global_context, audit_magpie_and_mcp, audit_system_and_gc_state,
-    audit_workspace_context, expand_home_path, GlobalContextAudit, MagpieMcpAudit,
-    SystemSyncAudit, CONTEXT_SCHEMA_VERSION,
+    audit_global_context, audit_magpie_and_mcp, audit_system_and_gc_state, audit_workspace_context,
+    expand_home_path, GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit, CONTEXT_SCHEMA_VERSION,
 };
 use super::rtk::{audit_rtk_leaks, RtkLeaksAudit};
 use super::transcript::collect_transcript_telemetry;
@@ -101,11 +100,6 @@ pub fn build_context_analytics(
     } else {
         14
     };
-    let primary_ws = if cg.primary_workspace.is_empty() {
-        "R:/CODE/vscode-extensions"
-    } else {
-        cg.primary_workspace.as_str()
-    };
     let max_glob_kb = if cg.max_global_gemini_kb > 0.0 {
         cg.max_global_gemini_kb
     } else {
@@ -122,7 +116,16 @@ pub fn build_context_analytics(
         2500
     };
 
-    let ws_root = expand_home_path(primary_ws, home);
+    let ws_root = if !cg.primary_workspace.trim().is_empty() {
+        expand_home_path(cg.primary_workspace.trim(), home)
+    } else {
+        policy
+            .code_roots
+            .iter()
+            .map(|r| expand_home_path(r, home))
+            .find(|p| p.is_dir())
+            .unwrap_or_default()
+    };
     let glob_ctx = audit_global_context(home);
     let ws_ctx = audit_workspace_context(&ws_root);
     let rtk_ctx = audit_rtk_leaks(rolling_days);
@@ -411,4 +414,3 @@ pub fn build_context_analytics(
     )?;
     Ok(report)
 }
-

@@ -9,13 +9,17 @@ pub mod redaction;
 pub mod store;
 pub mod sync;
 
-pub use capabilities::{build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot};
+pub use capabilities::{
+    build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot,
+};
 pub use config::{
     expand_env_vars, normalize_win_path, DnsDohConfig, DnsHealthState, DocsContractCfg,
     ElevationRegistry, GovernanceMatrix, LoggingPolicy, Policy, PortsConfig, DEFAULT_OUT_DIR,
     DEFAULT_PROXYPAIR_DIR,
 };
-pub use discovery::{maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution};
+pub use discovery::{
+    maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
+};
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
     append_raw, compress_file_to_gz, get_line_utc, new_op_id, parse_utc_datetime,
@@ -30,7 +34,10 @@ pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
 };
 pub use store::RollingStore;
-pub use sync::{named_mutex_key, path_mutex_name, write_atomic_utf8};
+pub use sync::{
+    named_mutex_key, path_mutex_name, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in,
+    write_atomic_utf8,
+};
 
 #[cfg(test)]
 mod tests {
@@ -109,7 +116,9 @@ mod tests {
         assert!(pol.is_ancestor_of_protected(Path::new(r"C:\")));
         assert!(pol.ensure_safe_to_delete_tree(Path::new(r"C:\")).is_err());
         assert!(pol.ensure_safe_to_delete_tree(Path::new(r"R:\")).is_err());
-        assert!(pol.ensure_safe_to_delete_tree(Path::new(r"R:\cargo-build\abc")).is_ok());
+        assert!(pol
+            .ensure_safe_to_delete_tree(Path::new(r"R:\cargo-build\abc"))
+            .is_ok());
     }
 
     #[test]
@@ -204,6 +213,11 @@ mod tests {
             assert_eq!(pol.resolved_system_drive(), "C:");
             assert!(pol.resolved_dev_drive().is_none());
             assert!(!pol.autogc.auto_safe_tier1);
+            assert!(pol.scan_zones.interleaved_enabled);
+            assert_eq!(pol.daemon_schedule.governor_idle_interval_sec, 600);
+            assert_eq!(pol.daemon_schedule.governor_pressure_interval_sec, 120);
+            assert_eq!(pol.daemon_schedule.stable_poll_sleep_ms, 9000);
+            assert_eq!(pol.runtime_monitoring.trend_max_rows, 3072);
         }
     }
 }

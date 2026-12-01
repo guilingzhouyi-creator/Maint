@@ -533,11 +533,8 @@ pub fn collect_antigravity_family(
             texts_for_ws.extend(tool_cmds.iter().cloned());
             let mut explicit_ws = sm.workspaces.clone();
             explicit_ws.extend(tool_paths.iter().take(24).cloned());
-            let (ws_can, mut raw_p) = infer_workspace_from_texts_with(
-                &texts_for_ws,
-                &explicit_ws,
-                ctx.workspace_norm,
-            );
+            let (ws_can, mut raw_p) =
+                infer_workspace_from_texts_with(&texts_for_ws, &explicit_ws, ctx.workspace_norm);
             raw_p.extend(tool_paths);
             let mut merged_cmds = sc.db_m.cmds.clone();
             for tc in tool_cmds {
@@ -627,11 +624,8 @@ pub fn collect_antigravity_family(
                 newly_distilled += 1;
             }
         } else if ws_canonical.is_empty() {
-            let (ws_can, _) = infer_workspace_from_texts_with(
-                &sc.db_m.cmds,
-                &sm.workspaces,
-                ctx.workspace_norm,
-            );
+            let (ws_can, _) =
+                infer_workspace_from_texts_with(&sc.db_m.cmds, &sm.workspaces, ctx.workspace_norm);
             ws_canonical = ws_can;
         }
 
@@ -814,7 +808,14 @@ pub(super) fn extract_tool_call_artifacts(
     if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
         push_path(cwd, paths_out);
     }
-    for k in ["Path", "AbsolutePath", "TargetFile", "SearchPath", "path", "file"] {
+    for k in [
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "SearchPath",
+        "path",
+        "file",
+    ] {
         if let Some(s) = obj.get(k).and_then(Value::as_str) {
             push_path(s, paths_out);
         }
@@ -847,7 +848,11 @@ pub(super) fn extract_tool_call_artifacts(
     } else if name.contains("run_checks") {
         if let Some(cmds) = obj.get("commands").and_then(Value::as_array) {
             for c in cmds {
-                if let Some(s) = c.get("command").or_else(|| c.as_str().map(|_| c)).and_then(Value::as_str) {
+                if let Some(s) = c
+                    .get("command")
+                    .or_else(|| c.as_str().map(|_| c))
+                    .and_then(Value::as_str)
+                {
                     push_cmd(s, cmds_out);
                 }
             }
@@ -860,7 +865,11 @@ pub(super) fn extract_tool_call_artifacts(
                         let p = if key == "lineRanges" {
                             // strip trailing :start-end while keeping Windows C:\ drive prefix
                             if let Some(idx) = s.rfind(':') {
-                                if idx > 2 { &s[..idx] } else { s }
+                                if idx > 2 {
+                                    &s[..idx]
+                                } else {
+                                    s
+                                }
                             } else {
                                 s
                             }

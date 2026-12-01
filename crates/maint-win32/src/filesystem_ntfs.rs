@@ -7,10 +7,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
     FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetLogicalDriveStringsW, GetVolumeInformationW, FILE_ATTRIBUTE_COMPRESSED,
+    GetLogicalDriveStringsW, GetVolumeInformationW, MoveFileExW, FILE_ATTRIBUTE_COMPRESSED,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING,
-    WIN32_FIND_DATAW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+    MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_EXTERNAL_BACKING, WOF_EXTERNAL_INFO};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -81,9 +81,47 @@ pub struct DirStats {
 }
 
 /// Fast iterative Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` tree traversal.
-/// Skips reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid symlink/junction loops.
+/// Skips reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid symlink/junction loops,
+/// and prunes `GetCompressedFileSizeW` syscalls on uncompressed small files / ReFS volumes.
 #[must_use]
 pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
+    let is_refs = compute_physical && is_refs_volume(root);
+    get_dir_stats_fast_with_fs(root, compute_physical, is_refs)
+}
+
+fn is_refs_volume(path: &Path) -> bool {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let b = clean.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let drv_root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+    let wide_root: Vec<u16> = drv_root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut fs_buf = [0u16; 32];
+    // SAFETY: `wide_root` is NUL-terminated UTF-16 drive root; `fs_buf` receives filesystem name.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+    String::from_utf16_lossy(&fs_buf[..len]).eq_ignore_ascii_case("ReFS")
+}
+
+fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool) -> DirStats {
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
     let mut stats = DirStats::default();
     if let Ok(meta) = std::fs::symlink_metadata(root) {
         if meta.file_type().is_symlink() {
@@ -92,7 +130,19 @@ pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
         if meta.is_file() {
             stats.logical_bytes = meta.len();
             stats.physical_bytes = if compute_physical {
-                get_physical_file_size(root).unwrap_or(meta.len())
+                use std::os::windows::fs::MetadataExt;
+                let attrs = meta.file_attributes();
+                let need_phys = if is_refs {
+                    (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0
+                } else {
+                    (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0
+                        || stats.logical_bytes >= 8192
+                };
+                if need_phys {
+                    get_physical_file_size(root).unwrap_or(meta.len())
+                } else {
+                    meta.len()
+                }
             } else {
                 meta.len()
             };
@@ -147,10 +197,21 @@ pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
                     }
                     stats.file_count += 1;
                     if compute_physical {
-                        let fpath = cur.join(nm);
-                        stats.physical_bytes = stats
-                            .physical_bytes
-                            .saturating_add(get_physical_file_size(&fpath).unwrap_or(sz));
+                        let need_phys = if is_refs {
+                            (fd.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0
+                        } else {
+                            (fd.dwFileAttributes
+                                & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
+                                != 0
+                                || sz >= 8192
+                        };
+                        let phys = if need_phys {
+                            let fpath = cur.join(nm);
+                            get_physical_file_size(&fpath).unwrap_or(sz)
+                        } else {
+                            sz
+                        };
+                        stats.physical_bytes = stats.physical_bytes.saturating_add(phys);
                     }
                 }
             }
@@ -168,6 +229,137 @@ pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
         stats.physical_bytes = stats.logical_bytes;
     }
     stats
+}
+
+/// Multi-threaded directory stats scanner fanning out immediate child subtrees across bounded worker threads.
+#[must_use]
+pub fn get_dir_stats_parallel(root: &Path, compute_physical: bool) -> DirStats {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let is_refs = compute_physical && is_refs_volume(root);
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return DirStats::default();
+    };
+    if meta.file_type().is_symlink() {
+        return DirStats::default();
+    }
+    if !meta.is_dir() {
+        return get_dir_stats_fast_with_fs(root, compute_physical, is_refs);
+    }
+
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+    let mut top = DirStats::default();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut fd = WIN32_FIND_DATAW::default();
+    let pat = to_win32_search_pattern(root);
+    // SAFETY: `pat` NUL-terminated UTF-16; `fd` stack struct. Handle closed below.
+    let h = unsafe {
+        FindFirstFileExW(
+            pat.as_ptr(),
+            FindExInfoBasic,
+            (&mut fd as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return top;
+    }
+    loop {
+        let name_len = fd
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(MAX_PATH as usize);
+        let nm_slice = &fd.cFileName[..name_len];
+        let is_dot = (name_len == 1 && nm_slice[0] == 0x2e)
+            || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
+        if !is_dot && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            let nm = String::from_utf16_lossy(nm_slice);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                subdirs.push(root.join(nm));
+            } else {
+                let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
+                let ft = ft_to_u64(fd.ftLastWriteTime);
+                top.logical_bytes = top.logical_bytes.saturating_add(sz);
+                if ft > top.max_write_ft {
+                    top.max_write_ft = ft;
+                }
+                top.file_count += 1;
+                if compute_physical {
+                    let need_phys = if is_refs {
+                        (fd.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0
+                    } else {
+                        (fd.dwFileAttributes
+                            & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
+                            != 0
+                            || sz >= 8192
+                    };
+                    let phys = if need_phys {
+                        get_physical_file_size(&root.join(nm)).unwrap_or(sz)
+                    } else {
+                        sz
+                    };
+                    top.physical_bytes = top.physical_bytes.saturating_add(phys);
+                }
+            }
+        }
+        if unsafe { FindNextFileW(h, &mut fd) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(h);
+    }
+    if !compute_physical {
+        top.physical_bytes = top.logical_bytes;
+    }
+    if subdirs.len() <= 1 {
+        if let Some(sub) = subdirs.first() {
+            let s = get_dir_stats_fast_with_fs(sub, compute_physical, is_refs);
+            top.logical_bytes = top.logical_bytes.saturating_add(s.logical_bytes);
+            top.physical_bytes = top.physical_bytes.saturating_add(s.physical_bytes);
+            top.max_write_ft = top.max_write_ft.max(s.max_write_ft);
+            top.file_count = top.file_count.saturating_add(s.file_count);
+        }
+        return top;
+    }
+
+    let worker_cnt = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(subdirs.len());
+    let next_idx = AtomicUsize::new(0);
+    let partials: Vec<DirStats> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_cnt);
+        for _ in 0..worker_cnt {
+            handles.push(scope.spawn(|| {
+                let mut acc = DirStats::default();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(dir) = subdirs.get(idx) else {
+                        break;
+                    };
+                    let s = get_dir_stats_fast_with_fs(dir, compute_physical, is_refs);
+                    acc.logical_bytes = acc.logical_bytes.saturating_add(s.logical_bytes);
+                    acc.physical_bytes = acc.physical_bytes.saturating_add(s.physical_bytes);
+                    acc.max_write_ft = acc.max_write_ft.max(s.max_write_ft);
+                    acc.file_count = acc.file_count.saturating_add(s.file_count);
+                }
+                acc
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|jh| jh.join().ok())
+            .collect()
+    });
+    for p in partials {
+        top.logical_bytes = top.logical_bytes.saturating_add(p.logical_bytes);
+        top.physical_bytes = top.physical_bytes.saturating_add(p.physical_bytes);
+        top.max_write_ft = top.max_write_ft.max(p.max_write_ft);
+        top.file_count = top.file_count.saturating_add(p.file_count);
+    }
+    top
 }
 
 /// Query compressed on-disk NTFS size via `GetCompressedFileSizeW`.
@@ -239,6 +431,41 @@ pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
             (m.file_attributes() & FILE_ATTRIBUTE_COMPRESSED) != 0
         })
         .unwrap_or(false)
+}
+
+fn lexically_normalize_abs(path: &Path) -> std::io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot schedule empty path for deletion",
+        ));
+    }
+    let abs = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => out.push(comp),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+/// Schedule a locked file or empty directory for deletion on the next Windows reboot
+/// via `MoveFileExW(..., NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`.
+pub fn schedule_delete_on_reboot(path: &Path) -> std::io::Result<()> {
+    let norm = lexically_normalize_abs(path)?;
+    let wide = to_extended_wide(&norm);
+    // SAFETY: `wide` is NUL-terminated UTF-16 path; `lpNewFileName` is NULL for `MOVEFILE_DELAY_UNTIL_REBOOT`.
+    let ok = unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Check if an arbitrary file is currently exclusively locked by another running process.
@@ -472,6 +699,29 @@ mod tests {
             assert!(res.is_ok());
             assert!(protected.join("keep.txt").is_file());
             assert!(!safe_sub.exists());
+        }
+    }
+
+    #[test]
+    fn schedule_delete_on_reboot_rejects_empty_and_checks_privilege() {
+        let empty_err = schedule_delete_on_reboot(Path::new(""));
+        assert!(empty_err.is_err());
+        if let Err(e) = empty_err {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        if !crate::os_env::is_current_process_admin() {
+            let Ok(td) = tempfile::tempdir() else {
+                return;
+            };
+            let target = td.path().join("sub").join("..").join("locked.old-sync");
+            assert!(std::fs::write(&target, b"x").is_ok());
+            let res = schedule_delete_on_reboot(&target);
+            assert!(res.is_err());
+            if let Err(e) = res {
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(e.raw_os_error(), Some(5));
+            }
         }
     }
 }

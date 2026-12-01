@@ -68,7 +68,10 @@ fn ssot_constraint_specs_match_governance_matrix_bidirectionally() {
     let host_matrix = Path::new(r"C:\Maintenance\config\governance-matrix.json");
     if host_matrix.is_file() {
         let loaded = GovernanceMatrix::load(host_matrix);
-        assert!(loaded.is_ok(), "failed to parse host governance-matrix.json");
+        assert!(
+            loaded.is_ok(),
+            "failed to parse host governance-matrix.json"
+        );
         if let Ok(gm) = loaded {
             assert_bidirectional_parity(&gm);
         }

@@ -7,8 +7,8 @@ use maint_core::config::{expand_env_vars, or_pos_f64, or_pos_u32, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick, WinProcessInfo};
-use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus};
 use maint_win32::nvml::NvidiaTelemetry;
+use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -322,7 +322,9 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             "CON-AGENT-01",
             ag_ok,
             None,
-            format!("phy={phy_disp}GB, safeReclaim={safe_recl_mb}MB, uncompCold={uncomp_cold_mb}MB"),
+            format!(
+                "phy={phy_disp}GB, safeReclaim={safe_recl_mb}MB, uncompCold={uncomp_cold_mb}MB"
+            ),
         );
         let dist_tot = sess_v
             .as_ref()
@@ -354,7 +356,9 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         let inf_pid_file = if policy.inference_governance.pid_file.trim().is_empty() {
             None
         } else {
-            Some(PathBuf::from(expand_env_vars(&policy.inference_governance.pid_file)))
+            Some(PathBuf::from(expand_env_vars(
+                &policy.inference_governance.pid_file,
+            )))
         };
         let zombie_pid = inf_pid_file
             .as_ref()
@@ -375,12 +379,15 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                 .and_then(Value::as_array)
                 .map_or_else(
                     || {
-                        usize::from(hv.get("embed_ready").and_then(Value::as_bool).unwrap_or(false))
-                            + usize::from(
-                                hv.get("rerank_ready")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                            )
+                        usize::from(
+                            hv.get("embed_ready")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        ) + usize::from(
+                            hv.get("rerank_ready")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        )
                     },
                     Vec::len,
                 );
@@ -401,9 +408,10 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                 inf_health.is_some()
             ),
         );
-        let gov_state_val: Option<Value> = fs::read_to_string(log_dir.join("runtime-governor-state.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
+        let gov_state_val: Option<Value> =
+            fs::read_to_string(log_dir.join("runtime-governor-state.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
         let wsl_streak = gov_state_val
             .as_ref()
             .and_then(|v| v.get("wslIdleStreak").and_then(Value::as_u64))
@@ -431,7 +439,9 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                 emit(id, true, None, format!("SKIPPED: {reason}"));
             }
         } else {
-            let checks_arr = nv_val.pointer("/verifyPorts/checks").and_then(Value::as_array);
+            let checks_arr = nv_val
+                .pointer("/verifyPorts/checks")
+                .and_then(Value::as_array);
             let mut port_plan_ok = nv_val
                 .pointer("/verifyPorts/failedCount")
                 .and_then(Value::as_u64)
@@ -451,13 +461,28 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                 }
                 port_plan_ok = non_excl_ok;
             }
-            emit("CON-PORT-01", port_plan_ok, None, format!("verifyPorts={port_plan_ok}"));
-            emit("CON-PORT-02", excl_ok, None, format!("excludedPortRangesClear={excl_ok}"));
+            emit(
+                "CON-PORT-01",
+                port_plan_ok,
+                None,
+                format!("verifyPorts={port_plan_ok}"),
+            );
+            emit(
+                "CON-PORT-02",
+                excl_ok,
+                None,
+                format!("excludedPortRangesClear={excl_ok}"),
+            );
             let wild_ok = nv_val
                 .get("wildcardViolations")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty);
-            emit("CON-PORT-03", wild_ok, None, format!("wildcardViolationsEmpty={wild_ok}"));
+            emit(
+                "CON-PORT-03",
+                wild_ok,
+                None,
+                format!("wildcardViolationsEmpty={wild_ok}"),
+            );
             let clash_on = nv_val
                 .get("clashOnline")
                 .and_then(Value::as_bool)
@@ -565,8 +590,12 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             None,
             format!(
                 "cacheHitPct30d={}%, coldSkills={}",
-                cv.get("cacheHitPct30d").and_then(Value::as_f64).unwrap_or(0.0),
-                cv.get("coldSkills").and_then(Value::as_array).map_or(0, Vec::len)
+                cv.get("cacheHitPct30d")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                cv.get("coldSkills")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
             ),
         );
     }

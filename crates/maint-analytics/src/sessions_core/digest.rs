@@ -2,6 +2,7 @@ use super::redact::{redact_secret_text, rxs, CompactTurn};
 use crate::charts::parse_utc_flex;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use maint_core::config::{expand_env_vars, Policy, WorkspaceAliasCfg};
 use maint_core::error::Result;
 use maint_core::math::percent_decode;
 pub use maint_core::redaction::sha1_hex;
@@ -11,9 +12,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
-use maint_core::config::{expand_env_vars, Policy, WorkspaceAliasCfg};
 use std::path::Path;
-
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceNormCfg {
@@ -190,7 +189,10 @@ pub fn normalize_to_repo_root_with(path_str: &str, cfg: &WorkspaceNormCfg) -> St
     }
     for cont in &cfg.code_roots {
         let cont_clean = decode_uri_or_path(cont);
-        let cont_slash = cont_clean.replace('\\', "/").trim_end_matches('/').to_owned();
+        let cont_slash = cont_clean
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
         if cont_slash.is_empty() {
             continue;
         }

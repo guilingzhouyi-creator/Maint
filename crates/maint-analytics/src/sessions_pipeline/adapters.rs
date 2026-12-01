@@ -1,3 +1,4 @@
+use crate::charts::round_n;
 use crate::sessions_antigravity::{
     collect_antigravity_family, mb_f, stat_file_ntfs, AgentStats, AntigravityCollectCtx,
     SessionIndexRow,
@@ -7,7 +8,6 @@ use crate::sessions_other::{
     collect_codex_family, collect_misc_light_agent, collect_sqlite_opencode_or_zcode,
     collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
 };
-use crate::charts::round_n;
 use crate::usage_ledger::LedgerSessionTokens;
 use maint_core::config::{expand_env_vars, AgentAdapterSpec, GeminiGovCfg, Policy};
 use serde::Serialize;
@@ -150,12 +150,52 @@ fn spec(
 #[must_use]
 pub fn default_agent_adapters() -> Vec<AgentAdapterSpec> {
     vec![
-        spec("antigravity", "antigravity", &["~/.gemini/antigravity"], &["~/.gemini/bin"], "", &[], ""),
-        spec("antigravity-ide", "antigravity", &["~/.gemini/antigravity-ide"], &[], "", &[], ""),
-        spec("antigravity-cli", "antigravity", &["~/.gemini/antigravity-cli"], &[], "", &[], ""),
+        spec(
+            "antigravity",
+            "antigravity",
+            &["~/.gemini/antigravity"],
+            &["~/.gemini/bin"],
+            "",
+            &[],
+            "",
+        ),
+        spec(
+            "antigravity-ide",
+            "antigravity",
+            &["~/.gemini/antigravity-ide"],
+            &[],
+            "",
+            &[],
+            "",
+        ),
+        spec(
+            "antigravity-cli",
+            "antigravity",
+            &["~/.gemini/antigravity-cli"],
+            &[],
+            "",
+            &[],
+            "",
+        ),
         spec("codex", "codex", &["~/.codex"], &[], "", &[], ""),
-        spec("codex-vscode", "codex", &["~/.codex-vscode"], &[], "", &[], ""),
-        spec("opencode", "sqlite", &["~/.local/share/opencode"], &[], "opencode.db", &[], ""),
+        spec(
+            "codex-vscode",
+            "codex",
+            &["~/.codex-vscode"],
+            &[],
+            "",
+            &[],
+            "",
+        ),
+        spec(
+            "opencode",
+            "sqlite",
+            &["~/.local/share/opencode"],
+            &[],
+            "opencode.db",
+            &[],
+            "",
+        ),
         spec(
             "zcode",
             "sqlite",
@@ -165,7 +205,15 @@ pub fn default_agent_adapters() -> Vec<AgentAdapterSpec> {
             &["%APPDATA%\\ZCode"],
             "cli/rollout",
         ),
-        spec("workbuddy", "workbuddy", &["~/.workbuddy"], &[], "", &[], ""),
+        spec(
+            "workbuddy",
+            "workbuddy",
+            &["~/.workbuddy"],
+            &[],
+            "",
+            &[],
+            "",
+        ),
         spec("dsh", "workbuddy", &["~/.dsh"], &[], "", &[], ""),
         spec("pi", "light", &["~/.pi"], &[], "", &[], ""),
         spec("copilot-cli", "light", &["~/.copilot"], &[], "", &[], ""),
@@ -375,7 +423,15 @@ mod tests {
                 spec("my-agent", "light", &["~/.my-agent"], &[], "", &[], ""),
                 AgentAdapterSpec {
                     enabled: false,
-                    ..spec("disabled-agent", "light", &["~/.disabled"], &[], "", &[], "")
+                    ..spec(
+                        "disabled-agent",
+                        "light",
+                        &["~/.disabled"],
+                        &[],
+                        "",
+                        &[],
+                        "",
+                    )
                 },
             ],
             ..Default::default()
