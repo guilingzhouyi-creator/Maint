@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::os_env::to_wide_nul;
 use maint_core::error::{MaintError, Result};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_COMPRESSION_NOT_BENEFICIAL, ERROR_INVALID_FUNCTION,
@@ -54,15 +55,8 @@ impl LzxCompressSummary {
     }
 }
 
-fn to_wide_z(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    wide
-}
-
 fn compressed_file_size(path: &Path) -> u64 {
-    let wide = to_wide_z(path);
+    let wide = to_wide_nul(path);
     let mut high = 0u32;
     // SAFETY: `wide` is NUL-terminated path and `high` points to valid `u32`.
     let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
@@ -78,7 +72,7 @@ fn compressed_file_size(path: &Path) -> u64 {
 
 /// Query filesystem name and volume flags directly via an open handle (`GetVolumeInformationByHandleW`).
 pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
-    let wide = to_wide_z(path);
+    let wide = to_wide_nul(path);
     // SAFETY: read-only handle open with `FILE_FLAG_BACKUP_SEMANTICS` for files or directories.
     let h = unsafe {
         CreateFileW(
@@ -122,7 +116,7 @@ pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
 /// Returns `Ok(true)` when newly compressed, `Ok(false)` when compression is not beneficial or
 /// unsupported on the underlying filesystem, and `Err(...)` on access/I/O failures.
 pub fn compress_file_lzx(path: &Path) -> Result<bool> {
-    let wide = to_wide_z(path);
+    let wide = to_wide_nul(path);
     // SAFETY: `wide` is NUL-terminated path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
     let h = unsafe {
         CreateFileW(

@@ -26,7 +26,7 @@ pub use logging::{
     append_raw, compress_file_to_gz, get_line_utc, new_op_id, parse_utc_datetime,
     read_any_log_lines, rotate_log_file, write_maint_event_with, LogLevel, MaintEvent,
 };
-pub use math::{percent_decode, round_n};
+pub use math::{format_utc_iso, now_iso_utc, percent_decode, round_n};
 pub use pal::{
     with_lock_port, ClockPort, CommandOutput, FileSystemPort, HttpPort, LockPort, NoopLockPort,
     PalHttpResponse, PrivilegePort, ProcessPort, SystemClockPort, UnprivilegedPort,
@@ -36,8 +36,9 @@ pub use redaction::{
 };
 pub use store::RollingStore;
 pub use sync::{
-    named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom, strip_utf8_bom,
-    sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8,
+    find_repo_root_near, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
+    sha256_hex_bytes, sha256_hex_file, strip_utf8_bom, sweep_stale_sync_artifacts,
+    sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
 };
 pub use version::{
     compute_next_version, read_workspace_version, stamp_changelog_release,

@@ -5,7 +5,6 @@ use super::probes::{
 use super::rtk::{audit_rtk_leaks, RtkLeaksAudit};
 use super::transcript::collect_transcript_telemetry;
 use crate::charts::round_n;
-use chrono::Utc;
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
@@ -367,7 +366,7 @@ pub fn build_context_analytics(
 
     let report = ContextTelemetryReport {
         schema_version: CONTEXT_SCHEMA_VERSION,
-        generated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        generated_at: maint_core::now_iso_utc(),
         rolling_days,
         recent_days,
         parsed_fresh_transcripts: parsed_fresh,

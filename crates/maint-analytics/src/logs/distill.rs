@@ -280,7 +280,7 @@ pub fn invoke_maint_log_distill(
 
             let win_start = grp.day_utc - Duration::days(adj_days);
             let win_end = grp.day_utc + Duration::days(adj_days + 1);
-            let now_utc_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let now_utc_str = maint_core::now_iso_utc();
 
             let mut sb = String::with_capacity(4096);
             sb.push_str(&format!(
@@ -545,7 +545,7 @@ pub fn invoke_maint_log_distill(
             .collect();
         live_meta.sort_by(|a, b| b.day.cmp(&a.day));
 
-        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_iso = maint_core::now_iso_utc();
         let mut extracted_days: Vec<String> = seen_keys.into_iter().collect();
         extracted_days.sort();
         let mut stats_btree = BTreeMap::new();

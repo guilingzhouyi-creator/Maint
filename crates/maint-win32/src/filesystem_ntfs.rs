@@ -1,3 +1,4 @@
+use crate::os_env::to_wide_nul;
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use std::path::{Path, PathBuf};
@@ -80,16 +81,59 @@ pub struct DirStats {
     pub file_count: u64,
 }
 
+/// Public summary of physical/logical size, compression status, and UNIX mtime for a single file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhysicalFileStat {
+    pub logical: u64,
+    pub physical: u64,
+    pub is_compressed: bool,
+    pub mtime_secs: f64,
+}
+
+/// Read logical/physical size, compression status, and UNIX epoch seconds for `path` without leaking Win32 traits.
+#[must_use]
+pub fn stat_file_physical(path: &Path) -> PhysicalFileStat {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTR_SPARSE: u32 = 0x0200;
+    const FILE_ATTR_COMPRESSED_LOCAL: u32 = 0x0800;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return PhysicalFileStat::default();
+    };
+    let logical = meta.len();
+    let attrs = meta.file_attributes();
+    let physical =
+        if (attrs & (FILE_ATTR_COMPRESSED_LOCAL | FILE_ATTR_SPARSE)) != 0 || logical >= 8192 {
+            get_physical_file_size(path).unwrap_or(logical)
+        } else {
+            logical
+        };
+    let is_compressed = ((attrs & FILE_ATTR_COMPRESSED_LOCAL) != 0)
+        || (logical >= 8192 && physical.saturating_add(4096) < logical);
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64());
+    PhysicalFileStat {
+        logical,
+        physical,
+        is_compressed,
+        mtime_secs,
+    }
+}
+
 /// Fast iterative Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` tree traversal.
 /// Skips reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid symlink/junction loops,
 /// and prunes `GetCompressedFileSizeW` syscalls on uncompressed small files / ReFS volumes.
 #[must_use]
 pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
-    let is_refs = compute_physical && is_refs_volume(root);
+    let is_refs = compute_physical && is_refs_volume_path(root);
     get_dir_stats_fast_with_fs(root, compute_physical, is_refs)
 }
 
-fn is_refs_volume(path: &Path) -> bool {
+/// Query whether the drive hosting `path` formats as Windows ReFS (Copy-on-Write Block Cloning capable).
+#[must_use]
+pub fn is_refs_volume_path(path: &Path) -> bool {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let s = abs.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
@@ -98,7 +142,7 @@ fn is_refs_volume(path: &Path) -> bool {
         return false;
     }
     let drv_root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
-    let wide_root: Vec<u16> = drv_root.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_root = to_wide_nul(&drv_root);
     let mut fs_buf = [0u16; 32];
     // SAFETY: `wide_root` is NUL-terminated UTF-16 drive root; `fs_buf` receives filesystem name.
     let ok = unsafe {
@@ -235,7 +279,7 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
 #[must_use]
 pub fn get_dir_stats_parallel(root: &Path, compute_physical: bool) -> DirStats {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let is_refs = compute_physical && is_refs_volume(root);
+    let is_refs = compute_physical && is_refs_volume_path(root);
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return DirStats::default();
     };

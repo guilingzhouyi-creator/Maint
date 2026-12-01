@@ -1,15 +1,13 @@
 use maint_core::error::MaintError;
-use maint_core::logging::new_op_id;
+use maint_core::TempSandboxDir;
+use maint_win32::hidden_command;
 use maint_win32::network_win::query_best_ipv4_interface_index;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use std::process::Stdio;
 
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyProdOpts {
@@ -44,28 +42,6 @@ fn contains_self_test(raw: &str) -> bool {
     low.contains("self-test") || low.contains("selftest")
 }
 
-pub(crate) struct TempSandbox {
-    path: PathBuf,
-}
-
-impl TempSandbox {
-    pub(crate) fn create(prefix: &str) -> std::io::Result<Self> {
-        let p = std::env::temp_dir().join(format!("{prefix}_{}", new_op_id("tmp")));
-        fs::create_dir_all(&p)?;
-        Ok(Self { path: p })
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempSandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 fn check_no_pdbs(dir: &Path, hits: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -91,10 +67,7 @@ fn check_no_pdbs(dir: &Path, hits: &mut Vec<String>) {
 }
 
 fn run_cmd_capture(exe: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
-    let out = Command::new(exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let out = hidden_command(exe).args(args).output()?;
     let code = out.status.code().unwrap_or(1);
     let txt = String::from_utf8_lossy(&out.stdout).into_owned();
     Ok((code, txt))
@@ -105,12 +78,11 @@ fn run_cmd_with_stdin(
     args: &[&str],
     stdin_text: &str,
 ) -> std::io::Result<(i32, String)> {
-    let mut child = Command::new(exe)
+    let mut child = hidden_command(exe)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     if let Some(mut sin) = child.stdin.take() {
         let _ = sin.write_all(stdin_text.as_bytes());
@@ -134,9 +106,8 @@ fn check_ps1_ast_if_present(ps_files: &[PathBuf]) -> Result<(), String> {
         .collect::<Vec<_>>()
         .join(";");
     for shell in ["pwsh", "powershell"] {
-        if let Ok(out) = Command::new(shell)
+        if let Ok(out) = hidden_command(shell)
             .args(["-NoProfile", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             return if out.status.success() {
@@ -433,7 +404,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     check(dv_ok, "maint docs-verify failed".to_owned());
 
     // 5. Isolated sandbox runtime checks
-    if let Ok(td) = TempSandbox::create("pc_maint_prod_chk") {
+    if let Ok(td) = TempSandboxDir::create("pc_maint_prod_chk") {
         let tmp_root = td.path();
         let _ = fs::create_dir_all(tmp_root.join("logs"));
         let _ = fs::create_dir_all(tmp_root.join("reports"));

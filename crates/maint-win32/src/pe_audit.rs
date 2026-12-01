@@ -1,3 +1,4 @@
+use crate::os_env::to_wide_nul;
 use maint_core::error::{MaintError, Result};
 use std::fs;
 use std::path::Path;
@@ -114,10 +115,6 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     Ok(info)
 }
 
-fn to_wide_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn query_ver_string(buf: &[u8], sub_block: &str) -> Option<String> {
     let query_w = to_wide_nul(sub_block);
     let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -140,7 +137,7 @@ fn query_ver_string(buf: &[u8], sub_block: &str) -> Option<String> {
 /// Read the embedded Win32 PE `FileVersion` string resource without executing the target binary.
 #[must_use]
 pub fn read_pe_file_version(path: &Path) -> Option<String> {
-    let path_w = to_wide_nul(&path.to_string_lossy());
+    let path_w = to_wide_nul(path);
     let mut dummy: u32 = 0;
     // SAFETY: `path_w` is NUL-terminated UTF-16; `dummy` receives zero per Win32 docs.
     let sz = unsafe { GetFileVersionInfoSizeW(path_w.as_ptr(), &mut dummy) };

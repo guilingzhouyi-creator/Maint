@@ -27,7 +27,6 @@ mod tests {
         strip_boilerplate, ExtractArtifactsInput, WorkspaceNormCfg,
     };
     use super::usage_ledger::{build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats};
-    use chrono::Utc;
     use maint_core::config::WorkspaceAliasCfg;
     use serde_json::json;
     use tempfile::tempdir;
@@ -103,7 +102,7 @@ mod tests {
         let Some(d) = dir else { return };
         let ev = GcLedgerEvent {
             event_id: "evt-1".to_owned(),
-            ts: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            ts: maint_core::now_iso_utc(),
             source: "clean".to_owned(),
             mode: "EXECUTE".to_owned(),
             op_id: "op-1".to_owned(),

@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortCheckItem {
@@ -28,8 +27,7 @@ pub struct PortsVerifyReport {
 }
 
 fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
-    use std::os::windows::process::CommandExt;
-    let Ok(out) = Command::new("netsh")
+    let Ok(out) = crate::os_env::hidden_command("netsh")
         .args([
             "int",
             "ipv4",
@@ -37,7 +35,6 @@ fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
             "excludedportrange",
             &format!("protocol={proto}"),
         ])
-        .creation_flags(0x0800_0000)
         .output()
     else {
         return Vec::new();

@@ -628,7 +628,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
             GcLedgerEvent {
                 schema: 1,
                 event_id: format!("clean|{op_id}"),
-                ts: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                ts: maint_core::now_iso_utc(),
                 day: Utc::now().format("%Y-%m-%d").to_string(),
                 source: "clean".to_owned(),
                 mode: "EXECUTE".to_owned(),

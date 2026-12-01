@@ -1,24 +1,20 @@
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
 use crate::ops_deploy::{
-    build_manifest_value, find_repo_root_near, probe_binary_version, run_deploy, sha256_hex,
-    DeployOpts, DeployReport,
+    build_manifest_value, probe_binary_version, run_deploy, DeployOpts, DeployReport,
 };
 use crate::zip_bundle::write_directory_zip;
 use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{
-    compute_next_version, read_workspace_version, stamp_changelog_release,
-    write_workspace_version_atomic, BumpIntent, SemVer3,
+    compute_next_version, find_repo_root_near, read_workspace_version, sha256_hex_file,
+    stamp_changelog_release, write_workspace_version_atomic, BumpIntent, SemVer3,
 };
+use maint_win32::hidden_command;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReleaseOpts {
@@ -142,10 +138,9 @@ fn resolve_bump_intent(opts: &ReleaseOpts) -> anyhow::Result<BumpIntent> {
 }
 
 fn run_cargo_checked(repo_root: &Path, args: &[&str], label: &str) -> anyhow::Result<()> {
-    let status = Command::new("cargo")
+    let status = hidden_command("cargo")
         .current_dir(repo_root)
         .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
         .status()?;
     if !status.success() {
         anyhow::bail!(
@@ -163,10 +158,9 @@ fn resolve_target_release_dir(repo_root: &Path) -> anyhow::Result<PathBuf> {
             return Ok(PathBuf::from(trimmed).join("release"));
         }
     }
-    let out = Command::new("cargo")
+    let out = hidden_command("cargo")
         .current_dir(repo_root)
         .args(["metadata", "--no-deps", "--format-version", "1"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if out.status.success() {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
@@ -302,9 +296,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         }
     }
 
-    let help_out = Command::new(release_bin_dir.join("maint.exe"))
+    let help_out = hidden_command(release_bin_dir.join("maint.exe"))
         .arg("--help")
-        .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
     if help_txt.contains("self-test") || help_txt.contains("selftest") {
@@ -347,7 +340,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         let src_b = release_bin_dir.join(b);
         let dst_b = bundle_bin.join(b);
         fs::copy(&src_b, &dst_b)?;
-        let (sha, sz) = sha256_hex(&dst_b)?;
+        let (sha, sz) = sha256_hex_file(&dst_b)?;
         manifest_files.insert(
             b.to_owned(),
             serde_json::json!({ "sha256": sha, "bytes": sz }),
@@ -360,7 +353,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         &manifest_path,
         &format!("{}\n", serde_json::to_string_pretty(&manifest_val)?),
     )?;
-    let (mf_sha, _) = sha256_hex(&manifest_path)?;
+    let (mf_sha, _) = sha256_hex_file(&manifest_path)?;
     sha_lines.push(format!(
         "{mf_sha}  {bundle_name}/bin/maint-build-manifest.json"
     ));
@@ -380,7 +373,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     }
 
     let _zip_entries = write_directory_zip(&bundle_dir, &bundle_name, &zip_path)?;
-    let (zip_sha, zip_bytes) = sha256_hex(&zip_path)?;
+    let (zip_sha, zip_bytes) = sha256_hex_file(&zip_path)?;
     sha_lines.insert(0, format!("{zip_sha}  {bundle_name}.zip"));
     write_atomic_utf8(&sums_path, &format!("{}\n", sha_lines.join("\n")))?;
     let single_sha_path = dist_root.join(format!("{bundle_name}.zip.sha256"));
@@ -389,23 +382,20 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let mut git_committed = false;
     let mut git_tagged: Option<String> = None;
     if opts.git_commit {
-        let st_add = Command::new("git.exe")
+        let st_add = hidden_command("git.exe")
             .current_dir(&repo_root)
             .args(["add", "--", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
-            .creation_flags(CREATE_NO_WINDOW)
             .status()?;
         if st_add.success() {
-            let diff_chk = Command::new("git.exe")
+            let diff_chk = hidden_command("git.exe")
                 .current_dir(&repo_root)
                 .args(["diff", "--cached", "--quiet"])
-                .creation_flags(CREATE_NO_WINDOW)
                 .status()?;
             if !diff_chk.success() {
                 let commit_msg = format!("chore(release): v{next_ver}");
-                let st_commit = Command::new("git.exe")
+                let st_commit = hidden_command("git.exe")
                     .current_dir(&repo_root)
                     .args(["commit", "-m", &commit_msg])
-                    .creation_flags(CREATE_NO_WINDOW)
                     .status()?;
                 if !st_commit.success() {
                     anyhow::bail!("git release commit failed");
@@ -417,10 +407,9 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     if opts.git_tag {
         let tag_name = format!("v{next_ver}");
         let tag_msg = format!("Release {tag_name}");
-        let st_tag = Command::new("git.exe")
+        let st_tag = hidden_command("git.exe")
             .current_dir(&repo_root)
             .args(["tag", "-a", &tag_name, "-m", &tag_msg])
-            .creation_flags(CREATE_NO_WINDOW)
             .status()?;
         if !st_tag.success() {
             anyhow::bail!("git tag {tag_name} failed (tag may already exist)");

@@ -1,10 +1,10 @@
 use crate::charts::{filetime_to_utc, round_n, val_f64, val_str};
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, get_physical_file_size};
+use maint_core::sha256_hex_bytes;
+use maint_win32::filesystem_ntfs::{get_dir_stats_fast, stat_file_physical};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -50,7 +50,7 @@ pub fn is_uuid_name(s: &str) -> bool {
 
 #[must_use]
 pub fn sha256_hex_str(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
+    sha256_hex_bytes(s.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -90,28 +90,8 @@ pub fn dir_stats_full(root: &Path, fast_logical_only: bool) -> CachedDirStats {
 
 #[must_use]
 pub fn stat_file_ntfs(path: &Path) -> (u64, u64, bool, f64) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return (0, 0, false, 0.0);
-    };
-    let logical = meta.len();
-    use std::os::windows::fs::MetadataExt;
-    let attrs = meta.file_attributes();
-    const FILE_ATTR_SPARSE: u32 = 0x0200;
-    const FILE_ATTR_COMPRESSED: u32 = 0x0800;
-    let physical = if (attrs & (FILE_ATTR_COMPRESSED | FILE_ATTR_SPARSE)) != 0 || logical >= 8192 {
-        get_physical_file_size(path).unwrap_or(logical)
-    } else {
-        logical
-    };
-    let is_comp = ((attrs & FILE_ATTR_COMPRESSED) != 0)
-        || (logical >= 8192 && physical.saturating_add(4096) < logical);
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    (logical, physical, is_comp, mtime)
+    let st = stat_file_physical(path);
+    (st.logical, st.physical, st.is_compressed, st.mtime_secs)
 }
 
 #[must_use]

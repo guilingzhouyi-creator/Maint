@@ -52,7 +52,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         if opts.wsl_only || opts.inference_only {
             let procs = snapshot_processes(false);
             let os_mem = query_os_memory_quick()?;
-            let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let now_iso = maint_core::now_iso_utc();
             let inf_action = if opts.inference_only {
                 govern_inference_daemon(
                     &policy,
@@ -147,7 +147,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         };
 
-        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_iso = maint_core::now_iso_utc();
         let (inf_action, vram_recl_mb, inf_vram_res_mb) =
             govern_inference_daemon(&policy, os_mem.commit_pct, &procs, &mut state, opts.dry_run);
         let (orphans_pruned, mem_recl_mb) =

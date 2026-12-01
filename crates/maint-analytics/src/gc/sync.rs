@@ -5,7 +5,6 @@ use super::ledger_io::{
 };
 use super::types::{GcLedgerEvent, GcLedgerItem};
 use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
-use chrono::Utc;
 use maint_core::error::Result;
 use maint_core::logging::read_any_log_lines;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
@@ -577,7 +576,7 @@ pub fn sync_maint_gc_history(
     if maint_scanned || !sync_state_path.is_file() {
         let ss = GcSyncState {
             schema: 1,
-            updated: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            updated: maint_core::now_iso_utc(),
             archives: archive_fps,
         };
         if let Ok(js) = serde_json::to_string(&ss) {

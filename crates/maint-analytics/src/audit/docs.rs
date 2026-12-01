@@ -5,7 +5,28 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use walkdir::WalkDir;
+
+struct DocsRegexes {
+    date: Regex,
+    placeholder: Regex,
+    md_link: Regex,
+    hist_ref: Regex,
+    hist_row: Regex,
+}
+
+fn docs_regexes() -> &'static DocsRegexes {
+    static CACHE: OnceLock<DocsRegexes> = OnceLock::new();
+    #[allow(clippy::expect_used)]
+    CACHE.get_or_init(|| DocsRegexes {
+        date: Regex::new(r"最后验证[^\n\r]*20\d{2}-\d{2}-\d{2}").expect("static regex"),
+        placeholder: Regex::new(r"\b(?:TODO|TBD|FIXME|XXX)\b|待补|占位").expect("static regex"),
+        md_link: Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").expect("static regex"),
+        hist_ref: Regex::new(r"§(H\d+)\b").expect("static regex"),
+        hist_row: Regex::new(r"^\|\s*(H\d+)\s*\|").expect("static regex"),
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DocCheckItem {
@@ -96,11 +117,8 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         Vec::new()
     };
 
-    let date_rx = Regex::new(r"最后验证[^\n\r]*20\d{2}-\d{2}-\d{2}").ok();
-    let placeholder_rx = Regex::new(r"\b(?:TODO|TBD|FIXME|XXX)\b|待补|占位").ok();
-    let md_link_rx = Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").ok();
-    let hist_ref_rx = Regex::new(r"§(H\d+)\b").ok();
-    let hist_row_rx = Regex::new(r"^\|\s*(H\d+)\s*\|").ok();
+    let rxs = docs_regexes();
+    let hist_row_rx = Some(&rxs.hist_row);
 
     let contract = DocsContractCfg::load_optional(setup_dir, main_dir);
     let hist_rel = contract
@@ -111,7 +129,7 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
     let mut hist_defined: HashSet<String> = HashSet::new();
     let hist_path = setup_dir.join(hist_rel);
     if let Ok(hraw) = fs::read_to_string(&hist_path) {
-        if let Some(ref rx) = hist_row_rx {
+        if let Some(rx) = hist_row_rx {
             for line in hraw.lines() {
                 if let Some(cap) = rx.captures(line.trim()) {
                     hist_defined.insert(cap[1].to_owned());
@@ -220,7 +238,8 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
 
         // Check placeholders outside code fences
         let mut placeholder_hits: Vec<String> = Vec::new();
-        if let Some(ref rx) = placeholder_rx {
+        {
+            let rx = &rxs.placeholder;
             let mut in_fence = false;
             for (li, raw_line) in text.lines().enumerate() {
                 if raw_line.trim_start().starts_with("```") {
@@ -247,7 +266,8 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
 
         // Validate relative markdown links outside code fences
         let mut missing_links: Vec<String> = Vec::new();
-        if let Some(ref rx) = md_link_rx {
+        {
+            let rx = &rxs.md_link;
             let doc_parent = p.parent().unwrap_or(root_dir);
             let mut in_fence = false;
             for raw_line in text.lines() {
@@ -309,19 +329,17 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                 .as_ref()
                 .is_none_or(|c| c.require_verification_dates);
             if check_date {
-                if let Some(ref rx) = date_rx {
-                    let has_date = rx.is_match(&text);
-                    checks.push(DocCheckItem {
-                        file: rel.clone(),
-                        check: "last_verified_date".to_owned(),
-                        ok: has_date,
-                        detail: if has_date {
-                            "has 最后验证 YYYY-MM-DD".to_owned()
-                        } else {
-                            "missing 最后验证 YYYY-MM-DD stamp".to_owned()
-                        },
-                    });
-                }
+                let has_date = rxs.date.is_match(&text);
+                checks.push(DocCheckItem {
+                    file: rel.clone(),
+                    check: "last_verified_date".to_owned(),
+                    ok: has_date,
+                    detail: if has_date {
+                        "has 最后验证 YYYY-MM-DD".to_owned()
+                    } else {
+                        "missing 最后验证 YYYY-MM-DD stamp".to_owned()
+                    },
+                });
             }
             if rel_unix.starts_with("docs/") && rel_unix != hist_rel {
                 let (prose_r, struct_r, max_prose) = check_prose_density(&text);
@@ -339,22 +357,20 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                 });
             }
             if !hist_defined.is_empty() {
-                if let Some(ref rx) = hist_ref_rx {
-                    let mut missing_h: Vec<String> = Vec::new();
-                    for cap in rx.captures_iter(&text) {
-                        let hid = &cap[1];
-                        if !hist_defined.contains(hid) && !missing_h.iter().any(|x| x == hid) {
-                            missing_h.push(hid.to_owned());
-                        }
+                let mut missing_h: Vec<String> = Vec::new();
+                for cap in rxs.hist_ref.captures_iter(&text) {
+                    let hid = &cap[1];
+                    if !hist_defined.contains(hid) && !missing_h.iter().any(|x| x == hid) {
+                        missing_h.push(hid.to_owned());
                     }
-                    if !missing_h.is_empty() {
-                        checks.push(DocCheckItem {
-                            file: rel.clone(),
-                            check: "history_anchors".to_owned(),
-                            ok: false,
-                            detail: format!("unknown §H anchor(s): {}", missing_h.join(", ")),
-                        });
-                    }
+                }
+                if !missing_h.is_empty() {
+                    checks.push(DocCheckItem {
+                        file: rel.clone(),
+                        check: "history_anchors".to_owned(),
+                        ok: false,
+                        detail: format!("unknown §H anchor(s): {}", missing_h.join(", ")),
+                    });
                 }
             }
         }

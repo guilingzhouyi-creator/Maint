@@ -5,11 +5,11 @@ use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
+use maint_core::sha256_hex_bytes;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -101,9 +101,7 @@ fn is_safe_plan_id(id: &str) -> bool {
 
 fn compute_steps_sha256(steps: &[PlanStep]) -> Result<String> {
     let raw = serde_json::to_vec(steps)?;
-    let mut hasher = Sha256::new();
-    hasher.update(raw);
-    Ok(hex::encode(hasher.finalize()))
+    Ok(sha256_hex_bytes(&raw))
 }
 
 fn quarantine_root(out_dir: &Path, plan_id: &str) -> PathBuf {

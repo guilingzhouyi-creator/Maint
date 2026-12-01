@@ -1,17 +1,15 @@
-use crate::ops_verify::TempSandbox;
 use chrono::Utc;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::{format_utc_iso, TempSandboxDir};
+use maint_win32::hidden_command;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -144,24 +142,22 @@ fn measure_cmd_median_ms(
         }
         let start = Instant::now();
         let status_code = if let Some(sin_txt) = stdin_payload {
-            let mut child = Command::new(exe)
+            let mut child = hidden_command(exe)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()?;
             if let Some(mut sin) = child.stdin.take() {
                 let _ = sin.write_all(sin_txt.as_bytes());
             }
             child.wait()?.code().unwrap_or(-1)
         } else {
-            Command::new(exe)
+            hidden_command(exe)
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
                 .status()?
                 .code()
                 .unwrap_or(-1)
@@ -340,12 +336,11 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     // 2. Microbenchmarks (optional when Cargo.toml exists beside baseline.json)
     if !opts.skip_micro {
         if let Some(cargo_toml) = resolve_cargo_toml_near(&baseline_path) {
-            let out = Command::new("cargo")
+            let out = hidden_command("cargo")
                 .args(["bench", "--manifest-path"])
                 .arg(&cargo_toml)
                 .arg("--workspace")
                 .env("MAINT_BENCH_JSON", "1")
-                .creation_flags(CREATE_NO_WINDOW)
                 .output()?;
             if !out.status.success() {
                 anyhow::bail!(
@@ -406,7 +401,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     }
 
     // 3. Isolated Sandbox CLI SLA suite
-    let td = TempSandbox::create("maint_bench_sbx")?;
+    let td = TempSandboxDir::create("maint_bench_sbx")?;
     let sbx = td.path();
     let sbx_home = sbx.join("home");
     let sbx_out = sbx.join("out");
@@ -424,7 +419,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     let sbx_mc_s = sbx_mc_out.display().to_string();
     let plan_s = plan_out.display().to_string();
 
-    let init_st = Command::new(&exe)
+    let init_st = hidden_command(&exe)
         .args([
             "--home",
             &sbx_home_s,
@@ -436,7 +431,6 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .status()?;
     if !init_st.success() {
         anyhow::bail!("sandbox init --discover failed");
@@ -445,9 +439,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     let mut trend_buf = String::with_capacity(3072 * 250);
     let t0 = Utc::now() - chrono::Duration::hours(256);
     for i in 0..3072i64 {
-        let ts = (t0 + chrono::Duration::minutes(i * 5))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
+        let ts = format_utc_iso(t0 + chrono::Duration::minutes(i * 5));
         let row = format!(
             "{{\"ts\":\"{ts}\",\"reason\":\"scheduled\",\"usedGb\":15.4,\"freeGb\":16.0,\"commitPct\":38.2,\"standbyGb\":15.2,\"freeZeroGb\":1.1,\"compMb\":180,\"pagesInSec\":12.5,\"copyActive\":true,\"copyOpsSec\":48.0,\"copyHitPct\":98.4,\"copyHitDeltaPct\":98.4,\"copyBootPct\":97.5,\"softHitPct\":99.1,\"regime\":\"HEALTHY_WARM\",\"top3\":[\"Code#1:820M\"]}}\n"
         );
@@ -776,7 +768,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     }
 
     if opts.record {
-        base.updated_at_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        base.updated_at_utc = maint_core::now_iso_utc();
         let mut pretty = serde_json::to_string_pretty(&base)?;
         pretty.push('\n');
         write_atomic_utf8(&baseline_path, &pretty)?;
@@ -786,7 +778,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     let rep = BenchGateReport {
         ok: acc.fail_count == 0 || opts.record,
         schema: 1,
-        generated_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        generated_utc: maint_core::now_iso_utc(),
         mode: mode_str.to_owned(),
         fail_count: acc.fail_count,
         warn_count: acc.warn_count,

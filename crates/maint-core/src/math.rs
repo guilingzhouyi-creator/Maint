@@ -1,3 +1,19 @@
+use chrono::{DateTime, Utc};
+
+/// Format a UTC timestamp as compact ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[inline]
+#[must_use]
+pub fn format_utc_iso(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// Return current UTC timestamp formatted as compact ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[inline]
+#[must_use]
+pub fn now_iso_utc() -> String {
+    format_utc_iso(Utc::now())
+}
+
 /// Deterministic scalar rounding helper shared across all telemetry, chart, and ledger crates.
 #[inline]
 #[must_use]
@@ -48,5 +64,6 @@ mod tests {
         assert_eq!(round_n(12.3456, 2), 12.35);
         assert_eq!(round_n(f64::NAN, 2), 0.0);
         assert_eq!(percent_decode("c%3A/dev%20repo"), "c:/dev repo");
+        assert!(now_iso_utc().ends_with('Z'));
     }
 }

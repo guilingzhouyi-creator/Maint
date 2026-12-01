@@ -1,14 +1,12 @@
 use crate::charts::{round_n, val_f64, val_i64};
 use chrono::{Duration, Utc};
 use maint_core::config::expand_env_vars;
+use maint_core::sha256_hex_bytes;
+use maint_win32::run_command_capture_bounded;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RtkLeakItem {
@@ -59,45 +57,12 @@ pub struct RtkLeaksAudit {
 }
 
 pub(super) fn run_rtk_gain_json() -> Option<Value> {
-    let mut cmd = Command::new("rtk");
-    cmd.args(["gain", "-a", "-f", "json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let out_h = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut o) = out_h {
-            let _ = o.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    let mut ok = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                ok = st.success();
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            Err(_) => break,
-        }
-    }
-    let bytes = reader.join().unwrap_or_default();
+    let (ok, bytes) = run_command_capture_bounded(
+        "rtk",
+        &["gain", "-a", "-f", "json"],
+        None,
+        std::time::Duration::from_secs(5),
+    )?;
     if !ok {
         return None;
     }
@@ -308,7 +273,7 @@ pub(super) fn check_rtk_filter_trust(flt_path: &Path, trust_path: &Path) -> (boo
     let Ok(bytes) = std::fs::read(flt_path) else {
         return (false, cnt);
     };
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    let actual_sha = sha256_hex_bytes(&bytes);
     let flt_canon = std::fs::canonicalize(flt_path)
         .unwrap_or_else(|_| flt_path.to_path_buf())
         .to_string_lossy()
@@ -339,7 +304,7 @@ mod tests {
         assert!(std::fs::write(&trust, r#"{"version":1,"trusted":{}}"#).is_ok());
         assert_eq!(check_rtk_filter_trust(&flt, &trust), (false, 0));
 
-        let sha = hex::encode(Sha256::digest(b"schema_version = 1\n"));
+        let sha = sha256_hex_bytes(b"schema_version = 1\n");
         let canon = std::fs::canonicalize(&flt)
             .unwrap_or_else(|_| flt.clone())
             .to_string_lossy()

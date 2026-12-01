@@ -1,14 +1,12 @@
 use crate::charts::parse_utc_flex;
 use maint_core::error::Result;
-use maint_win32::os_env::decode_win_cli_bytes;
+use maint_core::sha256_hex_bytes;
+use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DDL_SQL: &str = r#"
 PRAGMA journal_mode=WAL;
@@ -128,55 +126,20 @@ pub fn now_unix_secs() -> f64 {
 /// Spawn `magpie.com usage --csv` cleanly with bounded timeout and UTF-8 capture.
 #[must_use]
 pub fn pull_magpie_usage_csv(magpie_bin: &str, window: &str, timeout_sec: f64) -> String {
-    let mut cmd = Command::new(magpie_bin);
-    cmd.args(["usage", "--csv"]);
+    let mut args = vec!["usage", "--csv"];
     if window == "recent2d" {
-        cmd.args(["--days", "2"]);
+        args.extend(["--days", "2"]);
     } else {
-        cmd.arg(window);
+        args.push(window);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let Ok(mut child) = cmd.spawn() else {
+    let Some((exited_ok, bytes)) = run_command_capture_bounded(
+        magpie_bin,
+        &args,
+        None,
+        Duration::from_secs_f64(timeout_sec.max(1.0)),
+    ) else {
         return String::new();
     };
-    let stdout_handle = child.stdout.take();
-    let reader_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout_handle {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.max(1.0));
-    let mut exited_ok = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                exited_ok = st.success();
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => break,
-        }
-    }
-    let bytes = reader_thread.join().unwrap_or_default();
     if !exited_ok {
         return String::new();
     }
@@ -419,7 +382,7 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
             let key_raw = format!(
                 "{src}|{t_raw}|{agent}|{model}|{session}|{in_tok}|{out_tok}|{cw_tok}|{cr_tok}|{reas_tok}|{dur_ms}|{status}"
             );
-            let call_key = hex::encode(Sha256::digest(key_raw.as_bytes()));
+            let call_key = sha256_hex_bytes(key_raw.as_bytes());
 
             stmt.execute(params![
                 call_key, t_raw, epoch, day, month, src, agent, model, provider, session, in_tok,

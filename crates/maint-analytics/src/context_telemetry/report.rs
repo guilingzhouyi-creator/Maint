@@ -161,8 +161,7 @@ pub fn invoke_context_audit(
     }
     .to_owned();
 
-    let gen_at = val_str(&rep, "generatedAt")
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    let gen_at = val_str(&rep, "generatedAt").unwrap_or_else(maint_core::now_iso_utc);
     let top_skills_30d: Vec<Value> = rep["skillUsage"]
         .as_array()
         .map(|a| a.iter().take(8).cloned().collect())

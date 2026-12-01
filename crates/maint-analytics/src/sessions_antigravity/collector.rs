@@ -427,190 +427,29 @@ pub fn collect_antigravity_family(
             .map(|t| PathBuf::from(&t.0))
             .or_else(|| sc.b_stat.tr_full.as_ref().map(|t| PathBuf::from(&t.0)));
         if let (true, Some(tr_path)) = (need_extract, src_tr) {
-            let mut user_msgs = Vec::new();
-            let mut assistant_msgs = Vec::new();
-            let mut errors = Vec::new();
-            let mut tool_paths: Vec<String> = Vec::new();
-            let mut tool_cmds: Vec<String> = Vec::new();
-            let mut raw_turns: Vec<RawTurn> = Vec::new();
-            let mut models_cnt: HashMap<String, usize> = HashMap::new();
-            let mut req_cnt = 0i64;
-            let (mut tr_in, mut tr_out, mut tr_cache) = (0i64, 0i64, 0i64);
-            let mut lines_cnt = 0usize;
-
-            if let Ok(f) = File::open(&tr_path) {
-                for line_res in BufReader::new(f).lines() {
-                    let Ok(ln) = line_res else { continue };
-                    let t_ln = ln.trim();
-                    if t_ln.is_empty() {
-                        continue;
-                    }
-                    lines_cnt += 1;
-                    let Ok(rec) = serde_json::from_str::<Value>(t_ln) else {
-                        continue;
-                    };
-                    let rt = val_str(&rec, "type").unwrap_or_default();
-                    let c = val_str(&rec, "content").unwrap_or_default();
-                    let ts_r = val_str(&rec, "created_at").unwrap_or_default();
-                    let is_err = val_str(&rec, "status")
-                        .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
-                        || rec.get("error_details").is_some_and(|v| match v {
-                            Value::Null => false,
-                            Value::String(s) => !s.is_empty(),
-                            Value::Array(a) => !a.is_empty(),
-                            Value::Object(o) => !o.is_empty(),
-                            _ => true,
-                        });
-                    if rt == "USER_INPUT" {
-                        let cl = strip_boilerplate(&c);
-                        if !cl.is_empty() {
-                            user_msgs.push(redact_secret_text(&cl, 450, true));
-                            raw_turns.push(RawTurn {
-                                role: "user".to_owned(),
-                                ts: ts_r,
-                                text: cl,
-                                ..Default::default()
-                            });
-                        }
-                    } else if rt == "PLANNER_RESPONSE" {
-                        req_cnt += 1;
-                        let mod_r = val_str(&rec, "model").unwrap_or_default();
-                        if !mod_r.is_empty() {
-                            *models_cnt.entry(mod_r.clone()).or_insert(0) += 1;
-                        }
-                        tr_in += rec.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        tr_out += rec
-                            .get("output_tokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        tr_cache += rec
-                            .get("cache_read_tokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let cl = strip_boilerplate(&c);
-                        let mut t_sums = Vec::new();
-                        if let Some(tcs) = rec.get("tool_calls").and_then(Value::as_array) {
-                            for tc in tcs {
-                                if tc.is_object() {
-                                    let tc_name = val_str(tc, "name").unwrap_or_default();
-                                    let tc_args = tc.get("args");
-                                    extract_tool_call_artifacts(
-                                        &tc_name,
-                                        tc_args,
-                                        &mut tool_paths,
-                                        &mut tool_cmds,
-                                    );
-                                    t_sums.push(summarize_tool_call(&tc_name, tc_args, "", ""));
-                                }
-                            }
-                        }
-                        if !cl.is_empty() {
-                            assistant_msgs.push(cl.clone());
-                        }
-                        if !cl.is_empty() || !t_sums.is_empty() {
-                            raw_turns.push(RawTurn {
-                                role: "agent".to_owned(),
-                                ts: ts_r,
-                                model: mod_r,
-                                text: cl,
-                                tools: t_sums,
-                                has_error: is_err,
-                            });
-                        }
-                    } else if is_err {
-                        errors.push(strip_media_bloat(&c));
-                        if let Some(last) = raw_turns.last_mut() {
-                            last.has_error = true;
-                        }
-                    }
-                }
-            }
-
-            let mut texts_for_ws = user_msgs.clone();
-            let a_tail = assistant_msgs.len().saturating_sub(6);
-            texts_for_ws.extend(assistant_msgs[a_tail..].iter().cloned());
-            texts_for_ws.extend(sc.db_m.cmds.iter().cloned());
-            texts_for_ws.extend(tool_cmds.iter().cloned());
-            let mut explicit_ws = sm.workspaces.clone();
-            explicit_ws.extend(tool_paths.iter().take(24).cloned());
-            let (ws_can, mut raw_p) =
-                infer_workspace_from_texts_with(&texts_for_ws, &explicit_ws, ctx.workspace_norm);
-            raw_p.extend(tool_paths);
-            let mut merged_cmds = sc.db_m.cmds.clone();
-            for tc in tool_cmds {
-                if !merged_cmds.contains(&tc) {
-                    merged_cmds.push(tc);
-                }
-            }
-            let art = extract_engineering_artifacts(&ExtractArtifactsInput {
-                aliases: &ctx.workspace_norm.aliases,
-                user_msgs: &user_msgs,
-                assistant_msgs: &assistant_msgs,
-                commands: &merged_cmds,
-                raw_paths: &raw_p,
-                workspace: &ws_can,
-                title: &sm.title,
-                errors: &errors,
+            if let Some(d_out) = distill_antigravity_transcript(TranscriptDistillInput {
+                agent_name: ctx.agent_name,
+                uid: &sc.uid,
+                is_sub,
+                eff_ts,
+                tr_path: &tr_path,
+                distill_gz: &distill_gz,
+                db_m: &sc.db_m,
+                sm_title: &sm.title,
+                sm_parent_id: &sm.parent_id,
+                sm_workspaces: &sm.workspaces,
+                sm_step_count: sm.step_count,
+                eff_in_tok,
+                eff_out_tok,
+                eff_cache_tok,
+                eff_reqs,
                 noise_keywords: ctx.noise_keywords,
-            });
-            let title_eff = {
-                let t = redact_secret_text(&sm.title, 160, true);
-                if !t.is_empty() {
-                    t
-                } else if let Some(u0) = user_msgs.first() {
-                    redact_secret_text(u0, 110, true)
-                } else {
-                    sc.uid.chars().take(12).collect()
-                }
-            };
-            let mut m_list: Vec<(String, usize)> = models_cnt.into_iter().collect();
-            m_list.sort_by_key(|a| std::cmp::Reverse(a.1));
-            let models: Vec<String> = m_list.into_iter().take(4).map(|(k, _)| k).collect();
-
-            let digest = DistilledDigest {
-                schema: DISTILL_SCHEMA_VERSION,
-                agent: ctx.agent_name.to_owned(),
-                id: sc.uid.clone(),
-                title: title_eff,
-                role: if is_sub { "subagent" } else { "root" }.to_owned(),
-                parent_id: sm.parent_id.clone(),
-                workspace: ws_can.clone(),
-                last_modified_ts: eff_ts,
-                step_count: if sc.db_m.steps > 0 {
-                    sc.db_m.steps
-                } else {
-                    sm.step_count
-                },
-                transcript_lines: lines_cnt,
-                requests: if eff_reqs > 0 { eff_reqs } else { req_cnt },
-                models,
-                tokens: DistilledTokens {
-                    in_tok: if eff_in_tok > 0 { eff_in_tok } else { tr_in },
-                    out_tok: if eff_out_tok > 0 { eff_out_tok } else { tr_out },
-                    cache: if eff_cache_tok > 0 {
-                        eff_cache_tok
-                    } else {
-                        tr_cache
-                    },
-                },
-                top_tools: sc.db_m.top_tools.clone(),
-                headings: art.headings,
-                file_paths: art.file_paths,
-                symbols: art.symbols,
-                commands: art.commands,
-                kind_hint: art.kind_hint.clone(),
-                signal_score: art.signal_score,
-                user_head: user_msgs.into_iter().take(4).collect(),
-                conclusions: art.conclusions,
-                dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
-                errors_count: art.errors_count,
-                errors_sample: art.errors_sample,
-            };
-            if write_distilled_gz(&digest, &distill_gz).is_ok() {
+                workspace_norm: ctx.workspace_norm,
+            }) {
                 has_distill = true;
-                signal_score = art.signal_score;
-                kind_hint = art.kind_hint.clone();
-                ws_canonical = ws_can.clone();
+                signal_score = d_out.signal_score;
+                kind_hint = d_out.kind_hint;
+                ws_canonical = d_out.ws_canonical;
                 ctx.db_cache.insert(
                     sig_key,
                     serde_json::json!({
@@ -772,6 +611,233 @@ pub fn collect_antigravity_family(
         candidates: cands,
     };
     (rows, stats)
+}
+
+struct TranscriptDistillInput<'a> {
+    agent_name: &'a str,
+    uid: &'a str,
+    is_sub: bool,
+    eff_ts: f64,
+    tr_path: &'a Path,
+    distill_gz: &'a Path,
+    db_m: &'a AgyDbMetrics,
+    sm_title: &'a str,
+    sm_parent_id: &'a str,
+    sm_workspaces: &'a [String],
+    sm_step_count: usize,
+    eff_in_tok: i64,
+    eff_out_tok: i64,
+    eff_cache_tok: i64,
+    eff_reqs: i64,
+    noise_keywords: &'a [String],
+    workspace_norm: &'a WorkspaceNormCfg,
+}
+
+struct TranscriptDistillResult {
+    signal_score: u32,
+    kind_hint: String,
+    ws_canonical: String,
+}
+
+fn distill_antigravity_transcript(
+    inp: TranscriptDistillInput<'_>,
+) -> Option<TranscriptDistillResult> {
+    let mut user_msgs = Vec::new();
+    let mut assistant_msgs = Vec::new();
+    let mut errors = Vec::new();
+    let mut tool_paths: Vec<String> = Vec::new();
+    let mut tool_cmds: Vec<String> = Vec::new();
+    let mut raw_turns: Vec<RawTurn> = Vec::new();
+    let mut models_cnt: HashMap<String, usize> = HashMap::new();
+    let mut req_cnt = 0i64;
+    let (mut tr_in, mut tr_out, mut tr_cache) = (0i64, 0i64, 0i64);
+    let mut lines_cnt = 0usize;
+
+    if let Ok(f) = File::open(inp.tr_path) {
+        for line_res in BufReader::new(f).lines() {
+            let Ok(ln) = line_res else { continue };
+            let t_ln = ln.trim();
+            if t_ln.is_empty() {
+                continue;
+            }
+            lines_cnt += 1;
+            let Ok(rec) = serde_json::from_str::<Value>(t_ln) else {
+                continue;
+            };
+            let rt = val_str(&rec, "type").unwrap_or_default();
+            let c = val_str(&rec, "content").unwrap_or_default();
+            let ts_r = val_str(&rec, "created_at").unwrap_or_default();
+            let is_err = val_str(&rec, "status").is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+                || rec.get("error_details").is_some_and(|v| match v {
+                    Value::Null => false,
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                    _ => true,
+                });
+            if rt == "USER_INPUT" {
+                let cl = strip_boilerplate(&c);
+                if !cl.is_empty() {
+                    user_msgs.push(redact_secret_text(&cl, 450, true));
+                    raw_turns.push(RawTurn {
+                        role: "user".to_owned(),
+                        ts: ts_r,
+                        text: cl,
+                        ..Default::default()
+                    });
+                }
+            } else if rt == "PLANNER_RESPONSE" {
+                req_cnt += 1;
+                let mod_r = val_str(&rec, "model").unwrap_or_default();
+                if !mod_r.is_empty() {
+                    *models_cnt.entry(mod_r.clone()).or_insert(0) += 1;
+                }
+                tr_in += rec.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                tr_out += rec
+                    .get("output_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                tr_cache += rec
+                    .get("cache_read_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let cl = strip_boilerplate(&c);
+                let mut t_sums = Vec::new();
+                if let Some(tcs) = rec.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if tc.is_object() {
+                            let tc_name = val_str(tc, "name").unwrap_or_default();
+                            let tc_args = tc.get("args");
+                            extract_tool_call_artifacts(
+                                &tc_name,
+                                tc_args,
+                                &mut tool_paths,
+                                &mut tool_cmds,
+                            );
+                            t_sums.push(summarize_tool_call(&tc_name, tc_args, "", ""));
+                        }
+                    }
+                }
+                if !cl.is_empty() {
+                    assistant_msgs.push(cl.clone());
+                }
+                if !cl.is_empty() || !t_sums.is_empty() {
+                    raw_turns.push(RawTurn {
+                        role: "agent".to_owned(),
+                        ts: ts_r,
+                        model: mod_r,
+                        text: cl,
+                        tools: t_sums,
+                        has_error: is_err,
+                    });
+                }
+            } else if is_err {
+                errors.push(strip_media_bloat(&c));
+                if let Some(last) = raw_turns.last_mut() {
+                    last.has_error = true;
+                }
+            }
+        }
+    }
+
+    let mut texts_for_ws = user_msgs.clone();
+    let a_tail = assistant_msgs.len().saturating_sub(6);
+    texts_for_ws.extend(assistant_msgs[a_tail..].iter().cloned());
+    texts_for_ws.extend(inp.db_m.cmds.iter().cloned());
+    texts_for_ws.extend(tool_cmds.iter().cloned());
+    let mut explicit_ws = inp.sm_workspaces.to_vec();
+    explicit_ws.extend(tool_paths.iter().take(24).cloned());
+    let (ws_can, mut raw_p) =
+        infer_workspace_from_texts_with(&texts_for_ws, &explicit_ws, inp.workspace_norm);
+    raw_p.extend(tool_paths);
+    let mut merged_cmds = inp.db_m.cmds.clone();
+    for tc in tool_cmds {
+        if !merged_cmds.contains(&tc) {
+            merged_cmds.push(tc);
+        }
+    }
+    let art = extract_engineering_artifacts(&ExtractArtifactsInput {
+        aliases: &inp.workspace_norm.aliases,
+        user_msgs: &user_msgs,
+        assistant_msgs: &assistant_msgs,
+        commands: &merged_cmds,
+        raw_paths: &raw_p,
+        workspace: &ws_can,
+        title: inp.sm_title,
+        errors: &errors,
+        noise_keywords: inp.noise_keywords,
+    });
+    let title_eff = {
+        let t = redact_secret_text(inp.sm_title, 160, true);
+        if !t.is_empty() {
+            t
+        } else if let Some(u0) = user_msgs.first() {
+            redact_secret_text(u0, 110, true)
+        } else {
+            inp.uid.chars().take(12).collect()
+        }
+    };
+    let mut m_list: Vec<(String, usize)> = models_cnt.into_iter().collect();
+    m_list.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let models: Vec<String> = m_list.into_iter().take(4).map(|(k, _)| k).collect();
+
+    let digest = DistilledDigest {
+        schema: DISTILL_SCHEMA_VERSION,
+        agent: inp.agent_name.to_owned(),
+        id: inp.uid.to_owned(),
+        title: title_eff,
+        role: if inp.is_sub { "subagent" } else { "root" }.to_owned(),
+        parent_id: inp.sm_parent_id.to_owned(),
+        workspace: ws_can.clone(),
+        last_modified_ts: inp.eff_ts,
+        step_count: if inp.db_m.steps > 0 {
+            inp.db_m.steps
+        } else {
+            inp.sm_step_count
+        },
+        transcript_lines: lines_cnt,
+        requests: if inp.eff_reqs > 0 {
+            inp.eff_reqs
+        } else {
+            req_cnt
+        },
+        models,
+        tokens: DistilledTokens {
+            in_tok: if inp.eff_in_tok > 0 {
+                inp.eff_in_tok
+            } else {
+                tr_in
+            },
+            out_tok: if inp.eff_out_tok > 0 {
+                inp.eff_out_tok
+            } else {
+                tr_out
+            },
+            cache: if inp.eff_cache_tok > 0 {
+                inp.eff_cache_tok
+            } else {
+                tr_cache
+            },
+        },
+        top_tools: inp.db_m.top_tools.clone(),
+        headings: art.headings,
+        file_paths: art.file_paths,
+        symbols: art.symbols,
+        commands: art.commands,
+        kind_hint: art.kind_hint.clone(),
+        signal_score: art.signal_score,
+        user_head: user_msgs.into_iter().take(4).collect(),
+        conclusions: art.conclusions,
+        dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
+        errors_count: art.errors_count,
+        errors_sample: art.errors_sample,
+    };
+    write_distilled_gz(&digest, inp.distill_gz).ok()?;
+    Some(TranscriptDistillResult {
+        signal_score: art.signal_score,
+        kind_hint: art.kind_hint,
+        ws_canonical: ws_can,
+    })
 }
 
 pub(super) fn strip_rtk_wrapper(cmd: &str) -> String {

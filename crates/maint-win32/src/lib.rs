@@ -5,6 +5,7 @@ pub mod network_win;
 pub mod nvml;
 pub mod os_env;
 pub mod pe_audit;
+pub mod refs_clone;
 pub mod reg_helpers;
 pub mod sync;
 pub mod sys_info;
@@ -20,8 +21,9 @@ pub use doh::{
 };
 pub use filesystem_ntfs::{
     get_dir_stats_fast, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
-    is_ntfs_or_wof_compressed, query_drive_free_gb, query_fixed_volumes, remove_tree_safe,
-    schedule_delete_on_reboot, DirStats, VolumeSpaceInfo,
+    is_ntfs_or_wof_compressed, is_refs_volume_path, query_drive_free_gb, query_fixed_volumes,
+    remove_tree_safe, schedule_delete_on_reboot, stat_file_physical, DirStats, PhysicalFileStat,
+    VolumeSpaceInfo,
 };
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
@@ -44,12 +46,15 @@ pub use network_win::{
 };
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
-    decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, run_command_bounded,
-    run_command_in_bounded, write_maint_event, Win32PrivilegePort,
+    decode_win_cli_bytes, enable_utf8_console, hidden_command, is_current_process_admin,
+    metadata_is_reparse_or_symlink, run_command_bounded, run_command_capture_bounded,
+    run_command_in_bounded, run_hidden_capture, set_dir_modified, to_wide_nul, write_maint_event,
+    Win32PrivilegePort, CREATE_NO_WINDOW_FLAG,
 };
 pub use pe_audit::{
     inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,
 };
+pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
     reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
 };

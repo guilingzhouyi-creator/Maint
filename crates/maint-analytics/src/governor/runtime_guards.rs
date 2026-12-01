@@ -13,11 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct GovernorOpts<'a> {
     pub main_dir: &'a Path,
@@ -237,7 +233,7 @@ pub(super) fn govern_inference_daemon(
         }
         let u_url = format!("{endpoint}/unload");
         let _ = winhttp_request("POST", &u_url, None, None, 2500);
-        state.last_inf_unload_utc = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        state.last_inf_unload_utc = Some(maint_core::now_iso_utc());
         return ("unloaded".to_owned(), vram_mb, 0.0);
     }
 
@@ -424,7 +420,7 @@ pub(super) fn run_temp_micro_hygiene(
         }
     }
     if !dry_run {
-        state.last_temp_hygiene_utc = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        state.last_temp_hygiene_utc = Some(maint_core::now_iso_utc());
     }
     round_n(freed_bytes as f64 / 1_048_576.0, 2)
 }
@@ -575,10 +571,11 @@ pub(super) fn govern_wsl_idle(
         state.wsl_idle_streak = 0;
         return "skipped".to_owned();
     };
-    let probe = Command::new("wsl.exe")
-        .args(["-d", &distro, "--", "sh", "-c", "cat /proc/loadavg && ps -eo comm= | grep -E 'cargo|rustc|node|python|vim|nvim|tmux' | wc -l"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let probe = maint_win32::os_env::run_hidden_capture(
+        "wsl.exe",
+        &["-d", &distro, "--", "sh", "-c", "cat /proc/loadavg && ps -eo comm= | grep -E 'cargo|rustc|node|python|vim|nvim|tmux' | wc -l"],
+        None,
+    );
     let busy = match probe {
         Ok(out) if out.status.success() => {
             let txt = decode_win_cli_bytes(&out.stdout);
@@ -614,10 +611,11 @@ pub(super) fn govern_wsl_idle(
         if dry_run {
             return format!("would_shutdown(streak={})", state.wsl_idle_streak);
         }
-        let _ = Command::new("wsl.exe")
-            .arg("--shutdown")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let _ = maint_win32::os_env::run_command_bounded(
+            "wsl.exe",
+            &["--shutdown"],
+            std::time::Duration::from_secs(10),
+        );
         state.last_wsl_shutdown_utc = Some(now_iso.to_owned());
         state.last_wsl_reason = Some("scheduled_idle".to_owned());
         state.wsl_idle_streak = 0;

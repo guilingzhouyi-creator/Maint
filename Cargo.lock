@@ -441,13 +441,11 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
- "hex",
  "maint-analytics",
  "maint-core",
  "maint-win32",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "winreg",
 ]
@@ -490,12 +488,10 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
- "hex",
  "maint-core",
  "maint-win32",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "winreg",
 ]

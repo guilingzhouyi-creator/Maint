@@ -2,13 +2,63 @@ use crate::sync::Win32LockPort;
 use maint_core::error::Result;
 use maint_core::logging::{write_maint_event_with, MaintEvent};
 use maint_core::pal::PrivilegePort;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+/// Encode any OS string as NUL-terminated UTF-16LE for Win32 `*W` APIs.
+#[must_use]
+pub fn to_wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Construct a `std::process::Command` pre-configured with `CREATE_NO_WINDOW` (`0x0800_0000`).
+#[must_use]
+pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    cmd
+}
+
+/// Run a non-windowed command and capture its decoded output with bounded waiting.
+pub fn run_hidden_capture(
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> std::io::Result<Output> {
+    let mut cmd = hidden_command(program);
+    cmd.args(args).stdin(Stdio::null());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.output()
+}
+
+/// Check whether file metadata indicates a Windows reparse point or symlink.
+#[must_use]
+pub fn metadata_is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
+}
+
+/// Update directory last-modified timestamp on Windows using backup semantics.
+pub fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    let dir_h = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    dir_h.set_modified(time)
+}
 
 fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
@@ -31,15 +81,52 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
+/// Run a non-windowed external command with optional stdin bytes and bounded wall-clock timeout,
+/// capturing stdout cleanly without deadlocks or orphaned child processes.
+#[must_use]
+pub fn run_command_capture_bounded(
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<(bool, Vec<u8>)> {
+    use std::io::{Read, Write};
+    let mut cmd = hidden_command(program);
+    cmd.args(args)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(bytes);
+        }
+    }
+    let out_h = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut o) = out_h {
+            let _ = o.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let ok = wait_child_bounded(&mut child, timeout);
+    let buf = reader.join().unwrap_or_default();
+    Some((ok, buf))
+}
+
 /// Spawn a non-windowed external command with bounded wall-clock timeout (kills runaway/stalled child processes).
 #[must_use]
 pub fn run_command_bounded(exe: &str, args: &[&str], timeout: Duration) -> Option<bool> {
-    let mut child = Command::new(exe)
+    let mut child = hidden_command(exe)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .ok()?;
     Some(wait_child_bounded(&mut child, timeout))
@@ -54,12 +141,11 @@ pub fn run_command_in_bounded(
     envs: &[(&str, &Path)],
     timeout: Duration,
 ) -> Option<bool> {
-    let mut cmd = Command::new(exe);
+    let mut cmd = hidden_command(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::null());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

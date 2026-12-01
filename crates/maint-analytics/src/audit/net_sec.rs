@@ -9,20 +9,16 @@ use maint_win32::memory_pdh::WinProcessInfo;
 use maint_win32::network_win::{
     query_active_adapters, query_service_state, query_tcp_table, WinServiceState,
 };
-use maint_win32::os_env::decode_win_cli_bytes;
+use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use maint_win32::sync::NamedMutex;
 use maint_win32::sys_info::query_defender_telemetry;
 use maint_win32::win_tasks::query_all_tasks;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read as _, Write as _};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
 
 pub(super) fn find_largest_wsl_vhdx(localapp: &str) -> Option<(PathBuf, f64, f64)> {
@@ -116,22 +112,12 @@ pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
 }
 
 pub(super) fn run_wsl_audit_script(distro: &str) -> Option<WslAuditSnapshot> {
-    let mut child = Command::new("wsl.exe")
-        .args(["-d", distro, "--", "sh", "-s"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(WSL_AUDIT_SH.as_bytes());
-    }
-    let mut raw_buf = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut raw_buf);
-    }
-    let _ = child.wait();
+    let (_, raw_buf) = run_command_capture_bounded(
+        "wsl.exe",
+        &["-d", distro, "--", "sh", "-s"],
+        Some(WSL_AUDIT_SH.as_bytes()),
+        std::time::Duration::from_secs(20),
+    )?;
     let out_s = decode_win_cli_bytes(&raw_buf);
     parse_wsl_audit_output(&out_s)
 }

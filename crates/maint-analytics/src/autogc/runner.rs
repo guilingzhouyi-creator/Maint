@@ -739,7 +739,7 @@ fn run_auto_gc_inner(
     }
 
     let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
-    let now_zone_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let now_zone_iso = maint_core::now_iso_utc();
     let cand_zones: Vec<ScanZone> = (0..candidates.len())
         .map(|idx| {
             if idx < dev_split_idx {
@@ -874,7 +874,7 @@ fn run_auto_gc_inner(
 
     let report = AutoGcReport {
         schema_version: "2.2".to_owned(),
-        generated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        generated_at: maint_core::now_iso_utc(),
         mode: mode_str.to_owned(),
         duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
         watermark: watermark.clone(),

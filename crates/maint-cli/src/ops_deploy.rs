@@ -1,5 +1,5 @@
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
-use crate::ops_verify::{run_verify_prod, TempSandbox, VerifyProdOpts, VerifyProdReport};
+use crate::ops_verify::{run_verify_prod, VerifyProdOpts, VerifyProdReport};
 use crate::uac_worker::{
     execute_uac_plan_inner, launch_uac_batch, GitCommitSpec, SyncPair, UacDoneReport, UacPlan,
 };
@@ -8,16 +8,13 @@ use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::sync::write_atomic_utf8;
+use maint_core::{find_repo_root_near, sha256_hex_file, TempSandboxDir};
+use maint_win32::hidden_command;
 use maint_win32::memory_pdh::snapshot_processes;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct DeployOpts {
@@ -51,34 +48,14 @@ pub(crate) struct DeployReport {
     pub verify: Option<VerifyProdReport>,
 }
 
-pub(crate) fn sha256_hex(path: &Path) -> anyhow::Result<(String, u64)> {
-    let bytes = fs::read(path)?;
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    Ok((hex::encode(h.finalize()), bytes.len() as u64))
-}
-
-pub(crate) fn find_repo_root_near(src_bin: &Path) -> Option<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("Cargo.toml").is_file() && cwd.join("crates").is_dir() {
-            return Some(cwd);
-        }
-    }
-    src_bin
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .map(Path::to_path_buf)
-}
-
 pub(crate) fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
     let Some(root) = repo_root else {
         return "standalone".to_owned();
     };
-    Command::new("git.exe")
+    hidden_command("git.exe")
         .args(["-C"])
         .arg(root)
         .args(["rev-parse", "--short", "HEAD"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -116,10 +93,7 @@ pub(crate) fn probe_binary_version(exe: &Path) -> anyhow::Result<maint_core::Sem
 }
 
 fn probe_cli_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
-    let out = Command::new(exe)
-        .arg("--version")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let out = hidden_command(exe).arg("--version").output()?;
     if !out.status.success() {
         anyhow::bail!(
             "{} --version failed with code {:?}",
@@ -159,7 +133,7 @@ pub(crate) fn build_manifest_value(
             "minor": version.minor,
             "patch": version.patch,
         },
-        "builtAt": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "builtAt": maint_core::now_iso_utc(),
         "gitCommit": resolve_git_short_rev(repo_root),
         "toolchain": detect_target_toolchain(),
         "zeroTest": true,
@@ -225,10 +199,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             );
         }
     }
-    let help_out = Command::new(&src_maint)
-        .arg("--help")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let help_out = hidden_command(&src_maint).arg("--help").output()?;
     let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
     if help_txt.contains("self-test") || help_txt.contains("selftest") {
         anyhow::bail!("refusing release maint.exe exposing self-test route");
@@ -256,7 +227,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    let stage_td = TempSandbox::create("maint_prod_stage")?;
+    let stage_td = TempSandboxDir::create("maint_prod_stage")?;
     let stage_dir = stage_td.path();
     let stage_bin = stage_dir.join("bin");
     let stage_cfg = stage_dir.join("config");
@@ -272,7 +243,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         let src_b = source_bin_dir.join(b);
         let dst_stage = stage_bin.join(b);
         fs::copy(&src_b, &dst_stage)?;
-        let (sha, sz) = sha256_hex(&dst_stage)?;
+        let (sha, sz) = sha256_hex_file(&dst_stage)?;
         manifest_files.insert(
             b.to_owned(),
             serde_json::json!({ "sha256": sha, "bytes": sz }),
@@ -528,11 +499,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     let deployed_maint = opts.target_home.join(r"bin\maint.exe");
-    let _ = Command::new(&deployed_maint)
+    let _ = hidden_command(&deployed_maint)
         .args(["--home"])
         .arg(&opts.target_home)
         .args(["schema", "audit"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     let pol_after = Policy::load_from_main_dir(&opts.target_home).unwrap_or_default();

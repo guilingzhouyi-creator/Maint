@@ -14,7 +14,6 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
@@ -251,23 +250,19 @@ pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
     if !is_current_process_admin() {
         return (false, false);
     }
-    let ok = {
-        use std::os::windows::process::CommandExt;
-        Command::new("netsh.exe")
-            .args([
-                "interface",
-                "portproxy",
-                "set",
-                "v4tov4",
-                &format!("listenport={wsl_port}"),
-                "listenaddress=0.0.0.0",
-                &format!("connectport={upstream_port}"),
-                "connectaddress=127.0.0.1",
-            ])
-            .creation_flags(0x0800_0000)
-            .status()
-            .is_ok_and(|s| s.success())
-    };
+    let ok = crate::os_env::hidden_command("netsh.exe")
+        .args([
+            "interface",
+            "portproxy",
+            "set",
+            "v4tov4",
+            &format!("listenport={wsl_port}"),
+            "listenaddress=0.0.0.0",
+            &format!("connectport={upstream_port}"),
+            "connectaddress=127.0.0.1",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
     if ok {
         let _ = set_firewall_rule_remote_addresses(
             &format!("CCSwitch WSL proxy {wsl_port}"),

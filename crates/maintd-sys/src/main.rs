@@ -1,34 +1,41 @@
 #![windows_subsystem = "windows"]
 
-use chrono::Utc;
+mod supervisor;
+
 use clap::Parser;
 use maint_core::config::{expand_env_vars, or_pos_u32, or_pos_u64, Policy, PortsConfig};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
-use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
+use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
+use maint_core::now_iso_utc;
+#[cfg(test)]
+use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::doh::{apply_proxy_hardening, ensure_doh_tick};
-use maint_win32::network_win::{
-    is_clash_gui_proc, query_service_state, start_service_by_name, tcp_connect_probe,
-    test_socks5_upstream, IpInterfaceWatcher, WinServiceState,
-};
+use maint_win32::network_win::{is_clash_gui_proc, tcp_connect_probe, test_socks5_upstream};
+#[cfg(feature = "testing")]
+use maint_win32::network_win::{query_service_state, WinServiceState};
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{enable_ctrl_c_handler, install_shutdown_event, stop_requested};
 use maint_win32::{snapshot_process_names, terminate_process_pid};
 #[cfg(feature = "testing")]
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::process::CommandExt;
+use std::fs;
+#[cfg(feature = "testing")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
-use winreg::RegKey;
+#[cfg(feature = "testing")]
+use supervisor::resolve_bridge_exe;
+use supervisor::{
+    append_svc_log, detect_huorong_active, ensure_windivert_running, forward_engine_errors,
+    is_configured_bridge, is_configured_upstream, is_proxybridge_proc, non_empty_or,
+    optimize_tcp_stack_once, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
+    stop_all_bridges, verify_bridge_integrity,
+};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SUPERVISOR_MUTEX: &str = r"Global\AntigravityProxyPairSupervisor";
 const DOH_WAKE_EVENT: &str = r"Global\MaintSysDohWake";
 const SYS_STOP_EVENT: &str = r"Global\MaintSysStop";
@@ -73,64 +80,6 @@ struct SelfTestResult {
     supervisor_mutex_held: bool,
 }
 
-fn append_svc_log(log_path: &Path, level: &str, msg: &str) {
-    let _ = rotate_log_file(log_path, 2 * 1024 * 1024, 6, true);
-    if let Some(p) = log_path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(
-            f,
-            "{}Z [{level:<5}] [maintd-sys] [{}] {msg}",
-            Utc::now().format("%Y-%m-%d %H:%M:%S"),
-            std::process::id()
-        );
-    }
-}
-
-fn sha256_file_hex(path: &Path) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
-    loop {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Some(hex::encode(hasher.finalize()))
-}
-
-fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
-    let t = raw.trim();
-    if t.is_empty() {
-        fallback
-    } else {
-        t
-    }
-}
-
-fn is_configured_upstream(name_lower: &str, cfg_names: &[String]) -> bool {
-    if cfg_names.is_empty() {
-        is_clash_gui_proc(name_lower)
-    } else {
-        cfg_names
-            .iter()
-            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
-    }
-}
-
-fn is_configured_bridge(name_lower: &str, cfg_names: &[String]) -> bool {
-    if cfg_names.is_empty() {
-        is_proxybridge_proc(name_lower)
-    } else {
-        cfg_names
-            .iter()
-            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
-    }
-}
-
 fn resolve_proxy_root(cli_root: Option<PathBuf>, policy: &Policy) -> PathBuf {
     cli_root.unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)))
 }
@@ -157,7 +106,7 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         "version": env!("CARGO_PKG_VERSION"),
         "il": "High",
         "pid": std::process::id(),
-        "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "ts": now_iso_utc(),
         "uptimeSec": snap.uptime_sec,
         "status": snap.status,
         "bridgeEnabled": snap.bridge_enabled,
@@ -180,207 +129,6 @@ fn verify_admin_or_exit(self_test: bool) -> bool {
 #[cfg(not(feature = "testing"))]
 fn verify_admin_or_exit() -> bool {
     is_current_process_admin()
-}
-
-fn resolve_bridge_exe(root: &Path, setup_dir: &Path) -> Option<PathBuf> {
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
-    [
-        PathBuf::from(pf).join(r"ProxyBridge\ProxyBridge_CLI.exe"),
-        setup_dir.join("ProxyBridge_CLI.exe"),
-        root.join("ProxyBridge_CLI.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-}
-
-fn resolve_bridge_profile(setup_dir: &Path) -> Option<PathBuf> {
-    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let candidates = [
-        (!localapp.is_empty())
-            .then(|| PathBuf::from(&localapp).join(r"ProxyBridge\antigravity.pbprofile")),
-        Some(setup_dir.join("antigravity.pbprofile")),
-    ];
-    candidates.into_iter().flatten().find(|p| p.is_file())
-}
-
-fn verify_bridge_integrity(root: &Path, setup_dir: &Path, log_path: &Path) -> Option<PathBuf> {
-    let exe_cand = resolve_bridge_exe(root, setup_dir)?;
-    let hash_file = setup_dir.join(r"archive\proxybridge-cli.sha256");
-    if let Some(actual) = sha256_file_hex(&exe_cand) {
-        if hash_file.is_file() {
-            if let Ok(expected) = fs::read_to_string(&hash_file) {
-                let exp_clean = expected.trim().to_ascii_lowercase();
-                if !exp_clean.is_empty() && exp_clean != actual {
-                    append_svc_log(
-                        log_path,
-                        "ERROR",
-                        &format!(
-                            "ProxyBridge_CLI.exe SHA-256 mismatch! expected={exp_clean} actual={actual}"
-                        ),
-                    );
-                    return None;
-                }
-            }
-        } else {
-            let _ = write_atomic_utf8(&hash_file, &format!("{actual}\n"));
-        }
-    }
-    Some(exe_cand)
-}
-
-fn optimize_tcp_stack_once(log_path: &Path) {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(tcp) = hklm.open_subkey_with_flags(
-        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
-        KEY_READ | KEY_WRITE,
-    ) else {
-        return;
-    };
-    let fin_cur = tcp.get_value::<u32, _>("TcpFinWait2Delay").ok();
-    let tw_cur = tcp.get_value::<u32, _>("TcpTimedWaitDelay").ok();
-    let mup_cur = tcp.get_value::<u32, _>("MaxUserPort").ok();
-    if fin_cur != Some(30) || tw_cur != Some(30) || mup_cur != Some(65534) {
-        let _ = tcp.set_value("TcpFinWait2Delay", &30u32);
-        let _ = tcp.set_value("TcpTimedWaitDelay", &30u32);
-        let _ = tcp.set_value("MaxUserPort", &65534u32);
-        append_svc_log(
-            log_path,
-            "INFO",
-            "Optimized TCP stack (TcpFinWait2Delay=30s, TcpTimedWaitDelay=30s, MaxUserPort=65534)",
-        );
-    }
-}
-
-fn ensure_windivert_running(exe_path: &Path, log_path: &Path) {
-    match query_service_state("WinDivert") {
-        WinServiceState::Running | WinServiceState::StartPending => {}
-        WinServiceState::Missing => {
-            let sys_same = exe_path
-                .parent()
-                .is_some_and(|p| p.join("WinDivert64.sys").is_file());
-            if !sys_same {
-                append_svc_log(
-                    log_path,
-                    "WARN",
-                    "WinDivert driver service and WinDivert64.sys both missing",
-                );
-            }
-        }
-        other => {
-            append_svc_log(
-                log_path,
-                "WARN",
-                &format!(
-                    "WinDivert state={}; attempting StartService",
-                    other.as_str()
-                ),
-            );
-            if let Err(e) = start_service_by_name("WinDivert") {
-                append_svc_log(
-                    log_path,
-                    "ERROR",
-                    &format!("WinDivert StartService failed: {e}"),
-                );
-            } else {
-                std::thread::sleep(Duration::from_millis(800));
-            }
-        }
-    }
-}
-
-fn spawn_proxybridge(
-    exe_path: &Path,
-    profile_path: &Path,
-    work_dir: &Path,
-    bridge_log: &Path,
-    bridge_err: &Path,
-) -> Option<Child> {
-    let _ = rotate_log_file(bridge_log, 8 * 1024 * 1024, 10, true);
-    let _ = rotate_log_file(bridge_err, 1024 * 1024, 4, true);
-    let stdout_f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(bridge_log)
-        .ok()?;
-    let stderr_f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(bridge_err)
-        .ok()?;
-    let profile_str = profile_path.to_string_lossy().into_owned();
-
-    let mut cmd = Command::new(exe_path);
-    cmd.current_dir(work_dir)
-        .args(["--profile", &profile_str, "--verbose", "1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_f))
-        .stderr(Stdio::from(stderr_f))
-        .creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().ok()
-}
-
-fn stop_all_bridges(child: &mut Option<Child>, extra_pids: &[u32]) {
-    if let Some(ref mut ch) = child {
-        let _ = ch.kill();
-        let _ = ch.wait();
-    }
-    *child = None;
-    for &pid in extra_pids {
-        let _ = terminate_process_pid(pid);
-    }
-}
-
-fn forward_engine_errors(bridge_err: &Path, offset: &mut u64, svc_log: &Path) {
-    let Ok(meta) = fs::metadata(bridge_err) else {
-        return;
-    };
-    let len = meta.len();
-    if len < *offset {
-        *offset = 0;
-    }
-    if len <= *offset {
-        return;
-    }
-    let Ok(mut f) = File::open(bridge_err) else {
-        return;
-    };
-    if f.seek(SeekFrom::Start(*offset)).is_err() {
-        return;
-    }
-    let take = ((len - *offset).min(4096)) as usize;
-    let mut buf = vec![0u8; take];
-    if let Ok(n) = f.read(&mut buf) {
-        *offset += n as u64;
-        let text = String::from_utf8_lossy(&buf[..n]);
-        for line in text.lines() {
-            let t = line.trim();
-            if !t.is_empty() {
-                append_svc_log(svc_log, "WARN", &format!("[ENGINE] {t}"));
-            }
-        }
-    }
-}
-
-fn detect_huorong_active() -> bool {
-    snapshot_process_names()
-        .iter()
-        .any(|p| p.name_lower.contains("hipsmain") || p.name_lower.contains("sysdiag"))
-}
-
-fn is_proxybridge_proc(name_lower: &str) -> bool {
-    matches!(name_lower, "proxybridge_cli" | "proxybridge_cli.exe")
-}
-
-fn spawn_doh_guard_thread(setup_dir: PathBuf, archive_dir: PathBuf, wake: Arc<NamedEvent>) {
-    std::thread::spawn(move || {
-        let watcher_hold = IpInterfaceWatcher::register(Arc::clone(&wake)).ok();
-        while !stop_requested() {
-            let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
-            // Event-driven wakeup OR 10-minute baseline fallback timer.
-            let _ = wake.wait(600_000);
-        }
-        drop(watcher_hold);
-    });
 }
 
 fn main() {
@@ -902,7 +650,7 @@ mod tests {
             let log = root.join("service.log");
             let _ = write_atomic_utf8(&exe, "good-binary-bytes");
             let _ = write_atomic_utf8(&arch.join("proxybridge-cli.sha256"), "deadbeef\n");
-            let actual = sha256_file_hex(&exe).unwrap_or_default();
+            let actual = sha256_hex_file(&exe).map(|(h, _)| h).unwrap_or_default();
             assert_ne!(actual, "deadbeef");
             assert!(log.to_string_lossy().contains("service.log"));
         }

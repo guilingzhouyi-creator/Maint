@@ -57,7 +57,7 @@ pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64
 
 pub(super) fn append_gc_log(log_path: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(f, "{}Z {line}", Utc::now().format("%Y-%m-%dT%H:%M:%S"));
+        let _ = writeln!(f, "{} {line}", maint_core::now_iso_utc());
     }
 }
 
@@ -68,37 +68,36 @@ pub(super) fn scan_r_drive_breakdown_skip(
     let Some(dev_root) = dev_root else {
         return BTreeMap::new();
     };
-    let folders = [
-        ".vscode",
-        "cargo-build",
-        "cargo-build-nightly",
-        "CODE",
-        "dev-memory",
-        "electron-cache",
-        "go",
-        "go-build",
-        "gradle",
-        "node-gyp",
-        "npm-cache",
-        "playwright",
-        "pnpm-store",
-        "sccache",
-        "uv-cache",
-    ];
-    let pairs: Vec<(String, f64)> = folders
-        .par_iter()
-        .filter(|name| !skip_folders.iter().any(|s| s.eq_ignore_ascii_case(name)))
-        .map(|name| {
-            let p = dev_root.join(name);
-            let gb = if p.is_dir() {
-                round_n(
-                    get_dir_stats_fast(&p, true).physical_bytes as f64 / 1_073_741_824.0,
-                    3,
-                )
-            } else {
-                0.0
-            };
-            ((*name).to_owned(), gb)
+    let Ok(rd) = fs::read_dir(dev_root) else {
+        return BTreeMap::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let ft = ent.file_type().ok()?;
+            if !ft.is_dir() || ft.is_symlink() {
+                return None;
+            }
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let low = name.to_ascii_lowercase();
+            if matches!(low.as_str(), "$recycle.bin" | "system volume information")
+                || skip_folders.iter().any(|s| s.eq_ignore_ascii_case(&name))
+            {
+                return None;
+            }
+            Some((name, ent.path()))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let pairs: Vec<(String, f64)> = dirs
+        .into_par_iter()
+        .filter_map(|(name, p)| {
+            let gb = round_n(
+                get_dir_stats_fast(&p, true).physical_bytes as f64 / 1_073_741_824.0,
+                3,
+            );
+            (gb >= 0.01).then_some((name, gb))
         })
         .collect();
     pairs.into_iter().collect()

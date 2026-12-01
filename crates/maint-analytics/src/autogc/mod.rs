@@ -87,20 +87,10 @@ mod tests {
             let _ = fs::create_dir_all(&new_s);
             let payload = vec![0u8; 4096];
             let _ = fs::write(old_s.join("dep.bin"), &payload);
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-                if let Ok(dir_h) = fs::OpenOptions::new()
-                    .access_mode(FILE_WRITE_ATTRIBUTES)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                    .open(&old_s)
-                {
-                    let _ = dir_h.set_modified(
-                        std::time::SystemTime::now() - std::time::Duration::from_secs(120),
-                    );
-                }
-            }
+            let _ = maint_win32::set_dir_modified(
+                &old_s,
+                std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+            );
             let _ = fs::write(new_s.join("dep.bin"), &payload);
             let (bytes, victims) = collect_redundant_incremental_sessions(dir.path(), 0.0, 1);
             assert!(bytes >= 4096);

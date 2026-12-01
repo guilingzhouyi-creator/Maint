@@ -713,4 +713,21 @@ impl Policy {
         }
         Ok(())
     }
+
+    /// Fail-closed whitelist guard (`tw93/Mole` invariant): refuse any mutation when
+    /// `protected_prefixes` is empty or resolves solely to blank entries.
+    pub fn require_mutation_safelist(&self) -> Result<()> {
+        let valid_count = self
+            .protected_prefixes
+            .iter()
+            .filter(|raw| !normalize_win_path(Path::new(&expand_env_vars(raw))).is_empty())
+            .count();
+        if valid_count == 0 {
+            return Err(MaintError::InvalidConfig(
+                "fail-closed guard refused mutation: policy.protected_prefixes is empty or unresolved"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }

@@ -1,6 +1,7 @@
 mod agent_ops;
 mod cli_args;
 mod cli_dispatch;
+mod dispatch_admin;
 mod mcp_server;
 mod ops_bench;
 mod ops_deploy;

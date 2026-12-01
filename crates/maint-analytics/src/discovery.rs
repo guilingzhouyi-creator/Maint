@@ -7,13 +7,9 @@ use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use maint_win32::memory_pdh::snapshot_processes;
 use maint_win32::nvml::query_nvidia_nvml;
-use maint_win32::os_env::decode_win_cli_bytes;
+use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
 use maint_win32::wmi_storage::query_video_controllers;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Parse UTF-16LE (default `wsl.exe --list --quiet`) or UTF-8 stdout into clean distro names.
 #[must_use]
@@ -44,11 +40,7 @@ pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
 /// Probe installed WSL distributions on this machine without hardcoding `"Ubuntu"`.
 #[must_use]
 pub fn discover_wsl_distros() -> Vec<String> {
-    let Ok(out) = Command::new("wsl.exe")
-        .args(["--list", "--quiet"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let Ok(out) = run_hidden_capture("wsl.exe", &["--list", "--quiet"], None) else {
         return Vec::new();
     };
     if !out.status.success() {

@@ -1,9 +1,9 @@
 use crate::error::{MaintError, Result};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Strip optional UTF-8 BOM (`U+FEFF`) cleanly from text loaded across Windows tools/PowerShell.
@@ -20,6 +20,76 @@ pub fn read_utf8_no_bom(path: &Path) -> Result<String> {
         source,
     })?;
     Ok(strip_utf8_bom(&raw).to_owned())
+}
+
+/// Compute lowercase hex SHA-256 digest of an in-memory byte slice.
+#[must_use]
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Stream-hash a file in 64 KiB chunks, returning `(lowercase_hex_sha256, byte_len)`.
+pub fn sha256_hex_file(path: &Path) -> Result<(String, u64)> {
+    let f = File::open(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|source| MaintError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Locate the workspace repository root (`Cargo.toml` + `crates/`) near `cwd` or an ancestor of `hint`.
+#[must_use]
+pub fn find_repo_root_near(hint: &Path) -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").is_file() && cwd.join("crates").is_dir() {
+            return Some(cwd);
+        }
+    }
+    hint.ancestors()
+        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Self-cleaning staging/sandbox directory using deterministic unique op-ID suffix.
+pub struct TempSandboxDir {
+    path: PathBuf,
+}
+
+impl TempSandboxDir {
+    pub fn create(prefix: &str) -> Result<Self> {
+        let p = std::env::temp_dir().join(format!("{prefix}_{}", crate::logging::new_op_id("tmp")));
+        std::fs::create_dir_all(&p).map_err(|source| MaintError::IoPath {
+            path: p.clone(),
+            source,
+        })?;
+        Ok(Self { path: p })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSandboxDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// Read and deserialize a JSON file while stripping an optional leading UTF-8 BOM.

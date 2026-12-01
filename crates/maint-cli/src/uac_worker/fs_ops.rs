@@ -7,7 +7,6 @@ use maint_win32::memory_pdh::{round_n, snapshot_process_names, terminate_process
 use maint_win32::win_tasks::{run_scheduled_task, stop_scheduled_task};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Validate scheduled task identifier to prevent command/path injection.
@@ -228,8 +227,7 @@ pub(super) fn ensure_start_resident_daemons(
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
+    maint_win32::metadata_is_reparse_or_symlink(meta)
 }
 
 fn fold_cur_dir_only(path: &Path) -> PathBuf {

@@ -1,11 +1,8 @@
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
+use maint_win32::hidden_command;
 use maint_win32::os_env::decode_win_cli_bytes;
 use serde::{Deserialize, Serialize};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -66,10 +63,9 @@ pub(super) fn execute_git_commit(
         return Ok(None);
     }
     if gc.add_all {
-        match Command::new("git.exe")
+        match hidden_command("git.exe")
             .args(["-C", &repo_str, "add", "-A"])
             .env("LC_ALL", "C")
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             Ok(o) if o.status.success() => {}
@@ -82,20 +78,18 @@ pub(super) fn execute_git_commit(
             Err(e) => return Err(format!("GitAdd {repo_str}: {e}")),
         }
     }
-    if let Ok(st) = Command::new("git.exe")
+    if let Ok(st) = hidden_command("git.exe")
         .args(["-C", &repo_str, "status", "--porcelain"])
         .env("LC_ALL", "C")
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
         if st.status.success() && decode_win_cli_bytes(&st.stdout).trim().is_empty() {
             return Ok(Some(format!("GitCommit:{repo_str}=clean")));
         }
     }
-    let out = Command::new("git.exe")
+    let out = hidden_command("git.exe")
         .args(["-C", &repo_str, "commit", "-m", &gc.message])
         .env("LC_ALL", "C")
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
     match out {
         Ok(o) if o.status.success() => Ok(Some(format!("GitCommit:{repo_str}=ok"))),
