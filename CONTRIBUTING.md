@@ -20,9 +20,13 @@ Thank you for helping improve `pc-maintenance-rs`! Because this project operates
 Run these gates from the repository root (`pwsh` / Windows 10/11):
 
 ```powershell
-# 1. Formatting & static lint gate
+# 0. Enable repository Conventional Commits hook once after cloning
+git config core.hooksPath .githooks
+
+# 1. Formatting, static lint, and changelog contract gate
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo run -q -p maint-cli --bin maint -- changelog lint --strict-version --format json
 
 # 2. Full unit + integration test suite (with testing feature for self-test & PAL coverage)
 cargo test --workspace --features maint-core/testing
@@ -31,7 +35,7 @@ cargo test --workspace --features maint-core/testing
 cargo build --workspace --release --bins
 cargo bench --workspace
 .\target\release\maint.exe bench --sandbox-only --skip-micro
-.\target\release\maint.exe --home C:\MaintHome verify-prod --allow-legacy-shims
+.\target\release\maint.exe --home C:\MaintHome verify-prod --expect-daemons --expect-network-proxy
 ```
 
 If you add a new CLI flag, output field, or constraint rule, update `docs/agent-telemetry-contract.md` and `README.md` / `README.zh-CN.md` in the same change.

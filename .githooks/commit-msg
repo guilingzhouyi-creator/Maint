@@ -1,0 +1,53 @@
+#!/usr/bin/env sh
+# Conventional Commits gate for pc-maintenance-rs.
+# Bypass intentionally when needed: SKIP_COMMIT_LINT=1 git commit ...
+set -eu
+
+if [ "${SKIP_COMMIT_LINT:-0}" = "1" ]; then
+    exit 0
+fi
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+    echo "commit-msg hook: missing commit message file argument" >&2
+    exit 1
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
+    exec "$REPO_ROOT/target/release/maint.exe" changelog lint-commit --file "$MSG_FILE"
+elif [ -x "/c/Maintenance/bin/maint.exe" ]; then
+    exec "/c/Maintenance/bin/maint.exe" changelog lint-commit --file "$MSG_FILE"
+elif [ -x "C:/Maintenance/bin/maint.exe" ]; then
+    exec "C:/Maintenance/bin/maint.exe" changelog lint-commit --file "$MSG_FILE"
+fi
+
+# POSIX shell fallback when maint.exe has not been built yet.
+FIRST_LINE="$(awk '
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*#/ { next }
+    {
+        sub(/\r$/, "", $0)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+        print $0
+        exit
+    }
+' "$MSG_FILE")"
+
+if [ -z "$FIRST_LINE" ]; then
+    echo "commit-msg: empty commit message; expected <type>(<scope>): <subject>" >&2
+    exit 1
+fi
+
+case "$FIRST_LINE" in
+    Merge\ *|Revert\ *)
+        exit 0
+        ;;
+esac
+
+if ! printf '%s\n' "$FIRST_LINE" | grep -Eq '^(feat|fix|perf|refactor|docs|style|test|build|ci|chore)(\([A-Za-z0-9._, /-]+\))?(!)?: .+'; then
+    echo "commit-msg: invalid header '$FIRST_LINE'" >&2
+    echo "  expected: <type>(<scope>): <subject>  (types: feat, fix, perf, refactor, docs, style, test, build, ci, chore)" >&2
+    echo "  example : feat(cli): add changelog sync command" >&2
+    exit 1
+fi

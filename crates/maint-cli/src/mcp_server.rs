@@ -113,6 +113,17 @@ fn tool_defs() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "maint_changelog_preview",
+            "description": "Inspect Conventional Commits since previous tag, recommended SemVer bump, and rendered CHANGELOG preview (T0 read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": { "type": "string" },
+                    "to": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -253,6 +264,15 @@ fn dispatch_tool_call(
             .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
         }
+        "maint_changelog_preview" => {
+            let root = crate::ops_changelog::resolve_changelog_repo_root()
+                .map_err(|e| (-32000, e.to_string()))?;
+            let since = args.get("since").and_then(Value::as_str);
+            let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
+            let rep = crate::ops_changelog::run_changelog_preview(&root, since, to)
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+        }
         _ => Err((-32601, format!("unknown tool `{name}`"))),
     }
 }
@@ -383,7 +403,7 @@ mod tests {
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        assert_eq!(tools_len, 8);
+        assert_eq!(tools_len, 9);
 
         let call_r = handle_jsonrpc_value(
             &json!({

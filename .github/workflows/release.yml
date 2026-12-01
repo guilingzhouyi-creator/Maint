@@ -100,6 +100,7 @@ jobs:
             dist/pc-maintenance-v*-win64.zip
             dist/pc-maintenance-v*-win64.zip.sha256
             dist/SHA256SUMS-v*.txt
+            dist/RELEASE-NOTES-v*.md
           if-no-files-found: error
 
       - name: Publish GitHub Release on tag push
@@ -110,4 +111,5 @@ jobs:
             dist/pc-maintenance-v*-win64.zip
             dist/pc-maintenance-v*-win64.zip.sha256
             dist/SHA256SUMS-v*.txt
-          generate_release_notes: true
+          body_path: dist/RELEASE-NOTES-${{ github.ref_name }}.md
+          generate_release_notes: false

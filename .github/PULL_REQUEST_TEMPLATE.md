@@ -12,9 +12,11 @@ Describe what changed and why.
 
 ## Verification Gate
 
+- [ ] Commit messages follow Conventional Commits (`<type>(<scope>): <subject>`) and user-facing changes update `CHANGELOG.md` (`[Unreleased]`)
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace --features maint-core/testing`
 - [ ] `cargo build --workspace --release --bins`
 - [ ] `cargo bench --workspace`
-- [ ] `pwsh -NoProfile -File scripts/Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly`
+- [ ] `.\target\release\maint.exe bench --sandbox-only --skip-micro`
+- [ ] `.\target\release\maint.exe changelog lint --strict-version --format json`

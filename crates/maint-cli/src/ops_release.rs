@@ -1,14 +1,17 @@
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
+use crate::ops_changelog::{collect_repo_commits, resolve_prev_release_tag};
 use crate::ops_deploy::{
     build_manifest_value, probe_binary_version, run_deploy, DeployOpts, DeployReport,
 };
 use crate::zip_bundle::write_directory_zip;
 use chrono::Utc;
 use maint_core::error::MaintError;
-use maint_core::sync::write_atomic_utf8;
+use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    compute_next_version, find_repo_root_near, read_workspace_version, sha256_hex_file,
-    stamp_changelog_release, write_workspace_version_atomic, BumpIntent, SemVer3,
+    compose_release_body, compute_next_version, extract_version_section, find_repo_root_near,
+    read_workspace_version, recommend_bump_from_commits, sha256_hex_file,
+    stamp_changelog_with_notes, write_workspace_version_atomic, BumpIntent, RecommendedBump,
+    SemVer3,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
@@ -26,6 +29,8 @@ pub(crate) struct ReleaseOpts {
     pub set_version: Option<String>,
     pub keep_version: bool,
     pub confirm_major: bool,
+    pub follow_commits: bool,
+    pub allow_empty_changelog: bool,
     pub skip_checks: bool,
     pub run_bench: bool,
     pub dist_dir: Option<PathBuf>,
@@ -46,6 +51,10 @@ pub(crate) struct ReleaseReport {
     pub previous_version: String,
     #[serde(rename = "version")]
     pub version: String,
+    #[serde(rename = "recommendedBump")]
+    pub recommended_bump: RecommendedBump,
+    #[serde(rename = "bumpAdvisory", skip_serializing_if = "Option::is_none")]
+    pub bump_advisory: Option<String>,
     #[serde(rename = "bundleDir")]
     pub bundle_dir: String,
     #[serde(rename = "zipPath")]
@@ -58,6 +67,13 @@ pub(crate) struct ReleaseReport {
     pub sha256_sums_path: String,
     #[serde(rename = "manifestPath")]
     pub manifest_path: String,
+    #[serde(rename = "releaseNotesPath")]
+    pub release_notes_path: String,
+    #[serde(
+        rename = "releaseNotesPreview",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub release_notes_preview: Option<String>,
     #[serde(rename = "changelogUpdated")]
     pub changelog_updated: bool,
     #[serde(rename = "checksRan")]
@@ -70,12 +86,58 @@ pub(crate) struct ReleaseReport {
     pub deploy: Option<DeployReport>,
 }
 
-fn resolve_bump_intent(opts: &ReleaseOpts) -> anyhow::Result<BumpIntent> {
+struct ReleaseFileGuard {
+    backups: Vec<(PathBuf, Vec<u8>)>,
+    armed: bool,
+}
+
+impl ReleaseFileGuard {
+    fn capture(paths: &[&Path]) -> anyhow::Result<Self> {
+        let mut backups = Vec::new();
+        for p in paths {
+            if p.is_file() {
+                backups.push(((*p).to_path_buf(), fs::read(p)?));
+            }
+        }
+        Ok(Self {
+            backups,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReleaseFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for (p, bytes) in &self.backups {
+                let _ = fs::write(p, bytes);
+            }
+        }
+    }
+}
+
+fn resolve_bump_intent(opts: &ReleaseOpts, rec: RecommendedBump) -> anyhow::Result<BumpIntent> {
     let bump_flags =
         usize::from(opts.bump_patch) + usize::from(opts.bump_minor) + usize::from(opts.bump_major);
     if bump_flags > 1 {
         return Err(MaintError::InvalidConfig(
             "--bump-patch, --bump-minor, and --bump-major are mutually exclusive".to_owned(),
+        )
+        .into());
+    }
+    let has_explicit = bump_flags > 0
+        || opts.keep_version
+        || opts.set_major.is_some()
+        || opts.set_minor.is_some()
+        || opts.set_version.is_some();
+    if opts.follow_commits && has_explicit {
+        return Err(MaintError::InvalidConfig(
+            "--follow-commits cannot be combined with explicit bump/set/keep version flags"
+                .to_owned(),
         )
         .into());
     }
@@ -132,6 +194,20 @@ fn resolve_bump_intent(opts: &ReleaseOpts) -> anyhow::Result<BumpIntent> {
         return Ok(BumpIntent::ExplicitMinor {
             set_minor: opts.set_minor,
             keep_patch: false,
+        });
+    }
+    if opts.follow_commits {
+        return Ok(match rec {
+            RecommendedBump::Major => BumpIntent::ExplicitMajor {
+                set_major: None,
+                set_minor: None,
+                confirm_major: opts.confirm_major,
+            },
+            RecommendedBump::Minor => BumpIntent::ExplicitMinor {
+                set_minor: None,
+                keep_patch: false,
+            },
+            RecommendedBump::Patch => BumpIntent::AutoPatch,
         });
     }
     Ok(BumpIntent::AutoPatch)
@@ -192,9 +268,43 @@ fn resolve_release_repo_root() -> anyhow::Result<PathBuf> {
 pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let repo_root = resolve_release_repo_root()?;
     let cargo_toml = repo_root.join("Cargo.toml");
+    let cargo_lock = repo_root.join("Cargo.lock");
+    let changelog = repo_root.join("CHANGELOG.md");
     let prev_ver = read_workspace_version(&cargo_toml)?;
-    let intent = resolve_bump_intent(opts)?;
+
+    let prev_tag = resolve_prev_release_tag(&repo_root);
+    let commits = collect_repo_commits(&repo_root, prev_tag.as_deref(), "HEAD").unwrap_or_default();
+    let rec_bump = recommend_bump_from_commits(&commits);
+    let intent = resolve_bump_intent(opts, rec_bump)?;
     let next_ver = compute_next_version(prev_ver, intent)?;
+
+    let bump_advisory = if !opts.follow_commits
+        && matches!(intent, BumpIntent::AutoPatch)
+        && rec_bump != RecommendedBump::Patch
+    {
+        Some(format!(
+            "commits since {} suggest `{}` bump; pass --follow-commits or explicit bump flags to adopt",
+            prev_tag.as_deref().unwrap_or("initial"),
+            rec_bump.as_str()
+        ))
+    } else {
+        None
+    };
+
+    let cl_text = if changelog.is_file() {
+        read_utf8_no_bom(&changelog)?
+    } else {
+        String::new()
+    };
+    let composed_notes = if next_ver != prev_ver {
+        compose_release_body(
+            &cl_text,
+            &commits,
+            opts.allow_empty_changelog || opts.dry_run,
+        )?
+    } else {
+        extract_version_section(&cl_text, next_ver).unwrap_or_default()
+    };
 
     let dist_root = opts
         .dist_dir
@@ -204,6 +314,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let bundle_dir = dist_root.join(&bundle_name);
     let zip_path = dist_root.join(format!("{bundle_name}.zip"));
     let sums_path = dist_root.join(format!("SHA256SUMS-v{next_ver}.txt"));
+    let release_notes_path = dist_root.join(format!("RELEASE-NOTES-v{next_ver}.md"));
     let manifest_path = bundle_dir.join("bin").join("maint-build-manifest.json");
 
     if opts.dry_run {
@@ -213,12 +324,16 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             repo_root: repo_root.display().to_string(),
             previous_version: prev_ver.to_string(),
             version: next_ver.to_string(),
+            recommended_bump: rec_bump,
+            bump_advisory,
             bundle_dir: bundle_dir.display().to_string(),
             zip_path: zip_path.display().to_string(),
             zip_sha256: None,
             zip_bytes: 0,
             sha256_sums_path: sums_path.display().to_string(),
             manifest_path: manifest_path.display().to_string(),
+            release_notes_path: release_notes_path.display().to_string(),
+            release_notes_preview: (!composed_notes.is_empty()).then_some(composed_notes),
             changelog_updated: false,
             checks_ran: false,
             git_committed: false,
@@ -227,12 +342,13 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         });
     }
 
+    let mut file_guard = ReleaseFileGuard::capture(&[&cargo_toml, &cargo_lock, &changelog])?;
     let mut changelog_updated = false;
     if next_ver != prev_ver {
         write_workspace_version_atomic(&cargo_toml, next_ver)?;
-        let changelog = repo_root.join("CHANGELOG.md");
         let date_iso = Utc::now().format("%Y-%m-%d").to_string();
-        changelog_updated = stamp_changelog_release(&changelog, next_ver, &date_iso)?;
+        changelog_updated =
+            stamp_changelog_with_notes(&changelog, next_ver, &date_iso, Some(&composed_notes))?;
         // Refresh workspace package version entries inside Cargo.lock offline before --locked builds.
         run_cargo_checked(
             &repo_root,
@@ -348,6 +464,32 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         sha_lines.push(format!("{sha}  {bundle_name}/bin/{b}"));
     }
 
+    let mut git_committed = false;
+    if opts.git_commit {
+        let st_add = hidden_command("git.exe")
+            .current_dir(&repo_root)
+            .args(["add", "--", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
+            .status()?;
+        if st_add.success() {
+            let diff_chk = hidden_command("git.exe")
+                .current_dir(&repo_root)
+                .args(["diff", "--cached", "--quiet"])
+                .status()?;
+            if !diff_chk.success() {
+                let commit_msg = format!("chore(release): v{next_ver}");
+                let st_commit = hidden_command("git.exe")
+                    .current_dir(&repo_root)
+                    .args(["commit", "-m", &commit_msg])
+                    .status()?;
+                if !st_commit.success() {
+                    anyhow::bail!("git release commit failed");
+                }
+                git_committed = true;
+            }
+        }
+    }
+    file_guard.disarm();
+
     let manifest_val = build_manifest_value(next_ver, Some(&repo_root), manifest_files);
     write_atomic_utf8(
         &manifest_path,
@@ -372,6 +514,13 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         )?;
     }
 
+    let extracted_notes = fs::read_to_string(&changelog)
+        .ok()
+        .and_then(|s| extract_version_section(&s, next_ver))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("## [{next_ver}]\n\n{composed_notes}"));
+    write_atomic_utf8(&release_notes_path, &format!("{extracted_notes}\n"))?;
+
     let _zip_entries = write_directory_zip(&bundle_dir, &bundle_name, &zip_path)?;
     let (zip_sha, zip_bytes) = sha256_hex_file(&zip_path)?;
     sha_lines.insert(0, format!("{zip_sha}  {bundle_name}.zip"));
@@ -379,31 +528,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let single_sha_path = dist_root.join(format!("{bundle_name}.zip.sha256"));
     write_atomic_utf8(&single_sha_path, &format!("{zip_sha}  {bundle_name}.zip\n"))?;
 
-    let mut git_committed = false;
     let mut git_tagged: Option<String> = None;
-    if opts.git_commit {
-        let st_add = hidden_command("git.exe")
-            .current_dir(&repo_root)
-            .args(["add", "--", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
-            .status()?;
-        if st_add.success() {
-            let diff_chk = hidden_command("git.exe")
-                .current_dir(&repo_root)
-                .args(["diff", "--cached", "--quiet"])
-                .status()?;
-            if !diff_chk.success() {
-                let commit_msg = format!("chore(release): v{next_ver}");
-                let st_commit = hidden_command("git.exe")
-                    .current_dir(&repo_root)
-                    .args(["commit", "-m", &commit_msg])
-                    .status()?;
-                if !st_commit.success() {
-                    anyhow::bail!("git release commit failed");
-                }
-                git_committed = true;
-            }
-        }
-    }
     if opts.git_tag {
         let tag_name = format!("v{next_ver}");
         let tag_msg = format!("Release {tag_name}");
@@ -423,7 +548,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             target_home: target_home.clone(),
             out_dir_override: None,
             site_overlay_dir: None,
-            git_commit_msg: None,
+            git_commit_msg: Some(format!("chore(prod): deploy v{next_ver}")),
             include_devmem_bridge: false,
             optimize_dev_drive_defender: false,
             cleanup_legacy_shims: false,
@@ -442,12 +567,16 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         repo_root: repo_root.display().to_string(),
         previous_version: prev_ver.to_string(),
         version: next_ver.to_string(),
+        recommended_bump: rec_bump,
+        bump_advisory,
         bundle_dir: bundle_dir.display().to_string(),
         zip_path: zip_path.display().to_string(),
         zip_sha256: Some(zip_sha),
         zip_bytes,
         sha256_sums_path: sums_path.display().to_string(),
         manifest_path: manifest_path.display().to_string(),
+        release_notes_path: release_notes_path.display().to_string(),
+        release_notes_preview: None,
         changelog_updated,
         checks_ran: !opts.skip_checks,
         git_committed,
@@ -470,6 +599,8 @@ mod tests {
             set_version: None,
             keep_version: false,
             confirm_major: false,
+            follow_commits: false,
+            allow_empty_changelog: false,
             skip_checks: true,
             run_bench: false,
             dist_dir: None,
@@ -483,20 +614,48 @@ mod tests {
     #[test]
     fn resolve_bump_intent_enforces_exclusivity_and_defaults_to_auto_patch() {
         assert_eq!(
-            resolve_bump_intent(&default_opts()).ok(),
+            resolve_bump_intent(&default_opts(), RecommendedBump::Minor).ok(),
             Some(BumpIntent::AutoPatch)
         );
+        let mut follow = default_opts();
+        follow.follow_commits = true;
+        assert_eq!(
+            resolve_bump_intent(&follow, RecommendedBump::Minor).ok(),
+            Some(BumpIntent::ExplicitMinor {
+                set_minor: None,
+                keep_patch: false
+            })
+        );
+        follow.bump_patch = true;
+        assert!(resolve_bump_intent(&follow, RecommendedBump::Patch).is_err());
+
         let mut bad = default_opts();
         bad.bump_minor = true;
         bad.set_minor = Some(5);
-        assert!(resolve_bump_intent(&bad).is_err());
+        assert!(resolve_bump_intent(&bad, RecommendedBump::Patch).is_err());
 
         let mut major_unconfirmed = default_opts();
         major_unconfirmed.bump_major = true;
-        let intent = resolve_bump_intent(&major_unconfirmed);
+        let intent = resolve_bump_intent(&major_unconfirmed, RecommendedBump::Major);
         assert!(intent.is_ok());
         if let Ok(i) = intent {
             assert!(compute_next_version(SemVer3::new(0, 2, 1), i).is_err());
         }
+    }
+
+    #[test]
+    fn release_file_guard_restores_modified_files_on_drop() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let p = td.path().join("Cargo.toml");
+        assert!(fs::write(&p, "original\n").is_ok());
+        {
+            let Ok(_guard) = ReleaseFileGuard::capture(&[&p]) else {
+                return;
+            };
+            assert!(fs::write(&p, "corrupted\n").is_ok());
+        }
+        assert_eq!(fs::read_to_string(&p).ok().as_deref(), Some("original\n"));
     }
 }

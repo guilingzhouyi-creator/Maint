@@ -297,6 +297,12 @@ pub(crate) enum Cmd {
         keep_version: bool,
         #[arg(long)]
         confirm_major: bool,
+        /// Auto-select MINOR vs PATCH from conventional commits since previous tag (MAJOR still requires --confirm-major)
+        #[arg(long)]
+        follow_commits: bool,
+        /// Allow stamping a release when both [Unreleased] and git commits since previous tag are empty
+        #[arg(long)]
+        allow_empty_changelog: bool,
         #[arg(long)]
         skip_checks: bool,
         #[arg(long)]
@@ -350,8 +356,46 @@ pub(crate) enum Cmd {
         #[arg(long)]
         refs_clone: bool,
     },
+    /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release-notes export
+    Changelog {
+        #[command(subcommand)]
+        action: ChangelogCmd,
+    },
     #[cfg(feature = "testing")]
     SelfTest,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ChangelogCmd {
+    /// Preview categorized changelog notes and recommended SemVer bump since previous tag (T0 read-only)
+    Preview {
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, default_value = "HEAD")]
+        to: String,
+    },
+    /// Sync uncommitted commits since previous tag into `## [Unreleased]` (requires --approve to write)
+    Sync {
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Validate CHANGELOG.md sections, SemVer order, placeholder ban, and optional Cargo.toml parity
+    Lint {
+        #[arg(long)]
+        strict_version: bool,
+    },
+    /// Validate a git commit message file against Conventional Commits rules
+    LintCommit {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Extract a version's release notes section from CHANGELOG.md
+    Notes {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

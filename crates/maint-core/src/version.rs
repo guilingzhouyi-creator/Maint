@@ -314,8 +314,14 @@ pub fn write_workspace_version_atomic(cargo_toml: &Path, next: SemVer3) -> Resul
 }
 
 /// Promote `## [Unreleased]` notes into `## [X.Y.Z] - YYYY-MM-DD` (retaining `## [Unreleased]`).
+/// When `composed_body` is `Some(...)`, it replaces the promoted section body cleanly.
 /// Returns `Ok(true)` if `CHANGELOG.md` was updated, `Ok(false)` if that version heading already exists.
-pub fn stamp_changelog_release(changelog: &Path, version: SemVer3, date_iso: &str) -> Result<bool> {
+pub fn stamp_changelog_with_notes(
+    changelog: &Path,
+    version: SemVer3,
+    date_iso: &str,
+    composed_body: Option<&str>,
+) -> Result<bool> {
     let text = read_utf8_no_bom(changelog)?;
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let target_tag = format!("## [{version}]");
@@ -331,8 +337,13 @@ pub fn stamp_changelog_release(changelog: &Path, version: SemVer3, date_iso: &st
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case("## [Unreleased]"))
     else {
+        let body_text = composed_body
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("- Automated release package `v{version}`."));
         let inserted = format!(
-            "## [Unreleased]{eol}{eol}## [{version}] - {date_iso}{eol}{eol}- Automated release package `v{version}`.{eol}"
+            "## [Unreleased]{eol}{eol}## [{version}] - {date_iso}{eol}{eol}{body_text}{eol}"
         );
         return write_atomic_utf8(changelog, &inserted).map(|()| true);
     };
@@ -345,24 +356,25 @@ pub fn stamp_changelog_release(changelog: &Path, version: SemVer3, date_iso: &st
     let unreleased_body: Vec<&str> = lines[unrel_idx + 1..next_section_idx].to_vec();
     let has_content = unreleased_body.iter().any(|l| !l.trim().is_empty());
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 6);
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 12);
     for l in &lines[..=unrel_idx] {
         out.push((*l).to_owned());
     }
     out.push(String::new());
     out.push(format!("## [{version}] - {date_iso}"));
-    if has_content {
-        let trimmed_body = trim_blank_edge_lines(&unreleased_body);
-        out.push(String::new());
-        for l in trimmed_body {
+    out.push(String::new());
+    if let Some(custom) = composed_body.map(str::trim).filter(|s| !s.is_empty()) {
+        for l in custom.lines() {
+            out.push(l.to_owned());
+        }
+    } else if has_content {
+        for l in trim_blank_edge_lines(&unreleased_body) {
             out.push((*l).to_owned());
         }
-        out.push(String::new());
     } else {
-        out.push(String::new());
         out.push(format!("- Automated release package `v{version}`."));
-        out.push(String::new());
     }
+    out.push(String::new());
     for l in &lines[next_section_idx..] {
         out.push((*l).to_owned());
     }
@@ -373,6 +385,11 @@ pub fn stamp_changelog_release(changelog: &Path, version: SemVer3, date_iso: &st
     }
     write_atomic_utf8(changelog, &final_text)?;
     Ok(true)
+}
+
+/// Backward-compatible wrapper promoting `## [Unreleased]` notes into `## [X.Y.Z] - YYYY-MM-DD`.
+pub fn stamp_changelog_release(changelog: &Path, version: SemVer3, date_iso: &str) -> Result<bool> {
+    stamp_changelog_with_notes(changelog, version, date_iso, None)
 }
 
 fn trim_blank_edge_lines<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {

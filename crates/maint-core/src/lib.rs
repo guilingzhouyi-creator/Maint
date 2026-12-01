@@ -1,4 +1,5 @@
 pub mod capabilities;
+pub mod changelog;
 pub mod config;
 pub mod discovery;
 pub mod error;
@@ -12,6 +13,13 @@ pub mod version;
 
 pub use capabilities::{
     build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot,
+};
+pub use changelog::{
+    compose_release_body, extract_unreleased_body, extract_version_section, lint_changelog_text,
+    parse_commits_for_changelog, parse_conventional_commit, parse_git_log_records,
+    recommend_bump_from_commits, render_commits_markdown, rewrite_unresolvable_doc_links_for_prod,
+    sync_unreleased_section, validate_commit_message, ChangelogLintReport, GitCommitInput,
+    ParsedCommit, RecommendedBump,
 };
 pub use config::{
     expand_env_vars, normalize_win_path, DnsDohConfig, DnsHealthState, DocsContractCfg,
@@ -42,7 +50,7 @@ pub use sync::{
 };
 pub use version::{
     compute_next_version, read_workspace_version, stamp_changelog_release,
-    write_workspace_version_atomic, BumpIntent, SemVer3,
+    stamp_changelog_with_notes, write_workspace_version_atomic, BumpIntent, SemVer3,
 };
 
 #[cfg(test)]

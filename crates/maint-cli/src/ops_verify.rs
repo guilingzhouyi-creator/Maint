@@ -346,6 +346,28 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 );
             }
         }
+        let cl_path = home.join("CHANGELOG.md");
+        if cl_path.is_file() {
+            if let Ok(cl_raw) = maint_core::sync::read_utf8_no_bom(&cl_path) {
+                let lint_rep = maint_core::lint_changelog_text(&cl_raw, None);
+                check(
+                    lint_rep.ok,
+                    format!(
+                        "CHANGELOG.md lint failed in {}: {}",
+                        cl_path.display(),
+                        lint_rep.errors.join("; ")
+                    ),
+                );
+                let has_cur_sec =
+                    maint_core::extract_version_section(&cl_raw, expected_ver).is_some();
+                check(
+                    has_cur_sec,
+                    format!(
+                        "CHANGELOG.md must contain section for deployed version {expected_str}"
+                    ),
+                );
+            }
+        }
     }
 
     // 4. Read-only protocol, schema, network, and doc contracts

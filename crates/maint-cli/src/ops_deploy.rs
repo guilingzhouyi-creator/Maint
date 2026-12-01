@@ -7,8 +7,10 @@ use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
-use maint_core::sync::write_atomic_utf8;
-use maint_core::{find_repo_root_near, sha256_hex_file, TempSandboxDir};
+use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
+use maint_core::{
+    find_repo_root_near, rewrite_unresolvable_doc_links_for_prod, sha256_hex_file, TempSandboxDir,
+};
 use maint_win32::hidden_command;
 use maint_win32::memory_pdh::snapshot_processes;
 use serde::Serialize;
@@ -297,6 +299,29 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                     .to_string(),
             });
         }
+    }
+    let changelog_src = repo_root
+        .as_ref()
+        .map(|r| r.join("CHANGELOG.md"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            source_bin_dir
+                .parent()
+                .map(|p| p.join("CHANGELOG.md"))
+                .filter(|p| p.is_file())
+        });
+    if let Some(cl_src) = changelog_src {
+        if let Ok(raw_cl) = read_utf8_no_bom(&cl_src) {
+            let sanitized = rewrite_unresolvable_doc_links_for_prod(&raw_cl, stage_dir);
+            let cl_stage = stage_dir.join("CHANGELOG.md");
+            write_atomic_utf8(&cl_stage, &sanitized)?;
+            sync_pairs.push(SyncPair {
+                src: cl_stage.display().to_string(),
+                dst: opts.target_home.join("CHANGELOG.md").display().to_string(),
+            });
+        }
+    }
+    if let Some(ref root) = repo_root {
         let target_has_bridge = opts.target_home.join(r"lib\devmem_bridge.py").is_file();
         if opts.include_devmem_bridge || target_has_bridge {
             let bridge_src = root.join(r"scripts\optional\devmem_bridge.py");

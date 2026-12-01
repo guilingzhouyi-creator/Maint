@@ -143,7 +143,7 @@ cargo bench --workspace
 
 ### 3. 自动化 SemVer 封装打包 (`maint release`)、原生部署与 MCP 接入
 
-- **严格三段式自动化发版打包**：`maint.exe release` 以根 `Cargo.toml` `[workspace.package].version`（无上限 `u64` 三段式 `X.Y.Z`）为唯一版本真源——默认打包自动递增 `PATCH`（`--bump-patch`），`MINOR` 须显性传入 `--bump-minor` / `--set-minor <N>`，`MAJOR` 变更须显性传入 `--bump-major` / `--set-major` / `--set-version` 且强制校验 `--confirm-major`（未确认直接退出码 `30` 阻断）。构建期向三大可执行文件统一嵌入 Win32 PE `VS_VERSION_INFO`，并产出 `dist/pc-maintenance-vX.Y.Z-win64.zip`、`SHA256SUMS-vX.Y.Z.txt`、`maint-build-manifest.json`（schema v3）与自动晋升 `CHANGELOG.md`。
+- **严格三段式自动化发版与更新日志联动**：`maint.exe release` 以根 `Cargo.toml` `[workspace.package].version`（无上限 `u64` 三段式 `X.Y.Z`）为唯一版本真源——默认打包自动递增 `PATCH`（`--bump-patch`，同步输出 Conventional Commits `recommendedBump` 建议，可选 `--follow-commits` 跟随提交语义晋升），`MINOR` 须显性传入 `--bump-minor` / `--set-minor <N>`，`MAJOR` 变更须显性传入 `--bump-major` / `--set-major` / `--set-version` 且强制校验 `--confirm-major`（未确认直接退出码 `30` 阻断）。`maint changelog <preview|sync|lint|lint-commit|notes>`（配合 `.githooks/commit-msg` 提交门禁）自动将常规提交收敛入 `CHANGELOG.md`，并产出 Win32 PE `VS_VERSION_INFO`、便携归档 `dist/pc-maintenance-vX.Y.Z-win64.zip`、`SHA256SUMS-vX.Y.Z.txt`、`RELEASE-NOTES-vX.Y.Z.md` 与 `maint-build-manifest.json`（schema v3），任何步骤失败自动回滚。
 - **单指令原生生产部署**：`.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` 自动校验 PE32+ 零 Debug 头与三进制版本一致、运行基准门禁、通过单次 UAC `uac-batch` 原子同步二进制与契约文档、通过原生 COM 注册无窗口背景计划任务（`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`），并调用 `maint.exe verify-prod` 断言全量生产约束。
 - **接入 MCP 客户端**：参考 [`.mcp.json.example`](.mcp.json.example) 复制生成本地 `.mcp.json`（已在 `.gitignore` 中默认忽略，避免本机路径泄漏），配置 `maint.exe mcp-serve`。
 

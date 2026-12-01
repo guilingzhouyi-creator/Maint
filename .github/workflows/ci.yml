@@ -36,8 +36,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check formatting & lockfile consistency
+        run: |
+          cargo fmt --all -- --check
+          cargo check --workspace --locked
 
       - name: Clippy zero-panic lint gate
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -57,6 +59,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $rel = Join-Path $PWD 'target\release'
           $maint = Join-Path $rel 'maint.exe'
+          & $maint changelog lint --strict-version --format json
+          if ($LASTEXITCODE -ne 0) { throw "Changelog contract lint failed (exit=$LASTEXITCODE)" }
           $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
           $sbx = Join-Path $env:TEMP ('ci_maint_' + $id)
           $sbxOut = Join-Path $env:TEMP ('ci_maint_out_' + $id)

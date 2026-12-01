@@ -4,6 +4,7 @@ mod cli_dispatch;
 mod dispatch_admin;
 mod mcp_server;
 mod ops_bench;
+mod ops_changelog;
 mod ops_deploy;
 mod ops_release;
 mod ops_tasks;
@@ -162,6 +163,11 @@ mod tests {
             "128"
         ])
         .is_ok());
+        assert!(
+            Cli::try_parse_from(["maint", "changelog", "preview", "--since", "v0.2.0"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["maint", "changelog", "lint", "--strict-version"]).is_ok());
+        assert!(Cli::try_parse_from(["maint", "release", "--follow-commits", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "clean", "--include-protected-exceptions"]).is_err());
     }
 
