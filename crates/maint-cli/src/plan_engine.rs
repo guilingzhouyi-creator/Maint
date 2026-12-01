@@ -268,7 +268,7 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
         path: plan_path.to_path_buf(),
         source,
     })?;
-    let plan: MaintPlan = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+    let plan: MaintPlan = serde_json::from_str(maint_core::strip_utf8_bom(&raw))?;
     if plan.schema_version != PLAN_SCHEMA_VERSION {
         return Err(MaintError::InvalidConfig(format!(
             "unsupported plan schemaVersion {}",
@@ -420,7 +420,7 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
         path: plan_path.to_path_buf(),
         source,
     })?;
-    let val: Value = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+    let val: Value = serde_json::from_str(maint_core::strip_utf8_bom(&raw))?;
     let plan_id = val
         .get("planId")
         .and_then(Value::as_str)
@@ -449,8 +449,7 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
         }));
     }
     let rec_raw = fs::read_to_string(&receipt_path)?;
-    let receipt: RollbackReceipt =
-        serde_json::from_str(rec_raw.strip_prefix('\u{FEFF}').unwrap_or(&rec_raw))?;
+    let receipt: RollbackReceipt = serde_json::from_str(maint_core::strip_utf8_bom(&rec_raw))?;
     let mut results = Vec::new();
     let mut restored_cnt = 0usize;
     let mut remaining = Vec::new();

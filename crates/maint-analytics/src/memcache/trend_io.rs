@@ -52,8 +52,7 @@ pub fn save_maint_runtime_trend_entry(
                 {
                     let ends_with_lf = tail_buf.last().copied() == Some(b'\n');
                     let tail_str = String::from_utf8_lossy(&tail_buf);
-                    let last_line = tail_str
-                        .trim_start_matches('\u{FEFF}')
+                    let last_line = maint_core::sync::strip_utf8_bom(&tail_str)
                         .lines()
                         .rev()
                         .find(|l| !l.trim().is_empty())
@@ -104,9 +103,8 @@ pub fn save_maint_runtime_trend_entry(
             }
         }
 
-        let mut rows: Vec<String> = std::fs::read_to_string(trend_path)
-            .unwrap_or_default()
-            .trim_start_matches('\u{FEFF}')
+        let trend_raw = std::fs::read_to_string(trend_path).unwrap_or_default();
+        let mut rows: Vec<String> = maint_core::sync::strip_utf8_bom(&trend_raw)
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(ToOwned::to_owned)

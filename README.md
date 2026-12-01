@@ -140,9 +140,10 @@ cargo bench --workspace
 .\target\release\maint.exe --home C:\MaintHome rollback --plan .\clean-plan.json
 ```
 
-### 3. Zero-Shim Native Windows Deployment & Scheduled Tasks
+### 3. Automated SemVer Packaging (`maint release`), Zero-Shim Deploy & MCP
 
-- **Single-Command Native Deploy**: `.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` validates PE32+ zero-debug headers, runs the benchmark gate, stages & deploys binaries atomically via single-UAC `uac-batch`, registers windowless Task Scheduler entries (`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`), and verifies production invariants with `maint.exe verify-prod`.
+- **Strict Three-Part SemVer Packaging**: `maint.exe release` treats root `Cargo.toml` `[workspace.package].version` (`X.Y.Z`, unbounded `u64` per segment) as the single source of truth—auto-incrementing `PATCH` by default (`--bump-patch`), requiring explicit `--bump-minor` / `--set-minor <N>` for `MINOR`, and enforcing `--confirm-major` on any `MAJOR` transition (`--bump-major` / `--set-major` / `--set-version`, failing fast with exit code `30` if unconfirmed). Every binary embeds matching Win32 PE `VS_VERSION_INFO`, produces a portable `dist/pc-maintenance-vX.Y.Z-win64.zip` + `SHA256SUMS-vX.Y.Z.txt` + `maint-build-manifest.json` (schema v3), and promotes `CHANGELOG.md`.
+- **Single-Command Native Deploy**: `.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` validates PE32+ zero-debug headers and 3-binary version parity, runs the benchmark gate, stages & deploys binaries atomically via single-UAC `uac-batch`, registers windowless Task Scheduler entries (`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`), and verifies production invariants with `maint.exe verify-prod`.
 - **MCP Client Setup**: Copy [`.mcp.json.example`](.mcp.json.example) to `.mcp.json` (gitignored locally) and point `command` to your `maint.exe` path (`maint mcp-serve`).
 
 ---
@@ -157,7 +158,7 @@ cargo bench --workspace
 | `crates/maint-cli` | Unified `maint.exe` CLI, `init --discover`, `plan`/`apply`/`rollback`, `uac-batch`, stdio `mcp-serve` |
 | `crates/maintd-user` | Medium-IL dual-speed watcher (`3s`/`9s`) & fixed-anchor adaptive governor daemon |
 | `crates/maintd-sys` | High-IL ProxyBridge/WinDivert supervisor & event-driven DoH hardening daemon |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 5 engineering evolution chronicle & architecture invariants |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 7 engineering evolution chronicle & architecture invariants |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit codes, JSON/JSONL contracts, MCP tools, and 22 `CON-*` rule IDs |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 3-layer benchmark architecture, anti-flake SLA rules, and recording guide |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | Engineering rules, dual-IL trust boundaries, and disclosure policy |

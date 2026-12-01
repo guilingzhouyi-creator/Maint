@@ -253,29 +253,25 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
         let studio = Path::new(&appdata)
             .join("Antigravity Studio")
             .join("config.v2.json");
-        if let Ok(raw) = fs::read_to_string(&studio) {
-            if let Ok(v) =
-                serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-            {
-                let sp = v.get("proxy_port").and_then(Value::as_u64).unwrap_or(0) as u16;
-                let op = v
-                    .get("outbound_proxy")
-                    .and_then(|o| o.get("port"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u16;
-                if relay_port > 0 {
-                    push(
-                        "Studio proxy_port == relay",
-                        sp == relay_port,
-                        format!("got {sp}, want {relay_port}"),
-                    );
-                }
+        if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&studio) {
+            let sp = v.get("proxy_port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let op = v
+                .get("outbound_proxy")
+                .and_then(|o| o.get("port"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u16;
+            if relay_port > 0 {
                 push(
-                    "Studio outbound port == upstream",
-                    op == up_port,
-                    format!("got {op}, want {up_port}"),
+                    "Studio proxy_port == relay",
+                    sp == relay_port,
+                    format!("got {sp}, want {relay_port}"),
                 );
             }
+            push(
+                "Studio outbound port == upstream",
+                op == up_port,
+                format!("got {op}, want {up_port}"),
+            );
         }
     }
     if !localapp.is_empty() {
@@ -285,31 +281,27 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
                 .join("ProxyBridge")
                 .join("antigravity.pbprofile"),
         ] {
-            if let Ok(raw) = fs::read_to_string(&p) {
-                if let Ok(v) =
-                    serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-                {
-                    let got = v
-                        .get("ProxyConfigs")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(|o| o.get("Port"))
-                        .and_then(|pv| {
-                            pv.as_u64()
-                                .or_else(|| pv.as_str()?.trim().parse::<u64>().ok())
-                        })
-                        .unwrap_or(0) as u16;
-                    let dir_tag = p
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("profile");
-                    push(
-                        &format!("bridge profile upstream port ({dir_tag})"),
-                        got == up_port,
-                        format!("got {got}, want {up_port}"),
-                    );
-                }
+            if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&p) {
+                let got = v
+                    .get("ProxyConfigs")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.get("Port"))
+                    .and_then(|pv| {
+                        pv.as_u64()
+                            .or_else(|| pv.as_str()?.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(0) as u16;
+                let dir_tag = p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("profile");
+                push(
+                    &format!("bridge profile upstream port ({dir_tag})"),
+                    got == up_port,
+                    format!("got {got}, want {up_port}"),
+                );
             }
         }
     }

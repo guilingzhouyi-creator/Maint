@@ -384,11 +384,8 @@ pub fn get_maint_log_analytics(
     }
 
     let mut recent_incidents = Vec::new();
-    if let Ok(raw_sidx) = std::fs::read_to_string(&s_idx_path) {
-        let trimmed = raw_sidx.strip_prefix('\u{FEFF}').unwrap_or(&raw_sidx);
-        if let Ok(io) = serde_json::from_str::<IncidentsIndex>(trimmed) {
-            recent_incidents = io.incidents.into_iter().take(8).collect();
-        }
+    if let Ok(io) = maint_core::sync::read_json_no_bom::<IncidentsIndex>(&s_idx_path) {
+        recent_incidents = io.incidents.into_iter().take(8).collect();
     }
 
     let err_cnt = *by_level.get("ERROR").unwrap_or(&0);

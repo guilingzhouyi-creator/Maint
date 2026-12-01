@@ -16,12 +16,13 @@ Reference specification for [`../README.md`](../README.md) (`pc-maintenance-rs` 
 ## 2. Agent-Native Surfaces & MCP (`maint-cli`)
 
 - **`maint init --discover`**: Bootstraps standalone home config and probes live volumes/DevDrive, WSL distros, NVML GPU, proxy stack, and AI agent stores into `CapabilityRegistry`.
-- **`maint capabilities`**: Emits live `CapabilityRegistry` plus rule counts (`CONSTRAINT_SPECS`, `CLEANUP_RULES`, `AUTOGC_RULES`, `AgentAdapterSpec`).
+- **`maint capabilities`**: Emits live `CapabilityRegistry`, embedded `version` (`CARGO_PKG_VERSION`), and rule counts (`CONSTRAINT_SPECS`, `CLEANUP_RULES`, `AUTOGC_RULES`, `AgentAdapterSpec`).
 - **`maint schema [COMMAND]`**: Emits exit codes, global flags, error envelope schema, and subcommand contracts.
 - **`maint plan` / `maint apply --plan` / `maint rollback --plan`**: Generates SHA-256 fingerprinted 30m-TTL plans, executes allowlisted reversible quarantine/LZX steps when `--approve` (and not `--dry-run`) is set, and restores from `<out_dir>\quarantine\<planId>\rollback.json`.
-- **`maint daemon status`**: Reads live mutex liveness (`Global\AntigravityProxyPairSupervisor`, `Local\PCMaintUserDaemon`) and `<out_dir>\state\daemon-{sys,user}-state.json`.
+- **`maint daemon status`**: Reads live mutex liveness (`Global\AntigravityProxyPairSupervisor`, `Local\PCMaintUserDaemon`) and `<out_dir>\state\daemon-{sys,user}-state.json` (each schema includes daemon `version`).
 - **`maint tasks <status|install|uninstall>`**: Manages windowless Task Scheduler entries via native COM (`maintd-user.exe --bg-exec ...` / `maintd-sys.exe --bg-doh-nudge` with `<Hidden>true</Hidden>`).
-- **`maint verify-prod` / `maint deploy` / `maint bench`**: Native Rust PE32+ zero-debug verification (`DebugDirectory == 0`, zero `.pdb`, zero legacy shims), single-UAC atomic deployment, and 3-layer baseline SLA verification.
+- **`maint release`**: Strict unbounded 3-part SemVer (`MAJOR.MINOR.PATCH`) packager—auto-increments `PATCH` by default, requires explicit `--bump-minor`/`--set-minor` for `MINOR` and `--bump-major --confirm-major`/`--set-major --confirm-major` (exit `30` if unconfirmed) for `MAJOR`, stamps `CHANGELOG.md`, verifies fmt/clippy/test + stripped PE32+ + Win32 `VS_VERSION_INFO`, and writes `dist/pc-maintenance-vX.Y.Z-win64.zip` + `SHA256SUMS-vX.Y.Z.txt`.
+- **`maint verify-prod` / `maint deploy` / `maint bench`**: Native Rust PE32+ zero-debug verification (`DebugDirectory == 0`, zero `.pdb`, zero legacy shims, 3-binary + `maint-build-manifest.json` v3 `version` parity), single-UAC atomic deployment, and 3-layer baseline SLA verification.
 - **`maint uac-batch`**: Executes allowlisted elevated actions via `--plan <FILE>` or direct action flags (`--sys-temp`, `--win-update`, `--nvidia-cache`, `--vss-check`, `--vhdx-path`, `--optimize-dev-drive-defender`, `--tune-memory-agent`, `--system-hygiene`, `--proxy-hardening`, `--git-commit-msg`).
 - **`maint mcp-serve`**: Synchronous cold-start stdio JSON-RPC 2.0 MCP server exposing `maint_capabilities`, `maint_audit`, `maint_plan`, `maint_apply_plan`, `maint_rollback_plan`, `maint_daemon_status`, and `maint_reports`.
 

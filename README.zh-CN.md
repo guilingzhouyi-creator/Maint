@@ -140,9 +140,10 @@ cargo bench --workspace
 .\target\release\maint.exe --home C:\MaintHome rollback --plan .\clean-plan.json
 ```
 
-### 3. 零外部脚本原生部署、无窗口计划任务与 MCP 接入
+### 3. 自动化 SemVer 封装打包 (`maint release`)、原生部署与 MCP 接入
 
-- **单指令原生生产部署**：`.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` 自动校验 PE32+ 零 Debug 头、运行基准门禁、通过单次 UAC `uac-batch` 原子同步二进制与契约文档、通过原生 COM 注册无窗口背景计划任务（`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`），并调用 `maint.exe verify-prod` 断言全量生产约束。
+- **严格三段式自动化发版打包**：`maint.exe release` 以根 `Cargo.toml` `[workspace.package].version`（无上限 `u64` 三段式 `X.Y.Z`）为唯一版本真源——默认打包自动递增 `PATCH`（`--bump-patch`），`MINOR` 须显性传入 `--bump-minor` / `--set-minor <N>`，`MAJOR` 变更须显性传入 `--bump-major` / `--set-major` / `--set-version` 且强制校验 `--confirm-major`（未确认直接退出码 `30` 阻断）。构建期向三大可执行文件统一嵌入 Win32 PE `VS_VERSION_INFO`，并产出 `dist/pc-maintenance-vX.Y.Z-win64.zip`、`SHA256SUMS-vX.Y.Z.txt`、`maint-build-manifest.json`（schema v3）与自动晋升 `CHANGELOG.md`。
+- **单指令原生生产部署**：`.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` 自动校验 PE32+ 零 Debug 头与三进制版本一致、运行基准门禁、通过单次 UAC `uac-batch` 原子同步二进制与契约文档、通过原生 COM 注册无窗口背景计划任务（`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`），并调用 `maint.exe verify-prod` 断言全量生产约束。
 - **接入 MCP 客户端**：参考 [`.mcp.json.example`](.mcp.json.example) 复制生成本地 `.mcp.json`（已在 `.gitignore` 中默认忽略，避免本机路径泄漏），配置 `maint.exe mcp-serve`。
 
 ---
@@ -157,7 +158,7 @@ cargo bench --workspace
 | `crates/maint-cli` | 统一 CLI 入口、`init --discover`、`plan`/`apply`/`rollback`、`uac-batch`、同步 stdio `mcp-serve` |
 | `crates/maintd-user` | Medium-IL 双速守护进程（`3s`/`9s` 级联看护 + 固定锚点自适应调速） |
 | `crates/maintd-sys` | High-IL 守护进程（ProxyBridge/WinDivert 监管 + 事件驱动 DoH 加固） |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 5 架构演进历程与核心不变式 |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 7 架构演进历程与核心不变式 |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | 退出码、JSON/JSONL 输出口径、MCP 工具表与 22 条 `CON-*` 治理规则 |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 三层基准测试设计、抗抖动 SLA 门禁规则与基线更新方法 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | 开发红线、双权限安全边界与漏洞反馈流程 |

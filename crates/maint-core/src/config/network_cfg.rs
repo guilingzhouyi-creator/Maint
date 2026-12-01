@@ -1,4 +1,4 @@
-use crate::error::{MaintError, Result};
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -118,12 +118,7 @@ pub struct PortsConfig {
 
 impl PortsConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|source| MaintError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        Ok(serde_json::from_str(trimmed)?)
+        crate::sync::read_json_no_bom(path)
     }
 }
 
@@ -161,12 +156,7 @@ pub struct DnsDohConfig {
 
 impl DnsDohConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|source| MaintError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        Ok(serde_json::from_str(trimmed)?)
+        crate::sync::read_json_no_bom(path)
     }
 }
 

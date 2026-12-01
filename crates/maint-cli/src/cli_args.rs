@@ -279,6 +279,37 @@ pub(crate) enum Cmd {
         #[arg(long)]
         run_bench: bool,
     },
+    /// Increment three-part SemVer (auto PATCH or explicit MINOR/MAJOR), verify, build stripped PE32+ bins, and package ZIP + SHA256SUMS
+    Release {
+        #[arg(long)]
+        bump_patch: bool,
+        #[arg(long)]
+        bump_minor: bool,
+        #[arg(long)]
+        bump_major: bool,
+        #[arg(long)]
+        set_major: Option<u64>,
+        #[arg(long)]
+        set_minor: Option<u64>,
+        #[arg(long)]
+        set_version: Option<String>,
+        #[arg(long)]
+        keep_version: bool,
+        #[arg(long)]
+        confirm_major: bool,
+        #[arg(long)]
+        skip_checks: bool,
+        #[arg(long)]
+        run_bench: bool,
+        #[arg(long)]
+        dist_dir: Option<PathBuf>,
+        #[arg(long)]
+        deploy_target: Option<PathBuf>,
+        #[arg(long)]
+        git_commit: bool,
+        #[arg(long)]
+        git_tag: bool,
+    },
     /// Run 3-layer zero-regression benchmark and SLA verification gate
     Bench {
         #[arg(long)]

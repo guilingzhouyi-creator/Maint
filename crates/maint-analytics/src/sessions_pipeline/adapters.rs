@@ -98,14 +98,11 @@ pub(super) fn scan_magpie_request_archive(
 pub(super) fn load_magpie_tracking(home: &Path) -> (HashSet<String>, HashSet<String>) {
     let mut distill_ids = HashSet::new();
     let dp = home.join(".config").join("magpie").join("distill.json");
-    if let Ok(raw) = std::fs::read_to_string(&dp) {
-        if let Ok(obj) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-        {
-            if let Some(done) = obj.get("done").and_then(Value::as_object) {
-                for k in done.keys() {
-                    if let Some((_, tail)) = k.split_once('/') {
-                        distill_ids.insert(tail.to_owned());
-                    }
+    if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
+        if let Some(done) = obj.get("done").and_then(Value::as_object) {
+            for k in done.keys() {
+                if let Some((_, tail)) = k.split_once('/') {
+                    distill_ids.insert(tail.to_owned());
                 }
             }
         }

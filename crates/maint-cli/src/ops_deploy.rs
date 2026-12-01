@@ -51,14 +51,14 @@ pub(crate) struct DeployReport {
     pub verify: Option<VerifyProdReport>,
 }
 
-fn sha256_hex(path: &Path) -> anyhow::Result<(String, u64)> {
+pub(crate) fn sha256_hex(path: &Path) -> anyhow::Result<(String, u64)> {
     let bytes = fs::read(path)?;
     let mut h = Sha256::new();
     h.update(&bytes);
     Ok((hex::encode(h.finalize()), bytes.len() as u64))
 }
 
-fn find_repo_root_near(src_bin: &Path) -> Option<PathBuf> {
+pub(crate) fn find_repo_root_near(src_bin: &Path) -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("Cargo.toml").is_file() && cwd.join("crates").is_dir() {
             return Some(cwd);
@@ -70,7 +70,7 @@ fn find_repo_root_near(src_bin: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
+pub(crate) fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
     let Some(root) = repo_root else {
         return "standalone".to_owned();
     };
@@ -85,6 +85,86 @@ fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+pub(crate) fn probe_binary_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
+    if let Some(pe_ver_str) = maint_win32::read_pe_file_version(exe) {
+        let pe_ver = maint_core::SemVer3::parse_strict(&pe_ver_str).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid PE FileVersion resource in {}: {:?} ({e})",
+                exe.display(),
+                pe_ver_str
+            )
+        })?;
+        // Verify CLI --version parity directly for Medium-IL binaries (maintd-sys carries requireAdministrator).
+        let is_sys_daemon = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("maintd-sys.exe"));
+        if !is_sys_daemon || maint_win32::is_current_process_admin() {
+            let cli_ver = probe_cli_version(exe)?;
+            if cli_ver != pe_ver {
+                anyhow::bail!(
+                    "version drift inside {}: PE FileVersion={pe_ver}, CLI --version={cli_ver}",
+                    exe.display()
+                );
+            }
+        }
+        return Ok(pe_ver);
+    }
+    probe_cli_version(exe)
+}
+
+fn probe_cli_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
+    let out = Command::new(exe)
+        .arg("--version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "{} --version failed with code {:?}",
+            exe.display(),
+            out.status.code()
+        );
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let token = txt.split_whitespace().last().unwrap_or("");
+    maint_core::SemVer3::parse_strict(token).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid --version output from {}: {:?} ({e})",
+            exe.display(),
+            txt.trim()
+        )
+    })
+}
+
+pub(crate) fn detect_target_toolchain() -> &'static str {
+    if cfg!(target_env = "msvc") {
+        "stable-x86_64-pc-windows-msvc"
+    } else {
+        "stable-x86_64-pc-windows-gnu"
+    }
+}
+
+pub(crate) fn build_manifest_value(
+    version: maint_core::SemVer3,
+    repo_root: Option<&Path>,
+    manifest_files: BTreeMap<String, serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": 3,
+        "version": version.to_string(),
+        "semver": {
+            "major": version.major,
+            "minor": version.minor,
+            "patch": version.patch,
+        },
+        "builtAt": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "gitCommit": resolve_git_short_rev(repo_root),
+        "toolchain": detect_target_toolchain(),
+        "zeroTest": true,
+        "files": manifest_files,
+    })
 }
 
 fn check_no_pdbs_in(dir: &Path) -> anyhow::Result<()> {
@@ -135,6 +215,16 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     let src_maint = source_bin_dir.join("maint.exe");
+    let maint_ver = probe_binary_version(&src_maint)?;
+    for b in &bins[1..] {
+        let bp = source_bin_dir.join(b);
+        let ver = probe_binary_version(&bp)?;
+        if ver != maint_ver {
+            anyhow::bail!(
+                "version mismatch across staged release binaries: maint.exe is {maint_ver}, {b} is {ver}"
+            );
+        }
+    }
     let help_out = Command::new(&src_maint)
         .arg("--help")
         .creation_flags(CREATE_NO_WINDOW)
@@ -194,14 +284,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     let repo_root = find_repo_root_near(&source_bin_dir);
-    let manifest_val = serde_json::json!({
-        "schema": 2,
-        "builtAt": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        "gitCommit": resolve_git_short_rev(repo_root.as_deref()),
-        "toolchain": "stable-x86_64-pc-windows-gnu",
-        "zeroTest": true,
-        "files": manifest_files,
-    });
+    let manifest_val = build_manifest_value(maint_ver, repo_root.as_deref(), manifest_files);
     let manifest_stage = stage_bin.join("maint-build-manifest.json");
     write_atomic_utf8(
         &manifest_stage,

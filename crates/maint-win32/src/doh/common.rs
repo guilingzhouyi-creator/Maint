@@ -344,13 +344,7 @@ pub(super) fn delete_doh_well_known_server(ip: &str) {
 }
 
 pub(super) fn read_doh_health(path: &Path) -> DnsHealthState {
-    if let Ok(raw) = fs::read_to_string(path) {
-        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-        if let Ok(st) = serde_json::from_str::<DnsHealthState>(trimmed) {
-            return st;
-        }
-    }
-    DnsHealthState::default()
+    maint_core::sync::read_json_no_bom(path).unwrap_or_default()
 }
 
 pub(super) fn save_doh_health(path: &Path, st: &DnsHealthState) {

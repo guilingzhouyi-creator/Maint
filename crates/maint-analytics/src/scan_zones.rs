@@ -123,7 +123,7 @@ impl ScanZoneCacheStore {
         let p = Self::cache_path(out_dir);
         fs::read_to_string(&p)
             .ok()
-            .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+            .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
             .unwrap_or_default()
     }
 

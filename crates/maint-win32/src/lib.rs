@@ -47,7 +47,9 @@ pub use os_env::{
     decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, run_command_bounded,
     run_command_in_bounded, write_maint_event, Win32PrivilegePort,
 };
-pub use pe_audit::{inspect_pe_bytes, verify_stripped_pe32_plus, PeAuditInfo};
+pub use pe_audit::{
+    inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,
+};
 pub use reg_helpers::{
     reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
 };

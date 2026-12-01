@@ -8,6 +8,7 @@ pub mod pal;
 pub mod redaction;
 pub mod store;
 pub mod sync;
+pub mod version;
 
 pub use capabilities::{
     build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot,
@@ -37,6 +38,10 @@ pub use store::RollingStore;
 pub use sync::{
     named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom, strip_utf8_bom,
     sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8,
+};
+pub use version::{
+    compute_next_version, read_workspace_version, stamp_changelog_release,
+    write_workspace_version_atomic, BumpIntent, SemVer3,
 };
 
 #[cfg(test)]

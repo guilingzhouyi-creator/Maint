@@ -134,20 +134,39 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_cargo_buckets_into(
-    policy: &Policy,
-    opts: &AutoGcOpts<'_>,
-    home: &Path,
-    dev_root_opt: Option<&Path>,
-    dev_tag: &str,
-    watermark: &str,
+struct CargoBucketScanCtx<'a> {
+    policy: &'a Policy,
+    opts: &'a AutoGcOpts<'a>,
+    home: &'a Path,
+    dev_root_opt: Option<&'a Path>,
+    dev_tag: &'a str,
+    watermark: &'a str,
     cargo_busy: bool,
-    r_breakdown: &mut BTreeMap<String, f64>,
-    candidates: &mut Vec<AutoGcCandidate>,
-    sidecar: &mut BTreeMap<String, Vec<String>>,
+}
+
+struct CargoBucketScanOut<'a> {
+    r_breakdown: &'a mut BTreeMap<String, f64>,
+    candidates: &'a mut Vec<AutoGcCandidate>,
+    sidecar: &'a mut BTreeMap<String, Vec<String>>,
+}
+
+fn scan_cargo_buckets_into(
+    ctx: &CargoBucketScanCtx<'_>,
+    out: &mut CargoBucketScanOut<'_>,
     alloc_id: &mut impl FnMut() -> String,
 ) {
+    let CargoBucketScanCtx {
+        policy,
+        opts,
+        home,
+        dev_root_opt,
+        dev_tag,
+        watermark,
+        cargo_busy,
+    } = *ctx;
+    let r_breakdown = &mut *out.r_breakdown;
+    let candidates = &mut *out.candidates;
+    let sidecar = &mut *out.sidecar;
     let live_roots = discover_live_cargo_roots(policy, home);
     let Some(cargo_build_root) = dev_root_opt
         .map(|d| d.join("cargo-build"))
@@ -286,11 +305,13 @@ fn scan_cargo_buckets_into(
                 });
             }
             push_incremental_prune_candidate(
-                &bkt,
-                &format!("{pkg} [{dev_tag}]"),
-                b_stats.physical_bytes,
-                locked,
-                inc_res,
+                IncrementalPruneInput {
+                    bkt: &bkt,
+                    label: &format!("{pkg} [{dev_tag}]"),
+                    total_bytes: b_stats.physical_bytes,
+                    locked,
+                    inc_res,
+                },
                 candidates,
                 sidecar,
                 alloc_id,
@@ -328,11 +349,13 @@ fn scan_cargo_buckets_into(
             }));
             if !is_orphan {
                 push_incremental_prune_candidate(
-                    &bkt,
-                    &format!("{rel_tag} [{dev_tag}]"),
-                    b_stats.physical_bytes,
-                    locked,
-                    inc_res,
+                    IncrementalPruneInput {
+                        bkt: &bkt,
+                        label: &format!("{rel_tag} [{dev_tag}]"),
+                        total_bytes: b_stats.physical_bytes,
+                        locked,
+                        inc_res,
+                    },
                     candidates,
                     sidecar,
                     alloc_id,
@@ -346,17 +369,27 @@ fn scan_cargo_buckets_into(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_incremental_prune_candidate(
-    bkt: &Path,
-    label: &str,
+struct IncrementalPruneInput<'a> {
+    bkt: &'a Path,
+    label: &'a str,
     total_bytes: u64,
     locked: bool,
     inc_res: (u64, Vec<PathBuf>),
+}
+
+fn push_incremental_prune_candidate(
+    spec: IncrementalPruneInput<'_>,
     candidates: &mut Vec<AutoGcCandidate>,
     sidecar: &mut BTreeMap<String, Vec<String>>,
     alloc_id: &mut impl FnMut() -> String,
 ) {
+    let IncrementalPruneInput {
+        bkt,
+        label,
+        total_bytes,
+        locked,
+        inc_res,
+    } = spec;
     let (inc_recl, inc_victims) = inc_res;
     if inc_recl < 64 * 1024 * 1024 || inc_victims.is_empty() {
         return;
@@ -503,19 +536,21 @@ fn run_auto_gc_inner(
 
     // 1. Cargo buckets under <dev_root>\cargo-build\*\* (DevDrive zone: #1 + #2 + #3)
     if want_zone(ScanZone::DevDrive) {
-        scan_cargo_buckets_into(
+        let scan_ctx = CargoBucketScanCtx {
             policy,
             opts,
-            &home,
-            dev_root_opt.as_deref(),
+            home: &home,
+            dev_root_opt: dev_root_opt.as_deref(),
             dev_tag,
-            &watermark,
+            watermark: &watermark,
             cargo_busy,
-            &mut r_breakdown,
-            &mut candidates,
-            &mut sidecar,
-            &mut alloc_id,
-        );
+        };
+        let mut scan_out = CargoBucketScanOut {
+            r_breakdown: &mut r_breakdown,
+            candidates: &mut candidates,
+            sidecar: &mut sidecar,
+        };
+        scan_cargo_buckets_into(&scan_ctx, &mut scan_out, &mut alloc_id);
 
         // 2. Cargo registry\src unpacked cache across CARGO_HOME, <dev_root>\cargo, and ~/.cargo
         for reg_src in discover_cargo_registry_src_roots(&home, dev_root_opt.as_deref()) {
@@ -773,12 +808,15 @@ fn run_auto_gc_inner(
         }
     }
 
-    let exec_out = super::executors::execute_candidates_and_lzx(
+    let exec_ctx = super::executors::AutoGcExecCtx {
         opts,
         policy,
-        &home,
+        home: &home,
         out_dir,
-        &log_file,
+        log_file: &log_file,
+    };
+    let exec_out = super::executors::execute_candidates_and_lzx(
+        &exec_ctx,
         &mut candidates,
         &mut sidecar,
         &mut alloc_id,

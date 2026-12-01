@@ -146,10 +146,8 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
     let ledger_sess_map = get_session_token_map(&ledger_con)?;
 
     let cache_path = sess_dir.join("extraction-cache.json");
-    let mut db_cache: HashMap<String, Value> = std::fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
-        .unwrap_or_default();
+    let mut db_cache: HashMap<String, Value> =
+        maint_core::sync::read_json_no_bom(&cache_path).unwrap_or_default();
 
     let ws_norm = if let (Some(pol), Some(md)) = (opts.policy, opts.main_dir) {
         WorkspaceNormCfg::from_policy(pol, md, opts.out_dir)

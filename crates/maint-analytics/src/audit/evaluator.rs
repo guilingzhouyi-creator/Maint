@@ -411,7 +411,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         let gov_state_val: Option<Value> =
             fs::read_to_string(log_dir.join("runtime-governor-state.json"))
                 .ok()
-                .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
+                .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
         let wsl_streak = gov_state_val
             .as_ref()
             .and_then(|v| v.get("wslIdleStreak").and_then(Value::as_u64))

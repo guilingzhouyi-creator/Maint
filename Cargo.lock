@@ -440,6 +440,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "flate2",
  "hex",
  "maint-analytics",
  "maint-core",

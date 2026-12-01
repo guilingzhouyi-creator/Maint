@@ -4,11 +4,13 @@ mod cli_dispatch;
 mod mcp_server;
 mod ops_bench;
 mod ops_deploy;
+mod ops_release;
 mod ops_tasks;
 mod ops_verify;
 mod plan_engine;
 mod protocol;
 mod uac_worker;
+mod zip_bundle;
 
 use clap::Parser;
 use cli_args::Cli;
@@ -121,6 +123,24 @@ mod tests {
         assert!(
             Cli::try_parse_from(["maint", "deploy", "--target", r"D:\Maint", "--dry-run"]).is_ok()
         );
+        assert!(Cli::try_parse_from(["maint", "release", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "maint",
+            "release",
+            "--bump-major",
+            "--confirm-major",
+            "--dry-run"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "maint",
+            "release",
+            "--set-minor",
+            "2",
+            "--skip-checks",
+            "--dry-run"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["maint", "bench", "--sandbox-only"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "tasks", "install", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "uac-batch", "--sys-temp", "--vss-check"]).is_ok());

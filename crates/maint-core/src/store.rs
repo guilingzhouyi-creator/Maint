@@ -64,7 +64,7 @@ where
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-        raw.trim_start_matches('\u{FEFF}')
+        crate::sync::strip_utf8_bom(&raw)
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<T>(l).ok())
@@ -139,9 +139,8 @@ where
                 }
             }
         }
-        let mut raw_lines: Vec<String> = fs::read_to_string(&self.path)
-            .unwrap_or_default()
-            .trim_start_matches('\u{FEFF}')
+        let raw_content = fs::read_to_string(&self.path).unwrap_or_default();
+        let mut raw_lines: Vec<String> = crate::sync::strip_utf8_bom(&raw_content)
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(ToOwned::to_owned)

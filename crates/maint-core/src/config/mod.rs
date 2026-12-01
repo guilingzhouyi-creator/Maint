@@ -3,7 +3,7 @@ pub mod logging_cfg;
 pub mod network_cfg;
 pub mod policy;
 
-use crate::error::{MaintError, Result};
+use crate::error::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -158,20 +158,9 @@ pub fn merge_json_overlay(base: &mut Value, overlay: Value) {
 
 /// Read JSON from `base_path`, stripping optional UTF-8 BOM, and deep-merge any sibling `*.local.json` overlay.
 pub fn load_json_with_local_overlay(base_path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(base_path).map_err(|source| MaintError::IoPath {
-        path: base_path.to_path_buf(),
-        source,
-    })?;
-    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let mut root: Value = serde_json::from_str(trimmed)?;
+    let mut root: Value = crate::sync::read_json_no_bom(base_path)?;
     if let Some(local_p) = local_overlay_path(base_path).filter(|p| p.is_file()) {
-        let local_text =
-            std::fs::read_to_string(&local_p).map_err(|source| MaintError::IoPath {
-                path: local_p.clone(),
-                source,
-            })?;
-        let local_trimmed = local_text.strip_prefix('\u{FEFF}').unwrap_or(&local_text);
-        let overlay: Value = serde_json::from_str(local_trimmed)?;
+        let overlay: Value = crate::sync::read_json_no_bom(&local_p)?;
         merge_json_overlay(&mut root, overlay);
     }
     Ok(root)

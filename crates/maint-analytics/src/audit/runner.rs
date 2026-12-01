@@ -140,18 +140,18 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let m5_wsl_events = wsl_snap.as_ref().and_then(|w| w.oc_events);
     let oc_mb = measure_opencode_db_mb(&home, is_focused_domain);
 
-    let findings_sum = resolve_findings_summary(
+    let findings_sum = resolve_findings_summary(&ResolveFindingsInput {
         opts,
-        &policy,
-        &out_dir,
+        policy: &policy,
+        out_dir: &out_dir,
         now_utc,
-        &now_iso,
+        now_iso: &now_iso,
         c_free,
         r_free,
-        dev_drv_prefix.as_deref(),
-        &hw.procs,
+        dev_drv_prefix: dev_drv_prefix.as_deref(),
+        procs: &hw.procs,
         is_focused_domain,
-    );
+    });
     let cleanable_gb = val_f64(&findings_sum.totals, "cleanableGb").unwrap_or(0.0);
     let cleanable_bytes = findings_sum
         .totals
@@ -283,15 +283,15 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let pass_cnt = constraints.iter().filter(|c| c.pass).count();
     let tot_cnt = constraints.len();
     let hist_path = rep_dir.join("history-metrics.jsonl");
-    let delta_since = record_audit_history(
-        &hist_path,
-        &log_dir,
-        opts.scope,
-        &policy,
-        &hw,
-        &pt,
+    let delta_since = record_audit_history(&AuditHistoryInput {
+        hist_path: &hist_path,
+        log_dir: &log_dir,
+        scope: opts.scope,
+        policy: &policy,
+        hw: &hw,
+        pt: &pt,
         now_utc,
-        &now_iso,
+        now_iso: &now_iso,
         verdict,
         c_free,
         r_free,
@@ -301,9 +301,9 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         agent_phys_gb,
         pass_cnt,
         tot_cnt,
-        log_an.warn_error_count,
+        warn_error_count: log_an.warn_error_count,
         is_focused_domain,
-    );
+    });
     let triage_val = build_triage_value(
         &constraints,
         &findings_sum.totals,
@@ -497,19 +497,32 @@ fn load_or_refresh_sessions(
     read_json_no_bom(&sess_json_p).ok()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_findings_summary(
-    opts: &AuditOpts<'_>,
-    policy: &Policy,
-    out_dir: &Path,
+struct ResolveFindingsInput<'a> {
+    opts: &'a AuditOpts<'a>,
+    policy: &'a Policy,
+    out_dir: &'a Path,
     now_utc: DateTime<Utc>,
-    now_iso: &str,
+    now_iso: &'a str,
     c_free: f64,
     r_free: f64,
-    dev_drv_prefix: Option<&str>,
-    procs: &[WinProcessInfo],
+    dev_drv_prefix: Option<&'a str>,
+    procs: &'a [WinProcessInfo],
     is_focused_domain: bool,
-) -> FindingsSummary {
+}
+
+fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> FindingsSummary {
+    let ResolveFindingsInput {
+        opts,
+        policy,
+        out_dir,
+        now_utc,
+        now_iso,
+        c_free,
+        r_free,
+        dev_drv_prefix,
+        procs,
+        is_focused_domain,
+    } = *input;
     if is_focused_domain {
         return FindingsSummary {
             totals: json!({
@@ -622,17 +635,16 @@ fn resolve_findings_summary(
     summary
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_audit_history(
-    hist_path: &Path,
-    log_dir: &Path,
+struct AuditHistoryInput<'a> {
+    hist_path: &'a Path,
+    log_dir: &'a Path,
     scope: AuditScope,
-    policy: &Policy,
-    hw: &HardwareSample,
-    pt: &ProcessTelemetrySummary,
+    policy: &'a Policy,
+    hw: &'a HardwareSample,
+    pt: &'a ProcessTelemetrySummary,
     now_utc: DateTime<Utc>,
-    now_iso: &str,
-    verdict: &str,
+    now_iso: &'a str,
+    verdict: &'a str,
     c_free: f64,
     r_free: f64,
     m3_used: Option<f64>,
@@ -643,7 +655,30 @@ fn record_audit_history(
     tot_cnt: usize,
     warn_error_count: usize,
     is_focused_domain: bool,
-) -> Option<Value> {
+}
+
+fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Value> {
+    let AuditHistoryInput {
+        hist_path,
+        log_dir,
+        scope,
+        policy,
+        hw,
+        pt,
+        now_utc,
+        now_iso,
+        verdict,
+        c_free,
+        r_free,
+        m3_used,
+        oc_mb,
+        cleanable_gb,
+        agent_phys_gb,
+        pass_cnt,
+        tot_cnt,
+        warn_error_count,
+        is_focused_domain,
+    } = *input;
     let prev_hist: Option<Value> = fs::read_to_string(hist_path).ok().and_then(|s| {
         strip_utf8_bom(&s)
             .lines()

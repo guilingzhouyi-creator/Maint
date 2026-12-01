@@ -93,17 +93,27 @@ pub(super) fn can_execute_candidate(
         && (cand.safe_auto || opts.approve)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AutoGcExecCtx<'a> {
+    pub opts: &'a AutoGcOpts<'a>,
+    pub policy: &'a Policy,
+    pub home: &'a Path,
+    pub out_dir: &'a Path,
+    pub log_file: &'a Path,
+}
+
 pub(super) fn execute_candidates_and_lzx(
-    opts: &AutoGcOpts<'_>,
-    policy: &Policy,
-    home: &Path,
-    out_dir: &Path,
-    log_file: &Path,
+    ctx: &AutoGcExecCtx<'_>,
     candidates: &mut Vec<AutoGcCandidate>,
     sidecar: &mut BTreeMap<String, Vec<String>>,
     alloc_id: &mut impl FnMut() -> String,
 ) -> ExecOutcome {
+    let AutoGcExecCtx {
+        opts,
+        policy,
+        home,
+        out_dir,
+        log_file,
+    } = *ctx;
     // 6. Execute approved/safe candidates FIRST for Cargo/Sccache/ToolLogs, then run multi-agent session pipeline
     let mut executed: Vec<AutoGcExecutedEntry> = Vec::new();
     let mut ledger_items: Vec<GcLedgerItem> = Vec::new();

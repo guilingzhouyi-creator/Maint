@@ -117,11 +117,8 @@ pub struct GovernorTickReport {
 }
 
 pub(super) fn load_state(path: &Path) -> GovernorState {
-    if let Ok(raw) = fs::read_to_string(path) {
-        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-        if let Ok(st) = serde_json::from_str::<GovernorState>(trimmed) {
-            return st;
-        }
+    if let Ok(st) = maint_core::sync::read_json_no_bom::<GovernorState>(path) {
+        return st;
     }
     GovernorState {
         schema: 2,

@@ -35,7 +35,7 @@ pub fn get_maint_mem_cache_analytics(
     let elev_snap: Option<Value> =
         std::fs::read_to_string(rep_dir.join("elevated-system-snapshot.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
+            .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
 
     let mut all_trend: Vec<TrendPt> = raw_trend
         .iter()

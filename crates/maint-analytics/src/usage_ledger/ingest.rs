@@ -329,7 +329,7 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
             window: None,
         });
     }
-    let records = parse_csv_records(csv_text.trim_start_matches('\u{FEFF}'));
+    let records = parse_csv_records(maint_core::strip_utf8_bom(csv_text));
     if records.len() < 2 {
         return Ok(IngestStats {
             total_csv_rows: 0,

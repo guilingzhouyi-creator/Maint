@@ -295,9 +295,7 @@ pub fn restore_dns_baseline(
         return Ok(2);
     }
 
-    let baseline: Option<DnsBaseline> = fs::read_to_string(&baseline_file)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok());
+    let baseline: Option<DnsBaseline> = maint_core::sync::read_json_no_bom(&baseline_file).ok();
     let adapter = if let Some(ref bl) = baseline {
         query_active_adapters()
             .into_iter()
@@ -346,14 +344,10 @@ pub fn restore_dns_baseline(
     let _ = set_interface_dns_servers(&adapter.guid, true, &ips6);
 
     let mut servers: HashSet<String> = HashSet::new();
-    if let Ok(raw) = fs::read_to_string(&applied_file) {
-        if let Ok(ap) =
-            serde_json::from_str::<DnsAppliedState>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-        {
-            for s in ap.ipv4.into_iter().chain(ap.ipv6) {
-                if !s.is_empty() {
-                    servers.insert(s);
-                }
+    if let Ok(ap) = maint_core::sync::read_json_no_bom::<DnsAppliedState>(&applied_file) {
+        for s in ap.ipv4.into_iter().chain(ap.ipv6) {
+            if !s.is_empty() {
+                servers.insert(s);
             }
         }
     }

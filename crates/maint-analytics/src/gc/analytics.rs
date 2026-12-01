@@ -414,21 +414,18 @@ pub fn get_maint_gc_analytics(
 
     let (mut pending_safe_gb, mut pending_total_gb, mut watermark, mut ag_gen) =
         (None, None, "UNKNOWN".to_owned(), None);
-    if let Ok(ag_raw) = std::fs::read_to_string(rep_dir.join("autogc-latest.json")) {
-        if let Ok(ag) =
-            serde_json::from_str::<Value>(ag_raw.strip_prefix('\u{FEFF}').unwrap_or(&ag_raw))
-        {
-            if let Some(sum) = ag.get("summary") {
-                pending_safe_gb = val_f64(sum, "safeImmediateGb");
-                pending_total_gb = val_f64(sum, "reclaimableGb");
-            }
-            if let Some(w) = val_str(&ag, "watermark") {
-                watermark = w;
-            }
-            ag_gen = val_str(&ag, "generatedAt")
-                .and_then(|s| parse_utc_flex(&s))
-                .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    if let Ok(ag) = maint_core::sync::read_json_no_bom::<Value>(&rep_dir.join("autogc-latest.json"))
+    {
+        if let Some(sum) = ag.get("summary") {
+            pending_safe_gb = val_f64(sum, "safeImmediateGb");
+            pending_total_gb = val_f64(sum, "reclaimableGb");
         }
+        if let Some(w) = val_str(&ag, "watermark") {
+            watermark = w;
+        }
+        ag_gen = val_str(&ag, "generatedAt")
+            .and_then(|s| parse_utc_flex(&s))
+            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     }
 
     let mut cats: Vec<CatAcc> = cat_acc.into_values().collect();

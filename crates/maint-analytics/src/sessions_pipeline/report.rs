@@ -66,7 +66,7 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> (i64, Vec<Value>) {
         let reg_map: HashMap<String, Value> =
             std::fs::read_to_string(devmem_dir.join("registry.json"))
                 .ok()
-                .and_then(|s| serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+                .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
                 .unwrap_or_default();
         if let Ok(rd) = std::fs::read_dir(devmem_dir) {
             let mut db_files: Vec<PathBuf> = rd
@@ -497,8 +497,7 @@ fn collect_magpie_memory_counts(home: &Path) -> (usize, usize, usize) {
     let Ok(raw) = std::fs::read_to_string(&idx_p) else {
         return (0, 0, 0);
     };
-    let Ok(val) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-    else {
+    let Ok(val) = serde_json::from_str::<Value>(maint_core::strip_utf8_bom(&raw)) else {
         return (0, 0, 0);
     };
     let Some(files) = val.get("files").and_then(Value::as_object) else {

@@ -298,9 +298,7 @@ pub(super) fn check_rtk_filter_trust(flt_path: &Path, trust_path: &Path) -> (boo
     let Ok(raw_trust) = std::fs::read_to_string(trust_path) else {
         return (false, 0);
     };
-    let Ok(val) =
-        serde_json::from_str::<Value>(raw_trust.strip_prefix('\u{FEFF}').unwrap_or(&raw_trust))
-    else {
+    let Ok(val) = serde_json::from_str::<Value>(maint_core::strip_utf8_bom(&raw_trust)) else {
         return (false, 0);
     };
     let Some(trusted_map) = val.get("trusted").and_then(Value::as_object) else {

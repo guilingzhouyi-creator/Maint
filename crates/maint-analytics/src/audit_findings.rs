@@ -176,83 +176,45 @@ fn scan_blind_spot_dirs(
     list
 }
 
-/// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` and `totals`.
-#[allow(clippy::too_many_lines)]
-pub fn scan_audit_findings(
-    policy: &Policy,
-    procs: &[WinProcessInfo],
-    full_scan: bool,
-) -> FindingsSummary {
-    scan_audit_findings_zoned(policy, procs, full_scan, None).0
+struct ProbeSpec {
+    zone: ScanZone,
+    id: &'static str,
+    name: &'static str,
+    path: PathBuf,
+    approval: &'static str,
+    elevate: bool,
+    cleanable: bool,
+    locked: bool,
+    note: &'static str,
+    use_phys: bool,
 }
 
-#[allow(clippy::too_many_lines)]
-pub fn scan_audit_findings_zoned(
-    policy: &Policy,
-    procs: &[WinProcessInfo],
-    full_scan: bool,
-    active_zones: Option<&HashSet<ScanZone>>,
-) -> (FindingsSummary, BTreeMap<ScanZone, Vec<AuditFinding>>) {
-    let want_zone = |z: ScanZone| active_zones.is_none_or(|s| s.contains(&z));
-    let home_str = std::env::var("USERPROFILE").unwrap_or_default();
-    let home = PathBuf::from(&home_str);
-    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    let dev_root_opt = policy.resolved_dev_drive();
-    let win_dir = std::env::var("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!(r"{}\Windows", policy.resolved_system_drive())));
-    let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+macro_rules! probe {
+    ($zone:expr, $id:expr, $name:expr, $path:expr, $approval:expr, $elevate:expr, $cleanable:expr, $locked:expr, $note:expr, $use_phys:expr) => {
+        ProbeSpec {
+            zone: $zone,
+            id: $id,
+            name: $name,
+            path: $path,
+            approval: $approval,
+            elevate: $elevate,
+            cleanable: $cleanable,
+            locked: $locked,
+            note: $note,
+            use_phys: $use_phys,
+        }
+    };
+}
+
+fn build_probe_specs(
+    home: &Path,
+    localapp: &str,
+    appdata: &str,
+    win_dir: &Path,
+    dev_root_opt: Option<&Path>,
+    running: &HashSet<&str>,
+) -> Vec<ProbeSpec> {
     let is_running = |names: &[&str]| names.iter().any(|n| running.contains(n));
-
-    let mut by_zone: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
-    let mut items: Vec<AuditFinding> = Vec::new();
-
-    if want_zone(ScanZone::OsTemp) {
-        let temp_dir = std::env::temp_dir();
-        let a1_days = or_pos_u32(policy.thresholds.a1_days, 7);
-        let (temp_tot, old_cnt, old_b) = scan_aged_temp_snapshot(&temp_dir, i64::from(a1_days));
-        let temp_old_label = format!("Temp >{}天 ({old_cnt} 项)", a1_days);
-        let os_list = vec![
-            make_finding(FindingInput {
-                id: "A1",
-                name: "Temp 全量快照",
-                path: &temp_dir,
-                bytes: temp_tot,
-                approval: "按R1",
-                elevate: false,
-                cleanable: false,
-                running_lock: false,
-                note: "默认只清 >7 天且排除构建/AI会话目录",
-            }),
-            make_finding(FindingInput {
-                id: "A1",
-                name: &temp_old_label,
-                path: &temp_dir,
-                bytes: old_b,
-                approval: "否",
-                elevate: false,
-                cleanable: old_b > 0,
-                running_lock: false,
-                note: "",
-            }),
-        ];
-        items.extend(os_list.clone());
-        by_zone.entry(ScanZone::OsTemp).or_default().extend(os_list);
-    }
-
-    struct ProbeSpec<'a> {
-        zone: ScanZone,
-        id: &'a str,
-        name: &'a str,
-        path: PathBuf,
-        approval: &'a str,
-        elevate: bool,
-        cleanable: bool,
-        locked: bool,
-        note: &'a str,
-        use_phys: bool,
-    }
     let sp = |zone: ScanZone,
               id: &'static str,
               name: &'static str,
@@ -262,19 +224,10 @@ pub fn scan_audit_findings_zoned(
               cleanable: bool,
               locked: bool,
               note: &'static str,
-              use_phys: bool| ProbeSpec {
-        zone,
-        id,
-        name,
-        path,
-        approval,
-        elevate,
-        cleanable,
-        locked,
-        note,
-        use_phys,
+              use_phys: bool| {
+        probe!(zone, id, name, path, approval, elevate, cleanable, locked, note, use_phys)
     };
-    let mut probe_specs: Vec<ProbeSpec<'static>> = vec![
+    let mut probe_specs = vec![
         sp(
             ScanZone::OsTemp,
             "A1",
@@ -520,6 +473,217 @@ pub fn scan_audit_findings_zoned(
             ),
         ]);
     }
+    probe_specs
+}
+
+fn collect_os_temp_zone(
+    policy: &Policy,
+    by_zone: &mut BTreeMap<ScanZone, Vec<AuditFinding>>,
+    items: &mut Vec<AuditFinding>,
+) {
+    let temp_dir = std::env::temp_dir();
+    let a1_days = or_pos_u32(policy.thresholds.a1_days, 7);
+    let (temp_tot, old_cnt, old_b) = scan_aged_temp_snapshot(&temp_dir, i64::from(a1_days));
+    let temp_old_label = format!("Temp >{}天 ({old_cnt} 项)", a1_days);
+    let os_list = vec![
+        make_finding(FindingInput {
+            id: "A1",
+            name: "Temp 全量快照",
+            path: &temp_dir,
+            bytes: temp_tot,
+            approval: "按R1",
+            elevate: false,
+            cleanable: false,
+            running_lock: false,
+            note: "默认只清 >7 天且排除构建/AI会话目录",
+        }),
+        make_finding(FindingInput {
+            id: "A1",
+            name: &temp_old_label,
+            path: &temp_dir,
+            bytes: old_b,
+            approval: "否",
+            elevate: false,
+            cleanable: old_b > 0,
+            running_lock: false,
+            note: "",
+        }),
+    ];
+    items.extend(os_list.clone());
+    by_zone.entry(ScanZone::OsTemp).or_default().extend(os_list);
+}
+
+fn collect_dev_drive_cargo_zone(
+    dev_root_opt: Option<&Path>,
+    by_zone: &mut BTreeMap<ScanZone, Vec<AuditFinding>>,
+    items: &mut Vec<AuditFinding>,
+) {
+    // Cargo buckets B2 on configured DevDrive\cargo-build\*\* and optional CARGO_TARGET_DIR
+    let dev_cargo_dir = dev_root_opt
+        .map(|d| d.join("cargo-build"))
+        .filter(|cb| cb.is_dir());
+    if let Some(ref cb) = dev_cargo_dir {
+        let mut buckets: Vec<PathBuf> = Vec::new();
+        if let Ok(l1) = fs::read_dir(cb) {
+            for e1 in l1.flatten() {
+                if e1.path().is_dir() {
+                    if let Ok(l2) = fs::read_dir(e1.path()) {
+                        for e2 in l2.flatten() {
+                            if e2.path().is_dir() {
+                                buckets.push(e2.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let b2_items: Vec<AuditFinding> = buckets
+            .into_par_iter()
+            .filter_map(|bkt| {
+                let b = dir_finding_bytes(&bkt, true);
+                if b < 512 * 1024 * 1024 {
+                    return None;
+                }
+                let rel = bkt
+                    .strip_prefix(cb)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_default();
+                let locked = is_file_locked(&bkt.join(".cargo-lock"));
+                let title = format!("全局 Cargo build-dir ({rel})");
+                Some(make_finding(FindingInput {
+                    id: "B2",
+                    name: &title,
+                    path: &bkt,
+                    bytes: b,
+                    approval: "按R1",
+                    elevate: false,
+                    cleanable: false,
+                    running_lock: locked,
+                    note: "[DevDrive] 可用 cargo sweep 或 AutoGc 裁剪",
+                }))
+            })
+            .collect();
+        by_zone
+            .entry(ScanZone::DevDrive)
+            .or_default()
+            .extend(b2_items.clone());
+        items.extend(b2_items);
+    }
+    if let Ok(ctd) = std::env::var("CARGO_TARGET_DIR") {
+        let ctd_trim = ctd.trim();
+        if !ctd_trim.is_empty() {
+            let ctd_p = PathBuf::from(ctd_trim);
+            let ctd_low = ctd_p.to_string_lossy().to_ascii_lowercase();
+            let covered_by_dev = dev_cargo_dir.as_ref().is_some_and(|cb| {
+                let cb_low = cb.to_string_lossy().to_ascii_lowercase();
+                ctd_low == cb_low || ctd_low.starts_with(&format!("{cb_low}\\"))
+            });
+            if !covered_by_dev && ctd_p.is_dir() {
+                let b = dir_finding_bytes_parallel(&ctd_p, true);
+                if b >= 512 * 1024 * 1024 {
+                    let locked = is_file_locked(&ctd_p.join(".cargo-lock"));
+                    let f = make_finding(FindingInput {
+                        id: "B2",
+                        name: "CARGO_TARGET_DIR",
+                        path: &ctd_p,
+                        bytes: b,
+                        approval: "按R1",
+                        elevate: false,
+                        cleanable: false,
+                        running_lock: locked,
+                        note: "[CARGO_TARGET_DIR] 可用 cargo sweep 或 AutoGc 裁剪",
+                    });
+                    by_zone
+                        .entry(ScanZone::DevDrive)
+                        .or_default()
+                        .push(f.clone());
+                    items.push(f);
+                }
+            }
+        }
+    }
+}
+
+fn collect_blind_spot_zone(
+    home: &Path,
+    localapp: &str,
+    appdata: &str,
+    by_zone: &mut BTreeMap<ScanZone, Vec<AuditFinding>>,
+    items: &mut Vec<AuditFinding>,
+) {
+    let known_skip: HashSet<&str> = [
+        "temp",
+        "windows",
+        "microsoft",
+        "packages",
+        "programs",
+        "nvidia",
+        "nvidia corporation",
+        "d3dscache",
+        "crashdumps",
+        "antigravityproxypair",
+        "pc-maintenance",
+        "wsl",
+        "code",
+        "antigravity",
+        ".cargo",
+        ".rustup",
+        ".gemini",
+        ".codex",
+        ".claude",
+        ".config",
+    ]
+    .into_iter()
+    .collect();
+    let blind = scan_blind_spot_dirs(home, localapp, appdata, &known_skip);
+    by_zone
+        .entry(ScanZone::CachesBlindspot)
+        .or_default()
+        .extend(blind.clone());
+    items.extend(blind);
+}
+
+/// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` and `totals`.
+pub fn scan_audit_findings(
+    policy: &Policy,
+    procs: &[WinProcessInfo],
+    full_scan: bool,
+) -> FindingsSummary {
+    scan_audit_findings_zoned(policy, procs, full_scan, None).0
+}
+
+pub fn scan_audit_findings_zoned(
+    policy: &Policy,
+    procs: &[WinProcessInfo],
+    full_scan: bool,
+    active_zones: Option<&HashSet<ScanZone>>,
+) -> (FindingsSummary, BTreeMap<ScanZone, Vec<AuditFinding>>) {
+    let want_zone = |z: ScanZone| active_zones.is_none_or(|s| s.contains(&z));
+    let home_str = std::env::var("USERPROFILE").unwrap_or_default();
+    let home = PathBuf::from(&home_str);
+    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let dev_root_opt = policy.resolved_dev_drive();
+    let win_dir = std::env::var("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(format!(r"{}\Windows", policy.resolved_system_drive())));
+    let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+
+    let mut by_zone: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
+    let mut items: Vec<AuditFinding> = Vec::new();
+
+    if want_zone(ScanZone::OsTemp) {
+        collect_os_temp_zone(policy, &mut by_zone, &mut items);
+    }
+
+    let mut probe_specs = build_probe_specs(
+        &home,
+        &localapp,
+        &appdata,
+        &win_dir,
+        dev_root_opt.as_deref(),
+        &running,
+    );
     probe_specs.retain(|s| want_zone(s.zone));
 
     let probed: Vec<(ScanZone, AuditFinding)> = probe_specs
@@ -555,91 +719,7 @@ pub fn scan_audit_findings_zoned(
     }
 
     if want_zone(ScanZone::DevDrive) {
-        // Cargo buckets B2 on configured DevDrive\cargo-build\*\* and optional CARGO_TARGET_DIR
-        let dev_cargo_dir = dev_root_opt
-            .as_ref()
-            .map(|d| d.join("cargo-build"))
-            .filter(|cb| cb.is_dir());
-        if let Some(ref cb) = dev_cargo_dir {
-            let mut buckets: Vec<PathBuf> = Vec::new();
-            if let Ok(l1) = fs::read_dir(cb) {
-                for e1 in l1.flatten() {
-                    if e1.path().is_dir() {
-                        if let Ok(l2) = fs::read_dir(e1.path()) {
-                            for e2 in l2.flatten() {
-                                if e2.path().is_dir() {
-                                    buckets.push(e2.path());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let b2_items: Vec<AuditFinding> = buckets
-                .into_par_iter()
-                .filter_map(|bkt| {
-                    let b = dir_finding_bytes(&bkt, true);
-                    if b < 512 * 1024 * 1024 {
-                        return None;
-                    }
-                    let rel = bkt
-                        .strip_prefix(cb)
-                        .map(|r| r.display().to_string())
-                        .unwrap_or_default();
-                    let locked = is_file_locked(&bkt.join(".cargo-lock"));
-                    let title = format!("全局 Cargo build-dir ({rel})");
-                    Some(make_finding(FindingInput {
-                        id: "B2",
-                        name: &title,
-                        path: &bkt,
-                        bytes: b,
-                        approval: "按R1",
-                        elevate: false,
-                        cleanable: false,
-                        running_lock: locked,
-                        note: "[DevDrive] 可用 cargo sweep 或 AutoGc 裁剪",
-                    }))
-                })
-                .collect();
-            by_zone
-                .entry(ScanZone::DevDrive)
-                .or_default()
-                .extend(b2_items.clone());
-            items.extend(b2_items);
-        }
-        if let Ok(ctd) = std::env::var("CARGO_TARGET_DIR") {
-            let ctd_trim = ctd.trim();
-            if !ctd_trim.is_empty() {
-                let ctd_p = PathBuf::from(ctd_trim);
-                let ctd_low = ctd_p.to_string_lossy().to_ascii_lowercase();
-                let covered_by_dev = dev_cargo_dir.as_ref().is_some_and(|cb| {
-                    let cb_low = cb.to_string_lossy().to_ascii_lowercase();
-                    ctd_low == cb_low || ctd_low.starts_with(&format!("{cb_low}\\"))
-                });
-                if !covered_by_dev && ctd_p.is_dir() {
-                    let b = dir_finding_bytes_parallel(&ctd_p, true);
-                    if b >= 512 * 1024 * 1024 {
-                        let locked = is_file_locked(&ctd_p.join(".cargo-lock"));
-                        let f = make_finding(FindingInput {
-                            id: "B2",
-                            name: "CARGO_TARGET_DIR",
-                            path: &ctd_p,
-                            bytes: b,
-                            approval: "按R1",
-                            elevate: false,
-                            cleanable: false,
-                            running_lock: locked,
-                            note: "[CARGO_TARGET_DIR] 可用 cargo sweep 或 AutoGc 裁剪",
-                        });
-                        by_zone
-                            .entry(ScanZone::DevDrive)
-                            .or_default()
-                            .push(f.clone());
-                        items.push(f);
-                    }
-                }
-            }
-        }
+        collect_dev_drive_cargo_zone(dev_root_opt.as_deref(), &mut by_zone, &mut items);
     }
 
     if want_zone(ScanZone::AiAgents) {
@@ -667,36 +747,7 @@ pub fn scan_audit_findings_zoned(
     }
 
     if full_scan && want_zone(ScanZone::CachesBlindspot) {
-        let known_skip: HashSet<&str> = [
-            "temp",
-            "windows",
-            "microsoft",
-            "packages",
-            "programs",
-            "nvidia",
-            "nvidia corporation",
-            "d3dscache",
-            "crashdumps",
-            "antigravityproxypair",
-            "pc-maintenance",
-            "wsl",
-            "code",
-            "antigravity",
-            ".cargo",
-            ".rustup",
-            ".gemini",
-            ".codex",
-            ".claude",
-            ".config",
-        ]
-        .into_iter()
-        .collect();
-        let blind = scan_blind_spot_dirs(&home, &localapp, &appdata, &known_skip);
-        by_zone
-            .entry(ScanZone::CachesBlindspot)
-            .or_default()
-            .extend(blind.clone());
-        items.extend(blind);
+        collect_blind_spot_zone(&home, &localapp, &appdata, &mut by_zone, &mut items);
     }
 
     (summarize_audit_findings(policy, items), by_zone)

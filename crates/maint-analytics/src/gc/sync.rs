@@ -44,11 +44,8 @@ pub fn sync_maint_gc_history(
     let sync_state_path = log_dir.join("gc-sync-state.json");
     let mut archive_fps: BTreeMap<String, String> = BTreeMap::new();
     if !force_rescan {
-        if let Ok(raw) = std::fs::read_to_string(&sync_state_path) {
-            let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-            if let Ok(ss) = serde_json::from_str::<GcSyncState>(trimmed) {
-                archive_fps = ss.archives;
-            }
+        if let Ok(ss) = maint_core::sync::read_json_no_bom::<GcSyncState>(&sync_state_path) {
+            archive_fps = ss.archives;
         }
     }
 

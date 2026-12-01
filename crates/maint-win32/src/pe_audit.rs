@@ -1,6 +1,9 @@
 use maint_core::error::{MaintError, Result};
 use std::fs;
 use std::path::Path;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeAuditInfo {
@@ -111,6 +114,79 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     Ok(info)
 }
 
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn query_ver_string(buf: &[u8], sub_block: &str) -> Option<String> {
+    let query_w = to_wide_nul(sub_block);
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    // SAFETY: `buf` is a valid buffer populated by `GetFileVersionInfoW` and `query_w` is NUL-terminated.
+    let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), query_w.as_ptr(), &mut ptr, &mut len) };
+    if ok == 0 || ptr.is_null() || len == 0 {
+        return None;
+    }
+    // SAFETY: `VerQueryValueW` points inside `buf` to a UTF-16 string of `len` WCHARs.
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize) };
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(slice, |i| &slice[..i]);
+    let s = String::from_utf16_lossy(trimmed).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Read the embedded Win32 PE `FileVersion` string resource without executing the target binary.
+#[must_use]
+pub fn read_pe_file_version(path: &Path) -> Option<String> {
+    let path_w = to_wide_nul(&path.to_string_lossy());
+    let mut dummy: u32 = 0;
+    // SAFETY: `path_w` is NUL-terminated UTF-16; `dummy` receives zero per Win32 docs.
+    let sz = unsafe { GetFileVersionInfoSizeW(path_w.as_ptr(), &mut dummy) };
+    if sz == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; sz as usize];
+    // SAFETY: `buf` is sized to `sz` bytes as returned by `GetFileVersionInfoSizeW`.
+    let got = unsafe { GetFileVersionInfoW(path_w.as_ptr(), 0, sz, buf.as_mut_ptr().cast()) };
+    if got == 0 {
+        return None;
+    }
+
+    let trans_q = to_wide_nul(r"\VarFileInfo\Translation");
+    let mut t_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut t_len: u32 = 0;
+    // SAFETY: `buf` holds valid version info bytes and `trans_q` is NUL-terminated.
+    if unsafe {
+        VerQueryValueW(
+            buf.as_ptr().cast(),
+            trans_q.as_ptr(),
+            &mut t_ptr,
+            &mut t_len,
+        )
+    } != 0
+        && !t_ptr.is_null()
+        && t_len >= 4
+    {
+        let pair_cnt = (t_len as usize) / 4;
+        // SAFETY: `VerQueryValueW` guarantees `pair_cnt` `(u16, u16)` translation pairs inside `buf`.
+        let pairs = unsafe { std::slice::from_raw_parts(t_ptr.cast::<u16>(), pair_cnt * 2) };
+        for chunk in pairs.as_chunks::<2>().0 {
+            let sub = format!(
+                r"\StringFileInfo\{:04x}{:04x}\FileVersion",
+                chunk[0], chunk[1]
+            );
+            if let Some(v) = query_ver_string(&buf, &sub) {
+                return Some(v);
+            }
+        }
+    }
+
+    query_ver_string(&buf, r"\StringFileInfo\040904b0\FileVersion")
+        .or_else(|| query_ver_string(&buf, r"\StringFileInfo\040904E4\FileVersion"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +221,14 @@ mod tests {
         let sym_info = inspect_pe_bytes(&with_sym, "sym.exe");
         assert!(sym_info.is_ok());
         assert!(!sym_info.map_or(true, |v| v.is_clean_stripped()));
+    }
+
+    #[test]
+    fn read_pe_file_version_reads_system_binary_without_executing() {
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        if cmd_exe.is_file() {
+            let ver = read_pe_file_version(cmd_exe);
+            assert!(ver.is_some(), "expected FileVersion on cmd.exe");
+        }
     }
 }

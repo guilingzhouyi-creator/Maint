@@ -10,14 +10,10 @@ use maint_win32::os_env::is_current_process_admin;
 use maint_win32::snapshot_process_names;
 use maint_win32::sync::NamedMutex;
 use serde_json::{json, Value};
-use std::fs;
 use std::path::Path;
 
 fn read_state_json(path: &Path) -> Value {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
-        .unwrap_or(Value::Null)
+    maint_core::sync::read_json_no_bom(path).unwrap_or(Value::Null)
 }
 
 pub(crate) fn build_capabilities_payload_for_home(
@@ -40,6 +36,7 @@ pub(crate) fn build_capabilities_payload_for_home(
         .unwrap_or_else(|| default_agent_adapters().len());
     json!({
         "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
         "admin": is_current_process_admin(),
         "maintHome": main_dir.display().to_string(),
         "homeSource": home_res.source,

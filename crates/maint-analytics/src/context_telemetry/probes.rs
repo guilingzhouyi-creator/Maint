@@ -142,28 +142,24 @@ pub struct GlobalContextAudit {
 pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
     let read_eager = |mcp_path: &Path, server_key: &str| -> Vec<String> {
         let mut out = Vec::new();
-        if let Ok(raw) = std::fs::read_to_string(mcp_path) {
-            if let Ok(val) =
-                serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+        if let Ok(val) = maint_core::sync::read_json_no_bom::<Value>(mcp_path) {
+            if let Some(tools) = val
+                .get("mcpServers")
+                .and_then(|s| s.get(server_key))
+                .and_then(|s| s.get("tools"))
+                .and_then(Value::as_object)
             {
-                if let Some(tools) = val
-                    .get("mcpServers")
-                    .and_then(|s| s.get(server_key))
-                    .and_then(|s| s.get("tools"))
-                    .and_then(Value::as_object)
-                {
-                    for (k, v) in tools {
-                        let is_eager = v
-                            .as_object()
-                            .and_then(|m| m.get("eager"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        if v.is_object() && is_eager {
-                            out.push(k.clone());
-                        }
+                for (k, v) in tools {
+                    let is_eager = v
+                        .as_object()
+                        .and_then(|m| m.get("eager"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if v.is_object() && is_eager {
+                        out.push(k.clone());
                     }
-                    out.sort();
                 }
+                out.sort();
             }
         }
         out
@@ -174,18 +170,16 @@ pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
     let rule_bytes = std::fs::metadata(pdir.join("rules").join("AGENTS.md"))
         .map(|m| m.len())
         .unwrap_or(0);
-    let version = std::fs::read_to_string(pdir.join("plugin.json"))
+    let version = maint_core::sync::read_json_no_bom::<Value>(&pdir.join("plugin.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
         .and_then(|v| val_str(&v, "version"));
 
     let cache_dir = cfg_dir
         .parent()
         .map(|g| g.join("cache").join("agy-fast"))
         .unwrap_or_default();
-    let auto_update = std::fs::read_to_string(cache_dir.join("config.json"))
+    let auto_update = maint_core::sync::read_json_no_bom::<Value>(&cache_dir.join("config.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
         .and_then(|v| val_str(&v, "autoUpdate"));
     let (mut spills_count, mut spills_bytes) = (0usize, 0u64);
     if let Ok(rd) = std::fs::read_dir(cache_dir.join("spills")) {
@@ -290,15 +284,11 @@ pub fn audit_global_context(home: &Path) -> GlobalContextAudit {
 
     let mut disabled_set: BTreeSet<String> = BTreeSet::new();
     let cfg_json = cfg_dir.join("config.json");
-    if let Ok(raw) = std::fs::read_to_string(&cfg_json) {
-        if let Ok(data) =
-            serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-        {
-            if let Some(plugins) = data.get("plugins").and_then(Value::as_object) {
-                for (name, meta) in plugins {
-                    if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        disabled_set.insert(name.clone());
-                    }
+    if let Ok(data) = maint_core::sync::read_json_no_bom::<Value>(&cfg_json) {
+        if let Some(plugins) = data.get("plugins").and_then(Value::as_object) {
+            for (name, meta) in plugins {
+                if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    disabled_set.insert(name.clone());
                 }
             }
         }
@@ -385,17 +375,15 @@ pub struct MagpieMcpAudit {
 pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
     let bili_p = home.join(".config").join("magpie").join("bili-saved.json");
     let mut bili_saved = BiliSavedStats::default();
-    if let Ok(raw) = std::fs::read_to_string(&bili_p) {
-        if let Ok(b) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)) {
-            let gross = val_i64(&b, "gross").unwrap_or(0);
-            let net = val_i64(&b, "net").unwrap_or(0);
-            bili_saved = BiliSavedStats {
-                folds: Some(val_i64(&b, "folds").unwrap_or(0)),
-                requests: Some(val_i64(&b, "requests").unwrap_or(0)),
-                saved_chars: Some((gross - net).max(0)),
-                usd: Some(val_f64(&b, "usd").unwrap_or(0.0)),
-            };
-        }
+    if let Ok(b) = maint_core::sync::read_json_no_bom::<Value>(&bili_p) {
+        let gross = val_i64(&b, "gross").unwrap_or(0);
+        let net = val_i64(&b, "net").unwrap_or(0);
+        bili_saved = BiliSavedStats {
+            folds: Some(val_i64(&b, "folds").unwrap_or(0)),
+            requests: Some(val_i64(&b, "requests").unwrap_or(0)),
+            saved_chars: Some((gross - net).max(0)),
+            usd: Some(val_f64(&b, "usd").unwrap_or(0.0)),
+        };
     }
 
     let mut active_mcp: BTreeSet<String> = [
@@ -409,23 +397,19 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
     .collect();
     let cfg_dir = home.join(".gemini").join("config");
     let mut disabled_plugins: BTreeSet<String> = BTreeSet::new();
-    if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("config.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)) {
-            if let Some(pls) = v.get("plugins").and_then(Value::as_object) {
-                for (pname, meta) in pls {
-                    if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        disabled_plugins.insert(pname.clone());
-                    }
+    if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cfg_dir.join("config.json")) {
+        if let Some(pls) = v.get("plugins").and_then(Value::as_object) {
+            for (pname, meta) in pls {
+                if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    disabled_plugins.insert(pname.clone());
                 }
             }
         }
     }
-    if let Ok(raw) = std::fs::read_to_string(cfg_dir.join("mcp_config.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)) {
-            if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
-                for k in srvs.keys() {
-                    active_mcp.insert(k.clone());
-                }
+    if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cfg_dir.join("mcp_config.json")) {
+        if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+            for k in srvs.keys() {
+                active_mcp.insert(k.clone());
             }
         }
     }
@@ -451,14 +435,12 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
             if disabled_plugins.contains(&pname) {
                 continue;
             }
-            if let Ok(raw) = std::fs::read_to_string(pdir.join("mcp_config.json")) {
-                if let Ok(v) =
-                    serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-                {
-                    if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
-                        for sk in srvs.keys() {
-                            active_mcp.insert(format!("{pname}_{sk}"));
-                        }
+            if let Ok(v) =
+                maint_core::sync::read_json_no_bom::<Value>(&pdir.join("mcp_config.json"))
+            {
+                if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+                    for sk in srvs.keys() {
+                        active_mcp.insert(format!("{pname}_{sk}"));
                     }
                 }
             }
@@ -551,39 +533,33 @@ pub fn audit_system_and_gc_state(out_dir: &Path) -> SystemSyncAudit {
         audit_present: au_p.is_file(),
         ..Default::default()
     };
-    if let Ok(raw) = std::fs::read_to_string(&ag_p) {
-        if let Ok(ag) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-        {
-            info.autogc_at = val_str(&ag, "generatedAt");
-            info.watermark = val_str(&ag, "watermark");
-            if let Some(drv) = ag.get("drives") {
-                info.c_free_gb = val_f64(drv, "cFreeGb");
-                info.r_free_gb = val_f64(drv, "rFreeGb");
-            }
-            if let Some(tri) = ag.get("triage") {
-                info.safe_now_gb = val_f64(tri, "safeNowGb");
-                info.safe_now_ids = crate::charts::val_str_arr(tri, "safeNowIds");
-            }
-            if let Some(sum) = ag.get("summary") {
-                info.reclaimable_gb = val_f64(sum, "reclaimableGb");
-                info.dormant_count = val_i64(sum, "dormantCount");
-            }
+    if let Ok(ag) = maint_core::sync::read_json_no_bom::<Value>(&ag_p) {
+        info.autogc_at = val_str(&ag, "generatedAt");
+        info.watermark = val_str(&ag, "watermark");
+        if let Some(drv) = ag.get("drives") {
+            info.c_free_gb = val_f64(drv, "cFreeGb");
+            info.r_free_gb = val_f64(drv, "rFreeGb");
+        }
+        if let Some(tri) = ag.get("triage") {
+            info.safe_now_gb = val_f64(tri, "safeNowGb");
+            info.safe_now_ids = crate::charts::val_str_arr(tri, "safeNowIds");
+        }
+        if let Some(sum) = ag.get("summary") {
+            info.reclaimable_gb = val_f64(sum, "reclaimableGb");
+            info.dormant_count = val_i64(sum, "dormantCount");
         }
     }
-    if let Ok(raw) = std::fs::read_to_string(&au_p) {
-        if let Ok(au) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-        {
-            info.audit_at = val_str(&au, "generatedAt");
-            info.audit_scope = val_str(&au, "scope");
-            if let Some(tri) = au.get("triage") {
-                info.audit_verdict = val_str(tri, "verdict");
-                info.audit_constraints_pass = val_i64(tri, "constraintsPass");
-                info.audit_constraints_tot = val_i64(tri, "constraintsTot");
-            }
-            if let Some(lh) = au.get("logsHealth") {
-                info.audit_warn_err_24h = Some(val_i64(lh, "warnError24h").unwrap_or(0));
-                info.audit_incidents = Some(val_i64(lh, "incidentBundles").unwrap_or(0));
-            }
+    if let Ok(au) = maint_core::sync::read_json_no_bom::<Value>(&au_p) {
+        info.audit_at = val_str(&au, "generatedAt");
+        info.audit_scope = val_str(&au, "scope");
+        if let Some(tri) = au.get("triage") {
+            info.audit_verdict = val_str(tri, "verdict");
+            info.audit_constraints_pass = val_i64(tri, "constraintsPass");
+            info.audit_constraints_tot = val_i64(tri, "constraintsTot");
+        }
+        if let Some(lh) = au.get("logsHealth") {
+            info.audit_warn_err_24h = Some(val_i64(lh, "warnError24h").unwrap_or(0));
+            info.audit_incidents = Some(val_i64(lh, "incidentBundles").unwrap_or(0));
         }
     }
     info
@@ -678,13 +654,12 @@ pub fn audit_workspace_context(ws_root: &Path) -> WorkspaceContextFull {
 
     let sub_dir = ws_root.join(".agents").join("subagents");
     let mut preset_names = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(sub_dir.join("subagent-catalog.json")) {
-        if let Ok(cat) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-        {
-            if let Some(presets) = cat.get("presets").and_then(Value::as_object) {
-                preset_names = presets.keys().cloned().collect();
-                preset_names.sort();
-            }
+    if let Ok(cat) =
+        maint_core::sync::read_json_no_bom::<Value>(&sub_dir.join("subagent-catalog.json"))
+    {
+        if let Some(presets) = cat.get("presets").and_then(Value::as_object) {
+            preset_names = presets.keys().cloned().collect();
+            preset_names.sort();
         }
     }
     let mut agent_md_bytes = 0u64;
@@ -723,14 +698,12 @@ pub fn audit_workspace_context(ws_root: &Path) -> WorkspaceContextFull {
                     dup_skills,
                 });
             }
-            if let Ok(raw) = std::fs::read_to_string(pdir.join("mcp_config.json")) {
-                if let Ok(mc) =
-                    serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-                {
-                    if let Some(m) = mc.get("mcpServers").and_then(Value::as_object) {
-                        for k in m.keys() {
-                            ws_mcp_set.insert(k.clone());
-                        }
+            if let Ok(mc) =
+                maint_core::sync::read_json_no_bom::<Value>(&pdir.join("mcp_config.json"))
+            {
+                if let Some(m) = mc.get("mcpServers").and_then(Value::as_object) {
+                    for k in m.keys() {
+                        ws_mcp_set.insert(k.clone());
                     }
                 }
             }

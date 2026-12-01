@@ -217,10 +217,8 @@ pub(super) fn collect_transcript_telemetry(
     recent_days: i64,
 ) -> (TranscriptAgg, usize) {
     let brain_dir = home.join(".gemini").join("antigravity").join("brain");
-    let cache: HashMap<String, TranscriptCacheEntry> = std::fs::read_to_string(cache_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)).ok())
-        .unwrap_or_default();
+    let cache: HashMap<String, TranscriptCacheEntry> =
+        maint_core::sync::read_json_no_bom(cache_path).unwrap_or_default();
 
     let now = now_unix_secs();
     let mut new_cache: BTreeMap<String, TranscriptCacheEntry> = BTreeMap::new();

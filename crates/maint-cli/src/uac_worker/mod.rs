@@ -238,13 +238,13 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     apply_tasks_and_restart(&plan, &main_dir, &policy, &mut executed, &mut errors);
     apply_manual_note_and_git(&plan, &main_dir, &policy, &mut executed, &mut errors);
 
-    record_uac_ledger_and_done(
+    record_uac_ledger_and_done(UacFinalizeCtx {
         plan_path,
-        &main_dir,
-        &out_dir,
-        &op_id,
-        &sys_drv,
-        dev_drv_opt.as_deref(),
+        main_dir: &main_dir,
+        out_dir: &out_dir,
+        op_id: &op_id,
+        sys_drv: &sys_drv,
+        dev_drv_opt: dev_drv_opt.as_deref(),
         c_before,
         r_before,
         tot_mb,
@@ -253,7 +253,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         items,
         executed,
         errors,
-    )
+    })
 }
 
 fn apply_task_and_msi_actions(
@@ -623,14 +623,13 @@ fn apply_manual_note_and_git(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_uac_ledger_and_done(
-    plan_path: &Path,
-    main_dir: &Path,
-    out_dir: &Path,
-    op_id: &str,
-    sys_drv: &str,
-    dev_drv_opt: Option<&str>,
+struct UacFinalizeCtx<'a> {
+    plan_path: &'a Path,
+    main_dir: &'a Path,
+    out_dir: &'a Path,
+    op_id: &'a str,
+    sys_drv: &'a str,
+    dev_drv_opt: Option<&'a str>,
     c_before: Option<f64>,
     r_before: Option<f64>,
     tot_mb: f64,
@@ -639,7 +638,25 @@ fn record_uac_ledger_and_done(
     items: Vec<GcLedgerItem>,
     executed: Vec<String>,
     errors: Vec<String>,
-) -> Result<UacDoneReport> {
+}
+
+fn record_uac_ledger_and_done(ctx: UacFinalizeCtx<'_>) -> Result<UacDoneReport> {
+    let UacFinalizeCtx {
+        plan_path,
+        main_dir,
+        out_dir,
+        op_id,
+        sys_drv,
+        dev_drv_opt,
+        c_before,
+        r_before,
+        tot_mb,
+        by_drive,
+        by_cat,
+        items,
+        executed,
+        errors,
+    } = ctx;
     let c_after = query_drive_free_gb(sys_drv);
     let r_after = dev_drv_opt.and_then(query_drive_free_gb);
     if tot_mb >= 0.1 {

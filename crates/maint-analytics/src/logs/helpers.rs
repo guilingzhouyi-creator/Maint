@@ -41,7 +41,7 @@ pub(super) fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
         return Vec::new();
     }
     let text = decode_win_cli_bytes(&buf);
-    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let trimmed = maint_core::strip_utf8_bom(&text);
     let mut lines: Vec<String> = if len > seek_back {
         // Drop potentially partial first line after mid-file seek
         trimmed

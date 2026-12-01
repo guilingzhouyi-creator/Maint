@@ -297,9 +297,7 @@ pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
         for (idx, line_res) in reader.lines().enumerate() {
             let Ok(mut ln) = line_res else { continue };
             if idx == 0 {
-                if let Some(stripped) = ln.strip_prefix('\u{FEFF}') {
-                    ln = stripped.to_owned();
-                }
+                ln = crate::sync::strip_utf8_bom(&ln).to_owned();
             }
             lines.push(ln);
         }
@@ -308,9 +306,7 @@ pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
         for (idx, line_res) in reader.lines().enumerate() {
             let Ok(mut ln) = line_res else { continue };
             if idx == 0 {
-                if let Some(stripped) = ln.strip_prefix('\u{FEFF}') {
-                    ln = stripped.to_owned();
-                }
+                ln = crate::sync::strip_utf8_bom(&ln).to_owned();
             }
             lines.push(ln);
         }

@@ -3,6 +3,7 @@ use crate::cli_args::{Cli, Cmd, DaemonCmd, DohCmd, ReportCmd, TasksCmd};
 use crate::mcp_server::run_mcp_serve;
 use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
 use crate::ops_deploy::{run_deploy, DeployOpts};
+use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{run_tasks_install, run_tasks_status, run_tasks_uninstall};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::plan_engine::{cmd_apply_plan, cmd_plan, cmd_rollback_plan, PlanCmdOpts};
@@ -623,9 +624,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 let health_p = sdir.join(r"archive\dns-health.json");
                 let st: Value = fs::read_to_string(&health_p)
                     .ok()
-                    .and_then(|s| {
-                        serde_json::from_str(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok()
-                    })
+                    .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
                     .unwrap_or_else(|| json!({}));
                 let out = json!({
                     "supervisorAlive": NamedMutex::is_existing(r"Global\AntigravityProxyPairSupervisor"),
@@ -839,6 +838,58 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 }
             } else {
                 println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+            }
+            Ok(if rep.ok { 0 } else { 1 })
+        }
+        Cmd::Release {
+            bump_patch,
+            bump_minor,
+            bump_major,
+            set_major,
+            set_minor,
+            set_version,
+            keep_version,
+            confirm_major,
+            skip_checks,
+            run_bench,
+            dist_dir,
+            deploy_target,
+            git_commit,
+            git_tag,
+        } => {
+            let rep = run_release(&ReleaseOpts {
+                bump_patch,
+                bump_minor,
+                bump_major,
+                set_major,
+                set_minor,
+                set_version,
+                keep_version,
+                confirm_major,
+                skip_checks,
+                run_bench,
+                dist_dir,
+                deploy_target,
+                git_commit,
+                git_tag,
+                dry_run: g_dry,
+            })?;
+            if g_fmt.is_some() || g_agent {
+                print_value(&rep, g_fmt, g_agent)?;
+            } else if rep.dry_run {
+                println!(
+                    "RELEASE_DRY_RUN prev={} next={} zip={}",
+                    rep.previous_version, rep.version, rep.zip_path
+                );
+            } else {
+                println!(
+                    "RELEASE_OK prev={} version={} zip={} bytes={} sha256={}",
+                    rep.previous_version,
+                    rep.version,
+                    rep.zip_path,
+                    rep.zip_bytes,
+                    rep.zip_sha256.as_deref().unwrap_or("-")
+                );
             }
             Ok(if rep.ok { 0 } else { 1 })
         }

@@ -157,19 +157,20 @@ pub(super) struct AllWindowTokenStats {
     pub(super) last24h: WindowTokenStats,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_win_stats(
-    reqs: i64,
-    errs: i64,
-    i_t: i64,
-    o_t: i64,
-    cr_t: i64,
-    cw_t: i64,
-    r_t: i64,
-    cost: f64,
-    cred: f64,
-) -> WindowTokenStats {
-    WindowTokenStats {
+fn build_win_stats_from_row(
+    r: &rusqlite::Row<'_>,
+    base: usize,
+) -> rusqlite::Result<WindowTokenStats> {
+    let reqs: i64 = r.get(base)?;
+    let errs: i64 = r.get(base + 1)?;
+    let i_t: i64 = r.get(base + 2)?;
+    let o_t: i64 = r.get(base + 3)?;
+    let cr_t: i64 = r.get(base + 4)?;
+    let cw_t: i64 = r.get(base + 5)?;
+    let r_t: i64 = r.get(base + 6)?;
+    let cost: f64 = r.get(base + 7)?;
+    let cred: f64 = r.get(base + 8)?;
+    Ok(WindowTokenStats {
         requests: reqs,
         ok_requests: (reqs - errs).max(0),
         error_requests: errs,
@@ -181,7 +182,7 @@ fn build_win_stats(
         cache_hit_pct: cache_hit_pct(i_t, cr_t),
         cost_usd: round_n(cost, 4),
         credits: round_n(cred, 4),
-    }
+    })
 }
 
 /// Compute all 4 time-window aggregations (`all`, `30d`, `7d`, `24h`) in a single pass over `api_calls`.
@@ -200,24 +201,11 @@ pub(super) fn query_all_window_stats(
          FROM api_calls",
         params![min_30d, min_7d, min_24h],
         |r| {
-            let slice = |base: usize| -> rusqlite::Result<WindowTokenStats> {
-                Ok(build_win_stats(
-                    r.get(base)?,
-                    r.get(base + 1)?,
-                    r.get(base + 2)?,
-                    r.get(base + 3)?,
-                    r.get(base + 4)?,
-                    r.get(base + 5)?,
-                    r.get(base + 6)?,
-                    r.get(base + 7)?,
-                    r.get(base + 8)?,
-                ))
-            };
             Ok(AllWindowTokenStats {
-                all_time: slice(0)?,
-                last30d: slice(9)?,
-                last7d: slice(18)?,
-                last24h: slice(27)?,
+                all_time: build_win_stats_from_row(r, 0)?,
+                last30d: build_win_stats_from_row(r, 9)?,
+                last7d: build_win_stats_from_row(r, 18)?,
+                last24h: build_win_stats_from_row(r, 27)?,
             })
         },
     )
@@ -233,19 +221,7 @@ pub(super) fn query_window_stats(con: &Connection, min_epoch: f64) -> Result<Win
          COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(credits),0.0) \
          FROM api_calls WHERE epoch >= ?1",
         params![min_epoch],
-        |r| {
-            Ok(build_win_stats(
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-            ))
-        },
+        |r| build_win_stats_from_row(r, 0),
     )
     .map_err(Into::into)
 }

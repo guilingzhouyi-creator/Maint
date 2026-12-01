@@ -40,6 +40,7 @@ const CIRCUIT_BREAK_AFTER: u32 = 5;
 #[derive(Debug, Parser)]
 #[command(
     name = "maintd-sys",
+    version,
     about = "Elevated ProxyBridge Supervisor + Event DoH Guard"
 )]
 struct Args {
@@ -153,6 +154,7 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     let val = serde_json::json!({
         "schema": 1,
         "daemon": "maintd-sys",
+        "version": env!("CARGO_PKG_VERSION"),
         "il": "High",
         "pid": std::process::id(),
         "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),

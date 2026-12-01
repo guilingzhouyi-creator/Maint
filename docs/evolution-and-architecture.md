@@ -13,6 +13,7 @@ flowchart LR
     P3 --> P4["Phase 4: Zero-Regression & OSS<br/>3-layer benchmark SLA gate<br/>Bilingual GitHub storefront"]
     P4 --> P5["Phase 5: Zero-Shim Single Bundle<br/>deploy / verify-prod / bench / tasks in Rust<br/>Windowless daemons & clean Win10/11 UX"]
     P5 --> P6["Phase 6: 3x Hot-Path Speedup & Generalization<br/>Loopback pre-check + parallel HW probes<br/>Zero hardcoded paths & clean modular crates"]
+    P6 --> P7["Phase 7: SemVer Release Engineering & Zero Debt<br/>Unbounded X.Y.Z auto-patch + VS_VERSION_INFO<br/>maint release Deflate ZIP + zero Clippy allows"]
 ```
 
 ---
@@ -51,6 +52,11 @@ flowchart LR
 - **~3x Latency Reduction (`~3.1s -> ~1.0s`)**: Added `< 0.5 ms` `is_loopback_http_reachable` pre-check before local WinHTTP inference probes (eliminating Windows ~2,000 ms closed-port TCP SYN retry stalls and fixing `/health/health` normalization) and overlapped `snapshot_processes` / WMI / NVML queries inside `std::thread::scope` during the `500 ms`–`2000 ms` PDH sample window in [`audit/hw_probe.rs`](../crates/maint-analytics/src/audit/hw_probe.rs).
 - **Bounded Subprocesses & Modular Decomposition**: Replaced unbounded `npm` / `uv` / `cargo-cache` / `pnpm` subprocess `.output()` calls with timeout-enforced `run_command_bounded`, centralized UTF-8 BOM stripping/JSON parsing in `maint-core`, split oversized `uac_worker.rs` and `audit/runner.rs` cleanly with zero `too_many_lines` suppressions on both orchestrators, and extracted boot-boundary unit tests.
 - **Zero-Leak Portability & Sandbox Isolation**: Removed hardcoded fallback `127.0.0.1:3435` probes, `C:\Maintenance` CLI deploy default, `C:\Windows\...` paths, and `OWNER/REPO` placeholders; routed host-specific `dev_drive_root` into `policy.local.json` overlay instead of core `policy.json`; and threaded `--out-dir` isolation cleanly through `deploy` and `verify-prod`.
+
+### Phase 7 — Automated SemVer Packaging, Win32 PE `VERSIONINFO` & Zero Technical Debt
+- **Workspace SSOT Three-Part SemVer (`maint_core::version`)**: Root `Cargo.toml` `[workspace.package].version` (`X.Y.Z`, unbounded `u64` per component) drives `maint.exe`, `maintd-user.exe`, `maintd-sys.exe`, CLI `--version`, `capabilities`, daemon snapshots, and `maint-build-manifest.json` (`schema: 3`). Automated `maint release` auto-increments `PATCH` by default while requiring explicit flags (`--bump-minor`/`--set-minor`) for `MINOR` and explicit `--confirm-major` confirmation (exit `30` guard) for `MAJOR`.
+- **Zero-Dependency Win32 `VERSIONINFO` & Cross-Toolchain Packaging**: Unified shared [`crates/build-support/winres_embed.rs`](../crates/build-support/winres_embed.rs) preserving UTF-8/`longPathAware`/`requireAdministrator` manifests alongside Win32 `VERSIONINFO` (matching full `"X.Y.Z"` strings and `sat_u16` fixed header) across both GNU `windres` and MSVC `rc.exe`/`llvm-rc`. Added deterministic pure-Rust Deflate ZIP + `SHA256SUMS` bundling (`maint release`) and GitHub Actions [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+- **Zero Remaining Technical Debt**: Consolidated all remaining production BOM reads onto `maint_core::{strip_utf8_bom, read_json_no_bom}`, read PE `FileVersion` directly in Medium IL via `GetFileVersionInfoW`/`VerQueryValueW`, and eliminated every remaining `clippy::too_many_lines` / `clippy::too_many_arguments` suppression across all production crates.
 
 ---
 

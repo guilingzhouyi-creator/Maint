@@ -35,7 +35,7 @@ pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
         decode_win_cli_bytes(raw)
     };
     text.lines()
-        .map(|l| l.trim().trim_start_matches('\u{FEFF}'))
+        .map(|l| maint_core::strip_utf8_bom(l.trim()))
         .filter(|l| !l.is_empty() && !l.contains("has no installed distributions"))
         .map(ToOwned::to_owned)
         .collect()

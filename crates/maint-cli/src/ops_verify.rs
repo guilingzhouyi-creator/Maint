@@ -320,6 +320,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
             format!("{core_rel} must stay machine-agnostic (no R:\\, C:\\CODE, or dev-memory)"),
         );
     }
+    let mut manifest_version: Option<maint_core::SemVer3> = None;
     if let Ok(mv) =
         maint_core::sync::read_json_no_bom::<Value>(&bin_dir.join("maint-build-manifest.json"))
     {
@@ -327,6 +328,53 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
             mv.get("sourceWorkspace").is_none() || mv.get("sourceWorkspace") == Some(&Value::Null),
             "maint-build-manifest.json must omit dev sourceWorkspace".to_owned(),
         );
+        let ver_parsed = mv
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(|s| maint_core::SemVer3::parse_strict(s).ok());
+        check(
+            ver_parsed.is_some(),
+            "maint-build-manifest.json must declare a strict three-part SemVer version".to_owned(),
+        );
+        manifest_version = ver_parsed;
+    }
+
+    if let Some(expected_ver) = manifest_version {
+        let expected_str = expected_ver.to_string();
+        for (label, bin, is_admin_only) in [
+            ("maint.exe", &maint_exe, false),
+            ("maintd-user.exe", &user_exe, false),
+            ("maintd-sys.exe", &sys_exe, true),
+        ] {
+            if !bin.is_file() {
+                continue;
+            }
+            if let Some(pe_ver) = maint_win32::read_pe_file_version(bin) {
+                check(
+                    pe_ver == expected_str,
+                    format!(
+                        "{label} PE FileVersion must match manifest version {expected_str}, got {pe_ver}"
+                    ),
+                );
+            }
+            if !is_admin_only || maint_win32::is_current_process_admin() {
+                let ver_probe = run_cmd_capture(bin, &["--version"]);
+                let ver_ok = ver_probe.as_ref().is_ok_and(|(c, txt)| {
+                    *c == 0
+                        && txt
+                            .split_whitespace()
+                            .last()
+                            .is_some_and(|tok| tok == expected_str)
+                });
+                check(
+                    ver_ok,
+                    format!(
+                        "{label} --version must match manifest version {expected_str}, got {:?}",
+                        ver_probe.map(|(c, t)| (c, t.trim().to_owned()))
+                    ),
+                );
+            }
+        }
     }
 
     // 4. Read-only protocol, schema, network, and doc contracts
@@ -339,6 +387,9 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         *c == 0
             && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
                 v.get("ok").and_then(Value::as_bool) == Some(true)
+                    && v.get("version")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| maint_core::SemVer3::parse_strict(s).is_ok())
                     && v.pointer("/catalogs/constraintCount")
                         .and_then(Value::as_u64)
                         .unwrap_or(0)

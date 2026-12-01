@@ -45,8 +45,7 @@ pub fn invoke_context_audit(
         let _ = build_context_analytics(home, out_dir, policy)?;
     }
 
-    let raw = std::fs::read_to_string(&ctx_json_path)?;
-    let rep: Value = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+    let rep: Value = maint_core::read_json_no_bom(&ctx_json_path)?;
 
     let t = &rep["totals"];
     let g = &rep["global"];

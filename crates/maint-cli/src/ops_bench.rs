@@ -292,9 +292,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     }
     let baseline_path = resolve_default_baseline(&exe, opts.baseline_path.as_deref())
         .ok_or_else(|| anyhow::anyhow!("missing benches/baseline.json; pass --baseline <PATH>"))?;
-    let raw_base = fs::read_to_string(&baseline_path)?;
-    let mut base: BaselineDoc =
-        serde_json::from_str(raw_base.strip_prefix('\u{FEFF}').unwrap_or(&raw_base))?;
+    let mut base: BaselineDoc = maint_core::read_json_no_bom(&baseline_path)?;
 
     let bin_dir = exe
         .parent()

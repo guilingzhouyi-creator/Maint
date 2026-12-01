@@ -282,9 +282,9 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
             let wj = d.join("workspace.json");
             if wj.is_file() {
                 if let Ok(raw) = fs::read_to_string(&wj) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(
-                        raw.strip_prefix('\u{FEFF}').unwrap_or(&raw),
-                    ) {
+                    if let Ok(v) =
+                        serde_json::from_str::<serde_json::Value>(maint_core::strip_utf8_bom(&raw))
+                    {
                         let uri_opt = v
                             .get("folder")
                             .and_then(|x| x.as_str())

@@ -44,6 +44,7 @@ const WSL_PROXY_SCRIPT: &str = "/etc/profile.d/wsl_proxy.sh";
 #[derive(Debug, Parser)]
 #[command(
     name = "maintd-user",
+    version,
     about = "Medium-IL Clash/Timezone Cascade + RuntimeGovernor"
 )]
 struct Args {
@@ -423,6 +424,7 @@ fn write_user_state_snapshot(
     let val = serde_json::json!({
         "schema": 1,
         "daemon": "maintd-user",
+        "version": env!("CARGO_PKG_VERSION"),
         "il": "Medium",
         "pid": std::process::id(),
         "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),

@@ -64,26 +64,20 @@ pub fn invoke_maint_log_distill(
     with_named_mutex(&mtx_name, 1500, || {
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut seen_stats: HashMap<String, DistillStatsEntry> = HashMap::new();
-        if let Ok(raw_idx) = std::fs::read_to_string(&idx_path) {
-            let trimmed = raw_idx.strip_prefix('\u{FEFF}').unwrap_or(&raw_idx);
-            if let Ok(parsed) = serde_json::from_str::<DistillIndex>(trimmed) {
-                for k in parsed.extracted_days {
-                    seen_keys.insert(k.to_ascii_lowercase());
-                }
-                for (k, v) in parsed.extracted_stats {
-                    seen_stats.insert(k.to_ascii_lowercase(), v);
-                }
+        if let Ok(parsed) = maint_core::sync::read_json_no_bom::<DistillIndex>(&idx_path) {
+            for k in parsed.extracted_days {
+                seen_keys.insert(k.to_ascii_lowercase());
+            }
+            for (k, v) in parsed.extracted_stats {
+                seen_stats.insert(k.to_ascii_lowercase(), v);
             }
         }
 
         let mut inc_meta_map: BTreeMap<String, IncidentMeta> = BTreeMap::new();
-        if let Ok(raw_sidx) = std::fs::read_to_string(&s_idx_path) {
-            let trimmed = raw_sidx.strip_prefix('\u{FEFF}').unwrap_or(&raw_sidx);
-            if let Ok(parsed) = serde_json::from_str::<IncidentsIndex>(trimmed) {
-                for im in parsed.incidents {
-                    if !im.id.is_empty() {
-                        inc_meta_map.insert(im.id.to_ascii_lowercase(), im);
-                    }
+        if let Ok(parsed) = maint_core::sync::read_json_no_bom::<IncidentsIndex>(&s_idx_path) {
+            for im in parsed.incidents {
+                if !im.id.is_empty() {
+                    inc_meta_map.insert(im.id.to_ascii_lowercase(), im);
                 }
             }
         }

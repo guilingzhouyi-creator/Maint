@@ -199,9 +199,9 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
     let doh_cfg_p = proxy_dir.join(r"archive\dns-doh-config.json");
     let doh_health_p = proxy_dir.join(r"archive\dns-health.json");
     let doh_cfg = DnsDohConfig::load(&doh_cfg_p).ok();
-    let doh_health = fs::read_to_string(&doh_health_p).ok().and_then(|s| {
-        serde_json::from_str::<DnsHealthState>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok()
-    });
+    let doh_health = fs::read_to_string(&doh_health_p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DnsHealthState>(maint_core::strip_utf8_bom(&s)).ok());
     let adapters = query_active_adapters();
     let primary_dns: Vec<String> = adapters
         .first()
