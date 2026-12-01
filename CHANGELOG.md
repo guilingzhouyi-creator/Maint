@@ -5,6 +5,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 - **3-Layer Zero-Regression Benchmark System**:
   - Zero-dependency `[[bench]] harness = false` Rust microbenchmarks in `maint-core`, `maint-win32`, and `maint-analytics` with percentile reporting (`min`/`p50`/`mean`/`p95`/`max` + JSONL).
