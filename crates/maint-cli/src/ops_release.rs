@@ -547,9 +547,21 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         })?;
         let bench_ms = bench_sw.elapsed().as_millis() as u64;
         if !bench.ok {
+            let failed_list: Vec<String> = bench
+                .results
+                .iter()
+                .filter(|r| r.status == "FAIL")
+                .map(|r| {
+                    format!(
+                        "{}/{}={}{} (max={}{})",
+                        r.layer, r.metric, r.current, r.unit, r.max_sla, r.unit
+                    )
+                })
+                .collect();
             anyhow::bail!(
-                "release benchmark gate failed (failures={})",
-                bench.fail_count
+                "release benchmark gate failed (failures={}): {}",
+                bench.fail_count,
+                failed_list.join("; ")
             );
         }
         gates.push(VerificationGateEntry {
