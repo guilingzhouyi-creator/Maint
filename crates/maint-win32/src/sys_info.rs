@@ -172,6 +172,14 @@ pub fn query_sysmain_state() -> String {
 /// Resolve executables in `PATH` without spawning `where.exe` (skips empty stubs & Store Python aliases).
 #[must_use]
 pub fn find_path_executables(commands: &[&str]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = commands
+        .iter()
+        .map(|&cmd| (cmd.to_owned(), Vec::new()))
+        .collect();
+    if commands.is_empty() {
+        return out;
+    }
+
     let raw_path = std::env::var("PATH").unwrap_or_default();
     let mut path_dirs = Vec::new();
     let mut seen_dirs = HashSet::new();
@@ -180,8 +188,7 @@ pub fn find_path_executables(commands: &[&str]) -> BTreeMap<String, Vec<String>>
         if clean.is_empty() {
             continue;
         }
-        let low = clean.to_ascii_lowercase();
-        if seen_dirs.insert(low) && Path::new(clean).is_dir() {
+        if seen_dirs.insert(clean.to_ascii_lowercase()) {
             path_dirs.push(clean.to_owned());
         }
     }
@@ -189,37 +196,64 @@ pub fn find_path_executables(commands: &[&str]) -> BTreeMap<String, Vec<String>>
     let raw_ext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
     let exts: Vec<String> = raw_ext
         .split(';')
-        .map(|s| s.trim().to_owned())
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut out = BTreeMap::new();
-    for &cmd in commands {
-        let mut hits = Vec::new();
-        for dir in &path_dirs {
-            let mut matched = None;
-            for ext in &exts {
-                let cand = Path::new(dir).join(format!("{cmd}{ext}"));
-                if cand.is_file() {
-                    let cs = cand.to_string_lossy();
-                    if cs
-                        .to_ascii_lowercase()
-                        .contains(r"\microsoft\windowsapps\python")
-                    {
-                        continue;
-                    }
-                    if cand.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    matched = Some(cs.into_owned());
-                    break;
-                }
+    let mut targets: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::with_capacity(commands.len() * exts.len().max(1));
+    for (cmd_idx, &cmd) in commands.iter().enumerate() {
+        let cmd_low = cmd.to_ascii_lowercase();
+        for (ext_idx, ext) in exts.iter().enumerate() {
+            targets
+                .entry(format!("{cmd_low}{ext}"))
+                .or_insert((cmd_idx, ext_idx));
+        }
+    }
+
+    let mut per_cmd_hits: Vec<Vec<String>> = vec![Vec::new(); commands.len()];
+    for dir in &path_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let dir_low = dir.to_ascii_lowercase();
+        let is_windows_apps = dir_low.ends_with(r"\microsoft\windowsapps")
+            || dir_low.contains(r"\microsoft\windowsapps\");
+        let mut best_in_dir: Vec<Option<(usize, String)>> = vec![None; commands.len()];
+
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let fname_low = fname.to_string_lossy().to_ascii_lowercase();
+            let Some(&(cmd_idx, ext_idx)) = targets.get(&fname_low) else {
+                continue;
+            };
+            if best_in_dir[cmd_idx]
+                .as_ref()
+                .is_some_and(|(cur_ext, _)| *cur_ext <= ext_idx)
+            {
+                continue;
             }
-            if let Some(m) = matched {
-                hits.push(m);
+            if is_windows_apps && fname_low.starts_with("python") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() && meta.len() > 0 {
+                let full_path = entry.path().to_string_lossy().into_owned();
+                best_in_dir[cmd_idx] = Some((ext_idx, full_path));
             }
         }
-        out.insert(cmd.to_owned(), hits);
+
+        for (cmd_idx, hit) in best_in_dir.into_iter().enumerate() {
+            if let Some((_, full_path)) = hit {
+                per_cmd_hits[cmd_idx].push(full_path);
+            }
+        }
+    }
+
+    for (cmd_idx, &cmd) in commands.iter().enumerate() {
+        out.insert(cmd.to_owned(), std::mem::take(&mut per_cmd_hits[cmd_idx]));
     }
     out
 }

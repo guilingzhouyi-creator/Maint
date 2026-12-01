@@ -305,6 +305,58 @@ pub const CLEAN_CATALOG: &[CleanRuleEntry] = &[
         note: "[DevDrive] 跨工作区共享缓存",
         lock_procs: &[],
     },
+    CleanRuleEntry {
+        id: "A4",
+        zone: ScanZone::CachesBlindspot,
+        name: "Python pip 缓存",
+        path_origin: CatalogPathOrigin::LocalAppData(r"pip\Cache"),
+        approval: "按R1",
+        action_tier: "T1_USER_AUTO_SAFE",
+        elevate: false,
+        cleanable: false,
+        use_phys: false,
+        note: "pip 缓存，可按需安全重建",
+        lock_procs: &[],
+    },
+    CleanRuleEntry {
+        id: "A4",
+        zone: ScanZone::CachesBlindspot,
+        name: "Go build 编译缓存",
+        path_origin: CatalogPathOrigin::LocalAppData("go-build"),
+        approval: "按R1",
+        action_tier: "T1_USER_AUTO_SAFE",
+        elevate: false,
+        cleanable: false,
+        use_phys: false,
+        note: "Go 编译缓存，可安全重建",
+        lock_procs: &[],
+    },
+    CleanRuleEntry {
+        id: "A13",
+        zone: ScanZone::AiAgents,
+        name: "Electron缓存: Cursor",
+        path_origin: CatalogPathOrigin::AppData("Cursor"),
+        approval: "按R1",
+        action_tier: "T2_CONFIRM",
+        elevate: false,
+        cleanable: false,
+        use_phys: false,
+        note: "应用运行中，跳过",
+        lock_procs: &["cursor", "cursor.exe"],
+    },
+    CleanRuleEntry {
+        id: "B1",
+        zone: ScanZone::CachesBlindspot,
+        name: "NuGet 包缓存",
+        path_origin: CatalogPathOrigin::UserHome(r".nuget\packages"),
+        approval: "按R1",
+        action_tier: "T2_CONFIRM",
+        elevate: false,
+        cleanable: false,
+        use_phys: false,
+        note: ".NET NuGet 离线包缓存",
+        lock_procs: &[],
+    },
 ];
 
 /// Materialize all applicable [`CLEAN_CATALOG`] probe specs for the host directories.
@@ -354,7 +406,7 @@ mod tests {
 
     #[test]
     fn clean_catalog_entries_are_well_formed_and_consistent() {
-        assert_eq!(CLEAN_CATALOG.len(), 20);
+        assert_eq!(CLEAN_CATALOG.len(), 24);
         for e in CLEAN_CATALOG {
             assert!(!e.id.is_empty());
             assert!(!e.name.is_empty());

@@ -42,6 +42,57 @@ pub struct ProxyCapability {
     pub clash_detected: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WindowsOptimizationCapability {
+    #[serde(rename = "defenderRtpEnabled", default)]
+    pub defender_rtp_enabled: Option<bool>,
+    #[serde(rename = "devDriveProtection", default)]
+    pub dev_drive_protection: Option<bool>,
+    #[serde(rename = "defenderExclusionPathsCount", default)]
+    pub defender_exclusion_paths_count: usize,
+    #[serde(rename = "memoryCompressionRunning", default)]
+    pub memory_compression_running: bool,
+    #[serde(rename = "wslConfigPresent", default)]
+    pub wsl_config_present: bool,
+    #[serde(rename = "wslAutoMemoryReclaim", default)]
+    pub wsl_auto_memory_reclaim: Option<String>,
+    #[serde(rename = "wslSparseVhdConfigured", default)]
+    pub wsl_sparse_vhd_configured: Option<bool>,
+}
+
+/// Parse `%USERPROFILE%\.wslconfig` INI settings for generalized WSL2 memory/VHD optimization telemetry.
+#[must_use]
+pub fn parse_wslconfig_settings(raw: &str) -> (Option<String>, Option<bool>) {
+    let mut reclaim = None;
+    let mut sparse = None;
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "automemoryreclaim" if !val.is_empty() => {
+                reclaim = Some(val.to_owned());
+            }
+            "sparsevhd" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "true" | "1" | "yes") {
+                    sparse = Some(true);
+                } else if matches!(low.as_str(), "false" | "0" | "no") {
+                    sparse = Some(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    (reclaim, sparse)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredAgentStore {
     pub id: String,
@@ -79,6 +130,10 @@ pub struct CapabilityRegistry {
     pub agent_stores: Vec<DiscoveredAgentStore>,
     #[serde(rename = "memoryBridgeAvailable")]
     pub memory_bridge_available: bool,
+    #[serde(default)]
+    pub toolchains: Vec<String>,
+    #[serde(rename = "windowsOptimization", default)]
+    pub windows_optimization: WindowsOptimizationCapability,
     #[serde(rename = "degradedOrSkipped")]
     pub degraded_or_skipped: Vec<SkippedCapability>,
 }
@@ -96,6 +151,8 @@ pub struct ProbeSnapshot {
     pub proxy_stack: ProxyCapability,
     pub agent_stores: Vec<DiscoveredAgentStore>,
     pub memory_bridge_available: bool,
+    pub toolchains: Vec<String>,
+    pub windows_optimization: WindowsOptimizationCapability,
 }
 
 /// Construct a deterministic `CapabilityRegistry` classifying optional subsystems gracefully.
@@ -154,6 +211,8 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
         proxy_stack: snap.proxy_stack,
         agent_stores: snap.agent_stores,
         memory_bridge_available: snap.memory_bridge_available,
+        toolchains: snap.toolchains,
+        windows_optimization: snap.windows_optimization,
         degraded_or_skipped: skipped,
     }
 }
@@ -304,4 +363,24 @@ pub fn init_maint_home(
         written_files: written,
         skipped_files: skipped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_wslconfig_settings_extracts_reclaim_and_sparse_flags() {
+        let raw = "\
+# global WSL settings
+[wsl2]
+memory=12GB
+[experimental]
+autoMemoryReclaim=gradual # reclaim idle page cache
+sparseVhd = true
+";
+        let (reclaim, sparse) = parse_wslconfig_settings(raw);
+        assert_eq!(reclaim.as_deref(), Some("gradual"));
+        assert_eq!(sparse, Some(true));
+    }
 }

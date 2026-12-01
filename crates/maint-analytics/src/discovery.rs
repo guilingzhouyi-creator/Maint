@@ -1,6 +1,6 @@
 use maint_core::capabilities::{
-    build_capability_registry, CapabilityRegistry, DiscoveredAgentStore, DiscoveredVolume,
-    GpuCapability, ProbeSnapshot, ProxyCapability,
+    build_capability_registry, parse_wslconfig_settings, CapabilityRegistry, DiscoveredAgentStore,
+    DiscoveredVolume, GpuCapability, ProbeSnapshot, ProxyCapability, WindowsOptimizationCapability,
 };
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
@@ -8,6 +8,7 @@ use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use maint_win32::memory_pdh::snapshot_processes;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
+use maint_win32::sys_info::{find_path_executables, query_defender_telemetry};
 use maint_win32::wmi_storage::query_video_controllers;
 use std::path::{Path, PathBuf};
 
@@ -150,6 +151,9 @@ pub fn probe_capabilities(
         ("dsh", home_dir.join(".dsh")),
         ("claude", home_dir.join(".claude")),
         ("gemini-cli", localapp.join("gemini-cli")),
+        ("cursor", home_dir.join(".cursor")),
+        ("windsurf", home_dir.join(".windsurf")),
+        ("vscode", home_dir.join(".vscode")),
     ];
     let agent_stores: Vec<DiscoveredAgentStore> = store_candidates
         .into_iter()
@@ -164,6 +168,41 @@ pub fn probe_capabilities(
         .as_ref()
         .is_some_and(|p| p.resolved_memory_bridge_script(&res.main_dir).is_some());
 
+    const TOOLCHAIN_PROBES: &[&str] = &[
+        "cargo", "rustc", "rustup", "sccache", "node", "pnpm", "uv", "python", "go", "git", "wsl",
+        "docker", "gradle",
+    ];
+    let found_bins = find_path_executables(TOOLCHAIN_PROBES);
+    let mut toolchains: Vec<String> = TOOLCHAIN_PROBES
+        .iter()
+        .filter(|&&tool| found_bins.get(tool).is_some_and(|paths| !paths.is_empty()))
+        .map(|&tool| tool.to_owned())
+        .collect();
+    toolchains.sort();
+
+    let defender = query_defender_telemetry();
+    let mem_comp_running = procs
+        .iter()
+        .any(|p| p.name_lower.starts_with("memory compression"));
+    let wslconfig_path = home_dir.join(".wslconfig");
+    let wsl_config_present = wslconfig_path.is_file();
+    let (wsl_auto_memory_reclaim, wsl_sparse_vhd_configured) = if wsl_config_present {
+        std::fs::read_to_string(&wslconfig_path)
+            .map(|raw| parse_wslconfig_settings(&raw))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let windows_optimization = WindowsOptimizationCapability {
+        defender_rtp_enabled: defender.rtp_enabled,
+        dev_drive_protection: defender.dev_drive_protection,
+        defender_exclusion_paths_count: defender.exclusion_paths_count,
+        memory_compression_running: mem_comp_running,
+        wsl_config_present,
+        wsl_auto_memory_reclaim,
+        wsl_sparse_vhd_configured,
+    };
+
     build_capability_registry(ProbeSnapshot {
         maint_home: res.main_dir,
         home_source: res.source.to_owned(),
@@ -175,5 +214,7 @@ pub fn probe_capabilities(
         proxy_stack,
         agent_stores,
         memory_bridge_available,
+        toolchains,
+        windows_optimization,
     })
 }

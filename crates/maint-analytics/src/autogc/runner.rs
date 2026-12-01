@@ -636,6 +636,7 @@ fn run_auto_gc_inner(
         .as_deref()
         .and_then(query_drive_free_gb)
         .or(r_free);
+    let watermark_after = evaluate_r_watermark(r_after, &policy.autogc).to_owned();
 
     let pending_bytes: u64 = candidates
         .iter()
@@ -670,7 +671,7 @@ fn run_auto_gc_inner(
         generated_at: maint_core::now_iso_utc(),
         mode: mode_str.to_owned(),
         duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
-        watermark: watermark.clone(),
+        watermark: watermark_after,
         active_processes: json!({
             "cargoOrRustc": cargo_busy,
             "rustAnalyzer": ra_busy,

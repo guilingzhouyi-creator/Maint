@@ -63,6 +63,7 @@ pub(super) struct ProcessTelemetrySummary {
     pub ghost_commits: Vec<Value>,
     pub handle_leaks: Vec<Value>,
     pub rt_families: Vec<Value>,
+    pub heavy_worker_families: Vec<Value>,
     pub vmmem_priv_mb: f64,
     pub vmmem_running: bool,
     pub mcp_cnt: usize,
@@ -428,6 +429,25 @@ pub(super) fn summarize_process_telemetry(
             .unwrap_or(0.0)
             .total_cmp(&val_f64(a, "privMb").unwrap_or(0.0))
     });
+    let dup_min = or_pos_f64(policy.thresholds.m6_dup_worker_min_mb, 500.0);
+    let dup_fail = or_pos_f64(policy.thresholds.m6_dup_worker_fail_mb, 1500.0);
+    let mut heavy_worker_families: Vec<Value> = rt_families
+        .iter()
+        .filter_map(|v| {
+            let cnt = v.get("cnt").and_then(Value::as_u64).unwrap_or(0);
+            let priv_mb = val_f64(v, "privMb").unwrap_or(0.0);
+            if cnt >= 2 && priv_mb >= dup_min {
+                let mut obj = v.clone();
+                if let Some(m) = obj.as_object_mut() {
+                    m.insert("overLimit".to_owned(), json!(priv_mb >= dup_fail));
+                }
+                Some(obj)
+            } else {
+                None
+            }
+        })
+        .collect();
+    heavy_worker_families.truncate(8);
     rt_families.truncate(8);
 
     ProcessTelemetrySummary {
@@ -441,6 +461,7 @@ pub(super) fn summarize_process_telemetry(
         ghost_commits,
         handle_leaks,
         rt_families,
+        heavy_worker_families,
         vmmem_priv_mb,
         vmmem_running,
         mcp_cnt,
@@ -502,6 +523,7 @@ pub(super) fn build_m6_value(
         "bootWinPrivGb": round_n(pt.core_boot_gb + pt.early_app_gb, 2),
         "bootWinWsGb": round_n(pt.boot_ws / 1024.0, 2),
         "runtimeTopFamilies": pt.rt_families,
+        "heavyWorkerFamilies": pt.heavy_worker_families,
         "ghostCommits": pt.ghost_commits,
         "handleLeaks": pt.handle_leaks,
         "healthy": true,

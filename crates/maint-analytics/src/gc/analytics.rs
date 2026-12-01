@@ -6,7 +6,7 @@ use super::types::{
 };
 use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, Policy};
+use maint_core::config::{or_pos_f64, AutoGcCfg, Policy};
 use maint_core::discovery::maint_exe_display;
 use maint_core::error::Result;
 use maint_core::logging::read_any_log_lines;
@@ -427,6 +427,7 @@ pub fn get_maint_gc_analytics(
             .and_then(|s| parse_utc_flex(&s))
             .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     }
+    watermark = resolve_live_watermark(live_r, &watermark, pol_opt.as_ref().map(|p| &p.autogc));
 
     let mut cats: Vec<CatAcc> = cat_acc.into_values().collect();
     cats.sort_by(|a, b| b.mb.total_cmp(&a.mb));
@@ -628,4 +629,51 @@ pub fn get_maint_gc_analytics(
         recent_runs,
         insights,
     })
+}
+
+/// Resolve Dev Drive watermark dynamically from live free space instead of stale `autogc-latest.json`.
+#[must_use]
+pub(crate) fn resolve_live_watermark(
+    live_r: Option<f64>,
+    cached_watermark: &str,
+    autogc_cfg: Option<&AutoGcCfg>,
+) -> String {
+    if live_r.is_some() {
+        let default_cfg = AutoGcCfg::default();
+        let cfg = autogc_cfg.unwrap_or(&default_cfg);
+        return crate::autogc::evaluate_r_watermark(live_r, cfg).to_owned();
+    }
+    if cached_watermark.trim().is_empty() {
+        "UNKNOWN".to_owned()
+    } else {
+        cached_watermark.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_live_watermark;
+    use maint_core::config::AutoGcCfg;
+
+    #[test]
+    fn resolve_live_watermark_overrides_stale_cached_value_when_live_probe_present() {
+        let cfg = AutoGcCfg {
+            watermark_yellow_gb: 35.0,
+            watermark_red_gb: 20.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_live_watermark(Some(47.39), "YELLOW", Some(&cfg)),
+            "GREEN"
+        );
+        assert_eq!(
+            resolve_live_watermark(Some(28.5), "GREEN", Some(&cfg)),
+            "YELLOW"
+        );
+        assert_eq!(
+            resolve_live_watermark(Some(16.0), "GREEN", Some(&cfg)),
+            "RED"
+        );
+        assert_eq!(resolve_live_watermark(None, "YELLOW", Some(&cfg)), "YELLOW");
+    }
 }

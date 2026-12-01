@@ -15,7 +15,17 @@ pub fn classify_process_family(raw_name: &str) -> &str {
     match base.to_ascii_lowercase().as_str() {
         "antigravity" | "language_server" => "Antigravity",
         "code" => "Code",
+        "cursor" => "Cursor",
+        "windsurf" => "Windsurf",
+        "claude" => "Claude",
         "pf-serve-vulkan" | "magpie-bun" | "magpie" => "magpie",
+        "vmmem" | "vmmemwsl" => "WSL2",
+        "docker" | "dockerd" | "com.docker.backend" | "com.docker.build" => "Docker",
+        "podman" | "podman-machine" => "Podman",
+        "rust-analyzer" | "rust-analyzer-proc-macro-srv" | "cargo" | "rustc" | "sccache" => {
+            "RustToolchain"
+        }
+        "ollama" | "llama-server" => "LocalLLM",
         _ => base,
     }
 }
@@ -276,4 +286,23 @@ pub fn probe_inference_health(
         return Err(InferenceProbeError::HttpStatus(resp.status));
     }
     serde_json::from_slice::<Value>(&resp.body).map_err(|_| InferenceProbeError::InvalidJson)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_process_family;
+
+    #[test]
+    fn classify_process_family_normalizes_general_dev_runtimes() {
+        assert_eq!(classify_process_family("Antigravity.exe"), "Antigravity");
+        assert_eq!(classify_process_family("vmmemWSL"), "WSL2");
+        assert_eq!(classify_process_family("com.docker.backend.exe"), "Docker");
+        assert_eq!(classify_process_family("Cursor.exe"), "Cursor");
+        assert_eq!(
+            classify_process_family("rust-analyzer.exe"),
+            "RustToolchain"
+        );
+        assert_eq!(classify_process_family("ollama.exe"), "LocalLLM");
+        assert_eq!(classify_process_family("chrome.exe"), "chrome");
+    }
 }
