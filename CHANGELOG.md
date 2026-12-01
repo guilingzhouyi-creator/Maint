@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-01
+
+### Added
+- **analytics,cli,win32**: Stage 10 ledger dedup cleanup, CON-MEM-03 attribution, size/latency diet, and MCP parity (`43a8285`)
+
 ## [0.2.2] - 2026-12-01
 
 ### Added
