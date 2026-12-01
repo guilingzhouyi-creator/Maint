@@ -7,6 +7,7 @@ pub mod logging;
 pub mod math;
 pub mod pal;
 pub mod redaction;
+pub mod release_report;
 pub mod store;
 pub mod sync;
 pub mod version;
@@ -15,11 +16,11 @@ pub use capabilities::{
     build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot,
 };
 pub use changelog::{
-    compose_release_body, extract_unreleased_body, extract_version_section, lint_changelog_text,
-    parse_commits_for_changelog, parse_conventional_commit, parse_git_log_records,
-    recommend_bump_from_commits, render_commits_markdown, rewrite_unresolvable_doc_links_for_prod,
-    sync_unreleased_section, validate_commit_message, ChangelogLintReport, GitCommitInput,
-    ParsedCommit, RecommendedBump,
+    compose_release_body, extract_commit_details, extract_unreleased_body, extract_version_section,
+    lint_changelog_text, parse_commits_for_changelog, parse_conventional_commit,
+    parse_git_log_records, recommend_bump_from_commits, render_commits_markdown,
+    rewrite_unresolvable_doc_links_for_prod, sync_unreleased_section, validate_commit_message,
+    ChangelogLintReport, GitCommitInput, ParsedCommit, RecommendedBump,
 };
 pub use config::{
     expand_env_vars, normalize_win_path, DnsDohConfig, DnsHealthState, DocsContractCfg,
@@ -41,6 +42,13 @@ pub use pal::{
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
+};
+pub use release_report::{
+    append_deployment_ledger_jsonl, classify_repo_area, compute_artifact_delta,
+    parse_cargo_test_summary, parse_deployment_ledger, parse_git_numstat,
+    render_deployments_index_markdown, render_release_dossier_markdown, AreaChangeStat,
+    ArtifactDelta, BenchDeltaHighlight, CheckStatus, DeploymentLedgerEntry, ReleaseBenchSummary,
+    ReleaseChangeSummary, ReleaseDossier, VerificationGateEntry,
 };
 pub use store::RollingStore;
 pub use sync::{

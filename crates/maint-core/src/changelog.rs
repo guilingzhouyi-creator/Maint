@@ -1,7 +1,7 @@
 use crate::error::{MaintError, Result};
 use crate::sync::{read_utf8_no_bom, write_atomic_utf8};
 use crate::version::SemVer3;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -60,16 +60,18 @@ pub struct GitCommitInput {
     pub date_iso: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ParsedCommit {
     #[serde(rename = "shortHash")]
     pub short_hash: String,
     pub kind: String,
     pub scope: Option<String>,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
     pub breaking: bool,
-    #[serde(rename = "section")]
-    pub section_name: &'static str,
+    #[serde(rename = "section", default)]
+    pub section_name: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +201,40 @@ pub fn validate_commit_message(raw_msg: &str) -> Result<()> {
     Ok(())
 }
 
+/// Extract structured non-trailer bullet details from a commit message body.
+#[must_use]
+pub fn extract_commit_details(body: &str) -> Vec<String> {
+    let mut details = Vec::new();
+    for raw_line in body.lines() {
+        let tr = raw_line.trim();
+        if tr.is_empty() || tr.starts_with('#') {
+            continue;
+        }
+        let low = tr.to_ascii_lowercase();
+        if low.starts_with("breaking change:")
+            || low.starts_with("breaking-change:")
+            || low.starts_with("signed-off-by:")
+            || low.starts_with("co-authored-by:")
+            || low.starts_with("reviewed-by:")
+            || low.starts_with("acked-by:")
+        {
+            continue;
+        }
+        let cleaned = tr
+            .strip_prefix("- ")
+            .or_else(|| tr.strip_prefix("* "))
+            .unwrap_or(tr)
+            .trim();
+        if !cleaned.is_empty() {
+            details.push(cleaned.to_owned());
+            if details.len() >= 12 {
+                break;
+            }
+        }
+    }
+    details
+}
+
 /// Parse one git commit into structured changelog metadata, filtering release-chore commits.
 #[must_use]
 pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
@@ -210,6 +246,7 @@ pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
         .body
         .lines()
         .any(|l| l.starts_with("BREAKING CHANGE:") || l.starts_with("BREAKING-CHANGE:"));
+    let details = extract_commit_details(&c.body);
 
     if let Some((kind, scope, head_bang, desc)) = split_conventional_header(subj) {
         if kind == "chore"
@@ -234,8 +271,9 @@ pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
             kind: kind.to_owned(),
             scope: scope.map(str::to_owned),
             description: desc.to_owned(),
+            details,
             breaking,
-            section_name: sec.heading(),
+            section_name: sec.heading().to_owned(),
         });
     }
 
@@ -249,8 +287,9 @@ pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
         kind: "chore".to_owned(),
         scope: None,
         description: subj.to_owned(),
+        details,
         breaking: body_breaking,
-        section_name: sec.heading(),
+        section_name: sec.heading().to_owned(),
     })
 }
 
@@ -295,21 +334,21 @@ pub fn extract_unreleased_body(changelog_text: &str) -> String {
 /// Render parsed commits grouped into Keep-a-Changelog sections, deduplicating short hashes already present in `filter_existing`.
 #[must_use]
 pub fn render_commits_markdown(commits: &[ParsedCommit], filter_existing: &str) -> String {
-    let mut by_sec: BTreeMap<usize, (&'static str, Vec<&ParsedCommit>)> = BTreeMap::new();
+    let mut by_sec: BTreeMap<usize, (&str, Vec<&ParsedCommit>)> = BTreeMap::new();
     for c in commits {
         if !c.short_hash.is_empty() && filter_existing.contains(&c.short_hash) {
             continue;
         }
-        let order = match c.section_name {
-            "### Breaking Changes" => 0,
-            "### Added" => 1,
-            "### Fixed" => 2,
-            "### Performance" => 3,
-            _ => 4,
+        let (order, heading) = match c.section_name.as_str() {
+            "### Breaking Changes" => (0, "### Breaking Changes"),
+            "### Added" => (1, "### Added"),
+            "### Fixed" => (2, "### Fixed"),
+            "### Performance" => (3, "### Performance"),
+            _ => (4, "### Changed"),
         };
         by_sec
             .entry(order)
-            .or_insert_with(|| (c.section_name, Vec::new()))
+            .or_insert_with(|| (heading, Vec::new()))
             .1
             .push(c);
     }
@@ -332,6 +371,9 @@ pub fn render_commits_markdown(commits: &[ParsedCommit], filter_existing: &str) 
             };
             out.push_str(&line);
             out.push('\n');
+            for detail in &c.details {
+                let _ = writeln!(out, "  - {detail}");
+            }
         }
     }
     out.trim_end().to_owned()
@@ -631,18 +673,21 @@ mod tests {
         assert!(validate_commit_message("unknown(core): oops").is_err());
 
         let raw =
-            "aaaa1111\x1faaaa111\x1ffeat(analytics): add ReFS CoW dedup\x1f\x1f2026-12-01\x1e\
+            "aaaa1111\x1faaaa111\x1ffeat(analytics): add ReFS CoW dedup\x1f- Wire DeviceIoControl extent cloning\n- Add dry-run safety guard\nCo-authored-by: bot <bot@example.com>\x1f2026-12-01\x1e\
                    bbbb2222\x1fbbbb222\x1ffix(win32): handle BOM\x1f\x1f2026-12-01\x1e\
                    cccc3333\x1fcccc333\x1fchore(release): v0.2.1\x1f\x1f2026-12-01\x1e";
         let inputs = parse_git_log_records(raw);
         assert_eq!(inputs.len(), 3);
         let parsed = parse_commits_for_changelog(&inputs);
         assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].details.len(), 2);
         assert_eq!(recommend_bump_from_commits(&parsed), RecommendedBump::Minor);
 
         let md = render_commits_markdown(&parsed, "");
         assert!(md.contains("### Added"));
         assert!(md.contains("add ReFS CoW dedup (`aaaa111`)"));
+        assert!(md.contains("  - Wire DeviceIoControl extent cloning"));
+        assert!(!md.contains("Co-authored-by"));
         assert!(md.contains("### Fixed"));
         assert!(md.contains("handle BOM (`bbbb222`)"));
         assert!(!md.contains("v0.2.1"));

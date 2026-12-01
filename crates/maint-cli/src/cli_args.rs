@@ -356,13 +356,29 @@ pub(crate) enum Cmd {
         #[arg(long)]
         refs_clone: bool,
     },
-    /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release-notes export
+    /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report
     Changelog {
         #[command(subcommand)]
         action: ChangelogCmd,
     },
+    /// Inspect deployed production releases, rollout history ledger, and optimization reports (T0 read-only)
+    Releases {
+        #[command(subcommand)]
+        action: ReleasesCmd,
+    },
     #[cfg(feature = "testing")]
     SelfTest,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ReleasesCmd {
+    /// List deployment provenance ledger rows and workspace release dossiers
+    List,
+    /// Show detailed change & optimization dossier markdown for the deployed or specified version
+    Show {
+        #[arg(long)]
+        version: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -395,6 +411,17 @@ pub(crate) enum ChangelogCmd {
         version: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Synthesize objective human-readable change & optimization dossier from git diff and release manifest
+    Report {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        write: bool,
     },
 }
 

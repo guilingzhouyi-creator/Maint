@@ -1,14 +1,22 @@
+use crate::bench_baseline::{BaselineDoc, BenchGateReport};
+use crate::ops_deploy::detect_target_toolchain;
+use chrono::Utc;
 use maint_core::error::MaintError;
-use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
+use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    compose_release_body, extract_unreleased_body, extract_version_section, find_repo_root_near,
-    lint_changelog_text, parse_commits_for_changelog, parse_git_log_records,
-    read_workspace_version, recommend_bump_from_commits, sync_unreleased_section,
-    validate_commit_message, ChangelogLintReport, ParsedCommit, RecommendedBump, SemVer3,
+    compose_release_body, compute_artifact_delta, extract_unreleased_body, extract_version_section,
+    find_repo_root_near, lint_changelog_text, parse_commits_for_changelog, parse_git_log_records,
+    parse_git_numstat, read_workspace_version, recommend_bump_from_commits,
+    render_release_dossier_markdown, sync_unreleased_section, validate_commit_message,
+    ArtifactDelta, BenchDeltaHighlight, ChangelogLintReport, CheckStatus, ParsedCommit,
+    RecommendedBump, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier, SemVer3,
+    VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +55,31 @@ pub(crate) struct ChangelogSyncReport {
     pub rendered_notes: String,
 }
 
+pub(crate) fn find_dossier_sources(
+    repo_root: Option<&Path>,
+    source_bin_dir: &Path,
+    ver: SemVer3,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let md_name = format!("v{ver}.md");
+    let js_name = format!("release-manifest-v{ver}.json");
+    let mut candidates = Vec::new();
+    if let Some(root) = repo_root {
+        candidates.push(root.join("docs").join("releases"));
+    }
+    if let Some(parent) = source_bin_dir.parent() {
+        candidates.push(parent.join("docs").join("releases"));
+        candidates.push(parent.join("releases"));
+    }
+    for dir in candidates {
+        let md_p = dir.join(&md_name);
+        if md_p.is_file() {
+            let js_p = dir.join(&js_name);
+            return (Some(md_p), js_p.is_file().then_some(js_p));
+        }
+    }
+    (None, None)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ChangelogNotesReport {
     pub ok: bool,
@@ -54,6 +87,374 @@ pub(crate) struct ChangelogNotesReport {
     pub notes: String,
     #[serde(rename = "outFile", skip_serializing_if = "Option::is_none")]
     pub out_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ChangelogDossierReport {
+    pub ok: bool,
+    #[serde(rename = "dryRun")]
+    pub dry_run: bool,
+    pub written: bool,
+    pub version: String,
+    #[serde(rename = "markdownPath")]
+    pub markdown_path: String,
+    #[serde(rename = "manifestPath")]
+    pub manifest_path: String,
+    pub dossier: ReleaseDossier,
+    pub markdown: String,
+}
+
+pub(crate) fn list_semver_tags(repo_root: &Path) -> Vec<(SemVer3, String)> {
+    let Ok(out) = hidden_command("git.exe")
+        .current_dir(repo_root)
+        .args(["tag", "-l", "v*.*.*"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut tags: Vec<(SemVer3, String)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|raw| {
+            let t = raw.trim();
+            SemVer3::parse_cli(t).ok().map(|v| (v, t.to_owned()))
+        })
+        .collect();
+    tags.sort_by_key(|(v, _)| *v);
+    tags
+}
+
+pub(crate) fn resolve_tag_window_for_version(
+    repo_root: &Path,
+    target_ver: SemVer3,
+    since_opt: Option<&str>,
+    to_opt: Option<&str>,
+) -> (Option<String>, String) {
+    let tags = list_semver_tags(repo_root);
+    let to_ref = match to_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) if r != "auto" => r.to_owned(),
+        _ => tags
+            .iter()
+            .find(|(v, _)| *v == target_ver)
+            .map_or_else(|| "HEAD".to_owned(), |(_, t)| t.clone()),
+    };
+    let since_tag = match since_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(s.to_owned()),
+        None => tags
+            .iter()
+            .rev()
+            .find(|(v, _)| *v < target_ver)
+            .map(|(_, t)| t.clone()),
+    };
+    (since_tag, to_ref)
+}
+
+pub(crate) fn collect_change_summary(
+    repo_root: &Path,
+    since_tag: Option<&str>,
+    to_ref: &str,
+    commit_count: usize,
+) -> ReleaseChangeSummary {
+    let Some(since) = since_tag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ReleaseChangeSummary {
+            since_tag: None,
+            to_ref: to_ref.to_owned(),
+            commit_count,
+            ..Default::default()
+        };
+    };
+    let range = format!("{since}..{to_ref}");
+    let Ok(out) = hidden_command("git.exe")
+        .current_dir(repo_root)
+        .args(["diff", "--numstat", &range])
+        .output()
+    else {
+        return ReleaseChangeSummary {
+            since_tag: Some(since.to_owned()),
+            to_ref: to_ref.to_owned(),
+            commit_count,
+            ..Default::default()
+        };
+    };
+    if !out.status.success() {
+        return ReleaseChangeSummary {
+            since_tag: Some(since.to_owned()),
+            to_ref: to_ref.to_owned(),
+            commit_count,
+            ..Default::default()
+        };
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    parse_git_numstat(&raw, Some(since), to_ref, commit_count)
+}
+
+pub(crate) fn read_manifest_file_stats(manifest_path: &Path) -> BTreeMap<String, (u64, String)> {
+    let mut out = BTreeMap::new();
+    let Ok(v) = read_json_no_bom::<Value>(manifest_path) else {
+        return out;
+    };
+    let Some(files) = v.get("files").and_then(Value::as_object) else {
+        return out;
+    };
+    for (name, meta) in files {
+        let bytes = meta.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let sha = meta
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if bytes > 0 {
+            out.insert(name.clone(), (bytes, sha));
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_prev_binary_refs(
+    dist_root: &Path,
+    repo_root: &Path,
+    prev_ver: Option<&str>,
+) -> BTreeMap<String, (u64, String)> {
+    let mut refs: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    if let Some(pv) = prev_ver {
+        let prev_manifest = dist_root
+            .join(format!("pc-maintenance-v{pv}-win64"))
+            .join("bin")
+            .join("maint-build-manifest.json");
+        if prev_manifest.is_file() {
+            let label = format!("v{pv}");
+            for (name, (bytes, _)) in read_manifest_file_stats(&prev_manifest) {
+                refs.insert(name, (bytes, label.clone()));
+            }
+        }
+    }
+    let baseline_p = repo_root.join("benches").join("baseline.json");
+    if let Ok(base) = read_json_no_bom::<BaselineDoc>(&baseline_p) {
+        for (name, val) in &base.binaries {
+            if refs.contains_key(name) {
+                continue;
+            }
+            if let Some(b) = val.get("baselineBytes").and_then(Value::as_u64) {
+                if b > 0 {
+                    refs.insert(name.clone(), (b, "baseline.json".to_owned()));
+                }
+            }
+        }
+    }
+    refs
+}
+
+pub(crate) fn build_artifact_deltas_map(
+    current_files: &BTreeMap<String, (u64, String)>,
+    prev_refs: &BTreeMap<String, (u64, String)>,
+) -> Vec<ArtifactDelta> {
+    current_files
+        .iter()
+        .map(|(name, (bytes, sha))| {
+            let prev = prev_refs.get(name);
+            compute_artifact_delta(
+                name,
+                *bytes,
+                sha,
+                prev.map(|(b, _)| *b),
+                prev.map(|(_, s)| s.as_str()),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn extract_bench_highlights(bench: &BenchGateReport) -> ReleaseBenchSummary {
+    const PINNED_CLI: &[&str] = &[
+        "cli_capabilities_jsonl",
+        "sandbox_init_discover",
+        "sandbox_audit_quick",
+        "sandbox_plan_clean",
+    ];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut highlights = Vec::new();
+    for row in &bench.results {
+        let interesting = row.layer == "Binary"
+            || (row.layer == "SandboxCLI" && PINNED_CLI.contains(&row.metric.as_str()))
+            || row.status != "PASS"
+            || row.delta_pct <= -10.0;
+        if interesting && seen.insert(format!("{}:{}", row.layer, row.metric)) {
+            highlights.push(BenchDeltaHighlight {
+                layer: row.layer.clone(),
+                metric: row.metric.clone(),
+                unit: row.unit.clone(),
+                baseline: row.baseline,
+                current: row.current,
+                max_sla: row.max_sla,
+                delta_pct: row.delta_pct,
+                status: row.status.clone(),
+            });
+        }
+    }
+    ReleaseBenchSummary {
+        executed: true,
+        ok: Some(bench.ok),
+        fail_count: bench.fail_count,
+        warn_count: bench.warn_count,
+        note: format!("mode={}, totalMetrics={}", bench.mode, bench.results.len()),
+        highlights,
+    }
+}
+
+pub(crate) fn write_dossier_files(
+    dossier: &ReleaseDossier,
+    md_path: &Path,
+    json_path: &Path,
+) -> anyhow::Result<String> {
+    if let Some(parent) = md_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = json_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let markdown = render_release_dossier_markdown(dossier);
+    write_atomic_utf8(md_path, &markdown)?;
+    write_atomic_utf8(
+        json_path,
+        &format!("{}\n", serde_json::to_string_pretty(dossier)?),
+    )?;
+    Ok(markdown)
+}
+
+fn extract_heading_date(changelog_text: &str, version: SemVer3) -> Option<String> {
+    let prefix = format!("## [{version}] - ");
+    changelog_text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(&prefix)
+            .map(str::trim)
+            .filter(|s| s.len() >= 10)
+            .map(|s| s[..10].to_owned())
+    })
+}
+
+pub(crate) fn run_changelog_report(
+    repo_root: &Path,
+    version_opt: Option<&str>,
+    since_opt: Option<&str>,
+    to_opt: Option<&str>,
+    write: bool,
+    dry_run: bool,
+) -> anyhow::Result<ChangelogDossierReport> {
+    let target_ver = match version_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => SemVer3::parse_cli(s)?,
+        None => read_workspace_version(&repo_root.join("Cargo.toml"))?,
+    };
+    let (since_tag, to_ref) =
+        resolve_tag_window_for_version(repo_root, target_ver, since_opt, to_opt);
+    let commits = collect_repo_commits(repo_root, since_tag.as_deref(), &to_ref)?;
+    let changes = collect_change_summary(repo_root, since_tag.as_deref(), &to_ref, commits.len());
+
+    let cl_path = repo_root.join("CHANGELOG.md");
+    let cl_text = if cl_path.is_file() {
+        read_utf8_no_bom(&cl_path)?
+    } else {
+        String::new()
+    };
+    let curated_summary = extract_version_section(&cl_text, target_ver)
+        .map(|sec| {
+            sec.lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extract_unreleased_body(&cl_text));
+
+    let release_date = extract_heading_date(&cl_text, target_ver)
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let prev_ver_str = since_tag.as_deref().map_or_else(
+        || "initial".to_owned(),
+        |t| t.trim_start_matches('v').to_owned(),
+    );
+    let source_range = match since_tag.as_deref() {
+        Some(s) => format!("{s}..{to_ref}"),
+        None => to_ref.clone(),
+    };
+
+    let dist_root = repo_root.join("dist");
+    let manifest_p = dist_root
+        .join(format!("pc-maintenance-v{target_ver}-win64"))
+        .join("bin")
+        .join("maint-build-manifest.json");
+    let cur_files = read_manifest_file_stats(&manifest_p);
+    let prev_refs = resolve_prev_binary_refs(
+        &dist_root,
+        repo_root,
+        (prev_ver_str != "initial").then_some(prev_ver_str.as_str()),
+    );
+    let artifacts = build_artifact_deltas_map(&cur_files, &prev_refs);
+    let toolchain = read_json_no_bom::<Value>(&manifest_p)
+        .ok()
+        .and_then(|v| {
+            v.get("toolchain")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| detect_target_toolchain().to_owned());
+
+    let dossier = ReleaseDossier {
+        schema: 1,
+        version: target_ver.to_string(),
+        previous_version: prev_ver_str,
+        release_date,
+        generated_at_utc: maint_core::now_iso_utc(),
+        source_range,
+        toolchain,
+        zero_test: true,
+        curated_summary,
+        commits,
+        changes,
+        artifacts,
+        benchmarks: ReleaseBenchSummary {
+            executed: false,
+            ok: None,
+            fail_count: 0,
+            warn_count: 0,
+            note: "generated from git/manifest metadata without live `maint bench` invocation"
+                .to_owned(),
+            highlights: Vec::new(),
+        },
+        gates: vec![VerificationGateEntry {
+            name: "retroactive check capture".to_owned(),
+            command: "maint changelog report".to_owned(),
+            status: CheckStatus::NotRun,
+            summary:
+                "retroactive dossier synthesis from git history and archived manifest; live fmt/clippy/test logs are captured during `maint release`"
+                    .to_owned(),
+            duration_ms: None,
+        }],
+    };
+
+    let releases_dir = repo_root.join("docs").join("releases");
+    let md_path = releases_dir.join(format!("v{target_ver}.md"));
+    let json_path = releases_dir.join(format!("release-manifest-v{target_ver}.json"));
+    let mut markdown = render_release_dossier_markdown(&dossier);
+    let eff_dry = dry_run || !write;
+    let written = if !eff_dry {
+        markdown = write_dossier_files(&dossier, &md_path, &json_path)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(ChangelogDossierReport {
+        ok: true,
+        dry_run: eff_dry,
+        written,
+        version: target_ver.to_string(),
+        markdown_path: md_path.display().to_string(),
+        manifest_path: json_path.display().to_string(),
+        dossier,
+        markdown,
+    })
 }
 
 pub(crate) fn resolve_changelog_repo_root() -> anyhow::Result<PathBuf> {

@@ -1,10 +1,10 @@
-use crate::cli_args::{ChangelogCmd, Cmd, DohCmd, TasksCmd};
+use crate::cli_args::{ChangelogCmd, Cmd, DohCmd, ReleasesCmd, TasksCmd};
 use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
 use crate::ops_changelog::{
     resolve_changelog_repo_root, run_changelog_lint, run_changelog_lint_commit,
-    run_changelog_notes, run_changelog_preview, run_changelog_sync,
+    run_changelog_notes, run_changelog_preview, run_changelog_report, run_changelog_sync,
 };
-use crate::ops_deploy::{run_deploy, DeployOpts};
+use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, DeployOpts};
 use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{run_tasks_install, run_tasks_status, run_tasks_uninstall};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
@@ -639,6 +639,46 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 let rep = run_changelog_notes(&root, version.as_deref(), out.as_deref())?;
                 if matches!(g_fmt, Some(CliOutputFormat::Md)) {
                     println!("{}", rep.notes);
+                } else {
+                    print_value(&rep, g_fmt, g_agent)?;
+                }
+                Ok(0)
+            }
+            ChangelogCmd::Report {
+                version,
+                since,
+                to,
+                write,
+            } => {
+                let root = resolve_changelog_repo_root()?;
+                let rep = run_changelog_report(
+                    &root,
+                    version.as_deref(),
+                    since.as_deref(),
+                    to.as_deref(),
+                    write,
+                    g_dry,
+                )?;
+                if matches!(g_fmt, Some(CliOutputFormat::Md | CliOutputFormat::Human)) {
+                    println!("{}", rep.markdown);
+                } else {
+                    print_value(&rep, g_fmt, g_agent)?;
+                }
+                Ok(0)
+            }
+        },
+        Cmd::Releases { action } => match action {
+            ReleasesCmd::List => {
+                let rep = run_releases_list(main_dir, &out_dir)?;
+                print_value(&rep, g_fmt, g_agent)?;
+                Ok(0)
+            }
+            ReleasesCmd::Show { version } => {
+                let rep = run_releases_show(main_dir, version.as_deref())?;
+                if matches!(g_fmt, Some(CliOutputFormat::Md | CliOutputFormat::Human)) {
+                    if let Some(md) = rep.get("markdown").and_then(Value::as_str) {
+                        println!("{md}");
+                    }
                 } else {
                     print_value(&rep, g_fmt, g_agent)?;
                 }

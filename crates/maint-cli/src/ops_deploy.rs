@@ -1,4 +1,5 @@
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
+use crate::ops_changelog::{find_dossier_sources, resolve_changelog_repo_root};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts, VerifyProdReport};
 use crate::uac_worker::{
     execute_uac_plan_inner, launch_uac_batch, GitCommitSpec, SyncPair, UacDoneReport, UacPlan,
@@ -7,15 +8,21 @@ use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
-use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
+use maint_core::discovery::resolve_out_dir_from_home;
+use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    find_repo_root_near, rewrite_unresolvable_doc_links_for_prod, sha256_hex_file, TempSandboxDir,
+    append_deployment_ledger_jsonl, extract_version_section, find_repo_root_near,
+    parse_deployment_ledger, render_deployments_index_markdown,
+    rewrite_unresolvable_doc_links_for_prod, sha256_hex_file, DeploymentLedgerEntry, SemVer3,
+    TempSandboxDir,
 };
 use maint_win32::hidden_command;
 use maint_win32::memory_pdh::snapshot_processes;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -235,17 +242,32 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let stage_cfg = stage_dir.join("config");
     let stage_doc = stage_dir.join("docs");
     let stage_lib = stage_dir.join("lib");
+    let stage_releases = stage_dir.join("releases");
     fs::create_dir_all(&stage_bin)?;
     fs::create_dir_all(&stage_cfg)?;
     fs::create_dir_all(&stage_doc)?;
+    fs::create_dir_all(&stage_releases)?;
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+    let op_id = format!("deploy-{stamp}");
+    let prev_deployed_version =
+        read_json_no_bom::<Value>(&opts.target_home.join(r"bin\maint-build-manifest.json"))
+            .ok()
+            .and_then(|v| {
+                v.get("version")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
 
     let mut manifest_files: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut artifact_sha256s: BTreeMap<String, String> = BTreeMap::new();
     let mut sync_pairs: Vec<SyncPair> = Vec::new();
     for b in bins {
         let src_b = source_bin_dir.join(b);
         let dst_stage = stage_bin.join(b);
         fs::copy(&src_b, &dst_stage)?;
         let (sha, sz) = sha256_hex_file(&dst_stage)?;
+        artifact_sha256s.insert(b.to_owned(), sha.clone());
         manifest_files.insert(
             b.to_owned(),
             serde_json::json!({ "sha256": sha, "bytes": sz }),
@@ -310,8 +332,8 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                 .map(|p| p.join("CHANGELOG.md"))
                 .filter(|p| p.is_file())
         });
-    if let Some(cl_src) = changelog_src {
-        if let Ok(raw_cl) = read_utf8_no_bom(&cl_src) {
+    if let Some(ref cl_src) = changelog_src {
+        if let Ok(raw_cl) = read_utf8_no_bom(cl_src) {
             let sanitized = rewrite_unresolvable_doc_links_for_prod(&raw_cl, stage_dir);
             let cl_stage = stage_dir.join("CHANGELOG.md");
             write_atomic_utf8(&cl_stage, &sanitized)?;
@@ -321,6 +343,67 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             });
         }
     }
+
+    let dossier_rel_name = format!("v{maint_ver}.md");
+    let dossier_manifest_name = format!("v{maint_ver}.manifest.json");
+    let (src_dossier_md, src_dossier_json) =
+        find_dossier_sources(repo_root.as_deref(), &source_bin_dir, maint_ver);
+    let raw_dossier_md = if let Some(ref md_p) = src_dossier_md {
+        read_utf8_no_bom(md_p).ok()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let cl_fallback = changelog_src
+            .as_ref()
+            .and_then(|p| read_utf8_no_bom(p).ok())
+            .and_then(|s| extract_version_section(&s, maint_ver))
+            .unwrap_or_else(|| format!("## [{maint_ver}]\n\n- Deployed from binary stage.\n"));
+        let mut s = format!(
+            "# Release v{maint_ver}\n\n- Source Commit: `{}`\n- Toolchain: `{}`\n\n{}\n",
+            manifest_val
+                .get("gitCommit")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            detect_target_toolchain(),
+            cl_fallback
+        );
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    });
+    let sanitized_dossier = rewrite_unresolvable_doc_links_for_prod(&raw_dossier_md, stage_dir);
+    let stage_dossier_md = stage_releases.join(&dossier_rel_name);
+    write_atomic_utf8(&stage_dossier_md, &sanitized_dossier)?;
+    sync_pairs.push(SyncPair {
+        src: stage_dossier_md.display().to_string(),
+        dst: opts
+            .target_home
+            .join("releases")
+            .join(&dossier_rel_name)
+            .display()
+            .to_string(),
+    });
+
+    let stage_dossier_json = stage_releases.join(&dossier_manifest_name);
+    if let Some(ref js_p) = src_dossier_json {
+        fs::copy(js_p, &stage_dossier_json)?;
+    } else {
+        write_atomic_utf8(
+            &stage_dossier_json,
+            &format!("{}\n", serde_json::to_string_pretty(&manifest_val)?),
+        )?;
+    }
+    sync_pairs.push(SyncPair {
+        src: stage_dossier_json.display().to_string(),
+        dst: opts
+            .target_home
+            .join("releases")
+            .join(&dossier_manifest_name)
+            .display()
+            .to_string(),
+    });
     if let Some(ref root) = repo_root {
         let target_has_bridge = opts.target_home.join(r"lib\devmem_bridge.py").is_file();
         if opts.include_devmem_bridge || target_has_bridge {
@@ -458,10 +541,55 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+    let source_git_commit = manifest_val
+        .get("gitCommit")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let ledger_entry = DeploymentLedgerEntry {
+        schema: 1,
+        deployed_at_utc: maint_core::now_iso_utc(),
+        op_id: op_id.clone(),
+        previous_deployed_version: prev_deployed_version.clone(),
+        version: maint_ver.to_string(),
+        source_git_commit,
+        git_tag: format!("v{maint_ver}"),
+        toolchain: detect_target_toolchain().to_owned(),
+        target_home: opts.target_home.display().to_string(),
+        restart_daemons: has_resident_daemons,
+        artifact_sha256s,
+        dossier_file: dossier_rel_name,
+    };
+    let existing_ledger =
+        read_utf8_no_bom(&opts.target_home.join(r"releases\deployments.jsonl")).unwrap_or_default();
+    let next_ledger = append_deployment_ledger_jsonl(&existing_ledger, &ledger_entry)?;
+    let parsed_entries = parse_deployment_ledger(&next_ledger)?;
+    let index_md = render_deployments_index_markdown(&parsed_entries);
+
+    let stage_ledger = stage_releases.join("deployments.jsonl");
+    let stage_index = stage_releases.join("README.md");
+    write_atomic_utf8(&stage_ledger, &next_ledger)?;
+    write_atomic_utf8(&stage_index, &index_md)?;
+    sync_pairs.push(SyncPair {
+        src: stage_ledger.display().to_string(),
+        dst: opts
+            .target_home
+            .join(r"releases\deployments.jsonl")
+            .display()
+            .to_string(),
+    });
+    sync_pairs.push(SyncPair {
+        src: stage_index.display().to_string(),
+        dst: opts
+            .target_home
+            .join(r"releases\README.md")
+            .display()
+            .to_string(),
+    });
+
     let plan = UacPlan {
         schema: 2,
-        op_id: format!("deploy-{stamp}"),
+        op_id: op_id.clone(),
         main_dir: opts.target_home.display().to_string(),
         out_dir_override: opts
             .out_dir_override
@@ -539,6 +667,30 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         allow_legacy_shims: !opts.cleanup_legacy_shims,
     })?;
 
+    let eff_out_dir =
+        resolve_out_dir_from_home(&opts.target_home, opts.out_dir_override.as_deref());
+    let audit_log_dir = eff_out_dir.join("logs");
+    if fs::create_dir_all(&audit_log_dir).is_ok() {
+        let audit_row = json!({
+            "schema": 1,
+            "ts": maint_core::now_iso_utc(),
+            "opId": op_id,
+            "version": maint_ver.to_string(),
+            "previousDeployedVersion": prev_deployed_version,
+            "targetHome": opts.target_home.display().to_string(),
+            "verifyOk": verify.ok,
+            "verifyAsserts": verify.asserts,
+            "verifyErrors": verify.errors,
+        });
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(audit_log_dir.join("deploy-audit.jsonl"))
+        {
+            let _ = writeln!(f, "{audit_row}");
+        }
+    }
+
     Ok(DeployReport {
         ok: verify.ok,
         dry_run: false,
@@ -548,4 +700,124 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         uac: Some(uac),
         verify: Some(verify),
     })
+}
+
+/// Read deployment ledger rows from `<main_dir>\releases\deployments.jsonl` or fallback workspace dossiers.
+pub(crate) fn run_releases_list(main_dir: &Path, out_dir: &Path) -> anyhow::Result<Value> {
+    let ledger_p = main_dir.join(r"releases\deployments.jsonl");
+    let entries = if ledger_p.is_file() {
+        let raw = read_utf8_no_bom(&ledger_p)?;
+        parse_deployment_ledger(&raw)?
+    } else {
+        Vec::new()
+    };
+
+    let audit_rows: Vec<Value> = read_utf8_no_bom(&out_dir.join(r"logs\deploy-audit.jsonl"))
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut workspace_dossiers = Vec::new();
+    if let Ok(root) = resolve_changelog_repo_root() {
+        let dir = root.join("docs").join("releases");
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().is_some_and(|e| e == "md") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        if let Ok(v) = SemVer3::parse_cli(stem) {
+                            workspace_dossiers.push((v, stem.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    workspace_dossiers.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let cur_manifest =
+        read_json_no_bom::<Value>(&main_dir.join(r"bin\maint-build-manifest.json")).ok();
+    Ok(json!({
+        "ok": true,
+        "maintHome": main_dir.display().to_string(),
+        "ledgerPath": ledger_p.display().to_string(),
+        "ledgerPresent": ledger_p.is_file(),
+        "currentDeployed": cur_manifest,
+        "deploymentsCount": entries.len(),
+        "deployments": entries,
+        "recentVerifyAudit": audit_rows.into_iter().rev().take(10).collect::<Vec<_>>(),
+        "workspaceDossiers": workspace_dossiers.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+    }))
+}
+
+/// Inspect a specific deployed or workspace release dossier (`releases\vX.Y.Z.md` -> `docs/releases/vX.Y.Z.md`).
+pub(crate) fn run_releases_show(
+    main_dir: &Path,
+    version_opt: Option<&str>,
+) -> anyhow::Result<Value> {
+    let ver = match version_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => SemVer3::parse_cli(v)?,
+        None => {
+            if let Ok(mv) =
+                read_json_no_bom::<Value>(&main_dir.join(r"bin\maint-build-manifest.json"))
+            {
+                if let Some(vs) = mv.get("version").and_then(Value::as_str) {
+                    SemVer3::parse_strict(vs)?
+                } else {
+                    SemVer3::parse_strict(env!("CARGO_PKG_VERSION"))?
+                }
+            } else {
+                SemVer3::parse_strict(env!("CARGO_PKG_VERSION"))?
+            }
+        }
+    };
+
+    let prod_md = main_dir.join("releases").join(format!("v{ver}.md"));
+    let prod_js = main_dir
+        .join("releases")
+        .join(format!("v{ver}.manifest.json"));
+    if prod_md.is_file() {
+        let md = read_utf8_no_bom(&prod_md)?;
+        let mf = read_json_no_bom::<Value>(&prod_js).ok();
+        return Ok(json!({
+            "ok": true,
+            "version": ver.to_string(),
+            "source": "deployed_home",
+            "path": prod_md.display().to_string(),
+            "markdown": md,
+            "manifest": mf,
+        }));
+    }
+
+    if let Ok(root) = resolve_changelog_repo_root() {
+        let ws_md = root
+            .join("docs")
+            .join("releases")
+            .join(format!("v{ver}.md"));
+        let ws_js = root
+            .join("docs")
+            .join("releases")
+            .join(format!("release-manifest-v{ver}.json"));
+        if ws_md.is_file() {
+            let md = read_utf8_no_bom(&ws_md)?;
+            let mf = read_json_no_bom::<Value>(&ws_js).ok();
+            return Ok(json!({
+                "ok": true,
+                "version": ver.to_string(),
+                "source": "workspace_docs",
+                "path": ws_md.display().to_string(),
+                "markdown": md,
+                "manifest": mf,
+            }));
+        }
+    }
+
+    Err(maint_core::MaintError::InvalidConfig(format!(
+        "release dossier for v{ver} not found under {}\\releases or workspace docs/releases",
+        main_dir.display()
+    ))
+    .into())
 }

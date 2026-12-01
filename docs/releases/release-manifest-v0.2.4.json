@@ -1,0 +1,127 @@
+{
+  "schema": 1,
+  "version": "0.2.4",
+  "previousVersion": "0.2.3",
+  "releaseDate": "2026-12-01",
+  "generatedAtUtc": "2026-12-01T15:33:17Z",
+  "sourceRange": "v0.2.3..v0.2.4",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **core,win32,analytics,docs**: Stage 11 live GC watermark, generalized dev/OS probes, heavy-worker telemetry, and expanded CleanCatalog (`2261d5f`)\n  - Real-time GC watermark accuracy: `autogc` computes post-cleanup `watermark_after` from `r_after`, and `report gc` overrides stale `autogc-latest.json` watermark dynamically via `resolve_live_watermark` whenever live Dev Drive free space is probed.\n  - Generalized workstation & Windows probes: `CapabilityRegistry` adds `toolchains` (13 PATH dev tools, zero subprocesses) and `windowsOptimization` (Defender RTP, Dev Drive protection, Memory Compression, `.wslconfig` `autoMemoryReclaim` & `sparseVhd`), plus `cursor` / `windsurf` / `vscode` store discovery and normalized `WSL2` / `Docker` / `Podman` / `RustToolchain` / `LocalLLM` process families.\n  - Wired `m6_dup_worker_min_mb` / `m6_dup_worker_fail_mb` into `m6.heavyWorkerFamilies` (`overLimit` flag), expanded `CLEAN_CATALOG` from 20 to 24 rules (`pip\\Cache`, `go-build`, `Cursor`, `.nuget\\packages`), and redesigned `find_path_executables` into single-pass `PATH` `read_dir` lookup (`cli_capabilities_jsonl` reduced from `305.14 ms` to `166.96 ms`).",
+  "commits": [
+    {
+      "shortHash": "2261d5f",
+      "kind": "feat",
+      "scope": "core,win32,analytics,docs",
+      "description": "Stage 11 live GC watermark, generalized dev/OS probes, heavy-worker telemetry, and expanded CleanCatalog",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.2.3",
+    "toRef": "v0.2.4",
+    "commitCount": 1,
+    "filesChanged": 12,
+    "insertions": 354,
+    "deletions": 43,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 6,
+        "insertions": 198,
+        "deletions": 5,
+        "samplePaths": [
+          "crates/maint-analytics/src/audit/hw_probe.rs",
+          "crates/maint-analytics/src/autogc/runner.rs",
+          "crates/maint-analytics/src/clean_catalog.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/gc/analytics.rs",
+          "crates/maint-analytics/src/shared.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 1,
+        "insertions": 61,
+        "deletions": 27,
+        "samplePaths": [
+          "crates/maint-win32/src/sys_info.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 1,
+        "insertions": 79,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-core/src/capabilities.rs"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 2,
+        "insertions": 7,
+        "deletions": 7,
+        "samplePaths": [
+          "Cargo.lock",
+          "Cargo.toml"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 2,
+        "insertions": 9,
+        "deletions": 4,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "docs/agent-telemetry-contract.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9059840,
+      "sha256": "0c7693bf961415bbfdfd8743f24820315193804966f4c8c5d3313b0c3e977b8d",
+      "prevBytes": 9030656,
+      "prevSource": "v0.2.3",
+      "deltaBytes": 29184,
+      "deltaPct": 0.32
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2904576,
+      "sha256": "4acb268997d0b1c71cf31774462ccc29d54df81bfb8f86394bd6ad1d5fc98983",
+      "prevBytes": 2904576,
+      "prevSource": "v0.2.3",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 6552576,
+      "sha256": "fed99d066670e986e8fb1df8ef0e32f7ed29b6e75d541868d1718e59a0ebfe74",
+      "prevBytes": 6533632,
+      "prevSource": "v0.2.3",
+      "deltaBytes": 18944,
+      "deltaPct": 0.29
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "generated from git/manifest metadata without live `maint bench` invocation",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "retroactive check capture",
+      "command": "maint changelog report",
+      "status": "NOT_RUN",
+      "summary": "retroactive dossier synthesis from git history and archived manifest; live fmt/clippy/test logs are captured during `maint release`"
+    }
+  ]
+}

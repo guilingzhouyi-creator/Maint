@@ -1,0 +1,127 @@
+{
+  "schema": 1,
+  "version": "0.2.2",
+  "previousVersion": "0.2.1",
+  "releaseDate": "2026-12-01",
+  "generatedAtUtc": "2026-12-01T15:33:17Z",
+  "sourceRange": "v0.2.1..v0.2.2",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **core,cli,ci**: add systematic changelog synthesis, commit-msg hook, and release linkage (`4aa5a2e`)\n  - Added OS-agnostic `maint_core::changelog` synthesis, `maint changelog <preview|sync|lint|lint-commit|notes>`, read-only MCP tool `maint_changelog_preview`, `.githooks/commit-msg` Conventional Commits gate, `ReleaseFileGuard` rollback safety in `maint release`, and `verify-prod` production `CHANGELOG.md` + PE32+ parity assertions.",
+  "commits": [
+    {
+      "shortHash": "4aa5a2e",
+      "kind": "feat",
+      "scope": "core,cli,ci",
+      "description": "add systematic changelog synthesis, commit-msg hook, and release linkage",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.2.1",
+    "toRef": "v0.2.2",
+    "commitCount": 1,
+    "filesChanged": 23,
+    "insertions": 1423,
+    "deletions": 70,
+    "areas": [
+      {
+        "area": "maint-core",
+        "files": 3,
+        "insertions": 730,
+        "deletions": 11,
+        "samplePaths": [
+          "crates/maint-core/src/changelog.rs",
+          "crates/maint-core/src/lib.rs",
+          "crates/maint-core/src/version.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 9,
+        "insertions": 599,
+        "deletions": 40,
+        "samplePaths": [
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/main.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/ops_changelog.rs",
+          "crates/maint-cli/src/ops_deploy.rs"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 5,
+        "insertions": 69,
+        "deletions": 10,
+        "samplePaths": [
+          ".githooks/commit-msg",
+          ".github/workflows/ci.yml",
+          ".github/workflows/release.yml",
+          "Cargo.lock",
+          "Cargo.toml"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 6,
+        "insertions": 25,
+        "deletions": 9,
+        "samplePaths": [
+          ".github/PULL_REQUEST_TEMPLATE.md",
+          "CHANGELOG.md",
+          "CONTRIBUTING.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/agent-telemetry-contract.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9906176,
+      "sha256": "95b438dabcab27c45b7a32eb8a529040aa2cbc6c53599d77bc409e9390ebf857",
+      "prevBytes": 9783808,
+      "prevSource": "v0.2.1",
+      "deltaBytes": 122368,
+      "deltaPct": 1.25
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2889216,
+      "sha256": "b1ec70c490d838e910ad521129133d9d44a3814f649ced1e4e74e7a2f566fa56",
+      "prevBytes": 2889216,
+      "prevSource": "v0.2.1",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 7443456,
+      "sha256": "46d116b96eaa884cde325c665f77f7fecf27c41b59eadaf9c7d91635eddb330e",
+      "prevBytes": 7443456,
+      "prevSource": "v0.2.1",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "generated from git/manifest metadata without live `maint bench` invocation",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "retroactive check capture",
+      "command": "maint changelog report",
+      "status": "NOT_RUN",
+      "summary": "retroactive dossier synthesis from git history and archived manifest; live fmt/clippy/test logs are captured during `maint release`"
+    }
+  ]
+}

@@ -268,6 +268,9 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         );
     }
     let mut manifest_version: Option<maint_core::SemVer3> = None;
+    let mut manifest_git_commit: Option<String> = None;
+    let mut manifest_shas: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     if let Ok(mv) =
         maint_core::sync::read_json_no_bom::<Value>(&bin_dir.join("maint-build-manifest.json"))
     {
@@ -284,6 +287,17 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
             "maint-build-manifest.json must declare a strict three-part SemVer version".to_owned(),
         );
         manifest_version = ver_parsed;
+        manifest_git_commit = mv
+            .get("gitCommit")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(files_obj) = mv.get("files").and_then(Value::as_object) {
+            for (k, v) in files_obj {
+                if let Some(s) = v.get("sha256").and_then(Value::as_str) {
+                    manifest_shas.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
     }
 
     if let Some(expected_ver) = manifest_version {
@@ -342,6 +356,72 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                         "CHANGELOG.md must contain section for deployed version {expected_str}"
                     ),
                 );
+            }
+        }
+
+        let rel_dir = home.join("releases");
+        let ledger_p = rel_dir.join("deployments.jsonl");
+        if ledger_p.is_file() {
+            let parsed_ledger = maint_core::sync::read_utf8_no_bom(&ledger_p)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| {
+                    maint_core::parse_deployment_ledger(&raw).map_err(|e| e.to_string())
+                });
+            match parsed_ledger {
+                Ok(entries) => {
+                    check(
+                        !entries.is_empty(),
+                        "releases\\deployments.jsonl must not be empty when present".to_owned(),
+                    );
+                    if let Some(last) = entries.last() {
+                        check(
+                            last.version == expected_str,
+                            format!(
+                                "deployments.jsonl latest version `{}` != manifest version `{expected_str}`",
+                                last.version
+                            ),
+                        );
+                        if let Some(ref mg) = manifest_git_commit {
+                            check(
+                                last.source_git_commit == *mg,
+                                format!(
+                                    "deployments.jsonl latest sourceGitCommit `{}` != manifest gitCommit `{mg}`",
+                                    last.source_git_commit
+                                ),
+                            );
+                        }
+                        let shas_match = manifest_shas.iter().all(|(bin_name, sha)| {
+                            last.artifact_sha256s.get(bin_name) == Some(sha)
+                        });
+                        check(
+                            shas_match,
+                            "deployments.jsonl latest binary SHA-256 fingerprints must match maint-build-manifest.json"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(e) => check(
+                    false,
+                    format!("releases\\deployments.jsonl parse failed: {e}"),
+                ),
+            }
+
+            let cur_dossier = rel_dir.join(format!("v{expected_str}.md"));
+            check(
+                cur_dossier.is_file(),
+                format!("Missing deployed version dossier {}", cur_dossier.display()),
+            );
+            for rel_doc in [cur_dossier, rel_dir.join("README.md")] {
+                if rel_doc.is_file() {
+                    let raw = fs::read_to_string(&rel_doc).unwrap_or_default();
+                    check(
+                        !contains_dev_leak(&raw) && !raw.contains("file:///"),
+                        format!(
+                            "Deployed release doc {} leaked dev paths or file:/// URIs",
+                            rel_doc.display()
+                        ),
+                    );
+                }
             }
         }
     }
@@ -652,6 +732,40 @@ mod tests {
             assert!(r.errors.iter().any(|e| e.contains("pdb")));
             assert!(r.errors.iter().any(|e| e.contains("Invoke-Audit.ps1")));
             assert!(r.errors.iter().any(|e| e.contains("actions")));
+        }
+    }
+
+    #[test]
+    fn verify_prod_flags_deployment_ledger_tampering() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let _ = fs::create_dir_all(home.join("bin"));
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = fs::create_dir_all(home.join("releases"));
+        let _ = fs::write(
+            home.join(r"bin\maint-build-manifest.json"),
+            r#"{"schema":3,"version":"0.2.5","gitCommit":"deadbee","files":{"maint.exe":{"sha256":"aaa","bytes":100}}}"#,
+        );
+        let _ = fs::write(
+            home.join(r"releases\deployments.jsonl"),
+            r#"{"schema":1,"deployedAtUtc":"2026-12-02T00:00:00Z","opId":"d1","version":"0.2.5","sourceGitCommit":"deadbee","gitTag":"v0.2.5","toolchain":"gnu","targetHome":"C:\\Maintenance","restartDaemons":false,"artifactSha256s":{"maint.exe":"tampered"},"dossierFile":"v0.2.5.md"}"#,
+        );
+        let rep = run_verify_prod(&VerifyProdOpts {
+            main_dir: home.to_path_buf(),
+            out_dir_override: None,
+            expect_daemons: false,
+            expect_network_proxy: false,
+            allow_legacy_shims: false,
+        });
+        assert!(rep.is_ok());
+        if let Ok(r) = rep {
+            assert!(!r.ok);
+            assert!(r
+                .errors
+                .iter()
+                .any(|e| e.contains("SHA-256") || e.contains("Missing deployed version dossier")));
         }
     }
 }

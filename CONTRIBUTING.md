@@ -38,4 +38,4 @@ cargo bench --workspace
 .\target\release\maint.exe --home C:\MaintHome verify-prod --expect-daemons --expect-network-proxy
 ```
 
-If you add a new CLI flag, output field, or constraint rule, update `docs/agent-telemetry-contract.md` and `README.md` / `README.zh-CN.md` in the same change.
+If you add a new CLI flag, output field, or constraint rule, update `docs/agent-telemetry-contract.md` and `README.md` / `README.zh-CN.md` in the same change. For non-trivial commits, include concise factual bullet points in the commit message body so `maint changelog` and `docs/releases/vX.Y.Z.md` preserve human-readable change & optimization provenance automatically.

@@ -9,16 +9,22 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - **core,win32,analytics,docs**: Stage 11 live GC watermark, generalized dev/OS probes, heavy-worker telemetry, and expanded CleanCatalog (`2261d5f`)
+  - Real-time GC watermark accuracy: `autogc` computes post-cleanup `watermark_after` from `r_after`, and `report gc` overrides stale `autogc-latest.json` watermark dynamically via `resolve_live_watermark` whenever live Dev Drive free space is probed.
+  - Generalized workstation & Windows probes: `CapabilityRegistry` adds `toolchains` (13 PATH dev tools, zero subprocesses) and `windowsOptimization` (Defender RTP, Dev Drive protection, Memory Compression, `.wslconfig` `autoMemoryReclaim` & `sparseVhd`), plus `cursor` / `windsurf` / `vscode` store discovery and normalized `WSL2` / `Docker` / `Podman` / `RustToolchain` / `LocalLLM` process families.
+  - Wired `m6_dup_worker_min_mb` / `m6_dup_worker_fail_mb` into `m6.heavyWorkerFamilies` (`overLimit` flag), expanded `CLEAN_CATALOG` from 20 to 24 rules (`pip\Cache`, `go-build`, `Cursor`, `.nuget\packages`), and redesigned `find_path_executables` into single-pass `PATH` `read_dir` lookup (`cli_capabilities_jsonl` reduced from `305.14 ms` to `166.96 ms`).
 
 ## [0.2.3] - 2026-12-01
 
 ### Added
 - **analytics,cli,win32**: Stage 10 ledger dedup cleanup, CON-MEM-03 attribution, size/latency diet, and MCP parity (`43a8285`)
+  - Automatically migrates and cleans superseded duplicate `usage-ledger.sqlite` (`reclaimedMb: 84.37` observed in production), adds per-process Top ghost/handle attribution to `CON-MEM-03`, and fixes `audit --scope Quick` cold-sandbox latency by skipping redundant full session distillation (`1412.93 ms -> 1146.90 ms`).
+  - Slimmed release binaries via per-dependency `opt-level = "s"` and SHA-256 deduplication (`maint.exe` `-5.2%` to `9.03 MB`; `maintd-user.exe` `-11.8%` to `6.53 MB`), expanded `mcp-serve` to 13 tools, added `--target dedup` to `plan`, exposed full 6-task permission visibility in `tasks status`, and split oversized modules cleanly.
 
 ## [0.2.2] - 2026-12-01
 
 ### Added
 - **core,cli,ci**: add systematic changelog synthesis, commit-msg hook, and release linkage (`4aa5a2e`)
+  - Added OS-agnostic `maint_core::changelog` synthesis, `maint changelog <preview|sync|lint|lint-commit|notes>`, read-only MCP tool `maint_changelog_preview`, `.githooks/commit-msg` Conventional Commits gate, `ReleaseFileGuard` rollback safety in `maint release`, and `verify-prod` production `CHANGELOG.md` + PE32+ parity assertions.
 
 ## [0.2.1] - 2026-12-01
 

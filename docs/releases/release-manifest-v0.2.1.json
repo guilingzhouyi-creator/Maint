@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "version": "0.2.1",
+  "previousVersion": "0.2.0",
+  "releaseDate": "2026-12-01",
+  "generatedAtUtc": "2026-12-01T15:33:16Z",
+  "sourceRange": "v0.2.0..v0.2.1",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **analytics,cli,win32,docs**: Phase 8B CleanCatalog (`CleanerML`-style metadata), `kondo` project artifact scanners, staged ReFS CoW extent deduplication (`maint dedup`), SQLite `VACUUM` freelist hygiene, and orphan detection (`fdf92fe`).\n\n### Changed\n- **core,win32,analytics,cli,daemons**: Phase 8A kernel purity, OS boundary isolation, and module splits (`32f2a1a`).",
+  "commits": [
+    {
+      "shortHash": "fdf92fe",
+      "kind": "feat",
+      "scope": "analytics,cli,win32,docs",
+      "description": "Phase 8B CleanCatalog, kondo project scanners, staged ReFS dedup, SQLite VACUUM, and orphan detection",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "32f2a1a",
+      "kind": "refactor",
+      "scope": "core,win32,analytics,cli,daemons",
+      "description": "Phase 8A kernel purity, OS boundary isolation, and module splits",
+      "breaking": false,
+      "section": "### Changed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.2.0",
+    "toRef": "v0.2.1",
+    "commitCount": 2,
+    "filesChanged": 64,
+    "insertions": 4162,
+    "deletions": 2525,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 23,
+        "insertions": 1887,
+        "deletions": 813,
+        "samplePaths": [
+          "crates/maint-analytics/src/audit/docs.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit_findings.rs",
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/autogc/mod.rs",
+          "crates/maint-analytics/src/autogc/runner.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 16,
+        "insertions": 1045,
+        "deletions": 1006,
+        "samplePaths": [
+          "crates/maint-cli/Cargo.toml",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/main.rs",
+          "crates/maint-cli/src/mcp_server.rs"
+        ]
+      },
+      {
+        "area": "maintd-user",
+        "files": 2,
+        "insertions": 359,
+        "deletions": 351,
+        "samplePaths": [
+          "crates/maintd-user/src/cascade.rs",
+          "crates/maintd-user/src/main.rs"
+        ]
+      },
+      {
+        "area": "maintd-sys",
+        "files": 3,
+        "insertions": 294,
+        "deletions": 277,
+        "samplePaths": [
+          "crates/maintd-sys/Cargo.toml",
+          "crates/maintd-sys/src/main.rs",
+          "crates/maintd-sys/src/supervisor.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 9,
+        "insertions": 435,
+        "deletions": 53,
+        "samplePaths": [
+          "crates/maint-win32/src/doh/common.rs",
+          "crates/maint-win32/src/doh/verify.rs",
+          "crates/maint-win32/src/filesystem_ntfs.rs",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/os_env.rs",
+          "crates/maint-win32/src/pe_audit.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 4,
+        "insertions": 111,
+        "deletions": 6,
+        "samplePaths": [
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/lib.rs",
+          "crates/maint-core/src/math.rs",
+          "crates/maint-core/src/sync.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 5,
+        "insertions": 24,
+        "deletions": 8,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/evolution-and-architecture.md"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 2,
+        "insertions": 7,
+        "deletions": 11,
+        "samplePaths": [
+          "Cargo.lock",
+          "Cargo.toml"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9783808,
+      "sha256": "f0a46afc88ad44c4a9d95977d091e18a8ac2c81ed7270a37d9c3ca63d90a6548",
+      "prevBytes": 9667072,
+      "prevSource": "v0.2.0",
+      "deltaBytes": 116736,
+      "deltaPct": 1.21
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2889216,
+      "sha256": "1fde208f6245a590595dc34450bd7ced1961c225720ef8c95f43111652a664b0",
+      "prevBytes": 2890240,
+      "prevSource": "v0.2.0",
+      "deltaBytes": -1024,
+      "deltaPct": -0.04
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 7443456,
+      "sha256": "6afaaf739694a356169e70415b1b8a9acc30f1816687259e93aa5a5ac6bfba30",
+      "prevBytes": 7411712,
+      "prevSource": "v0.2.0",
+      "deltaBytes": 31744,
+      "deltaPct": 0.43
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "generated from git/manifest metadata without live `maint bench` invocation",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "retroactive check capture",
+      "command": "maint changelog report",
+      "status": "NOT_RUN",
+      "summary": "retroactive dossier synthesis from git history and archived manifest; live fmt/clippy/test logs are captured during `maint release`"
+    }
+  ]
+}

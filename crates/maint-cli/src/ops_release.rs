@@ -1,23 +1,30 @@
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
-use crate::ops_changelog::{collect_repo_commits, resolve_prev_release_tag};
+use crate::ops_changelog::{
+    build_artifact_deltas_map, collect_change_summary, collect_repo_commits,
+    extract_bench_highlights, resolve_prev_binary_refs, resolve_prev_release_tag,
+    write_dossier_files,
+};
 use crate::ops_deploy::{
-    build_manifest_value, probe_binary_version, run_deploy, DeployOpts, DeployReport,
+    build_manifest_value, detect_target_toolchain, probe_binary_version, run_deploy, DeployOpts,
+    DeployReport,
 };
 use crate::zip_bundle::write_directory_zip;
 use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    compose_release_body, compute_next_version, extract_version_section, find_repo_root_near,
-    read_workspace_version, recommend_bump_from_commits, sha256_hex_file,
-    stamp_changelog_with_notes, write_workspace_version_atomic, BumpIntent, RecommendedBump,
-    SemVer3,
+    compose_release_body, compute_next_version, extract_unreleased_body, extract_version_section,
+    find_repo_root_near, parse_cargo_test_summary, read_workspace_version,
+    recommend_bump_from_commits, sha256_hex_file, stamp_changelog_with_notes,
+    write_workspace_version_atomic, BumpIntent, CheckStatus, RecommendedBump, ReleaseBenchSummary,
+    ReleaseDossier, SemVer3, VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReleaseOpts {
@@ -69,6 +76,10 @@ pub(crate) struct ReleaseReport {
     pub manifest_path: String,
     #[serde(rename = "releaseNotesPath")]
     pub release_notes_path: String,
+    #[serde(rename = "releaseReportPath")]
+    pub release_report_path: String,
+    #[serde(rename = "dossierManifestPath")]
+    pub dossier_manifest_path: String,
     #[serde(
         rename = "releaseNotesPreview",
         skip_serializing_if = "Option::is_none"
@@ -88,6 +99,7 @@ pub(crate) struct ReleaseReport {
 
 struct ReleaseFileGuard {
     backups: Vec<(PathBuf, Vec<u8>)>,
+    created: Vec<PathBuf>,
     armed: bool,
 }
 
@@ -101,8 +113,21 @@ impl ReleaseFileGuard {
         }
         Ok(Self {
             backups,
+            created: Vec::new(),
             armed: true,
         })
+    }
+
+    fn track_create_or_backup(&mut self, p: &Path) -> anyhow::Result<()> {
+        if self.backups.iter().any(|(bp, _)| bp == p) || self.created.iter().any(|cp| cp == p) {
+            return Ok(());
+        }
+        if p.is_file() {
+            self.backups.push((p.to_path_buf(), fs::read(p)?));
+        } else {
+            self.created.push(p.to_path_buf());
+        }
+        Ok(())
     }
 
     fn disarm(&mut self) {
@@ -113,6 +138,9 @@ impl ReleaseFileGuard {
 impl Drop for ReleaseFileGuard {
     fn drop(&mut self) {
         if self.armed {
+            for p in &self.created {
+                let _ = fs::remove_file(p);
+            }
             for (p, bytes) in &self.backups {
                 let _ = fs::write(p, bytes);
             }
@@ -213,18 +241,30 @@ fn resolve_bump_intent(opts: &ReleaseOpts, rec: RecommendedBump) -> anyhow::Resu
     Ok(BumpIntent::AutoPatch)
 }
 
-fn run_cargo_checked(repo_root: &Path, args: &[&str], label: &str) -> anyhow::Result<()> {
-    let status = hidden_command("cargo")
+fn run_cargo_captured(
+    repo_root: &Path,
+    args: &[&str],
+    label: &str,
+) -> anyhow::Result<(String, u64)> {
+    let sw = Instant::now();
+    let out = hidden_command("cargo")
         .current_dir(repo_root)
         .args(args)
-        .status()?;
-    if !status.success() {
+        .output()?;
+    let dur_ms = sw.elapsed().as_millis() as u64;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() {
         anyhow::bail!(
-            "release gate `{label}` failed with exit code {:?}",
-            status.code()
+            "release gate `{label}` failed with exit code {:?}:\n{}",
+            out.status.code(),
+            combined.trim()
         );
     }
-    Ok(())
+    Ok((combined, dur_ms))
 }
 
 fn resolve_target_release_dir(repo_root: &Path) -> anyhow::Result<PathBuf> {
@@ -274,6 +314,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
 
     let prev_tag = resolve_prev_release_tag(&repo_root);
     let commits = collect_repo_commits(&repo_root, prev_tag.as_deref(), "HEAD").unwrap_or_default();
+    let change_summary =
+        collect_change_summary(&repo_root, prev_tag.as_deref(), "HEAD", commits.len());
     let rec_bump = recommend_bump_from_commits(&commits);
     let intent = resolve_bump_intent(opts, rec_bump)?;
     let next_ver = compute_next_version(prev_ver, intent)?;
@@ -296,6 +338,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     } else {
         String::new()
     };
+    let curated_unreleased = extract_unreleased_body(&cl_text);
     let composed_notes = if next_ver != prev_ver {
         compose_release_body(
             &cl_text,
@@ -315,6 +358,9 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let zip_path = dist_root.join(format!("{bundle_name}.zip"));
     let sums_path = dist_root.join(format!("SHA256SUMS-v{next_ver}.txt"));
     let release_notes_path = dist_root.join(format!("RELEASE-NOTES-v{next_ver}.md"));
+    let releases_doc_dir = repo_root.join("docs").join("releases");
+    let dossier_md_path = releases_doc_dir.join(format!("v{next_ver}.md"));
+    let dossier_manifest_path = releases_doc_dir.join(format!("release-manifest-v{next_ver}.json"));
     let manifest_path = bundle_dir.join("bin").join("maint-build-manifest.json");
 
     if opts.dry_run {
@@ -333,6 +379,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             sha256_sums_path: sums_path.display().to_string(),
             manifest_path: manifest_path.display().to_string(),
             release_notes_path: release_notes_path.display().to_string(),
+            release_report_path: dossier_md_path.display().to_string(),
+            dossier_manifest_path: dossier_manifest_path.display().to_string(),
             release_notes_preview: (!composed_notes.is_empty()).then_some(composed_notes),
             changelog_updated: false,
             checks_ran: false,
@@ -343,23 +391,38 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     }
 
     let mut file_guard = ReleaseFileGuard::capture(&[&cargo_toml, &cargo_lock, &changelog])?;
+    file_guard.track_create_or_backup(&dossier_md_path)?;
+    file_guard.track_create_or_backup(&dossier_manifest_path)?;
+    let release_date_iso = Utc::now().format("%Y-%m-%d").to_string();
     let mut changelog_updated = false;
     if next_ver != prev_ver {
         write_workspace_version_atomic(&cargo_toml, next_ver)?;
-        let date_iso = Utc::now().format("%Y-%m-%d").to_string();
-        changelog_updated =
-            stamp_changelog_with_notes(&changelog, next_ver, &date_iso, Some(&composed_notes))?;
+        changelog_updated = stamp_changelog_with_notes(
+            &changelog,
+            next_ver,
+            &release_date_iso,
+            Some(&composed_notes),
+        )?;
         // Refresh workspace package version entries inside Cargo.lock offline before --locked builds.
-        run_cargo_checked(
+        let _ = run_cargo_captured(
             &repo_root,
             &["update", "--workspace", "--offline"],
             "sync Cargo.lock",
         )?;
     }
 
+    let mut gates: Vec<VerificationGateEntry> = Vec::new();
     if !opts.skip_checks {
-        run_cargo_checked(&repo_root, &["fmt", "--all", "--", "--check"], "cargo fmt")?;
-        run_cargo_checked(
+        let (_, fmt_ms) =
+            run_cargo_captured(&repo_root, &["fmt", "--all", "--", "--check"], "cargo fmt")?;
+        gates.push(VerificationGateEntry {
+            name: "cargo fmt".to_owned(),
+            command: "cargo fmt --all -- --check".to_owned(),
+            status: CheckStatus::Pass,
+            summary: "formatting check passed with zero diffs".to_owned(),
+            duration_ms: Some(fmt_ms),
+        });
+        let (_, clippy_def_ms) = run_cargo_captured(
             &repo_root,
             &[
                 "clippy",
@@ -371,7 +434,14 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             ],
             "clippy default",
         )?;
-        run_cargo_checked(
+        gates.push(VerificationGateEntry {
+            name: "cargo clippy (default)".to_owned(),
+            command: "cargo clippy --workspace --all-targets -- -D warnings".to_owned(),
+            status: CheckStatus::Pass,
+            summary: "0 warnings in production profile".to_owned(),
+            duration_ms: Some(clippy_def_ms),
+        });
+        let (_, clippy_tst_ms) = run_cargo_captured(
             &repo_root,
             &[
                 "clippy",
@@ -385,18 +455,49 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             ],
             "clippy testing",
         )?;
-        run_cargo_checked(
+        gates.push(VerificationGateEntry {
+            name: "cargo clippy (testing)".to_owned(),
+            command:
+                "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings"
+                    .to_owned(),
+            status: CheckStatus::Pass,
+            summary: "0 warnings with testing feature enabled".to_owned(),
+            duration_ms: Some(clippy_tst_ms),
+        });
+        let (test_out, test_ms) = run_cargo_captured(
             &repo_root,
             &["test", "--workspace", "--features", "maint-core/testing"],
             "cargo test",
         )?;
+        gates.push(VerificationGateEntry {
+            name: "cargo test".to_owned(),
+            command: "cargo test --workspace --features maint-core/testing".to_owned(),
+            status: CheckStatus::Pass,
+            summary: parse_cargo_test_summary(&test_out),
+            duration_ms: Some(test_ms),
+        });
+    } else {
+        gates.push(VerificationGateEntry {
+            name: "fmt / clippy / cargo test".to_owned(),
+            command: "maint release --skip-checks".to_owned(),
+            status: CheckStatus::NotRun,
+            summary: "skipped via --skip-checks".to_owned(),
+            duration_ms: None,
+        });
     }
 
-    run_cargo_checked(
+    let (_, build_ms) = run_cargo_captured(
         &repo_root,
         &["build", "--release", "--locked", "--bins"],
         "cargo build --release --bins",
     )?;
+    gates.push(VerificationGateEntry {
+        name: "release binary build".to_owned(),
+        command: "cargo build --release --locked --bins".to_owned(),
+        status: CheckStatus::Pass,
+        summary: "built stripped PE32+ release binaries (`--locked`)".to_owned(),
+        duration_ms: Some(build_ms),
+    });
 
     let release_bin_dir = resolve_target_release_dir(&repo_root)?;
     let bins = ["maint.exe", "maintd-user.exe", "maintd-sys.exe"];
@@ -419,8 +520,18 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     if help_txt.contains("self-test") || help_txt.contains("selftest") {
         anyhow::bail!("release maint.exe unexpectedly exposes self-test route");
     }
+    gates.push(VerificationGateEntry {
+        name: "PE32+ zero-debug & zero-test".to_owned(),
+        command: "verify_stripped_pe32_plus + probe_binary_version + --help".to_owned(),
+        status: CheckStatus::Pass,
+        summary: format!(
+            "all 3 binaries clean PE32+ with version `{next_ver}` and no self-test route"
+        ),
+        duration_ms: None,
+    });
 
-    if opts.run_bench {
+    let bench_summary = if opts.run_bench {
+        let bench_sw = Instant::now();
         let bench = run_bench_gate(&BenchGateOpts {
             record: false,
             exe_path: Some(release_bin_dir.join("maint.exe")),
@@ -434,29 +545,62 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             out_json: None,
             out_md: None,
         })?;
+        let bench_ms = bench_sw.elapsed().as_millis() as u64;
         if !bench.ok {
             anyhow::bail!(
                 "release benchmark gate failed (failures={})",
                 bench.fail_count
             );
         }
-    }
+        gates.push(VerificationGateEntry {
+            name: "maint bench (sandbox-only)".to_owned(),
+            command: "maint bench --sandbox-only".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "{} metrics checked (failCount={}, warnCount={})",
+                bench.results.len(),
+                bench.fail_count,
+                bench.warn_count
+            ),
+            duration_ms: Some(bench_ms),
+        });
+        extract_bench_highlights(&bench)
+    } else {
+        gates.push(VerificationGateEntry {
+            name: "maint bench (sandbox-only)".to_owned(),
+            command: "maint bench --sandbox-only".to_owned(),
+            status: CheckStatus::NotRun,
+            summary: "--run-bench omitted".to_owned(),
+            duration_ms: None,
+        });
+        ReleaseBenchSummary {
+            executed: false,
+            ok: None,
+            fail_count: 0,
+            warn_count: 0,
+            note: "--run-bench omitted".to_owned(),
+            highlights: Vec::new(),
+        }
+    };
 
     if bundle_dir.exists() {
         fs::remove_dir_all(&bundle_dir)?;
     }
     let bundle_bin = bundle_dir.join("bin");
     let bundle_docs = bundle_dir.join("docs");
+    let bundle_releases = bundle_docs.join("releases");
     fs::create_dir_all(&bundle_bin)?;
-    fs::create_dir_all(&bundle_docs)?;
+    fs::create_dir_all(&bundle_releases)?;
 
     let mut manifest_files: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut current_files_stats: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut sha_lines: Vec<String> = Vec::new();
     for b in bins {
         let src_b = release_bin_dir.join(b);
         let dst_b = bundle_bin.join(b);
         fs::copy(&src_b, &dst_b)?;
         let (sha, sz) = sha256_hex_file(&dst_b)?;
+        current_files_stats.insert(b.to_owned(), (sz, sha.clone()));
         manifest_files.insert(
             b.to_owned(),
             serde_json::json!({ "sha256": sha, "bytes": sz }),
@@ -464,11 +608,51 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         sha_lines.push(format!("{sha}  {bundle_name}/bin/{b}"));
     }
 
+    let prev_refs = resolve_prev_binary_refs(
+        &dist_root,
+        &repo_root,
+        (next_ver != prev_ver)
+            .then(|| prev_ver.to_string())
+            .as_deref(),
+    );
+    let artifacts = build_artifact_deltas_map(&current_files_stats, &prev_refs);
+    let source_range = match prev_tag.as_deref() {
+        Some(t) => format!("{t}..HEAD"),
+        None => "HEAD".to_owned(),
+    };
+    let dossier = ReleaseDossier {
+        schema: 1,
+        version: next_ver.to_string(),
+        previous_version: prev_ver.to_string(),
+        release_date: release_date_iso,
+        generated_at_utc: maint_core::now_iso_utc(),
+        source_range,
+        toolchain: detect_target_toolchain().to_owned(),
+        zero_test: true,
+        curated_summary: curated_unreleased,
+        commits,
+        changes: change_summary,
+        artifacts,
+        benchmarks: bench_summary,
+        gates,
+    };
+    let dossier_markdown = write_dossier_files(&dossier, &dossier_md_path, &dossier_manifest_path)?;
+
     let mut git_committed = false;
     if opts.git_commit {
+        let md_rel = format!("docs/releases/v{next_ver}.md");
+        let js_rel = format!("docs/releases/release-manifest-v{next_ver}.json");
         let st_add = hidden_command("git.exe")
             .current_dir(&repo_root)
-            .args(["add", "--", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
+            .args([
+                "add",
+                "--",
+                "Cargo.toml",
+                "Cargo.lock",
+                "CHANGELOG.md",
+                &md_rel,
+                &js_rel,
+            ])
             .status()?;
         if st_add.success() {
             let diff_chk = hidden_command("git.exe")
@@ -489,6 +673,17 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         }
     }
     file_guard.disarm();
+
+    let bundle_dossier_md = bundle_releases.join(format!("v{next_ver}.md"));
+    let bundle_dossier_json = bundle_releases.join(format!("release-manifest-v{next_ver}.json"));
+    let dist_report_path = dist_root.join(format!("RELEASE-REPORT-v{next_ver}.md"));
+    fs::copy(&dossier_md_path, &bundle_dossier_md)?;
+    fs::copy(&dossier_manifest_path, &bundle_dossier_json)?;
+    write_atomic_utf8(&dist_report_path, &dossier_markdown)?;
+    let (rep_sha, _) = sha256_hex_file(&bundle_dossier_md)?;
+    sha_lines.push(format!(
+        "{rep_sha}  {bundle_name}/docs/releases/v{next_ver}.md"
+    ));
 
     let manifest_val = build_manifest_value(next_ver, Some(&repo_root), manifest_files);
     write_atomic_utf8(
@@ -576,6 +771,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         sha256_sums_path: sums_path.display().to_string(),
         manifest_path: manifest_path.display().to_string(),
         release_notes_path: release_notes_path.display().to_string(),
+        release_report_path: dossier_md_path.display().to_string(),
+        dossier_manifest_path: dossier_manifest_path.display().to_string(),
         release_notes_preview: None,
         changelog_updated,
         checks_ran: !opts.skip_checks,

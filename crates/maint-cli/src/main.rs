@@ -168,6 +168,18 @@ mod tests {
             Cli::try_parse_from(["maint", "changelog", "preview", "--since", "v0.2.0"]).is_ok()
         );
         assert!(Cli::try_parse_from(["maint", "changelog", "lint", "--strict-version"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "maint",
+            "changelog",
+            "report",
+            "--version",
+            "0.2.4",
+            "--format",
+            "md"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["maint", "releases", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["maint", "releases", "show", "--version", "0.2.4"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "release", "--follow-commits", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "clean", "--include-protected-exceptions"]).is_err());
     }

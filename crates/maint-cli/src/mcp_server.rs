@@ -166,6 +166,17 @@ fn tool_defs() -> Value {
                     "expectNetworkProxy": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "maint_releases",
+            "description": "Inspect deployed rollout history ledger (`deployments.jsonl`) or read a specific version's objective change & optimization dossier (T0 read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "show"] },
+                    "version": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -363,6 +374,18 @@ fn dispatch_tool_call(
             .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
         }
+        "maint_releases" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            match act {
+                "show" => {
+                    let ver = args.get("version").and_then(Value::as_str);
+                    crate::ops_deploy::run_releases_show(main_dir, ver)
+                        .map_err(|e| (-32000, e.to_string()))
+                }
+                _ => crate::ops_deploy::run_releases_list(main_dir, out_dir)
+                    .map_err(|e| (-32000, e.to_string())),
+            }
+        }
         _ => Err((-32601, format!("unknown tool `{name}`"))),
     }
 }
@@ -493,7 +516,7 @@ mod tests {
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        assert_eq!(tools_len, 13);
+        assert_eq!(tools_len, 14);
 
         let call_r = handle_jsonrpc_value(
             &json!({

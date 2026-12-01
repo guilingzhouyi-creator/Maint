@@ -1,0 +1,301 @@
+{
+  "schema": 1,
+  "version": "0.2.0",
+  "previousVersion": "initial",
+  "releaseDate": "2026-12-01",
+  "generatedAtUtc": "2026-12-01T15:33:16Z",
+  "sourceRange": "v0.2.0",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **3-Layer Zero-Regression Benchmark System**:\n  - Zero-dependency `[[bench]] harness = false` Rust microbenchmarks in `maint-core`, `maint-win32`, and `maint-analytics` with percentile reporting (`min`/`p50`/`mean`/`p95`/`max` + JSONL).\n  - Release CLI latency, memory/ledger throughput, PE header zero-debug (`DebugDirectory == 0`), and binary size budget gate via `maint.exe bench` and `benches/baseline.json`.\n  - Pre-deploy `--run-bench` release gate built into `maint.exe deploy`.\n- **OSS Repository Storefront & CI**:\n  - Bilingual English ([`README.md`](README.md)) and Simplified Chinese ([`README.zh-CN.md`](README.zh-CN.md)) homepages with architecture diagram, GitHub peer comparison, benchmark methodology, and protocol quick start.\n  - `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `docs/benchmarking.md`, `.mcp.json.example`, `.gitattributes`, `.github/workflows/{ci,bench}.yml`, and Issue/PR/Dependabot templates.\n\n### Changed\n- **Stage 5 Zero-Shim Convergence & Windows Generalization**:\n  - Internalized `maint deploy`, `maint verify-prod` (`maint_win32::pe_audit` PE32+ zero-debug verification), `maint bench`, native COM `maint tasks <status|install|uninstall>`, and direct action flags on `maint uac-batch`, retiring peripheral `.ps1` deployment/verify/bench/action forwarding wrappers.\n  - Eliminated boot-time console window flashes by routing Scheduled Tasks through windowless `#![windows_subsystem = \"windows\"]` daemons (`maintd-user --bg-exec`, `maintd-sys --bg-doh-nudge`, `<Hidden>true</Hidden>`) and enforcing `CREATE_NO_WINDOW` on all child commands.\n  - Added full 22-rule `GovernanceMatrix::default_baseline()`, dynamic `ElevationRegistry::default_for_capabilities(...)`, configurable `user_daemon_task_name`, and documented complete Phase 0 -> Phase 5 history in [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md).\n\n- **Adaptive Sampling, Zoned Scanning & Full User-Mode Telemetry (Stage 3)**:\n  - Exposed `daemon_schedule` and `scan_zones` SSOT policy config (`trend_max_rows=3072`).\n  - Added dual-speed daemon polling (`3s` active / `9s` idle), `300s` steady snapshot writes, fixed-anchor `next_gov_at` cadence (`120s` pressure / `300s` normal / `600s` battery or fullscreen idle / `60s`–`180s` boot window), and a `30s` startup guard for `ProxyBridge-Supervisor`.\n  - Partitioned disk & AutoGC probes into 4 interleaved `ScanZone`s (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) persisted in `%LOCALAPPDATA%\\PC-Maintenance\\state\\scan-zones-cache.json`.\n  - Pruned unrelated probes on `Security|Network|Context` scoped audits for sub-second execution (`~164–460 ms`).\n  - Added Medium-IL OS/process user-mode metrics (`OsMemoryQuick` handles/processes/threads/commitPeak/sysCache, `PowerAndIdleStatus` AC/battery/idle/fullscreen, PDH pools/write-copies/CPU/GPU Dedicated+Shared MB, per-process `cpu_pct`/`page_faults/s`/`GDI+USER`) and `0..15m` boot spike envelope merging (`boot-snapshots.jsonl` + `McBootBaseline`).\n  - Fixed `staleMcp` false positives for bundled `magpie` server namespaces and ensured `deploy-prod.ps1` always syncs `docs/agent-telemetry-contract.md`.",
+  "commits": [
+    {
+      "shortHash": "79847cb",
+      "kind": "feat",
+      "scope": "release",
+      "description": "strict 3-part SemVer bundler, Win32 VERSIONINFO & zero Clippy debt",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "5ab8a08",
+      "kind": "feat",
+      "scope": "autogc",
+      "description": "support multi-target crate matching, bounded cargo-sweep --maxsize & global build budget",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "439dd86",
+      "kind": "perf",
+      "scope": "bench",
+      "description": "tighten Stage 6 SLA baselines and sync docs/CI sandbox isolation",
+      "breaking": false,
+      "section": "### Performance"
+    },
+    {
+      "shortHash": "282dbaa",
+      "kind": "perf",
+      "scope": "maint",
+      "description": "eliminate loopback 2s stall, parallelize HW probes, split modules & generalize paths",
+      "breaking": false,
+      "section": "### Performance"
+    },
+    {
+      "shortHash": "0e65787",
+      "kind": "feat",
+      "scope": "maint",
+      "description": "Stage 5 converge PS shims into native Rust, windowless tasks & Windows generalization",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "4b80039",
+      "kind": "docs",
+      "scope": "repo",
+      "description": "add bilingual OSS storefront, templates, and GitHub workflows",
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "6d3d780",
+      "kind": "perf",
+      "scope": "bench",
+      "description": "add 3-layer Rust & CLI regression benchmark suite",
+      "breaking": false,
+      "section": "### Performance"
+    },
+    {
+      "shortHash": "4e77a15",
+      "kind": "feat",
+      "scope": "maint",
+      "description": "adaptive sampling, zoned interleaved scan & full boot/user-mode telemetry",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "eda546a",
+      "kind": "feat",
+      "scope": "analytics,daemons",
+      "description": "align agy-fast v0.3.3, RTK trust check, live daemon snapshots, and distillation pipeline",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "0fa0faf",
+      "kind": "docs",
+      "scope": null,
+      "description": "document crate architecture, CLI/MCP contract, and telemetry schemas",
+      "details": [
+        "[Why]",
+        "Provide concise developer and agent reference documentation describing crate boundaries, build commands, reversible execution safety, semantic exit codes, and error envelopes.",
+        "[Added]",
+        "Add workspace overview, crate inventory, build checks, and protocol contracts in README.md",
+        "Add agent telemetry, error envelope, MCP server, Win32 APIs, and RollingStore specification in docs/agent-telemetry-contract.md",
+        "[Verification]",
+        "Verified markdown links and schema details against live CLI capabilities and schema outputs"
+      ],
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "c11d5ae",
+      "kind": "feat",
+      "scope": "cli,daemons",
+      "description": "add agent protocol, MCP server, reversible plan engine, and snapshots",
+      "details": [
+        "[Why]",
+        "Expose a machine-native CLI, stdio MCP server, standalone bootstrapper, and reversible quarantine plan/apply/rollback workflow while letting both IL-isolated daemons publish inspectable runtime snapshots.",
+        "[Changed]",
+        "Split maint-cli into cli_args, cli_dispatch, protocol, agent_ops, plan_engine, mcp_server, and uac_worker modules; sync Cargo.lock dependencies",
+        "Add init --discover, capabilities, schema, daemon status, sync-devmem auto venv resolution, and cold-start JSON-RPC mcp-serve",
+        "Implement SHA-256 verified reversible plan/apply/rollback execution under quarantine manifests with semantic exit codes and MaintErrorEnvelope",
+        "Persist live daemon-sys-state.json and daemon-user-state.json snapshots in maintd-sys and maintd-user and add standalone_init integration tests",
+        "[Verification]",
+        "Standalone initialization integration checks, self-test suite, live daemon status, and production audit/MCP checks pass cleanly"
+      ],
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "f09e62f",
+      "kind": "refactor",
+      "scope": "sessions",
+      "description": "split session adapters, context telemetry probes, and SQLite ledger",
+      "details": [
+        "[Why]",
+        "Separate multi-agent session adapters, transcript redaction, context/RTK probes, and usage ledger ingestion into focused modules and honor config-driven adapter specs and active memory-bridge checks.",
+        "[Changed]",
+        "Split context_telemetry, sessions_core, sessions_antigravity, sessions_other, sessions_pipeline, and usage_ledger into submodules",
+        "Support policy-driven AgentAdapterSpec overrides alongside built-in IDE/CLI session store discovery",
+        "Route sessions pipeline dev-memory reporting through Policy::memory_bridge_active()",
+        "[Verification]",
+        "Adapter unit checks and live memcache/logs/session analytics pass cleanly"
+      ],
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "b9e4e9f",
+      "kind": "refactor",
+      "scope": "analytics",
+      "description": "modularize core telemetry engines and declarative rule catalogs",
+      "details": [
+        "[Why]",
+        "Keep every Rust module compact and maintainable while turning hardcoded audit, cleanup, and autogc checks into declarative rule tables cross-checked against config contracts.",
+        "[Changed]",
+        "Modularize audit, autogc, gc, governor, logs, and memcache into scoped submodules and extract shared helpers and discovery utilities",
+        "Introduce CONSTRAINT_SPECS plus ConstraintRegistry, triage::build_next_actions, CLEANUP_RULES, and AUTOGC_RULES tables backed by RollingStore<T>",
+        "Add ssot_drift integration tests verifying bidirectional parity between declarative specs and governance configuration",
+        "[Verification]",
+        "ssot_drift integration checks, analytics unit suites, and live docs-verify/audit runs confirm declarative rule alignment"
+      ],
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "a3e3059",
+      "kind": "refactor",
+      "scope": "win32",
+      "description": "replace CLI shell wrappers with native Win32, COM, and WMI APIs",
+      "details": [
+        "[Why]",
+        "Eliminate PowerShell, schtasks, tzutil, compact, fsutil, sc, ipconfig, and most netsh subprocess cold starts in favor of deterministic native Win32/COM/WMI calls and split oversized PAL modules under file-size budgets.",
+        "[Changed]",
+        "Split doh, memory_pdh, and network_win into focused submodules (adapters_routes, dns_config, firewall, probe_tables, services, winhttp, os_cpu, pdh_sampler, processes, guard, resolver, verify)",
+        "Add Task Scheduler 2.0 COM wrapper (win_tasks), WOF LZX compression IOCTL (wof), WMI storage/Defender/MMAgent COM queries (wmi_storage), and SetDynamicTimeZoneInformation (tz_lookup)",
+        "Replace netsh advfirewall and winhttp reset proxy shells with INetFwPolicy2 COM and WinHttpSetDefaultProxyConfiguration, and replace ipconfig /flushdns with DnsFlushResolverCache",
+        "[Verification]",
+        "Workspace clippy with warnings denied, Win32 unit checks, and live net-verify and DoH checks validate native API behavior"
+      ],
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "1dbcb70",
+      "kind": "refactor",
+      "scope": "core",
+      "description": "modularize config SSOT, PAL mocks, RollingStore, and error envelope",
+      "details": [
+        "[Why]",
+        "Decouple pure core domain contracts from Win32 registry globals, bound append-only telemetry growth, and provide machine-readable failure envelopes and runtime capability discovery for CLI agents.",
+        "[Changed]",
+        "Split monolithic config into policy, governance_cfg, logging_cfg, and network_cfg modules; drop unused winreg/windows-sys dependencies from maint-core",
+        "Add Policy::memory_bridge_active() with explicit override plus dev_memory_sync fallback inheritance",
+        "Add generic RollingStore<T>, SystemClock/SystemEnv PAL traits with pal::testing doubles, discovery probes, CapabilityRegistry, and typed MaintErrorEnvelope with semantic exit codes",
+        "[Verification]",
+        "Workspace clippy with warnings denied and full unit plus integration suites verify core contract invariants"
+      ],
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "33cc5d7",
+      "kind": "fix",
+      "scope": "uac-worker",
+      "description": "poll daemon exit, purge .old-sync artifacts, and retry task start",
+      "breaking": false,
+      "section": "### Fixed"
+    },
+    {
+      "shortHash": "59defad",
+      "kind": "fix",
+      "scope": "maint",
+      "description": "A3 URI percent-decode, governor delta topIo3/spike schema, Cargo incremental dedup & daemon hot-swap",
+      "breaking": false,
+      "section": "### Fixed"
+    },
+    {
+      "shortHash": "8acac4a",
+      "kind": "chore",
+      "scope": null,
+      "description": "sync Cargo.lock for maint-core winreg dependency",
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "19e3bc2",
+      "kind": "fix",
+      "scope": "encoding",
+      "description": "lookup true OS Nls CodePage to bypass activeCodePage=UTF-8 override",
+      "breaking": false,
+      "section": "### Fixed"
+    },
+    {
+      "shortHash": "4035e9d",
+      "kind": "fix",
+      "scope": "encoding",
+      "description": "add Win32 UTF-16LE/UTF-8/OEMCP/ACP decoder and UTF-8 console init",
+      "breaking": false,
+      "section": "### Fixed"
+    },
+    {
+      "shortHash": "95fb3bf",
+      "kind": "feat",
+      "scope": "maint",
+      "description": "full docs-verify 7-contract parity, CLI flag alignment, telemetry & uac snapshot enrichment",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "601de63",
+      "kind": "feat",
+      "scope": "workspace",
+      "description": "initial 6-crate Rust maintenance & dual-IL daemon suite",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "toRef": "v0.2.0",
+    "commitCount": 22,
+    "filesChanged": 0,
+    "insertions": 0,
+    "deletions": 0,
+    "areas": []
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9667072,
+      "sha256": "b68bc5438bdf7dbb57faed02735f1b7cac2df332c5c526492b2af6a98776aed6",
+      "prevBytes": 9527808,
+      "prevSource": "baseline.json",
+      "deltaBytes": 139264,
+      "deltaPct": 1.46
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2890240,
+      "sha256": "e89951c884279f18f250e0d2cd672561bfd458e97947fc09124154b97efec28c",
+      "prevBytes": 2887168,
+      "prevSource": "baseline.json",
+      "deltaBytes": 3072,
+      "deltaPct": 0.11
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 7411712,
+      "sha256": "5d87ee5ea708327a38689092c5e6ad041ae58ad854929914681b0fc974e058a8",
+      "prevBytes": 7407616,
+      "prevSource": "baseline.json",
+      "deltaBytes": 4096,
+      "deltaPct": 0.06
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "generated from git/manifest metadata without live `maint bench` invocation",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "retroactive check capture",
+      "command": "maint changelog report",
+      "status": "NOT_RUN",
+      "summary": "retroactive dossier synthesis from git history and archived manifest; live fmt/clippy/test logs are captured during `maint release`"
+    }
+  ]
+}

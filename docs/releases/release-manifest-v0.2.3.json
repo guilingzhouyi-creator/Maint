@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "version": "0.2.3",
+  "previousVersion": "0.2.2",
+  "releaseDate": "2026-12-01",
+  "generatedAtUtc": "2026-12-01T15:33:17Z",
+  "sourceRange": "v0.2.2..v0.2.3",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **analytics,cli,win32**: Stage 10 ledger dedup cleanup, CON-MEM-03 attribution, size/latency diet, and MCP parity (`43a8285`)\n  - Automatically migrates and cleans superseded duplicate `usage-ledger.sqlite` (`reclaimedMb: 84.37` observed in production), adds per-process Top ghost/handle attribution to `CON-MEM-03`, and fixes `audit --scope Quick` cold-sandbox latency by skipping redundant full session distillation (`1412.93 ms -> 1146.90 ms`).\n  - Slimmed release binaries via per-dependency `opt-level = \"s\"` and SHA-256 deduplication (`maint.exe` `-5.2%` to `9.03 MB`; `maintd-user.exe` `-11.8%` to `6.53 MB`), expanded `mcp-serve` to 13 tools, added `--target dedup` to `plan`, exposed full 6-task permission visibility in `tasks status`, and split oversized modules cleanly.",
+  "commits": [
+    {
+      "shortHash": "43a8285",
+      "kind": "feat",
+      "scope": "analytics,cli,win32",
+      "description": "Stage 10 ledger dedup cleanup, CON-MEM-03 attribution, size/latency diet, and MCP parity",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.2.2",
+    "toRef": "v0.2.3",
+    "commitCount": 1,
+    "filesChanged": 36,
+    "insertions": 2266,
+    "deletions": 1850,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 19,
+        "insertions": 1396,
+        "deletions": 1154,
+        "samplePaths": [
+          "crates/maint-analytics/Cargo.toml",
+          "crates/maint-analytics/src/audit/evaluator.rs",
+          "crates/maint-analytics/src/audit/mod.rs",
+          "crates/maint-analytics/src/audit/probe_helpers.rs",
+          "crates/maint-analytics/src/audit/runner.rs",
+          "crates/maint-analytics/src/audit/triage.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 11,
+        "insertions": 842,
+        "deletions": 684,
+        "samplePaths": [
+          "crates/maint-cli/src/bench_baseline.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/main.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/ops_bench.rs",
+          "crates/maint-cli/src/ops_tasks.rs"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 2,
+        "insertions": 15,
+        "deletions": 9,
+        "samplePaths": [
+          "Cargo.lock",
+          "Cargo.toml"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 2,
+        "insertions": 8,
+        "deletions": 3,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "docs/agent-telemetry-contract.md"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 2,
+        "insertions": 5,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-win32/src/doh/common.rs",
+          "crates/maint-win32/src/doh/verify.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9030656,
+      "sha256": "53129baa58b3f13b7f75e31bbb7f78c55176c191d19cc4133698e0f9fdd8020c",
+      "prevBytes": 9906176,
+      "prevSource": "v0.2.2",
+      "deltaBytes": -875520,
+      "deltaPct": -8.84
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2904576,
+      "sha256": "b12f23d9cf52aa386cbd15f65180df6242f71e18c5789a6f28c41fe2a416aca6",
+      "prevBytes": 2889216,
+      "prevSource": "v0.2.2",
+      "deltaBytes": 15360,
+      "deltaPct": 0.53
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 6533632,
+      "sha256": "92c17e515cdcdac6129c2dba094db2f7cb5be3e87faab7801628fbbab27baff9",
+      "prevBytes": 7443456,
+      "prevSource": "v0.2.2",
+      "deltaBytes": -909824,
+      "deltaPct": -12.22
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "generated from git/manifest metadata without live `maint bench` invocation",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "retroactive check capture",
+      "command": "maint changelog report",
+      "status": "NOT_RUN",
+      "summary": "retroactive dossier synthesis from git history and archived manifest; live fmt/clippy/test logs are captured during `maint release`"
+    }
+  ]
+}

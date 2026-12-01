@@ -143,8 +143,8 @@ cargo bench --workspace
 
 ### 3. 自动化 SemVer 封装打包 (`maint release`)、原生部署与 MCP 接入
 
-- **严格三段式自动化发版与更新日志联动**：`maint.exe release` 以根 `Cargo.toml` `[workspace.package].version`（无上限 `u64` 三段式 `X.Y.Z`）为唯一版本真源——默认打包自动递增 `PATCH`（`--bump-patch`，同步输出 Conventional Commits `recommendedBump` 建议，可选 `--follow-commits` 跟随提交语义晋升），`MINOR` 须显性传入 `--bump-minor` / `--set-minor <N>`，`MAJOR` 变更须显性传入 `--bump-major` / `--set-major` / `--set-version` 且强制校验 `--confirm-major`（未确认直接退出码 `30` 阻断）。`maint changelog <preview|sync|lint|lint-commit|notes>`（配合 `.githooks/commit-msg` 提交门禁）自动将常规提交收敛入 `CHANGELOG.md`，并产出 Win32 PE `VS_VERSION_INFO`、便携归档 `dist/pc-maintenance-vX.Y.Z-win64.zip`、`SHA256SUMS-vX.Y.Z.txt`、`RELEASE-NOTES-vX.Y.Z.md` 与 `maint-build-manifest.json`（schema v3），任何步骤失败自动回滚。
-- **单指令原生生产部署**：`.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` 自动校验 PE32+ 零 Debug 头与三进制版本一致、运行基准门禁、通过单次 UAC `uac-batch` 原子同步二进制与契约文档、通过原生 COM 注册无窗口背景计划任务（`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`），并调用 `maint.exe verify-prod` 断言全量生产约束。
+- **严格三段式自动化发版、客观报告与更新日志联动**：`maint.exe release` 以根 `Cargo.toml` `[workspace.package].version`（无上限 `u64` 三段式 `X.Y.Z`）为唯一版本真源——默认打包自动递增 `PATCH`（`--bump-patch`，同步输出 Conventional Commits `recommendedBump` 建议，可选 `--follow-commits` 跟随提交语义晋升），`MINOR` 须显性传入 `--bump-minor` / `--set-minor <N>`，`MAJOR` 变更须显性传入 `--bump-major` / `--set-major` / `--set-version` 且强制校验 `--confirm-major`（未确认直接退出码 `30` 阻断）。`maint changelog <preview|sync|lint|lint-commit|notes|report>`（配合 `.githooks/commit-msg` 提交门禁，支持提取 commit 正文要点）自动生成 `CHANGELOG.md` 与面向人类可读的客观变更/优化报告 `docs/releases/vX.Y.Z.md`（+ `release-manifest-vX.Y.Z.json`，未执行的检查明确标 `NOT_RUN`），同步产出 Win32 PE `VS_VERSION_INFO`、便携归档 `dist/pc-maintenance-vX.Y.Z-win64.zip`、`SHA256SUMS-vX.Y.Z.txt`、`RELEASE-NOTES-vX.Y.Z.md`、`RELEASE-REPORT-vX.Y.Z.md` 与 `maint-build-manifest.json`（schema v3）。
+- **单指令原生生产部署与溯源台账**：`.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` 自动校验 PE32+ 零 Debug 头与三进制版本一致、运行基准门禁、通过单次 UAC `uac-batch` 原子同步二进制、`releases\vX.Y.Z.md`、追加式 `releases\deployments.jsonl` 与可读总表 `releases\README.md`，调用 `maint.exe verify-prod` 断言全量生产约束与台账 SHA-256/提交一致性，并将校验记录落盘 `%LOCALAPPDATA%\PC-Maintenance\logs\deploy-audit.jsonl`（支持通过 `maint releases <list|show>` 随时溯源查阅）。
 - **接入 MCP 客户端**：参考 [`.mcp.json.example`](.mcp.json.example) 复制生成本地 `.mcp.json`（已在 `.gitignore` 中默认忽略，避免本机路径泄漏），配置 `maint.exe mcp-serve`。
 
 ---
@@ -163,4 +163,4 @@ cargo bench --workspace
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | 退出码、JSON/JSONL 输出口径、MCP 工具表与 22 条 `CON-*` 治理规则 |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 三层基准测试设计、抗抖动 SLA 门禁规则与基线更新方法 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | 开发红线、双权限安全边界与漏洞反馈流程 |
-| [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE) | 版本演进记录与 MIT 开源协议 |
+| [`CHANGELOG.md`](CHANGELOG.md) · [`docs/releases/`](docs/releases/) · [`LICENSE`](LICENSE) | 版本演进记录、各版变更与优化报告及 MIT 开源协议 |
