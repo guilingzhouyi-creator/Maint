@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-01
+
+### Added
+- **core,cli,ci**: add systematic changelog synthesis, commit-msg hook, and release linkage (`4aa5a2e`)
+
 ## [0.2.1] - 2026-12-01
 
 ### Added
