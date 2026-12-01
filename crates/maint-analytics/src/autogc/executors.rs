@@ -4,15 +4,29 @@ use crate::gc::{gc_category_from_title, gc_drive_key, GcLedgerItem};
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::Policy;
+use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::round_n;
+use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration as StdDuration;
+
+pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec<String> {
+    if !force_sweep && cap_mb > 0 {
+        vec![
+            "sweep".to_owned(),
+            "--maxsize".to_owned(),
+            cap_mb.to_string(),
+        ]
+    } else {
+        vec!["sweep".to_owned(), "--time".to_owned(), days.to_string()]
+    }
+}
 
 pub(super) fn compact_paths_lzx(policy: &Policy, paths: &[String], log_path: &Path) -> u64 {
     if paths.is_empty() {
@@ -112,21 +126,33 @@ pub(super) fn execute_candidates_and_lzx(
                     .get("manifestDir")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let cap_mb = cand
+                    .action_meta
+                    .get("capMb")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 let days = cand
                     .action_meta
                     .get("days")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(14);
+                let force_sweep = cand
+                    .action_meta
+                    .get("forceSweep")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let before_b = get_dir_stats_fast(bkt, true).physical_bytes;
                 let sweep_exes = find_path_executables(&["cargo-sweep"]);
                 if let Some(sweep_exe) = sweep_exes.get("cargo-sweep").and_then(|v| v.first()) {
-                    use std::os::windows::process::CommandExt;
-                    let _ = Command::new(sweep_exe)
-                        .current_dir(mf_dir)
-                        .env("CARGO_TARGET_DIR", bkt)
-                        .args(["sweep", "--time", &days.to_string()])
-                        .creation_flags(0x0800_0000)
-                        .output();
+                    let arg_owned = cargo_sweep_args(cap_mb, days, force_sweep);
+                    let arg_refs: Vec<&str> = arg_owned.iter().map(String::as_str).collect();
+                    let _ = run_command_in_bounded(
+                        Path::new(sweep_exe),
+                        &arg_refs,
+                        (!mf_dir.is_empty()).then_some(Path::new(mf_dir)),
+                        &[("CARGO_TARGET_DIR", bkt)],
+                        StdDuration::from_secs(90),
+                    );
                 } else {
                     // Fallback: prune incremental shards > N days cleanly
                     let incr = bkt.join("debug").join("incremental");
@@ -230,16 +256,12 @@ pub(super) fn execute_candidates_and_lzx(
         let mut paths = pr.lzx_pending_paths.clone();
         if paths.is_empty() {
             let sess_json = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
-            if let Ok(raw) = fs::read_to_string(&sess_json) {
-                if let Ok(sv) =
-                    serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
-                {
-                    if let Some(arr) = sv.get("lzxPendingPaths").and_then(|v| v.as_array()) {
-                        paths = arr
-                            .iter()
-                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                            .collect();
-                    }
+            if let Ok(sv) = read_json_no_bom::<Value>(&sess_json) {
+                if let Some(arr) = sv.get("lzxPendingPaths").and_then(|v| v.as_array()) {
+                    paths = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect();
                 }
             }
         }

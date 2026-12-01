@@ -3,11 +3,33 @@ use maint_core::error::Result;
 use maint_core::logging::{write_maint_event_with, MaintEvent};
 use maint_core::pal::PrivilegePort;
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+}
 
 /// Spawn a non-windowed external command with bounded wall-clock timeout (kills runaway/stalled child processes).
 #[must_use]
@@ -20,24 +42,32 @@ pub fn run_command_bounded(exe: &str, args: &[&str], timeout: Duration) -> Optio
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => return Some(st.success()),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Some(false);
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                return Some(false);
-            }
-        }
+    Some(wait_child_bounded(&mut child, timeout))
+}
+
+/// Spawn a non-windowed external command in `cwd` with custom environment pairs and bounded wall-clock timeout.
+#[must_use]
+pub fn run_command_in_bounded(
+    exe: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &Path)],
+    timeout: Duration,
+) -> Option<bool> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    Some(wait_child_bounded(&mut child, timeout))
 }
 use windows_sys::Win32::Globalization::{
     GetACP, GetOEMCP, MultiByteToWideChar, CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS,

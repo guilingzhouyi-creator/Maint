@@ -170,4 +170,33 @@ mod tests {
             &tier2_cand
         ));
     }
+
+    #[test]
+    fn cargo_sweep_args_use_maxsize_by_default_and_time_when_forced() {
+        assert_eq!(
+            executors::cargo_sweep_args(4096, 14, false),
+            vec!["sweep", "--maxsize", "4096"]
+        );
+        assert_eq!(
+            executors::cargo_sweep_args(4096, 7, true),
+            vec!["sweep", "--time", "7"]
+        );
+        assert_eq!(
+            executors::cargo_sweep_args(0, 14, false),
+            vec!["sweep", "--time", "14"]
+        );
+    }
+
+    #[test]
+    fn bucket_top_level_crates_discovers_cross_target_fingerprints() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let fp = td
+            .path()
+            .join(r"aarch64-linux-android\release\.fingerprint\opentoys-desktop-abc123");
+        assert!(fs::create_dir_all(&fp).is_ok());
+        let found = super::scanners::bucket_top_level_crates(td.path());
+        assert!(found.iter().any(|c| c == "opentoys-desktop"));
+    }
 }

@@ -218,16 +218,26 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
     out
 }
 
-pub(super) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
-    let mut names = Vec::new();
-    for profile in ["debug", "release"] {
-        let fp = bucket.join(profile).join(".fingerprint");
-        if let Ok(rd) = fs::read_dir(&fp) {
-            for ent in rd.flatten() {
-                if !ent.path().is_dir() {
-                    continue;
+fn collect_crates_from_profile_dir(profile_dir: &Path, names: &mut Vec<String>) {
+    let fp = profile_dir.join(".fingerprint");
+    if let Ok(rd) = fs::read_dir(&fp) {
+        for ent in rd.flatten() {
+            if !ent.path().is_dir() {
+                continue;
+            }
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if let Some((stem, _)) = nm.rsplit_once('-') {
+                if !stem.is_empty() && !names.contains(&stem.to_owned()) {
+                    names.push(stem.to_owned());
                 }
-                let nm = ent.file_name().to_string_lossy().into_owned();
+            }
+        }
+    }
+    let deps_dir = profile_dir.join("deps");
+    if let Ok(rd) = fs::read_dir(&deps_dir) {
+        for ent in rd.flatten() {
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if (nm.ends_with(".pdb") || nm.ends_with(".exe")) && !nm.starts_with("lib") {
                 if let Some((stem, _)) = nm.rsplit_once('-') {
                     if !stem.is_empty() && !names.contains(&stem.to_owned()) {
                         names.push(stem.to_owned());
@@ -235,17 +245,27 @@ pub(super) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
                 }
             }
         }
-        let deps_dir = bucket.join(profile).join("deps");
-        if let Ok(rd) = fs::read_dir(&deps_dir) {
-            for ent in rd.flatten() {
-                let nm = ent.file_name().to_string_lossy().into_owned();
-                if (nm.ends_with(".pdb") || nm.ends_with(".exe")) && !nm.starts_with("lib") {
-                    if let Some((stem, _)) = nm.rsplit_once('-') {
-                        if !stem.is_empty() && !names.contains(&stem.to_owned()) {
-                            names.push(stem.to_owned());
-                        }
-                    }
-                }
+    }
+}
+
+pub(crate) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for profile in ["debug", "release"] {
+        collect_crates_from_profile_dir(&bucket.join(profile), &mut names);
+    }
+    // Also inspect cross-compiled `<target-triple>/{debug,release}` layouts (e.g. Android/Linux targets).
+    if let Ok(rd) = fs::read_dir(bucket) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                continue;
+            }
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if matches!(nm.as_str(), "debug" | "release" | "tmp" | ".fingerprint") {
+                continue;
+            }
+            for profile in ["debug", "release"] {
+                collect_crates_from_profile_dir(&p.join(profile), &mut names);
             }
         }
     }

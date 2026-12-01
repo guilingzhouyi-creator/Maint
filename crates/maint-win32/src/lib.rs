@@ -45,7 +45,7 @@ pub use network_win::{
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
     decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, run_command_bounded,
-    write_maint_event, Win32PrivilegePort,
+    run_command_in_bounded, write_maint_event, Win32PrivilegePort,
 };
 pub use pe_audit::{inspect_pe_bytes, verify_stripped_pe32_plus, PeAuditInfo};
 pub use reg_helpers::{
