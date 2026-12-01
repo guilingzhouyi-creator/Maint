@@ -19,6 +19,10 @@ pub(crate) struct MaintTaskStatusRow {
     pub enabled: Option<bool>,
     #[serde(rename = "highestRunLevel")]
     pub highest_run_level: Option<bool>,
+    #[serde(rename = "adminRequired")]
+    pub admin_required: bool,
+    #[serde(rename = "canModify")]
+    pub can_modify: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,9 +193,10 @@ fn describe_trigger(t: &MaintTaskTrigger) -> &'static str {
 pub(crate) fn run_tasks_status(
     main_dir: &Path,
     policy: &Policy,
-    include_elevated: bool,
+    _include_elevated: bool,
 ) -> anyhow::Result<MaintTasksReport> {
-    let specs = build_default_task_specs(main_dir, policy, include_elevated);
+    let specs = build_default_task_specs(main_dir, policy, true);
+    let is_admin = is_current_process_admin();
     let live = query_all_tasks()?;
     let by_uri: HashMap<String, _> = live
         .into_iter()
@@ -218,6 +223,8 @@ pub(crate) fn run_tasks_status(
                 registered: hit.is_some(),
                 enabled: hit.map(|h| h.enabled),
                 highest_run_level: hit.map(|h| h.highest_run_level),
+                admin_required: s.highest_run_level,
+                can_modify: !s.highest_run_level || is_admin,
             }
         })
         .collect();
@@ -274,6 +281,8 @@ pub(crate) fn run_tasks_install(
             registered: !dry_run && errors.iter().all(|e| !e.starts_with(&spec.task_path)),
             enabled: (!dry_run).then_some(true),
             highest_run_level: (!dry_run).then_some(spec.highest_run_level),
+            admin_required: spec.highest_run_level,
+            can_modify: !spec.highest_run_level || is_admin,
         });
     }
 
@@ -337,6 +346,7 @@ mod tests {
         let pol = Policy::default();
         let specs = build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, true);
         assert_eq!(specs.len(), 6);
+        assert_eq!(specs.iter().filter(|s| s.highest_run_level).count(), 2);
         for s in &specs {
             assert!(s.hidden, "task {} should be hidden", s.task_path);
             let cmd_low = s.command.to_ascii_lowercase();

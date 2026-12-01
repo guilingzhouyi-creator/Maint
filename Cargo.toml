@@ -84,3 +84,11 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.clap]
 opt-level = "s"
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"
+[profile.release.package.regex]
+opt-level = "s"
+[profile.release.package.ruzstd]
+opt-level = "s"
+[profile.release.package.flate2]
+opt-level = "s"

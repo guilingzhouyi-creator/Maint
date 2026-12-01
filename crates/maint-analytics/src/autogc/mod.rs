@@ -1,3 +1,4 @@
+mod cargo_buckets;
 pub mod executors;
 pub mod rules;
 pub mod runner;

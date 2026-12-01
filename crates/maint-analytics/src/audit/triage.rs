@@ -102,6 +102,21 @@ pub fn build_next_actions(
                     None,
                 ));
             }
+            "CON-MEM-03" => {
+                push_unique(action_entry(
+                    "inspect.con-mem-03",
+                    row.tier.as_str(),
+                    format!("{}: {}", row.id, row.detail),
+                    vec![
+                        "report".to_owned(),
+                        "memcache".to_owned(),
+                        "--hours".to_owned(),
+                        "6".to_owned(),
+                        "--include-live".to_owned(),
+                    ],
+                    None,
+                ));
+            }
             "CON-LOG-01" => {
                 push_unique(action_entry(
                     "logs.distill",

@@ -2,6 +2,7 @@ pub mod docs;
 pub mod evaluator;
 mod hw_probe;
 pub mod net_sec;
+mod probe_helpers;
 pub mod report;
 pub mod rules;
 pub mod runner;
@@ -162,5 +163,24 @@ WSL_OC_BYTES=10485760|WSL_OC_EVENT=42\n";
 </Tasks>"#;
         let found = parse_schtasks_xml_highest(xml);
         assert_eq!(found, vec!["ProxyBridge-Supervisor".to_owned()]);
+    }
+
+    #[test]
+    fn triage_routes_con_mem_03_to_live_memcache_report_with_detail() {
+        let rows = vec![AuditConstraintRow {
+            id: "CON-MEM-03".to_owned(),
+            pass: false,
+            sev: "S2_WARN".to_owned(),
+            tier: "T1_USER_AUTO_SAFE".to_owned(),
+            detail: "Ghost=1[msedgewebview2(17628:573.1MB/3.81x)], HandleLeak=0, Standby=16.1GB, ProcPriv=14.2GB".to_owned(),
+        }];
+        let acts = super::triage::build_next_actions(&rows, &json!({}), "C:");
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["id"], "inspect.con-mem-03");
+        assert!(acts[0]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("msedgewebview2(17628:573.1MB/3.81x)")));
+        assert_eq!(acts[0]["cliArgs"][0], "report");
+        assert_eq!(acts[0]["cliArgs"][1], "memcache");
     }
 }

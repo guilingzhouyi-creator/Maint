@@ -250,6 +250,9 @@ pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
     if !is_current_process_admin() {
         return (false, false);
     }
+    // Windows PortProxy (`iphlpsvc`) requires `netsh interface portproxy` to register live socket
+    // forwarding after persisting `HKLM\...\PortProxy\v4tov4\tcp`; Registry check above avoids spawning
+    // `netsh.exe` whenever the desired mapping is already active.
     let ok = crate::os_env::hidden_command("netsh.exe")
         .args([
             "interface",

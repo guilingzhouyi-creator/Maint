@@ -3,10 +3,12 @@ use chrono::{DateTime, Duration, Utc};
 use clap::ValueEnum;
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
+use maint_analytics::dedup::{run_dedup, DedupOpts};
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sha256_hex_bytes;
 use maint_core::sync::write_atomic_utf8;
+use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,6 +22,7 @@ const DEFAULT_TTL_MINUTES: i64 = 30;
 pub(crate) enum CliPlanTarget {
     Clean,
     Autogc,
+    Dedup,
     All,
 }
 
@@ -29,6 +32,7 @@ impl CliPlanTarget {
         match self {
             Self::Clean => "clean",
             Self::Autogc => "autogc",
+            Self::Dedup => "dedup",
             Self::All => "all",
         }
     }
@@ -247,6 +251,48 @@ pub(crate) fn build_plan_from_scan(
         }
     }
 
+    if matches!(target, CliPlanTarget::Dedup | CliPlanTarget::All) {
+        if let Some(dev_root) = policy.resolved_dev_drive() {
+            if let Ok(drep) = run_dedup(
+                &policy,
+                &DedupOpts {
+                    root: dev_root,
+                    min_kb: 256,
+                    refs_clone: false,
+                    dry_run: true,
+                },
+            ) {
+                if drep.is_refs_volume {
+                    for grp in drep.groups {
+                        let Some(src_path) = grp.paths.first() else {
+                            continue;
+                        };
+                        if policy.is_protected_path(Path::new(src_path)) {
+                            continue;
+                        }
+                        let file_mb =
+                            ((grp.file_bytes as f64 / 1_048_576.0) * 100.0).round() / 100.0;
+                        for dup_path in grp.paths.iter().skip(1) {
+                            if policy.is_protected_path(Path::new(dup_path)) {
+                                continue;
+                            }
+                            steps.push(PlanStep {
+                                step_id: format!("S{next_idx:03}"),
+                                kind: "RefsCloneDedup".to_owned(),
+                                tier: "T1_USER_AUTO_SAFE".to_owned(),
+                                action_id: src_path.clone(),
+                                target_path: dup_path.clone(),
+                                estimated_mb: file_mb.max(0.01),
+                                safe_auto: true,
+                            });
+                            next_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let fingerprint_sha256 = compute_steps_sha256(&steps)?;
     Ok(MaintPlan {
         schema_version: PLAN_SCHEMA_VERSION,
@@ -382,6 +428,36 @@ pub(crate) fn apply_plan_file(
                         "stepId": step.step_id,
                         "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
                     }));
+                }
+            }
+            "RefsCloneDedup" => {
+                let src = Path::new(&step.action_id);
+                if policy.is_protected_path(src) {
+                    return Err(MaintError::ProtectedPath {
+                        path: step.action_id.clone(),
+                    });
+                }
+                match clone_file_extents_refs(src, target)? {
+                    RefsCloneOutcome::Cloned {
+                        logical_bytes,
+                        cluster_bytes,
+                    } => {
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "CLONED",
+                            "source": step.action_id,
+                            "target": step.target_path,
+                            "logicalBytes": logical_bytes,
+                            "clusterBytes": cluster_bytes,
+                        }));
+                    }
+                    RefsCloneOutcome::SkippedUnsupported(reason) => {
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "SKIPPED_REFS_CLONE",
+                            "reason": reason,
+                        }));
+                    }
                 }
             }
             _ => {}

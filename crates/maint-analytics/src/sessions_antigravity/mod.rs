@@ -1,6 +1,7 @@
 pub mod brain;
 pub mod collector;
 pub mod protobuf_db;
+mod transcript_distill;
 
 pub use collector::{collect_antigravity_family, AntigravityCollectCtx};
 pub use protobuf_db::{

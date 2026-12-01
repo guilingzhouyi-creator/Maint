@@ -212,8 +212,8 @@ pub(super) fn query_all_window_stats(
     .map_err(Into::into)
 }
 
-#[allow(dead_code)]
-pub(super) fn query_window_stats(con: &Connection, min_epoch: f64) -> Result<WindowTokenStats> {
+#[cfg(test)]
+fn query_window_stats(con: &Connection, min_epoch: f64) -> Result<WindowTokenStats> {
     con.query_row(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END),0), \
          COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \

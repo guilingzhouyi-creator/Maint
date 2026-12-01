@@ -26,6 +26,8 @@ pub struct PortsVerifyReport {
     pub checks: Vec<PortCheckItem>,
 }
 
+/// Query dynamic/Hyper-V excluded ephemeral port ranges via the supported `netsh` CLI
+/// (backing `\Device\Nsi` state has no documented Win32 API).
 fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
     let Ok(out) = crate::os_env::hidden_command("netsh")
         .args([

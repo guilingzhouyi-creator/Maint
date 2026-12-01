@@ -1,15 +1,21 @@
 use crate::agent_ops::{build_capabilities_payload, build_daemon_status_payload};
+use crate::dispatch_admin::resolve_setup_dir;
+use crate::ops_tasks::run_tasks_status;
+use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::plan_engine::{
     apply_plan_file, build_plan_from_scan, rollback_plan_file, CliPlanTarget,
 };
 use maint_analytics::audit::{run_audit, AuditOpts, AuditScope};
+use maint_analytics::context_telemetry::invoke_context_audit;
 use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
+use maint_core::config::Policy;
 use maint_core::sync::write_atomic_utf8;
+use maint_win32::doh::verify_ports_contract;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn rpc_ok(id: Value, result: Value) -> Value {
     json!({
@@ -55,7 +61,7 @@ fn tool_defs() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "enum": ["clean", "autogc", "all"] },
+                    "target": { "type": "string", "enum": ["clean", "autogc", "dedup", "all"] },
                     "categories": { "type": "array", "items": { "type": "string" } }
                 }
             }
@@ -124,6 +130,42 @@ fn tool_defs() -> Value {
                     "to": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "maint_context",
+            "description": "Collect multi-assistant context health, transcript/ledger metrics, and handoff telemetry (T0 read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "forceRefresh": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "maint_net_verify",
+            "description": "Validate port-band allocation, WinNAT excluded ranges, PortProxy, and DoH DNS configuration (T0 read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "setupDir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "maint_tasks_status",
+            "description": "Inspect windowless Scheduled Task catalog including Elevated/Limited visibility and editability (T0 read-only).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "maint_verify_prod",
+            "description": "Verify production home PE32+ zero-debug headers, VersionInfo, manifest/CHANGELOG parity, and daemon health (T0 read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expectDaemons": { "type": "boolean" },
+                    "expectNetworkProxy": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
@@ -171,6 +213,7 @@ fn dispatch_tool_call(
                 .unwrap_or("clean")
             {
                 "autogc" => CliPlanTarget::Autogc,
+                "dedup" => CliPlanTarget::Dedup,
                 "all" => CliPlanTarget::All,
                 _ => CliPlanTarget::Clean,
             };
@@ -271,6 +314,53 @@ fn dispatch_tool_call(
             let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
             let rep = crate::ops_changelog::run_changelog_preview(&root, since, to)
                 .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+        }
+        "maint_context" => {
+            let force_refresh = args
+                .get("forceRefresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pol = Policy::load_from_main_dir(main_dir).map_err(|e| (-32000, e.to_string()))?;
+            let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+            let built = invoke_context_audit(&home, out_dir, main_dir, &pol, force_refresh, "mcp")
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::from_str::<Value>(&built.agent_summary_json)
+                .map_err(|e| (-32000, e.to_string()))
+        }
+        "maint_net_verify" => {
+            let pol = Policy::load_from_main_dir(main_dir).ok();
+            let cli_dir = args
+                .get("setupDir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let sdir = resolve_setup_dir(cli_dir, pol.as_ref());
+            let rep = verify_ports_contract(&sdir).map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+        }
+        "maint_tasks_status" => {
+            let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+            let rep =
+                run_tasks_status(main_dir, &pol, true).map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+        }
+        "maint_verify_prod" => {
+            let expect_daemons = args
+                .get("expectDaemons")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let expect_network_proxy = args
+                .get("expectNetworkProxy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rep = run_verify_prod(&VerifyProdOpts {
+                main_dir: main_dir.to_path_buf(),
+                out_dir_override: Some(out_dir.to_path_buf()),
+                expect_daemons,
+                expect_network_proxy,
+                allow_legacy_shims: false,
+            })
+            .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
         }
         _ => Err((-32601, format!("unknown tool `{name}`"))),
@@ -403,7 +493,7 @@ mod tests {
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        assert_eq!(tools_len, 9);
+        assert_eq!(tools_len, 13);
 
         let call_r = handle_jsonrpc_value(
             &json!({

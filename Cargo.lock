@@ -419,7 +419,6 @@ version = "0.2.2"
 dependencies = [
  "chrono",
  "flate2",
- "hex",
  "maint-core",
  "maint-win32",
  "rayon",
@@ -428,7 +427,6 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "walkdir",
 ]

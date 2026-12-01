@@ -1,13 +1,12 @@
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::sha256_hex_file;
+use maint_core::{sha256_hex_bytes, sha256_hex_file};
 use maint_win32::filesystem_ntfs::{is_file_locked, is_refs_volume_path};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::metadata_is_reparse_or_symlink;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -74,19 +73,18 @@ const EDGE_WINDOW: usize = 4096;
 
 fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<String> {
     let mut f = File::open(path)?;
-    let mut h = Sha256::new();
-    h.update(len.to_le_bytes());
-    let mut head = [0u8; EDGE_WINDOW];
-    let n_head = f.read(&mut head)?;
-    h.update(&head[..n_head]);
+    let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
+    buf[..8].copy_from_slice(&len.to_le_bytes());
+    let mut pos = 8usize;
+    let n_head = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
+    pos += n_head;
     if len > EDGE_WINDOW as u64 {
         let tail_start = len.saturating_sub(EDGE_WINDOW as u64);
         f.seek(SeekFrom::Start(tail_start))?;
-        let mut tail = [0u8; EDGE_WINDOW];
-        let n_tail = f.read(&mut tail)?;
-        h.update(&tail[..n_tail]);
+        let n_tail = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
+        pos += n_tail;
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(sha256_hex_bytes(&buf[..pos]))
 }
 
 fn is_excluded_dedup_dir(name: &str) -> bool {

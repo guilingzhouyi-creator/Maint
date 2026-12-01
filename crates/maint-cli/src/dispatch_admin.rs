@@ -44,7 +44,7 @@ pub(crate) struct AdminDispatchCtx<'a> {
     pub g_quiet: bool,
 }
 
-fn resolve_setup_dir(cli_dir: Option<PathBuf>, policy: Option<&Policy>) -> PathBuf {
+pub(crate) fn resolve_setup_dir(cli_dir: Option<PathBuf>, policy: Option<&Policy>) -> PathBuf {
     cli_dir.unwrap_or_else(|| {
         policy.map_or_else(
             || {

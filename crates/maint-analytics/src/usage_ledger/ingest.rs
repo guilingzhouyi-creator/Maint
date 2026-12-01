@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS ledger_meta (
 "#;
 
 /// Canonical persistent WAL SQLite path (`out_dir/analytics/sessions/usage-ledger.sqlite`),
-/// migrating an older split DB from `out_dir/analytics/usage-ledger.sqlite` on first access if absent.
+/// atomically moving an older split DB from `out_dir/analytics/usage-ledger.sqlite` on first access if absent.
 #[must_use]
 pub fn usage_ledger_db_path(out_dir: &Path) -> PathBuf {
     let canonical = out_dir
@@ -73,10 +73,81 @@ pub fn usage_ledger_db_path(out_dir: &Path) -> PathBuf {
             if let Some(parent) = canonical.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::copy(&legacy, &canonical);
+            if std::fs::rename(&legacy, &canonical).is_ok() {
+                for ext in ["-wal", "-shm"] {
+                    let leg_side = out_dir
+                        .join("analytics")
+                        .join(format!("usage-ledger.sqlite{ext}"));
+                    let can_side = out_dir
+                        .join("analytics")
+                        .join("sessions")
+                        .join(format!("usage-ledger.sqlite{ext}"));
+                    if leg_side.is_file() {
+                        let _ = std::fs::rename(leg_side, can_side);
+                    }
+                }
+            } else if std::fs::copy(&legacy, &canonical).is_ok()
+                && canonical.metadata().map(|m| m.len()).unwrap_or(0) > 0
+            {
+                let _ = std::fs::remove_file(&legacy);
+                for ext in ["-wal", "-shm"] {
+                    let leg_side = out_dir
+                        .join("analytics")
+                        .join(format!("usage-ledger.sqlite{ext}"));
+                    let _ = std::fs::remove_file(leg_side);
+                }
+            }
         }
     }
     canonical
+}
+
+/// Detect an orphaned legacy `out_dir/analytics/usage-ledger.sqlite` once canonical DB is non-empty and newer/populated.
+#[must_use]
+pub fn superseded_legacy_ledger_bytes(out_dir: &Path) -> Option<(PathBuf, u64)> {
+    let canonical = out_dir
+        .join("analytics")
+        .join("sessions")
+        .join("usage-ledger.sqlite");
+    let legacy = out_dir.join("analytics").join("usage-ledger.sqlite");
+    let canon_meta = canonical.metadata().ok()?;
+    let leg_meta = legacy.metadata().ok()?;
+    if !canonical.is_file() || !legacy.is_file() || canon_meta.len() == 0 {
+        return None;
+    }
+    let canon_new_or_eq = canon_meta
+        .modified()
+        .ok()
+        .zip(leg_meta.modified().ok())
+        .is_none_or(|(c_t, l_t)| c_t >= l_t);
+    if !canon_new_or_eq {
+        return None;
+    }
+    let mut total = leg_meta.len();
+    for ext in ["-wal", "-shm"] {
+        let side = out_dir
+            .join("analytics")
+            .join(format!("usage-ledger.sqlite{ext}"));
+        total = total.saturating_add(side.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+    Some((legacy, total))
+}
+
+/// Safely reclaim an orphaned legacy `analytics/usage-ledger.sqlite` once `sessions/usage-ledger.sqlite` is active.
+pub fn cleanup_superseded_legacy_ledger(out_dir: &Path) -> u64 {
+    let Some((legacy, total_bytes)) = superseded_legacy_ledger_bytes(out_dir) else {
+        return 0;
+    };
+    if std::fs::remove_file(&legacy).is_err() {
+        return 0;
+    }
+    for ext in ["-wal", "-shm"] {
+        let side = out_dir
+            .join("analytics")
+            .join(format!("usage-ledger.sqlite{ext}"));
+        let _ = std::fs::remove_file(side);
+    }
+    total_bytes
 }
 
 /// Open (or create/migrate) persistent WAL SQLite `usage-ledger.sqlite`.
@@ -401,4 +472,38 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
         inserted_rows: (after - before).max(0) as usize,
         window: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_ledger_migration_moves_db_and_cleanup_removes_superseded_duplicate() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let out_dir = dir.path();
+            let legacy_dir = out_dir.join("analytics");
+            assert!(std::fs::create_dir_all(&legacy_dir).is_ok());
+            let legacy = legacy_dir.join("usage-ledger.sqlite");
+            assert!(std::fs::write(&legacy, b"sqlite-legacy-payload").is_ok());
+
+            let canonical = usage_ledger_db_path(out_dir);
+            assert!(canonical.is_file());
+            assert!(
+                !legacy.exists(),
+                "rename migration must not leave duplicate"
+            );
+
+            assert!(std::fs::write(&legacy, b"stale-copy").is_ok());
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(std::fs::write(&canonical, b"canonical-newer-payload").is_ok());
+            assert!(superseded_legacy_ledger_bytes(out_dir).is_some());
+            let reclaimed = cleanup_superseded_legacy_ledger(out_dir);
+            assert_eq!(reclaimed, 10);
+            assert!(!legacy.exists());
+            assert!(canonical.is_file());
+        }
+    }
 }

@@ -200,15 +200,50 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             format!("CoreBoot(<={core_win}m)={core_boot_gb}GB, EarlyApp={early_app_gb}GB"),
         );
 
+        let format_ghosts = |items: &[Value]| -> String {
+            if items.is_empty() {
+                return String::new();
+            }
+            let top: Vec<String> = items
+                .iter()
+                .take(2)
+                .map(|g| {
+                    let name = g.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let pid = g.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                    let mb = g.get("privMb").and_then(Value::as_f64).unwrap_or(0.0);
+                    let ratio = g.get("ratio").and_then(Value::as_f64).unwrap_or(0.0);
+                    format!("{name}({pid}:{mb:.1}MB/{ratio:.2}x)")
+                })
+                .collect();
+            format!("[{}]", top.join(", "))
+        };
+        let format_leaks = |items: &[Value]| -> String {
+            if items.is_empty() {
+                return String::new();
+            }
+            let top: Vec<String> = items
+                .iter()
+                .take(2)
+                .map(|h| {
+                    let name = h.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let pid = h.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                    let handles = h.get("handles").and_then(Value::as_u64).unwrap_or(0);
+                    format!("{name}({pid}:{handles})")
+                })
+                .collect();
+            format!("[{}]", top.join(", "))
+        };
         let mem3_ok = ghost_commits.is_empty() && handle_leaks.is_empty();
         emit(
             "CON-MEM-03",
             mem3_ok,
             None,
             format!(
-                "Ghost={}, HandleLeak={}, Standby={}GB, ProcPriv={}GB",
+                "Ghost={}{}, HandleLeak={}{}, Standby={}GB, ProcPriv={}GB",
                 ghost_commits.len(),
+                format_ghosts(ghost_commits),
                 handle_leaks.len(),
+                format_leaks(handle_leaks),
                 mc_delta.standby_gb,
                 round_n(proc_priv_sum / 1024.0, 2)
             ),

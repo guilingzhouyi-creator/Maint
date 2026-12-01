@@ -103,11 +103,6 @@ pub(super) fn scan_r_drive_breakdown_skip(
     pairs.into_iter().collect()
 }
 
-#[allow(dead_code)]
-pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String, f64> {
-    scan_r_drive_breakdown_skip(dev_root, &[])
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMarkerSpec {
     pub ecosystem: &'static str,

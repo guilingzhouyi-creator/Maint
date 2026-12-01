@@ -1,4 +1,5 @@
 mod agent_ops;
+mod bench_baseline;
 mod cli_args;
 mod cli_dispatch;
 mod dispatch_admin;

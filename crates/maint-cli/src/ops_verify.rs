@@ -93,36 +93,6 @@ fn run_cmd_with_stdin(
     Ok((code, txt))
 }
 
-fn check_ps1_ast_if_present(ps_files: &[PathBuf]) -> Result<(), String> {
-    if ps_files.is_empty() {
-        return Ok(());
-    }
-    let script = ps_files
-        .iter()
-        .map(|p| {
-            let esc = p.display().to_string().replace('\'', "''");
-            format!("$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('{esc}',[ref]$null,[ref]$e);if($e.Count -gt 0){{throw 'ParseError'}}")
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    for shell in ["pwsh", "powershell"] {
-        if let Ok(out) = hidden_command(shell)
-            .args(["-NoProfile", "-Command", &script])
-            .output()
-        {
-            return if out.status.success() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "PowerShell syntax check failed under {shell}: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            };
-        }
-    }
-    Ok(())
-}
-
 /// Native Rust replacement for `Test-ProdDeployment.ps1`: validates stripped PE32+ headers, zero tests/PDBs/shims, SSOT purity, and sandbox E2E health.
 pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport> {
     let home = &opts.main_dir;
@@ -252,21 +222,27 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         );
     }
 
-    // 3. SSOT configs, machine-agnostic core purity & optional bridge syntax
-    let mut ps_files = Vec::new();
-    if let Ok(rd) = fs::read_dir(home) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
-            {
-                ps_files.push(p);
+    // 3. SSOT configs, machine-agnostic core purity & legacy script absence
+    if !opts.allow_legacy_shims {
+        let mut ps_files = Vec::new();
+        if let Ok(rd) = fs::read_dir(home) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+                {
+                    ps_files.push(p.display().to_string());
+                }
             }
         }
-    }
-    if let Err(e) = check_ps1_ast_if_present(&ps_files) {
-        check(false, e);
+        check(
+            ps_files.is_empty(),
+            format!(
+                "Production home must contain zero .ps1 scripts: {}",
+                ps_files.join(", ")
+            ),
+        );
     }
 
     for rel in [

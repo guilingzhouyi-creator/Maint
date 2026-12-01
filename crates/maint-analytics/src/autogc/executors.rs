@@ -234,6 +234,17 @@ pub(super) fn execute_candidates_and_lzx(
                     _ => continue,
                 }
             }
+            "LegacyLedgerDuplicate" => {
+                let p = Path::new(&cand.path);
+                let out_root = p.parent().and_then(|d| d.parent());
+                let freed = out_root
+                    .map(crate::usage_ledger::cleanup_superseded_legacy_ledger)
+                    .unwrap_or(0);
+                if freed == 0 {
+                    continue;
+                }
+                round_n(freed as f64 / 1_048_576.0, 2)
+            }
             _ => continue,
         };
         cand.executed = true;

@@ -140,7 +140,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         json!({ "name": "clean", "tier": "T1_USER_AUTO_SAFE", "args": ["--categories <CSV>", "--paths <PATH>...", "--max-temp-days <N>"], "summary": "Declarative Tier-1 safe cache cleanup (respects protected_prefixes)" }),
         json!({ "name": "capabilities", "tier": "T0_READONLY", "args": [], "summary": "Discover volumes, GPU/NVML, WSL distros, proxy stack, agent stores, and rule catalogs" }),
         json!({ "name": "schema", "tier": "T0_READONLY", "args": ["[COMMAND]"], "summary": "Emit machine-readable CLI schema and exit code contract" }),
-        json!({ "name": "plan", "tier": "T0_READONLY", "args": ["--target <clean|autogc|all>", "--categories <CSV>", "--out <FILE>", "--max-temp-days <N>"], "summary": "Generate SHA-256 fingerprinted, short-TTL remediation plan JSON" }),
+        json!({ "name": "plan", "tier": "T0_READONLY", "args": ["--target <clean|autogc|dedup|all>", "--categories <CSV>", "--out <FILE>", "--max-temp-days <N>"], "summary": "Generate SHA-256 fingerprinted, short-TTL remediation plan JSON" }),
         json!({ "name": "apply", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Validate TTL/fingerprint and execute reversible quarantined plan steps (requires --approve)" }),
         json!({ "name": "rollback", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Restore quarantined items from an applied plan rollback manifest" }),
         json!({ "name": "daemon status", "tier": "T0_READONLY", "args": [], "summary": "Read live mutex status and High/Medium daemon JSON state snapshots" }),
@@ -152,7 +152,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         json!({ "name": "bench", "tier": "T0_READONLY", "args": ["--record", "--sandbox-only", "--include-live-host-readonly", "--skip-micro", "--iterations <N>"], "summary": "Execute 3-layer zero-regression binary, microbench, and CLI SLA verification" }),
         json!({ "name": "uac-batch", "tier": "T3_ELEVATED_BATCH", "args": ["--plan <FILE>", "--sys-temp", "--win-update", "--nvidia-cache", "--vss-check", "--proxy-hardening", "--git-commit-msg <MSG>"], "summary": "Execute allowlisted elevated tasks in a single UAC prompt" }),
         json!({ "name": "dedup", "tier": "T0_READONLY", "args": ["--path <DIR>", "--min-kb <N>", "--refs-clone"], "summary": "Staged 3-tier duplicate file finder with optional ReFS CoW block clone (--approve)" }),
-        json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": [], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP server" }),
+        json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": [], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP server (13 tools)" }),
     ];
 
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {

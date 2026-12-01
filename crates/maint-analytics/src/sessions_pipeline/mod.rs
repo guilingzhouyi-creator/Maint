@@ -143,6 +143,9 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         ingest_stats = ingest_magpie_csv(&ledger_con, &csv_text)?;
         ingest_stats.window = Some(sync_win);
     }
+    if opts.mode == "clean" {
+        let _ = crate::usage_ledger::cleanup_superseded_legacy_ledger(opts.out_dir);
+    }
     let ledger_sess_map = get_session_token_map(&ledger_con)?;
 
     let cache_path = sess_dir.join("extraction-cache.json");
