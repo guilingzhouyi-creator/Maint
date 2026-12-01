@@ -1,0 +1,62 @@
+name: Benchmarks
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench-regression-gate:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-bench-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bench-
+
+      - name: Build zero-test release binaries
+        run: cargo build --workspace --release --bins
+
+      - name: Run sandboxed 3-layer benchmark gate
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/Invoke-BenchSuite.ps1 `
+            -Mode Verify `
+            -SandboxOnly `
+            -OutJson bench-report.json `
+            -OutMarkdown bench-report.md
+
+      - name: Publish benchmark summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath bench-report.md) {
+            Get-Content -LiteralPath bench-report.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-bench-report
+          path: |
+            bench-report.json
+            bench-report.md
+          if-no-files-found: ignore

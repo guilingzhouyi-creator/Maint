@@ -12,8 +12,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.80"
 authors = ["guiling"]
 license = "MIT"
+description = "Config-driven, zero-panic Rust Windows maintenance kernel, dual-IL telemetry daemons, and MCP agent backend"
+readme = "README.md"
+keywords = ["windows", "telemetry", "maintenance", "mcp", "daemon"]
+categories = ["command-line-utilities", "os::windows-apis"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -33,7 +38,7 @@ maint-analytics = { path = "crates/maint-analytics" }
 
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 libloading = "0.9"

@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new governance constraint, Win32 probe, adapter, or benchmark target
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What operational pain point, telemetry gap, or host scenario does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Which crate (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`, `maintd-*`), `CON-*` rule, or config key should host it?
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Engineering Fit
+      options:
+        - label: Can stay machine-agnostic via runtime discovery or `policy.json`
+        - label: Preserves dry-run default / reversible quarantine guarantees
+        - label: Can be benchmarked in `cargo bench` or `Invoke-BenchSuite.ps1`

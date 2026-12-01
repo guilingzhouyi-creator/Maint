@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug, Win32 probe failure, telemetry anomaly, or performance regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue. Please do not include personal tokens, raw log credentials, or local workspace secrets.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior, exit code, or regression.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / Command
+      description: Exact `maint.exe` command or daemon scenario that triggered the bug.
+      placeholder: |
+        maint.exe audit --scope Quick --no-wsl --agent-summary
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `rustc --version`, Windows build, and `maint.exe --version`.
+      value: |
+        - OS: Windows 11 x64
+        - Rust: 
+        - Integrity Level: Medium / High
+  - type: textarea
+    id: output
+    attributes:
+      label: Error Envelope / Benchmark Diff
+      description: Paste any JSON `MaintErrorEnvelope` or `Invoke-BenchSuite.ps1` output (redacted).
+      render: json

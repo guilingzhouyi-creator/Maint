@@ -1,0 +1,32 @@
+# Changelog
+
+All notable engineering milestones in `pc-maintenance-rs` are documented in this file.
+Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+- **3-Layer Zero-Regression Benchmark System**:
+  - Zero-dependency `[[bench]] harness = false` Rust microbenchmarks in `maint-core`, `maint-win32`, and `maint-analytics` with percentile reporting (`min`/`p50`/`mean`/`p95`/`max` + JSONL).
+  - Release CLI latency, memory/ledger throughput, PE header zero-debug (`DebugDirectory == 0`), and binary size budget gate via `scripts/Invoke-BenchSuite.ps1` and `benches/baseline.json`.
+  - Optional `-RunBench` release gate in `scripts/deploy-prod.ps1`.
+- **OSS Repository Storefront & CI**:
+  - Bilingual English ([`README.md`](README.md)) and Simplified Chinese ([`README.zh-CN.md`](README.zh-CN.md)) homepages with architecture diagram, GitHub peer comparison, benchmark methodology, and protocol quick start.
+  - `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `docs/benchmarking.md`, `.mcp.json.example`, `.gitattributes`, `.github/workflows/{ci,bench}.yml`, and Issue/PR/Dependabot templates.
+
+### Changed
+- **Adaptive Sampling, Zoned Scanning & Full User-Mode Telemetry (Stage 3)**:
+  - Exposed `daemon_schedule` and `scan_zones` SSOT policy config (`trend_max_rows=3072`).
+  - Added dual-speed daemon polling (`3s` active / `9s` idle), `300s` steady snapshot writes, fixed-anchor `next_gov_at` cadence (`120s` pressure / `300s` normal / `600s` battery or fullscreen idle / `60s`–`180s` boot window), and a `30s` startup guard for `ProxyBridge-Supervisor`.
+  - Partitioned disk & AutoGC probes into 4 interleaved `ScanZone`s (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) persisted in `%LOCALAPPDATA%\PC-Maintenance\state\scan-zones-cache.json`.
+  - Pruned unrelated probes on `Security|Network|Context` scoped audits for sub-second execution (`~164–460 ms`).
+  - Added Medium-IL OS/process user-mode metrics (`OsMemoryQuick` handles/processes/threads/commitPeak/sysCache, `PowerAndIdleStatus` AC/battery/idle/fullscreen, PDH pools/write-copies/CPU/GPU Dedicated+Shared MB, per-process `cpu_pct`/`page_faults/s`/`GDI+USER`) and `0..15m` boot spike envelope merging (`boot-snapshots.jsonl` + `McBootBaseline`).
+  - Fixed `staleMcp` false positives for bundled `magpie` server namespaces and ensured `deploy-prod.ps1` always syncs `docs/agent-telemetry-contract.md`.
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- 6-crate pure-Rust workspace (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`, `maintd-user`, `maintd-sys`) replacing legacy PowerShell host loops.
+- Machine-agnostic `init --discover`, `capabilities`, `schema`, reversible SHA-256 `plan`/`apply`/`rollback`, cold-start `mcp-serve`, `daemon status`, and single-UAC `uac-batch` deployment (`scripts/deploy-prod.ps1`, `scripts/Test-ProdDeployment.ps1`).
+- Multi-agent session distillation pipeline + idempotent SQLite `usage-ledger.sqlite` analytics.
+- Zero-test production build separation (`#[cfg(feature = "testing")]`) verified by bidirectional `ssot_drift` parity and deployment audit assertions.

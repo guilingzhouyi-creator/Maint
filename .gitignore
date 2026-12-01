@@ -3,3 +3,10 @@ target/
 *.pdb
 *.log
 parity-tmp/
+.mcp.json
+.antigravityignore
+.agents/
+bench-report*.json
+bench-report*.md
+*.tmp-sync
+*.old-sync
