@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-01
+
+### Added
+- **core,win32,analytics,docs**: Stage 11 live GC watermark, generalized dev/OS probes, heavy-worker telemetry, and expanded CleanCatalog (`2261d5f`)
+
 ## [0.2.3] - 2026-12-01
 
 ### Added
