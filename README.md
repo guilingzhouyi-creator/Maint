@@ -29,10 +29,11 @@ Traditional Windows maintenance scripts (`PowerShell`/WMI wrappers) pay heavy CL
 - **Full Medium-IL User-Mode Telemetry**:
   - Zero-elevation `NtQuerySystemInformation`, `PdhAddEnglishCounterW`, `GetGuiResources`, and `GetSystemPowerStatus` / `GetLastInputInfo` sampling: handles, threads, commit peak, non-paged/paged pool, write copies/s, GPU adapter dedicated/shared VRAM, per-process `cpu%`, `page_faults/s`, `GDI+USER` counts, and battery/fullscreen state.
 - **Reversible Safety by Default**:
-  - `clean`, `apply`, and `autogc` default to non-mutating dry-run (`--dry-run` always overrides `--approve`).
+  - `clean`, `apply`, `autogc`, and `dedup` default to non-mutating dry-run (`--dry-run` always overrides `--approve`) and enforce a non-empty `protected_prefixes` fail-closed guard (`Policy::require_mutation_safelist`) before any mutation.
   - `plan` -> `apply` -> `rollback` generates 30m-TTL SHA-256 plans and moves files to `<out_dir>\quarantine\<planId>\rollback.json` rather than blind deletion.
+  - Multi-ecosystem project awareness (`kondo`-style `WalkDir::filter_entry` prune-on-match for Cargo/Node/Python/Gradle/Go/Swift) + 3-stage `maint dedup` (Size -> 4 KiB Edge -> Full SHA-256) with optional ReFS Copy-on-Write (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) + locked-safe SQLite `VACUUM` (`>= 20%` freelist).
 - **Agent-Native CLI & Cold-Start MCP 2.0**:
-  - Self-describing `init --discover`, `capabilities --format jsonl`, `schema [cmd]`, deterministic semantic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, cold-start `maint mcp-serve` (`~12.3 ms`), plus multi-agent session distillation into `usage-ledger.sqlite`.
+  - Self-describing `init --discover`, `capabilities --format jsonl`, `schema [cmd]`, `dedup --path <dir>`, deterministic semantic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, cold-start `maint mcp-serve` (`~12.3 ms`, including `maint_dedup`), plus multi-agent session distillation into `usage-ledger.sqlite`.
 
 ---
 

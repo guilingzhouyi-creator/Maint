@@ -221,6 +221,19 @@ pub(super) fn execute_candidates_and_lzx(
                 }
                 round_n(freed_b as f64 / 1_048_576.0, 1)
             }
+            "SqliteVacuum" => {
+                match crate::sqlite_maint::inspect_and_vacuum_sqlite(
+                    &crate::sqlite_maint::SqliteMaintOpts {
+                        db_path: Path::new(&cand.path).to_path_buf(),
+                        min_freelist_pct: 20.0,
+                        min_wal_bytes: 4 * 1024 * 1024,
+                        dry_run: false,
+                    },
+                ) {
+                    Ok(rep) if rep.vacuumed => round_n(rep.reclaimed_bytes as f64 / 1_048_576.0, 2),
+                    _ => continue,
+                }
+            }
             _ => continue,
         };
         cand.executed = true;

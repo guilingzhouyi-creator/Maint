@@ -3,7 +3,9 @@ pub mod audit_findings;
 pub mod autogc;
 pub mod charts;
 pub mod clean;
+pub mod clean_catalog;
 pub mod context_telemetry;
+pub mod dedup;
 pub mod discovery;
 pub mod gc;
 pub mod governor;
@@ -15,6 +17,7 @@ pub mod sessions_core;
 pub mod sessions_other;
 pub mod sessions_pipeline;
 pub mod shared;
+pub mod sqlite_maint;
 pub mod usage_ledger;
 
 #[cfg(test)]

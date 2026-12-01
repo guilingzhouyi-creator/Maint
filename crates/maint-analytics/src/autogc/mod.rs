@@ -99,6 +99,56 @@ mod tests {
     }
 
     #[test]
+    fn kondo_scanner_discovers_multi_ecosystem_and_prunes_leaf_trees() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let code_root = dir.path().join("code");
+            let rust_ws = code_root.join("my_ws");
+            let ws_crate = rust_ws.join("crates/core_lib");
+            let node_app = code_root.join("web_app");
+            let nested_ignored = node_app.join("src/nested");
+            let py_app = code_root.join("ml_tool");
+            assert!(fs::create_dir_all(ws_crate.join("src")).is_ok());
+            assert!(fs::create_dir_all(node_app.join("node_modules/pkg")).is_ok());
+            assert!(fs::create_dir_all(&nested_ignored).is_ok());
+            assert!(fs::create_dir_all(py_app.join(".venv")).is_ok());
+
+            assert!(fs::write(
+                rust_ws.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/core_lib\"]\n"
+            )
+            .is_ok());
+            assert!(fs::write(
+                ws_crate.join("Cargo.toml"),
+                "[package]\nname = \"core-lib\"\n"
+            )
+            .is_ok());
+            assert!(fs::write(node_app.join("package.json"), "{\"name\":\"web\"}\n").is_ok());
+            assert!(fs::write(
+                nested_ignored.join("package.json"),
+                "{\"name\":\"should-prune\"}\n"
+            )
+            .is_ok());
+            assert!(fs::write(py_app.join("pyproject.toml"), "[project]\nname = \"ml\"\n").is_ok());
+
+            let pol = maint_core::config::Policy {
+                code_roots: vec![code_root.display().to_string()],
+                ..Default::default()
+            };
+            let discovered = super::scanners::discover_dev_projects_kondo(&pol, dir.path());
+            let pairs: Vec<_> = discovered
+                .iter()
+                .map(|p| (p.ecosystem, p.pkg_name.as_str()))
+                .collect();
+            assert!(pairs.contains(&("rust", "core-lib")));
+            assert!(pairs.contains(&("node", "web_app")));
+            assert!(pairs.contains(&("python", "ml_tool")));
+            assert!(!pairs.contains(&("node", "nested")));
+        }
+    }
+
+    #[test]
     fn auto_safe_tier1_gate_blocks_unsafe_tier2_unless_approved() {
         let pol = maint_core::config::Policy::default();
         let dir = std::env::temp_dir();

@@ -29,10 +29,11 @@
 - **全流程 Medium-IL 用户态感知**：
   - 无需提权即可连续采样 `NtQuerySystemInformation`、`PdhAddEnglishCounterW`、`GetGuiResources`、`GetSystemPowerStatus` 与 `GetLastInputInfo`：涵盖系统句柄/进程/线程数、峰值提交、非分页/分页池、写时复制速率、GPU Dedicated/Shared 显存占用，以及按进程聚合的 `cpu%`、`page_faults/s`、`GDI+USER` 句柄与电源/全屏状态。
 - **默认只读与可逆安全契约**：
-  - `clean`、`apply` 与 `autogc` 默认不落盘变更（`--dry-run` 永远覆盖 `--approve`）。
+  - `clean`、`apply`、`autogc` 与 `dedup` 默认仅执行干跑扫描（`--dry-run` 永远覆盖 `--approve`），且任何写入前强制校验 `protected_prefixes` 非空闭环防呆（`Policy::require_mutation_safelist`，缺失则退出码 `30` 阻断）。
   - `plan` -> `apply` -> `rollback` 生成带 30 分钟 TTL 与 SHA-256 指纹的执行计划，清理目标统一迁入 `<out_dir>\quarantine\<planId>\rollback.json` 支持一键回滚。
+  - 集成多语言项目修剪识别（基于 `WalkDir::filter_entry` 的 Cargo/Node/Python/Gradle/Go/Swift 依赖探测器）、3 级内容去重 `maint dedup`（精确体积 -> 首尾 4 KiB -> 全量 SHA-256 + ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 块级零拷贝去重）以及无锁安全 SQLite `VACUUM`（碎片率 `>= 20%` 自动触发）。
 - **Agent 原生协议与冷启动 MCP 2.0**：
-  - 提供 `init --discover`（自动探测卷、Dev Drive、WSL、GPU 与 Agent 存储）、`capabilities --format jsonl`、`schema`、语义退出码（`0`/`1`/`10`/`20`/`30`）、`MaintErrorEnvelope`、冷启动 `maint mcp-serve`（实测 `~12.3 ms`），并内置多 Agent 会话无损蒸馏与 `usage-ledger.sqlite` Token 台账。
+  - 提供 `init --discover`（自动探测卷、Dev Drive、WSL、GPU 与 Agent 存储）、`capabilities --format jsonl`、`schema`、`dedup --path <dir>`、语义退出码（`0`/`1`/`10`/`20`/`30`）、`MaintErrorEnvelope`、冷启动 `maint mcp-serve`（实测 `~12.3 ms`，含 `maint_dedup` 工具），并内置多 Agent 会话无损蒸馏与 `usage-ledger.sqlite` Token 台账。
 
 ---
 

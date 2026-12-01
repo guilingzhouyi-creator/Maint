@@ -3,8 +3,8 @@ use super::scanners::{
     append_gc_log, bucket_top_level_crates, collect_redundant_incremental_sessions,
     collect_sccache_lru_candidates, discover_cargo_registry_src_roots, discover_live_cargo_roots,
     evaluate_r_watermark, is_bucket_locked, latest_write_age_days, match_bucket_manifest,
-    prune_gradle_old_versions, scan_dormant_tools, scan_r_drive_breakdown_skip,
-    sccache_cap_for_watermark,
+    prune_gradle_old_versions, scan_dormant_project_artifacts, scan_dormant_tools,
+    scan_r_drive_breakdown_skip, sccache_cap_for_watermark,
 };
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
@@ -119,6 +119,9 @@ pub struct AutoGcReport {
 pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     let sw = Instant::now();
     let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    if opts.approve && !opts.dry_run {
+        policy.require_mutation_safelist()?;
+    }
     let out_dir = opts
         .out_dir_override
         .map(PathBuf::from)
@@ -734,6 +737,71 @@ fn run_auto_gc_inner(
                 ),
                 action_kind: "None",
                 action_meta: json!({ "scope": d.scope, "ageDays": d.age_days }),
+            }));
+        }
+        for h in scan_dormant_project_artifacts(policy, &home, 30.0, 128 * 1024 * 1024) {
+            let id = alloc_id();
+            candidates.push(build_candidate(CandidateSpec {
+                id,
+                category: "DormantProjectArtifact",
+                title: format!(
+                    "休眠项目依赖 ({}): {}",
+                    h.ecosystem,
+                    h.path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&h.pkg_name)
+                ),
+                path: &h.path,
+                total_bytes_for_display: h.bytes,
+                reclaimable_bytes: h.bytes,
+                safe_auto: false,
+                locked: false,
+                reason: format!(
+                    "{} 项目 '{}' 已停更 {:.1} 天; 需人工 --ids 确认清理",
+                    h.ecosystem, h.pkg_name, h.age_days
+                ),
+                action_kind: "RemoveDir",
+                action_meta: json!({ "ecosystem": h.ecosystem, "package": h.pkg_name, "ageDays": h.age_days }),
+            }));
+        }
+    }
+
+    let ledger_db = crate::usage_ledger::usage_ledger_db_path(out_dir);
+    if let Ok(sql_rep) =
+        crate::sqlite_maint::inspect_and_vacuum_sqlite(&crate::sqlite_maint::SqliteMaintOpts {
+            db_path: ledger_db.clone(),
+            min_freelist_pct: 20.0,
+            min_wal_bytes: 4 * 1024 * 1024,
+            dry_run: true,
+        })
+    {
+        let needs_maint =
+            sql_rep.before_freelist_pct >= 20.0 || sql_rep.wal_bytes >= 4 * 1024 * 1024;
+        if needs_maint {
+            let est_recl = ((sql_rep.before_bytes as f64) * (sql_rep.before_freelist_pct / 100.0))
+                as u64
+                + sql_rep.wal_bytes;
+            let id = alloc_id();
+            candidates.push(build_candidate(CandidateSpec {
+                id,
+                category: "SqliteVacuum",
+                title: "SQLite 账本 WAL CheckPoint + VACUUM".to_owned(),
+                path: &ledger_db,
+                total_bytes_for_display: sql_rep.before_bytes + sql_rep.wal_bytes,
+                reclaimable_bytes: est_recl.max(1024),
+                safe_auto: true,
+                locked: false,
+                reason: format!(
+                    "碎片率 {:.1}%, WAL {:.1} MB, 执行无锁 VACUUM",
+                    sql_rep.before_freelist_pct,
+                    sql_rep.wal_bytes as f64 / 1_048_576.0
+                ),
+                action_kind: "SqliteVacuum",
+                action_meta: json!({
+                    "freelistPct": sql_rep.before_freelist_pct,
+                    "walBytes": sql_rep.wal_bytes,
+                }),
             }));
         }
     }

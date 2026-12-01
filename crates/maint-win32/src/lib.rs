@@ -56,7 +56,8 @@ pub use pe_audit::{
 };
 pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
-    reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
+    list_installed_display_names, reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff,
+    reg_set_u64_if_diff,
 };
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{

@@ -101,6 +101,18 @@ fn tool_defs() -> Value {
                 },
                 "required": ["kind"]
             }
+        },
+        {
+            "name": "maint_dedup",
+            "description": "Read-only 3-stage duplicate file finder (Size -> 4KB Edge -> Full SHA-256) respecting protected paths (T0 dry-run).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "minKb": { "type": "integer" }
+                },
+                "required": ["path"]
+            }
         }
     ])
 }
@@ -221,6 +233,25 @@ fn dispatch_tool_call(
                 }
                 _ => Err((-32602, format!("unknown report kind `{kind}`"))),
             }
+        }
+        "maint_dedup" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing path".to_owned()))?;
+            let min_kb = args.get("minKb").and_then(Value::as_u64).unwrap_or(64);
+            let pol = maint_core::config::Policy::load_from_main_dir(main_dir).unwrap_or_default();
+            let rep = maint_analytics::dedup::run_dedup(
+                &pol,
+                &maint_analytics::dedup::DedupOpts {
+                    root: Path::new(raw_path).to_path_buf(),
+                    min_kb,
+                    refs_clone: false,
+                    dry_run: true,
+                },
+            )
+            .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
         }
         _ => Err((-32601, format!("unknown tool `{name}`"))),
     }
@@ -352,7 +383,7 @@ mod tests {
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        assert_eq!(tools_len, 7);
+        assert_eq!(tools_len, 8);
 
         let call_r = handle_jsonrpc_value(
             &json!({

@@ -14,6 +14,7 @@ flowchart LR
     P4 --> P5["Phase 5: Zero-Shim Single Bundle<br/>deploy / verify-prod / bench / tasks in Rust<br/>Windowless daemons & clean Win10/11 UX"]
     P5 --> P6["Phase 6: 3x Hot-Path Speedup & Generalization<br/>Loopback pre-check + parallel HW probes<br/>Zero hardcoded paths & clean modular crates"]
     P6 --> P7["Phase 7: SemVer Release Engineering & Zero Debt<br/>Unbounded X.Y.Z auto-patch + VS_VERSION_INFO<br/>maint release Deflate ZIP + zero Clippy allows"]
+    P7 --> P8["Phase 8: Kernel Purity & OSS Algorithm Absorption<br/>OS/Win32 isolation + split modules + CLEAN_CATALOG<br/>kondo markers + 3-stage dedup/ReFS CoW + SQLite VACUUM"]
 ```
 
 ---
@@ -57,6 +58,14 @@ flowchart LR
 - **Workspace SSOT Three-Part SemVer (`maint_core::version`)**: Root `Cargo.toml` `[workspace.package].version` (`X.Y.Z`, unbounded `u64` per component) drives `maint.exe`, `maintd-user.exe`, `maintd-sys.exe`, CLI `--version`, `capabilities`, daemon snapshots, and `maint-build-manifest.json` (`schema: 3`). Automated `maint release` auto-increments `PATCH` by default while requiring explicit flags (`--bump-minor`/`--set-minor`) for `MINOR` and explicit `--confirm-major` confirmation (exit `30` guard) for `MAJOR`.
 - **Zero-Dependency Win32 `VERSIONINFO` & Cross-Toolchain Packaging**: Unified shared [`crates/build-support/winres_embed.rs`](../crates/build-support/winres_embed.rs) preserving UTF-8/`longPathAware`/`requireAdministrator` manifests alongside Win32 `VERSIONINFO` (matching full `"X.Y.Z"` strings and `sat_u16` fixed header) across both GNU `windres` and MSVC `rc.exe`/`llvm-rc`. Added deterministic pure-Rust Deflate ZIP + `SHA256SUMS` bundling (`maint release`) and GitHub Actions [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 - **Zero Remaining Technical Debt**: Consolidated all remaining production BOM reads onto `maint_core::{strip_utf8_bom, read_json_no_bom}`, read PE `FileVersion` directly in Medium IL via `GetFileVersionInfoW`/`VerQueryValueW`, and eliminated every remaining `clippy::too_many_lines` / `clippy::too_many_arguments` suppression across all production crates.
+
+### Phase 8 — Kernel Purity, Strict OS Boundary Isolation & Authoritative OSS Algorithms
+- **Kernel Purity & Crate Hygiene**: Extracted cross-platform timestamps (`format_utc_iso`/`now_iso_utc`), hashing (`sha256_hex_bytes`/`sha256_hex_file`), `TempSandboxDir`, `find_repo_root_near`, and fail-closed `Policy::require_mutation_safelist()` into `maint-core`; centralized `CREATE_NO_WINDOW_FLAG`, `to_wide_nul`, `hidden_command`, `stat_file_physical`, `is_refs_volume_path`, and `refs_clone` inside `maint-win32`; removed all direct `std::os::windows` / `CommandExt` leaks from `maint-analytics` and `maint-cli`; cached `docs.rs` regexes via `OnceLock`; and decomposed oversized `uac_worker`, `cli_dispatch`, `maintd-user`, and `maintd-sys` modules cleanly.
+- **OSS Cleaner Algorithm Synthesis**:
+  - *CleanerML & tw93/Mole*: Unified `CLEAN_CATALOG` metadata for audit probes alongside strict fail-closed `protected_prefixes` verification before mutating runs (`clean`, `autogc`, `apply`, `dedup --refs-clone`).
+  - *tbillington/kondo*: Declarative `PROJECT_MARKERS` + `WalkDir::filter_entry` prune-on-match supporting Rust, Node, Python, Gradle, Go, and Swift with manifest-mtime staleness triage.
+  - *czkawka / fclones + Windows ReFS CoW*: 3-stage `maint dedup` (`size -> 4 KiB edge -> full SHA-256`) with strictly dry-run default and opt-in `FSCTL_DUPLICATE_EXTENTS_TO_FILE` extent cloning on ReFS Dev Drives.
+  - *OnyX + Pearcleaner*: Unlocked WAL checkpoint + `VACUUM` triggered automatically at `>= 20%` freelist fragmentation, plus conservative installed-app registry cross-referencing (`T0` read-only orphan cache detection).
 
 ---
 

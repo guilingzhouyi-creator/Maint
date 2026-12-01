@@ -517,6 +517,9 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     let _ = write_atomic_utf8(&log_file, "");
 
     let dry_run = !opts.approve;
+    if !dry_run {
+        policy.require_mutation_safelist()?;
+    }
     let sys_drv = policy.resolved_system_drive();
     let dev_drv_opt = policy.resolved_dev_drive_prefix();
     let m1_before = query_drive_free_gb(&sys_drv).unwrap_or(0.0);
@@ -684,5 +687,46 @@ mod tests {
             None
         );
         assert_eq!(decode_vscode_file_uri("untitled:workspace"), None);
+    }
+
+    #[test]
+    fn run_clean_fail_closes_when_protected_prefixes_empty() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let cfg_dir = home.join("config");
+        assert!(fs::create_dir_all(&cfg_dir).is_ok());
+        assert!(fs::write(
+            cfg_dir.join("policy.json"),
+            r#"{"protected_prefixes":[],"output_root":""}"#
+        )
+        .is_ok());
+
+        let dry = run_clean(CleanOpts {
+            main_dir: home,
+            out_dir_override: Some(home),
+            categories: vec![],
+            paths: vec![],
+            approve: false,
+            max_temp_days: 7,
+        });
+        assert!(
+            dry.is_ok(),
+            "dry-run must succeed even without safelist: {dry:?}"
+        );
+
+        let approved = run_clean(CleanOpts {
+            main_dir: home,
+            out_dir_override: Some(home),
+            categories: vec!["A15".to_owned()],
+            paths: vec![],
+            approve: true,
+            max_temp_days: 7,
+        });
+        assert!(
+            approved.is_err(),
+            "approve mutation must fail closed when safelist empty"
+        );
     }
 }

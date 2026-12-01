@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
 /// Write string registry value only if absent or different, returning `true` on mutation.
@@ -30,4 +32,44 @@ pub fn reg_del_if_present(key: &RegKey, name: &str) -> bool {
         return key.delete_value(name).is_ok();
     }
     false
+}
+
+/// Enumerate installed application `DisplayName` strings from HKLM/HKCU Uninstall keys for orphan detection.
+#[must_use]
+pub fn list_installed_display_names() -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let paths: [(&RegKey, &str); 3] = [
+        (
+            &hklm,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            &hklm,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            &hkcu,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+    for (root, sub_path) in paths {
+        let Ok(uninst) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
+            continue;
+        };
+        for name in uninst.enum_keys().flatten() {
+            let Ok(app_key) = uninst.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            if let Ok(disp) = app_key.get_value::<String, _>("DisplayName") {
+                let clean = disp.trim();
+                if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                    out.push(clean.to_owned());
+                }
+            }
+        }
+    }
+    out
 }

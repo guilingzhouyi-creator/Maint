@@ -569,6 +569,31 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             print_value(&rep, g_fmt, g_agent)?;
             Ok(if rep.ok { 0 } else { 1 })
         }
+        Cmd::Dedup {
+            path,
+            min_kb,
+            refs_clone,
+        } => {
+            let pol = policy_opt.unwrap_or_default();
+            let eff_dry = g_dry || !g_approve || !refs_clone;
+            if !eff_dry {
+                pol.require_mutation_safelist()?;
+            }
+            let scan_root = path
+                .or_else(|| pol.resolved_dev_drive())
+                .unwrap_or_else(|| main_dir.to_owned());
+            let rep = maint_analytics::dedup::run_dedup(
+                &pol,
+                &maint_analytics::dedup::DedupOpts {
+                    root: scan_root,
+                    min_kb,
+                    refs_clone,
+                    dry_run: eff_dry,
+                },
+            )?;
+            print_value(&rep, g_fmt, g_agent)?;
+            Ok(0)
+        }
         #[cfg(feature = "testing")]
         Cmd::SelfTest => {
             let val = json!({

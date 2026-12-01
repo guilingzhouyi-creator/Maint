@@ -338,6 +338,18 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: TasksCmd,
     },
+    /// Staged 3-tier duplicate file finder (Size -> 4KB Edge Hash -> Full SHA-256) with optional ReFS CoW block clone
+    Dedup {
+        /// Directory root to scan (defaults to configured Dev Drive root if omitted)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Minimum file size in KiB to include (default 64 KiB)
+        #[arg(long, default_value_t = 64)]
+        min_kb: u64,
+        /// When paired with --approve on ReFS volumes, clone identical extents via FSCTL_DUPLICATE_EXTENTS_TO_FILE
+        #[arg(long)]
+        refs_clone: bool,
+    },
     #[cfg(feature = "testing")]
     SelfTest,
 }

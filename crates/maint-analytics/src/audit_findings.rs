@@ -1,3 +1,4 @@
+use crate::clean_catalog::resolve_catalog_probes;
 use crate::scan_zones::ScanZone;
 use crate::shared::is_proc_macro_temp_dir;
 use maint_core::config::{or_pos_f64, or_pos_u32, Policy};
@@ -119,19 +120,102 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
     (tot, old_cnt, old_b)
 }
 
+fn is_orphan_app_candidate(
+    policy: &Policy,
+    dir: &Path,
+    leaf_lower: &str,
+    installed_lower: &[String],
+) -> bool {
+    if policy.is_protected_path(dir) || leaf_lower.len() < 3 {
+        return false;
+    }
+    const VENDOR_SAFELIST: &[&str] = &[
+        "microsoft",
+        "windows",
+        "packages",
+        "programs",
+        "nvidia",
+        "intel",
+        "amd",
+        "google",
+        "mozilla",
+        "anthropic",
+        "openai",
+        "cursor",
+        "antigravity",
+        "code",
+        "clash",
+        "git",
+        "rust",
+        "cargo",
+        "uv",
+        "npm",
+        "pnpm",
+        "python",
+        "jetbrains",
+        "tencent",
+        "qq",
+        "wechat",
+        "bilibili",
+        "steam",
+        "adobe",
+        "realtek",
+        "temp",
+        "crashdumps",
+        "d3dscache",
+        "pip",
+        "go",
+        "scoop",
+        "squirrel",
+        "local",
+        "cache",
+    ];
+    if VENDOR_SAFELIST.iter().any(|s| leaf_lower.contains(s)) {
+        return false;
+    }
+    if installed_lower
+        .iter()
+        .any(|app| app.contains(leaf_lower) || leaf_lower.contains(app.as_str()))
+    {
+        return false;
+    }
+    let mut newest: Option<std::time::SystemTime> =
+        dir.metadata().ok().and_then(|m| m.modified().ok());
+    for ent in walkdir::WalkDir::new(dir)
+        .max_depth(2)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(mt) = ent.metadata().ok().and_then(|m| m.modified().ok()) {
+            if newest.is_none_or(|prev| mt > prev) {
+                newest = Some(mt);
+            }
+        }
+    }
+    newest
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|d| d.as_secs() >= 45 * 86_400)
+}
+
 fn scan_blind_spot_dirs(
+    policy: &Policy,
     home: &Path,
     localapp: &str,
     appdata: &str,
     known_skip: &HashSet<&str>,
 ) -> Vec<AuditFinding> {
     let min_bytes: u64 = 250 * 1024 * 1024;
-    let mut targets: Vec<(String, PathBuf)> = Vec::new();
-    for (base, prefix) in [
-        (home.to_path_buf(), "用户根目录: "),
-        (PathBuf::from(localapp), "LocalAppData大目录: "),
-        (PathBuf::from(appdata), "Roaming大目录: "),
-        (home.join(".config"), "~/.config大目录: "),
+    let installed_lower: Vec<String> = maint_win32::list_installed_display_names()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 3)
+        .collect();
+    let mut targets: Vec<(String, String, PathBuf, bool)> = Vec::new();
+    for (base, prefix, is_appdata_scope) in [
+        (home.to_path_buf(), "用户根目录: ", false),
+        (PathBuf::from(localapp), "LocalAppData大目录: ", true),
+        (PathBuf::from(appdata), "Roaming大目录: ", true),
+        (home.join(".config"), "~/.config大目录: ", false),
     ] {
         if let Ok(rd) = fs::read_dir(&base) {
             for ent in rd.flatten() {
@@ -147,17 +231,24 @@ fn scan_blind_spot_dirs(
                 if known_skip.contains(low.as_str()) {
                     continue;
                 }
-                targets.push((format!("{prefix}{nm}"), p));
+                targets.push((format!("{prefix}{nm}"), low, p, is_appdata_scope));
             }
         }
     }
     let mut list: Vec<AuditFinding> = targets
         .into_par_iter()
-        .filter_map(|(title, p)| {
+        .filter_map(|(title, low, p, is_appdata_scope)| {
             let b = get_dir_stats_fast(&p, false).logical_bytes;
             if b < min_bytes {
                 return None;
             }
+            let orphan =
+                is_appdata_scope && is_orphan_app_candidate(policy, &p, &low, &installed_lower);
+            let note = if orphan {
+                "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
+            } else {
+                "CLI/工具/运行态盲区观测（>=250MB）"
+            };
             Some(make_finding(FindingInput {
                 id: "F",
                 name: &title,
@@ -167,313 +258,13 @@ fn scan_blind_spot_dirs(
                 elevate: false,
                 cleanable: false,
                 running_lock: false,
-                note: "CLI/工具/运行态盲区观测（>=250MB）",
+                note,
             }))
         })
         .collect();
     list.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     list.truncate(20);
     list
-}
-
-struct ProbeSpec {
-    zone: ScanZone,
-    id: &'static str,
-    name: &'static str,
-    path: PathBuf,
-    approval: &'static str,
-    elevate: bool,
-    cleanable: bool,
-    locked: bool,
-    note: &'static str,
-    use_phys: bool,
-}
-
-macro_rules! probe {
-    ($zone:expr, $id:expr, $name:expr, $path:expr, $approval:expr, $elevate:expr, $cleanable:expr, $locked:expr, $note:expr, $use_phys:expr) => {
-        ProbeSpec {
-            zone: $zone,
-            id: $id,
-            name: $name,
-            path: $path,
-            approval: $approval,
-            elevate: $elevate,
-            cleanable: $cleanable,
-            locked: $locked,
-            note: $note,
-            use_phys: $use_phys,
-        }
-    };
-}
-
-fn build_probe_specs(
-    home: &Path,
-    localapp: &str,
-    appdata: &str,
-    win_dir: &Path,
-    dev_root_opt: Option<&Path>,
-    running: &HashSet<&str>,
-) -> Vec<ProbeSpec> {
-    let is_running = |names: &[&str]| names.iter().any(|n| running.contains(n));
-    let sp = |zone: ScanZone,
-              id: &'static str,
-              name: &'static str,
-              path: PathBuf,
-              approval: &'static str,
-              elevate: bool,
-              cleanable: bool,
-              locked: bool,
-              note: &'static str,
-              use_phys: bool| {
-        probe!(zone, id, name, path, approval, elevate, cleanable, locked, note, use_phys)
-    };
-    let mut probe_specs = vec![
-        sp(
-            ScanZone::OsTemp,
-            "A1",
-            "系统 Windows\\Temp",
-            win_dir.join("Temp"),
-            "否",
-            true,
-            false,
-            false,
-            "",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A2",
-            "NVIDIA DXCache",
-            PathBuf::from(&localapp).join(r"NVIDIA\DXCache"),
-            "按R1",
-            false,
-            false,
-            false,
-            "<5GB 按需可再生清理",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A2",
-            "NVIDIA ComputeCache",
-            PathBuf::from(&appdata).join(r"NVIDIA\ComputeCache"),
-            "按R1",
-            false,
-            false,
-            false,
-            "<5GB 按需可再生清理",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A3",
-            "VS Code workspaceStorage 全量",
-            PathBuf::from(&appdata).join(r"Code\User\workspaceStorage"),
-            "按R1",
-            false,
-            false,
-            false,
-            "只报告活跃数据",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A3",
-            "VS Code User\\History (本地编辑历史)",
-            PathBuf::from(&appdata).join(r"Code\User\History"),
-            "按R1",
-            false,
-            false,
-            false,
-            "只报不默认删",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A3",
-            "VS Code CachedExtensionVSIXs",
-            PathBuf::from(&appdata).join(r"Code\CachedExtensionVSIXs"),
-            "否",
-            false,
-            true,
-            false,
-            "",
-            false,
-        ),
-        sp(
-            ScanZone::AiAgents,
-            "A4",
-            "~/.cache/magpie",
-            home.join(r".cache\magpie"),
-            "按R1",
-            false,
-            false,
-            false,
-            "",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A4",
-            "cargo registry bin",
-            home.join(r".cargo\registry\cache"),
-            "按R1",
-            false,
-            false,
-            false,
-            "",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A8",
-            "WinGet Packages(受控只报)",
-            PathBuf::from(&localapp).join(r"Microsoft\WinGet\Packages"),
-            "只报告",
-            false,
-            false,
-            false,
-            "便携软件本体，严禁通配删除",
-            false,
-        ),
-        sp(
-            ScanZone::OsTemp,
-            "A8",
-            "Windows Update 缓存",
-            win_dir.join(r"SoftwareDistribution\Download"),
-            "按R1",
-            true,
-            false,
-            false,
-            "",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A12",
-            "Explorer 缩略图/图标缓存",
-            PathBuf::from(&localapp).join(r"Microsoft\Windows\Explorer"),
-            "按R1",
-            false,
-            false,
-            false,
-            "Explorer 占用，可按需重建",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A13",
-            "浏览器/CEF缓存: Edge",
-            PathBuf::from(&localapp).join(r"Microsoft\Edge\User Data"),
-            "按R1",
-            false,
-            false,
-            is_running(&["msedge", "msedge.exe"]),
-            "进程运行中，跳过",
-            false,
-        ),
-        sp(
-            ScanZone::CachesBlindspot,
-            "A13",
-            "Electron缓存: Code",
-            PathBuf::from(&appdata).join("Code"),
-            "按R1",
-            false,
-            false,
-            is_running(&["code", "code.exe"]),
-            "应用运行中，跳过",
-            false,
-        ),
-        sp(
-            ScanZone::AiAgents,
-            "A13",
-            "Electron缓存: Antigravity",
-            PathBuf::from(&appdata).join("Antigravity"),
-            "按R1",
-            false,
-            false,
-            is_running(&["antigravity", "antigravity.exe"]),
-            "应用运行中，跳过",
-            false,
-        ),
-        sp(
-            ScanZone::AiAgents,
-            "B4",
-            "工具缓存: .codex\\cache",
-            home.join(r".codex\cache"),
-            "按R1",
-            false,
-            false,
-            false,
-            "",
-            false,
-        ),
-    ];
-    if let Some(dev_root) = dev_root_opt.as_ref() {
-        probe_specs.extend([
-            sp(
-                ScanZone::DevDrive,
-                "A4",
-                "npm-cache",
-                dev_root.join("npm-cache"),
-                "按R1",
-                false,
-                false,
-                false,
-                "[DevDrive]",
-                true,
-            ),
-            sp(
-                ScanZone::DevDrive,
-                "A4",
-                "uv cache",
-                dev_root.join("uv-cache"),
-                "按R1",
-                false,
-                false,
-                false,
-                "[DevDrive] <2GB 暂缓，>2GB 可 prune",
-                true,
-            ),
-            sp(
-                ScanZone::DevDrive,
-                "A4",
-                "DevDrive cargo registry",
-                dev_root.join(r"cargo\registry"),
-                "按R1",
-                false,
-                false,
-                false,
-                "[DevDrive]",
-                true,
-            ),
-            sp(
-                ScanZone::DevDrive,
-                "A13",
-                "pnpm store",
-                dev_root.join("pnpm-store"),
-                "按R1",
-                false,
-                false,
-                false,
-                "[DevDrive] pnpm store prune 仅删未引用包",
-                true,
-            ),
-            sp(
-                ScanZone::DevDrive,
-                "B2",
-                "sccache 编译缓存",
-                dev_root.join("sccache"),
-                "只报告",
-                false,
-                false,
-                false,
-                "[DevDrive] 跨工作区共享缓存",
-                true,
-            ),
-        ]);
-    }
-    probe_specs
 }
 
 fn collect_os_temp_zone(
@@ -605,6 +396,7 @@ fn collect_dev_drive_cargo_zone(
 }
 
 fn collect_blind_spot_zone(
+    policy: &Policy,
     home: &Path,
     localapp: &str,
     appdata: &str,
@@ -635,7 +427,7 @@ fn collect_blind_spot_zone(
     ]
     .into_iter()
     .collect();
-    let blind = scan_blind_spot_dirs(home, localapp, appdata, &known_skip);
+    let blind = scan_blind_spot_dirs(policy, home, localapp, appdata, &known_skip);
     by_zone
         .entry(ScanZone::CachesBlindspot)
         .or_default()
@@ -676,7 +468,7 @@ pub fn scan_audit_findings_zoned(
         collect_os_temp_zone(policy, &mut by_zone, &mut items);
     }
 
-    let mut probe_specs = build_probe_specs(
+    let mut probe_specs = resolve_catalog_probes(
         &home,
         &localapp,
         &appdata,
@@ -747,7 +539,7 @@ pub fn scan_audit_findings_zoned(
     }
 
     if full_scan && want_zone(ScanZone::CachesBlindspot) {
-        collect_blind_spot_zone(&home, &localapp, &appdata, &mut by_zone, &mut items);
+        collect_blind_spot_zone(policy, &home, &localapp, &appdata, &mut by_zone, &mut items);
     }
 
     (summarize_audit_findings(policy, items), by_zone)
@@ -804,5 +596,43 @@ pub fn summarize_audit_findings(policy: &Policy, items: Vec<AuditFinding>) -> Fi
     FindingsSummary {
         totals,
         findings: items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orphan_app_detector_respects_safelist_and_installed_names() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let app = td.path().join("VendorFooBar");
+        let ms_dir = td.path().join("MicrosoftEdge");
+        assert!(fs::create_dir_all(&app).is_ok());
+        assert!(fs::create_dir_all(&ms_dir).is_ok());
+        let pol = Policy::default();
+        let installed = vec!["7-zip".to_owned(), "firefox".to_owned()];
+
+        assert!(!is_orphan_app_candidate(
+            &pol,
+            &ms_dir,
+            "microsoftedge",
+            &installed
+        ));
+        assert!(!is_orphan_app_candidate(
+            &pol,
+            &app,
+            "vendorfoobar",
+            &installed
+        ));
+        let installed_with = vec!["vendorfoobar".to_owned()];
+        assert!(!is_orphan_app_candidate(
+            &pol,
+            &app,
+            "vendorfoobar",
+            &installed_with
+        ));
     }
 }

@@ -108,7 +108,138 @@ pub(super) fn scan_r_drive_breakdown(dev_root: Option<&Path>) -> BTreeMap<String
     scan_r_drive_breakdown_skip(dev_root, &[])
 }
 
-pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(String, PathBuf)> {
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectMarkerSpec {
+    pub ecosystem: &'static str,
+    pub manifest_names: &'static [&'static str],
+    pub artifact_dirs: &'static [&'static str],
+}
+
+pub const PROJECT_MARKERS: &[ProjectMarkerSpec] = &[
+    ProjectMarkerSpec {
+        ecosystem: "rust",
+        manifest_names: &["Cargo.toml"],
+        artifact_dirs: &["target"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "node",
+        manifest_names: &["package.json"],
+        artifact_dirs: &["node_modules", ".next", "dist", ".nuxt"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "python",
+        manifest_names: &["pyproject.toml"],
+        artifact_dirs: &[".venv", "venv", ".pytest_cache", "__pycache__", "dist"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "gradle",
+        manifest_names: &["build.gradle", "build.gradle.kts"],
+        artifact_dirs: &["build", ".gradle"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "go",
+        manifest_names: &["go.mod"],
+        artifact_dirs: &[],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "swift",
+        manifest_names: &["Package.swift"],
+        artifact_dirs: &[".build"],
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredProject {
+    pub ecosystem: &'static str,
+    pub pkg_name: String,
+    pub root_dir: PathBuf,
+    pub artifact_dirs: Vec<PathBuf>,
+    pub manifest_age_days: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DormantArtifactHit {
+    pub ecosystem: &'static str,
+    pub pkg_name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub age_days: f64,
+}
+
+fn is_kondo_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | "node_modules"
+            | ".git"
+            | ".venv"
+            | "venv"
+            | ".gradle"
+            | "build"
+            | "dist"
+            | ".next"
+            | ".nuxt"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".build"
+            | ".idea"
+            | ".vs"
+    )
+}
+
+fn dir_has_leaf_project_marker(dir: &Path) -> bool {
+    let cargo = dir.join("Cargo.toml");
+    if cargo.is_file() {
+        let is_ws = fs::read_to_string(&cargo)
+            .map(|s| s.contains("[workspace]"))
+            .unwrap_or(false);
+        return !is_ws;
+    }
+    PROJECT_MARKERS
+        .iter()
+        .skip(1)
+        .any(|m| m.manifest_names.iter().any(|mf| dir.join(mf).is_file()))
+}
+
+fn parse_cargo_pkg_name(mf: &Path, fallback: &str) -> String {
+    let Ok(raw) = fs::read_to_string(mf) else {
+        return fallback.to_owned();
+    };
+    let mut in_pkg = false;
+    for line in raw.lines() {
+        let tr = line.trim();
+        if tr.starts_with('[') {
+            in_pkg = tr == "[package]";
+            continue;
+        }
+        if in_pkg && tr.starts_with("name") {
+            if let Some((_, rhs)) = tr.split_once('=') {
+                let clean = rhs.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    return clean.to_owned();
+                }
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn file_age_days(p: &Path) -> f64 {
+    let dt = p
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now);
+    round_n(
+        ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+        1,
+    )
+}
+
+/// Declarative `tbillington/kondo`-inspired project discovery with `WalkDir::filter_entry` prune-on-match.
+#[must_use]
+pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<DiscoveredProject> {
     let mut scan_roots: Vec<(PathBuf, usize)> = policy
         .code_roots
         .iter()
@@ -120,15 +251,12 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
     }
 
     let mut level_dirs: Vec<(PathBuf, usize)> = Vec::new();
-    let mut direct_manifests: Vec<PathBuf> = Vec::new();
+    let mut direct_roots: Vec<PathBuf> = Vec::new();
     for (root, depth) in scan_roots {
         if !root.is_dir() {
             continue;
         }
-        let top_mf = root.join("Cargo.toml");
-        if top_mf.is_file() {
-            direct_manifests.push(top_mf);
-        }
+        direct_roots.push(root.clone());
         if depth > 1 {
             if let Ok(rd) = fs::read_dir(&root) {
                 for ent in rd.flatten() {
@@ -137,10 +265,7 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
                         continue;
                     }
                     let nm = ent.file_name().to_string_lossy().into_owned();
-                    if matches!(
-                        nm.as_str(),
-                        "target" | "node_modules" | ".git" | ".venv" | "dist"
-                    ) {
+                    if is_kondo_skip_dir(&nm) {
                         continue;
                     }
                     level_dirs.push((p, depth - 1));
@@ -149,7 +274,19 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
         }
     }
 
-    let parallel_manifests: Vec<PathBuf> = level_dirs
+    let mut candidate_manifests: Vec<(PathBuf, &'static ProjectMarkerSpec)> = Vec::new();
+    for root in direct_roots {
+        for spec in PROJECT_MARKERS {
+            for mf_name in spec.manifest_names {
+                let p = root.join(mf_name);
+                if p.is_file() {
+                    candidate_manifests.push((p, spec));
+                }
+            }
+        }
+    }
+
+    let parallel_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> = level_dirs
         .into_par_iter()
         .flat_map(|(sub_root, sub_depth)| {
             let mut found = Vec::new();
@@ -158,17 +295,33 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
                     let nm = e.file_name().to_str().unwrap_or("");
-                    !matches!(nm, "target" | "node_modules" | ".git" | ".venv" | "dist")
+                    if e.file_type().is_dir() {
+                        if is_kondo_skip_dir(nm) {
+                            return false;
+                        }
+                        if e.path().parent().is_some_and(dir_has_leaf_project_marker) {
+                            return false;
+                        }
+                    }
+                    true
                 });
             for ent in it.flatten() {
-                if ent.file_type().is_file()
-                    && ent
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("Cargo.toml"))
-                {
-                    found.push(ent.path().to_path_buf());
+                if !ent.file_type().is_file() {
+                    continue;
+                }
+                let fname = ent.file_name().to_str().unwrap_or("");
+                for spec in PROJECT_MARKERS {
+                    if spec
+                        .manifest_names
+                        .iter()
+                        .any(|m| fname.eq_ignore_ascii_case(m))
+                    {
+                        found.push((ent.path().to_path_buf(), spec));
+                    }
                 }
             }
             found
@@ -176,45 +329,95 @@ pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(St
         .collect();
 
     let mut seen: HashSet<String> = HashSet::new();
-    let mut manifests: Vec<PathBuf> = Vec::new();
-    for p in direct_manifests.into_iter().chain(parallel_manifests) {
-        let key = p.to_string_lossy().to_ascii_lowercase();
-        if seen.insert(key) {
-            manifests.push(p);
-        }
-    }
-    let mut out = Vec::new();
-    for mf in manifests {
-        let Some(parent) = mf.parent() else {
+    let mut projects = Vec::new();
+    for (mf_path, spec) in candidate_manifests.into_iter().chain(parallel_hits) {
+        let Some(parent) = mf_path.parent() else {
             continue;
         };
-        if let Ok(raw) = fs::read_to_string(&mf) {
-            let mut in_pkg = false;
-            let mut pkg_name = parent
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("cargo")
-                .to_owned();
-            for line in raw.lines() {
-                let tr = line.trim();
-                if tr.starts_with('[') {
-                    in_pkg = tr == "[package]";
-                    continue;
-                }
-                if in_pkg && tr.starts_with("name") {
-                    if let Some((_, rhs)) = tr.split_once('=') {
-                        let clean = rhs.trim().trim_matches('"').trim_matches('\'');
-                        if !clean.is_empty() {
-                            pkg_name = clean.to_owned();
-                            break;
-                        }
-                    }
-                }
-            }
-            out.push((pkg_name, parent.to_path_buf()));
+        let key = format!(
+            "{}:{}",
+            spec.ecosystem,
+            parent.to_string_lossy().to_ascii_lowercase()
+        );
+        if !seen.insert(key) {
+            continue;
         }
+        let fallback = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(spec.ecosystem);
+        let pkg_name = if spec.ecosystem == "rust" {
+            parse_cargo_pkg_name(&mf_path, fallback)
+        } else {
+            fallback.to_owned()
+        };
+        let artifact_dirs = spec
+            .artifact_dirs
+            .iter()
+            .map(|d| parent.join(d))
+            .filter(|p| p.is_dir())
+            .collect();
+        projects.push(DiscoveredProject {
+            ecosystem: spec.ecosystem,
+            pkg_name,
+            root_dir: parent.to_path_buf(),
+            artifact_dirs,
+            manifest_age_days: file_age_days(&mf_path),
+        });
     }
-    out
+    projects
+}
+
+pub(super) fn scan_dormant_project_artifacts(
+    policy: &Policy,
+    home: &Path,
+    min_age_days: f64,
+    min_bytes: u64,
+) -> Vec<DormantArtifactHit> {
+    let candidates: Vec<_> = discover_dev_projects_kondo(policy, home)
+        .into_iter()
+        .filter(|p| p.ecosystem != "rust" && p.manifest_age_days >= min_age_days)
+        .flat_map(|p| {
+            let eco = p.ecosystem;
+            let pkg = p.pkg_name;
+            p.artifact_dirs
+                .into_iter()
+                .map(move |ad| (eco, pkg.clone(), ad))
+        })
+        .collect();
+    let mut hits: Vec<DormantArtifactHit> = candidates
+        .into_par_iter()
+        .filter_map(|(eco, pkg, dir)| {
+            if policy.is_protected_path(&dir) {
+                return None;
+            }
+            let (age_days, _) = latest_write_age_days(&dir, 2);
+            if age_days < min_age_days {
+                return None;
+            }
+            let bytes = get_dir_stats_fast(&dir, false).logical_bytes;
+            if bytes < min_bytes {
+                return None;
+            }
+            Some(DormantArtifactHit {
+                ecosystem: eco,
+                pkg_name: pkg,
+                path: dir,
+                bytes,
+                age_days,
+            })
+        })
+        .collect();
+    hits.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    hits
+}
+
+pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(String, PathBuf)> {
+    discover_dev_projects_kondo(policy, home)
+        .into_iter()
+        .filter(|p| p.ecosystem == "rust")
+        .map(|p| (p.pkg_name, p.root_dir))
+        .collect()
 }
 
 fn collect_crates_from_profile_dir(profile_dir: &Path, names: &mut Vec<String>) {

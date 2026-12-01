@@ -321,6 +321,9 @@ pub(crate) fn apply_plan_file(
 ) -> Result<Value> {
     let (plan, policy) = load_and_validate_plan(plan_path)?;
     let effective_dry_run = dry_run || !approve;
+    if !effective_dry_run {
+        policy.require_mutation_safelist()?;
+    }
     let q_dir = quarantine_root(out_dir, &plan.plan_id);
     let mut rollback_items = Vec::new();
     let mut step_results = Vec::new();

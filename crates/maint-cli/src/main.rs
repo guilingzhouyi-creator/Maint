@@ -153,6 +153,15 @@ mod tests {
         assert!(Cli::try_parse_from(["maint", "rollback", "--plan", "p.json"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "daemon", "status"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "mcp-serve"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "maint",
+            "dedup",
+            "--path",
+            r"R:\cargo-build",
+            "--min-kb",
+            "128"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["maint", "clean", "--include-protected-exceptions"]).is_err());
     }
 
