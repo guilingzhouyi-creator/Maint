@@ -37,11 +37,7 @@ jobs:
       - name: Run sandboxed 3-layer benchmark gate
         shell: pwsh
         run: |
-          pwsh -NoProfile -File scripts/Invoke-BenchSuite.ps1 `
-            -Mode Verify `
-            -SandboxOnly `
-            -OutJson bench-report.json `
-            -OutMarkdown bench-report.md
+          .\target\release\maint.exe bench --sandbox-only --out-json bench-report.json --out-md bench-report.md
 
       - name: Publish benchmark summary
         if: always()

@@ -144,6 +144,11 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         json!({ "name": "apply", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Validate TTL/fingerprint and execute reversible quarantined plan steps (requires --approve)" }),
         json!({ "name": "rollback", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Restore quarantined items from an applied plan rollback manifest" }),
         json!({ "name": "daemon status", "tier": "T0_READONLY", "args": [], "summary": "Read live mutex status and High/Medium daemon JSON state snapshots" }),
+        json!({ "name": "tasks", "tier": "T1_USER_AUTO_SAFE", "args": ["<status|install|uninstall>", "--include-elevated"], "summary": "Manage windowless Windows Scheduled Tasks via native COM" }),
+        json!({ "name": "verify-prod", "tier": "T0_READONLY", "args": ["--expect-daemons", "--expect-network-proxy", "--allow-legacy-shims"], "summary": "Validate stripped PE32+ headers, SSOT purity, and sandbox E2E deployment" }),
+        json!({ "name": "deploy", "tier": "T3_ELEVATED_BATCH", "args": ["--source-bin-dir <DIR>", "--target <DIR>", "--cleanup-legacy-shims", "--install-tasks", "--run-bench"], "summary": "Stage, verify, and atomically deploy native binaries via single-UAC batch" }),
+        json!({ "name": "bench", "tier": "T0_READONLY", "args": ["--record", "--sandbox-only", "--include-live-host-readonly", "--skip-micro", "--iterations <N>"], "summary": "Execute 3-layer zero-regression binary, microbench, and CLI SLA verification" }),
+        json!({ "name": "uac-batch", "tier": "T3_ELEVATED_BATCH", "args": ["--plan <FILE>", "--sys-temp", "--win-update", "--nvidia-cache", "--vss-check", "--proxy-hardening", "--git-commit-msg <MSG>"], "summary": "Execute allowlisted elevated tasks in a single UAC prompt" }),
         json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": [], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP server" }),
     ];
 

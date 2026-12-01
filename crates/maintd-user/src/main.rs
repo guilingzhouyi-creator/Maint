@@ -27,7 +27,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
@@ -60,6 +60,15 @@ struct Args {
     root_dir: Option<PathBuf>,
     #[arg(long)]
     main_dir: Option<PathBuf>,
+    /// Execute sibling `maint.exe` completely windowless (`CREATE_NO_WINDOW`) for Scheduled Tasks.
+    #[arg(long)]
+    bg_exec: bool,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        requires = "bg_exec"
+    )]
+    bg_args: Vec<String>,
 }
 
 #[cfg(feature = "testing")]
@@ -430,11 +439,50 @@ fn write_user_state_snapshot(
     }
 }
 
+fn run_windowless_maint_exec(exe_p: Option<&Path>, main_dir: &Path, bg_args: &[String]) -> i32 {
+    if bg_args.is_empty() {
+        return 30;
+    }
+    let Some(maint_exe) = exe_p
+        .and_then(Path::parent)
+        .map(|d| d.join("maint.exe"))
+        .filter(|p| p.is_file())
+    else {
+        return 1;
+    };
+    let has_home_flag = bg_args.iter().any(|a| {
+        a == "--home"
+            || a == "--main-dir"
+            || a.starts_with("--home=")
+            || a.starts_with("--main-dir=")
+    });
+    let mut cmd = Command::new(&maint_exe);
+    if !has_home_flag {
+        cmd.arg("--home").arg(main_dir);
+    }
+    cmd.args(bg_args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(_) => 1,
+    }
+}
+
 fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let args = Args::parse();
     let exe_p = std::env::current_exe().ok();
     let main_dir = resolve_maint_home(args.main_dir.as_deref(), exe_p.as_deref()).main_dir;
+    if args.bg_exec {
+        let code = run_windowless_maint_exec(exe_p.as_deref(), &main_dir, &args.bg_args);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     let policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
     let root = args
         .root_dir
@@ -838,5 +886,26 @@ mod tests {
         assert!(parsed.is_ok());
         #[cfg(not(feature = "testing"))]
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn cli_parser_accepts_windowless_bg_exec_trailing_args() {
+        let parsed = Args::try_parse_from([
+            "maintd-user",
+            "--bg-exec",
+            "audit",
+            "--scope",
+            "Quick",
+            "--no-wsl",
+            "--quiet",
+        ]);
+        assert!(parsed.is_ok());
+        if let Ok(a) = parsed {
+            assert!(a.bg_exec);
+            assert_eq!(
+                a.bg_args,
+                vec!["audit", "--scope", "Quick", "--no-wsl", "--quiet"]
+            );
+        }
     }
 }

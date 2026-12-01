@@ -30,7 +30,8 @@ cargo test --workspace --features maint-core/testing
 # 3. Release binaries + zero-regression benchmark verification
 cargo build --workspace --release --bins
 cargo bench --workspace
-pwsh -NoProfile -File scripts/Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
+.\target\release\maint.exe bench --sandbox-only --skip-micro
+.\target\release\maint.exe --home C:\MaintHome verify-prod --allow-legacy-shims
 ```
 
 If you add a new CLI flag, output field, or constraint rule, update `docs/agent-telemetry-contract.md` and `README.md` / `README.zh-CN.md` in the same change.

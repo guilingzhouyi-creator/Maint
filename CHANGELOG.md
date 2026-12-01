@@ -8,13 +8,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - **3-Layer Zero-Regression Benchmark System**:
   - Zero-dependency `[[bench]] harness = false` Rust microbenchmarks in `maint-core`, `maint-win32`, and `maint-analytics` with percentile reporting (`min`/`p50`/`mean`/`p95`/`max` + JSONL).
-  - Release CLI latency, memory/ledger throughput, PE header zero-debug (`DebugDirectory == 0`), and binary size budget gate via `scripts/Invoke-BenchSuite.ps1` and `benches/baseline.json`.
-  - Optional `-RunBench` release gate in `scripts/deploy-prod.ps1`.
+  - Release CLI latency, memory/ledger throughput, PE header zero-debug (`DebugDirectory == 0`), and binary size budget gate via `maint.exe bench` and `benches/baseline.json`.
+  - Pre-deploy `--run-bench` release gate built into `maint.exe deploy`.
 - **OSS Repository Storefront & CI**:
   - Bilingual English ([`README.md`](README.md)) and Simplified Chinese ([`README.zh-CN.md`](README.zh-CN.md)) homepages with architecture diagram, GitHub peer comparison, benchmark methodology, and protocol quick start.
   - `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `docs/benchmarking.md`, `.mcp.json.example`, `.gitattributes`, `.github/workflows/{ci,bench}.yml`, and Issue/PR/Dependabot templates.
 
 ### Changed
+- **Stage 5 Zero-Shim Convergence & Windows Generalization**:
+  - Internalized `maint deploy`, `maint verify-prod` (`maint_win32::pe_audit` PE32+ zero-debug verification), `maint bench`, native COM `maint tasks <status|install|uninstall>`, and direct action flags on `maint uac-batch`, retiring peripheral `.ps1` deployment/verify/bench/action forwarding wrappers.
+  - Eliminated boot-time console window flashes by routing Scheduled Tasks through windowless `#![windows_subsystem = "windows"]` daemons (`maintd-user --bg-exec`, `maintd-sys --bg-doh-nudge`, `<Hidden>true</Hidden>`) and enforcing `CREATE_NO_WINDOW` on all child commands.
+  - Added full 22-rule `GovernanceMatrix::default_baseline()`, dynamic `ElevationRegistry::default_for_capabilities(...)`, configurable `user_daemon_task_name`, and documented complete Phase 0 -> Phase 5 history in [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md).
+
 - **Adaptive Sampling, Zoned Scanning & Full User-Mode Telemetry (Stage 3)**:
   - Exposed `daemon_schedule` and `scan_zones` SSOT policy config (`trend_max_rows=3072`).
   - Added dual-speed daemon polling (`3s` active / `9s` idle), `300s` steady snapshot writes, fixed-anchor `next_gov_at` cadence (`120s` pressure / `300s` normal / `600s` battery or fullscreen idle / `60s`–`180s` boot window), and a `30s` startup guard for `ProxyBridge-Supervisor`.

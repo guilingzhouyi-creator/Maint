@@ -54,6 +54,9 @@ struct Args {
     main_dir: Option<PathBuf>,
     #[arg(long)]
     skip_doh: bool,
+    /// Windowless High-IL DoH wake/nudge entrypoint for Scheduled Tasks (`\DNS-DoH-Guard`).
+    #[arg(long)]
+    bg_doh_nudge: bool,
 }
 
 #[cfg(feature = "testing")]
@@ -391,6 +394,15 @@ fn main() {
     };
     let archive_dir = setup_dir.join("archive");
     let svc_log = root.join("service.log");
+
+    if args.bg_doh_nudge {
+        let wake_name = non_empty_or(&policy.network_profile.sys_wake_event, DOH_WAKE_EVENT);
+        let signaled = NamedEvent::signal_existing(wake_name);
+        if !signaled && is_current_process_admin() {
+            let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
+        }
+        return;
+    }
 
     #[cfg(feature = "testing")]
     let allow_run = verify_admin_or_exit(args.self_test);
@@ -864,6 +876,15 @@ mod tests {
         assert!(parsed.is_ok());
         #[cfg(not(feature = "testing"))]
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn cli_parser_accepts_bg_doh_nudge_flag() {
+        let parsed = Args::try_parse_from(["maintd-sys", "--bg-doh-nudge"]);
+        assert!(parsed.is_ok());
+        if let Ok(a) = parsed {
+            assert!(a.bg_doh_nudge);
+        }
     }
 
     #[test]

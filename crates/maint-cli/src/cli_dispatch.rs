@@ -1,9 +1,13 @@
 use crate::agent_ops::{cmd_capabilities, cmd_daemon_status, cmd_schema};
-use crate::cli_args::{Cli, Cmd, DaemonCmd, DohCmd, ReportCmd};
+use crate::cli_args::{Cli, Cmd, DaemonCmd, DohCmd, ReportCmd, TasksCmd};
 use crate::mcp_server::run_mcp_serve;
+use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
+use crate::ops_deploy::{run_deploy, DeployOpts};
+use crate::ops_tasks::{run_tasks_install, run_tasks_status, run_tasks_uninstall};
+use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::plan_engine::{cmd_apply_plan, cmd_plan, cmd_rollback_plan, PlanCmdOpts};
 use crate::protocol::{print_value, CliOutputFormat};
-use crate::uac_worker;
+use crate::uac_worker::{self, GitCommitSpec, UacPlan};
 use maint_analytics::audit::{run_audit, verify_docs_contract, AuditOpts};
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
@@ -479,6 +483,10 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             }
             let pol_p = main_dir.join(r"config\policy.json");
             let mut cmd = Command::new(&py_cmd);
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
             cmd.env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8")
                 .arg(&script)
@@ -676,10 +684,198 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             print_value(&done, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
             Ok(if done.ok { 0 } else { 1 })
         }
-        Cmd::UacBatch { plan, timeout_sec } => {
-            let done = uac_worker::launch_uac_batch(&plan, timeout_sec)?;
-            print_value(&done, g_fmt, g_agent)?;
-            Ok(if done.ok { 0 } else { 1 })
+        Cmd::UacBatch {
+            plan,
+            timeout_sec,
+            sys_temp,
+            win_update,
+            nvidia_cache,
+            vss_check,
+            vhdx_path,
+            remove_tasks,
+            uninstall_msi_codes,
+            prune_dead_hklm,
+            optimize_dev_drive_defender,
+            tune_memory_agent,
+            system_hygiene,
+            proxy_hardening,
+            git_commit_msg,
+            manual_log_note,
+        } => {
+            if let Some(plan_path) = plan {
+                if g_dry {
+                    let raw = fs::read_to_string(&plan_path)?;
+                    let val: Value =
+                        serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
+                    print_value(&val, g_fmt, g_agent)?;
+                    return Ok(0);
+                }
+                let done = uac_worker::launch_uac_batch(&plan_path, timeout_sec)?;
+                print_value(&done, g_fmt, g_agent)?;
+                Ok(if done.ok { 0 } else { 1 })
+            } else {
+                let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+                let mut git_commits = Vec::new();
+                if let Some(msg) = git_commit_msg.filter(|m| !m.trim().is_empty()) {
+                    git_commits.push(GitCommitSpec {
+                        repo_dir: main_dir.display().to_string(),
+                        message: msg,
+                        add_all: true,
+                    });
+                }
+                let built = UacPlan {
+                    schema: 2,
+                    op_id: format!("uac-{stamp}"),
+                    main_dir: main_dir.display().to_string(),
+                    sys_temp,
+                    win_update,
+                    nvidia_cache,
+                    remove_tasks,
+                    uninstall_msi_codes,
+                    prune_dead_hklm,
+                    vss_check,
+                    optimize_dev_drive_defender,
+                    tune_memory_agent,
+                    system_hygiene,
+                    vhdx_paths: vhdx_path,
+                    proxy_hardening,
+                    manual_log_note,
+                    git_commits,
+                    ..Default::default()
+                };
+                if g_dry {
+                    print_value(&built, g_fmt, g_agent)?;
+                    return Ok(0);
+                }
+                let tmp_plan = std::env::temp_dir().join(format!("maint_uac_plan_{stamp}.json"));
+                write_atomic_utf8(
+                    &tmp_plan,
+                    &format!("{}\n", serde_json::to_string_pretty(&built)?),
+                )?;
+                let res = uac_worker::launch_uac_batch(&tmp_plan, timeout_sec);
+                let _ = fs::remove_file(&tmp_plan);
+                let _ = fs::remove_file(tmp_plan.with_extension("done"));
+                let done = res?;
+                print_value(&done, g_fmt, g_agent)?;
+                Ok(if done.ok { 0 } else { 1 })
+            }
+        }
+        Cmd::VerifyProd {
+            expect_daemons,
+            expect_network_proxy,
+            allow_legacy_shims,
+        } => {
+            let rep = run_verify_prod(&VerifyProdOpts {
+                main_dir: main_dir.clone(),
+                expect_daemons,
+                expect_network_proxy,
+                allow_legacy_shims,
+            })?;
+            if g_fmt.is_some() || g_agent {
+                print_value(&rep, g_fmt, g_agent)?;
+            } else if rep.ok {
+                println!(
+                    "PROD_VERIFY_PASS home={} asserts={} logsBytes={}",
+                    rep.home, rep.asserts, rep.logs_bytes
+                );
+            } else {
+                for err in &rep.errors {
+                    eprintln!("{err}");
+                }
+                println!(
+                    "PROD_VERIFY_FAIL home={} asserts={} errors={}",
+                    rep.home,
+                    rep.asserts,
+                    rep.errors.len()
+                );
+            }
+            Ok(if rep.ok { 0 } else { 10 })
+        }
+        Cmd::Deploy {
+            source_bin_dir,
+            target,
+            site_overlay_dir,
+            git_commit_msg,
+            include_devmem_bridge,
+            optimize_dev_drive_defender,
+            cleanup_legacy_shims,
+            install_tasks,
+            include_elevated_tasks,
+            run_bench,
+        } => {
+            let rep = run_deploy(&DeployOpts {
+                source_bin_dir,
+                target_home: target,
+                site_overlay_dir,
+                git_commit_msg,
+                include_devmem_bridge,
+                optimize_dev_drive_defender,
+                cleanup_legacy_shims,
+                install_tasks,
+                include_elevated_tasks,
+                run_bench,
+                dry_run: g_dry,
+            })?;
+            if g_fmt.is_some() || g_agent || rep.dry_run {
+                print_value(&rep, g_fmt, g_agent)?;
+            } else if let Some(ref v) = rep.verify {
+                println!(
+                    "PROD_VERIFY_PASS home={} asserts={} logsBytes={}",
+                    v.home, v.asserts, v.logs_bytes
+                );
+                println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+            } else {
+                println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+            }
+            Ok(if rep.ok { 0 } else { 1 })
+        }
+        Cmd::Bench {
+            record,
+            exe_path,
+            baseline,
+            sandbox_only,
+            include_live_host_readonly,
+            skip_micro,
+            strict_baseline,
+            iterations,
+            out_json,
+            out_md,
+        } => {
+            let rep = run_bench_gate(&BenchGateOpts {
+                record,
+                exe_path,
+                live_home: main_dir.clone(),
+                baseline_path: baseline,
+                sandbox_only,
+                include_live_host_readonly,
+                skip_micro,
+                strict_baseline,
+                iterations,
+                out_json,
+                out_md,
+            })?;
+            if g_fmt.is_some() || g_agent {
+                print_value(&rep, g_fmt, g_agent)?;
+            } else {
+                println!("{}", format_bench_table(&rep));
+            }
+            Ok(if rep.ok { 0 } else { 1 })
+        }
+        Cmd::Tasks { action } => {
+            let pol = policy_opt.unwrap_or_default();
+            let rep = match action {
+                TasksCmd::Status { include_elevated } => {
+                    run_tasks_status(main_dir, &pol, include_elevated)?
+                }
+                TasksCmd::Install { include_elevated } => {
+                    run_tasks_install(main_dir, &pol, include_elevated, g_dry)?
+                }
+                TasksCmd::Uninstall { include_elevated } => {
+                    run_tasks_uninstall(main_dir, &pol, include_elevated, g_dry)?
+                }
+            };
+            print_value(&rep, g_fmt, g_agent)?;
+            Ok(if rep.ok { 0 } else { 1 })
         }
         #[cfg(feature = "testing")]
         Cmd::SelfTest => {

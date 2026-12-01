@@ -2,7 +2,7 @@
 
 > **Config-driven, zero-panic Pure-Rust Windows maintenance kernel, dual-privilege telemetry daemons, zoned anti-wear disk governor, and agent-native MCP + SQLite memory backend.**
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Telemetry & Protocol Contract](docs/agent-telemetry-contract.md) · [Benchmarking Guide](docs/benchmarking.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Evolution & Architecture](docs/evolution-and-architecture.md) · [Telemetry & Protocol Contract](docs/agent-telemetry-contract.md) · [Benchmarking Guide](docs/benchmarking.md)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-1.80%2B%20Pure%20Rust-DEA584?style=flat-square)
@@ -72,7 +72,7 @@ Rather than replacing single-purpose UI monitors or one-shot OS tweakers, `pc-ma
 
 ## Measured Benchmarks & Regression Gates
 
-All metrics below are verified on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=thin`, stripped zero-debug release binaries) using `cargo bench --workspace` and [`scripts/Invoke-BenchSuite.ps1`](scripts/Invoke-BenchSuite.ps1) against [`benches/baseline.json`](benches/baseline.json).
+All metrics below are verified on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=thin`, stripped zero-debug release binaries) using `cargo bench --workspace` and `maint.exe bench` against [`benches/baseline.json`](benches/baseline.json).
 
 ### Layer 1 — Pure-Rust & Native Win32 Microbenchmarks
 
@@ -118,7 +118,7 @@ cargo test --workspace --features maint-core/testing
 # Zero-test stripped release binaries + 3-layer regression gate
 cargo build --workspace --release --bins
 cargo bench --workspace
-pwsh -NoProfile -File scripts\Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
+.\target\release\maint.exe bench --sandbox-only --skip-micro
 ```
 
 ### 2. Initialize & Run Anywhere (`MAINT_HOME`)
@@ -139,9 +139,9 @@ pwsh -NoProfile -File scripts\Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
 .\target\release\maint.exe --home C:\MaintHome rollback --plan .\clean-plan.json
 ```
 
-### 3. Production Deployment & MCP Integration
+### 3. Zero-Shim Native Windows Deployment & Scheduled Tasks
 
-- **Standardized Single-UAC Deploy**: [`scripts/deploy-prod.ps1`](scripts/deploy-prod.ps1) validates zero-debug PE headers, optionally gates on `-RunBench`, deploys whitelisted binaries & [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) atomically via `uac-batch`, and asserts 56+ production invariants with [`scripts/Test-ProdDeployment.ps1`](scripts/Test-ProdDeployment.ps1).
+- **Single-Command Native Deploy**: `.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` validates PE32+ zero-debug headers, runs the benchmark gate, stages & deploys binaries atomically via single-UAC `uac-batch`, registers windowless Task Scheduler entries (`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`), and verifies production invariants with `maint.exe verify-prod`.
 - **MCP Client Setup**: Copy [`.mcp.json.example`](.mcp.json.example) to `.mcp.json` (gitignored locally) and point `command` to your `maint.exe` path (`maint mcp-serve`).
 
 ---
@@ -156,6 +156,7 @@ pwsh -NoProfile -File scripts\Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
 | `crates/maint-cli` | Unified `maint.exe` CLI, `init --discover`, `plan`/`apply`/`rollback`, `uac-batch`, stdio `mcp-serve` |
 | `crates/maintd-user` | Medium-IL dual-speed watcher (`3s`/`9s`) & fixed-anchor adaptive governor daemon |
 | `crates/maintd-sys` | High-IL ProxyBridge/WinDivert supervisor & event-driven DoH hardening daemon |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 5 engineering evolution chronicle & architecture invariants |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit codes, JSON/JSONL contracts, MCP tools, and 22 `CON-*` rule IDs |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 3-layer benchmark architecture, anti-flake SLA rules, and recording guide |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | Engineering rules, dual-IL trust boundaries, and disclosure policy |

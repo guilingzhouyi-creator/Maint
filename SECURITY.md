@@ -13,7 +13,7 @@
    - `protected_prefixes` in `policy.json` (plus refusal to operate on empty, root, or traversal paths) blocks destructive access to protected paths (`exit 20` / `E_PROTECTED_PATH`).
 3. **Credential Redaction & Zero-Debug Binaries**:
    - Session distillation and log redaction (`maint_core::redaction`) strip bearer tokens, API keys, URL passwords, and base64 payloads before writing reports or SQLite analytics.
-   - Release builds strip symbols and exclude test/debug routes (`zeroTest`, `DebugDirectory == 0`, verified by `scripts/Test-ProdDeployment.ps1`).
+   - Release builds strip symbols and exclude test/debug routes (`zeroTest`, `DebugDirectory == 0`, verified natively by `maint.exe verify-prod`).
 
 ## Reporting a Vulnerability
 

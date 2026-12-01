@@ -84,6 +84,10 @@ pub struct UacPlan {
     pub remove_dirs: Vec<String>,
     #[serde(rename = "restartDaemons")]
     pub restart_daemons: bool,
+    #[serde(rename = "installTasks")]
+    pub install_tasks: bool,
+    #[serde(rename = "installElevatedTasks")]
+    pub install_elevated_tasks: bool,
     #[serde(rename = "manualLogNote")]
     pub manual_log_note: Option<String>,
     #[serde(rename = "gitCommits")]
@@ -224,8 +228,11 @@ fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wait_stop_resident_daemons(bin_dir: &Path, sup_task: Option<&str>) {
-    let mut tasks = vec![r"\PC-Maintenance-RuntimeGovernor"];
+fn wait_stop_resident_daemons(bin_dir: &Path, user_task: &str, sup_task: Option<&str>) {
+    let mut tasks = Vec::new();
+    if is_safe_task_name(user_task) {
+        tasks.push(user_task.trim());
+    }
     if let Some(st) = sup_task
         .map(str::trim)
         .filter(|s| !s.is_empty() && is_safe_task_name(s))
@@ -264,8 +271,15 @@ fn wait_stop_resident_daemons(bin_dir: &Path, sup_task: Option<&str>) {
     );
 }
 
-fn ensure_start_resident_daemons(executed: &mut Vec<String>, sup_task: Option<&str>) {
-    let mut tasks = vec![(r"\PC-Maintenance-RuntimeGovernor", "maintd-user")];
+fn ensure_start_resident_daemons(
+    executed: &mut Vec<String>,
+    user_task: &str,
+    sup_task: Option<&str>,
+) {
+    let mut tasks = Vec::new();
+    if is_safe_task_name(user_task) {
+        tasks.push((user_task.trim(), "maintd-user"));
+    }
     if let Some(st) = sup_task
         .map(str::trim)
         .filter(|s| !s.is_empty() && is_safe_task_name(s))
@@ -724,7 +738,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
+pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
     let raw = fs::read_to_string(plan_path)?;
     let plan: UacPlan = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))?;
     let main_dir = if plan.main_dir.trim().is_empty() {
@@ -1057,7 +1071,11 @@ fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
             .network_profile
             .enabled
             .then_some(policy.network_profile.supervisor_task_name.as_str());
-        wait_stop_resident_daemons(&main_dir.join("bin"), sup_task_opt);
+        wait_stop_resident_daemons(
+            &main_dir.join("bin"),
+            &policy.daemon_schedule.user_daemon_task_name,
+            sup_task_opt,
+        );
     }
 
     for sp in &plan.sync_pairs {
@@ -1091,12 +1109,38 @@ fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
         );
     }
 
+    if plan.install_tasks {
+        match crate::ops_tasks::run_tasks_install(
+            &main_dir,
+            &policy,
+            plan.install_elevated_tasks,
+            false,
+        ) {
+            Ok(tr) => {
+                for r in tr.registered {
+                    executed.push(format!("InstallTask:{r}"));
+                }
+                for s in tr.skipped {
+                    executed.push(format!("SkipTask:{s}"));
+                }
+                for e in tr.errors {
+                    errors.push(format!("InstallTask:{e}"));
+                }
+            }
+            Err(e) => errors.push(format!("InstallTasks failed: {e}")),
+        }
+    }
+
     if plan.restart_daemons {
         let sup_task_opt = policy
             .network_profile
             .enabled
             .then_some(policy.network_profile.supervisor_task_name.as_str());
-        ensure_start_resident_daemons(&mut executed, sup_task_opt);
+        ensure_start_resident_daemons(
+            &mut executed,
+            &policy.daemon_schedule.user_daemon_task_name,
+            sup_task_opt,
+        );
     }
 
     if let Some(ref note) = plan.manual_log_note {

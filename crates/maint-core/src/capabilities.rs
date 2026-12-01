@@ -1,7 +1,4 @@
-use crate::config::{
-    ElevationRegistry, GovernanceConstraintSpec, GovernanceMatrix, LoggingPolicy, Policy,
-    ThresholdsCfg,
-};
+use crate::config::{ElevationRegistry, GovernanceMatrix, LoggingPolicy, Policy, ThresholdsCfg};
 use crate::error::Result;
 use crate::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
@@ -252,25 +249,17 @@ pub fn init_maint_home(
             "elevation-registry.json",
             format!(
                 "{}\n",
-                serde_json::to_string_pretty(&ElevationRegistry {
-                    schema: 2,
-                    ..Default::default()
-                })?
+                serde_json::to_string_pretty(&ElevationRegistry::default_for_capabilities(
+                    registry.proxy_stack.configured,
+                    main_dir,
+                ))?
             ),
         ),
         (
             "governance-matrix.json",
             format!(
                 "{}\n",
-                serde_json::to_string_pretty(&GovernanceMatrix {
-                    schema: 2,
-                    constraints: vec![GovernanceConstraintSpec {
-                        id: "CON-DISK-01".to_owned(),
-                        tier: "S2_MEDIUM".to_owned(),
-                        rule: "system_drive free space >= m1_healthy_gb".to_owned(),
-                    }],
-                    ..Default::default()
-                })?
+                serde_json::to_string_pretty(&GovernanceMatrix::default_baseline())?
             ),
         ),
     ];

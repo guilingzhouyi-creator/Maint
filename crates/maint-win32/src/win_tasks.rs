@@ -5,8 +5,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::TaskScheduler::{
-    IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_ENUM_HIDDEN,
-    TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
+    IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE,
+    TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -211,4 +211,203 @@ pub fn delete_scheduled_task(task_path: &str) -> Result<()> {
         detail: format!("{task_path}: {e}"),
     })?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintTaskTrigger {
+    Logon {
+        delay_iso: Option<String>,
+        include_network_profile_event: bool,
+    },
+    Daily {
+        time_hms: String,
+    },
+    Weekly {
+        time_hms: String,
+        day_elem: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintTaskSpec {
+    pub task_path: String,
+    pub description: String,
+    pub command: String,
+    pub arguments: String,
+    pub working_dir: String,
+    pub highest_run_level: bool,
+    pub hidden: bool,
+    pub multiple_instances_ignore_new: bool,
+    pub trigger: MaintTaskTrigger,
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Build Task Scheduler 1.4 XML cleanly for native COM registration (`ITaskFolder::RegisterTask`).
+#[must_use]
+pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
+    let mut trig_xml = String::new();
+    match &spec.trigger {
+        MaintTaskTrigger::Logon {
+            delay_iso,
+            include_network_profile_event,
+        } => {
+            let delay = delay_iso
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!("<Delay>{}</Delay>", xml_escape(d)))
+                .unwrap_or_default();
+            trig_xml.push_str(&format!(
+                "<LogonTrigger><Enabled>true</Enabled>{delay}</LogonTrigger>"
+            ));
+            if *include_network_profile_event {
+                trig_xml.push_str(
+                    "<EventTrigger><Enabled>true</Enabled><Delay>PT8S</Delay><Subscription>&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"Microsoft-Windows-NetworkProfile/Operational\"&gt;&lt;Select Path=\"Microsoft-Windows-NetworkProfile/Operational\"&gt;*[System[(EventID=10000 or EventID=10001)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription></EventTrigger>",
+                );
+            }
+        }
+        MaintTaskTrigger::Daily { time_hms } => {
+            trig_xml.push_str(&format!(
+                "<CalendarTrigger><StartBoundary>2026-01-01T{}</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                xml_escape(time_hms)
+            ));
+        }
+        MaintTaskTrigger::Weekly { time_hms, day_elem } => {
+            trig_xml.push_str(&format!(
+                "<CalendarTrigger><StartBoundary>2026-01-01T{}</StartBoundary><Enabled>true</Enabled><ScheduleByWeek><DaysOfWeek><{day_elem}/></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek></CalendarTrigger>",
+                xml_escape(time_hms)
+            ));
+        }
+    }
+
+    let run_level = if spec.highest_run_level {
+        "HighestAvailable"
+    } else {
+        "LeastPrivilege"
+    };
+    let hidden_str = if spec.hidden { "true" } else { "false" };
+    let multi_policy = if spec.multiple_instances_ignore_new {
+        "IgnoreNew"
+    } else {
+        "Parallel"
+    };
+    let args_tag = if spec.arguments.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<Arguments>{}</Arguments>",
+            xml_escape(spec.arguments.trim())
+        )
+    };
+    let work_tag = if spec.working_dir.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<WorkingDirectory>{}</WorkingDirectory>",
+            xml_escape(spec.working_dir.trim())
+        )
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{desc}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    {trig_xml}
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>{run_level}</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>{multi_policy}</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>{hidden_str}</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd}</Command>
+      {args_tag}
+      {work_tag}
+    </Exec>
+  </Actions>
+</Task>"#,
+        desc = xml_escape(&spec.description),
+        cmd = xml_escape(&spec.command),
+    )
+}
+
+/// Register or update a scheduled task natively from XML via COM (`ITaskFolder::RegisterTask`).
+pub fn register_task_xml(task_path: &str, xml: &str) -> Result<()> {
+    let (_guard, svc) = connect_task_service()?;
+    let (folder, leaf) = resolve_task_folder_and_leaf(&svc, task_path)?;
+    let b_leaf = BSTR::from(leaf.as_str());
+    let b_xml = BSTR::from(xml);
+    let empty = VARIANT::default();
+    // SAFETY: valid COM BSTRs and empty interactive logon variants.
+    unsafe {
+        folder.RegisterTask(
+            &b_leaf,
+            &b_xml,
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )
+    }
+    .map_err(|e| MaintError::Win32 {
+        api: "ITaskFolder::RegisterTask",
+        code: e.code().0 as u32,
+        detail: format!("{task_path}: {e}"),
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_task_xml_escapes_arguments_and_sets_hidden_runlevel() {
+        let spec = MaintTaskSpec {
+            task_path: r"\PC-Maintenance-BootMemProbe".to_owned(),
+            description: "Boot & Probe <v1>".to_owned(),
+            command: r"C:\Maint Home\bin\maintd-user.exe".to_owned(),
+            arguments: r"--bg-exec audit --scope Quick --no-wsl".to_owned(),
+            working_dir: r"C:\Maint Home".to_owned(),
+            highest_run_level: false,
+            hidden: true,
+            multiple_instances_ignore_new: true,
+            trigger: MaintTaskTrigger::Logon {
+                delay_iso: Some("PT3M".to_owned()),
+                include_network_profile_event: false,
+            },
+        };
+        let xml = build_task_xml(&spec);
+        assert!(xml.contains("Boot &amp; Probe &lt;v1&gt;"));
+        assert!(xml.contains("<Hidden>true</Hidden>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<Delay>PT3M</Delay>"));
+        assert!(xml.contains("--bg-exec audit"));
+    }
 }

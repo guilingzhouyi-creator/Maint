@@ -120,10 +120,12 @@ pub(super) fn execute_candidates_and_lzx(
                 let before_b = get_dir_stats_fast(bkt, true).physical_bytes;
                 let sweep_exes = find_path_executables(&["cargo-sweep"]);
                 if let Some(sweep_exe) = sweep_exes.get("cargo-sweep").and_then(|v| v.first()) {
+                    use std::os::windows::process::CommandExt;
                     let _ = Command::new(sweep_exe)
                         .current_dir(mf_dir)
                         .env("CARGO_TARGET_DIR", bkt)
                         .args(["sweep", "--time", &days.to_string()])
+                        .creation_flags(0x0800_0000)
                         .output();
                 } else {
                     // Fallback: prune incremental shards > N days cleanly

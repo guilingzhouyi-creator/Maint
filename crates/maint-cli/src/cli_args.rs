@@ -215,12 +215,119 @@ pub(crate) enum Cmd {
     },
     UacBatch {
         #[arg(long)]
-        plan: PathBuf,
+        plan: Option<PathBuf>,
         #[arg(long, default_value_t = 180)]
         timeout_sec: u32,
+        #[arg(long)]
+        sys_temp: bool,
+        #[arg(long)]
+        win_update: bool,
+        #[arg(long)]
+        nvidia_cache: bool,
+        #[arg(long)]
+        vss_check: bool,
+        #[arg(long)]
+        vhdx_path: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        remove_tasks: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        uninstall_msi_codes: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        prune_dead_hklm: Vec<String>,
+        #[arg(long)]
+        optimize_dev_drive_defender: bool,
+        #[arg(long)]
+        tune_memory_agent: bool,
+        #[arg(long)]
+        system_hygiene: bool,
+        #[arg(long)]
+        proxy_hardening: bool,
+        #[arg(long)]
+        git_commit_msg: Option<String>,
+        #[arg(long)]
+        manual_log_note: Option<String>,
+    },
+    /// Verify deployed production home (PE32+ headers, zero debug/PDB/tests, SSOT purity, sandbox E2E)
+    VerifyProd {
+        #[arg(long)]
+        expect_daemons: bool,
+        #[arg(long)]
+        expect_network_proxy: bool,
+        #[arg(long)]
+        allow_legacy_shims: bool,
+    },
+    /// Stage, validate, atomically deploy via single-UAC batch, and verify a production home
+    Deploy {
+        #[arg(long)]
+        source_bin_dir: Option<PathBuf>,
+        #[arg(long, default_value = r"C:\Maintenance")]
+        target: PathBuf,
+        #[arg(long)]
+        site_overlay_dir: Option<PathBuf>,
+        #[arg(long)]
+        git_commit_msg: Option<String>,
+        #[arg(long)]
+        include_devmem_bridge: bool,
+        #[arg(long)]
+        optimize_dev_drive_defender: bool,
+        #[arg(long)]
+        cleanup_legacy_shims: bool,
+        #[arg(long)]
+        install_tasks: bool,
+        #[arg(long)]
+        include_elevated_tasks: bool,
+        #[arg(long)]
+        run_bench: bool,
+    },
+    /// Run 3-layer zero-regression benchmark and SLA verification gate
+    Bench {
+        #[arg(long)]
+        record: bool,
+        #[arg(long)]
+        exe_path: Option<PathBuf>,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        sandbox_only: bool,
+        #[arg(long)]
+        include_live_host_readonly: bool,
+        #[arg(long)]
+        skip_micro: bool,
+        #[arg(long)]
+        strict_baseline: bool,
+        #[arg(long, default_value_t = 3)]
+        iterations: usize,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+    },
+    /// Manage native Windows Task Scheduler entries (`maintd-user` / `maintd-sys` windowless tasks)
+    Tasks {
+        #[command(subcommand)]
+        action: TasksCmd,
     },
     #[cfg(feature = "testing")]
     SelfTest,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TasksCmd {
+    /// Inspect status of PC-Maintenance scheduled tasks
+    Status {
+        #[arg(long)]
+        include_elevated: bool,
+    },
+    /// Register or upgrade PC-Maintenance scheduled tasks natively via COM
+    Install {
+        #[arg(long)]
+        include_elevated: bool,
+    },
+    /// Remove PC-Maintenance scheduled tasks cleanly via COM
+    Uninstall {
+        #[arg(long)]
+        include_elevated: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

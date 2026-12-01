@@ -365,11 +365,22 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
         ctx.remove_safe("A4", &pip_dir, true);
         ctx.remove_safe("A4", Path::new(&uv_cache), true);
     } else {
-        let _ = Command::new("npm").args(["cache", "verify"]).output();
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("npm")
+            .args(["cache", "verify"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         ctx.remove_safe("A4", &Path::new(&npm_cache).join("_npx"), true);
-        let _ = Command::new("uv").args(["cache", "prune"]).output();
+        let _ = Command::new("uv")
+            .args(["cache", "prune"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         if !ctx.is_cargo {
-            let _ = Command::new("cargo-cache").arg("-a").output();
+            let _ = Command::new("cargo-cache")
+                .arg("-a")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
         }
     }
     ctx.remove_safe("A4", &Path::new(ctx.home).join(r"scoop\cache"), true);
@@ -429,7 +440,11 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
 fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
     ctx.remove_safe("A13", &Path::new(ctx.home).join(r".rustup\tmp"), true);
     if !ctx.dry_run {
-        let _ = Command::new("pnpm").args(["store", "prune"]).output();
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("pnpm")
+            .args(["store", "prune"])
+            .creation_flags(0x0800_0000)
+            .output();
     }
 }
 

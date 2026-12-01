@@ -2,6 +2,10 @@ mod agent_ops;
 mod cli_args;
 mod cli_dispatch;
 mod mcp_server;
+mod ops_bench;
+mod ops_deploy;
+mod ops_tasks;
+mod ops_verify;
 mod plan_engine;
 mod protocol;
 mod uac_worker;
@@ -113,6 +117,13 @@ mod tests {
             "--agent-summary",
         ]);
         assert!(p6.is_ok());
+        assert!(Cli::try_parse_from(["maint", "verify-prod", "--expect-daemons"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["maint", "deploy", "--target", r"D:\Maint", "--dry-run"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["maint", "bench", "--sandbox-only"]).is_ok());
+        assert!(Cli::try_parse_from(["maint", "tasks", "install", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["maint", "uac-batch", "--sys-temp", "--vss-check"]).is_ok());
 
         assert!(Cli::try_parse_from(["maint", "--format", "jsonl", "capabilities"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "schema", "audit"]).is_ok());

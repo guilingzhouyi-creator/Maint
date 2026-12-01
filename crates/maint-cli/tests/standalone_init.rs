@@ -224,11 +224,84 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
     if let Ok(bo) = bad_out {
         assert_eq!(bo.status.code(), Some(30));
         let env_v: Result<Value, _> = serde_json::from_slice(&bo.stdout);
+        assert!(env_v.is_ok());
         assert_eq!(
             env_v
                 .ok()
                 .and_then(|v| v.get("exitCode").and_then(Value::as_i64)),
             Some(30)
+        );
+    }
+
+    // 8. Verify Stage 5 zero-shim native routes (`tasks --dry-run`, `uac-batch --dry-run`, and 22-constraint matrix)
+    let gm_raw = std::fs::read_to_string(home.join(r"config\governance-matrix.json"));
+    assert!(gm_raw.is_ok());
+    if let Ok(raw) = gm_raw {
+        let parsed: Result<Value, _> = serde_json::from_str(&raw);
+        assert_eq!(
+            parsed
+                .ok()
+                .and_then(|v| v.get("constraints").and_then(Value::as_array).map(Vec::len)),
+            Some(22)
+        );
+    }
+
+    let tasks_dry = Command::new(exe)
+        .arg("--home")
+        .arg(home)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .args(["--dry-run", "tasks", "install", "--include-elevated"])
+        .output();
+    assert!(tasks_dry.is_ok());
+    if let Ok(td_res) = tasks_dry {
+        assert!(td_res.status.success(), "tasks install --dry-run failed");
+        let parsed: Result<Value, _> = serde_json::from_slice(&td_res.stdout);
+        assert_eq!(
+            parsed
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("ok").and_then(Value::as_bool)),
+            Some(true)
+        );
+        assert_eq!(
+            parsed
+                .ok()
+                .and_then(|v| v.get("tasks").and_then(Value::as_array).map(Vec::len)),
+            Some(6)
+        );
+    }
+
+    let uac_dry = Command::new(exe)
+        .arg("--home")
+        .arg(home)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .args([
+            "--dry-run",
+            "uac-batch",
+            "--sys-temp",
+            "--vss-check",
+            "--git-commit-msg",
+            "smoke",
+        ])
+        .output();
+    assert!(uac_dry.is_ok());
+    if let Ok(ur) = uac_dry {
+        assert!(ur.status.success(), "uac-batch --dry-run failed");
+        let parsed: Result<Value, _> = serde_json::from_slice(&ur.stdout);
+        assert_eq!(
+            parsed
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("sysTemp").and_then(Value::as_bool)),
+            Some(true)
+        );
+        assert_eq!(
+            parsed
+                .ok()
+                .and_then(|v| v.get("vssCheck").and_then(Value::as_bool)),
+            Some(true)
         );
     }
 }

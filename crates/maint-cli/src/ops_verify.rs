@@ -1,0 +1,621 @@
+use maint_core::error::MaintError;
+use maint_core::logging::new_op_id;
+use maint_win32::network_win::query_best_ipv4_interface_index;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifyProdOpts {
+    pub main_dir: PathBuf,
+    pub expect_daemons: bool,
+    pub expect_network_proxy: bool,
+    pub allow_legacy_shims: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct VerifyProdReport {
+    pub ok: bool,
+    pub home: String,
+    pub asserts: usize,
+    #[serde(rename = "logsBytes")]
+    pub logs_bytes: usize,
+    pub errors: Vec<String>,
+}
+
+fn contains_dev_leak(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    low.contains(r"r:\")
+        || low.contains("r:/")
+        || low.contains(r"c:\code")
+        || low.contains("c:/code")
+        || low.contains("dev-memory")
+}
+
+fn contains_self_test(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    low.contains("self-test") || low.contains("selftest")
+}
+
+pub(crate) struct TempSandbox {
+    path: PathBuf,
+}
+
+impl TempSandbox {
+    pub(crate) fn create(prefix: &str) -> std::io::Result<Self> {
+        let p = std::env::temp_dir().join(format!("{prefix}_{}", new_op_id("tmp")));
+        fs::create_dir_all(&p)?;
+        Ok(Self { path: p })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn check_no_pdbs(dir: &Path, hits: &mut Vec<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            if !ent
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".git")
+            {
+                check_no_pdbs(&p, hits);
+            }
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
+        {
+            hits.push(p.display().to_string());
+        }
+    }
+}
+
+fn run_cmd_capture(exe: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
+    let out = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    let code = out.status.code().unwrap_or(1);
+    let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok((code, txt))
+}
+
+fn run_cmd_with_stdin(
+    exe: &Path,
+    args: &[&str],
+    stdin_text: &str,
+) -> std::io::Result<(i32, String)> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(stdin_text.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    let code = out.status.code().unwrap_or(1);
+    let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok((code, txt))
+}
+
+fn check_ps1_ast_if_present(ps_files: &[PathBuf]) -> Result<(), String> {
+    if ps_files.is_empty() {
+        return Ok(());
+    }
+    let script = ps_files
+        .iter()
+        .map(|p| {
+            let esc = p.display().to_string().replace('\'', "''");
+            format!("$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('{esc}',[ref]$null,[ref]$e);if($e.Count -gt 0){{throw 'ParseError'}}")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    for shell in ["pwsh", "powershell"] {
+        if let Ok(out) = Command::new(shell)
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            return if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "PowerShell syntax check failed under {shell}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Native Rust replacement for `Test-ProdDeployment.ps1`: validates stripped PE32+ headers, zero tests/PDBs/shims, SSOT purity, and sandbox E2E health.
+pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport> {
+    let home = &opts.main_dir;
+    let bin_dir = home.join("bin");
+    let maint_exe = bin_dir.join("maint.exe");
+    let user_exe = bin_dir.join("maintd-user.exe");
+    let sys_exe = bin_dir.join("maintd-sys.exe");
+
+    let mut asserts = 0usize;
+    let mut errors = Vec::new();
+    let mut check = |cond: bool, msg: String| {
+        asserts += 1;
+        if !cond {
+            errors.push(format!("ASSERT_FAIL (#{asserts}): {msg}"));
+        }
+    };
+
+    check(
+        maint_exe.is_file(),
+        format!("Missing Rust CLI: {}", maint_exe.display()),
+    );
+    check(
+        user_exe.is_file(),
+        format!("Missing Rust User Daemon: {}", user_exe.display()),
+    );
+    check(
+        sys_exe.is_file(),
+        format!("Missing Rust Sys Daemon: {}", sys_exe.display()),
+    );
+
+    // 1. Tree hygiene: zero tests/, zero *.pdb, zero *.old-sync / *.tmp-sync, optional zero .ps1 shims
+    check(
+        !home.join("tests").exists(),
+        format!(
+            "Production home must NOT contain tests\\: {}",
+            home.join("tests").display()
+        ),
+    );
+    let mut pdbs = Vec::new();
+    check_no_pdbs(home, &mut pdbs);
+    check(
+        pdbs.is_empty(),
+        format!(
+            "Production home must contain zero .pdb files: {}",
+            pdbs.join(", ")
+        ),
+    );
+
+    let leftover_sync: Vec<String> = fs::read_dir(&bin_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let low = n.to_ascii_lowercase();
+            (low.ends_with(".old-sync") || low.ends_with(".tmp-sync")).then_some(n)
+        })
+        .collect();
+    check(
+        leftover_sync.is_empty(),
+        format!(
+            "Residual sync artifacts in bin: {}",
+            leftover_sync.join(", ")
+        ),
+    );
+
+    if !opts.allow_legacy_shims {
+        check(
+            !home.join("Invoke-Audit.ps1").exists(),
+            "Legacy wrapper Invoke-Audit.ps1 still exists in production home".to_owned(),
+        );
+        check(
+            !home.join("actions").exists(),
+            "Legacy wrapper directory actions\\ still exists in production home".to_owned(),
+        );
+    }
+
+    // 2. Native PE32+ zero-debug verification & zero self-test route surface
+    for bin in [&maint_exe, &user_exe, &sys_exe] {
+        match maint_win32::verify_stripped_pe32_plus(bin) {
+            Ok(_) => check(true, format!("PE32+ clean: {}", bin.display())),
+            Err(e) => check(
+                false,
+                format!("PE verification failed for {}: {e}", bin.display()),
+            ),
+        }
+    }
+
+    if maint_exe.is_file() {
+        let help = run_cmd_capture(&maint_exe, &["--help"]);
+        check(
+            help.as_ref()
+                .is_ok_and(|(c, t)| *c == 0 && !contains_self_test(t)),
+            "Production maint --help leaked self-test command".to_owned(),
+        );
+        let doh_help = run_cmd_capture(&maint_exe, &["doh", "--help"]);
+        check(
+            doh_help
+                .as_ref()
+                .is_ok_and(|(c, t)| *c == 0 && !contains_self_test(t)),
+            "Production maint doh --help leaked selftest command".to_owned(),
+        );
+        let st_probe = run_cmd_capture(&maint_exe, &["self-test"]);
+        check(
+            st_probe.as_ref().is_ok_and(|(c, _)| *c == 2),
+            format!(
+                "Production maint self-test should exit 2, got {:?}",
+                st_probe.map(|(c, _)| c)
+            ),
+        );
+        let doh_st = run_cmd_capture(&maint_exe, &["doh", "selftest"]);
+        check(
+            doh_st.as_ref().is_ok_and(|(c, _)| *c == 2),
+            format!(
+                "Production maint doh selftest should exit 2, got {:?}",
+                doh_st.map(|(c, _)| c)
+            ),
+        );
+    }
+    if user_exe.is_file() {
+        let uhelp = run_cmd_capture(&user_exe, &["--help"]);
+        check(
+            uhelp
+                .as_ref()
+                .is_ok_and(|(c, t)| *c == 0 && !contains_self_test(t)),
+            "Production maintd-user --help leaked --self-test flag".to_owned(),
+        );
+    }
+
+    // 3. SSOT configs, machine-agnostic core purity & optional bridge syntax
+    let mut ps_files = Vec::new();
+    if let Ok(rd) = fs::read_dir(home) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+            {
+                ps_files.push(p);
+            }
+        }
+    }
+    if let Err(e) = check_ps1_ast_if_present(&ps_files) {
+        check(false, e);
+    }
+
+    for rel in [
+        r"config\policy.json",
+        r"config\governance-matrix.json",
+        r"config\logging-policy.json",
+        r"config\elevation-registry.json",
+        r"bin\maint-build-manifest.json",
+    ] {
+        let fp = home.join(rel);
+        let parsed = fs::read_to_string(&fp).ok().and_then(|raw| {
+            serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)).ok()
+        });
+        check(
+            parsed.is_some(),
+            format!("Missing or invalid JSON: {}", fp.display()),
+        );
+    }
+
+    for core_rel in [r"config\policy.json", r"config\logging-policy.json"] {
+        let raw = fs::read_to_string(home.join(core_rel)).unwrap_or_default();
+        check(
+            !contains_dev_leak(&raw),
+            format!("{core_rel} must stay machine-agnostic (no R:\\, C:\\CODE, or dev-memory)"),
+        );
+    }
+    if let Ok(man_raw) = fs::read_to_string(bin_dir.join("maint-build-manifest.json")) {
+        if let Ok(mv) =
+            serde_json::from_str::<Value>(man_raw.strip_prefix('\u{FEFF}').unwrap_or(&man_raw))
+        {
+            check(
+                mv.get("sourceWorkspace").is_none()
+                    || mv.get("sourceWorkspace") == Some(&Value::Null),
+                "maint-build-manifest.json must omit dev sourceWorkspace".to_owned(),
+            );
+        }
+    }
+
+    // 4. Read-only protocol, schema, network, and doc contracts
+    let home_str = home.display().to_string();
+    let cap = run_cmd_capture(
+        &maint_exe,
+        &["--home", &home_str, "--format", "jsonl", "capabilities"],
+    );
+    let cap_ok = cap.as_ref().is_ok_and(|(c, txt)| {
+        *c == 0
+            && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                v.get("ok").and_then(Value::as_bool) == Some(true)
+                    && v.pointer("/catalogs/constraintCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        >= 22
+            })
+    });
+    check(
+        cap_ok,
+        "maint capabilities failed or constraintCount < 22".to_owned(),
+    );
+
+    let sch = run_cmd_capture(&maint_exe, &["--format", "json", "schema", "audit"]);
+    let sch_ok = sch.as_ref().is_ok_and(|(c, txt)| {
+        *c == 0
+            && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                v.get("commands")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            })
+    });
+    check(sch_ok, "maint schema audit failed".to_owned());
+
+    if opts.expect_network_proxy {
+        let nv = run_cmd_capture(&maint_exe, &["--home", &home_str, "net-verify"]);
+        let nv_ok = nv.as_ref().is_ok_and(|(c, txt)| {
+            *c == 0
+                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                    v.get("ok").and_then(Value::as_bool) == Some(true)
+                        && v.get("failedCount").and_then(Value::as_u64) == Some(0)
+                })
+        });
+        check(nv_ok, "maint net-verify failed".to_owned());
+    }
+
+    let dv = run_cmd_capture(&maint_exe, &["--home", &home_str, "docs-verify"]);
+    let dv_ok = dv.as_ref().is_ok_and(|(c, txt)| {
+        *c == 0
+            && serde_json::from_str::<Value>(txt.trim())
+                .is_ok_and(|v| v.get("failedCount").and_then(Value::as_u64) == Some(0))
+    });
+    check(dv_ok, "maint docs-verify failed".to_owned());
+
+    // 5. Isolated sandbox runtime checks
+    if let Ok(td) = TempSandbox::create("pc_maint_prod_chk") {
+        let tmp_root = td.path();
+        let _ = fs::create_dir_all(tmp_root.join("logs"));
+        let _ = fs::create_dir_all(tmp_root.join("reports"));
+        let out_str = tmp_root.display().to_string();
+
+        let gov = run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "--out-dir",
+                &out_str,
+                "governor",
+                "--once",
+                "--dry-run",
+                "--skip-wsl",
+            ],
+        );
+        let gov_ok = gov.as_ref().is_ok_and(|(c, txt)| {
+            *c == 0
+                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                    v.get("dryRun").and_then(Value::as_bool) == Some(true)
+                        && !v
+                            .get("cacheRegime")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .is_empty()
+                })
+        });
+        check(gov_ok, "maint governor --once --dry-run failed".to_owned());
+
+        let ag = run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "--out-dir",
+                &out_str,
+                "autogc",
+                "--dry-run",
+                "--skip-context-audit",
+            ],
+        );
+        let ag_ok = ag.as_ref().is_ok_and(|(c, txt)| {
+            *c == 0
+                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                    v.get("mode").and_then(Value::as_str) == Some("DRY_RUN")
+                        && v.get("watermark").is_some()
+                })
+        });
+        check(ag_ok, "maint autogc --dry-run failed".to_owned());
+
+        let plan_file = tmp_root.join("test-plan.json");
+        let pf_str = plan_file.display().to_string();
+        let pl = run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "--out-dir",
+                &out_str,
+                "plan",
+                "--target",
+                "clean",
+                "--out",
+                &pf_str,
+            ],
+        );
+        check(
+            pl.is_ok_and(|(c, _)| c == 0) && plan_file.is_file(),
+            "maint plan failed".to_owned(),
+        );
+
+        let ap = run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "--out-dir",
+                &out_str,
+                "--dry-run",
+                "apply",
+                "--plan",
+                &pf_str,
+            ],
+        );
+        let ap_ok = ap.as_ref().is_ok_and(|(c, txt)| {
+            *c == 0
+                && serde_json::from_str::<Value>(txt.trim())
+                    .is_ok_and(|v| v.get("dryRun").and_then(Value::as_bool) == Some(true))
+        });
+        check(ap_ok, "maint apply --dry-run failed".to_owned());
+
+        let now = chrono::Utc::now();
+        let r1 = json!({
+            "ts": (now - chrono::Duration::minutes(60)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "reason": "scheduled", "usedGb": 18.0, "freeGb": 13.8, "commitPct": 55.0,
+            "standbyGb": 12.0, "freeZeroGb": 1.0, "compMb": 200, "pagesInSec": 10.0,
+            "copyActive": true, "copyOpsSec": 60.0, "copyHitPct": 99.0, "copyHitDeltaPct": 99.0,
+            "copyBootPct": 96.0, "softHitPct": 99.0, "regime": "HEALTHY_WARM", "top3": ["Code#1:800M"]
+        });
+        let r2 = json!({
+            "ts": (now - chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "reason": "scheduled", "usedGb": 19.0, "freeGb": 12.8, "commitPct": 58.0,
+            "standbyGb": 11.2, "freeZeroGb": 0.8, "compMb": 250, "pagesInSec": 25.0,
+            "copyActive": true, "copyOpsSec": 90.0, "copyHitPct": 95.0, "copyHitDeltaPct": 95.0,
+            "copyBootPct": 96.0, "softHitPct": 98.5, "regime": "HEALTHY_WARM", "top3": ["Code#1:850M"]
+        });
+        let _ = maint_core::sync::write_atomic_utf8(
+            &tmp_root.join(r"reports\runtime-trend.jsonl"),
+            &format!("{r1}\n{r2}\n"),
+        );
+        let mc = run_cmd_capture(
+            &maint_exe,
+            &[
+                "--home",
+                &home_str,
+                "--out-dir",
+                &out_str,
+                "report",
+                "memcache",
+                "--hours",
+                "24",
+                "--agent-summary",
+            ],
+        );
+        let mc_ok = mc.as_ref().is_ok_and(|(c, txt)| {
+            *c == 0
+                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                    v.get("v").and_then(Value::as_str) == Some("1.0")
+                        && v.pointer("/summary/windowSamples").and_then(Value::as_u64) == Some(2)
+                })
+        });
+        check(mc_ok, "maint report memcache sandbox failed".to_owned());
+    } else {
+        return Err(
+            MaintError::InvalidConfig("failed to create sandbox tempdir".to_owned()).into(),
+        );
+    }
+
+    // 6. Resident daemons, MCP serve, and log report compactness
+    if opts.expect_daemons {
+        let dmn = run_cmd_capture(&maint_exe, &["--home", &home_str, "daemon", "status"]);
+        let dmn_ok = dmn.as_ref().is_ok_and(|(c, txt)| {
+            *c == 0
+                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                    v.pointer("/sysDaemon/mutexAlive").and_then(Value::as_bool) == Some(true)
+                        && v.pointer("/userDaemon/mutexAlive").and_then(Value::as_bool)
+                            == Some(true)
+                })
+        });
+        check(
+            dmn_ok,
+            "Expected both sysDaemon and userDaemon mutexAlive=true".to_owned(),
+        );
+    }
+
+    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+    let mcp = run_cmd_with_stdin(&maint_exe, &["--home", &home_str, "mcp-serve"], mcp_req);
+    let mcp_ok = mcp
+        .as_ref()
+        .is_ok_and(|(c, txt)| *c == 0 && txt.lines().filter(|l| !l.trim().is_empty()).count() == 2);
+    check(mcp_ok, "maint mcp-serve failed".to_owned());
+
+    let logs = run_cmd_capture(
+        &maint_exe,
+        &[
+            "--home",
+            &home_str,
+            "report",
+            "logs",
+            "--hours",
+            "24",
+            "--no-external",
+            "--agent-summary",
+        ],
+    );
+    let mut logs_bytes = 0usize;
+    let logs_ok = logs.as_ref().is_ok_and(|(c, txt)| {
+        let t = txt.trim();
+        logs_bytes = t.len();
+        *c == 0
+            && logs_bytes < 4500
+            && serde_json::from_str::<Value>(t)
+                .is_ok_and(|v| v.get("v").and_then(Value::as_str) == Some("4.0"))
+    });
+    check(
+        logs_ok,
+        format!("maint report logs failed or bloated (bytes={logs_bytes})"),
+    );
+
+    let _ = query_best_ipv4_interface_index();
+    Ok(VerifyProdReport {
+        ok: errors.is_empty(),
+        home: home_str,
+        asserts,
+        logs_bytes,
+        errors,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_prod_flags_pdb_and_legacy_shim_leaks() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let _ = fs::create_dir_all(home.join("bin"));
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = fs::create_dir_all(home.join("actions"));
+        let _ = fs::write(home.join("bin").join("debug.pdb"), b"pdb");
+        let _ = fs::write(home.join("Invoke-Audit.ps1"), b"# shim");
+
+        let rep = run_verify_prod(&VerifyProdOpts {
+            main_dir: home.to_path_buf(),
+            expect_daemons: false,
+            expect_network_proxy: false,
+            allow_legacy_shims: false,
+        });
+        assert!(rep.is_ok());
+        if let Ok(r) = rep {
+            assert!(!r.ok);
+            assert!(r.errors.iter().any(|e| e.contains("pdb")));
+            assert!(r.errors.iter().any(|e| e.contains("Invoke-Audit.ps1")));
+            assert!(r.errors.iter().any(|e| e.contains("actions")));
+        }
+    }
+}

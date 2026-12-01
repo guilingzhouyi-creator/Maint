@@ -4,6 +4,7 @@ pub mod memory_pdh;
 pub mod network_win;
 pub mod nvml;
 pub mod os_env;
+pub mod pe_audit;
 pub mod reg_helpers;
 pub mod sync;
 pub mod sys_info;
@@ -45,6 +46,7 @@ pub use os_env::{
     decode_win_cli_bytes, enable_utf8_console, is_current_process_admin, write_maint_event,
     Win32PrivilegePort,
 };
+pub use pe_audit::{inspect_pe_bytes, verify_stripped_pe32_plus, PeAuditInfo};
 pub use reg_helpers::{
     reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
 };
@@ -56,8 +58,9 @@ pub use sys_info::{
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 pub use win_tasks::{
-    delete_scheduled_task, query_all_tasks, run_scheduled_task, set_scheduled_task_enabled,
-    stop_scheduled_task, ScheduledTaskInfo,
+    build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, run_scheduled_task,
+    set_scheduled_task_enabled, stop_scheduled_task, MaintTaskSpec, MaintTaskTrigger,
+    ScheduledTaskInfo,
 };
 pub use wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,

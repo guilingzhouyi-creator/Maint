@@ -65,6 +65,22 @@ fn ssot_constraint_specs_match_governance_matrix_bidirectionally() {
     assert_eq!(bundled.constraints.len(), 22);
     assert_bidirectional_parity(&bundled);
 
+    let generated_baseline = GovernanceMatrix::default_baseline();
+    assert_eq!(generated_baseline.constraints.len(), 22);
+    assert_bidirectional_parity(&generated_baseline);
+
+    let reg_no_proxy = maint_core::config::ElevationRegistry::default_for_capabilities(
+        false,
+        Path::new(r"Z:\MaintHome"),
+    );
+    assert!(reg_no_proxy.admin_scripts.is_empty());
+    assert!(reg_no_proxy.tiers.tier1_scheduled_highest.is_empty());
+    let reg_with_proxy = maint_core::config::ElevationRegistry::default_for_capabilities(
+        true,
+        Path::new(r"Z:\MaintHome"),
+    );
+    assert_eq!(reg_with_proxy.tiers.tier1_scheduled_highest.len(), 2);
+
     let host_matrix = Path::new(r"C:\Maintenance\config\governance-matrix.json");
     if host_matrix.is_file() {
         let loaded = GovernanceMatrix::load(host_matrix);

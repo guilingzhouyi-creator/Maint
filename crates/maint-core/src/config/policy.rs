@@ -223,6 +223,7 @@ impl Default for DohDefaultsCfg {
 #[serde(default)]
 pub struct NetworkProfileCfg {
     pub enabled: bool,
+    pub doh_guard_standalone: bool,
     pub proxy_root: String,
     pub upstream_role: String,
     pub bridge_role: String,
@@ -246,6 +247,7 @@ impl Default for NetworkProfileCfg {
     fn default() -> Self {
         Self {
             enabled: true,
+            doh_guard_standalone: false,
             proxy_root: DEFAULT_PROXYPAIR_DIR.to_owned(),
             upstream_role: "upstream".to_owned(),
             bridge_role: "bridge".to_owned(),
@@ -287,6 +289,7 @@ pub struct DaemonScheduleCfg {
     pub backoff_sec: Vec<u64>,
     pub circuit_break_after: u32,
     pub stable_polls_after_start: u32,
+    pub user_daemon_task_name: String,
 }
 
 impl Default for DaemonScheduleCfg {
@@ -306,6 +309,7 @@ impl Default for DaemonScheduleCfg {
             backoff_sec: vec![3, 6, 12, 24, 48, 60],
             circuit_break_after: 5,
             stable_polls_after_start: 4,
+            user_daemon_task_name: r"\PC-Maintenance-RuntimeGovernor".to_owned(),
         }
     }
 }

@@ -2,7 +2,7 @@
 
 > **配置驱动、零 Panic 的纯 Rust Windows 系统维护内核、双权限遥测守护进程、区域化防伤盘垃圾回收器与 Agent 原生 MCP + SQLite 记忆后端。**
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [遥测与协议契约](docs/agent-telemetry-contract.md) · [基准测评指南](docs/benchmarking.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [架构演化历程](docs/evolution-and-architecture.md) · [遥测与协议契约](docs/agent-telemetry-contract.md) · [基准测评指南](docs/benchmarking.md)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-1.80%2B%20Pure%20Rust-DEA584?style=flat-square)
@@ -72,7 +72,7 @@ flowchart LR
 
 ## 实测基准与防退化门禁
 
-以下数据均在 Windows 11 x64（`stable-x86_64-pc-windows-gnu`、`LTO=thin`、零 Debug 剥离 Release 产物）下通过 `cargo bench --workspace` 与 [`scripts/Invoke-BenchSuite.ps1`](scripts/Invoke-BenchSuite.ps1) 对照 [`benches/baseline.json`](benches/baseline.json) 实测取得：
+以下数据均在 Windows 11 x64（`stable-x86_64-pc-windows-gnu`、`LTO=thin`、零 Debug 剥离 Release 产物）下通过 `cargo bench --workspace` 与 `maint.exe bench` 对照 [`benches/baseline.json`](benches/baseline.json) 实测取得：
 
 ### 第一层 — 纯 Rust 热路径与原生 Win32 微基准
 
@@ -118,7 +118,7 @@ cargo test --workspace --features maint-core/testing
 # 无测试 Release 二进制与三层基准回归验证
 cargo build --workspace --release --bins
 cargo bench --workspace
-pwsh -NoProfile -File scripts\Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
+.\target\release\maint.exe bench --sandbox-only --skip-micro
 ```
 
 ### 2. 在任意目录初始化运行环境 (`MAINT_HOME`)
@@ -139,9 +139,9 @@ pwsh -NoProfile -File scripts\Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
 .\target\release\maint.exe --home C:\MaintHome rollback --plan .\clean-plan.json
 ```
 
-### 3. 生产发布与 MCP 接入
+### 3. 零外部脚本原生部署、无窗口计划任务与 MCP 接入
 
-- **标准化单次 UAC 部署**：[`scripts/deploy-prod.ps1`](scripts/deploy-prod.ps1) 自动校验零 Debug PE 头、可选启用 `-RunBench` 阻塞性能退化版本，通过单次 `uac-batch` 白名单原子部署二进制与 [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md)，并调用 [`scripts/Test-ProdDeployment.ps1`](scripts/Test-ProdDeployment.ps1) 执行 56+ 项生产断言。
+- **单指令原生生产部署**：`.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` 自动校验 PE32+ 零 Debug 头、运行基准门禁、通过单次 UAC `uac-batch` 原子同步二进制与契约文档、通过原生 COM 注册无窗口背景计划任务（`maintd-user --bg-exec` / `maintd-sys --bg-doh-nudge`），并调用 `maint.exe verify-prod` 断言全量生产约束。
 - **接入 MCP 客户端**：参考 [`.mcp.json.example`](.mcp.json.example) 复制生成本地 `.mcp.json`（已在 `.gitignore` 中默认忽略，避免本机路径泄漏），配置 `maint.exe mcp-serve`。
 
 ---
@@ -156,6 +156,7 @@ pwsh -NoProfile -File scripts\Invoke-BenchSuite.ps1 -Mode Verify -SandboxOnly
 | `crates/maint-cli` | 统一 CLI 入口、`init --discover`、`plan`/`apply`/`rollback`、`uac-batch`、同步 stdio `mcp-serve` |
 | `crates/maintd-user` | Medium-IL 双速守护进程（`3s`/`9s` 级联看护 + 固定锚点自适应调速） |
 | `crates/maintd-sys` | High-IL 守护进程（ProxyBridge/WinDivert 监管 + 事件驱动 DoH 加固） |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 5 架构演进历程与核心不变式 |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | 退出码、JSON/JSONL 输出口径、MCP 工具表与 22 条 `CON-*` 治理规则 |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 三层基准测试设计、抗抖动 SLA 门禁规则与基线更新方法 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | 开发红线、双权限安全边界与漏洞反馈流程 |
