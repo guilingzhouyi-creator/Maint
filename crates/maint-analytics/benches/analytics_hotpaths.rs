@@ -1,0 +1,211 @@
+#[allow(dead_code)]
+#[path = "../../maint-core/benches/support/common.rs"]
+mod common;
+
+use chrono::{Duration, Utc};
+use common::BenchRunner;
+use maint_analytics::logs::save_maint_boot_snapshot_entry;
+use maint_analytics::memcache::build_maint_mem_cache_report;
+use maint_analytics::scan_zones::{
+    select_interleaved_zones, ScanZone, ZoneAuditCacheEntry, ZoneProbeInput,
+};
+use maint_analytics::sessions_core::{
+    extract_engineering_artifacts, redact_secret_text, strip_boilerplate, ExtractArtifactsInput,
+    WorkspaceNormCfg,
+};
+use maint_analytics::usage_ledger::{
+    build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats,
+};
+use maint_core::config::{ScanZoneCfg, WorkspaceAliasCfg};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+fn main() {
+    let mut runner = BenchRunner::new("maint-analytics");
+
+    let now = Utc::now();
+    let zone_cfg = ScanZoneCfg::default();
+    let mut zone_cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
+    for (i, z) in ScanZone::all().into_iter().enumerate() {
+        let age_h = if i == 1 { 15 } else { 1 };
+        zone_cache.insert(
+            z.as_str().to_owned(),
+            ZoneAuditCacheEntry {
+                scanned_utc: (now - Duration::hours(age_h)).to_rfc3339(),
+                duration_ms: 420,
+                c_free_gb: Some(120.0),
+                r_free_gb: Some(300.0),
+                findings: Vec::new(),
+            },
+        );
+    }
+    let mut cursor = 0usize;
+    runner.run_batched("scan_zone_select_interleaved", 10, 40, 100, || {
+        let sel = select_interleaved_zones(
+            &zone_cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &zone_cfg,
+                now_utc: now,
+                c_free_gb: 120.0,
+                r_free_gb: Some(300.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+            },
+        );
+        sel.scan_zones.len() + sel.cached_zones.len()
+    });
+
+    let dirty_msg = "<system-reminder>internal context block</system-reminder><USER_REQUEST>Audit CON-PORT-04 in `crates/maint-cli/src/main.rs` token=secret_abcdef1234567890</USER_REQUEST>";
+    let assistant_msg = "## Architecture Summary\nUpdated `crates/maint-analytics/src/scan_zones.rs` and validated `CON-DISK-01` plus `PdhSampler`.";
+    let norm_cfg = WorkspaceNormCfg {
+        aliases: vec![WorkspaceAliasCfg {
+            from: "c:/legacy/repo".to_owned(),
+            to: "r:/code/pc-maintenance-rs".to_owned(),
+        }],
+        code_roots: vec![r"R:\CODE".to_owned()],
+        extra_roots: Vec::new(),
+    };
+    runner.run_batched("sessions_extract_artifacts", 5, 30, 10, || {
+        let cleaned = strip_boilerplate(dirty_msg);
+        let redacted = redact_secret_text(&cleaned, 400, true);
+        let art = extract_engineering_artifacts(&ExtractArtifactsInput {
+            aliases: &norm_cfg.aliases,
+            user_msgs: &[redacted],
+            assistant_msgs: &[assistant_msg.to_owned()],
+            commands: &["cargo test --workspace".to_owned()],
+            raw_paths: &[
+                r"R:\CODE\pc-maintenance-rs\crates\maint-analytics\src\scan_zones.rs".to_owned(),
+            ],
+            workspace: r"R:\CODE\pc-maintenance-rs",
+            title: "Zoned interleaved scan optimization",
+            errors: &[],
+            noise_keywords: &[],
+        });
+        art.signal_score
+    });
+
+    if let Ok(td) = tempfile::tempdir() {
+        let out_dir = td.path().join("out");
+        let main_dir = td.path().join("home");
+        let rep_dir = out_dir.join("reports");
+        let log_dir = out_dir.join("logs");
+        let cfg_dir = main_dir.join("config");
+        let _ = std::fs::create_dir_all(&rep_dir);
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let _ = std::fs::write(cfg_dir.join("policy.json"), "{}\n");
+
+        let mut trend_buf = String::with_capacity(3072 * 240);
+        let base_dt = now - Duration::hours(256);
+        for i in 0..3072usize {
+            let ts = (base_dt + Duration::minutes((i as i64) * 5)).format("%Y-%m-%dT%H:%M:%SZ");
+            let line = json!({
+                "ts": ts.to_string(),
+                "reason": "scheduled",
+                "usedGb": 15.0 + ((i % 20) as f64) * 0.1,
+                "freeGb": 16.0,
+                "commitPct": 38.0 + ((i % 10) as f64) * 0.4,
+                "standbyGb": 15.2,
+                "freeZeroGb": 1.1,
+                "compMb": 180,
+                "pagesInSec": 12.5,
+                "copyActive": true,
+                "copyOpsSec": 48.0,
+                "copyHitPct": 98.4,
+                "copyHitDeltaPct": 98.4,
+                "copyBootPct": 97.5,
+                "softHitPct": 99.1,
+                "regime": "HEALTHY_WARM",
+                "top3": ["Code#1:820M", "maintd-user#2:45M"]
+            });
+            let _ = writeln!(trend_buf, "{line}");
+        }
+        let _ = std::fs::write(rep_dir.join("runtime-trend.jsonl"), trend_buf);
+
+        runner.run("memcache_3072_report_build", 2, 10, || {
+            build_maint_mem_cache_report(&out_dir, &main_dir, 48, None)
+                .map(|r| r.analytics.summary.window_samples)
+                .unwrap_or(0)
+        });
+
+        let boot_path = log_dir.join("boot-snapshots.jsonl");
+        let mut seed_boots = String::new();
+        for d in 0..20i64 {
+            let boot_ts = (now - Duration::days(d)).format("%Y-%m-%dT%H:%M:%SZ");
+            let row = json!({
+                "bootTimeUtc": boot_ts.to_string(),
+                "capturedAt": boot_ts.to_string(),
+                "uptimeHours": 0.08,
+                "usedGb": 15.1,
+                "commitPct": 37.5,
+                "standbyGb": 14.0,
+                "compressedMb": 140.0,
+                "peakBootCpuPct": 11.2,
+                "peakHandleCount": 130000,
+                "startupOffenders": ["MsMpEng#900(600s):980M"]
+            });
+            let _ = writeln!(seed_boots, "{row}");
+        }
+        let _ = std::fs::write(&boot_path, seed_boots);
+        let merge_entry = json!({
+            "bootTimeUtc": now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "capturedAt": (now + Duration::minutes(4)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "uptimeHours": 0.09,
+            "usedGb": 15.8,
+            "commitPct": 39.2,
+            "standbyGb": 15.4,
+            "compressedMb": 165.0,
+            "peakBootCpuPct": 14.8,
+            "peakHandleCount": 138500,
+            "startupOffenders": ["MsMpEng#900(600s):1020M", "Code#220(25s):450M"]
+        });
+        runner.run("boot_snapshot_envelope_merge", 2, 15, || {
+            save_maint_boot_snapshot_entry(&boot_path, Some(&merge_entry), 90, 60)
+                .map(|r| r.rows)
+                .unwrap_or(0)
+        });
+    }
+
+    if let Ok(td) = tempfile::tempdir() {
+        let mut csv_buf = String::from(
+            "ts,source,agent,model,provider,session,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,reasoning_tokens,cost_usd,credits,duration_ms,ttft_ms,status\n",
+        );
+        for i in 0..1000usize {
+            let _ = writeln!(
+                csv_buf,
+                "2026-12-01T02:{:02}:{:02}Z,magpie,antigravity,claude-sonnet-4,anthropic,sess-{},{},320,0,4800,0,0.012,0.0,850,180,200",
+                (i / 60) % 60,
+                i % 60,
+                i % 25,
+                1200 + (i % 500)
+            );
+        }
+        let db_path = td.path().join("bench-ledger.sqlite");
+        if let Ok(con) = open_ledger(&db_path) {
+            let _ = ingest_magpie_csv(&con, &csv_buf);
+            runner.run("usage_ledger_query_analytics_1k", 2, 15, || {
+                build_token_analytics(
+                    &con,
+                    td.path(),
+                    IngestStats {
+                        total_csv_rows: 1000,
+                        inserted_rows: 0,
+                        window: Some("bench".to_owned()),
+                    },
+                    None,
+                )
+                .map(|r| r.report.by_agent.len())
+                .unwrap_or(0)
+            });
+
+            runner.run("usage_ledger_idempotent_reingest_1k", 2, 10, || {
+                let st: Value = json!(ingest_magpie_csv(&con, &csv_buf).ok());
+                st.get("totalCsvRows").and_then(Value::as_u64).unwrap_or(0)
+            });
+        }
+    }
+}
