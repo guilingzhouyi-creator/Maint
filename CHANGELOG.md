@@ -5,6 +5,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-02
+
 ### Added
 - **core,win32,analytics,cli,daemons**: Stage 22–23 config-driven network stack, first-install disclosure, generic pooling, and hot-path optimization
   - Generalized `NetworkProfileCfg` (`HttpClientPolicyCfg`, `NetworkLogRotationCfg`, `DohGuardPolicyCfg`, `SupervisorPolicyCfg`, `Policy.process_families`) and `PortsConfig` (`ClientBindingFormat`, `ClientPortBinding`), moving site-specific ProxyPair/DoH/vendor defaults into `preset_local_ports` and `preset_proxypair` while keeping `Default::default()` neutral (`enabled: false`).
@@ -18,6 +20,9 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Performance
 - Updated `snapshot_processes` and `query_process_command_line` (`processes.rs`) to reuse `global_aligned_u64_pool` / `global_io_buffer_pool` on a single `NtQuerySystemInformation` pass with lazy ToolHelp fallback (`snapshot_processes_nt` `-53.1%` vs `v0.10.0` baseline to `6,654.65 us`).
 - Pooled NTFS traversal buffers via `to_extended_wide_into` (`filesystem_ntfs.rs`) and WinHTTP chunk/session buffers (`winhttp.rs` FIFO/LRU tracking + `winhttp_request_with_policy`), and added a `120s` same-volume emergency cooldown in `scan_zones::select_dynamic_zones` (`sandbox_audit_quick` `-2.4%` vs `v0.10.0` baseline to `1,004.39 ms`; `163 passed`, `0` clippy warnings, `25` bench metrics `failCount=0`).
+
+### Added
+- **core,win32,analytics,cli,daemons**: Stage 22-23 config-driven network stack, first-install disclosure, generic pooling, and hot-path optimization (`82b708f`)
 
 ## [0.10.0] - 2026-12-02
 
