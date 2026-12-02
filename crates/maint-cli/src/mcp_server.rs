@@ -17,10 +17,14 @@ use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
+use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::config::{expand_env_vars, local_overlay_path, AutoGcCfg, Policy, WslCleanCfg};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
-use maint_core::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
+use maint_core::rules::{
+    validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec,
+    RuleMatcherSpec,
+};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::doh::verify_ports_contract;
 use serde_json::{json, Value};
@@ -269,16 +273,21 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
             }),
             json!({
                 "name": "maint_zones",
-                "description": "Inspect, validate, register/unregister recognition zones & rules, or customize wsl_clean / autogc watermark settings in policy.local.json (dryRun=true default, protected_prefixes enforced).",
+                "description": "Inspect, validate, probe candidates, discover AutoGC paths, register/unregister zones/rules/custom AutoGC paths, or customize wsl_clean / autogc watermark settings in policy.local.json (dryRun=true default, PathPrefixTrie enforced).",
                 "annotations": annotations_mut(false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "validate", "register_zone", "unregister_zone", "register_rule", "unregister_rule", "get_wsl_policy", "set_wsl_policy", "get_autogc_policy", "set_autogc_policy"], "default": "list" },
+                        "action": { "type": "string", "enum": ["list", "validate", "probe_candidate", "discover_autogc_paths", "register_zone", "unregister_zone", "register_rule", "unregister_rule", "register_autogc_path", "unregister_autogc_path", "get_wsl_policy", "set_wsl_policy", "get_autogc_policy", "set_autogc_policy"], "default": "list" },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
                         "approve": { "type": "boolean", "default": false },
                         "zone": { "type": "object" },
                         "rule": { "type": "object" },
+                        "autogcRule": { "type": "object" },
+                        "path": { "type": "string" },
+                        "matcher": { "type": "object" },
+                        "mode": { "type": "string", "enum": ["audit", "autogc"], "default": "audit" },
+                        "limit": { "type": "integer", "default": 15 },
                         "wslPolicy": { "type": "object" },
                         "autogcPolicy": { "type": "object" },
                         "id": { "type": "string" },
@@ -483,6 +492,8 @@ fn read_mcp_resource(
                 "customCount": pol.registered_rules.len(),
                 "effectiveCount": rules.len(),
                 "rules": rules,
+                "customAutogcCount": pol.registered_autogc_paths.len(),
+                "autogcRules": pol.registered_autogc_paths,
             });
             Ok((
                 "application/json".to_owned(),
@@ -636,10 +647,55 @@ fn handle_maint_zones(
                 "ok": true,
                 "customZones": current_pol.registered_zones,
                 "customRules": current_pol.registered_rules,
+                "customAutogcRules": current_pol.registered_autogc_paths,
+                "customAutogcRuleCount": current_pol.registered_autogc_paths.len(),
                 "wslClean": current_pol.wsl_clean,
                 "effectiveZoneCount": zones.len(),
                 "effectiveRuleCount": rules.len(),
                 "effectiveZoneIds": zones.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(),
+            }))
+        }
+        "probe_candidate" => {
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("audit");
+            let rule_opt: Option<RegisteredRuleSpec> = match args.get("rule") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(MaintError::from)?)
+                }
+                _ => None,
+            };
+            let autogc_opt: Option<AutoGcPathRuleSpec> = match args.get("autogcRule") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(MaintError::from)?)
+                }
+                _ => None,
+            };
+            let matcher_opt: Option<RuleMatcherSpec> = match args.get("matcher") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(MaintError::from)?)
+                }
+                _ => None,
+            };
+            let path_opt = args.get("path").and_then(Value::as_str);
+            let prev = preview_mcp_probe(
+                &current_pol,
+                mode,
+                rule_opt.as_ref(),
+                autogc_opt.as_ref(),
+                path_opt,
+                matcher_opt.as_ref(),
+            )?;
+            Ok(serde_json::to_value(prev).map_err(MaintError::from)?)
+        }
+        "discover_autogc_paths" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(15, |n| n as usize);
+            let suggestions = discover_autogc_candidate_paths(&current_pol, limit);
+            Ok(json!({
+                "ok": true,
+                "count": suggestions.len(),
+                "suggestions": suggestions,
             }))
         }
         "get_wsl_policy" => Ok(json!({
@@ -795,9 +851,10 @@ fn handle_maint_zones(
         }
         "validate" => {
             let env = build_host_path_env(&current_pol);
-            validate_zones_and_rules(
+            validate_zones_rules_and_autogc(
                 &current_pol.registered_zones,
                 &current_pol.registered_rules,
+                &current_pol.registered_autogc_paths,
                 Some(&env),
                 |p| current_pol.is_protected_path(p),
             )?;
@@ -806,9 +863,15 @@ fn handle_maint_zones(
                 "validated": true,
                 "customZoneCount": current_pol.registered_zones.len(),
                 "customRuleCount": current_pol.registered_rules.len(),
+                "customAutogcRuleCount": current_pol.registered_autogc_paths.len(),
             }))
         }
-        "register_zone" | "unregister_zone" | "register_rule" | "unregister_rule" => {
+        "register_zone"
+        | "unregister_zone"
+        | "register_rule"
+        | "unregister_rule"
+        | "register_autogc_path"
+        | "unregister_autogc_path" => {
             let dry_run = args
                 .get("dryRun")
                 .and_then(Value::as_bool)
@@ -824,6 +887,7 @@ fn handle_maint_zones(
             };
             let mut next_zones = current_pol.registered_zones.clone();
             let mut next_rules = current_pol.registered_rules.clone();
+            let mut next_autogc = current_pol.registered_autogc_paths.clone();
 
             match action {
                 "register_zone" => {
@@ -866,6 +930,21 @@ fn handle_maint_zones(
                         !(id_hit && name_hit)
                     });
                 }
+                "register_autogc_path" => {
+                    let a_val = args.get("autogcRule").ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `autogcRule` object".to_owned())
+                    })?;
+                    let rule: AutoGcPathRuleSpec =
+                        serde_json::from_value(a_val.clone()).map_err(MaintError::from)?;
+                    next_autogc.retain(|r| !r.id.eq_ignore_ascii_case(&rule.id));
+                    next_autogc.push(rule);
+                }
+                "unregister_autogc_path" => {
+                    let rid = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MaintError::InvalidConfig("missing autogc rule `id`".to_owned())
+                    })?;
+                    next_autogc.retain(|r| !r.id.eq_ignore_ascii_case(rid));
+                }
                 _ => {}
             }
 
@@ -873,10 +952,12 @@ fn handle_maint_zones(
             let mut simulated = current_pol.clone();
             simulated.registered_zones = next_zones.clone();
             simulated.registered_rules = next_rules.clone();
+            simulated.registered_autogc_paths = next_autogc.clone();
             simulated.validate()?;
-            validate_zones_and_rules(
+            validate_zones_rules_and_autogc(
                 &simulated.registered_zones,
                 &simulated.registered_rules,
+                &simulated.registered_autogc_paths,
                 Some(&env),
                 |p| simulated.is_protected_path(p),
             )?;
@@ -898,6 +979,10 @@ fn handle_maint_zones(
                         "registered_rules".to_owned(),
                         serde_json::to_value(&next_rules).map_err(MaintError::from)?,
                     );
+                    obj.insert(
+                        "registered_autogc_paths".to_owned(),
+                        serde_json::to_value(&next_autogc).map_err(MaintError::from)?,
+                    );
                 }
                 let mut rendered =
                     serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
@@ -918,6 +1003,7 @@ fn handle_maint_zones(
                 "policyLocalPath": local_path.display().to_string(),
                 "customZones": next_zones,
                 "customRules": next_rules,
+                "customAutogcRules": next_autogc,
                 "hotReloadSignaled": hot_reload,
             }))
         }
@@ -1804,6 +1890,130 @@ mod tests {
             .and_then(|v| v.pointer("/result/structuredContent/hotReloadSignaled/user"))
             .and_then(Value::as_bool)
             .is_some());
+
+        // Probe arbitrary directory & register/unregister custom AutoGC path via maint_zones.
+        let sample_cache = dir.path().join("custom_sdk_cache");
+        assert!(std::fs::create_dir_all(&sample_cache).is_ok());
+        assert!(std::fs::write(sample_cache.join("blob.bin"), vec![0xABu8; 8192]).is_ok());
+        let probe_r = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "probe_candidate",
+                        "mode": "autogc",
+                        "autogcRule": {
+                            "id": "ag_custom_sdk",
+                            "zoneId": "caches_blindspot",
+                            "category": "CustomAutoGc",
+                            "title": "Custom SDK Cache",
+                            "origin": { "kind": "absolute", "path": sample_cache.display().to_string() },
+                            "matcher": { "kind": "dir_size" },
+                            "actionTier": "T2_CONFIRM",
+                            "actionKind": "RemoveDir",
+                            "safeAuto": false
+                        }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            probe_r
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/evaluation/matchedPhysicalBytes"))
+                .and_then(Value::as_u64),
+            Some(8192)
+        );
+        let ag_reg = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "register_autogc_path",
+                        "dryRun": false,
+                        "approve": true,
+                        "autogcRule": {
+                            "id": "ag_custom_sdk",
+                            "zoneId": "caches_blindspot",
+                            "category": "CustomAutoGc",
+                            "title": "Custom SDK Cache",
+                            "origin": { "kind": "absolute", "path": sample_cache.display().to_string() },
+                            "matcher": { "kind": "dir_size" },
+                            "actionTier": "T2_CONFIRM",
+                            "actionKind": "RemoveDir",
+                            "safeAuto": false
+                        }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            ag_reg
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        let prot_refused = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "register_autogc_path",
+                        "dryRun": false,
+                        "approve": true,
+                        "autogcRule": {
+                            "id": "bad_sys_root",
+                            "origin": { "kind": "absolute", "path": "C:\\" },
+                            "actionKind": "RemoveDir",
+                            "safeAuto": true
+                        }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            prot_refused
+                .as_ref()
+                .and_then(|v| v.pointer("/result/isError"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        let disc_r = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": { "action": "discover_autogc_paths", "limit": 5 }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            disc_r
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/ok"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
 
         // Structured tool-level MaintErrorEnvelope on protected apply / missing path.
         let err_r = handle_jsonrpc_value(

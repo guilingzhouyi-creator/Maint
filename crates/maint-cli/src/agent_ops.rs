@@ -237,3 +237,128 @@ pub(crate) fn cmd_daemon_reload(
     print_value(&val, format, agent_summary)?;
     Ok(0)
 }
+
+fn persist_autogc_paths_if_approved(
+    main_dir: &Path,
+    pol: &Policy,
+    next_ag: &[maint_core::rules::AutoGcPathRuleSpec],
+    dry_run: bool,
+    approve: bool,
+) -> anyhow::Result<Value> {
+    use maint_core::config::local_overlay_path;
+    use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+
+    let mutated = !dry_run && approve;
+    let base_p = main_dir.join(catalog::REL_POLICY_JSON);
+    let local_p = local_overlay_path(&base_p)
+        .unwrap_or_else(|| main_dir.join(catalog::REL_POLICY_LOCAL_JSON));
+    if mutated {
+        let mut local_v: Value = if local_p.is_file() {
+            read_json_no_bom(&local_p)?
+        } else {
+            json!({})
+        };
+        if let Some(obj) = local_v.as_object_mut() {
+            obj.insert(
+                "registered_autogc_paths".to_owned(),
+                serde_json::to_value(next_ag)?,
+            );
+        }
+        write_atomic_utf8(
+            &local_p,
+            &format!("{}\n", serde_json::to_string_pretty(&local_v)?),
+        )?;
+        let _ = NamedEvent::signal_existing(pol.hot_reload.resolved_user_reload_event());
+        let _ = NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+    }
+    Ok(json!({
+        "ok": true,
+        "dryRun": !mutated,
+        "persisted": mutated,
+        "policyLocalPath": local_p.display().to_string(),
+        "customAutogcRules": next_ag,
+    }))
+}
+
+pub(crate) fn cmd_zones(
+    action: crate::cli_args::ZonesCmd,
+    main_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+    format: Option<CliOutputFormat>,
+    agent_summary: bool,
+) -> anyhow::Result<i32> {
+    use crate::cli_args::ZonesCmd;
+    use maint_analytics::clean_catalog::{
+        build_host_path_env, effective_recognition_zones, effective_registered_rules,
+    };
+    use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
+    use maint_core::rules::{validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RuleMatcherSpec};
+    use maint_core::sync::read_json_no_bom;
+
+    let pol = Policy::load_from_main_dir(main_dir)?;
+    let out: Value = match action {
+        ZonesCmd::List => {
+            let zones = effective_recognition_zones(&pol);
+            let rules = effective_registered_rules(&pol);
+            json!({
+                "ok": true,
+                "effectiveZoneCount": zones.len(),
+                "effectiveRuleCount": rules.len(),
+                "customZones": pol.registered_zones,
+                "customRules": pol.registered_rules,
+                "customAutogcRules": pol.registered_autogc_paths,
+            })
+        }
+        ZonesCmd::Probe {
+            path,
+            mode,
+            min_age_days,
+        } => {
+            let matcher = if min_age_days > 0 {
+                RuleMatcherSpec::AgedEntries {
+                    min_age_days,
+                    exclude_regex: String::new(),
+                    stale_swap_vhdx_hours: None,
+                }
+            } else {
+                RuleMatcherSpec::DirSize
+            };
+            let prev = preview_mcp_probe(&pol, &mode, None, None, Some(&path), Some(&matcher))?;
+            serde_json::to_value(prev)?
+        }
+        ZonesCmd::DiscoverAutogc { limit } => {
+            let suggestions = discover_autogc_candidate_paths(&pol, limit);
+            json!({
+                "ok": true,
+                "count": suggestions.len(),
+                "suggestions": suggestions,
+            })
+        }
+        ZonesCmd::RegisterAutogc { json_file } => {
+            let spec: AutoGcPathRuleSpec = read_json_no_bom(&json_file)?;
+            let mut next_ag = pol.registered_autogc_paths.clone();
+            next_ag.retain(|r| !r.id.eq_ignore_ascii_case(&spec.id));
+            next_ag.push(spec);
+            let env = build_host_path_env(&pol);
+            let mut sim = pol.clone();
+            sim.registered_autogc_paths = next_ag.clone();
+            sim.validate()?;
+            validate_zones_rules_and_autogc(
+                &sim.registered_zones,
+                &sim.registered_rules,
+                &sim.registered_autogc_paths,
+                Some(&env),
+                |p| sim.is_protected_path(p),
+            )?;
+            persist_autogc_paths_if_approved(main_dir, &pol, &next_ag, dry_run, approve)?
+        }
+        ZonesCmd::UnregisterAutogc { id } => {
+            let mut next_ag = pol.registered_autogc_paths.clone();
+            next_ag.retain(|r| !r.id.eq_ignore_ascii_case(&id));
+            persist_autogc_paths_if_approved(main_dir, &pol, &next_ag, dry_run, approve)?
+        }
+    };
+    print_value(&out, format, agent_summary)?;
+    Ok(0)
+}

@@ -11,6 +11,7 @@ pub mod gc;
 pub mod governor;
 pub mod logs;
 pub mod memcache;
+pub mod probe_engine;
 pub mod scan_zones;
 pub mod sessions_antigravity;
 pub mod sessions_core;

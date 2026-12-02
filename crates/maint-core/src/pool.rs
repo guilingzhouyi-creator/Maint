@@ -88,7 +88,128 @@ pub fn global_regex_pool() -> &'static RegexPool {
     GLOBAL_REGEX_POOL.get_or_init(|| RegexPool::new(128))
 }
 
-/// Reusable fixed-capacity byte buffer pool for streaming I/O hashing and log/file transfers.
+/// Generic bounded RAII object pool reusing heap containers/buffers across threads without unsafe code.
+pub struct ObjectPool<T: Default, F: Fn() -> T> {
+    slots: Mutex<Vec<T>>,
+    factory: F,
+    reset: fn(&mut T),
+    retain_check: fn(&T) -> bool,
+    max_slots: AtomicUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl<T: Default, F: Fn() -> T> ObjectPool<T, F> {
+    #[must_use]
+    pub fn new(
+        max_slots: usize,
+        factory: F,
+        reset: fn(&mut T),
+        retain_check: fn(&T) -> bool,
+    ) -> Self {
+        Self {
+            slots: Mutex::new(Vec::new()),
+            factory,
+            reset,
+            retain_check,
+            max_slots: AtomicUsize::new(max_slots.max(1)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_max_slots(&self, max_slots: usize) {
+        self.max_slots.store(max_slots.max(1), Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn acquire(&self) -> PooledGuard<'_, T, F> {
+        let reused = self.slots.lock().ok().and_then(|mut g| g.pop());
+        let item = match reused {
+            Some(mut v) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                (self.reset)(&mut v);
+                v
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                (self.factory)()
+            }
+        };
+        PooledGuard { pool: self, item }
+    }
+
+    fn recycle(&self, mut item: T) {
+        if (self.retain_check)(&item) {
+            (self.reset)(&mut item);
+            let cap = self.max_slots.load(Ordering::Relaxed);
+            if let Ok(mut g) = self.slots.lock() {
+                if g.len() < cap {
+                    g.push(item);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> PoolStats {
+        let entries = self.slots.lock().map_or(0, |g| g.len());
+        PoolStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            entries,
+        }
+    }
+}
+
+pub struct PooledGuard<'a, T: Default, F: Fn() -> T> {
+    pool: &'a ObjectPool<T, F>,
+    item: T,
+}
+
+impl<T: Default, F: Fn() -> T> Deref for PooledGuard<'_, T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.item
+    }
+}
+
+impl<T: Default, F: Fn() -> T> DerefMut for PooledGuard<'_, T, F> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.item
+    }
+}
+
+impl<T: Default, F: Fn() -> T> Drop for PooledGuard<'_, T, F> {
+    fn drop(&mut self) {
+        let returned = std::mem::take(&mut self.item);
+        self.pool.recycle(returned);
+    }
+}
+
+pub type PathVecPool = ObjectPool<Vec<PathBuf>, fn() -> Vec<PathBuf>>;
+
+fn make_path_vec() -> Vec<PathBuf> {
+    Vec::with_capacity(64)
+}
+
+fn reset_path_vec(v: &mut Vec<PathBuf>) {
+    v.clear();
+}
+
+fn retain_path_vec(v: &Vec<PathBuf>) -> bool {
+    v.capacity() <= 8192
+}
+
+static GLOBAL_PATH_VEC_POOL: OnceLock<PathVecPool> = OnceLock::new();
+
+#[must_use]
+pub fn global_path_vec_pool() -> &'static PathVecPool {
+    GLOBAL_PATH_VEC_POOL
+        .get_or_init(|| ObjectPool::new(16, make_path_vec, reset_path_vec, retain_path_vec))
+}
+
 pub struct ByteBufferPool {
     slots: Mutex<Vec<Vec<u8>>>,
     buf_capacity: usize,

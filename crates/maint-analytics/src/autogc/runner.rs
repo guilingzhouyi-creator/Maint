@@ -658,6 +658,59 @@ fn run_auto_gc_inner(
         }
     }
 
+    // 4b. Evaluate user-registered AutoGC custom path rules (`policy.registered_autogc_paths`)
+    if !policy.registered_autogc_paths.is_empty() {
+        use crate::probe_engine::{AutoGcCandProjCtx, HostRuleEvaluator};
+        use maint_core::{ProbeProjection, RuleEvaluatorPort};
+        let host_env = crate::clean_catalog::build_host_path_env(policy);
+        let evaluator = HostRuleEvaluator::default();
+        let live_procs: std::collections::HashSet<String> = snapshot_process_names()
+            .into_iter()
+            .map(|p| p.name_lower)
+            .collect();
+        for ar in &policy.registered_autogc_paths {
+            if !ar.enabled || ar.id.trim().is_empty() {
+                continue;
+            }
+            let z_enum = ScanZone::from_id(&ar.zone_id).unwrap_or(ScanZone::CachesBlindspot);
+            if !want_zone(z_enum) {
+                continue;
+            }
+            let trig = ar.trigger_watermark.trim().to_ascii_uppercase();
+            let wm_ok = match trig.as_str() {
+                "RED" => watermark == "RED",
+                "YELLOW" => matches!(watermark.as_str(), "YELLOW" | "RED"),
+                _ => true,
+            };
+            let locked = ar
+                .lock_procs
+                .iter()
+                .any(|lp| live_procs.contains(&lp.to_ascii_lowercase()));
+            if let Ok(eval) =
+                evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &host_env, &|p| {
+                    policy.is_protected_path(p)
+                })
+            {
+                let min_b = ar.min_reclaim_mb.saturating_mul(1_048_576);
+                if eval.matched_physical_bytes >= min_b && eval.hit_count > 0 {
+                    let id = alloc_id();
+                    if !eval.victim_paths.is_empty() {
+                        sidecar.insert(id.clone(), eval.victim_paths.clone());
+                    }
+                    let cand = ar.project(
+                        &eval,
+                        &AutoGcCandProjCtx {
+                            allocated_id: id,
+                            watermark_ok: wm_ok,
+                            locked,
+                        },
+                    );
+                    candidates.push(cand);
+                }
+            }
+        }
+    }
+
     let ai_split_idx = candidates.len();
     if want_zone(ScanZone::AiAgents) {
         let wb_logs = home.join(r".workbuddy\logs");

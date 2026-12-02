@@ -22,14 +22,20 @@ pub fn read_utf8_no_bom(path: &Path) -> Result<String> {
     Ok(strip_utf8_bom(&raw).to_owned())
 }
 
+/// Compute raw 32-byte SHA-256 digest of an in-memory byte slice.
+#[must_use]
+pub fn sha256_bytes_raw(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// Compute lowercase hex SHA-256 digest of an in-memory byte slice.
 #[must_use]
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(sha256_bytes_raw(bytes))
 }
 
-/// Stream-hash a file using the shared `ByteBufferPool`, returning `(lowercase_hex_sha256, byte_len)`.
-pub fn sha256_hex_file(path: &Path) -> Result<(String, u64)> {
+/// Stream-hash a file using the shared `ByteBufferPool`, returning `(raw_32B_sha256, byte_len)`.
+pub fn sha256_file_raw(path: &Path) -> Result<([u8; 32], u64)> {
     let f = File::open(path).map_err(|source| MaintError::IoPath {
         path: path.to_path_buf(),
         source,
@@ -49,7 +55,13 @@ pub fn sha256_hex_file(path: &Path) -> Result<(String, u64)> {
         hasher.update(&buf[..n]);
         total = total.saturating_add(n as u64);
     }
-    Ok((hex::encode(hasher.finalize()), total))
+    Ok((hasher.finalize().into(), total))
+}
+
+/// Stream-hash a file using the shared `ByteBufferPool`, returning `(lowercase_hex_sha256, byte_len)`.
+pub fn sha256_hex_file(path: &Path) -> Result<(String, u64)> {
+    let (raw, total) = sha256_file_raw(path)?;
+    Ok((hex::encode(raw), total))
 }
 
 /// Locate the workspace repository root (`Cargo.toml` + `crates/`) near `cwd` or an ancestor of `hint`.

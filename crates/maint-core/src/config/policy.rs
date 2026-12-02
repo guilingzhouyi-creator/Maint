@@ -1,13 +1,17 @@
+use crate::config::prefix_trie::PathPrefixTrie;
 use crate::config::{
     expand_env_vars, normalize_win_path, or_pos_f64, or_pos_u32, or_pos_u64, or_pos_usize,
     DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 use crate::error::{MaintError, Result};
-use crate::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
+use crate::rules::{
+    validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 pub const DEFAULT_WATERMARK_YELLOW_GB: f64 = 35.0;
 pub const DEFAULT_WATERMARK_RED_GB: f64 = 20.0;
@@ -1410,9 +1414,13 @@ pub struct Policy {
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub registered_zones: Vec<RecognitionZoneSpec>,
     pub registered_rules: Vec<RegisteredRuleSpec>,
+    pub registered_autogc_paths: Vec<AutoGcPathRuleSpec>,
     pub mcp: McpProfileCfg,
     #[serde(rename = "wsl_clean")]
     pub wsl_clean: WslCleanCfg,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub protected_trie_cache: Arc<RwLock<Option<Arc<PathPrefixTrie>>>>,
 }
 
 fn validate_non_neg(name: &str, v: f64) -> Result<()> {
@@ -1512,9 +1520,13 @@ impl Policy {
                 "inference_governance.endpoint must start with http:// or https:// (got {ep})"
             )));
         }
-        validate_zones_and_rules(&self.registered_zones, &self.registered_rules, None, |p| {
-            self.is_protected_path(p)
-        })?;
+        validate_zones_rules_and_autogc(
+            &self.registered_zones,
+            &self.registered_rules,
+            &self.registered_autogc_paths,
+            None,
+            |p| self.is_protected_path(p),
+        )?;
         Ok(())
     }
 
@@ -1639,58 +1651,45 @@ impl Policy {
         p.is_file().then_some(p)
     }
 
+    fn resolve_protected_trie(&self) -> Arc<PathPrefixTrie> {
+        if let Ok(guard) = self.protected_trie_cache.read() {
+            if let Some(ref existing) = *guard {
+                if existing.matches_current(&self.protected_prefixes) {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let compiled = Arc::new(PathPrefixTrie::compile(&self.protected_prefixes));
+        if let Ok(mut guard) = self.protected_trie_cache.write() {
+            *guard = Some(Arc::clone(&compiled));
+        }
+        compiled
+    }
+
     /// Check whether `candidate` falls inside any `protected_prefixes` directory or matches one verbatim.
     #[must_use]
     pub fn is_protected_path(&self, candidate: &Path) -> bool {
-        let norm_target = normalize_win_path(candidate);
-        if norm_target.is_empty() {
+        if normalize_win_path(candidate).is_empty() {
             return true;
         }
-        let target_lower = norm_target.to_ascii_lowercase();
-        for raw_pref in &self.protected_prefixes {
-            let expanded = expand_env_vars(raw_pref);
-            let norm_pref = normalize_win_path(Path::new(&expanded)).to_ascii_lowercase();
-            if norm_pref.is_empty() {
-                continue;
-            }
-            if target_lower == norm_pref {
-                return true;
-            }
-            let with_sep = if norm_pref.ends_with('\\') {
-                norm_pref
-            } else {
-                format!("{norm_pref}\\")
-            };
-            if target_lower.starts_with(&with_sep) {
-                return true;
-            }
+        if self.protected_prefixes.is_empty() {
+            return false;
         }
-        false
+        self.resolve_protected_trie()
+            .contains_or_is_descendant(candidate)
     }
 
     /// Check whether `candidate` is a parent directory containing any `protected_prefixes` descendant.
     #[must_use]
     pub fn is_ancestor_of_protected(&self, candidate: &Path) -> bool {
-        let norm_target = normalize_win_path(candidate).to_ascii_lowercase();
-        if norm_target.is_empty() {
+        if normalize_win_path(candidate).is_empty() {
             return true;
         }
-        let target_prefix = if norm_target.ends_with('\\') {
-            norm_target.clone()
-        } else {
-            format!("{norm_target}\\")
-        };
-        for raw_pref in &self.protected_prefixes {
-            let expanded = expand_env_vars(raw_pref);
-            let norm_pref = normalize_win_path(Path::new(&expanded)).to_ascii_lowercase();
-            if norm_pref.is_empty() {
-                continue;
-            }
-            if norm_pref == norm_target || norm_pref.starts_with(&target_prefix) {
-                return true;
-            }
+        if self.protected_prefixes.is_empty() {
+            return false;
         }
-        false
+        self.resolve_protected_trie()
+            .is_ancestor_or_equal(candidate)
     }
 
     pub fn ensure_unprotected(&self, candidate: &Path) -> Result<()> {

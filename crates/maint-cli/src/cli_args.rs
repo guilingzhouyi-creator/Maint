@@ -403,6 +403,11 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         kind: ManualCmd,
     },
+    /// Inspect, probe, discover, or register custom recognition zones, audit rules, and AutoGC paths
+    Zones {
+        #[command(subcommand)]
+        action: ZonesCmd,
+    },
     #[cfg(feature = "testing")]
     SelfTest,
 }
@@ -487,6 +492,36 @@ pub(crate) enum DaemonCmd {
     Status,
     /// Trigger zero-downtime hot-reload of Policy & PortsConfig across resident High/Medium daemons
     Reload,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ZonesCmd {
+    /// List effective recognition zones, audit rules, and user-registered AutoGC paths
+    List,
+    /// Preview a probe evaluation against any path without modifying disk state (T0 read-only)
+    Probe {
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value = "audit")]
+        mode: String,
+        #[arg(long, default_value_t = 0)]
+        min_age_days: u32,
+    },
+    /// Discover unmanaged dormant tool/cache directories eligible for AutoGC registration (T0 read-only)
+    DiscoverAutogc {
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Register an AutoGcPathRuleSpec from JSON into policy.local.json (requires --approve)
+    RegisterAutogc {
+        #[arg(long)]
+        json_file: PathBuf,
+    },
+    /// Remove a user-registered AutoGcPathRuleSpec by id from policy.local.json (requires --approve)
+    UnregisterAutogc {
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -81,6 +81,9 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             DaemonCmd::Status => cmd_daemon_status(main_dir, &out_dir, g_fmt, g_agent),
             DaemonCmd::Reload => cmd_daemon_reload(main_dir, &out_dir, g_fmt, g_agent),
         },
+        Cmd::Zones { action } => {
+            crate::agent_ops::cmd_zones(action, main_dir, g_dry, g_approve, g_fmt, g_agent)
+        }
         Cmd::McpServe { profile } => run_mcp_serve(
             main_dir,
             &out_dir,

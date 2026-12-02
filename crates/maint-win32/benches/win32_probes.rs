@@ -3,6 +3,7 @@
 mod common;
 
 use common::BenchRunner;
+use maint_win32::filesystem_ntfs::{get_dir_stats_fast, get_dir_stats_kernel, KernelDirScanOpts};
 use maint_win32::memory_pdh::{
     query_os_memory_quick, query_power_and_idle_status, snapshot_processes, PdhSampler,
 };
@@ -33,6 +34,34 @@ fn main() {
                 .collect()
                 .map(|s| (s.avail_bytes, s.gpu_dedicated_bytes))
                 .unwrap_or((0.0, 0))
+        });
+    }
+
+    if let Ok(td) = tempfile::tempdir() {
+        let base_file = td.path().join("seed.bin");
+        let _ = std::fs::write(&base_file, vec![0x42u8; 4096]);
+        for i in 0..200usize {
+            let p = td.path().join(format!("item_{i:03}.bin"));
+            if i % 5 == 0 {
+                let _ = std::fs::hard_link(&base_file, &p);
+            } else {
+                let _ = std::fs::write(&p, vec![0x11u8; 2048]);
+            }
+        }
+        runner.run("findfirst_dir_stats_200_files", 3, 20, || {
+            get_dir_stats_fast(td.path(), true).physical_bytes
+        });
+        runner.run("kernel_dir_stats_200_files_dedup", 3, 20, || {
+            get_dir_stats_kernel(
+                td.path(),
+                KernelDirScanOpts {
+                    compute_physical: true,
+                    probe_wof_physical: false,
+                    dedup_hardlinks: true,
+                    max_tracked_file_ids: 1024,
+                },
+            )
+            .physical_bytes
         });
     }
 }

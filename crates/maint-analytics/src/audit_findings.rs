@@ -2,16 +2,17 @@ use crate::clean_catalog::{
     build_host_path_env, collect_blindspot_skip_names, effective_recognition_zones,
     effective_registered_rules,
 };
+use crate::probe_engine::{evaluate_registered_rule_host, AuditFindingProjCtx};
 use crate::scan_zones::ScanZone;
 use crate::shared::is_proc_macro_temp_dir;
 use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy, DEFAULT_A6_MIN_REPORT_MB};
-use maint_core::pal::StdFileSystemPort;
 use maint_core::rules::{
-    eval_keep_newest_subdirs, eval_versioned_subdirs, resolve_origin_path, RegisteredRuleSpec,
-    RuleMatcherSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
+    RegisteredRuleSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
+use maint_core::ProbeProjection;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_parallel, is_file_locked, query_recycle_bin_bytes,
+    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, is_file_locked,
+    KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::{round_n, WinProcessInfo};
 use rayon::prelude::*;
@@ -215,11 +216,16 @@ fn scan_blind_spot_dirs(
     known_skip: &HashSet<&str>,
 ) -> Vec<AuditFinding> {
     let min_bytes: u64 = 250 * 1024 * 1024;
-    let installed_lower: Vec<String> = maint_win32::list_installed_display_names()
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| s.len() >= 3)
-        .collect();
+    let installed_cell: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let get_installed = || {
+        installed_cell.get_or_init(|| {
+            maint_win32::list_installed_display_names()
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| s.len() >= 3)
+                .collect()
+        })
+    };
     let mut targets: Vec<(String, String, PathBuf, bool)> = Vec::new();
     for (base, prefix, is_appdata_scope) in [
         (home.to_path_buf(), "用户根目录: ", false),
@@ -245,15 +251,21 @@ fn scan_blind_spot_dirs(
             }
         }
     }
+    let kopts = KernelDirScanOpts {
+        compute_physical: true,
+        probe_wof_physical: false,
+        dedup_hardlinks: true,
+        max_tracked_file_ids: 200_000,
+    };
     let mut list: Vec<AuditFinding> = targets
         .into_par_iter()
         .filter_map(|(title, low, p, is_appdata_scope)| {
-            let b = get_dir_stats_fast(&p, false).logical_bytes;
+            let b = get_dir_stats_kernel(&p, kopts).physical_bytes;
             if b < min_bytes {
                 return None;
             }
             let orphan =
-                is_appdata_scope && is_orphan_app_candidate(policy, &p, &low, &installed_lower);
+                is_appdata_scope && is_orphan_app_candidate(policy, &p, &low, get_installed());
             let note = if orphan {
                 "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
             } else {
@@ -341,8 +353,17 @@ fn collect_dev_drive_cargo_zone(
         let b2_items: Vec<AuditFinding> = buckets
             .into_par_iter()
             .filter_map(|bkt| {
-                // DevDrive (ReFS) cargo-build buckets never carry NTFS LZX compression; traverse children in parallel.
-                let b = dir_finding_bytes_parallel(&bkt, false);
+                // DevDrive (ReFS) cargo-build buckets never carry NTFS LZX compression; deduplicate hardlinked FileIds.
+                let b = get_dir_stats_kernel(
+                    &bkt,
+                    KernelDirScanOpts {
+                        compute_physical: true,
+                        probe_wof_physical: false,
+                        dedup_hardlinks: true,
+                        max_tracked_file_ids: 250_000,
+                    },
+                )
+                .physical_bytes;
                 if b < 512 * 1024 * 1024 {
                     return None;
                 }
@@ -406,148 +427,14 @@ fn collect_dev_drive_cargo_zone(
     }
 }
 
-fn measure_registered_rule(
+fn evaluate_registered_rule_precise(
     rule: &RegisteredRuleSpec,
-    p_opt: Option<&PathBuf>,
-    sys_drv: &str,
+    env: &maint_core::HostPathEnv,
+    policy: &Policy,
     full_scan: bool,
-) -> Option<u64> {
-    let std_fs = StdFileSystemPort;
-    let phys = rule.use_phys && full_scan;
-    match &rule.matcher {
-        RuleMatcherSpec::RecycleBinQuery => {
-            let root = format!("{sys_drv}\\");
-            let (bytes, _) = query_recycle_bin_bytes(Some(&root))?;
-            Some(bytes)
-        }
-        RuleMatcherSpec::VersionedSubdirs {
-            regex,
-            min_count,
-            numeric_tail,
-            clean_obsolete,
-            ..
-        } => {
-            let dir = p_opt?;
-            if !dir.is_dir() {
-                return None;
-            }
-            let Ok(rx) = maint_core::global_regex_pool().get_or_compile(regex) else {
-                return None;
-            };
-            let stale = eval_versioned_subdirs(&std_fs, dir, &rx, *min_count, *numeric_tail);
-            let mut total_b: u64 = stale
-                .iter()
-                .map(|e| dir_finding_bytes(&dir.join(&e.name), phys))
-                .sum();
-            if *clean_obsolete && dir.join(".obsolete").is_file() {
-                total_b = total_b.saturating_add(4096);
-            }
-            Some(total_b)
-        }
-        RuleMatcherSpec::KeepNewestSubdirs { keep } => {
-            let dir = p_opt?;
-            if !dir.is_dir() {
-                return None;
-            }
-            let old = eval_keep_newest_subdirs(&std_fs, dir, *keep);
-            let total_b: u64 = old
-                .iter()
-                .map(|e| dir_finding_bytes(&dir.join(&e.name), phys))
-                .sum();
-            Some(total_b)
-        }
-        RuleMatcherSpec::SqliteTablePrune { table, .. } => {
-            let dbp = p_opt?;
-            if !dbp.is_file() {
-                return None;
-            }
-            let con = rusqlite::Connection::open_with_flags(
-                dbp,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()?;
-            let _ = con.busy_timeout(std::time::Duration::from_millis(400));
-            let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
-            let cnt: i64 = con.query_row(&sql, [], |r| r.get(0)).unwrap_or(0);
-            if cnt <= 0 {
-                return Some(0);
-            }
-            Some(dbp.metadata().map(|m| m.len()).unwrap_or(0))
-        }
-        RuleMatcherSpec::SqliteHealth {
-            table,
-            count_sql,
-            min_size_mb,
-            ..
-        } => {
-            let dbp = p_opt?;
-            if !dbp.is_file() {
-                return None;
-            }
-            let sz = dbp.metadata().map(|m| m.len()).unwrap_or(0);
-            if (sz as f64 / 1_048_576.0) < *min_size_mb {
-                return Some(0);
-            }
-            if let Some(sql_txt) = count_sql.as_ref().filter(|s| !s.trim().is_empty()) {
-                let con = rusqlite::Connection::open_with_flags(
-                    dbp,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .ok()?;
-                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
-                let cnt: i64 = con.query_row(sql_txt, [], |r| r.get(0)).unwrap_or(0);
-                if cnt <= 0 {
-                    return Some(0);
-                }
-            } else if let Some(tbl) = table.as_ref().filter(|s| !s.trim().is_empty()) {
-                let con = rusqlite::Connection::open_with_flags(
-                    dbp,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .ok()?;
-                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
-                let cnt: i64 = con
-                    .query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| r.get(0))
-                    .unwrap_or(0);
-                if cnt <= 0 {
-                    return Some(0);
-                }
-            }
-            Some(sz)
-        }
-        RuleMatcherSpec::ZombieEmptyDirs { min_age_hours } => {
-            let dir = p_opt?;
-            if !dir.is_dir() {
-                return None;
-            }
-            let cnt = maint_core::eval_zombie_empty_dirs(
-                &std_fs,
-                &maint_core::SystemClockPort,
-                dir,
-                *min_age_hours,
-                None,
-            )
-            .len() as u64;
-            Some(cnt * 4096)
-        }
-        _ => {
-            let p = p_opt?;
-            if !p.exists() {
-                return None;
-            }
-            let b = if p.is_file() {
-                p.metadata().map(|m| m.len()).unwrap_or(0)
-            } else if phys {
-                dir_finding_bytes_parallel(p, true)
-            } else {
-                dir_finding_bytes_parallel(p, false)
-            };
-            Some(b)
-        }
-    }
+) -> Option<maint_core::ProbeEvaluation> {
+    let ev = evaluate_registered_rule_host(rule, env, policy, full_scan).ok()?;
+    ev.exists.then_some(ev)
 }
 
 /// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` plus dynamic registered zones.
@@ -617,8 +504,8 @@ pub fn scan_audit_findings_dynamic(
     let probed: Vec<(String, AuditFinding)> = rules
         .par_iter()
         .filter_map(|r| {
-            let p_opt = r.origin.as_ref().and_then(|o| resolve_origin_path(o, &env));
-            let b = measure_registered_rule(r, p_opt.as_ref(), &sys_drv, full_scan)?;
+            let ev = evaluate_registered_rule_precise(r, &env, policy, full_scan)?;
+            let b = ev.matched_physical_bytes;
             if b < r.min_report_bytes {
                 return None;
             }
@@ -630,29 +517,25 @@ pub fn scan_audit_findings_dynamic(
                     }
                 }
             }
-            let disp_path =
-                p_opt.unwrap_or_else(|| PathBuf::from(format!("{sys_drv}\\$Recycle.Bin")));
             let locked = r
                 .lock_procs
                 .iter()
                 .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
             let cleanable_eff = r.cleanable
                 && b > 0
+                && !ev.is_protected
                 && r.trigger_gb
                     .is_none_or(|tg| (b as f64 / 1_073_741_824.0) >= tg);
             Some((
                 r.zone_id.clone(),
-                make_finding(FindingInput {
-                    id: &r.id,
-                    name: &r.name,
-                    path: &disp_path,
-                    bytes: b,
-                    approval: &r.approval,
-                    elevate: r.elevate,
-                    cleanable: cleanable_eff,
-                    running_lock: locked,
-                    note: &r.note,
-                }),
+                r.project(
+                    &ev,
+                    &AuditFindingProjCtx {
+                        cleanable_eff,
+                        running_lock: locked,
+                        fallback_recycle_root: format!("{sys_drv}\\$Recycle.Bin"),
+                    },
+                ),
             ))
         })
         .collect();

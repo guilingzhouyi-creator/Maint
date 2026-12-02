@@ -3,15 +3,17 @@ use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, FILETIME, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, GetLastError, ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
+    CreateFileW, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx,
     GetLogicalDriveStringsW, GetVolumeInformationW, MoveFileExW, FILE_ATTRIBUTE_COMPRESSED,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
-    MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, WIN32_FIND_DATAW,
+    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING,
+    WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_EXTERNAL_BACKING, WOF_EXTERNAL_INFO};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -80,6 +82,28 @@ pub struct DirStats {
     pub physical_bytes: u64,
     pub max_write_ft: u64,
     pub file_count: u64,
+    pub hardlink_dedup_skipped: usize,
+    pub hardlink_saved_bytes: u64,
+}
+
+/// Fine-grained options for kernel-level directory statistics & hardlink deduplication.
+#[derive(Debug, Clone, Copy)]
+pub struct KernelDirScanOpts {
+    pub compute_physical: bool,
+    pub probe_wof_physical: bool,
+    pub dedup_hardlinks: bool,
+    pub max_tracked_file_ids: usize,
+}
+
+impl Default for KernelDirScanOpts {
+    fn default() -> Self {
+        Self {
+            compute_physical: false,
+            probe_wof_physical: false,
+            dedup_hardlinks: true,
+            max_tracked_file_ids: 250_000,
+        }
+    }
 }
 
 /// Public summary of physical/logical size, compression status, and UNIX mtime for a single file.
@@ -130,6 +154,198 @@ pub fn stat_file_physical(path: &Path) -> PhysicalFileStat {
 pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
     let is_refs = compute_physical && is_refs_volume_path(root);
     get_dir_stats_fast_with_fs(root, compute_physical, is_refs)
+}
+
+/// Kernel directory scanner using `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` with optional hardlink `FileId` deduplication and automatic fallback to `FindFirstFileExW`.
+#[must_use]
+pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
+    use std::collections::HashSet;
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+    let is_refs = (opts.compute_physical || opts.probe_wof_physical) && is_refs_volume_path(root);
+    let mut stats = DirStats::default();
+
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return stats;
+    };
+    if meta.file_type().is_symlink() {
+        return stats;
+    }
+    if meta.is_file() {
+        stats.logical_bytes = meta.len();
+        stats.physical_bytes = if opts.compute_physical {
+            let attrs = meta.file_attributes();
+            let need_wof = (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0
+                || (opts.probe_wof_physical && !is_refs && stats.logical_bytes >= 8192);
+            if need_wof {
+                get_physical_file_size(root).unwrap_or(meta.len())
+            } else {
+                meta.len()
+            }
+        } else {
+            meta.len()
+        };
+        stats.file_count = 1;
+        return stats;
+    }
+    if !meta.is_dir() {
+        return stats;
+    }
+
+    let mut seen_file_ids: HashSet<u64> = if opts.dedup_hardlinks {
+        HashSet::with_capacity(256)
+    } else {
+        HashSet::new()
+    };
+    let mut raw_buf = vec![0u64; 8192]; // 64 KiB, strictly 8-byte aligned for `FILE_ID_BOTH_DIR_INFO`
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        let dir_wide = to_extended_wide(&cur);
+        // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle is closed cleanly below.
+        let handle = unsafe {
+            CreateFileW(
+                dir_wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let sub = get_dir_stats_fast_with_fs(&cur, opts.compute_physical, is_refs);
+            stats.logical_bytes = stats.logical_bytes.saturating_add(sub.logical_bytes);
+            stats.physical_bytes = stats.physical_bytes.saturating_add(sub.physical_bytes);
+            stats.max_write_ft = stats.max_write_ft.max(sub.max_write_ft);
+            stats.file_count = stats.file_count.saturating_add(sub.file_count);
+            continue;
+        }
+
+        let buf_bytes_len = raw_buf.len() * size_of::<u64>();
+        let mut info_class = FileIdBothDirectoryRestartInfo;
+        let mut failed_unsupported = false;
+
+        loop {
+            // SAFETY: `handle` is open directory handle and `raw_buf` is 8-byte aligned 64 KiB buffer.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    info_class,
+                    raw_buf.as_mut_ptr().cast(),
+                    buf_bytes_len as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: immediate GetLastError read for Win32 directory query.
+                let err = unsafe { GetLastError() };
+                if err != ERROR_NO_MORE_FILES && info_class == FileIdBothDirectoryRestartInfo {
+                    failed_unsupported = true;
+                }
+                break;
+            }
+            info_class = FileIdBothDirectoryInfo;
+
+            let byte_view =
+                // SAFETY: `raw_buf` is initialized `[u64; 8192]` of length `buf_bytes_len`.
+                unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), buf_bytes_len) };
+            let mut offset = 0usize;
+            loop {
+                if offset + size_of::<FILE_ID_BOTH_DIR_INFO>() > buf_bytes_len {
+                    break;
+                }
+                // SAFETY: offset is aligned within `byte_view` and bounds-checked above.
+                let entry = unsafe {
+                    &*(byte_view
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<FILE_ID_BOTH_DIR_INFO>())
+                };
+                let name_bytes = entry.FileNameLength as usize;
+                let name_start = offset + offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                let u16_count = name_bytes / 2;
+                if name_start + name_bytes <= buf_bytes_len && u16_count > 0 {
+                    // SAFETY: bounded inside `byte_view` aligned on u16 (FileName offset is even).
+                    let u16_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            byte_view.as_ptr().add(name_start).cast::<u16>(),
+                            u16_count,
+                        )
+                    };
+                    let is_dot = (u16_count == 1 && u16_slice[0] == 0x2e)
+                        || (u16_count == 2 && u16_slice[0] == 0x2e && u16_slice[1] == 0x2e);
+                    if !is_dot && (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                        let nm = String::from_utf16_lossy(u16_slice);
+                        if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            stack.push(cur.join(nm));
+                        } else {
+                            let sz = u64::try_from(entry.EndOfFile).unwrap_or(0);
+                            let alloc = u64::try_from(entry.AllocationSize).unwrap_or(sz);
+                            let write_ft = u64::try_from(entry.LastWriteTime).unwrap_or(0);
+                            if write_ft > stats.max_write_ft {
+                                stats.max_write_ft = write_ft;
+                            }
+                            let fid = u64::try_from(entry.FileId).unwrap_or(0);
+                            let is_dup_hardlink = opts.dedup_hardlinks
+                                && fid != 0
+                                && fid != u64::MAX
+                                && seen_file_ids.len() < opts.max_tracked_file_ids
+                                && !seen_file_ids.insert(fid);
+                            stats.file_count = stats.file_count.saturating_add(1);
+                            if is_dup_hardlink {
+                                stats.hardlink_dedup_skipped += 1;
+                                stats.hardlink_saved_bytes =
+                                    stats.hardlink_saved_bytes.saturating_add(sz);
+                            } else {
+                                stats.logical_bytes = stats.logical_bytes.saturating_add(sz);
+                                if opts.compute_physical {
+                                    let phys = if (entry.FileAttributes
+                                        & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
+                                        != 0
+                                    {
+                                        alloc.min(sz)
+                                    } else if opts.probe_wof_physical && !is_refs && sz >= 8192 {
+                                        get_physical_file_size(&cur.join(nm)).unwrap_or(sz)
+                                    } else {
+                                        sz
+                                    };
+                                    stats.physical_bytes =
+                                        stats.physical_bytes.saturating_add(phys);
+                                }
+                            }
+                        }
+                    }
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                let next = offset.saturating_add(entry.NextEntryOffset as usize);
+                if next <= offset || next >= buf_bytes_len {
+                    break;
+                }
+                offset = next;
+            }
+        }
+        // SAFETY: valid directory handle opened via CreateFileW.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if failed_unsupported {
+            let sub = get_dir_stats_fast_with_fs(&cur, opts.compute_physical, is_refs);
+            stats.logical_bytes = stats.logical_bytes.saturating_add(sub.logical_bytes);
+            stats.physical_bytes = stats.physical_bytes.saturating_add(sub.physical_bytes);
+            stats.max_write_ft = stats.max_write_ft.max(sub.max_write_ft);
+            stats.file_count = stats.file_count.saturating_add(sub.file_count);
+        }
+    }
+
+    if !opts.compute_physical {
+        stats.physical_bytes = stats.logical_bytes;
+    }
+    stats
 }
 
 /// Query whether the drive hosting `path` formats as Windows ReFS (Copy-on-Write Block Cloning capable).
@@ -806,5 +1022,45 @@ mod tests {
                 assert_eq!(e.raw_os_error(), Some(5));
             }
         }
+    }
+
+    #[test]
+    fn kernel_dir_stats_deduplicates_hardlinked_file_ids() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let orig = td.path().join("orig.bin");
+        let link = td.path().join("link.bin");
+        let payload = vec![0x5Au8; 65_536];
+        if std::fs::write(&orig, &payload).is_err() {
+            return;
+        }
+        if std::fs::hard_link(&orig, &link).is_err() {
+            return;
+        }
+        let no_dedup = get_dir_stats_kernel(
+            td.path(),
+            KernelDirScanOpts {
+                compute_physical: true,
+                probe_wof_physical: false,
+                dedup_hardlinks: false,
+                max_tracked_file_ids: 1024,
+            },
+        );
+        let dedup = get_dir_stats_kernel(
+            td.path(),
+            KernelDirScanOpts {
+                compute_physical: true,
+                probe_wof_physical: false,
+                dedup_hardlinks: true,
+                max_tracked_file_ids: 1024,
+            },
+        );
+        assert_eq!(no_dedup.file_count, 2);
+        assert_eq!(dedup.file_count, 2);
+        assert_eq!(no_dedup.logical_bytes, 131_072);
+        assert_eq!(dedup.logical_bytes, 65_536);
+        assert_eq!(dedup.hardlink_dedup_skipped, 1);
+        assert_eq!(dedup.hardlink_saved_bytes, 65_536);
     }
 }

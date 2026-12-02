@@ -1021,6 +1021,20 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                         }
                     }
                 }
+                RuleMatcherSpec::AgedLogsAndBackups { .. } => {
+                    if let Ok(ev) = maint_core::evaluate_rule_matcher_pure(
+                        &StdFileSystemPort,
+                        &SystemClockPort,
+                        Some(origin),
+                        &rule.matcher,
+                        &env,
+                        &|p| policy.is_protected_path(p),
+                    ) {
+                        for vp in ev.victim_paths {
+                            ctx.remove_safe(&rule.id, Path::new(&vp), false);
+                        }
+                    }
+                }
                 _ => {}
             }
         }

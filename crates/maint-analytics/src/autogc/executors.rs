@@ -321,36 +321,41 @@ pub(super) fn execute_candidates_and_lzx(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let before_b = get_dir_stats_fast(bkt, true).physical_bytes;
-                let sweep_exes = find_path_executables(&["cargo-sweep"]);
-                if let Some(sweep_exe) = sweep_exes.get("cargo-sweep").and_then(|v| v.first()) {
-                    let arg_owned = cargo_sweep_args(cap_mb, days, force_sweep);
-                    let arg_refs: Vec<&str> = arg_owned.iter().map(String::as_str).collect();
-                    let _ = run_command_in_bounded(
-                        Path::new(sweep_exe),
-                        &arg_refs,
-                        (!mf_dir.is_empty()).then_some(Path::new(mf_dir)),
-                        &[("CARGO_TARGET_DIR", bkt)],
-                        StdDuration::from_secs(90),
-                    );
+                if !force_sweep && cap_mb > 0 && before_b <= cap_mb * 1_048_576 {
+                    cand.reason = "增量会话裁枝后已低于桶上限，跳过 cargo-sweep".to_owned();
+                    0.0
                 } else {
-                    // Fallback: prune incremental shards > N days cleanly
-                    let incr = bkt.join("debug").join("incremental");
-                    if incr.is_dir() && policy.ensure_unprotected(&incr).is_ok() {
-                        let cut = Utc::now() - Duration::days(days as i64);
-                        if let Ok(rd) = fs::read_dir(&incr) {
-                            for ent in rd.flatten() {
-                                let p = ent.path();
-                                if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
-                                    if DateTime::<Utc>::from(mt) < cut {
-                                        let _ = remove_tree_safe(policy, &p, false);
+                    let sweep_exes = find_path_executables(&["cargo-sweep"]);
+                    if let Some(sweep_exe) = sweep_exes.get("cargo-sweep").and_then(|v| v.first()) {
+                        let arg_owned = cargo_sweep_args(cap_mb, days, force_sweep);
+                        let arg_refs: Vec<&str> = arg_owned.iter().map(String::as_str).collect();
+                        let _ = run_command_in_bounded(
+                            Path::new(sweep_exe),
+                            &arg_refs,
+                            (!mf_dir.is_empty()).then_some(Path::new(mf_dir)),
+                            &[("CARGO_TARGET_DIR", bkt)],
+                            StdDuration::from_secs(90),
+                        );
+                    } else {
+                        // Fallback: prune incremental shards > N days cleanly
+                        let incr = bkt.join("debug").join("incremental");
+                        if incr.is_dir() && policy.ensure_unprotected(&incr).is_ok() {
+                            let cut = Utc::now() - Duration::days(days as i64);
+                            if let Ok(rd) = fs::read_dir(&incr) {
+                                for ent in rd.flatten() {
+                                    let p = ent.path();
+                                    if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
+                                        if DateTime::<Utc>::from(mt) < cut {
+                                            let _ = remove_tree_safe(policy, &p, false);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    let after_b = get_dir_stats_fast(bkt, true).physical_bytes;
+                    round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
                 }
-                let after_b = get_dir_stats_fast(bkt, true).physical_bytes;
-                round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
             }
             "RemoveDir" => {
                 let dir = Path::new(&cand.path);
@@ -389,6 +394,15 @@ pub(super) fn execute_candidates_and_lzx(
                     });
                 }
                 bytes_to_mb1(freed_b.load(Ordering::Relaxed))
+            }
+            "CompactNtfsPaths" => {
+                let target_list: Vec<String> = sidecar
+                    .get(&cand.id)
+                    .cloned()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| vec![cand.path.clone()]);
+                let stats = compact_paths_lzx_detailed(policy, home, &target_list, log_file);
+                bytes_to_mb1(stats.bytes_before.saturating_sub(stats.bytes_after))
             }
             "SqliteVacuum" => {
                 match crate::sqlite_maint::inspect_and_vacuum_sqlite(

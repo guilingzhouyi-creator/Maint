@@ -8,6 +8,7 @@ pub mod manual;
 pub mod math;
 pub mod pal;
 pub mod pool;
+pub mod probe_ir;
 pub mod redaction;
 pub mod release_report;
 pub mod rules;
@@ -28,7 +29,7 @@ pub use changelog::{
 pub use config::{
     catalog, expand_env_vars, normalize_win_path, DeployPipelineCfg, DnsDohConfig, DnsHealthState,
     DocsContractCfg, ElevationRegistry, GovernanceMatrix, HotReloadCfg, LocaleTriplet,
-    LoggingPolicy, Policy, PortsConfig, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
+    LoggingPolicy, PathPrefixTrie, Policy, PortsConfig, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
     TasksCatalogCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
@@ -50,8 +51,13 @@ pub use pal::{
     UnprivilegedPort,
 };
 pub use pool::{
-    global_io_buffer_pool, global_policy_pool, global_regex_pool, ByteBufferPool,
-    ConfigSnapshotPool, PolicySnapshot, PoolStats, PooledByteBuf, RegexPool,
+    global_io_buffer_pool, global_path_vec_pool, global_policy_pool, global_regex_pool,
+    ByteBufferPool, ConfigSnapshotPool, ObjectPool, PathVecPool, PolicySnapshot, PoolStats,
+    PooledByteBuf, PooledGuard, RegexPool,
+};
+pub use probe_ir::{
+    evaluate_rule_matcher_pure, project_target, MatchedLeaf, ProbeEvaluation, ProbeProjection,
+    RuleEvaluatorPort,
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
@@ -65,16 +71,17 @@ pub use release_report::{
 };
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
-    eval_versioned_subdirs, eval_zombie_empty_dirs, is_valid_registry_id, merge_rule_specs,
-    merge_zone_specs, resolve_origin_path, validate_zones_and_rules, HostPathEnv, PathOriginSpec,
-    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
+    eval_versioned_subdirs, eval_zombie_empty_dirs, is_valid_registry_id, merge_autogc_path_rules,
+    merge_rule_specs, merge_zone_specs, resolve_origin_path, validate_matcher_spec,
+    validate_zones_and_rules, validate_zones_rules_and_autogc, AutoGcPathRuleSpec, HostPathEnv,
+    PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::RollingStore;
 pub use sync::{
     find_repo_root_near, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
-    sha256_hex_bytes, sha256_hex_file, strip_utf8_bom, sweep_stale_sync_artifacts,
-    sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
+    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, strip_utf8_bom,
+    sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
 };
 pub use version::{
     compute_next_version, read_workspace_version, stamp_changelog_release,

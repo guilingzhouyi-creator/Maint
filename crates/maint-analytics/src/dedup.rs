@@ -1,6 +1,6 @@
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::{sha256_hex_bytes, sha256_hex_file};
+use maint_core::{sha256_bytes_raw, sha256_file_raw};
 use maint_win32::filesystem_ntfs::{is_file_locked, is_refs_volume_path};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::metadata_is_reparse_or_symlink;
@@ -71,7 +71,7 @@ pub struct DedupReport {
 
 const EDGE_WINDOW: usize = 4096;
 
-fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<String> {
+fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
     let mut f = File::open(path)?;
     let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
     buf[..8].copy_from_slice(&len.to_le_bytes());
@@ -84,7 +84,7 @@ fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<String> {
         let n_tail = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
         pos += n_tail;
     }
-    Ok(sha256_hex_bytes(&buf[..pos]))
+    Ok(sha256_bytes_raw(&buf[..pos]))
 }
 
 fn is_excluded_dedup_dir(name: &str) -> bool {
@@ -110,7 +110,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 }
                 if e.file_type().is_dir() {
                     let nm = e.file_name().to_string_lossy();
-                    if is_excluded_dedup_dir(&nm) {
+                    if is_excluded_dedup_dir(&nm) || policy.is_protected_path(e.path()) {
                         return false;
                     }
                 }
@@ -152,8 +152,8 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         s.len()
     };
 
-    // Stage 2: Parallel 4 KiB head + tail partial hash
-    let partial_hits: Vec<(u64, String, PathBuf)> = size_candidates
+    // Stage 2: Parallel 4 KiB head + tail partial hash (binary 32B digest keys)
+    let partial_hits: Vec<(u64, [u8; 32], PathBuf)> = size_candidates
         .into_par_iter()
         .filter_map(|(sz, p)| {
             let ph = partial_hash_file(&p, sz).ok()?;
@@ -161,7 +161,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         })
         .collect();
 
-    let mut by_partial: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
+    let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (sz, ph, p) in partial_hits {
         by_partial.entry((sz, ph)).or_default().push(p);
     }
@@ -178,16 +178,16 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         s.len()
     };
 
-    // Stage 3: Parallel full-file SHA-256 verification
-    let full_hits: Vec<(u64, String, PathBuf)> = partial_candidates
+    // Stage 3: Parallel full-file SHA-256 verification (binary 32B digest keys via shared ByteBufferPool)
+    let full_hits: Vec<(u64, [u8; 32], PathBuf)> = partial_candidates
         .into_par_iter()
         .filter_map(|(sz, p)| {
-            let (digest, _) = sha256_hex_file(&p).ok()?;
+            let (digest, _) = sha256_file_raw(&p).ok()?;
             Some((sz, digest, p))
         })
         .collect();
 
-    let mut by_full: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
+    let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (sz, digest, p) in full_hits {
         by_full.entry((sz, digest)).or_default().push(p);
     }
@@ -199,7 +199,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let mut cloned_bytes = 0u64;
     let mut skipped_reasons: BTreeMap<String, usize> = BTreeMap::new();
 
-    for ((file_bytes, digest), mut paths) in by_full {
+    for ((file_bytes, digest_raw), mut paths) in by_full {
         if paths.len() < 2 {
             continue;
         }
@@ -239,8 +239,13 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             }
         }
 
+        let mut hex_buf = String::with_capacity(64);
+        for b in digest_raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex_buf, "{b:02x}");
+        }
         groups.push(DedupGroup {
-            sha256: digest,
+            sha256: hex_buf,
             file_bytes,
             reclaimable_bytes: grp_recl,
             paths: paths.iter().map(|p| p.display().to_string()).collect(),

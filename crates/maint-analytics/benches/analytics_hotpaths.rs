@@ -208,4 +208,26 @@ fn main() {
             });
         }
     }
+
+    if let Ok(td) = tempfile::tempdir() {
+        let pol = maint_core::config::Policy::default();
+        for i in 0..120usize {
+            let p = td.path().join(format!("blob_{i:03}.bin"));
+            let tag = (i % 30) as u8;
+            let mut data = vec![tag; 70 * 1024];
+            data[35_000] = (i % 40) as u8;
+            let _ = std::fs::write(&p, data);
+        }
+        let opts = maint_analytics::dedup::DedupOpts {
+            root: td.path().to_path_buf(),
+            min_kb: 64,
+            refs_clone: false,
+            dry_run: true,
+        };
+        runner.run("dedup_120_files_binary_sha", 2, 10, || {
+            maint_analytics::dedup::run_dedup(&pol, &opts)
+                .map(|r| r.duplicate_files)
+                .unwrap_or(0)
+        });
+    }
 }

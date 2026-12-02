@@ -20,10 +20,10 @@ pub use doh::{
     PortsVerifyReport,
 };
 pub use filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
-    is_ntfs_or_wof_compressed, is_refs_volume_path, query_drive_free_gb, query_file_sparse_flag,
-    query_fixed_volumes, remove_tree_safe, schedule_delete_on_reboot, stat_file_physical, DirStats,
-    PhysicalFileStat, VolumeSpaceInfo,
+    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, get_physical_file_size,
+    is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path, query_drive_free_gb,
+    query_file_sparse_flag, query_fixed_volumes, remove_tree_safe, schedule_delete_on_reboot,
+    stat_file_physical, DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo,
 };
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,

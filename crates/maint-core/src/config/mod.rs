@@ -3,6 +3,7 @@ pub mod governance_cfg;
 pub mod logging_cfg;
 pub mod network_cfg;
 pub mod policy;
+pub mod prefix_trie;
 
 use crate::error::Result;
 use serde_json::Value;
@@ -38,6 +39,7 @@ pub use policy::{
     DEFAULT_TIER1_MAX_ITEM_GB, DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB, DEFAULT_WATERMARK_RED_GB,
     DEFAULT_WATERMARK_RED_PCT, DEFAULT_WATERMARK_YELLOW_GB, DEFAULT_WATERMARK_YELLOW_PCT,
 };
+pub use prefix_trie::PathPrefixTrie;
 
 #[inline]
 #[must_use]

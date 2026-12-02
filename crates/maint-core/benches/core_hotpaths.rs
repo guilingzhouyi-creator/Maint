@@ -98,4 +98,42 @@ fn main() {
                 .unwrap_or(0)
         });
     }
+
+    let prefixes: Vec<String> = (0..32)
+        .map(|i| format!(r"C:\ProtectedRoot\SubFolder_{i}\Data"))
+        .chain([
+            r"R:\CODE".to_owned(),
+            r"C:\Maintenance".to_owned(),
+            r"%LOCALAPPDATA%\Packages".to_owned(),
+        ])
+        .collect();
+    let pol = maint_core::config::Policy {
+        protected_prefixes: prefixes,
+        ..Default::default()
+    };
+    let probe_paths: Vec<std::path::PathBuf> = (0..1000)
+        .map(|i| {
+            if i % 4 == 0 {
+                std::path::PathBuf::from(format!(r"R:\CODE\proj_{i}\src\lib.rs"))
+            } else {
+                std::path::PathBuf::from(format!(r"R:\cargo-build\{i:02}\artifact\debug\a.obj"))
+            }
+        })
+        .collect();
+    runner.run("prefix_trie_1k_probes", 5, 30, || {
+        let mut hits = 0usize;
+        for p in &probe_paths {
+            if pol.is_protected_path(p) {
+                hits += 1;
+            }
+        }
+        hits
+    });
+
+    let path_pool = maint_core::global_path_vec_pool();
+    runner.run_batched("object_pool_path_vec_acquire_drop", 10, 50, 100, || {
+        let mut g = path_pool.acquire();
+        g.push(std::path::PathBuf::from(r"R:\cargo-build\47"));
+        g.len()
+    });
 }

@@ -1,11 +1,13 @@
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, is_file_locked};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_fast, get_dir_stats_kernel, is_file_locked, KernelDirScanOpts,
+};
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -92,10 +94,16 @@ pub(super) fn scan_r_drive_breakdown_skip(
     let pairs: Vec<(String, f64)> = dirs
         .into_par_iter()
         .filter_map(|(name, p)| {
-            let gb = round_n(
-                get_dir_stats_fast(&p, true).physical_bytes as f64 / 1_073_741_824.0,
-                3,
+            let st = get_dir_stats_kernel(
+                &p,
+                KernelDirScanOpts {
+                    compute_physical: true,
+                    probe_wof_physical: false,
+                    dedup_hardlinks: true,
+                    max_tracked_file_ids: 250_000,
+                },
             );
+            let gb = round_n(st.physical_bytes as f64 / 1_073_741_824.0, 3);
             (gb >= 0.01).then_some((name, gb))
         })
         .collect();
@@ -149,6 +157,16 @@ pub struct DiscoveredProject {
     pub root_dir: PathBuf,
     pub artifact_dirs: Vec<PathBuf>,
     pub manifest_age_days: f64,
+    pub is_workspace: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LiveCargoProject {
+    pub pkg_name: String,
+    pub root_dir: PathBuf,
+    pub norm_root_lower: String,
+    pub is_workspace: bool,
+    pub member_crates: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -351,12 +369,20 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             .map(|d| parent.join(d))
             .filter(|p| p.is_dir())
             .collect();
+        let is_ws = if spec.ecosystem == "rust" {
+            fs::read_to_string(&mf_path)
+                .map(|s| s.contains("[workspace]"))
+                .unwrap_or(false)
+        } else {
+            false
+        };
         projects.push(DiscoveredProject {
             ecosystem: spec.ecosystem,
             pkg_name,
             root_dir: parent.to_path_buf(),
             artifact_dirs,
             manifest_age_days: file_age_days(&mf_path),
+            is_workspace: is_ws,
         });
     }
     projects
@@ -406,15 +432,46 @@ pub(super) fn scan_dormant_project_artifacts(
     hits
 }
 
-pub(super) fn discover_live_cargo_roots(policy: &Policy, home: &Path) -> Vec<(String, PathBuf)> {
-    discover_dev_projects_kondo(policy, home)
+pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<LiveCargoProject> {
+    let rust_projs: Vec<DiscoveredProject> = discover_dev_projects_kondo(policy, home)
         .into_iter()
         .filter(|p| p.ecosystem == "rust")
-        .map(|p| (p.pkg_name, p.root_dir))
-        .collect()
+        .collect();
+    let mut out: Vec<LiveCargoProject> = rust_projs
+        .iter()
+        .map(|p| {
+            let norm = maint_core::config::normalize_win_path(&p.root_dir).to_ascii_lowercase();
+            let mut members = HashSet::new();
+            members.insert(p.pkg_name.clone());
+            members.insert(p.pkg_name.replace('-', "_"));
+            LiveCargoProject {
+                pkg_name: p.pkg_name.clone(),
+                root_dir: p.root_dir.clone(),
+                norm_root_lower: norm,
+                is_workspace: p.is_workspace,
+                member_crates: members,
+            }
+        })
+        .collect();
+    // Attach child member crate names to enclosing `[workspace]` roots so shared `build-dir`s resolve to workspace names cleanly.
+    let child_pairs: Vec<(String, String)> = out
+        .iter()
+        .filter(|p| !p.is_workspace)
+        .map(|p| (p.norm_root_lower.clone(), p.pkg_name.clone()))
+        .collect();
+    for ws in out.iter_mut().filter(|p| p.is_workspace) {
+        let pfx = format!("{}\\", ws.norm_root_lower.trim_end_matches('\\'));
+        for (child_norm, child_pkg) in &child_pairs {
+            if child_norm.starts_with(&pfx) {
+                ws.member_crates.insert(child_pkg.clone());
+                ws.member_crates.insert(child_pkg.replace('-', "_"));
+            }
+        }
+    }
+    out
 }
 
-fn collect_crates_from_profile_dir(profile_dir: &Path, names: &mut Vec<String>) {
+fn collect_crates_from_profile_dir(profile_dir: &Path, seen: &mut HashSet<String>) {
     let fp = profile_dir.join(".fingerprint");
     if let Ok(rd) = fs::read_dir(&fp) {
         for ent in rd.flatten() {
@@ -423,8 +480,8 @@ fn collect_crates_from_profile_dir(profile_dir: &Path, names: &mut Vec<String>) 
             }
             let nm = ent.file_name().to_string_lossy().into_owned();
             if let Some((stem, _)) = nm.rsplit_once('-') {
-                if !stem.is_empty() && !names.contains(&stem.to_owned()) {
-                    names.push(stem.to_owned());
+                if !stem.is_empty() {
+                    seen.insert(stem.to_owned());
                 }
             }
         }
@@ -435,8 +492,8 @@ fn collect_crates_from_profile_dir(profile_dir: &Path, names: &mut Vec<String>) 
             let nm = ent.file_name().to_string_lossy().into_owned();
             if (nm.ends_with(".pdb") || nm.ends_with(".exe")) && !nm.starts_with("lib") {
                 if let Some((stem, _)) = nm.rsplit_once('-') {
-                    if !stem.is_empty() && !names.contains(&stem.to_owned()) {
-                        names.push(stem.to_owned());
+                    if !stem.is_empty() {
+                        seen.insert(stem.to_owned());
                     }
                 }
             }
@@ -445,9 +502,9 @@ fn collect_crates_from_profile_dir(profile_dir: &Path, names: &mut Vec<String>) 
 }
 
 pub(crate) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut seen = HashSet::new();
     for profile in ["debug", "release"] {
-        collect_crates_from_profile_dir(&bucket.join(profile), &mut names);
+        collect_crates_from_profile_dir(&bucket.join(profile), &mut seen);
     }
     // Also inspect cross-compiled `<target-triple>/{debug,release}` layouts (e.g. Android/Linux targets).
     if let Ok(rd) = fs::read_dir(bucket) {
@@ -461,31 +518,97 @@ pub(crate) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
                 continue;
             }
             for profile in ["debug", "release"] {
-                collect_crates_from_profile_dir(&p.join(profile), &mut names);
+                collect_crates_from_profile_dir(&p.join(profile), &mut seen);
             }
         }
     }
+    let mut names: Vec<String> = seen.into_iter().collect();
+    names.sort();
     names
 }
 
-pub(super) fn match_bucket_manifest<'a>(
+fn match_root_from_dep_files(
     bucket: &Path,
-    live_roots: &'a [(String, PathBuf)],
-) -> Option<&'a (String, PathBuf)> {
-    // 1. Check `.cargo_vcs_info` / `debug/.fingerprint` crate names against live `[package] name`
-    let crates = bucket_top_level_crates(bucket);
-    for (pkg, mf_dir) in live_roots {
-        let norm_pkg = pkg.replace('-', "_");
-        if crates.iter().any(|c| c == pkg || c == &norm_pkg) {
-            return Some(
-                live_roots
-                    .iter()
-                    .find(|x| &x.1 == mf_dir)
-                    .unwrap_or(&live_roots[0]),
-            );
+    projects: &[LiveCargoProject],
+) -> Option<(String, PathBuf)> {
+    let mut checked = 0usize;
+    let mut buf = [0u8; 2048];
+    for profile in ["debug", "release"] {
+        let deps_dir = bucket.join(profile).join("deps");
+        let Ok(rd) = fs::read_dir(&deps_dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if checked >= 6 {
+                break;
+            }
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("d") {
+                continue;
+            }
+            checked += 1;
+            let Ok(mut f) = fs::File::open(&p) else {
+                continue;
+            };
+            let Ok(n) = f.read(&mut buf) else {
+                continue;
+            };
+            let header = String::from_utf8_lossy(&buf[..n])
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            // Pick the workspace root if present, otherwise deepest matching project root.
+            let mut best_ws: Option<(usize, &LiveCargoProject)> = None;
+            let mut best_leaf: Option<(usize, &LiveCargoProject)> = None;
+            for proj in projects {
+                let needle = format!("{}\\", proj.norm_root_lower.trim_end_matches('\\'));
+                if header.contains(&needle) {
+                    let score = proj.norm_root_lower.len();
+                    if proj.is_workspace {
+                        if best_ws.is_none_or(|(bs, _)| score < bs) {
+                            best_ws = Some((score, proj));
+                        }
+                    } else if best_leaf.is_none_or(|(bs, _)| score > bs) {
+                        best_leaf = Some((score, proj));
+                    }
+                }
+            }
+            if let Some((_, ws)) = best_ws {
+                return Some((ws.pkg_name.clone(), ws.root_dir.clone()));
+            }
+            if let Some((_, leaf)) = best_leaf {
+                return Some((leaf.pkg_name.clone(), leaf.root_dir.clone()));
+            }
         }
     }
     None
+}
+
+pub(super) fn resolve_bucket_workspace_hint(
+    bucket: &Path,
+    projects: &[LiveCargoProject],
+) -> Option<(String, PathBuf)> {
+    if projects.is_empty() {
+        return None;
+    }
+    if let Some(hit) = match_root_from_dep_files(bucket, projects) {
+        return Some(hit);
+    }
+    let crates_set: HashSet<String> = bucket_top_level_crates(bucket).into_iter().collect();
+    if crates_set.is_empty() {
+        return None;
+    }
+    projects
+        .iter()
+        .filter_map(|proj| {
+            let hits = proj
+                .member_crates
+                .iter()
+                .filter(|c| crates_set.contains(c.as_str()))
+                .count();
+            (hits > 0).then_some((hits, proj.is_workspace, proj))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, _, p)| (p.pkg_name.clone(), p.root_dir.clone()))
 }
 
 pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateTime<Utc>) {
@@ -751,16 +874,16 @@ pub(super) fn prune_gradle_old_versions(dir: &Path, keep_n: usize) -> (u64, Vec<
     (bytes, victims)
 }
 
-pub(super) struct DormantToolEntry {
-    pub(super) label: String,
-    pub(super) path: PathBuf,
-    pub(super) logical_bytes: u64,
-    pub(super) age_days: f64,
-    pub(super) dt: DateTime<Utc>,
-    pub(super) scope: &'static str,
+pub(crate) struct DormantToolEntry {
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+    pub(crate) logical_bytes: u64,
+    pub(crate) age_days: f64,
+    pub(crate) dt: DateTime<Utc>,
+    pub(crate) scope: &'static str,
 }
 
-pub(super) fn scan_dormant_tools(
+pub(crate) fn scan_dormant_tools(
     home: &Path,
     localapp: &str,
     appdata: &str,

@@ -1,0 +1,598 @@
+//! Host probe engine implementing `RuleEvaluatorPort`, generic projections, and AutoGC path candidate discovery.
+
+use crate::audit_findings::AuditFinding;
+use crate::autogc::rules::{build_candidate, CandidateSpec};
+use crate::autogc::runner::AutoGcCandidate;
+use crate::autogc::scanners::scan_dormant_tools;
+use crate::clean_catalog::build_host_path_env;
+use maint_core::config::Policy;
+use maint_core::error::{MaintError, Result};
+use maint_core::rules::resolve_origin_path;
+use maint_core::{
+    evaluate_rule_matcher_pure, AutoGcPathRuleSpec, HostPathEnv, MatchedLeaf, PathOriginSpec,
+    ProbeEvaluation, ProbeProjection, RegisteredRuleSpec, RuleEvaluatorPort, RuleMatcherSpec,
+    StdFileSystemPort, SystemClockPort, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE,
+};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_kernel, query_recycle_bin_bytes, KernelDirScanOpts,
+};
+use maint_win32::memory_pdh::round_n;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::Instant;
+
+/// Host-native Win32 evaluator backed by `get_dir_stats_kernel` (with `FileId` hardlink dedup) and `ProbeEvaluation`.
+#[derive(Debug, Clone, Copy)]
+pub struct HostRuleEvaluator {
+    pub sys_drive_len_probe: bool,
+    pub compute_physical: bool,
+    pub probe_wof_physical: bool,
+    pub dedup_hardlinks: bool,
+}
+
+impl Default for HostRuleEvaluator {
+    fn default() -> Self {
+        Self {
+            sys_drive_len_probe: true,
+            compute_physical: true,
+            probe_wof_physical: false,
+            dedup_hardlinks: true,
+        }
+    }
+}
+
+impl HostRuleEvaluator {
+    fn kernel_opts(&self) -> KernelDirScanOpts {
+        KernelDirScanOpts {
+            compute_physical: self.compute_physical,
+            probe_wof_physical: self.probe_wof_physical,
+            dedup_hardlinks: self.dedup_hardlinks,
+            max_tracked_file_ids: 250_000,
+        }
+    }
+
+    fn eval_sqlite_matcher(
+        resolved: &Path,
+        table: Option<&str>,
+        count_sql: Option<&str>,
+        min_size_mb: f64,
+    ) -> ProbeEvaluation {
+        let sw = Instant::now();
+        let mut eval = ProbeEvaluation {
+            resolved_path: Some(resolved.display().to_string()),
+            exists: resolved.is_file(),
+            is_dir: false,
+            ..Default::default()
+        };
+        if !eval.exists {
+            eval.eval_ms = sw.elapsed().as_millis() as u64;
+            return eval;
+        }
+        let sz = resolved.metadata().map(|m| m.len()).unwrap_or(0);
+        eval.total_bytes = sz;
+        if (sz as f64 / 1_048_576.0) < min_size_mb {
+            eval.eval_ms = sw.elapsed().as_millis() as u64;
+            return eval;
+        }
+        let matched = if let Some(sql_txt) = count_sql.filter(|s| !s.trim().is_empty()) {
+            rusqlite::Connection::open_with_flags(
+                resolved,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .and_then(|con| {
+                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
+                con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok()
+            })
+            .unwrap_or(0)
+                > 0
+        } else if let Some(tbl) = table.filter(|s| !s.trim().is_empty()) {
+            rusqlite::Connection::open_with_flags(
+                resolved,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .and_then(|con| {
+                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
+                con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+            })
+            .unwrap_or(0)
+                > 0
+        } else {
+            true
+        };
+        if matched {
+            eval.matched_logical_bytes = sz;
+            eval.matched_physical_bytes = sz;
+            eval.hit_count = 1;
+            let p_str = resolved.display().to_string();
+            eval.sample_targets.push(MatchedLeaf {
+                path: p_str.clone(),
+                is_dir: false,
+                logical_bytes: sz,
+                physical_bytes: sz,
+                age_days: 0.0,
+            });
+            eval.victim_paths.push(p_str);
+        }
+        eval.eval_ms = sw.elapsed().as_millis() as u64;
+        eval
+    }
+}
+
+impl RuleEvaluatorPort for HostRuleEvaluator {
+    fn evaluate_rule(
+        &self,
+        origin: Option<&PathOriginSpec>,
+        matcher: &RuleMatcherSpec,
+        env: &HostPathEnv,
+        is_protected: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProbeEvaluation> {
+        let sw = Instant::now();
+        if matches!(matcher, RuleMatcherSpec::RecycleBinQuery) {
+            let root = format!("{}\\", env.sys_drive);
+            let mut ev = ProbeEvaluation {
+                resolved_path: Some(format!("{}\\$Recycle.Bin", env.sys_drive)),
+                exists: true,
+                is_dir: true,
+                ..Default::default()
+            };
+            if let Some((bytes, count)) = query_recycle_bin_bytes(Some(&root)) {
+                ev.total_bytes = bytes;
+                ev.matched_logical_bytes = bytes;
+                ev.matched_physical_bytes = bytes;
+                ev.hit_count = count as usize;
+            }
+            ev.eval_ms = sw.elapsed().as_millis() as u64;
+            return Ok(ev);
+        }
+
+        let Some(ori) = origin else {
+            return Ok(ProbeEvaluation::default());
+        };
+        let Some(resolved) = resolve_origin_path(ori, env) else {
+            return Ok(ProbeEvaluation::default());
+        };
+        if is_protected(&resolved) {
+            return Ok(ProbeEvaluation {
+                resolved_path: Some(resolved.display().to_string()),
+                exists: resolved.exists(),
+                is_dir: resolved.is_dir(),
+                is_protected: true,
+                skipped_protected: 1,
+                eval_ms: sw.elapsed().as_millis() as u64,
+                ..Default::default()
+            });
+        }
+
+        match matcher {
+            RuleMatcherSpec::SqliteTablePrune { table, .. } => Ok(Self::eval_sqlite_matcher(
+                &resolved,
+                Some(table.as_str()),
+                None,
+                0.0,
+            )),
+            RuleMatcherSpec::SqliteHealth {
+                table,
+                count_sql,
+                min_size_mb,
+                ..
+            } => Ok(Self::eval_sqlite_matcher(
+                &resolved,
+                table.as_deref(),
+                count_sql.as_deref(),
+                *min_size_mb,
+            )),
+            RuleMatcherSpec::DirSize
+            | RuleMatcherSpec::ReadOnlyNotice
+            | RuleMatcherSpec::OrphanRegistryAndPathAudit
+            | RuleMatcherSpec::StaleVscodeWorkspaces => {
+                let mut ev = ProbeEvaluation {
+                    resolved_path: Some(resolved.display().to_string()),
+                    exists: resolved.exists(),
+                    is_dir: resolved.is_dir(),
+                    ..Default::default()
+                };
+                if !ev.exists {
+                    ev.eval_ms = sw.elapsed().as_millis() as u64;
+                    return Ok(ev);
+                }
+                let stats = get_dir_stats_kernel(&resolved, self.kernel_opts());
+                ev.total_bytes = stats.logical_bytes;
+                ev.matched_logical_bytes = stats.logical_bytes;
+                ev.matched_physical_bytes = stats.physical_bytes;
+                ev.hardlink_dedup_saved_bytes = stats.hardlink_saved_bytes;
+                ev.hit_count = usize::from(stats.physical_bytes > 0 || stats.file_count > 0);
+                if ev.hit_count > 0 {
+                    let p_str = resolved.display().to_string();
+                    ev.sample_targets.push(MatchedLeaf {
+                        path: p_str.clone(),
+                        is_dir: ev.is_dir,
+                        logical_bytes: stats.logical_bytes,
+                        physical_bytes: stats.physical_bytes,
+                        age_days: 0.0,
+                    });
+                    ev.victim_paths.push(p_str);
+                }
+                ev.eval_ms = sw.elapsed().as_millis() as u64;
+                Ok(ev)
+            }
+            _ => {
+                let mut ev = evaluate_rule_matcher_pure(
+                    &StdFileSystemPort,
+                    &SystemClockPort,
+                    Some(ori),
+                    matcher,
+                    env,
+                    is_protected,
+                )?;
+                // Upgrade directory leaf physical sizes using Win32 kernel FileId dedup stats when victims are directories.
+                if ev.is_dir
+                    && !ev.victim_paths.is_empty()
+                    && matches!(
+                        matcher,
+                        RuleMatcherSpec::KeepNewestSubdirs { .. }
+                            | RuleMatcherSpec::VersionedSubdirs { .. }
+                            | RuleMatcherSpec::AgedEntries { .. }
+                    )
+                {
+                    let mut phys_sum = 0u64;
+                    let mut log_sum = 0u64;
+                    let mut dedup_saved = 0u64;
+                    let kopts = self.kernel_opts();
+                    for (idx, vp) in ev.victim_paths.iter().enumerate() {
+                        let st = get_dir_stats_kernel(Path::new(vp), kopts);
+                        log_sum = log_sum.saturating_add(st.logical_bytes);
+                        phys_sum = phys_sum.saturating_add(st.physical_bytes);
+                        dedup_saved = dedup_saved.saturating_add(st.hardlink_saved_bytes);
+                        if let Some(sample) = ev.sample_targets.get_mut(idx) {
+                            sample.logical_bytes = st.logical_bytes;
+                            sample.physical_bytes = st.physical_bytes;
+                        }
+                    }
+                    ev.matched_logical_bytes = log_sum;
+                    ev.matched_physical_bytes = phys_sum;
+                    ev.hardlink_dedup_saved_bytes = dedup_saved;
+                }
+                ev.eval_ms = sw.elapsed().as_millis() as u64;
+                Ok(ev)
+            }
+        }
+    }
+}
+
+/// Context for projecting a [`ProbeEvaluation`] + [`RegisteredRuleSpec`] into an [`AuditFinding`].
+pub struct AuditFindingProjCtx {
+    pub cleanable_eff: bool,
+    pub running_lock: bool,
+    pub fallback_recycle_root: String,
+}
+
+impl ProbeProjection<AuditFindingProjCtx> for RegisteredRuleSpec {
+    type Output = AuditFinding;
+
+    fn project(&self, eval: &ProbeEvaluation, ctx: &AuditFindingProjCtx) -> AuditFinding {
+        let bytes = eval.matched_physical_bytes;
+        AuditFinding {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            path: eval
+                .resolved_path
+                .clone()
+                .unwrap_or_else(|| ctx.fallback_recycle_root.clone()),
+            bytes,
+            gb: round_n(bytes as f64 / 1_073_741_824.0, 2),
+            mb: round_n(bytes as f64 / 1_048_576.0, 1),
+            approval: self.approval.clone(),
+            elevate: self.elevate,
+            cleanable: ctx.cleanable_eff,
+            running_lock: ctx.running_lock,
+            note: self.note.clone(),
+        }
+    }
+}
+
+/// Context for projecting a [`ProbeEvaluation`] + [`AutoGcPathRuleSpec`] into an [`AutoGcCandidate`].
+pub struct AutoGcCandProjCtx {
+    pub allocated_id: String,
+    pub watermark_ok: bool,
+    pub locked: bool,
+}
+
+impl ProbeProjection<AutoGcCandProjCtx> for AutoGcPathRuleSpec {
+    type Output = AutoGcCandidate;
+
+    fn project(&self, eval: &ProbeEvaluation, ctx: &AutoGcCandProjCtx) -> AutoGcCandidate {
+        let path_str = eval.resolved_path.as_deref().unwrap_or("");
+        let safe_auto = self.safe_auto
+            && !self.action_kind.eq_ignore_ascii_case("None")
+            && self.action_tier == "T1_USER_AUTO_SAFE"
+            && !eval.is_protected
+            && !ctx.locked
+            && ctx.watermark_ok;
+        let reason = if eval.is_protected {
+            "命中受保护前缀，拒绝执行".to_owned()
+        } else if !ctx.watermark_ok {
+            format!("当前未达触发水位({})，仅统计观测", self.trigger_watermark)
+        } else if self.note.trim().is_empty() {
+            format!(
+                "自定义 AutoGC 路径规则 ({}, 命中 {} 项)",
+                self.id, eval.hit_count
+            )
+        } else {
+            self.note.clone()
+        };
+        let samples: Vec<String> = eval.sample_targets.iter().map(|s| s.path.clone()).collect();
+        let meta =
+            if self.action_kind == "RemovePathsSidecar" || self.action_kind == "CompactNtfsPaths" {
+                json!({
+                    "customRuleId": self.id,
+                    "pathCount": eval.victim_paths.len(),
+                    "samplePaths": samples,
+                    "sidecarRef": format!("autogc-paths.json#{}", ctx.allocated_id),
+                })
+            } else {
+                json!({
+                    "customRuleId": self.id,
+                    "targetDir": path_str,
+                    "samplePaths": samples,
+                })
+            };
+        let c = build_candidate(CandidateSpec {
+            id: ctx.allocated_id.clone(),
+            category: &self.category,
+            title: if self.title.trim().is_empty() {
+                format!("自定义路径: {}", self.id)
+            } else {
+                self.title.clone()
+            },
+            path: Path::new(path_str),
+            total_bytes_for_display: eval.total_bytes.max(eval.matched_physical_bytes),
+            reclaimable_bytes: eval.matched_physical_bytes,
+            safe_auto,
+            locked: ctx.locked,
+            reason,
+            action_kind: match self.action_kind.as_str() {
+                "RemoveDir" => "RemoveDir",
+                "RemovePathsSidecar" => "RemovePathsSidecar",
+                "CompactNtfsPaths" => "CompactNtfsPaths",
+                _ => "None",
+            },
+            action_meta: meta,
+        });
+        c
+    }
+}
+
+/// Read-only preview returned by MCP `probe_candidate`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbePreview {
+    pub ok: bool,
+    pub mode: String,
+    pub evaluation: ProbeEvaluation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_finding_preview: Option<AuditFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autogc_candidate_preview: Option<AutoGcCandidate>,
+}
+
+/// Discovered AutoGC path suggestion emitted by MCP `discover_autogc_paths` & CLI `maint zones discover-autogc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredAutoGcSuggestion {
+    pub label: String,
+    pub scope: String,
+    pub path: String,
+    pub bytes: u64,
+    pub mb: f64,
+    pub age_days: f64,
+    pub suggested_rule: AutoGcPathRuleSpec,
+}
+
+/// Evaluate a declarative [`RegisteredRuleSpec`] with full `HostRuleEvaluator` accuracy.
+pub fn evaluate_registered_rule_host(
+    rule: &RegisteredRuleSpec,
+    env: &HostPathEnv,
+    policy: &Policy,
+    full_scan: bool,
+) -> Result<ProbeEvaluation> {
+    let eval = HostRuleEvaluator {
+        sys_drive_len_probe: true,
+        compute_physical: true,
+        probe_wof_physical: rule.use_phys && full_scan,
+        dedup_hardlinks: true,
+    };
+    eval.evaluate_rule(rule.origin.as_ref(), &rule.matcher, env, &|p| {
+        policy.is_protected_path(p)
+    })
+}
+
+/// Evaluate an arbitrary MCP dry-run probe for either an audit rule or an AutoGC custom path rule.
+pub fn preview_mcp_probe(
+    policy: &Policy,
+    mode: &str,
+    rule_opt: Option<&RegisteredRuleSpec>,
+    autogc_opt: Option<&AutoGcPathRuleSpec>,
+    ad_hoc_path: Option<&str>,
+    ad_hoc_matcher: Option<&RuleMatcherSpec>,
+) -> Result<McpProbePreview> {
+    let env = build_host_path_env(policy);
+    let evaluator = HostRuleEvaluator::default();
+    let norm_mode = mode.trim().to_ascii_lowercase();
+
+    if let Some(ar) = autogc_opt {
+        let eval = evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &env, &|p| {
+            policy.is_protected_path(p)
+        })?;
+        let cand = ar.project(
+            &eval,
+            &AutoGcCandProjCtx {
+                allocated_id: format!("PREVIEW-{}", ar.id),
+                watermark_ok: true,
+                locked: false,
+            },
+        );
+        return Ok(McpProbePreview {
+            ok: true,
+            mode: "autogc".to_owned(),
+            evaluation: eval,
+            audit_finding_preview: None,
+            autogc_candidate_preview: Some(cand),
+        });
+    }
+
+    if let Some(r) = rule_opt {
+        let eval = evaluator.evaluate_rule(r.origin.as_ref(), &r.matcher, &env, &|p| {
+            policy.is_protected_path(p)
+        })?;
+        let finding = r.project(
+            &eval,
+            &AuditFindingProjCtx {
+                cleanable_eff: r.cleanable && eval.matched_physical_bytes > 0 && !eval.is_protected,
+                running_lock: false,
+                fallback_recycle_root: format!("{}\\$Recycle.Bin", env.sys_drive),
+            },
+        );
+        return Ok(McpProbePreview {
+            ok: true,
+            mode: "audit".to_owned(),
+            evaluation: eval,
+            audit_finding_preview: Some(finding),
+            autogc_candidate_preview: None,
+        });
+    }
+
+    let raw_p = ad_hoc_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            MaintError::InvalidConfig(
+                "probe_candidate requires `rule`, `autogcRule`, or `path`".to_owned(),
+            )
+        })?;
+    let ori = PathOriginSpec::Absolute {
+        path: raw_p.to_owned(),
+    };
+    let matcher = ad_hoc_matcher.cloned().unwrap_or(RuleMatcherSpec::DirSize);
+    let eval =
+        evaluator.evaluate_rule(Some(&ori), &matcher, &env, &|p| policy.is_protected_path(p))?;
+    Ok(McpProbePreview {
+        ok: true,
+        mode: if norm_mode == "autogc" {
+            "autogc".to_owned()
+        } else {
+            "audit".to_owned()
+        },
+        evaluation: eval,
+        audit_finding_preview: None,
+        autogc_candidate_preview: None,
+    })
+}
+
+fn sanitize_id_slug(raw: &str) -> String {
+    let mut out = String::from("AG-CUSTOM-");
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else if matches!(ch, '-' | '_') {
+            out.push(ch);
+        }
+        if out.len() >= 28 {
+            break;
+        }
+    }
+    if out == "AG-CUSTOM-" {
+        out.push_str("DIR");
+    }
+    out
+}
+
+/// Discover unmanaged dormant tool/cache directories suitable for user registration into `policy.registered_autogc_paths`.
+#[must_use]
+pub fn discover_autogc_candidate_paths(
+    policy: &Policy,
+    limit: usize,
+) -> Vec<DiscoveredAutoGcSuggestion> {
+    let env = build_host_path_env(policy);
+    let mut registered_paths: BTreeSet<String> = BTreeSet::new();
+    for ar in &policy.registered_autogc_paths {
+        if let Some(p) = resolve_origin_path(&ar.origin, &env) {
+            registered_paths.insert(p.to_string_lossy().to_ascii_lowercase());
+        }
+    }
+    let localapp = env.local_app.to_string_lossy().into_owned();
+    let appdata = env.app_data.to_string_lossy().into_owned();
+    let dormant = scan_dormant_tools(
+        &env.home,
+        &localapp,
+        &appdata,
+        env.dev_root.as_deref(),
+        &policy.autogc,
+    );
+    let mut out = Vec::new();
+    for d in dormant {
+        if policy.is_protected_path(&d.path) {
+            continue;
+        }
+        let low = d.path.to_string_lossy().to_ascii_lowercase();
+        if registered_paths.contains(&low) {
+            continue;
+        }
+        let leaf = d
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cache");
+        let origin = PathOriginSpec::Absolute {
+            path: d.path.display().to_string(),
+        };
+        let suggested_rule = AutoGcPathRuleSpec {
+            id: sanitize_id_slug(leaf),
+            zone_id: if d.scope == "DevDrive" {
+                ZONE_DEV_DRIVE.to_owned()
+            } else {
+                ZONE_CACHES_BLINDSPOT.to_owned()
+            },
+            category: "CustomAutoGc".to_owned(),
+            title: format!("自动探测建议: {}", d.label),
+            origin,
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            action_tier: "T2_CONFIRM".to_owned(),
+            action_kind: "RemovePathsSidecar".to_owned(),
+            safe_auto: false,
+            min_reclaim_mb: 32,
+            trigger_watermark: "YELLOW".to_owned(),
+            lock_procs: Vec::new(),
+            note: format!(
+                "由 discover_autogc_paths 自动发现（已闲置 {} 天），默认需确认后按旧条目清理",
+                d.age_days
+            ),
+            enabled: true,
+        };
+        out.push(DiscoveredAutoGcSuggestion {
+            label: d.label,
+            scope: d.scope.to_owned(),
+            path: d.path.display().to_string(),
+            bytes: d.logical_bytes,
+            mb: round_n(d.logical_bytes as f64 / 1_048_576.0, 1),
+            age_days: d.age_days,
+            suggested_rule,
+        });
+        if out.len() >= limit.clamp(1, 50) {
+            break;
+        }
+    }
+    out
+}

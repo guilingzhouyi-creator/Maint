@@ -1,11 +1,11 @@
 use super::rules::{build_candidate, CandidateSpec};
 use super::runner::{AutoGcCandidate, AutoGcOpts};
 use super::scanners::{
-    bucket_top_level_crates, collect_redundant_incremental_sessions, discover_live_cargo_roots,
-    is_bucket_locked, latest_write_age_days, match_bucket_manifest,
+    bucket_top_level_crates, collect_redundant_incremental_sessions, discover_live_cargo_projects,
+    is_bucket_locked, latest_write_age_days, resolve_bucket_workspace_hint,
 };
 use maint_core::config::{AutoGcCfg, Policy};
-use maint_win32::filesystem_ntfs::get_dir_stats_fast;
+use maint_win32::filesystem_ntfs::{get_dir_stats_kernel, KernelDirScanOpts};
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
 use serde_json::json;
@@ -49,7 +49,7 @@ pub(super) fn scan_cargo_buckets_into(
     let r_breakdown = &mut *out.r_breakdown;
     let candidates = &mut *out.candidates;
     let sidecar = &mut *out.sidecar;
-    let live_roots = discover_live_cargo_roots(policy, home);
+    let live_projects = discover_live_cargo_projects(policy, home);
     let Some(cargo_build_root) = dev_root_opt
         .map(|d| d.join("cargo-build"))
         .filter(|p| p.is_dir())
@@ -84,7 +84,15 @@ pub(super) fn scan_cargo_buckets_into(
     let scanned_buckets: Vec<_> = buckets
         .into_par_iter()
         .map(|bkt| {
-            let b_stats = get_dir_stats_fast(&bkt, true);
+            let b_stats = get_dir_stats_kernel(
+                &bkt,
+                KernelDirScanOpts {
+                    compute_physical: true,
+                    probe_wof_physical: false,
+                    dedup_hardlinks: true,
+                    max_tracked_file_ids: 250_000,
+                },
+            );
             if b_stats.physical_bytes < min_report_bytes {
                 return (b_stats.physical_bytes, None);
             }
@@ -93,7 +101,7 @@ pub(super) fn scan_cargo_buckets_into(
                 .strip_prefix(&cargo_build_root)
                 .map(|r| r.display().to_string())
                 .unwrap_or_else(|_| bkt.display().to_string());
-            let matched = match_bucket_manifest(&bkt, &live_roots).cloned();
+            let matched = resolve_bucket_workspace_hint(&bkt, &live_projects);
             let (age_days, _) = latest_write_age_days(&bkt, 2);
             let is_orphan = matched.is_none() && age_days >= 3.0;
             let inc_res = if !is_orphan {
@@ -140,8 +148,23 @@ pub(super) fn scan_cargo_buckets_into(
         let tot_mb = round_n(b_stats.physical_bytes as f64 / 1_048_576.0, 1);
 
         if let Some((pkg, mf_dir)) = matched_owned.as_ref() {
+            let inc_recl_b = inc_res.0;
+            // Emit IncrementalPrune first and deduct from CargoSweep excess to prevent overlap double-counting.
+            push_incremental_prune_candidate(
+                IncrementalPruneInput {
+                    bkt: &bkt,
+                    label: &format!("{pkg} [{dev_tag}]"),
+                    total_bytes: b_stats.physical_bytes,
+                    locked,
+                    inc_res,
+                },
+                candidates,
+                sidecar,
+                alloc_id,
+            );
             let cap_bytes = cap_mb * 1_048_576;
-            let excess_bytes = b_stats.physical_bytes.saturating_sub(cap_bytes);
+            let post_inc_bytes = b_stats.physical_bytes.saturating_sub(inc_recl_b);
+            let excess_bytes = post_inc_bytes.saturating_sub(cap_bytes);
             if excess_bytes > 0 || opts.force_cargo_sweep {
                 let id = alloc_id();
                 candidates.push(AutoGcCandidate {
@@ -162,7 +185,7 @@ pub(super) fn scan_cargo_buckets_into(
                         "{}; 源码={}",
                         if excess_bytes > 0 {
                             format!(
-                                "超上限({}GB)可裁 {:.2}GB",
+                                "扣除增量后超上限({}GB)可裁 {:.2}GB",
                                 cap_mb / 1024,
                                 excess_bytes as f64 / 1_073_741_824.0
                             )
@@ -182,18 +205,6 @@ pub(super) fn scan_cargo_buckets_into(
                     executed: false,
                 });
             }
-            push_incremental_prune_candidate(
-                IncrementalPruneInput {
-                    bkt: &bkt,
-                    label: &format!("{pkg} [{dev_tag}]"),
-                    total_bytes: b_stats.physical_bytes,
-                    locked,
-                    inc_res,
-                },
-                candidates,
-                sidecar,
-                alloc_id,
-            );
         } else {
             let is_orphan = age_days >= 3.0;
             let recl_b = if is_orphan { b_stats.physical_bytes } else { 0 };
@@ -306,4 +317,70 @@ fn push_incremental_prune_candidate(
             "sidecarRef": format!("autogc-paths.json#{id}"),
         }),
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autogc::scanners::LiveCargoProject;
+    use std::collections::HashSet;
+
+    #[test]
+    fn resolve_bucket_prefers_enclosing_workspace_via_dep_info_and_majority_vote() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let ws_root = td.path().join("pc-maintenance-rs");
+        let sub_root = ws_root.join("crates").join("maint-analytics");
+        let bucket = td.path().join("cargo-build").join("47").join("deadbeef");
+        let deps = bucket.join("debug").join("deps");
+        let fp = bucket.join("debug").join(".fingerprint");
+        if fs::create_dir_all(&ws_root).is_err()
+            || fs::create_dir_all(&sub_root).is_err()
+            || fs::create_dir_all(&deps).is_err()
+            || fs::create_dir_all(fp.join("maint_analytics-123")).is_err()
+            || fs::create_dir_all(fp.join("maint_core-456")).is_err()
+        {
+            return;
+        }
+        let dep_line = format!(
+            "{}: {} {}",
+            deps.join("maint.d").display(),
+            sub_root.join("src").join("lib.rs").display(),
+            ws_root.join("Cargo.toml").display()
+        );
+        if fs::write(deps.join("maint.d"), dep_line).is_err() {
+            return;
+        }
+        let projs = vec![
+            LiveCargoProject {
+                pkg_name: "maint-analytics".to_owned(),
+                root_dir: sub_root.clone(),
+                norm_root_lower: maint_core::config::normalize_win_path(&sub_root)
+                    .to_ascii_lowercase(),
+                is_workspace: false,
+                member_crates: HashSet::from([
+                    "maint-analytics".to_owned(),
+                    "maint_analytics".to_owned(),
+                ]),
+            },
+            LiveCargoProject {
+                pkg_name: "pc-maintenance-rs".to_owned(),
+                root_dir: ws_root.clone(),
+                norm_root_lower: maint_core::config::normalize_win_path(&ws_root)
+                    .to_ascii_lowercase(),
+                is_workspace: true,
+                member_crates: HashSet::from([
+                    "maint-analytics".to_owned(),
+                    "maint_analytics".to_owned(),
+                    "maint_core".to_owned(),
+                ]),
+            },
+        ];
+        let matched = resolve_bucket_workspace_hint(&bucket, &projs);
+        assert_eq!(
+            matched.as_ref().map(|(n, _)| n.as_str()),
+            Some("pc-maintenance-rs")
+        );
+    }
 }

@@ -57,9 +57,9 @@ pub const AUTOGC_RULES: &[AutoGcRuleSpec] = &[
     },
 ];
 
-pub(super) struct CandidateSpec<'a> {
+pub(crate) struct CandidateSpec<'a> {
     pub id: String,
-    pub category: &'static str,
+    pub category: &'a str,
     pub title: String,
     pub path: &'a Path,
     pub total_bytes_for_display: u64,
@@ -71,7 +71,7 @@ pub(super) struct CandidateSpec<'a> {
     pub action_meta: Value,
 }
 
-pub(super) fn build_candidate(spec: CandidateSpec<'_>) -> AutoGcCandidate {
+pub(crate) fn build_candidate(spec: CandidateSpec<'_>) -> AutoGcCandidate {
     AutoGcCandidate {
         id: spec.id,
         category: spec.category.to_owned(),

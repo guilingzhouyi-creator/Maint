@@ -155,6 +155,94 @@ pub enum RuleMatcherSpec {
     ReadOnlyNotice,
 }
 
+/// Declarative user/agent-registered AutoGC path rule evaluated alongside built-in DevDrive/toolchain scanners.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AutoGcPathRuleSpec {
+    pub id: String,
+    #[serde(rename = "zoneId")]
+    pub zone_id: String,
+    pub category: String,
+    pub title: String,
+    pub origin: PathOriginSpec,
+    pub matcher: RuleMatcherSpec,
+    #[serde(rename = "actionTier")]
+    pub action_tier: String,
+    #[serde(rename = "actionKind")]
+    pub action_kind: String,
+    #[serde(rename = "safeAuto")]
+    pub safe_auto: bool,
+    #[serde(rename = "minReclaimMb")]
+    pub min_reclaim_mb: u64,
+    #[serde(rename = "triggerWatermark")]
+    pub trigger_watermark: String,
+    #[serde(rename = "lockProcs")]
+    pub lock_procs: Vec<String>,
+    pub note: String,
+    pub enabled: bool,
+}
+
+impl Default for AutoGcPathRuleSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            category: "CustomAutoGc".to_owned(),
+            title: String::new(),
+            origin: PathOriginSpec::LocalAppData { rel: String::new() },
+            matcher: RuleMatcherSpec::DirSize,
+            action_tier: "T2_CONFIRM".to_owned(),
+            action_kind: "None".to_owned(),
+            safe_auto: false,
+            min_reclaim_mb: 32,
+            trigger_watermark: "ANY".to_owned(),
+            lock_procs: Vec::new(),
+            note: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Merge built-in AutoGC path rules with user-registered rules (`custom` overrides matching `id`).
+#[must_use]
+pub fn merge_autogc_path_rules(
+    base: Vec<AutoGcPathRuleSpec>,
+    custom: &[AutoGcPathRuleSpec],
+) -> Vec<AutoGcPathRuleSpec> {
+    let mut out = base;
+    for r in custom {
+        if !r.enabled || r.id.trim().is_empty() {
+            continue;
+        }
+        if let Some(pos) = out.iter().position(|b| b.id.eq_ignore_ascii_case(&r.id)) {
+            out[pos] = r.clone();
+        } else {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+fn is_shallow_system_root(path: &Path) -> bool {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let stripped = s
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if stripped.is_empty() || (stripped.len() == 2 && stripped.as_bytes()[1] == b':') {
+        return true;
+    }
+    matches!(
+        stripped.as_str(),
+        r"c:\windows"
+            | r"c:\program files"
+            | r"c:\program files (x86)"
+            | r"c:\programdata"
+            | r"c:\users"
+    )
+}
+
 /// Unified declarative probe + safe remediation rule specification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -483,9 +571,48 @@ pub fn is_valid_registry_id(raw: &str) -> bool {
 }
 
 /// Validate registered recognition zones and rules for schema, regex safety, and protected-path invariants.
-pub fn validate_zones_and_rules<F>(
+pub fn validate_matcher_spec(matcher: &RuleMatcherSpec, label: &str) -> Result<()> {
+    match matcher {
+        RuleMatcherSpec::AgedEntries { exclude_regex, .. }
+            if !exclude_regex.trim().is_empty() && Regex::new(exclude_regex).is_err() =>
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid excludeRegex in {label}: {exclude_regex}"
+            )));
+        }
+        RuleMatcherSpec::VersionedSubdirs { regex, .. }
+            if !regex.trim().is_empty() && Regex::new(regex).is_err() =>
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid version regex in {label}: {regex}"
+            )));
+        }
+        RuleMatcherSpec::AgedLogsAndBackups {
+            extensions,
+            exclude_path_regex,
+            ..
+        } => {
+            if extensions.is_empty() || extensions.iter().any(|e| e.trim().is_empty()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "AgedLogsAndBackups in {label} requires non-empty extensions"
+                )));
+            }
+            if !exclude_path_regex.trim().is_empty() && Regex::new(exclude_path_regex).is_err() {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid excludePathRegex in {label}: {exclude_path_regex}"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate zones, audit rules, and custom AutoGC path rules against safety and schema invariants.
+pub fn validate_zones_rules_and_autogc<F>(
     zones: &[RecognitionZoneSpec],
     rules: &[RegisteredRuleSpec],
+    autogc_rules: &[AutoGcPathRuleSpec],
     env: Option<&HostPathEnv>,
     is_protected: F,
 ) -> Result<()>
@@ -535,48 +662,11 @@ where
                 r.action_tier, r.id
             )));
         }
-        match &r.matcher {
-            RuleMatcherSpec::AgedEntries { exclude_regex, .. }
-                if !exclude_regex.trim().is_empty() && Regex::new(exclude_regex).is_err() =>
-            {
-                return Err(MaintError::InvalidConfig(format!(
-                    "invalid excludeRegex in rule `{}`: {exclude_regex}",
-                    r.id
-                )));
-            }
-            RuleMatcherSpec::VersionedSubdirs { regex, .. }
-                if !regex.trim().is_empty() && Regex::new(regex).is_err() =>
-            {
-                return Err(MaintError::InvalidConfig(format!(
-                    "invalid version regex in rule `{}`: {regex}",
-                    r.id
-                )));
-            }
-            RuleMatcherSpec::AgedLogsAndBackups {
-                extensions,
-                exclude_path_regex,
-                ..
-            } => {
-                if extensions.is_empty() || extensions.iter().any(|e| e.trim().is_empty()) {
-                    return Err(MaintError::InvalidConfig(format!(
-                        "AgedLogsAndBackups in rule `{}` requires non-empty extensions",
-                        r.id
-                    )));
-                }
-                if !exclude_path_regex.trim().is_empty() && Regex::new(exclude_path_regex).is_err()
-                {
-                    return Err(MaintError::InvalidConfig(format!(
-                        "invalid excludePathRegex in rule `{}`: {exclude_path_regex}",
-                        r.id
-                    )));
-                }
-            }
-            _ => {}
-        }
+        validate_matcher_spec(&r.matcher, &format!("rule `{}`", r.id))?;
         if r.cleanable {
             if let (Some(env_ref), Some(origin)) = (env, r.origin.as_ref()) {
                 if let Some(resolved) = resolve_origin_path(origin, env_ref) {
-                    if is_protected(&resolved) {
+                    if is_shallow_system_root(&resolved) || is_protected(&resolved) {
                         return Err(MaintError::ProtectedPath {
                             path: resolved.display().to_string(),
                         });
@@ -585,7 +675,79 @@ where
             }
         }
     }
+    let mut seen_autogc = HashSet::new();
+    for ar in autogc_rules {
+        if !is_valid_registry_id(&ar.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid registered autogc rule id `{}`",
+                ar.id
+            )));
+        }
+        if !seen_autogc.insert(ar.id.to_ascii_lowercase()) {
+            return Err(MaintError::InvalidConfig(format!(
+                "duplicate registered autogc rule id `{}`",
+                ar.id
+            )));
+        }
+        if !is_valid_registry_id(&ar.zone_id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid zoneId `{}` on autogc rule `{}`",
+                ar.zone_id, ar.id
+            )));
+        }
+        if !matches!(
+            ar.action_tier.as_str(),
+            "T0_REPORT" | "T1_USER_AUTO_SAFE" | "T2_CONFIRM"
+        ) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid actionTier `{}` on autogc rule `{}`",
+                ar.action_tier, ar.id
+            )));
+        }
+        if !matches!(
+            ar.action_kind.as_str(),
+            "RemoveDir" | "RemovePathsSidecar" | "CompactNtfsPaths" | "None"
+        ) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid actionKind `{}` on autogc rule `{}`",
+                ar.action_kind, ar.id
+            )));
+        }
+        if !matches!(
+            ar.trigger_watermark.to_ascii_uppercase().as_str(),
+            "ANY" | "GREEN" | "YELLOW" | "RED"
+        ) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid triggerWatermark `{}` on autogc rule `{}`",
+                ar.trigger_watermark, ar.id
+            )));
+        }
+        validate_matcher_spec(&ar.matcher, &format!("autogc rule `{}`", ar.id))?;
+        if let Some(env_ref) = env {
+            if let Some(resolved) = resolve_origin_path(&ar.origin, env_ref) {
+                if (ar.safe_auto || ar.action_kind != "None")
+                    && (is_shallow_system_root(&resolved) || is_protected(&resolved))
+                {
+                    return Err(MaintError::ProtectedPath {
+                        path: resolved.display().to_string(),
+                    });
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+pub fn validate_zones_and_rules<F>(
+    zones: &[RecognitionZoneSpec],
+    rules: &[RegisteredRuleSpec],
+    env: Option<&HostPathEnv>,
+    is_protected: F,
+) -> Result<()>
+where
+    F: Fn(&Path) -> bool,
+{
+    validate_zones_rules_and_autogc(zones, rules, &[], env, is_protected)
 }
 
 /// Pure offline matcher over [`FileSystemPort`] + [`ClockPort`] returning directories/files older than `min_age_days`.
