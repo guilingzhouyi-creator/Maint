@@ -91,22 +91,23 @@ pub(super) fn scan_r_drive_breakdown_skip(
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let pairs: Vec<(String, f64)> = dirs
-        .into_par_iter()
-        .filter_map(|(name, p)| {
-            let st = get_dir_stats_kernel(
-                &p,
-                KernelDirScanOpts {
-                    compute_physical: true,
-                    probe_wof_physical: false,
-                    dedup_hardlinks: true,
-                    max_tracked_file_ids: 250_000,
-                },
-            );
-            let gb = round_n(st.physical_bytes as f64 / 1_073_741_824.0, 3);
-            (gb >= 0.01).then_some((name, gb))
-        })
-        .collect();
+    let pairs: Vec<(String, f64)> = crate::compute_guard::run_in_default_bounded_pool(|| {
+        dirs.into_par_iter()
+            .filter_map(|(name, p)| {
+                let st = get_dir_stats_kernel(
+                    &p,
+                    KernelDirScanOpts {
+                        compute_physical: true,
+                        probe_wof_physical: false,
+                        dedup_hardlinks: true,
+                        max_tracked_file_ids: 250_000,
+                    },
+                );
+                let gb = round_n(st.physical_bytes as f64 / 1_073_741_824.0, 3);
+                (gb >= 0.01).then_some((name, gb))
+            })
+            .collect()
+    });
     pairs.into_iter().collect()
 }
 
@@ -298,47 +299,50 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         }
     }
 
-    let parallel_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> = level_dirs
-        .into_par_iter()
-        .flat_map(|(sub_root, sub_depth)| {
-            let mut found = Vec::new();
-            let it = WalkDir::new(&sub_root)
-                .max_depth(sub_depth)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let nm = e.file_name().to_str().unwrap_or("");
-                    if e.file_type().is_dir() {
-                        if is_kondo_skip_dir(nm) {
-                            return false;
+    let parallel_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> =
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            level_dirs
+                .into_par_iter()
+                .flat_map(|(sub_root, sub_depth)| {
+                    let mut found = Vec::new();
+                    let it = WalkDir::new(&sub_root)
+                        .max_depth(sub_depth)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(|e| {
+                            if e.depth() == 0 {
+                                return true;
+                            }
+                            let nm = e.file_name().to_str().unwrap_or("");
+                            if e.file_type().is_dir() {
+                                if is_kondo_skip_dir(nm) {
+                                    return false;
+                                }
+                                if e.path().parent().is_some_and(dir_has_leaf_project_marker) {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                    for ent in it.flatten() {
+                        if !ent.file_type().is_file() {
+                            continue;
                         }
-                        if e.path().parent().is_some_and(dir_has_leaf_project_marker) {
-                            return false;
+                        let fname = ent.file_name().to_str().unwrap_or("");
+                        for spec in PROJECT_MARKERS {
+                            if spec
+                                .manifest_names
+                                .iter()
+                                .any(|m| fname.eq_ignore_ascii_case(m))
+                            {
+                                found.push((ent.path().to_path_buf(), spec));
+                            }
                         }
                     }
-                    true
-                });
-            for ent in it.flatten() {
-                if !ent.file_type().is_file() {
-                    continue;
-                }
-                let fname = ent.file_name().to_str().unwrap_or("");
-                for spec in PROJECT_MARKERS {
-                    if spec
-                        .manifest_names
-                        .iter()
-                        .any(|m| fname.eq_ignore_ascii_case(m))
-                    {
-                        found.push((ent.path().to_path_buf(), spec));
-                    }
-                }
-            }
-            found
-        })
-        .collect();
+                    found
+                })
+                .collect()
+        });
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut projects = Vec::new();
@@ -405,29 +409,32 @@ pub(super) fn scan_dormant_project_artifacts(
                 .map(move |ad| (eco, pkg.clone(), ad))
         })
         .collect();
-    let mut hits: Vec<DormantArtifactHit> = candidates
-        .into_par_iter()
-        .filter_map(|(eco, pkg, dir)| {
-            if policy.is_protected_path(&dir) {
-                return None;
-            }
-            let (age_days, _) = latest_write_age_days(&dir, 2);
-            if age_days < min_age_days {
-                return None;
-            }
-            let bytes = get_dir_stats_fast(&dir, false).logical_bytes;
-            if bytes < min_bytes {
-                return None;
-            }
-            Some(DormantArtifactHit {
-                ecosystem: eco,
-                pkg_name: pkg,
-                path: dir,
-                bytes,
-                age_days,
-            })
-        })
-        .collect();
+    let mut hits: Vec<DormantArtifactHit> =
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            candidates
+                .into_par_iter()
+                .filter_map(|(eco, pkg, dir)| {
+                    if policy.is_protected_path(&dir) {
+                        return None;
+                    }
+                    let (age_days, _) = latest_write_age_days(&dir, 2);
+                    if age_days < min_age_days {
+                        return None;
+                    }
+                    let bytes = get_dir_stats_fast(&dir, false).logical_bytes;
+                    if bytes < min_bytes {
+                        return None;
+                    }
+                    Some(DormantArtifactHit {
+                        ecosystem: eco,
+                        pkg_name: pkg,
+                        path: dir,
+                        bytes,
+                        age_days,
+                    })
+                })
+                .collect()
+        });
     hits.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     hits
 }
@@ -722,10 +729,12 @@ pub fn collect_redundant_incremental_sessions(
         }
     }
 
-    let freed: u64 = victims
-        .par_iter()
-        .map(|v| get_dir_stats_fast(v, true).physical_bytes)
-        .sum();
+    let freed: u64 = crate::compute_guard::run_in_default_bounded_pool(|| {
+        victims
+            .par_iter()
+            .map(|v| get_dir_stats_fast(v, true).physical_bytes)
+            .sum()
+    });
     (freed, victims)
 }
 
@@ -798,30 +807,33 @@ pub(super) fn collect_sccache_lru_candidates(
     }
 
     type SccacheShardScan = (u64, Vec<(i64, u64, PathBuf)>);
-    let shard_results: Vec<SccacheShardScan> = subdirs
-        .into_par_iter()
-        .map(|sub| {
-            let mut sub_tot = 0u64;
-            let mut sub_cold = Vec::new();
-            for ent in WalkDir::new(sub).follow_links(false).into_iter().flatten() {
-                if !ent.file_type().is_file() {
-                    continue;
-                }
-                let Ok(meta) = ent.metadata() else {
-                    continue;
-                };
-                let len = meta.len();
-                sub_tot = sub_tot.saturating_add(len);
-                if let Ok(mt) = meta.modified() {
-                    let dt: DateTime<Utc> = mt.into();
-                    if dt < cutoff {
-                        sub_cold.push((dt.timestamp(), len, ent.path().to_path_buf()));
+    let shard_results: Vec<SccacheShardScan> =
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            subdirs
+                .into_par_iter()
+                .map(|sub| {
+                    let mut sub_tot = 0u64;
+                    let mut sub_cold = Vec::new();
+                    for ent in WalkDir::new(sub).follow_links(false).into_iter().flatten() {
+                        if !ent.file_type().is_file() {
+                            continue;
+                        }
+                        let Ok(meta) = ent.metadata() else {
+                            continue;
+                        };
+                        let len = meta.len();
+                        sub_tot = sub_tot.saturating_add(len);
+                        if let Ok(mt) = meta.modified() {
+                            let dt: DateTime<Utc> = mt.into();
+                            if dt < cutoff {
+                                sub_cold.push((dt.timestamp(), len, ent.path().to_path_buf()));
+                            }
+                        }
                     }
-                }
-            }
-            (sub_tot, sub_cold)
-        })
-        .collect();
+                    (sub_tot, sub_cold)
+                })
+                .collect()
+        });
 
     let mut cold_files = top_cold;
     for (st, sc) in shard_results {
@@ -1010,27 +1022,29 @@ pub(crate) fn scan_dormant_tools(
         }
     }
 
-    let mut out: Vec<DormantToolEntry> = check_dirs
-        .into_par_iter()
-        .filter_map(|(label, p, scope)| {
-            let stats = get_dir_stats_fast(&p, false);
-            if stats.logical_bytes < min_bytes {
-                return None;
-            }
-            let (age_days, dt) = latest_write_age_days(&p, 3);
-            if age_days < min_age_days {
-                return None;
-            }
-            Some(DormantToolEntry {
-                label,
-                path: p,
-                logical_bytes: stats.logical_bytes,
-                age_days,
-                dt,
-                scope,
+    let mut out: Vec<DormantToolEntry> = crate::compute_guard::run_in_default_bounded_pool(|| {
+        check_dirs
+            .into_par_iter()
+            .filter_map(|(label, p, scope)| {
+                let stats = get_dir_stats_fast(&p, false);
+                if stats.logical_bytes < min_bytes {
+                    return None;
+                }
+                let (age_days, dt) = latest_write_age_days(&p, 3);
+                if age_days < min_age_days {
+                    return None;
+                }
+                Some(DormantToolEntry {
+                    label,
+                    path: p,
+                    logical_bytes: stats.logical_bytes,
+                    age_days,
+                    dt,
+                    scope,
+                })
             })
-        })
-        .collect();
+            .collect()
+    });
     out.sort_by_key(|a| std::cmp::Reverse(a.logical_bytes));
     out
 }

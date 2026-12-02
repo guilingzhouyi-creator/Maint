@@ -223,6 +223,7 @@ fn main() {
             min_kb: 64,
             refs_clone: false,
             dry_run: true,
+            ignore_hw_guard: false,
         };
         runner.run("dedup_120_files_binary_sha", 2, 10, || {
             maint_analytics::dedup::run_dedup(&pol, &opts)

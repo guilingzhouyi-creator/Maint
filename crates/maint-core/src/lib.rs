@@ -28,17 +28,18 @@ pub use changelog::{
 };
 pub use config::{
     catalog, expand_env_vars, normalize_win_path, DeployPipelineCfg, DnsDohConfig, DnsHealthState,
-    DocsContractCfg, ElevationRegistry, GovernanceMatrix, HotReloadCfg, LocaleTriplet,
-    LoggingPolicy, PathPrefixTrie, Policy, PortsConfig, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
-    TasksCatalogCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    DocsContractCfg, ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HotReloadCfg,
+    LocaleTriplet, LoggingPolicy, PathPrefixTrie, Policy, PortsConfig, RuntimePoolsCfg,
+    ScheduledTaskTemplateSpec, TasksCatalogCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
-    append_raw, compress_file_to_gz, get_line_utc, new_op_id, parse_utc_datetime,
-    read_any_log_lines, rotate_log_file, write_maint_event_with, LogLevel, MaintEvent,
+    append_raw, compress_file_to_gz, for_each_line_memchr, get_line_utc, new_op_id,
+    parse_utc_datetime, read_any_log_lines, rotate_log_file, write_maint_event_with, LogLevel,
+    MaintEvent,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -282,6 +283,47 @@ mod tests {
             assert_eq!(pol.daemon_schedule.governor_pressure_interval_sec, 120);
             assert_eq!(pol.daemon_schedule.stable_poll_sleep_ms, 9000);
             assert_eq!(pol.runtime_monitoring.trend_max_rows, 3072);
+            assert!(pol.hardware_guard.enabled);
+            assert_eq!(pol.hardware_guard.max_scan_threads, 4);
         }
+    }
+
+    #[test]
+    fn hardware_guard_validation_and_redaction_memchr_parity() {
+        let mut hg = HardwareGuardCfg::default();
+        assert!(hg.validate().is_ok());
+        hg.simd_mode = "avx512".to_owned();
+        assert!(hg.validate().is_err());
+        hg.simd_mode = "auto".to_owned();
+        hg.nvme_temp_defer_c = 50;
+        hg.nvme_temp_throttle_c = 65;
+        assert!(hg.validate().is_err());
+
+        // Redaction prefilter parity across clean and secret-bearing strings
+        let clean = "2026-12-02T10:00:00Z [INFO] [audit] usedGb=12.4 standbyGb=14.2";
+        assert_eq!(redact_text(clean), clean);
+        let secret = "https://u:p@host/api?token=abc Bearer t1 sk-1234567890abcdef123 AIza1234567890abcdefghij ghp_1234567890abcdefghij123";
+        let red = redact_text(secret);
+        assert!(!red.contains("u:p@"));
+        assert!(!red.contains("t1"));
+        assert!(!red.contains("sk-1234567890"));
+        assert!(!red.contains("AIza1234567890"));
+        assert!(!red.contains("ghp_1234567890"));
+
+        // memchr line streaming with CRLF, BOM, and missing trailing LF
+        let raw = "\u{FEFF}line1\r\nline2\nlast";
+        let mut got = Vec::new();
+        let res = for_each_line_memchr(std::io::Cursor::new(raw.as_bytes()), |idx, b| {
+            got.push((idx, String::from_utf8_lossy(b).into_owned()));
+        });
+        assert!(res.is_ok());
+        assert_eq!(
+            got,
+            vec![
+                (0, "line1".to_owned()),
+                (1, "line2".to_owned()),
+                (2, "last".to_owned())
+            ]
+        );
     }
 }

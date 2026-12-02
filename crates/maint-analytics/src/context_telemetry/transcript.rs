@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const TRANSCRIPT_CACHE_VER: u32 = 2;
 
@@ -92,6 +92,11 @@ fn count_agy_fast_logical_ops(tool_name: &str, args: &Value) -> usize {
     1
 }
 
+fn planner_finder() -> &'static memchr::memmem::Finder<'static> {
+    static F: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    F.get_or_init(|| memchr::memmem::Finder::new(b"\"PLANNER_RESPONSE\""))
+}
+
 pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> TranscriptCacheEntry {
     let mut rec = TranscriptCacheEntry {
         schema: TRANSCRIPT_CACHE_VER,
@@ -100,15 +105,14 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
         ..Default::default()
     };
     let rx = ctx_rxs();
+    let finder = planner_finder();
     let Ok(f) = File::open(tpath) else { return rec };
-    let reader = BufReader::new(f);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
+    let _ = maint_core::for_each_line_memchr(f, |_, line_bytes| {
+        if finder.find(line_bytes).is_none() {
+            return;
         }
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let Ok(obj) = serde_json::from_slice::<Value>(line_bytes) else {
+            return;
         };
         rec.steps += 1;
         rec.sum_in += val_i64(&obj, "input_tokens").unwrap_or(0);
@@ -121,7 +125,7 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
             }
             _ => None,
         };
-        let Some(tcs) = tc_parsed else { continue };
+        let Some(tcs) = tc_parsed else { return };
         for tc in tcs {
             let Some(name) = val_str(&tc, "name") else {
                 continue;
@@ -186,7 +190,7 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
                 _ => {}
             }
         }
-    }
+    });
     rec
 }
 
@@ -275,25 +279,28 @@ pub(super) fn collect_transcript_telemetry(
     }
 
     let fresh_counter = AtomicUsize::new(0);
-    let resolved: Vec<(String, f64, TranscriptCacheEntry)> = entries
-        .into_par_iter()
-        .map(|(cid, tpath, sz, mt)| {
-            let rec = match cache.get(&cid) {
-                Some(c)
-                    if c.schema == TRANSCRIPT_CACHE_VER
-                        && c.size == sz
-                        && (c.mtime - mt).abs() < 0.01 =>
-                {
-                    c.clone()
-                }
-                _ => {
-                    fresh_counter.fetch_add(1, Ordering::Relaxed);
-                    parse_one_transcript(&tpath, sz, mt)
-                }
-            };
-            (cid, mt, rec)
-        })
-        .collect();
+    let resolved: Vec<(String, f64, TranscriptCacheEntry)> =
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            entries
+                .into_par_iter()
+                .map(|(cid, tpath, sz, mt)| {
+                    let rec = match cache.get(&cid) {
+                        Some(c)
+                            if c.schema == TRANSCRIPT_CACHE_VER
+                                && c.size == sz
+                                && (c.mtime - mt).abs() < 0.01 =>
+                        {
+                            c.clone()
+                        }
+                        _ => {
+                            fresh_counter.fetch_add(1, Ordering::Relaxed);
+                            parse_one_transcript(&tpath, sz, mt)
+                        }
+                    };
+                    (cid, mt, rec)
+                })
+                .collect()
+        });
     let parsed_fresh = fresh_counter.load(Ordering::Relaxed);
 
     for (cid, mt, rec) in resolved {

@@ -64,4 +64,20 @@ fn main() {
             .physical_bytes
         });
     }
+
+    let wide_names: Vec<Vec<u16>> = (0..1000usize)
+        .map(|i| {
+            format!("AntigravityWorkerDaemon_{i:04}.EXE")
+                .encode_utf16()
+                .collect()
+        })
+        .collect();
+    runner.run("simd_utf16_ascii_lower_1k", 5, 30, || {
+        let mut tot = 0usize;
+        for w in &wide_names {
+            let (orig, low) = maint_win32::utf16_decode_with_lower(w);
+            tot += orig.len() + low.len();
+        }
+        tot
+    });
 }

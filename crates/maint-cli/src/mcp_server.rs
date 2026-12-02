@@ -1423,6 +1423,7 @@ fn dispatch_tool_call(
                     min_kb,
                     refs_clone: false,
                     dry_run: true,
+                    ignore_hw_guard: false,
                 },
             )?;
             serde_json::to_value(rep)

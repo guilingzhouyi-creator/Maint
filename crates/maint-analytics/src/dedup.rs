@@ -13,12 +13,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DedupOpts {
     pub root: PathBuf,
     pub min_kb: u64,
     pub refs_clone: bool,
     pub dry_run: bool,
+    pub ignore_hw_guard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +96,11 @@ fn is_excluded_dedup_dir(name: &str) -> bool {
 
 /// 3-stage duplicate detection (Size -> 4 KiB Head+Tail Partial Hash -> Full SHA-256) with optional ReFS block cloning.
 pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
+    let hw = crate::compute_guard::evaluate_hardware_guard(
+        &policy.hardware_guard,
+        opts.ignore_hw_guard,
+        false,
+    );
     let min_bytes = opts.min_kb.max(1).saturating_mul(1024);
     let is_refs = is_refs_volume_path(&opts.root);
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
@@ -152,14 +158,20 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         s.len()
     };
 
-    // Stage 2: Parallel 4 KiB head + tail partial hash (binary 32B digest keys)
-    let partial_hits: Vec<(u64, [u8; 32], PathBuf)> = size_candidates
-        .into_par_iter()
-        .filter_map(|(sz, p)| {
-            let ph = partial_hash_file(&p, sz).ok()?;
-            Some((sz, ph, p))
-        })
-        .collect();
+    // Stage 2: Parallel 4 KiB head + tail partial hash inside hardware-bounded pool
+    let partial_hits: Vec<(u64, [u8; 32], PathBuf)> = crate::compute_guard::run_in_bounded_pool(
+        hw.effective_threads,
+        hw.background_io_priority,
+        || {
+            size_candidates
+                .into_par_iter()
+                .filter_map(|(sz, p)| {
+                    let ph = partial_hash_file(&p, sz).ok()?;
+                    Some((sz, ph, p))
+                })
+                .collect()
+        },
+    );
 
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (sz, ph, p) in partial_hits {
@@ -178,14 +190,20 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         s.len()
     };
 
-    // Stage 3: Parallel full-file SHA-256 verification (binary 32B digest keys via shared ByteBufferPool)
-    let full_hits: Vec<(u64, [u8; 32], PathBuf)> = partial_candidates
-        .into_par_iter()
-        .filter_map(|(sz, p)| {
-            let (digest, _) = sha256_file_raw(&p).ok()?;
-            Some((sz, digest, p))
-        })
-        .collect();
+    // Stage 3: Parallel full-file SHA-256 verification inside hardware-bounded pool
+    let full_hits: Vec<(u64, [u8; 32], PathBuf)> = crate::compute_guard::run_in_bounded_pool(
+        hw.effective_threads,
+        hw.background_io_priority,
+        || {
+            partial_candidates
+                .into_par_iter()
+                .filter_map(|(sz, p)| {
+                    let (digest, _) = sha256_file_raw(&p).ok()?;
+                    Some((sz, digest, p))
+                })
+                .collect()
+        },
+    );
 
     let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (sz, digest, p) in full_hits {
@@ -319,6 +337,7 @@ mod tests {
                 min_kb: 64,
                 refs_clone: true,
                 dry_run: true,
+                ..Default::default()
             },
         );
         assert!(rep.is_ok(), "dedup failed: {rep:?}");

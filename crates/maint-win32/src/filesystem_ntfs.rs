@@ -278,8 +278,8 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                     let is_dot = (u16_count == 1 && u16_slice[0] == 0x2e)
                         || (u16_count == 2 && u16_slice[0] == 0x2e && u16_slice[1] == 0x2e);
                     if !is_dot && (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                        let nm = String::from_utf16_lossy(u16_slice);
                         if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(u16_slice);
                             stack.push(cur.join(nm));
                         } else {
                             let sz = u64::try_from(entry.EndOfFile).unwrap_or(0);
@@ -308,6 +308,8 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                                     {
                                         alloc.min(sz)
                                     } else if opts.probe_wof_physical && !is_refs && sz >= 8192 {
+                                        let (nm, _) =
+                                            crate::simd_utf16::utf16_decode_with_lower(u16_slice);
                                         get_physical_file_size(&cur.join(nm)).unwrap_or(sz)
                                     } else {
                                         sz
@@ -446,8 +448,8 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
             let is_dot = (name_len == 1 && nm_slice[0] == 0x2e)
                 || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
             if !is_dot && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                let nm = String::from_utf16_lossy(nm_slice);
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
                     stack.push(cur.join(nm));
                 } else {
                     let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
@@ -467,6 +469,7 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
                                 || sz >= 8192
                         };
                         let phys = if need_phys {
+                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
                             let fpath = cur.join(nm);
                             get_physical_file_size(&fpath).unwrap_or(sz)
                         } else {

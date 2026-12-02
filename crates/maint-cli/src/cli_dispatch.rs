@@ -173,6 +173,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             interleaved,
             all_zones,
             ignore_boot_quiet,
+            ignore_hw_guard,
             include_wsl,
             skip_context_audit,
             ids,
@@ -199,6 +200,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             ag_opts.interleaved = interleaved;
             ag_opts.all_zones = all_zones;
             ag_opts.ignore_boot_quiet = ignore_boot_quiet;
+            ag_opts.ignore_hw_guard = ignore_hw_guard;
             ag_opts.include_wsl = include_wsl;
             ag_opts.watermark_mode_override = watermark_mode.as_deref();
             ag_opts.yellow_gb_override = yellow_gb;

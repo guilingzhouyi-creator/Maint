@@ -249,6 +249,7 @@ pub(crate) fn build_plan_from_scan(
                     min_kb: 256,
                     refs_clone: false,
                     dry_run: true,
+                    ignore_hw_guard: false,
                 },
             ) {
                 if drep.is_refs_volume {

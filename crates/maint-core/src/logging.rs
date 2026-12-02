@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -279,6 +279,66 @@ pub fn rotate_log_file(
         }
     }
     Ok(true)
+}
+
+/// Stream lines using `memchr::memchr` over a reusable scratch buffer with zero per-line `String` allocation.
+pub fn for_each_line_memchr<R: Read, F>(mut reader: R, mut cb: F) -> Result<()>
+where
+    F: FnMut(usize, &[u8]),
+{
+    let mut chunk = crate::pool::global_io_buffer_pool().acquire();
+    let mut carry: Vec<u8> = Vec::with_capacity(4096);
+    let mut line_idx = 0usize;
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            if !carry.is_empty() {
+                if carry.last() == Some(&b'\r') {
+                    carry.pop();
+                }
+                let slice = if line_idx == 0 && carry.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    &carry[3..]
+                } else {
+                    &carry[..]
+                };
+                cb(line_idx, slice);
+            }
+            break;
+        }
+        let data = &chunk[..n];
+        let mut start = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &data[start..]) {
+            let nl = start + rel;
+            let raw_part = &data[start..nl];
+            let part = raw_part.strip_suffix(b"\r").unwrap_or(raw_part);
+            if carry.is_empty() {
+                let slice = if line_idx == 0 && part.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    &part[3..]
+                } else {
+                    part
+                };
+                cb(line_idx, slice);
+            } else {
+                carry.extend_from_slice(raw_part);
+                if carry.last() == Some(&b'\r') {
+                    carry.pop();
+                }
+                let slice = if line_idx == 0 && carry.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    &carry[3..]
+                } else {
+                    &carry[..]
+                };
+                cb(line_idx, slice);
+                carry.clear();
+            }
+            line_idx += 1;
+            start = nl + 1;
+        }
+        if start < data.len() {
+            carry.extend_from_slice(&data[start..]);
+        }
+    }
+    Ok(())
 }
 
 /// Read lines transparently from plain UTF-8 or `.gz` file, stripping optional UTF-8 BOM on line 1.

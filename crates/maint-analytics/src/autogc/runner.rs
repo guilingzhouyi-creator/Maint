@@ -45,6 +45,7 @@ pub struct AutoGcOpts<'a> {
     pub interleaved: bool,
     pub all_zones: bool,
     pub ignore_boot_quiet: bool,
+    pub ignore_hw_guard: bool,
     pub include_wsl: bool,
     pub only_zones: Vec<ScanZone>,
     pub watermark_mode_override: Option<&'a str>,
@@ -75,6 +76,7 @@ impl<'a> AutoGcOpts<'a> {
             interleaved: false,
             all_zones: false,
             ignore_boot_quiet: false,
+            ignore_hw_guard: false,
             include_wsl: false,
             only_zones: Vec::new(),
             watermark_mode_override: None,
@@ -236,76 +238,112 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     let op_id = new_op_id("autogc");
     let mode_str = resolve_effective_mode_str(opts, &policy);
 
-    // Boot-quiet gate: avoid competing with cold boot/Defender unless disk hits RED emergency
-    if !opts.dry_run && !opts.approve && !opts.ignore_boot_quiet {
+    // Boot-quiet & hardware-guard gates: avoid competing with boot/battery/fullscreen/hot NVMe unless disk hits RED emergency
+    let mut hw_eval = crate::compute_guard::evaluate_hardware_guard(
+        &policy.hardware_guard,
+        opts.ignore_hw_guard,
+        false,
+    );
+    if !opts.dry_run && !opts.approve && (!opts.ignore_boot_quiet || !opts.ignore_hw_guard) {
         let quiet_min = policy.autogc.boot_quiet_minutes.unwrap_or(15.0).max(0.0);
-        if quiet_min > 0.0 {
-            let (_, up_min, _) = maint_win32::sys_info::query_os_boot_and_uptime();
-            if up_min < quiet_min {
-                let sys_drv = policy.resolved_system_drive();
-                let vols_q = query_fixed_volumes();
-                let c_free = dev_vol_free_from_list(&vols_q, &sys_drv)
-                    .or_else(|| query_drive_free_gb(&sys_drv))
-                    .unwrap_or(0.0);
-                let dev_drv_opt = policy.resolved_dev_drive_prefix();
-                let r_free = dev_drv_opt.as_deref().and_then(|dd| {
-                    dev_vol_free_from_list(&vols_q, dd).or_else(|| query_drive_free_gb(dd))
+        let (_, up_min, _) = if !opts.ignore_boot_quiet && quiet_min > 0.0 {
+            maint_win32::sys_info::query_os_boot_and_uptime()
+        } else {
+            (Utc::now(), quiet_min + 1.0, 0.0)
+        };
+        let in_boot_quiet = !opts.ignore_boot_quiet && quiet_min > 0.0 && up_min < quiet_min;
+        let want_hw_defer = !opts.ignore_hw_guard && hw_eval.defer_autogc;
+        if in_boot_quiet || want_hw_defer {
+            let sys_drv = policy.resolved_system_drive();
+            let vols_q = query_fixed_volumes();
+            let c_free = dev_vol_free_from_list(&vols_q, &sys_drv)
+                .or_else(|| query_drive_free_gb(&sys_drv))
+                .unwrap_or(0.0);
+            let dev_drv_opt = policy.resolved_dev_drive_prefix();
+            let r_free = dev_drv_opt.as_deref().and_then(|dd| {
+                dev_vol_free_from_list(&vols_q, dd).or_else(|| query_drive_free_gb(dd))
+            });
+            let r_size = dev_drv_opt
+                .as_deref()
+                .and_then(|dd| dev_vol_size_from_list(&vols_q, dd));
+            let r_used = dev_drv_opt
+                .as_deref()
+                .and_then(|dd| vols_q.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
+                .map(|v| round_n(v.size_gb - v.free_gb, 2))
+                .unwrap_or(0.0);
+            let watermark = evaluate_dev_watermark(r_free, r_size, &eff_autogc).to_owned();
+            let c_red_lim = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
+            let is_red = watermark == "RED" || c_free < c_red_lim;
+            if is_red {
+                hw_eval = crate::compute_guard::evaluate_hardware_guard(
+                    &policy.hardware_guard,
+                    opts.ignore_hw_guard,
+                    true,
+                );
+            } else {
+                let (ev_name, mode_tag, reason_str, msg) = if in_boot_quiet {
+                    (
+                        "autogc_deferred_boot_quiet",
+                        "DEFERRED_BOOT_QUIET",
+                        format!("boot_quiet_window(uptime={up_min:.1}m<{quiet_min:.1}m)"),
+                        format!(
+                            "deferred_boot_quiet uptimeMin={up_min:.1}<{quiet_min:.1} cFree={c_free:.2} devFree={:?} watermark={watermark}",
+                            r_free
+                        ),
+                    )
+                } else {
+                    let r = hw_eval
+                        .defer_reason
+                        .clone()
+                        .unwrap_or_else(|| "hardware_guard".to_owned());
+                    (
+                        "autogc_deferred_hw_guard",
+                        "DEFERRED_HW_GUARD",
+                        r.clone(),
+                        format!(
+                            "deferred_hw_guard reason={r} cFree={c_free:.2} devFree={:?} watermark={watermark} nvmeMaxC={:?}",
+                            r_free, hw_eval.nvme_max_c
+                        ),
+                    )
+                };
+                let _ = write_maint_event(MaintEvent {
+                    out_dir: Some(&out_dir),
+                    main_dir: opts.main_dir,
+                    component: "autogc",
+                    event: ev_name,
+                    message: &msg,
+                    level: LogLevel::Info,
+                    op_id: &op_id,
+                    data: None,
                 });
-                let r_size = dev_drv_opt
-                    .as_deref()
-                    .and_then(|dd| dev_vol_size_from_list(&vols_q, dd));
-                let r_used = dev_drv_opt
-                    .as_deref()
-                    .and_then(|dd| vols_q.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
-                    .map(|v| round_n(v.size_gb - v.free_gb, 2))
-                    .unwrap_or(0.0);
-                let watermark = evaluate_dev_watermark(r_free, r_size, &eff_autogc).to_owned();
-                let c_red_lim = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
-                if watermark != "RED" && c_free >= c_red_lim {
-                    let msg = format!(
-                        "deferred_boot_quiet uptimeMin={up_min:.1}<{quiet_min:.1} cFree={c_free:.2} devFree={:?} watermark={watermark}",
-                        r_free
-                    );
-                    let _ = write_maint_event(MaintEvent {
-                        out_dir: Some(&out_dir),
-                        main_dir: opts.main_dir,
-                        component: "autogc",
-                        event: "autogc_deferred_boot_quiet",
-                        message: &msg,
-                        level: LogLevel::Info,
-                        op_id: &op_id,
-                        data: None,
-                    });
-                    return Ok(AutoGcReport {
-                        schema_version: "2.2".to_owned(),
-                        generated_at: maint_core::now_iso_utc(),
-                        mode: "DEFERRED_BOOT_QUIET".to_owned(),
-                        duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
-                        watermark,
-                        active_processes: json!({}),
-                        drives: json!({
-                            "cFreeGb": c_free,
-                            "rFreeGb": r_free.unwrap_or(0.0),
-                            "rUsedGb": r_used,
-                        }),
-                        r_drive_breakdown_gb: BTreeMap::new(),
-                        total_reclaimable_gb: 0.0,
-                        pre_scan_summary: json!({}),
-                        triage: json!({}),
-                        summary: json!({ "deferred": true }),
-                        context_audit: None,
-                        sidecar_paths: String::new(),
-                        timings_ms: json!({ "totalMs": sw.elapsed().as_millis() as u64 }),
-                        deferred_reason: Some(format!(
-                            "boot_quiet_window(uptime={up_min:.1}m<{quiet_min:.1}m)"
-                        )),
-                        candidates: Vec::new(),
-                        executed: Vec::new(),
-                    });
-                }
+                return Ok(AutoGcReport {
+                    schema_version: "2.2".to_owned(),
+                    generated_at: maint_core::now_iso_utc(),
+                    mode: mode_tag.to_owned(),
+                    duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
+                    watermark,
+                    active_processes: json!({}),
+                    drives: json!({
+                        "cFreeGb": c_free,
+                        "rFreeGb": r_free.unwrap_or(0.0),
+                        "rUsedGb": r_used,
+                    }),
+                    r_drive_breakdown_gb: BTreeMap::new(),
+                    total_reclaimable_gb: 0.0,
+                    pre_scan_summary: json!({}),
+                    triage: json!({}),
+                    summary: json!({ "deferred": true }),
+                    context_audit: None,
+                    sidecar_paths: String::new(),
+                    timings_ms: json!({ "totalMs": sw.elapsed().as_millis() as u64 }),
+                    deferred_reason: Some(reason_str),
+                    candidates: Vec::new(),
+                    executed: Vec::new(),
+                });
             }
         }
     }
+    let _hw_threads = hw_eval.effective_threads;
 
     let lock_sw = Instant::now();
     let mtx = named_mutex_key("AutoGc");

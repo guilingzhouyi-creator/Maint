@@ -14,9 +14,11 @@ sqlite = ["dep:rusqlite"]
 testing = ["dep:parking_lot"]
 
 [dependencies]
+aho-corasick.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 hex.workspace = true
+memchr.workspace = true
 parking_lot = { workspace = true, optional = true }
 regex.workspace = true
 rusqlite = { workspace = true, optional = true }

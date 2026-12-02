@@ -2,7 +2,7 @@ use crate::error::{MaintError, Result};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -34,18 +34,17 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(sha256_bytes_raw(bytes))
 }
 
-/// Stream-hash a file using the shared `ByteBufferPool`, returning `(raw_32B_sha256, byte_len)`.
+/// Stream-hash a file directly into the pooled I/O buffer (avoiding extra `BufReader` copy), returning `(raw_32B_sha256, byte_len)`.
 pub fn sha256_file_raw(path: &Path) -> Result<([u8; 32], u64)> {
-    let f = File::open(path).map_err(|source| MaintError::IoPath {
+    let mut f = File::open(path).map_err(|source| MaintError::IoPath {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut hasher = Sha256::new();
     let mut buf = crate::pool::global_io_buffer_pool().acquire();
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|source| MaintError::IoPath {
+        let n = f.read(&mut buf).map_err(|source| MaintError::IoPath {
             path: path.to_path_buf(),
             source,
         })?;

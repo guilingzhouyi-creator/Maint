@@ -155,6 +155,9 @@ pub(crate) enum Cmd {
         all_zones: bool,
         #[arg(long)]
         ignore_boot_quiet: bool,
+        /// Bypass battery, fullscreen, and soft NVMe thermal deferrals for this foreground run
+        #[arg(long)]
+        ignore_hw_guard: bool,
         #[arg(long)]
         include_wsl: bool,
         #[arg(long)]
@@ -387,6 +390,9 @@ pub(crate) enum Cmd {
         /// When paired with --approve on ReFS volumes, clone identical extents via FSCTL_DUPLICATE_EXTENTS_TO_FILE
         #[arg(long)]
         refs_clone: bool,
+        /// Bypass battery, fullscreen, and soft NVMe thermal throttling for this foreground run
+        #[arg(long)]
+        ignore_hw_guard: bool,
     },
     /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report
     Changelog {

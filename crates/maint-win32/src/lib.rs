@@ -1,5 +1,6 @@
 pub mod doh;
 pub mod filesystem_ntfs;
+pub mod hw_guard;
 pub mod memory_pdh;
 pub mod network_win;
 pub mod nvml;
@@ -7,6 +8,7 @@ pub mod os_env;
 pub mod pe_audit;
 pub mod refs_clone;
 pub mod reg_helpers;
+pub mod simd_utf16;
 pub mod sync;
 pub mod sys_info;
 pub mod tz_lookup;
@@ -25,6 +27,7 @@ pub use filesystem_ntfs::{
     query_file_sparse_flag, query_fixed_volumes, remove_tree_safe, schedule_delete_on_reboot,
     stat_file_physical, DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo,
 };
+pub use hw_guard::{query_max_nvme_temp_c_cached, BackgroundThreadPriorityGuard};
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
     query_cpu_hardware_info, query_os_memory_quick, query_power_and_idle_status,
@@ -60,6 +63,11 @@ pub use reg_helpers::{
     export_hklm_subkey_backup, list_installed_display_names, reg_del_if_present,
     reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff, scan_orphan_registry_and_path,
     scan_orphan_registry_tasks_and_path, OrphanAuditSummary, OrphanSystemEntry,
+};
+pub use simd_utf16::{
+    active_simd_isa, current_simd_mode, set_global_simd_mode, utf16_decode_with_lower,
+    utf16_ends_with_ascii_lower, utf16_eq_ignore_ascii_case, utf16_is_ascii,
+    utf16_push_lower_lossy, SimdDispatchMode,
 };
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{

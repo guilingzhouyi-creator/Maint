@@ -1,6 +1,5 @@
 use super::trend_io::{
-    avg_opt, max_opt, min_opt, ols_slope_per_hour, parse_trend_row, read_jsonl_safe,
-    resolve_boot_segment,
+    ols_slope_per_hour, parse_trend_row, read_jsonl_safe, read_trend_pts_fast, resolve_boot_segment,
 };
 use super::types::{McSlopes, McSpikeRecord, McSummary, McThresholds, MemCacheAnalytics, TrendPt};
 use crate::charts::{parse_utc_flex, quantile, round_n, val_f64, val_str, val_str_arr};
@@ -27,7 +26,8 @@ pub fn get_maint_mem_cache_analytics(
     let eff_hours = if hours <= 0 { 168 } else { hours };
     let cutoff_utc = now_utc - Duration::hours(eff_hours);
 
-    let raw_trend = read_jsonl_safe(&rep_dir.join("runtime-trend.jsonl"));
+    let mut all_trend: Vec<TrendPt> =
+        read_trend_pts_fast(&rep_dir.join("runtime-trend.jsonl"), &cfg);
     let raw_hist = read_jsonl_safe(&rep_dir.join("history-metrics.jsonl"));
     let raw_spike = read_jsonl_safe(&log_dir.join("resource-spikes.jsonl"));
     let raw_boot = read_jsonl_safe(&log_dir.join("boot-snapshots.jsonl"));
@@ -36,11 +36,6 @@ pub fn get_maint_mem_cache_analytics(
         std::fs::read_to_string(rep_dir.join("elevated-system-snapshot.json"))
             .ok()
             .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
-
-    let mut all_trend: Vec<TrendPt> = raw_trend
-        .iter()
-        .filter_map(|tr| parse_trend_row(tr, &cfg))
-        .collect();
 
     if let Some(ls) = live_sample {
         if let Some(mut pt) = parse_trend_row(ls, &cfg) {
@@ -168,52 +163,120 @@ pub fn get_maint_mem_cache_analytics(
             .collect()
     };
 
-    let active_hits: Vec<f64> = active_copy_pts
-        .iter()
-        .filter_map(|p| p.copy_hit_pct)
-        .collect();
-    let soft_hits: Vec<f64> = win_trend.iter().filter_map(|p| p.soft_hit_pct).collect();
-    let used_vals: Vec<f64> = win_trend.iter().map(|p| p.used_gb).collect();
-    let commit_vals: Vec<f64> = win_trend.iter().map(|p| p.commit_pct).collect();
-    let sb_vals: Vec<f64> = win_trend.iter().filter_map(|p| p.standby_gb).collect();
-    let sb_real_vals: Vec<f64> = win_trend
-        .iter()
-        .filter(|p| !p.is_cold_empty)
-        .filter_map(|p| p.standby_gb)
-        .collect();
-    let cold_boot_sb_cnt = win_trend.iter().filter(|p| p.is_cold_empty).count();
-    let fz_vals: Vec<f64> = win_trend.iter().filter_map(|p| p.free_zero_gb).collect();
-    let pin_vals: Vec<f64> = win_trend.iter().map(|p| p.pages_in_sec).collect();
-    let comp_vals: Vec<f64> = win_trend.iter().map(|p| p.comp_mb).collect();
-    let sys_cache_vals: Vec<f64> = win_trend.iter().filter_map(|p| p.sys_cache_mb).collect();
-    let rep_vals: Vec<f64> = win_trend.iter().filter_map(|p| p.repurposed_sec).collect();
+    #[derive(Default)]
+    struct ScalarAcc {
+        sum: f64,
+        min: f64,
+        max: f64,
+        cnt: usize,
+    }
+    impl ScalarAcc {
+        #[inline]
+        fn push(&mut self, v: f64) {
+            if self.cnt == 0 {
+                self.min = v;
+                self.max = v;
+            } else {
+                self.min = self.min.min(v);
+                self.max = self.max.max(v);
+            }
+            self.sum += v;
+            self.cnt += 1;
+        }
+        #[inline]
+        fn avg_opt(&self, digits: i32) -> Option<f64> {
+            (self.cnt > 0).then(|| round_n(self.sum / self.cnt as f64, digits))
+        }
+        #[inline]
+        fn min_opt(&self, digits: i32) -> Option<f64> {
+            (self.cnt > 0).then(|| round_n(self.min, digits))
+        }
+        #[inline]
+        fn max_opt(&self, digits: i32) -> Option<f64> {
+            (self.cnt > 0).then(|| round_n(self.max, digits))
+        }
+    }
 
-    let avg_active_copy_hit = avg_opt(&active_hits, 1);
+    let mut active_hits: Vec<f64> = Vec::with_capacity(active_copy_pts.len());
+    let mut act_acc = ScalarAcc::default();
+    let mut low_copy_hit_cnt = 0usize;
+    for p in &active_copy_pts {
+        if let Some(v) = p.copy_hit_pct {
+            active_hits.push(v);
+            act_acc.push(v);
+            if v < cfg.copy_warn_pct {
+                low_copy_hit_cnt += 1;
+            }
+        }
+    }
+
+    let mut soft_hits: Vec<f64> = Vec::with_capacity(win_trend.len());
+    let mut soft_acc = ScalarAcc::default();
+    let mut used_acc = ScalarAcc::default();
+    let mut commit_acc = ScalarAcc::default();
+    let mut sb_acc = ScalarAcc::default();
+    let mut sb_real_acc = ScalarAcc::default();
+    let mut cold_boot_sb_cnt = 0usize;
+    let mut fz_acc = ScalarAcc::default();
+    let mut pin_acc = ScalarAcc::default();
+    let mut comp_acc = ScalarAcc::default();
+    let mut sys_cache_acc = ScalarAcc::default();
+    let mut rep_acc = ScalarAcc::default();
+    let mut hard_fault_cnt = 0usize;
+    let mut sb_squeeze_cnt = 0usize;
+
+    for p in &win_trend {
+        if let Some(v) = p.soft_hit_pct {
+            soft_hits.push(v);
+            soft_acc.push(v);
+        }
+        used_acc.push(p.used_gb);
+        commit_acc.push(p.commit_pct);
+        if let Some(sb) = p.standby_gb {
+            sb_acc.push(sb);
+            if !p.is_cold_empty {
+                sb_real_acc.push(sb);
+            }
+        }
+        if p.is_cold_empty {
+            cold_boot_sb_cnt += 1;
+        }
+        if let Some(fz) = p.free_zero_gb {
+            fz_acc.push(fz);
+        }
+        pin_acc.push(p.pages_in_sec);
+        comp_acc.push(p.comp_mb);
+        if let Some(sc) = p.sys_cache_mb {
+            sys_cache_acc.push(sc);
+        }
+        if let Some(rp) = p.repurposed_sec {
+            rep_acc.push(rp);
+        }
+        if p.pages_in_sec >= cfg.cm_pages_warn {
+            hard_fault_cnt += 1;
+        }
+        if p.is_sb_squeezed {
+            sb_squeeze_cnt += 1;
+        }
+    }
+
+    let avg_active_copy_hit = act_acc.avg_opt(1);
     let p10_copy_hit = quantile(&active_hits, 0.10);
-    let min_copy_hit = min_opt(&active_hits, 1);
-    let low_copy_hit_cnt = active_hits
-        .iter()
-        .filter(|&&v| v < cfg.copy_warn_pct)
-        .count();
-    let avg_soft_hit = avg_opt(&soft_hits, 1);
+    let min_copy_hit = act_acc.min_opt(1);
+    let avg_soft_hit = soft_acc.avg_opt(1);
     let p10_soft_hit = quantile(&soft_hits, 0.10);
-    let avg_used_gb = avg_opt(&used_vals, 2);
-    let max_used_gb = max_opt(&used_vals, 2);
-    let avg_commit_pct = avg_opt(&commit_vals, 1);
-    let max_commit_pct = max_opt(&commit_vals, 1);
-    let avg_standby_gb = avg_opt(&sb_vals, 2);
-    let min_standby_gb = min_opt(&sb_real_vals, 2).or_else(|| min_opt(&sb_vals, 2));
-    let min_fz_gb = min_opt(&fz_vals, 2);
-    let max_pages_in = max_opt(&pin_vals, 1).unwrap_or(0.0);
-    let avg_pages_in = avg_opt(&pin_vals, 1).unwrap_or(0.0);
-    let hard_fault_cnt = win_trend
-        .iter()
-        .filter(|p| p.pages_in_sec >= cfg.cm_pages_warn)
-        .count();
-    let sb_squeeze_cnt = win_trend.iter().filter(|p| p.is_sb_squeezed).count();
-    let avg_comp_mb = avg_opt(&comp_vals, 1).unwrap_or(0.0);
-    let avg_sys_cache = avg_opt(&sys_cache_vals, 1);
-    let max_rep_sec = max_opt(&rep_vals, 1);
+    let avg_used_gb = used_acc.avg_opt(2);
+    let max_used_gb = used_acc.max_opt(2);
+    let avg_commit_pct = commit_acc.avg_opt(1);
+    let max_commit_pct = commit_acc.max_opt(1);
+    let avg_standby_gb = sb_acc.avg_opt(2);
+    let min_standby_gb = sb_real_acc.min_opt(2).or_else(|| sb_acc.min_opt(2));
+    let min_fz_gb = fz_acc.min_opt(2);
+    let max_pages_in = pin_acc.max_opt(1).unwrap_or(0.0);
+    let avg_pages_in = pin_acc.avg_opt(1).unwrap_or(0.0);
+    let avg_comp_mb = comp_acc.avg_opt(1).unwrap_or(0.0);
+    let avg_sys_cache = sys_cache_acc.avg_opt(1);
+    let max_rep_sec = rep_acc.max_opt(1);
 
     let latest_pt = all_trend.last();
     let seg6h = resolve_boot_segment(&all_trend, 6);

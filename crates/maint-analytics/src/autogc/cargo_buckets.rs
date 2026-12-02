@@ -81,54 +81,65 @@ pub(super) fn scan_cargo_buckets_into(
             }
         }
     }
-    let scanned_buckets: Vec<_> = buckets
-        .into_par_iter()
-        .map(|bkt| {
-            let b_stats = get_dir_stats_kernel(
-                &bkt,
-                KernelDirScanOpts {
-                    compute_physical: true,
-                    probe_wof_physical: false,
-                    dedup_hardlinks: true,
-                    max_tracked_file_ids: 250_000,
-                },
-            );
-            if b_stats.physical_bytes < min_report_bytes {
-                return (b_stats.physical_bytes, None);
-            }
-            let locked = is_bucket_locked(&bkt, cargo_busy);
-            let rel_tag = bkt
-                .strip_prefix(&cargo_build_root)
-                .map(|r| r.display().to_string())
-                .unwrap_or_else(|_| bkt.display().to_string());
-            let matched = resolve_bucket_workspace_hint(&bkt, &live_projects);
-            let (age_days, _) = latest_write_age_days(&bkt, 2);
-            let is_orphan = matched.is_none() && age_days >= 3.0;
-            let inc_res = if !is_orphan {
-                collect_redundant_incremental_sessions(&bkt, inc_window_h, inc_keep)
-            } else {
-                (0, Vec::new())
-            };
-            let crates_list = if matched.is_none() {
-                bucket_top_level_crates(&bkt)
-            } else {
-                Vec::new()
-            };
-            (
-                b_stats.physical_bytes,
-                Some((
-                    bkt,
-                    b_stats,
-                    locked,
-                    rel_tag,
-                    matched,
-                    age_days,
-                    inc_res,
-                    crates_list,
-                )),
-            )
-        })
-        .collect();
+    let hw = crate::compute_guard::evaluate_hardware_guard(
+        &policy.hardware_guard,
+        opts.ignore_hw_guard,
+        watermark == "RED",
+    );
+    let scanned_buckets: Vec<_> = crate::compute_guard::run_in_bounded_pool(
+        hw.effective_threads,
+        hw.background_io_priority,
+        || {
+            buckets
+                .into_par_iter()
+                .map(|bkt| {
+                    let b_stats = get_dir_stats_kernel(
+                        &bkt,
+                        KernelDirScanOpts {
+                            compute_physical: true,
+                            probe_wof_physical: false,
+                            dedup_hardlinks: true,
+                            max_tracked_file_ids: 250_000,
+                        },
+                    );
+                    if b_stats.physical_bytes < min_report_bytes {
+                        return (b_stats.physical_bytes, None);
+                    }
+                    let locked = is_bucket_locked(&bkt, cargo_busy);
+                    let rel_tag = bkt
+                        .strip_prefix(&cargo_build_root)
+                        .map(|r| r.display().to_string())
+                        .unwrap_or_else(|_| bkt.display().to_string());
+                    let matched = resolve_bucket_workspace_hint(&bkt, &live_projects);
+                    let (age_days, _) = latest_write_age_days(&bkt, 2);
+                    let is_orphan = matched.is_none() && age_days >= 3.0;
+                    let inc_res = if !is_orphan {
+                        collect_redundant_incremental_sessions(&bkt, inc_window_h, inc_keep)
+                    } else {
+                        (0, Vec::new())
+                    };
+                    let crates_list = if matched.is_none() {
+                        bucket_top_level_crates(&bkt)
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        b_stats.physical_bytes,
+                        Some((
+                            bkt,
+                            b_stats,
+                            locked,
+                            rel_tag,
+                            matched,
+                            age_days,
+                            inc_res,
+                            crates_list,
+                        )),
+                    )
+                })
+                .collect()
+        },
+    );
 
     let cargo_build_tot_bytes: u64 = scanned_buckets.iter().map(|(phys, _)| *phys).sum();
     // Apply soft 4 GiB per-bucket target when cumulative cargo-build exceeds 16 GiB across buckets.

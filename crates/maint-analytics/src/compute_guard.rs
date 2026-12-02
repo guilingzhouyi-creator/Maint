@@ -1,0 +1,251 @@
+//! Hardware-safe compute scheduler: bounds Rayon concurrency, toggles background thread I/O mode,
+//! and enforces AC/battery, fullscreen, and NVMe thermal deferrals.
+
+use maint_core::config::HardwareGuardCfg;
+use maint_win32::{
+    query_max_nvme_temp_c_cached, query_power_and_idle_status, set_global_simd_mode,
+    BackgroundThreadPriorityGuard, PowerAndIdleStatus,
+};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Debug, Clone)]
+pub struct HardwareGuardEval {
+    pub effective_threads: usize,
+    pub background_io_priority: bool,
+    pub defer_autogc: bool,
+    pub defer_reason: Option<String>,
+    pub throttled_reason: Option<String>,
+    pub nvme_max_c: Option<i64>,
+    pub on_ac_power: bool,
+    pub power_saver: bool,
+    pub fullscreen: bool,
+}
+
+static ACTIVE_SCAN_THREADS: AtomicUsize = AtomicUsize::new(4);
+static ACTIVE_BG_PRIORITY: AtomicBool = AtomicBool::new(true);
+
+#[must_use]
+pub fn active_guard_pool_hints() -> (usize, bool) {
+    (
+        ACTIVE_SCAN_THREADS.load(Ordering::Relaxed).max(1),
+        ACTIVE_BG_PRIORITY.load(Ordering::Relaxed),
+    )
+}
+
+#[must_use]
+pub fn decide_guard_from_inputs(
+    cfg: &HardwareGuardCfg,
+    pwr: &PowerAndIdleStatus,
+    nvme_max_c: Option<i64>,
+    logical_cores: usize,
+    force_ignore: bool,
+    is_emergency_red: bool,
+) -> HardwareGuardEval {
+    let hw_ceiling = (logical_cores / 2).clamp(1, 8);
+    let max_threads = cfg.max_scan_threads.max(1).min(hw_ceiling);
+    let bat_threads = cfg.battery_scan_threads.clamp(1, max_threads);
+
+    if !cfg.enabled || force_ignore {
+        return HardwareGuardEval {
+            effective_threads: max_threads,
+            background_io_priority: cfg.background_io_priority && !force_ignore,
+            defer_autogc: false,
+            defer_reason: None,
+            throttled_reason: None,
+            nvme_max_c,
+            on_ac_power: pwr.on_ac_power,
+            power_saver: pwr.power_saver,
+            fullscreen: pwr.foreground_fullscreen,
+        };
+    }
+
+    let on_battery_or_saver = !pwr.on_ac_power || pwr.power_saver;
+    let nvme_over_defer = nvme_max_c.is_some_and(|t| t >= cfg.nvme_temp_defer_c);
+    let nvme_over_throttle = nvme_max_c.is_some_and(|t| t >= cfg.nvme_temp_throttle_c);
+
+    let mut eff_threads = max_threads;
+    let mut throttles = Vec::new();
+    if on_battery_or_saver {
+        eff_threads = eff_threads.min(bat_threads);
+        throttles.push(if pwr.power_saver {
+            "power_saver"
+        } else {
+            "battery"
+        });
+    }
+    if pwr.foreground_fullscreen {
+        eff_threads = eff_threads.min(2);
+        throttles.push("fullscreen");
+    }
+    if nvme_over_defer {
+        eff_threads = 1;
+        throttles.push("nvme_hot_defer");
+    } else if nvme_over_throttle {
+        eff_threads = eff_threads.min(2);
+        throttles.push("nvme_warm");
+    }
+
+    let mut defer_reason = None;
+    let mut defer_autogc = false;
+    if !is_emergency_red {
+        if nvme_over_defer {
+            defer_autogc = true;
+            defer_reason = Some(format!(
+                "nvme_thermal_guard(max={}C>={}C)",
+                nvme_max_c.unwrap_or(0),
+                cfg.nvme_temp_defer_c
+            ));
+        } else if cfg.defer_autogc_on_battery && on_battery_or_saver {
+            defer_autogc = true;
+            defer_reason = Some(if pwr.power_saver {
+                "power_saver_active".to_owned()
+            } else {
+                format!("on_battery(pct={:?})", pwr.battery_pct)
+            });
+        } else if cfg.defer_autogc_on_fullscreen && pwr.foreground_fullscreen {
+            defer_autogc = true;
+            defer_reason = Some("foreground_fullscreen".to_owned());
+        }
+    }
+
+    HardwareGuardEval {
+        effective_threads: eff_threads.max(1),
+        background_io_priority: cfg.background_io_priority,
+        defer_autogc,
+        defer_reason,
+        throttled_reason: (!throttles.is_empty()).then(|| throttles.join("+")),
+        nvme_max_c,
+        on_ac_power: pwr.on_ac_power,
+        power_saver: pwr.power_saver,
+        fullscreen: pwr.foreground_fullscreen,
+    }
+}
+
+/// Evaluate live power, fullscreen, and cached NVMe thermal sensors, updating shared SIMD & pool limits.
+#[must_use]
+pub fn evaluate_hardware_guard(
+    cfg: &HardwareGuardCfg,
+    force_ignore: bool,
+    is_emergency_red: bool,
+) -> HardwareGuardEval {
+    set_global_simd_mode(&cfg.simd_mode);
+    let pwr = query_power_and_idle_status();
+    let nvme_max_c = if cfg.enabled && !force_ignore && cfg.nvme_temp_throttle_c > 0 {
+        query_max_nvme_temp_c_cached(cfg.nvme_temp_cache_ttl_sec)
+    } else {
+        None
+    };
+    let logical = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let eval = decide_guard_from_inputs(
+        cfg,
+        &pwr,
+        nvme_max_c,
+        logical,
+        force_ignore,
+        is_emergency_red,
+    );
+    ACTIVE_SCAN_THREADS.store(eval.effective_threads, Ordering::Relaxed);
+    ACTIVE_BG_PRIORITY.store(eval.background_io_priority, Ordering::Relaxed);
+    eval
+}
+
+type PoolCacheMap = Mutex<HashMap<(usize, bool), Arc<rayon::ThreadPool>>>;
+
+fn bounded_pools() -> &'static PoolCacheMap {
+    static POOLS: OnceLock<PoolCacheMap> = OnceLock::new();
+    POOLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Run parallel Rayon work inside a cached bounded worker pool (`1..=8` threads), optionally setting `THREAD_MODE_BACKGROUND_BEGIN`.
+pub fn run_in_bounded_pool<R: Send>(
+    threads: usize,
+    bg_priority: bool,
+    f: impl FnOnce() -> R + Send,
+) -> R {
+    let clamped = threads.clamp(1, 8);
+    if clamped <= 1 {
+        let _bg = BackgroundThreadPriorityGuard::enter(bg_priority);
+        return f();
+    }
+    let cached = bounded_pools()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&(clamped, bg_priority)).cloned());
+    let pool_opt = if let Some(p) = cached {
+        Some(p)
+    } else {
+        let mut builder = rayon::ThreadPoolBuilder::new()
+            .num_threads(clamped)
+            .thread_name(move |idx| format!("maint-hwg-{clamped}-{idx}"));
+        if bg_priority {
+            builder = builder.start_handler(|_| {
+                // Keep dedicated background pool worker threads in `THREAD_MODE_BACKGROUND_BEGIN` across their lifetime.
+                std::mem::forget(BackgroundThreadPriorityGuard::enter(true));
+            });
+        }
+        builder.build().ok().map(|built| {
+            let arc = Arc::new(built);
+            if let Ok(mut g) = bounded_pools().lock() {
+                g.insert((clamped, bg_priority), Arc::clone(&arc));
+            }
+            arc
+        })
+    };
+    if let Some(pool) = pool_opt {
+        pool.install(f)
+    } else {
+        let _bg = BackgroundThreadPriorityGuard::enter(bg_priority);
+        f()
+    }
+}
+
+/// Run parallel Rayon work using the most recently evaluated `HardwareGuard` pool limits (`4` threads, background I/O by default).
+pub fn run_in_default_bounded_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let (threads, bg_priority) = active_guard_pool_hints();
+    run_in_bounded_pool(threads, bg_priority, f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_throttles_on_battery_fullscreen_and_nvme_heat_unless_red_or_ignored() {
+        let cfg = HardwareGuardCfg::default();
+        let ac_ok = PowerAndIdleStatus {
+            on_ac_power: true,
+            battery_pct: Some(100),
+            power_saver: false,
+            user_idle_sec: Some(30),
+            foreground_fullscreen: false,
+        };
+        let eval_ac = decide_guard_from_inputs(&cfg, &ac_ok, Some(42), 32, false, false);
+        assert_eq!(eval_ac.effective_threads, 4);
+        assert!(!eval_ac.defer_autogc);
+        assert!(eval_ac.background_io_priority);
+
+        let bat = PowerAndIdleStatus {
+            on_ac_power: false,
+            battery_pct: Some(62),
+            ..ac_ok.clone()
+        };
+        let eval_bat = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, false);
+        assert_eq!(eval_bat.effective_threads, 2);
+        assert!(eval_bat.defer_autogc);
+
+        let eval_bat_red = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, true);
+        assert_eq!(eval_bat_red.effective_threads, 2);
+        assert!(!eval_bat_red.defer_autogc);
+
+        let eval_hot = decide_guard_from_inputs(&cfg, &ac_ok, Some(74), 32, false, false);
+        assert_eq!(eval_hot.effective_threads, 1);
+        assert!(eval_hot.defer_autogc);
+
+        let eval_ignored = decide_guard_from_inputs(&cfg, &bat, Some(74), 32, true, false);
+        assert_eq!(eval_ignored.effective_threads, 4);
+        assert!(!eval_ignored.defer_autogc);
+        assert!(!eval_ignored.background_io_priority);
+    }
+}

@@ -1,5 +1,8 @@
+use aho_corasick::AhoCorasick;
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 struct RedactPatterns {
@@ -70,19 +73,121 @@ fn patterns() -> &'static RedactPatterns {
     })
 }
 
+const REDACT_CUES: &[&str] = &[
+    "://",      // 0: url_creds
+    "bearer",   // 1: bearer
+    "key",      // 2: kv_secret
+    "token",    // 3: kv_secret
+    "secret",   // 4: kv_secret
+    "password", // 5: kv_secret
+    "sk-",      // 6: sk_key
+    "aiza",     // 7: aiza_key
+    "ghp_",     // 8..12: gh_token
+    "gho_", "ghu_", "ghs_", "ghr_",
+];
+
+const SIG_CUES: &[&str] = &[
+    "opId",     // 0: op_json / op_tok
+    "audit-",   // 1: op_tok
+    "uac-",     // 2: op_tok
+    "pid",      // 3: pid_json / pid_kv / metric_kv
+    "top=[",    // 4: top_arr
+    "Ghosts=[", // 5: ghosts_arr
+    "DupSev=[", // 6: dups_arr
+    "hits=",    // 7: hits_kv
+    "misses=",  // 8: misses_kv
+    "target=",  // 9: target_kv
+];
+
+fn redact_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    #[allow(clippy::expect_used)]
+    AC.get_or_init(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(REDACT_CUES)
+            .expect("static redaction cues")
+    })
+}
+
+fn sig_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    #[allow(clippy::expect_used)]
+    AC.get_or_init(|| AhoCorasick::new(SIG_CUES).expect("static signature cues"))
+}
+
+#[inline]
+fn has_ascii_digit(bytes: &[u8]) -> bool {
+    bytes.iter().any(u8::is_ascii_digit)
+}
+
+#[derive(Deserialize)]
+struct SigJsonHead<'a> {
+    #[serde(borrow)]
+    component: Option<&'a str>,
+    #[serde(borrow)]
+    event: Option<&'a str>,
+    #[serde(borrow)]
+    message: Option<&'a str>,
+}
+
 /// Exact parity with `ConvertTo-MaintRedactedText`, unified with API token patterns.
 #[must_use]
 pub fn redact_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    let mut mask = 0u32;
+    for mat in redact_ac().find_iter(text.as_bytes()) {
+        let bit = match mat.pattern().as_usize() {
+            0 => 1 << 0,
+            1 => 1 << 1,
+            2..=5 => 1 << 2,
+            6 => 1 << 3,
+            7 => 1 << 4,
+            _ => 1 << 5,
+        };
+        mask |= bit;
+        if mask == 0b11_1111 {
+            break;
+        }
+    }
+    if mask == 0 {
+        return text.to_owned();
+    }
     let p = patterns();
-    let s1 = p.url_creds.replace_all(text, "://***@");
-    let s2 = p.bearer.replace_all(&s1, "${1}***");
-    let s3 = p.kv_secret.replace_all(&s2, "${1}***");
-    let s4 = p.sk_key.replace_all(&s3, "sk-***");
-    let s5 = p.aiza_key.replace_all(&s4, "AIza***");
-    p.gh_token.replace_all(&s5, "gh_***").into_owned()
+    let mut cur: Cow<'_, str> = Cow::Borrowed(text);
+    if (mask & (1 << 0)) != 0 && memchr::memchr(b'@', cur.as_bytes()).is_some() {
+        if let Cow::Owned(next) = p.url_creds.replace_all(&cur, "://***@") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (mask & (1 << 1)) != 0 {
+        if let Cow::Owned(next) = p.bearer.replace_all(&cur, "${1}***") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (mask & (1 << 2)) != 0 {
+        if let Cow::Owned(next) = p.kv_secret.replace_all(&cur, "${1}***") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (mask & (1 << 3)) != 0 {
+        if let Cow::Owned(next) = p.sk_key.replace_all(&cur, "sk-***") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (mask & (1 << 4)) != 0 {
+        if let Cow::Owned(next) = p.aiza_key.replace_all(&cur, "AIza***") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (mask & (1 << 5)) != 0 {
+        if let Cow::Owned(next) = p.gh_token.replace_all(&cur, "gh_***") {
+            cur = Cow::Owned(next);
+        }
+    }
+    cur.into_owned()
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
@@ -219,7 +324,15 @@ pub fn anomaly_signature(line: &str) -> String {
     let p = patterns();
     let trimmed = line.trim_start();
     let core: String = if trimmed.starts_with('{') {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        if let Ok(head) = serde_json::from_str::<SigJsonHead<'_>>(trimmed) {
+            if let Some(msg) = head.message {
+                let cp = head.component.filter(|s| !s.is_empty()).unwrap_or("log");
+                let ev = head.event.filter(|s| !s.is_empty()).unwrap_or("evt");
+                format!("{cp}|{ev}|{msg}")
+            } else {
+                line.to_owned()
+            }
+        } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
             if let Some(msg_val) = map.get("message") {
                 let cp = map
                     .get("component")
@@ -247,23 +360,92 @@ pub fn anomaly_signature(line: &str) -> String {
         line.to_owned()
     };
 
-    let s = redact_text(&core);
-    let s = p.ts_iso.replace_all(&s, "<TS>");
-    let s = p.op_json.replace_all(&s, r#""opId":"<OP>""#);
-    let s = p.op_tok.replace_all(&s, "<OP>");
-    let s = p.hash_pid.replace_all(&s, "#<PID>");
-    let s = p.pid_json.replace_all(&s, r#""pid":<PID>"#);
-    let s = p.pid_kv.replace_all(&s, "pid=<PID>");
-    let s = p.metric_kv.replace_all(&s, "<KV>");
-    let s = p.top_arr.replace_all(&s, "top=[<TOP>]");
-    let s = p.ghosts_arr.replace_all(&s, "Ghosts=[<G>]");
-    let s = p.dups_arr.replace_all(&s, "DupSev=[<D>]");
-    let s = p.hits_kv.replace_all(&s, "hits=<N>");
-    let s = p.misses_kv.replace_all(&s, "misses=<N>");
-    let s = p.target_kv.replace_all(&s, "target=<TGT>");
-    let s = p.num_unit_long.replace_all(&s, "<N>${1}");
-    let s = p.num_unit_short.replace_all(&s, "<N>${1}");
-    let s = s.trim();
+    let red = redact_text(&core);
+    let mut cur: Cow<'_, str> = Cow::Borrowed(&red);
+    let sb = cur.as_bytes();
+    let has_digit = has_ascii_digit(sb);
+    let has_hash = memchr::memchr(b'#', sb).is_some();
+    let has_eq = memchr::memchr(b'=', sb).is_some();
+    let has_ts_sep =
+        has_digit && memchr::memchr(b'-', sb).is_some() && memchr::memchr(b':', sb).is_some();
+
+    let mut ac_mask = 0u16;
+    for mat in sig_ac().find_iter(sb) {
+        ac_mask |= 1u16 << mat.pattern().as_usize();
+    }
+
+    if has_ts_sep {
+        if let Cow::Owned(next) = p.ts_iso.replace_all(&cur, "<TS>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 0)) != 0 {
+        if let Cow::Owned(next) = p.op_json.replace_all(&cur, r#""opId":"<OP>""#) {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & 0b111) != 0 {
+        if let Cow::Owned(next) = p.op_tok.replace_all(&cur, "<OP>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if has_hash && has_digit {
+        if let Cow::Owned(next) = p.hash_pid.replace_all(&cur, "#<PID>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 3)) != 0 && has_digit {
+        if let Cow::Owned(next) = p.pid_json.replace_all(&cur, r#""pid":<PID>"#) {
+            cur = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = p.pid_kv.replace_all(&cur, "pid=<PID>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if has_eq {
+        if let Cow::Owned(next) = p.metric_kv.replace_all(&cur, "<KV>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 4)) != 0 {
+        if let Cow::Owned(next) = p.top_arr.replace_all(&cur, "top=[<TOP>]") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 5)) != 0 {
+        if let Cow::Owned(next) = p.ghosts_arr.replace_all(&cur, "Ghosts=[<G>]") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 6)) != 0 {
+        if let Cow::Owned(next) = p.dups_arr.replace_all(&cur, "DupSev=[<D>]") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 7)) != 0 && has_digit {
+        if let Cow::Owned(next) = p.hits_kv.replace_all(&cur, "hits=<N>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 8)) != 0 && has_digit {
+        if let Cow::Owned(next) = p.misses_kv.replace_all(&cur, "misses=<N>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (ac_mask & (1 << 9)) != 0 {
+        if let Cow::Owned(next) = p.target_kv.replace_all(&cur, "target=<TGT>") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if has_digit {
+        if let Cow::Owned(next) = p.num_unit_long.replace_all(&cur, "<N>${1}") {
+            cur = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = p.num_unit_short.replace_all(&cur, "<N>${1}") {
+            cur = Cow::Owned(next);
+        }
+    }
+    let s = cur.trim();
 
     if s.chars().count() > 200 {
         let mut out: String = s.chars().take(197).collect();

@@ -24,12 +24,12 @@ pub use network_cfg::{
 };
 pub use policy::{
     AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DeployPipelineCfg,
-    DevMemorySyncCfg, DohDefaultsCfg, GeminiGovCfg, HotReloadCfg, InferenceGovCfg, LocaleTriplet,
-    McpProfileCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy, RuntimeMonCfg, RuntimePoolsCfg,
-    ScanZoneCfg, ScheduledTaskTemplateSpec, SystemTuningCfg, TasksCatalogCfg, ThresholdsCfg,
-    WorkspaceAliasCfg, WslCleanCfg, WslGovCfg, DEFAULT_A6_MIN_REPORT_MB,
-    DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB, DEFAULT_CARGO_CAP_RED_MB,
-    DEFAULT_CARGO_CAP_YELLOW_MB, DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
+    DevMemorySyncCfg, DohDefaultsCfg, GeminiGovCfg, HardwareGuardCfg, HotReloadCfg,
+    InferenceGovCfg, LocaleTriplet, McpProfileCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy,
+    RuntimeMonCfg, RuntimePoolsCfg, ScanZoneCfg, ScheduledTaskTemplateSpec, SystemTuningCfg,
+    TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
+    DEFAULT_A6_MIN_REPORT_MB, DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB,
+    DEFAULT_CARGO_CAP_RED_MB, DEFAULT_CARGO_CAP_YELLOW_MB, DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
     DEFAULT_CARGO_INCREMENTAL_WINDOW_H, DEFAULT_CARGO_SWEEP_DAYS_GREEN,
     DEFAULT_CARGO_SWEEP_DAYS_PRESSURE, DEFAULT_DORMANT_ARTIFACT_MIN_MB,
     DEFAULT_DORMANT_MIN_AGE_DAYS, DEFAULT_DORMANT_TOOL_MIN_MB, DEFAULT_GOV_C_LOW_COOLDOWN_H,

@@ -18,6 +18,7 @@ maint-core = { workspace = true, features = ["sqlite"] }
 maint-win32.workspace = true
 chrono.workspace = true
 flate2.workspace = true
+memchr.workspace = true
 rayon.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

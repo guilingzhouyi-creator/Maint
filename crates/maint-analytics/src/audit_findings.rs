@@ -257,33 +257,40 @@ fn scan_blind_spot_dirs(
         dedup_hardlinks: true,
         max_tracked_file_ids: 200_000,
     };
-    let mut list: Vec<AuditFinding> = targets
-        .into_par_iter()
-        .filter_map(|(title, low, p, is_appdata_scope)| {
-            let b = get_dir_stats_kernel(&p, kopts).physical_bytes;
-            if b < min_bytes {
-                return None;
-            }
-            let orphan =
-                is_appdata_scope && is_orphan_app_candidate(policy, &p, &low, get_installed());
-            let note = if orphan {
-                "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
-            } else {
-                "CLI/工具/运行态盲区观测（>=250MB）"
-            };
-            Some(make_finding(FindingInput {
-                id: "F",
-                name: &title,
-                path: &p,
-                bytes: b,
-                approval: "只报告",
-                elevate: false,
-                cleanable: false,
-                running_lock: false,
-                note,
-            }))
-        })
-        .collect();
+    let mut list: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
+        crate::compute_guard::evaluate_hardware_guard(&policy.hardware_guard, false, false)
+            .effective_threads,
+        policy.hardware_guard.background_io_priority,
+        || {
+            targets
+                .into_par_iter()
+                .filter_map(|(title, low, p, is_appdata_scope)| {
+                    let b = get_dir_stats_kernel(&p, kopts).physical_bytes;
+                    if b < min_bytes {
+                        return None;
+                    }
+                    let orphan = is_appdata_scope
+                        && is_orphan_app_candidate(policy, &p, &low, get_installed());
+                    let note = if orphan {
+                        "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
+                    } else {
+                        "CLI/工具/运行态盲区观测（>=250MB）"
+                    };
+                    Some(make_finding(FindingInput {
+                        id: "F",
+                        name: &title,
+                        path: &p,
+                        bytes: b,
+                        approval: "只报告",
+                        elevate: false,
+                        cleanable: false,
+                        running_lock: false,
+                        note,
+                    }))
+                })
+                .collect()
+        },
+    );
     list.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     list.truncate(20);
     list
@@ -350,42 +357,44 @@ fn collect_dev_drive_cargo_zone(
                 }
             }
         }
-        let b2_items: Vec<AuditFinding> = buckets
-            .into_par_iter()
-            .filter_map(|bkt| {
-                // DevDrive (ReFS) cargo-build buckets never carry NTFS LZX compression; deduplicate hardlinked FileIds.
-                let b = get_dir_stats_kernel(
-                    &bkt,
-                    KernelDirScanOpts {
-                        compute_physical: true,
-                        probe_wof_physical: false,
-                        dedup_hardlinks: true,
-                        max_tracked_file_ids: 250_000,
-                    },
-                )
-                .physical_bytes;
-                if b < 512 * 1024 * 1024 {
-                    return None;
-                }
-                let rel = bkt
-                    .strip_prefix(cb)
-                    .map(|r| r.display().to_string())
-                    .unwrap_or_default();
-                let locked = is_file_locked(&bkt.join(".cargo-lock"));
-                let title = format!("全局 Cargo build-dir ({rel})");
-                Some(make_finding(FindingInput {
-                    id: "B2",
-                    name: &title,
-                    path: &bkt,
-                    bytes: b,
-                    approval: "按R1",
-                    elevate: false,
-                    cleanable: false,
-                    running_lock: locked,
-                    note: "[DevDrive] 可用 cargo sweep 或 AutoGc 裁剪",
-                }))
-            })
-            .collect();
+        let b2_items: Vec<AuditFinding> = crate::compute_guard::run_in_default_bounded_pool(|| {
+            buckets
+                .into_par_iter()
+                .filter_map(|bkt| {
+                    // DevDrive (ReFS) cargo-build buckets never carry NTFS LZX compression; deduplicate hardlinked FileIds.
+                    let b = get_dir_stats_kernel(
+                        &bkt,
+                        KernelDirScanOpts {
+                            compute_physical: true,
+                            probe_wof_physical: false,
+                            dedup_hardlinks: true,
+                            max_tracked_file_ids: 250_000,
+                        },
+                    )
+                    .physical_bytes;
+                    if b < 512 * 1024 * 1024 {
+                        return None;
+                    }
+                    let rel = bkt
+                        .strip_prefix(cb)
+                        .map(|r| r.display().to_string())
+                        .unwrap_or_default();
+                    let locked = is_file_locked(&bkt.join(".cargo-lock"));
+                    let title = format!("全局 Cargo build-dir ({rel})");
+                    Some(make_finding(FindingInput {
+                        id: "B2",
+                        name: &title,
+                        path: &bkt,
+                        bytes: b,
+                        approval: "按R1",
+                        elevate: false,
+                        cleanable: false,
+                        running_lock: locked,
+                        note: "[DevDrive] 可用 cargo sweep 或 AutoGc 裁剪",
+                    }))
+                })
+                .collect()
+        });
         by_zone
             .entry(ScanZone::DevDrive)
             .or_default()
@@ -501,44 +510,47 @@ pub fn scan_audit_findings_dynamic(
 
     let sys_drv = env.sys_drive.clone();
     let rule_default_min_bytes = policy.thresholds.resolved_rule_default_min_mb() * 1_048_576;
-    let probed: Vec<(String, AuditFinding)> = rules
-        .par_iter()
-        .filter_map(|r| {
-            let ev = evaluate_registered_rule_precise(r, &env, policy, full_scan)?;
-            let b = ev.matched_physical_bytes;
-            if b < r.min_report_bytes {
-                return None;
-            }
-            if let Some(trig_gb) = r.trigger_gb {
-                if (b as f64 / 1_073_741_824.0) < trig_gb && r.approval != "只报告" {
-                    // Below trigger_gb -> keep informational only if >= configured min, else skip noise
-                    if b < rule_default_min_bytes {
+    let probed: Vec<(String, AuditFinding)> =
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            rules
+                .par_iter()
+                .filter_map(|r| {
+                    let ev = evaluate_registered_rule_precise(r, &env, policy, full_scan)?;
+                    let b = ev.matched_physical_bytes;
+                    if b < r.min_report_bytes {
                         return None;
                     }
-                }
-            }
-            let locked = r
-                .lock_procs
-                .iter()
-                .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
-            let cleanable_eff = r.cleanable
-                && b > 0
-                && !ev.is_protected
-                && r.trigger_gb
-                    .is_none_or(|tg| (b as f64 / 1_073_741_824.0) >= tg);
-            Some((
-                r.zone_id.clone(),
-                r.project(
-                    &ev,
-                    &AuditFindingProjCtx {
-                        cleanable_eff,
-                        running_lock: locked,
-                        fallback_recycle_root: format!("{sys_drv}\\$Recycle.Bin"),
-                    },
-                ),
-            ))
-        })
-        .collect();
+                    if let Some(trig_gb) = r.trigger_gb {
+                        if (b as f64 / 1_073_741_824.0) < trig_gb && r.approval != "只报告" {
+                            // Below trigger_gb -> keep informational only if >= configured min, else skip noise
+                            if b < rule_default_min_bytes {
+                                return None;
+                            }
+                        }
+                    }
+                    let locked = r
+                        .lock_procs
+                        .iter()
+                        .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
+                    let cleanable_eff = r.cleanable
+                        && b > 0
+                        && !ev.is_protected
+                        && r.trigger_gb
+                            .is_none_or(|tg| (b as f64 / 1_073_741_824.0) >= tg);
+                    Some((
+                        r.zone_id.clone(),
+                        r.project(
+                            &ev,
+                            &AuditFindingProjCtx {
+                                cleanable_eff,
+                                running_lock: locked,
+                                fallback_recycle_root: format!("{sys_drv}\\$Recycle.Bin"),
+                            },
+                        ),
+                    ))
+                })
+                .collect()
+        });
     for (zid, f) in probed {
         by_zone.entry(zid).or_default().push(f.clone());
         items.push(f);

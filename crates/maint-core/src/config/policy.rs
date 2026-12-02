@@ -1374,6 +1374,71 @@ impl Default for RuntimePoolsCfg {
     }
 }
 
+/// Hardware-safety guardrails controlling bounded scan concurrency, background I/O priority, NVMe thermals, and SIMD mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareGuardCfg {
+    pub enabled: bool,
+    pub max_scan_threads: usize,
+    pub battery_scan_threads: usize,
+    pub background_io_priority: bool,
+    pub defer_autogc_on_battery: bool,
+    pub defer_autogc_on_fullscreen: bool,
+    pub nvme_temp_throttle_c: i64,
+    pub nvme_temp_defer_c: i64,
+    pub nvme_temp_cache_ttl_sec: f64,
+    pub simd_mode: String,
+}
+
+impl Default for HardwareGuardCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_scan_threads: 4,
+            battery_scan_threads: 2,
+            background_io_priority: true,
+            defer_autogc_on_battery: true,
+            defer_autogc_on_fullscreen: true,
+            nvme_temp_throttle_c: 65,
+            nvme_temp_defer_c: 72,
+            nvme_temp_cache_ttl_sec: 15.0,
+            simd_mode: "auto".to_owned(),
+        }
+    }
+}
+
+impl HardwareGuardCfg {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_scan_threads == 0 || self.battery_scan_threads == 0 {
+            return Err(MaintError::InvalidConfig(
+                "hardware_guard.max_scan_threads and battery_scan_threads must be >= 1".to_owned(),
+            ));
+        }
+        if self.nvme_temp_throttle_c <= 0
+            || self.nvme_temp_defer_c < self.nvme_temp_throttle_c
+            || self.nvme_temp_defer_c > 120
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "hardware_guard NVMe thermal thresholds invalid: throttle={}C defer={}C",
+                self.nvme_temp_throttle_c, self.nvme_temp_defer_c
+            )));
+        }
+        if !self.nvme_temp_cache_ttl_sec.is_finite() || self.nvme_temp_cache_ttl_sec < 0.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "hardware_guard.nvme_temp_cache_ttl_sec must be finite and >= 0 (got {})",
+                self.nvme_temp_cache_ttl_sec
+            )));
+        }
+        let m = self.simd_mode.trim();
+        if !matches!(m, "auto" | "sse2" | "scalar") {
+            return Err(MaintError::InvalidConfig(format!(
+                "hardware_guard.simd_mode must be 'auto', 'sse2', or 'scalar' (got '{m}')"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Policy {
@@ -1410,6 +1475,7 @@ pub struct Policy {
     pub hot_reload: HotReloadCfg,
     pub tasks_catalog: TasksCatalogCfg,
     pub runtime_pools: RuntimePoolsCfg,
+    pub hardware_guard: HardwareGuardCfg,
     pub memory_bridge: MemoryBridgeCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub registered_zones: Vec<RecognitionZoneSpec>,
@@ -1446,6 +1512,7 @@ impl Policy {
     pub fn validate(&self) -> Result<()> {
         let t = &self.thresholds;
         self.autogc.validate()?;
+        self.hardware_guard.validate()?;
         for (name, v) in [
             ("thresholds.m1_healthy_gb", t.m1_healthy_gb),
             ("thresholds.m1_full_gb", t.m1_full_gb),

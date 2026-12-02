@@ -269,21 +269,23 @@ fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessI
             .cloned()
             .unwrap_or_else(|| (spi.Reserved2 as usize as u32, String::new()));
 
-        let name = if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
+        let (name, name_lower) = if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
             let bptr = spi.ImageName.Buffer as usize;
             let base_ptr = buf.as_ptr() as usize;
             let wchar_cnt = (spi.ImageName.Length as usize) / 2;
             if bptr >= base_ptr && bptr + wchar_cnt * 2 <= base_ptr + buf.len() {
                 // SAFETY: `ImageName.Buffer` points inside our live `buf` within checked bounds.
                 let slice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
-                String::from_utf16_lossy(slice)
+                crate::simd_utf16::utf16_decode_with_lower(slice)
             } else {
-                fallback_name
+                let low = fallback_name.to_ascii_lowercase();
+                (fallback_name, low)
             }
         } else if pid == 0 {
-            "Idle".to_owned()
+            ("Idle".to_owned(), "idle".to_owned())
         } else {
-            fallback_name
+            let low = fallback_name.to_ascii_lowercase();
+            (fallback_name, low)
         };
 
         // NT `SYSTEM_PROCESS_INFORMATION` Reserved1[24..48]: CreateTime(24..32), UserTime(32..40), KernelTime(40..48).
@@ -325,7 +327,7 @@ fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessI
         result.push(WinProcessInfo {
             pid,
             ppid,
-            name_lower: name.to_ascii_lowercase(),
+            name_lower,
             name: stem.to_owned(),
             private_mb: round_n(spi.PrivatePageCount as f64 / 1_048_576.0, 1),
             working_set_mb: round_n(spi.WorkingSetSize as f64 / 1_048_576.0, 1),

@@ -4,6 +4,7 @@ pub mod autogc;
 pub mod charts;
 pub mod clean;
 pub mod clean_catalog;
+pub mod compute_guard;
 pub mod context_telemetry;
 pub mod dedup;
 pub mod discovery;

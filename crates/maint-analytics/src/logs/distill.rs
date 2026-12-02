@@ -17,7 +17,6 @@ use maint_win32::sync::with_named_mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 /// Deduplicated ±N-day anomaly distill engine matching `Invoke-MaintLogDistill` (v4).
@@ -141,19 +140,18 @@ pub fn invoke_maint_log_distill(
                 continue;
             };
             let fname = fpath.file_name().and_then(|s| s.to_str()).unwrap_or("log");
-            let reader = BufReader::new(f);
-            for (idx, line_res) in reader.lines().enumerate() {
-                let Ok(ln) = line_res else { continue };
-                if ln.len() < 4 {
-                    continue;
+            let _ = maint_core::for_each_line_memchr(f, |idx, raw_line| {
+                if raw_line.len() < 4 {
+                    return;
                 }
+                let ln = String::from_utf8_lossy(raw_line);
                 if let Some(irx) = &ign_rx {
                     if irx.is_match(&ln) {
-                        continue;
+                        return;
                     }
                 }
                 if !anom_rx.is_match(&ln) {
-                    continue;
+                    return;
                 }
                 seen += 1;
                 let utc = get_line_utc(&ln, fallback_utc);
@@ -217,7 +215,7 @@ pub fn invoke_maint_log_distill(
                 if !op_id_val.is_empty() {
                     agg.op_ids.insert(op_id_val);
                 }
-            }
+            });
         }
 
         let max_files = cfg.distill.max_context_files.max(1);

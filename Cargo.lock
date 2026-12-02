@@ -421,6 +421,7 @@ dependencies = [
  "flate2",
  "maint-core",
  "maint-win32",
+ "memchr",
  "rayon",
  "regex",
  "rusqlite",
@@ -452,9 +453,11 @@ dependencies = [
 name = "maint-core"
 version = "0.7.0"
 dependencies = [
+ "aho-corasick",
  "chrono",
  "flate2",
  "hex",
+ "memchr",
  "parking_lot",
  "regex",
  "rusqlite",
