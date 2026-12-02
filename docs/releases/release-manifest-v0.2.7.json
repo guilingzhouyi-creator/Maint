@@ -1,0 +1,219 @@
+{
+  "schema": 1,
+  "version": "0.2.7",
+  "previousVersion": "0.2.6",
+  "releaseDate": "2026-12-02",
+  "generatedAtUtc": "2026-12-02T04:22:10Z",
+  "sourceRange": "v0.2.6..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "",
+  "commits": [
+    {
+      "shortHash": "2967baa",
+      "kind": "fix",
+      "scope": "analytics,gc",
+      "description": "match compressed SQLite/CLI Magpie caches and legacy LZX ledger",
+      "details": [
+        "Pass gob_stems and mp_distill_ids into SqliteAgentCtx and compute sha256(<db_path>#<session_id>) via native OS path normalization (join_native_rel), recovering opencode (396) and zcode (28) hits",
+        "Extend antigravity collector with transcript_full.jsonl / transcript.jsonl fallback matching so antigravity-cli matches Magpie calls-v15 (7/8) without double-counting",
+        "Populate magpie_distilled across Codex and WorkBuddy/DSH collectors and count session-subdir calls-v15 hits in collect_misc_light_agent (ignoring plugins)",
+        "Recognize legacy 'LZX Compact' category alongside *NtfsCompact in gc/analytics.rs"
+      ],
+      "breaking": false,
+      "section": "### Fixed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.2.6",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 8,
+    "insertions": 282,
+    "deletions": 41,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 8,
+        "insertions": 282,
+        "deletions": 41,
+        "samplePaths": [
+          "crates/maint-analytics/src/gc/analytics.rs",
+          "crates/maint-analytics/src/sessions_antigravity/collector.rs",
+          "crates/maint-analytics/src/sessions_antigravity/mod.rs",
+          "crates/maint-analytics/src/sessions_antigravity/protobuf_db.rs",
+          "crates/maint-analytics/src/sessions_other/codex.rs",
+          "crates/maint-analytics/src/sessions_other/desktop_agents.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9378816,
+      "sha256": "5af74f72fb89452e2665bd5df333402b7779224a1e7af7d8d1e1c8d69eecf403",
+      "prevBytes": 9371648,
+      "prevSource": "v0.2.6",
+      "deltaBytes": 7168,
+      "deltaPct": 0.08
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2921472,
+      "sha256": "3008e03ac8c74cb706a11774023ffccec485df40f80b9296e842fb7f98e57212",
+      "prevBytes": 2921472,
+      "prevSource": "v0.2.6",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 6643712,
+      "sha256": "2d0288fc12978e3d467a1c50ad148ed13f76ed1c611a633db2a309314612ab86",
+      "prevBytes": 6637056,
+      "prevSource": "v0.2.6",
+      "deltaBytes": 6656,
+      "deltaPct": 0.1
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 2,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 9527808.0,
+        "current": 9378816.0,
+        "maxSla": 11000000.0,
+        "deltaPct": -1.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2887168.0,
+        "current": 2921472.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 1.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 7407616.0,
+        "current": 6643712.0,
+        "maxSla": 9000000.0,
+        "deltaPct": -10.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 4795.1,
+        "current": 3975.55,
+        "maxSla": 25000.0,
+        "deltaPct": -17.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 145.67,
+        "current": 159.48,
+        "maxSla": 300.0,
+        "deltaPct": 9.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 1029.38,
+        "current": 2155.55,
+        "maxSla": 2500.0,
+        "deltaPct": 109.4,
+        "status": "WARN"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 148.46,
+        "current": 159.06,
+        "maxSla": 2500.0,
+        "deltaPct": 7.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 501.06,
+        "current": 917.76,
+        "maxSla": 2000.0,
+        "deltaPct": 83.2,
+        "status": "WARN"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 796
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 16066
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 243
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "128 passed, 0 failed, 0 ignored across 8 active suites (11 total test targets)",
+      "durationMs": 61723
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked --bins",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries (`--locked`)",
+      "durationMs": 133448
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.2.7` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=2)",
+      "durationMs": 102734
+    }
+  ]
+}

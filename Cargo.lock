@@ -415,7 +415,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "maint-analytics"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "flate2",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "maint-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "maint-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "flate2",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "maint-win32"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "libloading",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "maintd-sys"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "clap",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "maintd-user"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "clap",

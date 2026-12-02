@@ -5,6 +5,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-02
+
+### Fixed
+- **analytics,gc**: match compressed SQLite/CLI Magpie caches and legacy LZX ledger (`2967baa`)
+  - Pass gob_stems and mp_distill_ids into SqliteAgentCtx and compute sha256(<db_path>#<session_id>) via native OS path normalization (join_native_rel), recovering opencode (396) and zcode (28) hits
+  - Extend antigravity collector with transcript_full.jsonl / transcript.jsonl fallback matching so antigravity-cli matches Magpie calls-v15 (7/8) without double-counting
+  - Populate magpie_distilled across Codex and WorkBuddy/DSH collectors and count session-subdir calls-v15 hits in collect_misc_light_agent (ignoring plugins)
+  - Recognize legacy 'LZX Compact' category alongside *NtfsCompact in gc/analytics.rs
+
 ## [0.2.6] - 2026-12-02
 
 ### Added
