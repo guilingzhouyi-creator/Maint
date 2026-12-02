@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Added
+- **core,win32,analytics,cli,daemons**: Stage 17 deploy pipeline with shadow UAC, auto-rollback, daemon hot-reload, and kernel pooling (`4dc5aca`)
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
