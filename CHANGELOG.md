@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-02
+
+### Added
+- **cli,core,analytics,daemons**: Stage 21 PE32+ size reduction, kernel probe/sort tuning, and dev-ops domain isolation (`f9ef19b`)
+
 ## [0.9.0] - 2026-12-02
 
 ### Added
