@@ -1,5 +1,15 @@
 use super::runner::AuditConstraintRow;
+use maint_core::config::DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB;
 use serde_json::{json, Value};
+
+fn safe_cleanup_categories_csv() -> String {
+    crate::clean::CLEANUP_RULES
+        .iter()
+        .filter(|r| r.action_tier == "T1_USER_AUTO_SAFE")
+        .map(|r| r.id)
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 fn action_entry(
     id: &str,
@@ -24,6 +34,22 @@ pub fn build_next_actions(
     totals: &Value,
     sys_drv: &str,
 ) -> Vec<Value> {
+    build_next_actions_with_threshold(
+        constraints,
+        totals,
+        sys_drv,
+        DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB,
+    )
+}
+
+/// Derive concrete `triage.nextActions` using policy-configured `cleanable_trigger_mb`.
+#[must_use]
+pub fn build_next_actions_with_threshold(
+    constraints: &[AuditConstraintRow],
+    totals: &Value,
+    sys_drv: &str,
+    cleanable_trigger_mb: u64,
+) -> Vec<Value> {
     let mut actions: Vec<Value> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut push_unique = |act: Value| {
@@ -37,20 +63,21 @@ pub fn build_next_actions(
         }
     };
 
+    let trig_mb = cleanable_trigger_mb.max(1);
     let cleanable_bytes = totals
         .get("cleanableBytes")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if cleanable_bytes > 500 * 1_048_576 {
+    if cleanable_bytes > trig_mb * 1_048_576 {
         let mb = (cleanable_bytes as f64 / 1_048_576.0).round() as u64;
         push_unique(action_entry(
             "clean.plan_safe",
             "T1_USER_AUTO_SAFE",
-            format!("{sys_drv} cleanable cache reached {mb}MB (>500MB)"),
+            format!("{sys_drv} cleanable cache reached {mb}MB (>{trig_mb}MB)"),
             vec![
                 "clean".to_owned(),
                 "--categories".to_owned(),
-                "A1,A3,A4,A8,A12,A13,A15".to_owned(),
+                safe_cleanup_categories_csv(),
             ],
             Some("clean"),
         ));

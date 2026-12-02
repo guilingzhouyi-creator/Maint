@@ -9,50 +9,49 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// Evaluate R: drive watermark level against configured Yellow/Red thresholds.
+/// Evaluate Dev Drive watermark level against configured `gb` or volume-`pct` thresholds.
 #[must_use]
-pub fn evaluate_r_watermark(r_free_gb: Option<f64>, cfg: &AutoGcCfg) -> &'static str {
-    let yellow = if cfg.watermark_yellow_gb > 0.0 {
-        cfg.watermark_yellow_gb
-    } else {
-        35.0
+pub fn evaluate_dev_watermark(
+    r_free_gb: Option<f64>,
+    r_size_gb: Option<f64>,
+    cfg: &AutoGcCfg,
+) -> &'static str {
+    let Some(free_gb) = r_free_gb else {
+        return "GREEN";
     };
-    let red = if cfg.watermark_red_gb > 0.0 {
-        cfg.watermark_red_gb
+    if cfg.normalized_watermark_mode() == "pct" {
+        if let Some(size_gb) = r_size_gb.filter(|&s| s > 0.0) {
+            let free_pct = (free_gb / size_gb) * 100.0;
+            let red_pct = cfg.resolved_watermark_red_pct();
+            let yellow_pct = cfg.resolved_watermark_yellow_pct().max(red_pct);
+            return if free_pct < red_pct {
+                "RED"
+            } else if free_pct < yellow_pct {
+                "YELLOW"
+            } else {
+                "GREEN"
+            };
+        }
+    }
+    let red = cfg.resolved_watermark_red_gb();
+    let yellow = cfg.resolved_watermark_yellow_gb().max(red);
+    if free_gb < red {
+        "RED"
+    } else if free_gb < yellow {
+        "YELLOW"
     } else {
-        22.0
-    };
-    match r_free_gb {
-        Some(r) if r < red => "RED",
-        Some(r) if r < yellow => "YELLOW",
-        _ => "GREEN",
+        "GREEN"
     }
 }
 
+/// Evaluate R: drive watermark level against configured Yellow/Red GB thresholds.
+#[must_use]
+pub fn evaluate_r_watermark(r_free_gb: Option<f64>, cfg: &AutoGcCfg) -> &'static str {
+    evaluate_dev_watermark(r_free_gb, None, cfg)
+}
+
 pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64 {
-    match watermark {
-        "RED" => {
-            if cfg.sccache_cap_red_gb > 0.0 {
-                cfg.sccache_cap_red_gb
-            } else {
-                4.0
-            }
-        }
-        "YELLOW" => {
-            if cfg.sccache_cap_yellow_gb > 0.0 {
-                cfg.sccache_cap_yellow_gb
-            } else {
-                8.0
-            }
-        }
-        _ => {
-            if cfg.sccache_cap_green_gb > 0.0 {
-                cfg.sccache_cap_green_gb
-            } else {
-                12.0
-            }
-        }
-    }
+    cfg.resolved_sccache_cap_gb(watermark)
 }
 
 pub(super) fn append_gc_log(log_path: &Path, line: &str) {
@@ -766,10 +765,11 @@ pub(super) fn scan_dormant_tools(
     localapp: &str,
     appdata: &str,
     dev_root: Option<&Path>,
+    cfg: &AutoGcCfg,
 ) -> Vec<DormantToolEntry> {
-    let min_bytes: u64 = 64 * 1024 * 1024;
-    let min_age_days = 30.0_f64;
-    let skip_dot: HashSet<&'static str> = [
+    let min_bytes: u64 = cfg.resolved_dormant_tool_min_mb() * 1_048_576;
+    let min_age_days = cfg.resolved_dormant_min_age_days();
+    let mut skip_dot: HashSet<String> = [
         ".cargo",
         ".rustup",
         ".gemini",
@@ -786,8 +786,9 @@ pub(super) fn scan_dormant_tools(
         ".pnpm-store",
     ]
     .into_iter()
+    .map(str::to_owned)
     .collect();
-    let skip_appdata: HashSet<&'static str> = [
+    let mut skip_appdata: HashSet<String> = [
         "microsoft",
         "windows",
         "temp",
@@ -804,15 +805,12 @@ pub(super) fn scan_dormant_tools(
         "peerdistrep",
         "antigravity",
         "code",
-        "qq",
-        "tencent",
-        "bilibili",
     ]
     .into_iter()
+    .map(str::to_owned)
     .collect();
-    let skip_r: HashSet<&'static str> = [
+    let mut skip_r: HashSet<String> = [
         "code",
-        "dev-memory",
         "cargo-build",
         "cargo-build-nightly",
         "sccache",
@@ -824,7 +822,19 @@ pub(super) fn scan_dormant_tools(
         "system volume information",
     ]
     .into_iter()
+    .map(str::to_owned)
     .collect();
+    for raw in &cfg.dormant_skip_extra {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        if low.starts_with('.') {
+            skip_dot.insert(low.clone());
+        }
+        skip_appdata.insert(low.clone());
+        skip_r.insert(low);
+    }
 
     let mut check_dirs: Vec<(String, PathBuf, &'static str)> = Vec::new();
     if let Ok(rd) = fs::read_dir(home) {

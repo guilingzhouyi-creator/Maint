@@ -180,9 +180,25 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let pwr_idle = query_power_and_idle_status();
     let defer_heavy = (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
-    let r_red = or_pos_f64(policy.autogc.watermark_red_gb, 20.0);
+    let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {
+        dev_drv_prefix.and_then(|dd| {
+            let want = dd.trim_end_matches(['\\', '/']);
+            maint_win32::filesystem_ntfs::query_fixed_volumes()
+                .into_iter()
+                .find(|v| {
+                    v.drive
+                        .trim_end_matches(['\\', '/'])
+                        .eq_ignore_ascii_case(want)
+                })
+                .map(|v| v.size_gb)
+        })
+    } else {
+        None
+    };
+    let dev_red = dev_drv_prefix.is_some()
+        && crate::autogc::evaluate_dev_watermark(Some(r_free), r_size_opt, &policy.autogc) == "RED";
     let c_full = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
-    let emergency = c_free < c_full || (dev_drv_prefix.is_some() && r_free < r_red);
+    let emergency = c_free < c_full || dev_red;
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
     let zones = effective_recognition_zones(policy);
     let sel = select_dynamic_zones(
@@ -388,6 +404,7 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
     delta_since
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_triage_value(
     constraints: &[AuditConstraintRow],
     totals: &Value,
@@ -396,6 +413,7 @@ pub(super) fn build_triage_value(
     pass_cnt: usize,
     tot_cnt: usize,
     inc_cnt: usize,
+    cleanable_trigger_mb: u64,
 ) -> Value {
     let mut anom_counts = BTreeMap::from([
         ("critical".to_owned(), 0usize),
@@ -416,7 +434,12 @@ pub(super) fn build_triage_value(
             anomalies.push(json!({ "id": c.id, "sev": c.sev, "tier": c.tier, "detail": c.detail }));
         }
     }
-    let next_actions = super::triage::build_next_actions(constraints, totals, sys_drv);
+    let next_actions = super::triage::build_next_actions_with_threshold(
+        constraints,
+        totals,
+        sys_drv,
+        cleanable_trigger_mb,
+    );
     json!({
         "verdict": verdict,
         "constraintsPass": pass_cnt,

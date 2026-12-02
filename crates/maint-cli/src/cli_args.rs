@@ -163,6 +163,16 @@ pub(crate) enum Cmd {
         ids: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         categories: Vec<String>,
+        #[arg(long)]
+        watermark_mode: Option<String>,
+        #[arg(long)]
+        yellow_gb: Option<f64>,
+        #[arg(long)]
+        red_gb: Option<f64>,
+        #[arg(long)]
+        yellow_pct: Option<f64>,
+        #[arg(long)]
+        red_pct: Option<f64>,
     },
     Clean {
         #[arg(long, value_delimiter = ',')]

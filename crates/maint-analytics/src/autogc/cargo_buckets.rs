@@ -4,7 +4,7 @@ use super::scanners::{
     bucket_top_level_crates, collect_redundant_incremental_sessions, discover_live_cargo_roots,
     is_bucket_locked, latest_write_age_days, match_bucket_manifest,
 };
-use maint_core::config::{or_pos_f64, Policy};
+use maint_core::config::{AutoGcCfg, Policy};
 use maint_win32::filesystem_ntfs::get_dir_stats_fast;
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct CargoBucketScanCtx<'a> {
     pub policy: &'a Policy,
+    pub autogc: &'a AutoGcCfg,
     pub opts: &'a AutoGcOpts<'a>,
     pub home: &'a Path,
     pub dev_root_opt: Option<&'a Path>,
@@ -37,6 +38,7 @@ pub(super) fn scan_cargo_buckets_into(
 ) {
     let CargoBucketScanCtx {
         policy,
+        autogc,
         opts,
         home,
         dev_root_opt,
@@ -58,16 +60,12 @@ pub(super) fn scan_cargo_buckets_into(
         return;
     };
 
-    let base_cap_mb = match watermark {
-        "RED" => 4096u64,
-        "YELLOW" => 6144u64,
-        _ => 8192u64,
-    };
-    let sweep_days = if watermark == "GREEN" && !opts.force_cargo_sweep {
-        14
-    } else {
-        7
-    };
+    let base_cap_mb = autogc.resolved_cargo_cap_mb(watermark);
+    let sweep_days = autogc.resolved_cargo_sweep_days(watermark, opts.force_cargo_sweep);
+    let min_report_bytes = autogc.resolved_cargo_bucket_min_report_mb() * 1_048_576;
+    let inc_window_h = autogc.resolved_cargo_incremental_window_hours();
+    let inc_keep = autogc.resolved_cargo_incremental_keep_sessions();
+    let red_soft_cap_mb = autogc.resolved_cargo_cap_mb("RED");
     let mut buckets: Vec<PathBuf> = Vec::new();
     if let Ok(l1) = fs::read_dir(&cargo_build_root) {
         for e1 in l1.flatten() {
@@ -87,7 +85,7 @@ pub(super) fn scan_cargo_buckets_into(
         .into_par_iter()
         .map(|bkt| {
             let b_stats = get_dir_stats_fast(&bkt, true);
-            if b_stats.physical_bytes < 512 * 1024 * 1024 {
+            if b_stats.physical_bytes < min_report_bytes {
                 return (b_stats.physical_bytes, None);
             }
             let locked = is_bucket_locked(&bkt, cargo_busy);
@@ -99,7 +97,7 @@ pub(super) fn scan_cargo_buckets_into(
             let (age_days, _) = latest_write_age_days(&bkt, 2);
             let is_orphan = matched.is_none() && age_days >= 3.0;
             let inc_res = if !is_orphan {
-                collect_redundant_incremental_sessions(&bkt, 6.0, 1)
+                collect_redundant_incremental_sessions(&bkt, inc_window_h, inc_keep)
             } else {
                 (0, Vec::new())
             };
@@ -127,7 +125,7 @@ pub(super) fn scan_cargo_buckets_into(
     let cargo_build_tot_bytes: u64 = scanned_buckets.iter().map(|(phys, _)| *phys).sum();
     // Apply soft 4 GiB per-bucket target when cumulative cargo-build exceeds 16 GiB across buckets.
     let cap_mb = if cargo_build_tot_bytes > 16 * 1_073_741_824 {
-        base_cap_mb.min(4096)
+        base_cap_mb.min(red_soft_cap_mb)
     } else {
         base_cap_mb
     };
@@ -213,8 +211,9 @@ pub(super) fn scan_cargo_buckets_into(
                 reclaimable_bytes: recl_b,
                 safe_auto: is_orphan
                     && !locked
-                    && (recl_b as f64 / 1_073_741_824.0)
-                        <= or_pos_f64(policy.autogc.tier1_max_item_gb, 2.0),
+                    && autogc
+                        .resolved_tier1_max_item_gb()
+                        .is_none_or(|cap| (recl_b as f64 / 1_073_741_824.0) <= cap),
                 locked,
                 reason: format!(
                     "闲置{age_days}天; 特征crate=[{}]",

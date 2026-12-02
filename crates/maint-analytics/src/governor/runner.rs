@@ -492,7 +492,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             false
         };
 
-        // Watermark AutoGc trigger (aligned with yellow watermark 35.0GB + smoothed EWMA burn-rate awareness)
+        // Watermark AutoGc trigger (aligned with AutoGc watermark + smoothed EWMA burn-rate awareness)
         let mut auto_gc_triggered = false;
         if let Some(cur_r) = r_free {
             match (
@@ -519,11 +519,35 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let r_burn_gb_day = state.r_burn_ema_gb_day;
         if !opts.dry_run && policy.autogc.governor_auto_trigger {
             let c_free_val = c_free.unwrap_or(999.0);
-            let r_yellow_lim = or_pos_f64(
-                policy.autogc.auto_prune_r_drive_below_gb,
-                or_pos_f64(policy.autogc.watermark_yellow_gb, 35.0),
-            );
-            let r_below_yellow = r_free.is_some_and(|r| r < r_yellow_lim);
+            let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {
+                policy.resolved_dev_drive_prefix().and_then(|dd| {
+                    let want = dd.trim_end_matches(['\\', '/']).to_owned();
+                    maint_win32::filesystem_ntfs::query_fixed_volumes()
+                        .into_iter()
+                        .find(|v| {
+                            v.drive
+                                .trim_end_matches(['\\', '/'])
+                                .eq_ignore_ascii_case(&want)
+                        })
+                        .map(|v| v.size_gb)
+                })
+            } else {
+                None
+            };
+            let r_yellow_gb = if policy.autogc.normalized_watermark_mode() == "pct" {
+                if let Some(sz) = r_size_opt.filter(|&s| s > 0.0) {
+                    sz * (policy.autogc.resolved_watermark_yellow_pct() / 100.0)
+                } else {
+                    policy.autogc.resolved_watermark_yellow_gb()
+                }
+            } else {
+                policy.autogc.resolved_watermark_yellow_gb()
+            };
+            let r_yellow_lim = or_pos_f64(policy.autogc.auto_prune_r_drive_below_gb, r_yellow_gb);
+            let r_below_yellow =
+                crate::autogc::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc)
+                    != "GREEN"
+                    || r_free.is_some_and(|r| r < r_yellow_lim);
             let r_burn_projected = match (r_free, r_burn_gb_day) {
                 (Some(r), Some(burn)) if burn >= 12.0 => {
                     let days_to_yellow = (r - r_yellow_lim).max(0.0) / burn;
@@ -534,9 +558,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             let r_trig = r_below_yellow || r_burn_projected;
             let c_trig = c_free_val < or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
             let cool_h = if r_trig {
-                or_pos_f64(policy.autogc.governor_r_yellow_cooldown_hours, 4.0)
+                policy.autogc.resolved_gov_r_yellow_cooldown_hours()
             } else {
-                or_pos_f64(policy.autogc.governor_c_low_cooldown_hours, 12.0)
+                policy.autogc.resolved_gov_c_low_cooldown_hours()
             };
             let cooled = hours_since(state.last_auto_gc_utc.as_deref()).is_none_or(|h| h >= cool_h);
             if (r_trig || c_trig) && cooled {

@@ -6,7 +6,7 @@ use super::types::{
 };
 use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, AutoGcCfg, Policy};
+use maint_core::config::{AutoGcCfg, Policy, DEFAULT_WATERMARK_YELLOW_GB};
 use maint_core::discovery::maint_exe_display;
 use maint_core::error::Result;
 use maint_core::logging::read_any_log_lines;
@@ -353,9 +353,33 @@ pub fn get_maint_gc_analytics(
         });
     }
 
-    let yellow_thresh = pol_opt
+    let live_r_size = if pol_opt
         .as_ref()
-        .map_or(35.0, |p| or_pos_f64(p.autogc.watermark_yellow_gb, 35.0));
+        .is_some_and(|p| p.autogc.normalized_watermark_mode() == "pct")
+    {
+        dev_drv_opt.as_deref().and_then(|dd| {
+            let want = dd.trim_end_matches(['\\', '/']);
+            maint_win32::filesystem_ntfs::query_fixed_volumes()
+                .into_iter()
+                .find(|v| {
+                    v.drive
+                        .trim_end_matches(['\\', '/'])
+                        .eq_ignore_ascii_case(want)
+                })
+                .map(|v| v.size_gb)
+        })
+    } else {
+        None
+    };
+
+    let yellow_thresh = pol_opt.as_ref().map_or(DEFAULT_WATERMARK_YELLOW_GB, |p| {
+        if p.autogc.normalized_watermark_mode() == "pct" {
+            if let Some(sz) = live_r_size.filter(|&s| s > 0.0) {
+                return round_n(sz * (p.autogc.resolved_watermark_yellow_pct() / 100.0), 2);
+            }
+        }
+        p.autogc.resolved_watermark_yellow_gb()
+    });
     // Configured secondary/Dev Drive burn rate & days to YELLOW threshold
     let mut ordered_vol: Vec<&VolPt> = vol_series
         .iter()
@@ -427,7 +451,12 @@ pub fn get_maint_gc_analytics(
             .and_then(|s| parse_utc_flex(&s))
             .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     }
-    watermark = resolve_live_watermark(live_r, &watermark, pol_opt.as_ref().map(|p| &p.autogc));
+    watermark = resolve_live_watermark_with_size(
+        live_r,
+        live_r_size,
+        &watermark,
+        pol_opt.as_ref().map(|p| &p.autogc),
+    );
 
     let mut cats: Vec<CatAcc> = cat_acc.into_values().collect();
     cats.sort_by(|a, b| b.mb.total_cmp(&a.mb));
@@ -533,9 +562,7 @@ pub fn get_maint_gc_analytics(
     if let Some(days) = r_days_to_yellow {
         if days <= 2.0 {
             let dev_label = dev_drv_opt.as_deref().unwrap_or("DevDrive");
-            let yellow_gb = pol_opt
-                .as_ref()
-                .map_or(35.0, |p| or_pos_f64(p.autogc.watermark_yellow_gb, 35.0));
+            let yellow_gb = yellow_thresh;
             insights.push(GcInsight {
                 code: "GC-RDRIVE-RUNWAY".to_owned(),
                 sev: "S2_MEDIUM".to_owned(),
@@ -639,15 +666,16 @@ pub(crate) fn is_lzx_category(cat: &str) -> bool {
 
 /// Resolve Dev Drive watermark dynamically from live free space instead of stale `autogc-latest.json`.
 #[must_use]
-pub(crate) fn resolve_live_watermark(
+pub(crate) fn resolve_live_watermark_with_size(
     live_r: Option<f64>,
+    live_r_size: Option<f64>,
     cached_watermark: &str,
     autogc_cfg: Option<&AutoGcCfg>,
 ) -> String {
     if live_r.is_some() {
         let default_cfg = AutoGcCfg::default();
         let cfg = autogc_cfg.unwrap_or(&default_cfg);
-        return crate::autogc::evaluate_r_watermark(live_r, cfg).to_owned();
+        return crate::autogc::evaluate_dev_watermark(live_r, live_r_size, cfg).to_owned();
     }
     if cached_watermark.trim().is_empty() {
         "UNKNOWN".to_owned()
@@ -658,7 +686,7 @@ pub(crate) fn resolve_live_watermark(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_lzx_category, resolve_live_watermark};
+    use super::{is_lzx_category, resolve_live_watermark_with_size};
     use maint_core::config::AutoGcCfg;
 
     #[test]
@@ -677,17 +705,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_live_watermark(Some(47.39), "YELLOW", Some(&cfg)),
+            resolve_live_watermark_with_size(Some(47.39), None, "YELLOW", Some(&cfg)),
             "GREEN"
         );
         assert_eq!(
-            resolve_live_watermark(Some(28.5), "GREEN", Some(&cfg)),
+            resolve_live_watermark_with_size(Some(28.5), None, "GREEN", Some(&cfg)),
             "YELLOW"
         );
         assert_eq!(
-            resolve_live_watermark(Some(16.0), "GREEN", Some(&cfg)),
+            resolve_live_watermark_with_size(Some(16.0), None, "GREEN", Some(&cfg)),
             "RED"
         );
-        assert_eq!(resolve_live_watermark(None, "YELLOW", Some(&cfg)), "YELLOW");
+        assert_eq!(
+            resolve_live_watermark_with_size(None, None, "YELLOW", Some(&cfg)),
+            "YELLOW"
+        );
     }
 }

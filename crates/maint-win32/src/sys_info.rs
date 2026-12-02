@@ -634,6 +634,14 @@ fn query_channel_events_xml(channel: &str, xpath: &str, limit: usize) -> Vec<Str
     out
 }
 
+/// Parameterized Windows EventLog query descriptor for `query_system_events_with`.
+#[derive(Debug, Clone)]
+pub struct EventChannelQuerySpec<'a> {
+    pub tag: &'a str,
+    pub channel: &'a str,
+    pub query_xpath: String,
+}
+
 /// Native Win32 EventLog reliability & Defender threat detector (`C1` + crash/reboot diagnostics) without spawning PowerShell.
 #[must_use]
 pub fn query_recent_system_events(
@@ -642,37 +650,47 @@ pub fn query_recent_system_events(
 ) -> ReliabilityEventSummary {
     let hrs = lookback_hours.clamp(1, 24 * 30);
     let ms_window = u64::from(hrs) * 3_600_000;
+    let specs = [
+        EventChannelQuerySpec {
+            tag: "Defender",
+            channel: "Microsoft-Windows-Windows Defender/Operational",
+            query_xpath: format!("*[System[(EventID=1116 or EventID=1117 or EventID=1118 or EventID=1119) and TimeCreated[timediff(@SystemTime) <= {ms_window}]]]"),
+        },
+        EventChannelQuerySpec {
+            tag: "Application",
+            channel: "Application",
+            query_xpath: format!("*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {ms_window}]]]"),
+        },
+        EventChannelQuerySpec {
+            tag: "System",
+            channel: "System",
+            query_xpath: format!("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (Level=1 or Level=2))) and TimeCreated[timediff(@SystemTime) <= {ms_window}]]]"),
+        },
+    ];
+    query_system_events_with(&specs, lookback_hours, max_samples)
+}
+
+/// Query arbitrary Windows EventLog channels/XPath predicates safely with bounded sampling and redaction.
+#[must_use]
+pub fn query_system_events_with(
+    specs: &[EventChannelQuerySpec<'_>],
+    lookback_hours: u32,
+    max_samples: usize,
+) -> ReliabilityEventSummary {
+    let hrs = lookback_hours.clamp(1, 24 * 30);
     let mut sum = ReliabilityEventSummary {
         lookback_hours: hrs,
         ..Default::default()
     };
 
-    let queries = [
-        (
-            "Defender",
-            "Microsoft-Windows-Windows Defender/Operational",
-            format!("*[System[(EventID=1116 or EventID=1117 or EventID=1118 or EventID=1119) and TimeCreated[timediff(@SystemTime) <= {ms_window}]]]"),
-        ),
-        (
-            "Application",
-            "Application",
-            format!("*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {ms_window}]]]"),
-        ),
-        (
-            "System",
-            "System",
-            format!("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (Level=1 or Level=2))) and TimeCreated[timediff(@SystemTime) <= {ms_window}]]]"),
-        ),
-    ];
-
-    for (tag, ch, q) in &queries {
-        let xmls = query_channel_events_xml(ch, q, 24);
+    for spec in specs {
+        let xmls = query_channel_events_xml(spec.channel, &spec.query_xpath, 24);
         for xml in xmls {
             let ev_id = xml_attr_or_tag(&xml, "EventID").parse::<u32>().unwrap_or(0);
             let lvl = xml_attr_or_tag(&xml, "Level").parse::<u32>().unwrap_or(0);
             let provider = xml_attr_val(&xml, "Provider", "Name");
             let time_created = xml_attr_val(&xml, "TimeCreated", "SystemTime");
-            match *tag {
+            match spec.tag {
                 "Defender" => sum.defender_threat_count += 1,
                 "Application" => sum.app_crash_count += 1,
                 "System" => {
@@ -700,7 +718,7 @@ pub fn query_recent_system_events(
                     redacted
                 };
                 sum.samples.push(EventLogSample {
-                    channel: (*tag).to_owned(),
+                    channel: spec.tag.to_owned(),
                     provider,
                     event_id: ev_id,
                     level: lvl,
@@ -729,9 +747,24 @@ pub struct PathShadowAudit {
     pub groups: Vec<PathCollisionGroup>,
 }
 
+const DEFAULT_PATH_FOCUS_CMDS: &[&str] = &[
+    "python", "python3", "py", "pip", "uv", "node", "npm", "pnpm", "npx", "bun", "cargo", "rustc",
+    "rustup", "git", "gh", "go", "pwsh", "fd", "rg", "bat", "eza", "rtk", "sccache", "sqlite3",
+    "cmake", "ninja", "maint",
+];
+
 /// Pure-Rust `PATH` precedence probe finding CLI/runtime commands shadowed by multiple distinct installations (`A6`/`B5`).
 #[must_use]
 pub fn scan_path_executable_collisions(max_groups: usize) -> PathShadowAudit {
+    scan_path_executable_collisions_with(DEFAULT_PATH_FOCUS_CMDS, max_groups)
+}
+
+/// Parameterized `PATH` executable precedence collision probe prioritizing an arbitrary `focus_cmds` list.
+#[must_use]
+pub fn scan_path_executable_collisions_with(
+    focus_cmds: &[&str],
+    max_groups: usize,
+) -> PathShadowAudit {
     let raw_path = std::env::var("PATH").unwrap_or_default();
     let mut dirs = Vec::new();
     let mut seen_dirs = HashSet::new();
@@ -745,13 +778,7 @@ pub fn scan_path_executable_collisions(max_groups: usize) -> PathShadowAudit {
         }
     }
 
-    let focus_cmds: HashSet<&'static str> = [
-        "python", "python3", "py", "pip", "uv", "node", "npm", "pnpm", "npx", "bun", "cargo",
-        "rustc", "rustup", "git", "gh", "go", "pwsh", "fd", "rg", "bat", "eza", "rtk", "sccache",
-        "sqlite3", "cmake", "ninja", "maint",
-    ]
-    .into_iter()
-    .collect();
+    let focus_set: HashSet<String> = focus_cmds.iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let mut by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for dir in &dirs {
@@ -779,7 +806,7 @@ pub fn scan_path_executable_collisions(max_groups: usize) -> PathShadowAudit {
             };
             let stem_low = stem.to_ascii_lowercase();
             let in_win = dir_low.starts_with(r"c:\windows");
-            if in_win && !focus_cmds.contains(stem_low.as_str()) {
+            if in_win && !focus_set.contains(stem_low.as_str()) {
                 continue;
             }
             if seen_in_dir.insert(stem_low.clone()) {
@@ -809,7 +836,7 @@ pub fn scan_path_executable_collisions(max_groups: usize) -> PathShadowAudit {
     }
     groups.sort_by_key(|g| {
         (
-            usize::from(!focus_cmds.contains(g.command.as_str())),
+            usize::from(!focus_set.contains(g.command.as_str())),
             std::cmp::Reverse(g.shadowed_paths.len()),
             g.command.clone(),
         )

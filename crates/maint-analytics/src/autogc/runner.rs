@@ -2,7 +2,7 @@ use super::cargo_buckets::{scan_cargo_buckets_into, CargoBucketScanCtx, CargoBuc
 use super::rules::{build_candidate, CandidateSpec};
 use super::scanners::{
     append_gc_log, collect_sccache_lru_candidates, discover_cargo_registry_src_roots,
-    evaluate_r_watermark, latest_write_age_days, prune_gradle_old_versions,
+    evaluate_dev_watermark, latest_write_age_days, prune_gradle_old_versions,
     scan_dormant_project_artifacts, scan_dormant_tools, scan_r_drive_breakdown_skip,
     sccache_cap_for_watermark,
 };
@@ -12,7 +12,7 @@ use crate::scan_zones::{
     select_interleaved_zones, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry, ZoneProbeInput,
 };
 use chrono::Utc;
-use maint_core::config::{or_pos_f64, or_pos_usize, Policy};
+use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
@@ -47,6 +47,11 @@ pub struct AutoGcOpts<'a> {
     pub ignore_boot_quiet: bool,
     pub include_wsl: bool,
     pub only_zones: Vec<ScanZone>,
+    pub watermark_mode_override: Option<&'a str>,
+    pub yellow_gb_override: Option<f64>,
+    pub red_gb_override: Option<f64>,
+    pub yellow_pct_override: Option<f64>,
+    pub red_pct_override: Option<f64>,
 }
 
 impl<'a> AutoGcOpts<'a> {
@@ -72,6 +77,11 @@ impl<'a> AutoGcOpts<'a> {
             ignore_boot_quiet: false,
             include_wsl: false,
             only_zones: Vec::new(),
+            watermark_mode_override: None,
+            yellow_gb_override: None,
+            red_gb_override: None,
+            yellow_pct_override: None,
+            red_pct_override: None,
         }
     }
 }
@@ -168,10 +178,49 @@ pub(super) fn resolve_effective_mode_str(opts: &AutoGcOpts<'_>, policy: &Policy)
     }
 }
 
+fn resolve_effective_autogc(base: &AutoGcCfg, opts: &AutoGcOpts<'_>) -> Result<AutoGcCfg> {
+    let mut cfg = base.clone();
+    if let Some(m) = opts.watermark_mode_override {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            cfg.watermark_mode = trimmed.to_owned();
+        }
+    }
+    if let Some(y) = opts.yellow_gb_override {
+        cfg.watermark_yellow_gb = y;
+    }
+    if let Some(r) = opts.red_gb_override {
+        cfg.watermark_red_gb = r;
+    }
+    if let Some(yp) = opts.yellow_pct_override {
+        cfg.watermark_yellow_pct = yp;
+    }
+    if let Some(rp) = opts.red_pct_override {
+        cfg.watermark_red_pct = rp;
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn dev_vol_size_from_list(
+    vols: &[maint_win32::filesystem_ntfs::VolumeSpaceInfo],
+    drive: &str,
+) -> Option<f64> {
+    let want = drive.trim_end_matches(['\\', '/']);
+    vols.iter()
+        .find(|v| {
+            v.drive
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(want)
+        })
+        .map(|v| v.size_gb)
+}
+
 /// Complete Rust equivalent of `actions\Invoke-AutoGc.ps1` (Schema 2.2 + sidecar + ledger).
 pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     let sw = Instant::now();
     let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    let eff_autogc = resolve_effective_autogc(&policy.autogc, opts)?;
     if opts.approve && !opts.dry_run {
         policy.require_mutation_safelist()?;
     }
@@ -202,12 +251,15 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
                 let r_free = dev_drv_opt.as_deref().and_then(|dd| {
                     dev_vol_free_from_list(&vols_q, dd).or_else(|| query_drive_free_gb(dd))
                 });
+                let r_size = dev_drv_opt
+                    .as_deref()
+                    .and_then(|dd| dev_vol_size_from_list(&vols_q, dd));
                 let r_used = dev_drv_opt
                     .as_deref()
                     .and_then(|dd| vols_q.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
                     .map(|v| round_n(v.size_gb - v.free_gb, 2))
                     .unwrap_or(0.0);
-                let watermark = evaluate_r_watermark(r_free, &policy.autogc).to_owned();
+                let watermark = evaluate_dev_watermark(r_free, r_size, &eff_autogc).to_owned();
                 let c_red_lim = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
                 if watermark != "RED" && c_free >= c_red_lim {
                     let msg = format!(
@@ -297,6 +349,7 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     run_auto_gc_inner(
         opts,
         &policy,
+        &eff_autogc,
         &out_dir,
         &log_dir,
         &rep_dir,
@@ -311,6 +364,7 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
 fn run_auto_gc_inner(
     opts: &AutoGcOpts<'_>,
     policy: &Policy,
+    eff_autogc: &AutoGcCfg,
     out_dir: &Path,
     log_dir: &Path,
     rep_dir: &Path,
@@ -349,12 +403,15 @@ fn run_auto_gc_inner(
     let r_free = dev_drv_opt
         .as_deref()
         .and_then(|dd| dev_vol_free_from_list(&vols, dd).or_else(|| query_drive_free_gb(dd)));
+    let r_size = dev_drv_opt
+        .as_deref()
+        .and_then(|dd| dev_vol_size_from_list(&vols, dd));
     let r_used = dev_drv_opt
         .as_deref()
         .and_then(|dd| vols.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
         .map(|v| round_n(v.size_gb - v.free_gb, 2))
         .unwrap_or(0.0);
-    let watermark = evaluate_r_watermark(r_free, &policy.autogc).to_owned();
+    let watermark = evaluate_dev_watermark(r_free, r_size, eff_autogc).to_owned();
     let pwr_idle = query_power_and_idle_status();
     let defer_heavy = cargo_busy
         || (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
@@ -441,6 +498,7 @@ fn run_auto_gc_inner(
             let mut local_sidecar = BTreeMap::new();
             let scan_ctx = CargoBucketScanCtx {
                 policy,
+                autogc: eff_autogc,
                 opts,
                 home: &home,
                 dev_root_opt: dev_opt_ref,
@@ -499,8 +557,8 @@ fn run_auto_gc_inner(
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .or_else(|| dev_root_opt.as_ref().map(|d| d.join("sccache")));
-        let sccache_cap = sccache_cap_for_watermark(&watermark, &policy.autogc);
-        let min_age_h = or_pos_f64(policy.autogc.sccache_min_file_age_hours, 12.0);
+        let sccache_cap = sccache_cap_for_watermark(&watermark, eff_autogc);
+        let min_age_h = eff_autogc.resolved_sccache_min_age_hours();
         if let Some(sccache_dir) = sccache_dir_opt.filter(|p| p.is_dir()) {
             let (sc_tot, sc_recl, sc_victims) =
                 collect_sccache_lru_candidates(&sccache_dir, sccache_cap, min_age_h);
@@ -632,6 +690,7 @@ fn run_auto_gc_inner(
             &localapp,
             &std::env::var("APPDATA").unwrap_or_default(),
             dev_root_opt.as_deref(),
+            eff_autogc,
         ) {
             let id = alloc_id();
             candidates.push(build_candidate(CandidateSpec {
@@ -652,7 +711,12 @@ fn run_auto_gc_inner(
                 action_meta: json!({ "scope": d.scope, "ageDays": d.age_days }),
             }));
         }
-        for h in scan_dormant_project_artifacts(policy, &home, 30.0, 128 * 1024 * 1024) {
+        for h in scan_dormant_project_artifacts(
+            policy,
+            &home,
+            eff_autogc.resolved_dormant_min_age_days(),
+            eff_autogc.resolved_dormant_artifact_min_mb() * 1_048_576,
+        ) {
             let id = alloc_id();
             candidates.push(build_candidate(CandidateSpec {
                 id,
@@ -702,16 +766,18 @@ fn run_auto_gc_inner(
             }),
         }));
     }
+    let sql_min_freelist = eff_autogc.resolved_sqlite_vacuum_min_freelist_pct();
+    let sql_min_wal = eff_autogc.resolved_sqlite_vacuum_min_wal_bytes();
     if let Ok(sql_rep) =
         crate::sqlite_maint::inspect_and_vacuum_sqlite(&crate::sqlite_maint::SqliteMaintOpts {
             db_path: ledger_db.clone(),
-            min_freelist_pct: 20.0,
-            min_wal_bytes: 4 * 1024 * 1024,
+            min_freelist_pct: sql_min_freelist,
+            min_wal_bytes: sql_min_wal,
             dry_run: true,
         })
     {
         let needs_maint =
-            sql_rep.before_freelist_pct >= 20.0 || sql_rep.wal_bytes >= 4 * 1024 * 1024;
+            sql_rep.before_freelist_pct >= sql_min_freelist || sql_rep.wal_bytes >= sql_min_wal;
         if needs_maint {
             let est_recl = ((sql_rep.before_bytes as f64) * (sql_rep.before_freelist_pct / 100.0))
                 as u64
@@ -904,12 +970,16 @@ fn run_auto_gc_inner(
         .as_deref()
         .and_then(|dd| dev_vol_free_from_list(&vols_after, dd).or_else(|| query_drive_free_gb(dd)))
         .or(r_free);
+    let r_size_after = dev_drv_opt
+        .as_deref()
+        .and_then(|dd| dev_vol_size_from_list(&vols_after, dd))
+        .or(r_size);
     let r_used_after = dev_drv_opt
         .as_deref()
         .and_then(|dd| vols_after.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
         .map(|v| round_n(v.size_gb - v.free_gb, 2))
         .unwrap_or(r_used);
-    let watermark_after = evaluate_r_watermark(r_after, &policy.autogc).to_owned();
+    let watermark_after = evaluate_dev_watermark(r_after, r_size_after, eff_autogc).to_owned();
 
     let pending_bytes: u64 = candidates
         .iter()
@@ -955,6 +1025,8 @@ fn run_auto_gc_inner(
             "rFreeBeforeGb": r_free.unwrap_or(0.0),
             "rFreeGb": r_after.unwrap_or(0.0),
             "rUsedGb": r_used_after,
+            "devSizeGb": r_size_after.unwrap_or(0.0),
+            "watermarkMode": eff_autogc.normalized_watermark_mode(),
             "watermarkBefore": watermark,
             "watermarkAfter": watermark_after,
         }),

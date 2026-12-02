@@ -55,6 +55,14 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
     if blocked_sys.iter().any(|b| norm.contains(b)) {
         return true;
     }
+    if policy
+        .autogc
+        .lzx_blocked_substrings_extra
+        .iter()
+        .any(|s| !s.trim().is_empty() && norm.contains(&s.trim().to_ascii_lowercase()))
+    {
+        return true;
+    }
     if matches!(
         path.extension()
             .and_then(|s| s.to_str())
@@ -64,18 +72,28 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
     ) {
         return true;
     }
-    let in_agent_session_store = [
-        r"\.gemini\",
-        r"\.codex\",
-        r"\.claude\",
-        r"\.cursor\",
-        r"\.windsurf\",
-        r"\.opencode\",
-        r"\.workbuddy\",
-        r"\.config\magpie\request-archive",
-    ]
-    .iter()
-    .any(|seg| norm.contains(seg));
+    let in_adapter_store = policy.agent_adapters.iter().any(|ad| {
+        ad.store_paths.iter().any(|raw_sp| {
+            let sp = maint_core::config::normalize_win_path(Path::new(
+                &maint_core::config::expand_env_vars(raw_sp),
+            ))
+            .to_ascii_lowercase();
+            !sp.is_empty() && (norm == sp || norm.starts_with(&format!("{sp}\\")))
+        })
+    });
+    let in_agent_session_store = in_adapter_store
+        || [
+            r"\.gemini\",
+            r"\.codex\",
+            r"\.claude\",
+            r"\.cursor\",
+            r"\.windsurf\",
+            r"\.opencode\",
+            r"\.workbuddy\",
+            r"\.config\magpie\request-archive",
+        ]
+        .iter()
+        .any(|seg| norm.contains(seg));
     if in_agent_session_store {
         return !home_low.is_empty()
             && !norm.starts_with(&home_low)
@@ -376,8 +394,8 @@ pub(super) fn execute_candidates_and_lzx(
                 match crate::sqlite_maint::inspect_and_vacuum_sqlite(
                     &crate::sqlite_maint::SqliteMaintOpts {
                         db_path: Path::new(&cand.path).to_path_buf(),
-                        min_freelist_pct: 20.0,
-                        min_wal_bytes: 4 * 1024 * 1024,
+                        min_freelist_pct: policy.autogc.resolved_sqlite_vacuum_min_freelist_pct(),
+                        min_wal_bytes: policy.autogc.resolved_sqlite_vacuum_min_wal_bytes(),
                         dry_run: false,
                     },
                 ) {

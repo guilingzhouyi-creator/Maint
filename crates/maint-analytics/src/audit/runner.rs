@@ -306,6 +306,10 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         warn_error_count: log_an.warn_error_count,
         is_focused_domain,
     });
+    let triage_trigger_mb = maint_core::config::or_pos_u64(
+        policy.thresholds.triage_cleanable_trigger_mb,
+        maint_core::config::DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB,
+    );
     let triage_val = build_triage_value(
         &constraints,
         &findings_sum.totals,
@@ -314,6 +318,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         pass_cnt,
         tot_cnt,
         inc_cnt,
+        triage_trigger_mb,
     );
     let m6_val = build_m6_value(&hw, &pt, hw.procs.len());
     let _ = (opts.quiet, opts.agent_summary);

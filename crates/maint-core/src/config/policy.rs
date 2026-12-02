@@ -1,10 +1,40 @@
-use crate::config::{expand_env_vars, normalize_win_path, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR};
+use crate::config::{
+    expand_env_vars, normalize_win_path, or_pos_f64, or_pos_u32, or_pos_u64, or_pos_usize,
+    DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+};
 use crate::error::{MaintError, Result};
 use crate::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+pub const DEFAULT_WATERMARK_YELLOW_GB: f64 = 35.0;
+pub const DEFAULT_WATERMARK_RED_GB: f64 = 20.0;
+pub const DEFAULT_WATERMARK_YELLOW_PCT: f64 = 30.0;
+pub const DEFAULT_WATERMARK_RED_PCT: f64 = 15.0;
+pub const DEFAULT_GOV_C_LOW_COOLDOWN_H: f64 = 6.0;
+pub const DEFAULT_GOV_R_YELLOW_COOLDOWN_H: f64 = 4.0;
+pub const DEFAULT_SCCACHE_CAP_GREEN_GB: f64 = 12.0;
+pub const DEFAULT_SCCACHE_CAP_YELLOW_GB: f64 = 8.0;
+pub const DEFAULT_SCCACHE_CAP_RED_GB: f64 = 4.0;
+pub const DEFAULT_SCCACHE_MIN_AGE_H: f64 = 12.0;
+pub const DEFAULT_TIER1_MAX_ITEM_GB: f64 = 2.0;
+pub const DEFAULT_CARGO_CAP_GREEN_MB: u64 = 8192;
+pub const DEFAULT_CARGO_CAP_YELLOW_MB: u64 = 6144;
+pub const DEFAULT_CARGO_CAP_RED_MB: u64 = 4096;
+pub const DEFAULT_CARGO_SWEEP_DAYS_GREEN: u64 = 14;
+pub const DEFAULT_CARGO_SWEEP_DAYS_PRESSURE: u64 = 7;
+pub const DEFAULT_CARGO_BUCKET_MIN_REPORT_MB: u64 = 512;
+pub const DEFAULT_CARGO_INCREMENTAL_WINDOW_H: f64 = 6.0;
+pub const DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS: usize = 1;
+pub const DEFAULT_DORMANT_MIN_AGE_DAYS: f64 = 30.0;
+pub const DEFAULT_DORMANT_TOOL_MIN_MB: u64 = 64;
+pub const DEFAULT_DORMANT_ARTIFACT_MIN_MB: u64 = 128;
+pub const DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT: f64 = 20.0;
+pub const DEFAULT_SQLITE_VACUUM_MIN_WAL_MB: u64 = 4;
+pub const DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB: u64 = 500;
+pub const DEFAULT_A6_MIN_REPORT_MB: u64 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -49,6 +79,8 @@ pub struct ThresholdsCfg {
     pub a7_recycle_trigger_gb: f64,
     pub a9_nvidia_trigger_gb: f64,
     pub a11_unity_trigger_gb: f64,
+    pub a6_min_report_mb: u64,
+    pub triage_cleanable_trigger_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -158,25 +190,353 @@ pub struct RuntimeMonCfg {
     pub static_reserver_names: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoGcCfg {
+    #[serde(alias = "autoSafeTier1")]
     pub auto_safe_tier1: bool,
+    #[serde(alias = "tier1MaxItemGb")]
     pub tier1_max_item_gb: f64,
+    #[serde(alias = "tier1MaxItemUnbounded")]
+    pub tier1_max_item_unbounded: bool,
+    #[serde(alias = "autoPruneRDriveBelowGb")]
     pub auto_prune_r_drive_below_gb: f64,
+    #[serde(alias = "governorAutoTrigger")]
     pub governor_auto_trigger: bool,
+    #[serde(alias = "governorRYellowCooldownHours")]
     pub governor_r_yellow_cooldown_hours: f64,
+    #[serde(alias = "governorCLowCooldownHours")]
     pub governor_c_low_cooldown_hours: f64,
+    #[serde(alias = "governorBusyBackoffMinutes")]
     pub governor_busy_backoff_minutes: f64,
+    #[serde(alias = "watermarkMode")]
+    pub watermark_mode: String,
+    #[serde(alias = "watermarkYellowGb")]
     pub watermark_yellow_gb: f64,
+    #[serde(alias = "watermarkRedGb")]
     pub watermark_red_gb: f64,
+    #[serde(alias = "watermarkYellowPct")]
+    pub watermark_yellow_pct: f64,
+    #[serde(alias = "watermarkRedPct")]
+    pub watermark_red_pct: f64,
+    #[serde(alias = "sccacheCapGreenGb")]
     pub sccache_cap_green_gb: f64,
+    #[serde(alias = "sccacheCapYellowGb")]
     pub sccache_cap_yellow_gb: f64,
+    #[serde(alias = "sccacheCapRedGb")]
     pub sccache_cap_red_gb: f64,
+    #[serde(alias = "sccacheMinFileAgeHours")]
     pub sccache_min_file_age_hours: f64,
+    #[serde(alias = "gradleKeepVersions")]
     pub gradle_keep_versions: usize,
+    #[serde(alias = "openvikingMinFiles")]
     pub openviking_min_files: usize,
+    #[serde(alias = "bootQuietMinutes")]
     pub boot_quiet_minutes: Option<f64>,
+    #[serde(alias = "cargoCapGreenMb")]
+    pub cargo_cap_green_mb: u64,
+    #[serde(alias = "cargoCapYellowMb")]
+    pub cargo_cap_yellow_mb: u64,
+    #[serde(alias = "cargoCapRedMb")]
+    pub cargo_cap_red_mb: u64,
+    #[serde(alias = "cargoSweepDaysGreen")]
+    pub cargo_sweep_days_green: u64,
+    #[serde(alias = "cargoSweepDaysPressure")]
+    pub cargo_sweep_days_pressure: u64,
+    #[serde(alias = "cargoBucketMinReportMb")]
+    pub cargo_bucket_min_report_mb: u64,
+    #[serde(alias = "cargoIncrementalWindowHours")]
+    pub cargo_incremental_window_hours: f64,
+    #[serde(alias = "cargoIncrementalKeepSessions")]
+    pub cargo_incremental_keep_sessions: usize,
+    #[serde(alias = "dormantMinAgeDays")]
+    pub dormant_min_age_days: f64,
+    #[serde(alias = "dormantToolMinMb")]
+    pub dormant_tool_min_mb: u64,
+    #[serde(alias = "dormantArtifactMinMb")]
+    pub dormant_artifact_min_mb: u64,
+    #[serde(alias = "dormantSkipExtra")]
+    pub dormant_skip_extra: Vec<String>,
+    #[serde(alias = "sqliteVacuumMinFreelistPct")]
+    pub sqlite_vacuum_min_freelist_pct: f64,
+    #[serde(alias = "sqliteVacuumMinWalMb")]
+    pub sqlite_vacuum_min_wal_mb: u64,
+    #[serde(alias = "lzxBlockedSubstringsExtra")]
+    pub lzx_blocked_substrings_extra: Vec<String>,
+}
+
+impl Default for AutoGcCfg {
+    fn default() -> Self {
+        Self {
+            auto_safe_tier1: false,
+            tier1_max_item_gb: DEFAULT_TIER1_MAX_ITEM_GB,
+            tier1_max_item_unbounded: false,
+            auto_prune_r_drive_below_gb: DEFAULT_WATERMARK_YELLOW_GB,
+            governor_auto_trigger: false,
+            governor_r_yellow_cooldown_hours: DEFAULT_GOV_R_YELLOW_COOLDOWN_H,
+            governor_c_low_cooldown_hours: DEFAULT_GOV_C_LOW_COOLDOWN_H,
+            governor_busy_backoff_minutes: 5.0,
+            watermark_mode: "gb".to_owned(),
+            watermark_yellow_gb: DEFAULT_WATERMARK_YELLOW_GB,
+            watermark_red_gb: DEFAULT_WATERMARK_RED_GB,
+            watermark_yellow_pct: DEFAULT_WATERMARK_YELLOW_PCT,
+            watermark_red_pct: DEFAULT_WATERMARK_RED_PCT,
+            sccache_cap_green_gb: DEFAULT_SCCACHE_CAP_GREEN_GB,
+            sccache_cap_yellow_gb: DEFAULT_SCCACHE_CAP_YELLOW_GB,
+            sccache_cap_red_gb: DEFAULT_SCCACHE_CAP_RED_GB,
+            sccache_min_file_age_hours: DEFAULT_SCCACHE_MIN_AGE_H,
+            gradle_keep_versions: 2,
+            openviking_min_files: 64,
+            boot_quiet_minutes: None,
+            cargo_cap_green_mb: DEFAULT_CARGO_CAP_GREEN_MB,
+            cargo_cap_yellow_mb: DEFAULT_CARGO_CAP_YELLOW_MB,
+            cargo_cap_red_mb: DEFAULT_CARGO_CAP_RED_MB,
+            cargo_sweep_days_green: DEFAULT_CARGO_SWEEP_DAYS_GREEN,
+            cargo_sweep_days_pressure: DEFAULT_CARGO_SWEEP_DAYS_PRESSURE,
+            cargo_bucket_min_report_mb: DEFAULT_CARGO_BUCKET_MIN_REPORT_MB,
+            cargo_incremental_window_hours: DEFAULT_CARGO_INCREMENTAL_WINDOW_H,
+            cargo_incremental_keep_sessions: DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
+            dormant_min_age_days: DEFAULT_DORMANT_MIN_AGE_DAYS,
+            dormant_tool_min_mb: DEFAULT_DORMANT_TOOL_MIN_MB,
+            dormant_artifact_min_mb: DEFAULT_DORMANT_ARTIFACT_MIN_MB,
+            dormant_skip_extra: Vec::new(),
+            sqlite_vacuum_min_freelist_pct: DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT,
+            sqlite_vacuum_min_wal_mb: DEFAULT_SQLITE_VACUUM_MIN_WAL_MB,
+            lzx_blocked_substrings_extra: Vec::new(),
+        }
+    }
+}
+
+impl AutoGcCfg {
+    /// Canonical watermark calculation mode: `"pct"` (volume %) or `"gb"` (absolute GB, default).
+    #[must_use]
+    pub fn normalized_watermark_mode(&self) -> &'static str {
+        if self.watermark_mode.trim().eq_ignore_ascii_case("pct") {
+            "pct"
+        } else {
+            "gb"
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_watermark_yellow_gb(&self) -> f64 {
+        or_pos_f64(self.watermark_yellow_gb, DEFAULT_WATERMARK_YELLOW_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_watermark_red_gb(&self) -> f64 {
+        or_pos_f64(self.watermark_red_gb, DEFAULT_WATERMARK_RED_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_watermark_yellow_pct(&self) -> f64 {
+        or_pos_f64(self.watermark_yellow_pct, DEFAULT_WATERMARK_YELLOW_PCT).min(100.0)
+    }
+
+    #[must_use]
+    pub fn resolved_watermark_red_pct(&self) -> f64 {
+        or_pos_f64(self.watermark_red_pct, DEFAULT_WATERMARK_RED_PCT).min(100.0)
+    }
+
+    /// Resolve per-item Tier-1 cap in GB; returns `None` when explicitly unbounded (`tier1_max_item_unbounded`).
+    #[must_use]
+    pub fn resolved_tier1_max_item_gb(&self) -> Option<f64> {
+        if self.tier1_max_item_unbounded {
+            None
+        } else {
+            Some(or_pos_f64(
+                self.tier1_max_item_gb,
+                DEFAULT_TIER1_MAX_ITEM_GB,
+            ))
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_gov_r_yellow_cooldown_hours(&self) -> f64 {
+        or_pos_f64(
+            self.governor_r_yellow_cooldown_hours,
+            DEFAULT_GOV_R_YELLOW_COOLDOWN_H,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_gov_c_low_cooldown_hours(&self) -> f64 {
+        or_pos_f64(
+            self.governor_c_low_cooldown_hours,
+            DEFAULT_GOV_C_LOW_COOLDOWN_H,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_sccache_cap_gb(&self, watermark: &str) -> f64 {
+        match watermark {
+            "RED" => or_pos_f64(self.sccache_cap_red_gb, DEFAULT_SCCACHE_CAP_RED_GB),
+            "YELLOW" => or_pos_f64(self.sccache_cap_yellow_gb, DEFAULT_SCCACHE_CAP_YELLOW_GB),
+            _ => or_pos_f64(self.sccache_cap_green_gb, DEFAULT_SCCACHE_CAP_GREEN_GB),
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_sccache_min_age_hours(&self) -> f64 {
+        or_pos_f64(self.sccache_min_file_age_hours, DEFAULT_SCCACHE_MIN_AGE_H)
+    }
+
+    #[must_use]
+    pub fn resolved_cargo_cap_mb(&self, watermark: &str) -> u64 {
+        match watermark {
+            "RED" => or_pos_u64(self.cargo_cap_red_mb, DEFAULT_CARGO_CAP_RED_MB),
+            "YELLOW" => or_pos_u64(self.cargo_cap_yellow_mb, DEFAULT_CARGO_CAP_YELLOW_MB),
+            _ => or_pos_u64(self.cargo_cap_green_mb, DEFAULT_CARGO_CAP_GREEN_MB),
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_cargo_sweep_days(&self, watermark: &str, force_sweep: bool) -> u64 {
+        if watermark == "GREEN" && !force_sweep {
+            or_pos_u64(self.cargo_sweep_days_green, DEFAULT_CARGO_SWEEP_DAYS_GREEN)
+        } else {
+            or_pos_u64(
+                self.cargo_sweep_days_pressure,
+                DEFAULT_CARGO_SWEEP_DAYS_PRESSURE,
+            )
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_cargo_bucket_min_report_mb(&self) -> u64 {
+        or_pos_u64(
+            self.cargo_bucket_min_report_mb,
+            DEFAULT_CARGO_BUCKET_MIN_REPORT_MB,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_cargo_incremental_window_hours(&self) -> f64 {
+        or_pos_f64(
+            self.cargo_incremental_window_hours,
+            DEFAULT_CARGO_INCREMENTAL_WINDOW_H,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_cargo_incremental_keep_sessions(&self) -> usize {
+        or_pos_usize(
+            self.cargo_incremental_keep_sessions,
+            DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_dormant_min_age_days(&self) -> f64 {
+        or_pos_f64(self.dormant_min_age_days, DEFAULT_DORMANT_MIN_AGE_DAYS)
+    }
+
+    #[must_use]
+    pub fn resolved_dormant_tool_min_mb(&self) -> u64 {
+        or_pos_u64(self.dormant_tool_min_mb, DEFAULT_DORMANT_TOOL_MIN_MB)
+    }
+
+    #[must_use]
+    pub fn resolved_dormant_artifact_min_mb(&self) -> u64 {
+        or_pos_u64(
+            self.dormant_artifact_min_mb,
+            DEFAULT_DORMANT_ARTIFACT_MIN_MB,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_sqlite_vacuum_min_freelist_pct(&self) -> f64 {
+        or_pos_f64(
+            self.sqlite_vacuum_min_freelist_pct,
+            DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT,
+        )
+    }
+
+    /// Validate watermark mode, percentage bounds, monotonic caps, and finite non-negatives.
+    pub fn validate(&self) -> Result<()> {
+        for (name, v) in [
+            ("autogc.watermark_yellow_gb", self.watermark_yellow_gb),
+            ("autogc.watermark_red_gb", self.watermark_red_gb),
+            ("autogc.watermark_yellow_pct", self.watermark_yellow_pct),
+            ("autogc.watermark_red_pct", self.watermark_red_pct),
+            ("autogc.sccache_cap_green_gb", self.sccache_cap_green_gb),
+            ("autogc.sccache_cap_yellow_gb", self.sccache_cap_yellow_gb),
+            ("autogc.sccache_cap_red_gb", self.sccache_cap_red_gb),
+            (
+                "autogc.sccache_min_file_age_hours",
+                self.sccache_min_file_age_hours,
+            ),
+            ("autogc.tier1_max_item_gb", self.tier1_max_item_gb),
+            (
+                "autogc.cargo_incremental_window_hours",
+                self.cargo_incremental_window_hours,
+            ),
+            ("autogc.dormant_min_age_days", self.dormant_min_age_days),
+            (
+                "autogc.sqlite_vacuum_min_freelist_pct",
+                self.sqlite_vacuum_min_freelist_pct,
+            ),
+        ] {
+            validate_non_neg(name, v)?;
+        }
+        let wm_mode = self.watermark_mode.trim();
+        if !wm_mode.is_empty()
+            && !wm_mode.eq_ignore_ascii_case("gb")
+            && !wm_mode.eq_ignore_ascii_case("pct")
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.watermark_mode must be `gb` or `pct` (got `{wm_mode}`)"
+            )));
+        }
+        if self.watermark_yellow_pct > 100.0 || self.watermark_red_pct > 100.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc watermark pct cannot exceed 100.0 (yellow={}, red={})",
+                self.watermark_yellow_pct, self.watermark_red_pct
+            )));
+        }
+        if self.watermark_yellow_pct > 0.0 && self.watermark_red_pct > self.watermark_yellow_pct {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.watermark_red_pct ({}) cannot exceed autogc.watermark_yellow_pct ({})",
+                self.watermark_red_pct, self.watermark_yellow_pct
+            )));
+        }
+        if self.watermark_yellow_gb > 0.0 && self.watermark_red_gb > self.watermark_yellow_gb {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.watermark_red_gb ({}) cannot exceed autogc.watermark_yellow_gb ({})",
+                self.watermark_red_gb, self.watermark_yellow_gb
+            )));
+        }
+        if (self.sccache_cap_yellow_gb > 0.0
+            && self.sccache_cap_red_gb > self.sccache_cap_yellow_gb)
+            || (self.sccache_cap_green_gb > 0.0
+                && self.sccache_cap_yellow_gb > self.sccache_cap_green_gb)
+            || (self.sccache_cap_green_gb > 0.0
+                && self.sccache_cap_red_gb > self.sccache_cap_green_gb)
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc sccache caps must satisfy red <= yellow <= green (red={}, yellow={}, green={})",
+                self.sccache_cap_red_gb, self.sccache_cap_yellow_gb, self.sccache_cap_green_gb
+            )));
+        }
+        if (self.cargo_cap_yellow_mb > 0 && self.cargo_cap_red_mb > self.cargo_cap_yellow_mb)
+            || (self.cargo_cap_green_mb > 0 && self.cargo_cap_yellow_mb > self.cargo_cap_green_mb)
+            || (self.cargo_cap_green_mb > 0 && self.cargo_cap_red_mb > self.cargo_cap_green_mb)
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc cargo bucket caps must satisfy red <= yellow <= green (red={}, yellow={}, green={})",
+                self.cargo_cap_red_mb, self.cargo_cap_yellow_mb, self.cargo_cap_green_mb
+            )));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn resolved_sqlite_vacuum_min_wal_bytes(&self) -> u64 {
+        or_pos_u64(
+            self.sqlite_vacuum_min_wal_mb,
+            DEFAULT_SQLITE_VACUUM_MIN_WAL_MB,
+        ) * 1_048_576
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -274,6 +634,66 @@ impl Default for NetworkProfileCfg {
     }
 }
 
+impl NetworkProfileCfg {
+    #[must_use]
+    pub fn resolved_supervisor_mutex(&self) -> &str {
+        non_empty_trimmed(
+            &self.supervisor_mutex,
+            r"Global\AntigravityProxyPairSupervisor",
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_user_daemon_mutex(&self) -> &str {
+        non_empty_trimmed(&self.user_daemon_mutex, r"Local\PCMaintUserDaemon")
+    }
+
+    #[must_use]
+    pub fn resolved_tz_mutex(&self) -> &str {
+        non_empty_trimmed(&self.tz_mutex, r"Local\AntigravityTimezoneCascadeWatcher")
+    }
+
+    #[must_use]
+    pub fn resolved_user_wake_event(&self) -> &str {
+        non_empty_trimmed(&self.user_wake_event, r"Local\PCMaintUserDaemonWake")
+    }
+
+    #[must_use]
+    pub fn resolved_user_stop_event(&self) -> &str {
+        non_empty_trimmed(&self.user_stop_event, r"Local\PCMaintUserDaemonStop")
+    }
+
+    #[must_use]
+    pub fn resolved_sys_wake_event(&self) -> &str {
+        non_empty_trimmed(&self.sys_wake_event, r"Global\MaintSysDohWake")
+    }
+
+    #[must_use]
+    pub fn resolved_sys_stop_event(&self) -> &str {
+        non_empty_trimmed(&self.sys_stop_event, r"Global\MaintSysStop")
+    }
+
+    #[must_use]
+    pub fn resolved_supervisor_task_name(&self) -> &str {
+        non_empty_trimmed(&self.supervisor_task_name, r"\ProxyBridge-Supervisor")
+    }
+
+    #[must_use]
+    pub fn resolved_wsl_proxy_script(&self) -> &str {
+        non_empty_trimmed(&self.wsl_proxy_script, "/etc/profile.d/wsl_proxy.sh")
+    }
+}
+
+#[inline]
+fn non_empty_trimmed<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
+    let t = raw.trim();
+    if t.is_empty() {
+        fallback
+    } else {
+        t
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonScheduleCfg {
@@ -313,6 +733,47 @@ impl Default for DaemonScheduleCfg {
             stable_polls_after_start: 4,
             user_daemon_task_name: r"\PC-Maintenance-RuntimeGovernor".to_owned(),
         }
+    }
+}
+
+impl DaemonScheduleCfg {
+    #[must_use]
+    pub fn resolved_backoff_schedule(&self) -> Vec<u64> {
+        if self.backoff_sec.is_empty() {
+            Self::default().backoff_sec
+        } else {
+            self.backoff_sec.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_circuit_break_after(&self) -> u32 {
+        or_pos_u32(self.circuit_break_after, 5)
+    }
+
+    #[must_use]
+    pub fn resolved_stable_polls_after_start(&self) -> u32 {
+        or_pos_u32(self.stable_polls_after_start, 4)
+    }
+
+    #[must_use]
+    pub fn resolved_sys_heartbeat_sec(&self) -> u64 {
+        or_pos_u64(self.sys_heartbeat_sec, 900)
+    }
+
+    #[must_use]
+    pub fn resolved_poll_sleep_ms(&self) -> u32 {
+        or_pos_u32(self.poll_sleep_ms, 3000)
+    }
+
+    #[must_use]
+    pub fn resolved_stable_poll_sleep_ms(&self) -> u32 {
+        or_pos_u32(self.stable_poll_sleep_ms, 9000)
+    }
+
+    #[must_use]
+    pub fn resolved_state_snapshot_interval_sec(&self) -> u64 {
+        or_pos_u64(self.state_snapshot_interval_sec, 300)
     }
 }
 
@@ -501,6 +962,7 @@ impl Policy {
     /// Validate structural invariants, numeric ranges, URL schemes, and filter regexes.
     pub fn validate(&self) -> Result<()> {
         let t = &self.thresholds;
+        self.autogc.validate()?;
         for (name, v) in [
             ("thresholds.m1_healthy_gb", t.m1_healthy_gb),
             ("thresholds.m1_full_gb", t.m1_full_gb),
@@ -513,11 +975,6 @@ impl Policy {
             ("thresholds.m7_cpu_warn_pct", t.m7_cpu_warn_pct),
             ("thresholds.m8_temp_warn_c", t.m8_temp_warn_c),
             ("thresholds.m8_temp_high_c", t.m8_temp_high_c),
-            (
-                "autogc.watermark_yellow_gb",
-                self.autogc.watermark_yellow_gb,
-            ),
-            ("autogc.watermark_red_gb", self.autogc.watermark_red_gb),
             (
                 "scan_zones.os_temp_ttl_hours",
                 self.scan_zones.os_temp_ttl_hours,
@@ -557,14 +1014,6 @@ impl Policy {
             return Err(MaintError::InvalidConfig(format!(
                 "thresholds.m8_temp_warn_c ({}) cannot exceed m8_temp_high_c ({})",
                 t.m8_temp_warn_c, t.m8_temp_high_c
-            )));
-        }
-        if self.autogc.watermark_yellow_gb > 0.0
-            && self.autogc.watermark_red_gb > self.autogc.watermark_yellow_gb
-        {
-            return Err(MaintError::InvalidConfig(format!(
-                "autogc.watermark_red_gb ({}) cannot exceed autogc.watermark_yellow_gb ({})",
-                self.autogc.watermark_red_gb, self.autogc.watermark_yellow_gb
             )));
         }
         if self.wsl_clean.keep_vsc_versions == 0 || self.wsl_clean.keep_nvm_versions == 0 {

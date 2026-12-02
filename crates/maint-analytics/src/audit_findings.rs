@@ -4,7 +4,7 @@ use crate::clean_catalog::{
 };
 use crate::scan_zones::ScanZone;
 use crate::shared::is_proc_macro_temp_dir;
-use maint_core::config::{or_pos_f64, or_pos_u32, Policy};
+use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy, DEFAULT_A6_MIN_REPORT_MB};
 use maint_core::pal::StdFileSystemPort;
 use maint_core::rules::{
     eval_keep_newest_subdirs, eval_versioned_subdirs, resolve_origin_path, RegisteredRuleSpec,
@@ -749,6 +749,8 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
     }
 
     let mut out = Vec::new();
+    let min_old_bytes =
+        or_pos_u64(policy.thresholds.a6_min_report_mb, DEFAULT_A6_MIN_REPORT_MB) * 1_048_576;
     let mut inspect_dir = |app_dir: &Path| {
         let low = app_dir.to_string_lossy().to_ascii_lowercase();
         if low.contains(r"\microsoft\edge")
@@ -783,7 +785,7 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
                 .skip(1)
                 .map(|(_, p)| dir_finding_bytes(p, true))
                 .sum();
-            if old_b >= 20 * 1_048_576 {
+            if old_b >= min_old_bytes {
                 let name = format!(
                     "多版本软件目录 ({} 个版本): {}",
                     vers.len(),

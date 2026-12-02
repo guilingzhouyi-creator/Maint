@@ -3,7 +3,7 @@
 mod supervisor;
 
 use clap::Parser;
-use maint_core::config::{expand_env_vars, or_pos_u32, or_pos_u64, Policy, PortsConfig};
+use maint_core::config::{expand_env_vars, Policy, PortsConfig};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
@@ -40,13 +40,7 @@ use supervisor::{
     stop_all_bridges, verify_bridge_integrity,
 };
 
-const SUPERVISOR_MUTEX: &str = r"Global\AntigravityProxyPairSupervisor";
-const DOH_WAKE_EVENT: &str = r"Global\MaintSysDohWake";
-const SYS_STOP_EVENT: &str = r"Global\MaintSysStop";
-const BACKOFF_SCHEDULE_SEC: [u64; 6] = [3, 6, 12, 24, 48, 60];
 const PORT_DOWN_GRACE_POLLS: u32 = 3;
-const STABLE_POLLS_AFTER_START: u32 = 4;
-const CIRCUIT_BREAK_AFTER: u32 = 5;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -170,7 +164,7 @@ fn main() {
     let svc_log = root.join("service.log");
 
     if args.bg_doh_nudge {
-        let wake_name = non_empty_or(&policy.network_profile.sys_wake_event, DOH_WAKE_EVENT);
+        let wake_name = policy.network_profile.resolved_sys_wake_event();
         let signaled = NamedEvent::signal_existing(wake_name);
         if !signaled && is_current_process_admin() {
             let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
@@ -205,7 +199,9 @@ fn main() {
             bridge_exe_present: exe_ok,
             bridge_profile_present: prof_ok,
             windivert_state: wd,
-            supervisor_mutex_held: NamedMutex::is_existing(SUPERVISOR_MUTEX),
+            supervisor_mutex_held: NamedMutex::is_existing(
+                maint_core::config::NetworkProfileCfg::default().resolved_supervisor_mutex(),
+            ),
         };
         if let Ok(js) = serde_json::to_string(&res) {
             let mut line = js;
@@ -215,9 +211,9 @@ fn main() {
         return;
     }
 
-    let sup_mutex_name = non_empty_or(&policy.network_profile.supervisor_mutex, SUPERVISOR_MUTEX);
-    let wake_ev_name = non_empty_or(&policy.network_profile.sys_wake_event, DOH_WAKE_EVENT);
-    let stop_ev_name = non_empty_or(&policy.network_profile.sys_stop_event, SYS_STOP_EVENT);
+    let sup_mutex_name = policy.network_profile.resolved_supervisor_mutex();
+    let wake_ev_name = policy.network_profile.resolved_sys_wake_event();
+    let stop_ev_name = policy.network_profile.resolved_sys_stop_event();
 
     let Ok(Some(_sup_mtx)) = NamedMutex::acquire_single_instance(sup_mutex_name) else {
         append_svc_log(
@@ -304,23 +300,15 @@ fn main() {
         );
     }
 
-    let backoff_sched: Vec<u64> = if policy.daemon_schedule.backoff_sec.is_empty() {
-        BACKOFF_SCHEDULE_SEC.to_vec()
-    } else {
-        policy.daemon_schedule.backoff_sec.clone()
-    };
-    let stable_req = or_pos_u32(
-        policy.daemon_schedule.stable_polls_after_start,
-        STABLE_POLLS_AFTER_START,
-    );
-    let cb_after = or_pos_u32(
-        policy.daemon_schedule.circuit_break_after,
-        CIRCUIT_BREAK_AFTER,
-    );
-    let hb_sec = or_pos_u64(policy.daemon_schedule.sys_heartbeat_sec, 900);
-    let base_poll_ms = or_pos_u32(policy.daemon_schedule.poll_sleep_ms, 3000);
-    let stable_poll_ms = or_pos_u32(policy.daemon_schedule.stable_poll_sleep_ms, 9000);
-    let snap_interval_sec = or_pos_u64(policy.daemon_schedule.state_snapshot_interval_sec, 300);
+    let backoff_sched: Vec<u64> = policy.daemon_schedule.resolved_backoff_schedule();
+    let stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
+    let cb_after = policy.daemon_schedule.resolved_circuit_break_after();
+    let hb_sec = policy.daemon_schedule.resolved_sys_heartbeat_sec();
+    let base_poll_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
+    let stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+    let snap_interval_sec = policy
+        .daemon_schedule
+        .resolved_state_snapshot_interval_sec();
 
     let bridge_log = root.join("bridge.log");
     let bridge_err = root.join("bridge-error.log");

@@ -8,7 +8,8 @@ pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 
 pub use runner::{run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
 pub use scanners::{
-    collect_redundant_incremental_sessions, discover_cargo_registry_src_roots, evaluate_r_watermark,
+    collect_redundant_incremental_sessions, discover_cargo_registry_src_roots,
+    evaluate_dev_watermark, evaluate_r_watermark,
 };
 
 #[cfg(test)]
@@ -31,6 +32,50 @@ mod tests {
         assert_eq!(evaluate_r_watermark(Some(28.0), &cfg), "YELLOW");
         assert_eq!(evaluate_r_watermark(Some(19.5), &cfg), "RED");
         assert_eq!(evaluate_r_watermark(None, &cfg), "GREEN");
+    }
+
+    #[test]
+    fn watermark_pct_mode_and_unified_red_fallback_behave_consistently() {
+        let mut cfg = AutoGcCfg {
+            watermark_red_gb: 0.0,
+            ..Default::default()
+        };
+        // Default gb mode uses unified 20.0GB red fallback when unset (no 22.0GB split).
+        assert_eq!(
+            super::evaluate_dev_watermark(Some(21.0), Some(200.0), &cfg),
+            "YELLOW"
+        );
+        assert_eq!(
+            super::evaluate_dev_watermark(Some(19.0), Some(200.0), &cfg),
+            "RED"
+        );
+
+        // Pct mode switches dynamically based on volume size.
+        cfg.watermark_mode = "pct".to_owned();
+        cfg.watermark_yellow_pct = 30.0;
+        cfg.watermark_red_pct = 15.0;
+        // 50 / 200 = 25% -> YELLOW (<30%, >=15%)
+        assert_eq!(
+            super::evaluate_dev_watermark(Some(50.0), Some(200.0), &cfg),
+            "YELLOW"
+        );
+        // 25 / 200 = 12.5% -> RED (<15%)
+        assert_eq!(
+            super::evaluate_dev_watermark(Some(25.0), Some(200.0), &cfg),
+            "RED"
+        );
+        // 80 / 200 = 40% -> GREEN
+        assert_eq!(
+            super::evaluate_dev_watermark(Some(80.0), Some(200.0), &cfg),
+            "GREEN"
+        );
+
+        // Monotonic cap & pct validation.
+        cfg.watermark_red_pct = 40.0;
+        assert!(cfg.validate().is_err());
+        cfg.watermark_red_pct = 15.0;
+        cfg.sccache_cap_red_gb = 9.0;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

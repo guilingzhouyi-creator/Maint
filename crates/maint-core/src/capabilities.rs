@@ -302,9 +302,12 @@ pub fn init_maint_home(
         .unwrap_or_else(|| "auto".to_owned());
     policy.network_profile.enabled = registry.proxy_stack.configured;
     policy.memory_bridge.enabled = Some(registry.memory_bridge_available);
-    policy.autogc.auto_safe_tier1 = false;
-    policy.autogc.watermark_yellow_gb = 35.0;
-    policy.autogc.watermark_red_gb = 20.0;
+    policy.autogc = crate::config::AutoGcCfg {
+        auto_safe_tier1: false,
+        watermark_yellow_gb: crate::config::DEFAULT_WATERMARK_YELLOW_GB,
+        watermark_red_gb: crate::config::DEFAULT_WATERMARK_RED_GB,
+        ..Default::default()
+    };
     policy.runtime_monitoring.trend_max_rows = 3072;
     policy.runtime_monitoring.trend_min_interval_sec = 120.0;
     policy.validate()?;

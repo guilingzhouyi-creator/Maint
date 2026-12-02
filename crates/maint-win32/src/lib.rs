@@ -64,8 +64,9 @@ pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{
     enable_ctrl_c_handler, find_path_executables, install_shutdown_event, query_defender_telemetry,
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage,
-    query_recent_system_events, query_sysmain_state, scan_path_executable_collisions,
-    shell_execute_elevated, stop_requested, DefenderTelemetry, EventLogSample, PathCollisionGroup,
+    query_recent_system_events, query_sysmain_state, query_system_events_with,
+    scan_path_executable_collisions, scan_path_executable_collisions_with, shell_execute_elevated,
+    stop_requested, DefenderTelemetry, EventChannelQuerySpec, EventLogSample, PathCollisionGroup,
     PathShadowAudit, ReliabilityEventSummary,
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};

@@ -181,7 +181,7 @@ pub fn probe_capabilities(
         ("windsurf", home_dir.join(".windsurf")),
         ("vscode", home_dir.join(".vscode")),
     ];
-    let agent_stores: Vec<DiscoveredAgentStore> = store_candidates
+    let mut agent_stores: Vec<DiscoveredAgentStore> = store_candidates
         .into_iter()
         .map(|(id, p)| DiscoveredAgentStore {
             id: id.to_owned(),
@@ -189,6 +189,31 @@ pub fn probe_capabilities(
             path: p.display().to_string(),
         })
         .collect();
+    if let Some(pol) = policy.as_ref() {
+        for ad in &pol.agent_adapters {
+            if !ad.enabled || ad.id.trim().is_empty() {
+                continue;
+            }
+            if agent_stores
+                .iter()
+                .any(|s| s.id.eq_ignore_ascii_case(ad.id.trim()))
+            {
+                continue;
+            }
+            if let Some(first_raw) = ad.store_paths.first() {
+                let expanded = PathBuf::from(maint_core::config::expand_env_vars(first_raw));
+                let present = ad
+                    .store_paths
+                    .iter()
+                    .any(|raw| PathBuf::from(maint_core::config::expand_env_vars(raw)).is_dir());
+                agent_stores.push(DiscoveredAgentStore {
+                    id: ad.id.trim().to_owned(),
+                    present,
+                    path: expanded.display().to_string(),
+                });
+            }
+        }
+    }
 
     let memory_bridge_available = policy
         .as_ref()

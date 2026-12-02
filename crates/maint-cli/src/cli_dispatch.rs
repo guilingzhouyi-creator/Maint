@@ -173,6 +173,11 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             skip_context_audit,
             ids,
             categories,
+            watermark_mode,
+            yellow_gb,
+            red_gb,
+            yellow_pct,
+            red_pct,
         } => {
             let mut ag_opts = AutoGcOpts::new(main_dir);
             ag_opts.out_dir_override = cli.out_dir.as_deref();
@@ -191,6 +196,11 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             ag_opts.all_zones = all_zones;
             ag_opts.ignore_boot_quiet = ignore_boot_quiet;
             ag_opts.include_wsl = include_wsl;
+            ag_opts.watermark_mode_override = watermark_mode.as_deref();
+            ag_opts.yellow_gb_override = yellow_gb;
+            ag_opts.red_gb_override = red_gb;
+            ag_opts.yellow_pct_override = yellow_pct;
+            ag_opts.red_pct_override = red_pct;
             let rep = run_auto_gc(&ag_opts)?;
             if !g_quiet {
                 if g_agent {

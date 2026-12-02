@@ -32,13 +32,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
 
-const TZ_MUTEX: &str = r"Local\AntigravityTimezoneCascadeWatcher";
-const USER_DAEMON_MUTEX: &str = r"Local\PCMaintUserDaemon";
-const USER_WAKE_EVENT: &str = r"Local\PCMaintUserDaemonWake";
-const USER_STOP_EVENT: &str = r"Local\PCMaintUserDaemonStop";
-const SUP_MUTEX: &str = r"Global\AntigravityProxyPairSupervisor";
-const WSL_PROXY_SCRIPT: &str = "/etc/profile.d/wsl_proxy.sh";
-
 #[derive(Debug, Parser)]
 #[command(
     name = "maintd-user",
@@ -217,17 +210,13 @@ fn main() {
         .filter(|&p| p > 0)
         .unwrap_or(0);
     let proxy_active = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
-    let sup_mutex_name = non_empty_or(&policy.network_profile.supervisor_mutex, SUP_MUTEX);
-    let tz_mutex_name = non_empty_or(&policy.network_profile.tz_mutex, TZ_MUTEX);
-    let user_mutex_name =
-        non_empty_or(&policy.network_profile.user_daemon_mutex, USER_DAEMON_MUTEX);
-    let wake_ev_name = non_empty_or(&policy.network_profile.user_wake_event, USER_WAKE_EVENT);
-    let stop_ev_name = non_empty_or(&policy.network_profile.user_stop_event, USER_STOP_EVENT);
-    let sup_task_name = non_empty_or(
-        &policy.network_profile.supervisor_task_name,
-        r"\ProxyBridge-Supervisor",
-    );
-    let wsl_proxy_script = non_empty_or(&policy.network_profile.wsl_proxy_script, WSL_PROXY_SCRIPT);
+    let sup_mutex_name = policy.network_profile.resolved_supervisor_mutex();
+    let tz_mutex_name = policy.network_profile.resolved_tz_mutex();
+    let user_mutex_name = policy.network_profile.resolved_user_daemon_mutex();
+    let wake_ev_name = policy.network_profile.resolved_user_wake_event();
+    let stop_ev_name = policy.network_profile.resolved_user_stop_event();
+    let sup_task_name = policy.network_profile.resolved_supervisor_task_name();
+    let wsl_proxy_script = policy.network_profile.resolved_wsl_proxy_script();
     let wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
 
     #[cfg(feature = "testing")]

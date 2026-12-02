@@ -18,7 +18,7 @@ use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use maint_core::config::{expand_env_vars, local_overlay_path, Policy, WslCleanCfg};
+use maint_core::config::{expand_env_vars, local_overlay_path, AutoGcCfg, Policy, WslCleanCfg};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
@@ -256,6 +256,11 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "allSafe": { "type": "boolean", "default": true },
                         "autoCompactCold": { "type": "boolean", "default": false },
                         "includeWsl": { "type": "boolean", "default": false },
+                        "watermarkMode": { "type": "string", "enum": ["gb", "pct"] },
+                        "yellowGb": { "type": "number" },
+                        "redGb": { "type": "number" },
+                        "yellowPct": { "type": "number" },
+                        "redPct": { "type": "number" },
                         "mode": { "type": "string", "enum": ["audit", "audit-only", "distill"], "default": "audit" },
                         "reason": { "type": "string", "default": "mcp" }
                     },
@@ -264,17 +269,18 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
             }),
             json!({
                 "name": "maint_zones",
-                "description": "Inspect, validate, register/unregister recognition zones & rules, or customize wsl_clean settings in policy.local.json (dryRun=true default, protected_prefixes enforced).",
+                "description": "Inspect, validate, register/unregister recognition zones & rules, or customize wsl_clean / autogc watermark settings in policy.local.json (dryRun=true default, protected_prefixes enforced).",
                 "annotations": annotations_mut(false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "validate", "register_zone", "unregister_zone", "register_rule", "unregister_rule", "get_wsl_policy", "set_wsl_policy"], "default": "list" },
+                        "action": { "type": "string", "enum": ["list", "validate", "register_zone", "unregister_zone", "register_rule", "unregister_rule", "get_wsl_policy", "set_wsl_policy", "get_autogc_policy", "set_autogc_policy"], "default": "list" },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
                         "approve": { "type": "boolean", "default": false },
                         "zone": { "type": "object" },
                         "rule": { "type": "object" },
                         "wslPolicy": { "type": "object" },
+                        "autogcPolicy": { "type": "object" },
                         "id": { "type": "string" },
                         "name": { "type": "string" }
                     }
@@ -581,6 +587,24 @@ fn get_mcp_prompt(name: &str, args: &Value) -> std::result::Result<Value, (i64, 
     }
 }
 
+fn canonical_autogc_key(raw: &str) -> String {
+    if raw.contains('_') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 6);
+    for (idx, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn handle_maint_zones(
     args: &Value,
     main_dir: &Path,
@@ -611,6 +635,89 @@ fn handle_maint_zones(
             "wslClean": current_pol.wsl_clean,
             "policyLocalPath": local_path.display().to_string(),
         })),
+        "get_autogc_policy" => Ok(json!({
+            "ok": true,
+            "watermarkMode": current_pol.autogc.normalized_watermark_mode(),
+            "autogc": current_pol.autogc,
+            "policyLocalPath": local_path.display().to_string(),
+        })),
+        "set_autogc_policy" => {
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let patch_obj = args
+                .get("autogcPolicy")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    MaintError::InvalidConfig("missing `autogcPolicy` object".to_owned())
+                })?;
+
+            let mut merged_val =
+                serde_json::to_value(&current_pol.autogc).map_err(MaintError::from)?;
+            let mut canonical_patch = serde_json::Map::new();
+            if let Some(m) = merged_val.as_object_mut() {
+                for (raw_k, v) in patch_obj {
+                    let snake_k = canonical_autogc_key(raw_k);
+                    if !m.contains_key(&snake_k) {
+                        return Err(MaintError::InvalidConfig(format!(
+                            "unknown autogcPolicy field `{raw_k}`"
+                        ))
+                        .into());
+                    }
+                    m.insert(snake_k.clone(), v.clone());
+                    canonical_patch.insert(snake_k, v.clone());
+                }
+            }
+            let next_autogc: AutoGcCfg =
+                serde_json::from_value(merged_val).map_err(MaintError::from)?;
+            let mut simulated = current_pol.clone();
+            simulated.autogc = next_autogc.clone();
+            simulated.validate()?;
+
+            let mutated = !dry_run && approve;
+            if mutated {
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
+                        path: parent.to_path_buf(),
+                        source: e,
+                    })?;
+                }
+                let mut local_val: Value = if local_path.is_file() {
+                    read_json_no_bom(&local_path)?
+                } else {
+                    json!({})
+                };
+                if let Some(obj) = local_val.as_object_mut() {
+                    let existing_ag = obj.entry("autogc".to_owned()).or_insert_with(|| json!({}));
+                    if !existing_ag.is_object() {
+                        *existing_ag = json!({});
+                    }
+                    if let Some(ag_map) = existing_ag.as_object_mut() {
+                        for (k, v) in canonical_patch {
+                            ag_map.insert(k, v);
+                        }
+                    }
+                }
+                let mut rendered =
+                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+                rendered.push('\n');
+                write_atomic_utf8(&local_path, &rendered)?;
+            }
+            Ok(json!({
+                "ok": true,
+                "action": "set_autogc_policy",
+                "dryRun": !mutated,
+                "persisted": mutated,
+                "policyLocalPath": local_path.display().to_string(),
+                "watermarkMode": next_autogc.normalized_watermark_mode(),
+                "autogc": next_autogc,
+            }))
+        }
         "set_wsl_policy" => {
             let dry_run = args
                 .get("dryRun")
@@ -849,6 +956,11 @@ fn handle_maint_maintain(
                 .get("includeWsl")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            opts.watermark_mode_override = args.get("watermarkMode").and_then(Value::as_str);
+            opts.yellow_gb_override = args.get("yellowGb").and_then(Value::as_f64);
+            opts.red_gb_override = args.get("redGb").and_then(Value::as_f64);
+            opts.yellow_pct_override = args.get("yellowPct").and_then(Value::as_f64);
+            opts.red_pct_override = args.get("redPct").and_then(Value::as_f64);
             opts.dry_run = !allow_mut;
             let res = run_auto_gc(&opts)?;
             let reclaimed_mb: f64 = res.executed.iter().map(|e| e.reclaimed_mb).sum();
@@ -1579,6 +1691,83 @@ mod tests {
                 .and_then(|v| v.pointer("/result/structuredContent/wslClean/keepVscVersions"))
                 .and_then(Value::as_u64),
             Some(3)
+        );
+
+        let ag_get = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "maint_zones", "arguments": { "action": "get_autogc_policy" } }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            ag_get
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/watermarkMode"))
+                .and_then(Value::as_str),
+            Some("gb")
+        );
+
+        let ag_bad = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "set_autogc_policy",
+                        "dryRun": false,
+                        "approve": true,
+                        "autogcPolicy": { "watermarkYellowGb": 20.0, "watermarkRedGb": 30.0 }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            ag_bad
+                .as_ref()
+                .and_then(|v| v.pointer("/result/isError"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let ag_set = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "set_autogc_policy",
+                        "dryRun": false,
+                        "approve": true,
+                        "autogcPolicy": { "watermarkMode": "pct", "watermarkYellowPct": 28.0, "watermarkRedPct": 12.0 }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            ag_set
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            ag_set
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/watermarkMode"))
+                .and_then(Value::as_str),
+            Some("pct")
         );
 
         // Structured tool-level MaintErrorEnvelope on protected apply / missing path.
