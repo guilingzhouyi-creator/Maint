@@ -19,7 +19,7 @@ use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, query_drive_free_gb, query_fixed_volumes};
 use maint_win32::memory_pdh::{query_power_and_idle_status, round_n, snapshot_process_names};
 use maint_win32::os_env::write_maint_event;
-use maint_win32::sync::with_named_mutex;
+use maint_win32::sync::NamedMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -44,6 +44,34 @@ pub struct AutoGcOpts<'a> {
     pub include_soft_locked: bool,
     pub interleaved: bool,
     pub all_zones: bool,
+    pub ignore_boot_quiet: bool,
+    pub only_zones: Vec<ScanZone>,
+}
+
+impl<'a> AutoGcOpts<'a> {
+    /// Default safe options anchored to `main_dir` (DRY_RUN must still be opted in explicitly).
+    #[must_use]
+    pub fn new(main_dir: &'a Path) -> Self {
+        Self {
+            main_dir,
+            out_dir_override: None,
+            approve: false,
+            auto_safe_tier1: false,
+            dry_run: false,
+            include_dormant_scan: false,
+            force_cargo_sweep: false,
+            auto_compact_cold: false,
+            skip_context_audit: true,
+            ids: Vec::new(),
+            categories: Vec::new(),
+            compact_only: false,
+            include_soft_locked: false,
+            interleaved: false,
+            all_zones: false,
+            ignore_boot_quiet: false,
+            only_zones: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,8 +138,32 @@ pub struct AutoGcReport {
     pub context_audit: Option<Value>,
     #[serde(rename = "sidecarPaths")]
     pub sidecar_paths: String,
+    #[serde(rename = "timingsMs")]
+    pub timings_ms: Value,
+    #[serde(rename = "deferredReason", skip_serializing_if = "Option::is_none")]
+    pub deferred_reason: Option<String>,
     pub candidates: Vec<AutoGcCandidate>,
     pub executed: Vec<AutoGcExecutedEntry>,
+}
+
+struct ActiveLockFileGuard(PathBuf);
+
+impl Drop for ActiveLockFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(super) fn resolve_effective_mode_str(opts: &AutoGcOpts<'_>, policy: &Policy) -> &'static str {
+    if opts.dry_run {
+        "DRY_RUN"
+    } else if opts.approve {
+        "APPROVE_EXEC"
+    } else if opts.auto_safe_tier1 || policy.autogc.auto_safe_tier1 || opts.auto_compact_cold {
+        "AUTO_SAFE"
+    } else {
+        "AUDIT_ONLY"
+    }
 }
 
 /// Complete Rust equivalent of `actions\Invoke-AutoGc.ps1` (Schema 2.2 + sidecar + ledger).
@@ -130,12 +182,130 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
 
+    let op_id = new_op_id("autogc");
+    let mode_str = resolve_effective_mode_str(opts, &policy);
+
+    // Boot-quiet gate: avoid competing with cold boot/Defender unless disk hits RED emergency
+    if !opts.dry_run && !opts.approve && !opts.ignore_boot_quiet {
+        let quiet_min = policy.autogc.boot_quiet_minutes.unwrap_or(15.0).max(0.0);
+        if quiet_min > 0.0 {
+            let (_, up_min, _) = maint_win32::sys_info::query_os_boot_and_uptime();
+            if up_min < quiet_min {
+                let sys_drv = policy.resolved_system_drive();
+                let vols_q = query_fixed_volumes();
+                let c_free = dev_vol_free_from_list(&vols_q, &sys_drv)
+                    .or_else(|| query_drive_free_gb(&sys_drv))
+                    .unwrap_or(0.0);
+                let dev_drv_opt = policy.resolved_dev_drive_prefix();
+                let r_free = dev_drv_opt.as_deref().and_then(|dd| {
+                    dev_vol_free_from_list(&vols_q, dd).or_else(|| query_drive_free_gb(dd))
+                });
+                let r_used = dev_drv_opt
+                    .as_deref()
+                    .and_then(|dd| vols_q.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
+                    .map(|v| round_n(v.size_gb - v.free_gb, 2))
+                    .unwrap_or(0.0);
+                let watermark = evaluate_r_watermark(r_free, &policy.autogc).to_owned();
+                let c_red_lim = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
+                if watermark != "RED" && c_free >= c_red_lim {
+                    let msg = format!(
+                        "deferred_boot_quiet uptimeMin={up_min:.1}<{quiet_min:.1} cFree={c_free:.2} devFree={:?} watermark={watermark}",
+                        r_free
+                    );
+                    let _ = write_maint_event(MaintEvent {
+                        out_dir: Some(&out_dir),
+                        main_dir: opts.main_dir,
+                        component: "autogc",
+                        event: "autogc_deferred_boot_quiet",
+                        message: &msg,
+                        level: LogLevel::Info,
+                        op_id: &op_id,
+                        data: None,
+                    });
+                    return Ok(AutoGcReport {
+                        schema_version: "2.2".to_owned(),
+                        generated_at: maint_core::now_iso_utc(),
+                        mode: "DEFERRED_BOOT_QUIET".to_owned(),
+                        duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
+                        watermark,
+                        active_processes: json!({}),
+                        drives: json!({
+                            "cFreeGb": c_free,
+                            "rFreeGb": r_free.unwrap_or(0.0),
+                            "rUsedGb": r_used,
+                        }),
+                        r_drive_breakdown_gb: BTreeMap::new(),
+                        total_reclaimable_gb: 0.0,
+                        pre_scan_summary: json!({}),
+                        triage: json!({}),
+                        summary: json!({ "deferred": true }),
+                        context_audit: None,
+                        sidecar_paths: String::new(),
+                        timings_ms: json!({ "totalMs": sw.elapsed().as_millis() as u64 }),
+                        deferred_reason: Some(format!(
+                            "boot_quiet_window(uptime={up_min:.1}m<{quiet_min:.1}m)"
+                        )),
+                        candidates: Vec::new(),
+                        executed: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    let lock_sw = Instant::now();
     let mtx = named_mutex_key("AutoGc");
-    with_named_mutex(&mtx, 120_000, || {
-        run_auto_gc_inner(opts, &policy, &out_dir, &log_dir, &rep_dir, sw)
-    })
+    let active_lock_path = log_dir.join("autogc-active.json");
+    let _mtx_guard = if let Some(g) = NamedMutex::acquire(&mtx, 2_500)? {
+        g
+    } else {
+        if let Ok(holder) = maint_core::sync::read_json_no_bom::<Value>(&active_lock_path) {
+            let pid = holder.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            let h_mode = holder.get("mode").and_then(Value::as_str).unwrap_or("?");
+            let h_op = holder.get("opId").and_then(Value::as_str).unwrap_or("?");
+            let started = holder
+                .get("startedUtc")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            eprintln!(
+                "[maint autogc] waiting on busy mutex held by pid={pid} mode={h_mode} opId={h_op} started={started}"
+            );
+        }
+        NamedMutex::acquire(&mtx, 117_500)?.ok_or_else(|| {
+            maint_core::error::MaintError::LockTimeout {
+                name: mtx.clone(),
+                timeout_ms: 120_000,
+            }
+        })?
+    };
+    let lock_wait_ms = lock_sw.elapsed().as_millis() as u64;
+    let _ = write_atomic_utf8(
+        &active_lock_path,
+        &format!(
+            "{}\n",
+            json!({
+                "pid": std::process::id(),
+                "opId": op_id,
+                "mode": mode_str,
+                "startedUtc": maint_core::now_iso_utc(),
+            })
+        ),
+    );
+    let _active_guard = ActiveLockFileGuard(active_lock_path);
+    run_auto_gc_inner(
+        opts,
+        &policy,
+        &out_dir,
+        &log_dir,
+        &rep_dir,
+        sw,
+        &op_id,
+        mode_str,
+        lock_wait_ms,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_auto_gc_inner(
     opts: &AutoGcOpts<'_>,
     policy: &Policy,
@@ -143,20 +313,15 @@ fn run_auto_gc_inner(
     log_dir: &Path,
     rep_dir: &Path,
     sw: Instant,
+    op_id: &str,
+    mode_str: &str,
+    lock_wait_ms: u64,
 ) -> Result<AutoGcReport> {
-    let op_id = new_op_id("autogc");
     let log_file = log_dir.join(format!(
         "auto-gc-{}.log",
         Utc::now().format("%Y%m%d-%H%M%S")
     ));
     let _ = write_atomic_utf8(&log_file, "");
-    let mode_str = if opts.dry_run {
-        "DRY_RUN"
-    } else if opts.approve {
-        "APPROVE_EXEC"
-    } else {
-        "AUTO_SAFE"
-    };
 
     let home_str = std::env::var("USERPROFILE").unwrap_or_default();
     let home = PathBuf::from(&home_str);
@@ -175,9 +340,13 @@ fn run_auto_gc_inner(
     });
     let ra_busy = procs.iter().any(|p| p.name_lower.contains("rust-analyzer"));
 
-    let c_free = query_drive_free_gb(&sys_drv).unwrap_or(0.0);
-    let r_free = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
     let vols = query_fixed_volumes();
+    let c_free = dev_vol_free_from_list(&vols, &sys_drv)
+        .or_else(|| query_drive_free_gb(&sys_drv))
+        .unwrap_or(0.0);
+    let r_free = dev_drv_opt
+        .as_deref()
+        .and_then(|dd| dev_vol_free_from_list(&vols, dd).or_else(|| query_drive_free_gb(dd)));
     let r_used = dev_drv_opt
         .as_deref()
         .and_then(|dd| vols.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
@@ -190,6 +359,7 @@ fn run_auto_gc_inner(
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
     let mut zone_store = ScanZoneCacheStore::load(out_dir);
     let use_interleaved = opts.interleaved
+        && opts.only_zones.is_empty()
         && !opts.all_zones
         && watermark == "GREEN"
         && !opts.force_cargo_sweep
@@ -208,27 +378,43 @@ fn run_auto_gc_inner(
             has_dev_drive: dev_root_opt.is_some(),
         },
     );
-    let active_zone_set = zone_sel.scan_set();
+    let active_zone_set: std::collections::HashSet<ScanZone> = if !opts.only_zones.is_empty() {
+        opts.only_zones.iter().copied().collect()
+    } else {
+        zone_sel.scan_set()
+    };
+    let active_zones_vec: Vec<ScanZone> = if !opts.only_zones.is_empty() {
+        opts.only_zones.clone()
+    } else {
+        zone_sel.scan_zones.clone()
+    };
+    let cached_zones_vec: Vec<ScanZone> = if opts.only_zones.is_empty() {
+        zone_sel.cached_zones.clone()
+    } else {
+        Vec::new()
+    };
     let want_zone = |z: ScanZone| active_zone_set.contains(&z);
 
     let zone_sw = Instant::now();
-    let mut r_breakdown = if want_zone(ScanZone::DevDrive) {
-        scan_r_drive_breakdown_skip(dev_root_opt.as_deref(), &["cargo-build", "sccache"])
-    } else {
-        zone_store
-            .autogc
-            .get(ScanZone::DevDrive.as_str())
-            .map(|e| e.r_breakdown.clone())
-            .unwrap_or_default()
-    };
+    let mut r_breakdown: BTreeMap<String, f64>;
+    let cached_dev_breakdown = (!want_zone(ScanZone::DevDrive))
+        .then(|| {
+            zone_store
+                .autogc
+                .get(ScanZone::DevDrive.as_str())
+                .map(|e| e.r_breakdown.clone())
+        })
+        .flatten()
+        .unwrap_or_default();
 
     append_gc_log(
         &log_file,
         &format!(
-            "=== AutoGc start mode={mode_str} watermark={watermark} cFree={c_free} devFree={:?} zonesScanned={:?} zonesCached={:?} ===",
-            r_free,
-            zone_sel.scan_zones.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
-            zone_sel.cached_zones.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
+            "[{}] Auto-GC START mode={mode_str} watermark={watermark} C_Free={c_free:.2} GB, R_Free={:.2} GB zonesScanned={:?} zonesCached={:?}",
+            Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            r_free.unwrap_or(0.0),
+            active_zones_vec.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
+            cached_zones_vec.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
         ),
     );
 
@@ -241,23 +427,42 @@ fn run_auto_gc_inner(
         id
     };
 
-    // 1. Cargo buckets under <dev_root>\cargo-build\*\* (DevDrive zone: #1 + #2 + #3)
+    // 1. Cargo buckets + parallel R: breakdown under DevDrive zone
     if want_zone(ScanZone::DevDrive) {
-        let scan_ctx = CargoBucketScanCtx {
-            policy,
-            opts,
-            home: &home,
-            dev_root_opt: dev_root_opt.as_deref(),
-            dev_tag,
-            watermark: &watermark,
-            cargo_busy,
-        };
-        let mut scan_out = CargoBucketScanOut {
-            r_breakdown: &mut r_breakdown,
-            candidates: &mut candidates,
-            sidecar: &mut sidecar,
-        };
-        scan_cargo_buckets_into(&scan_ctx, &mut scan_out, &mut alloc_id);
+        let dev_opt_ref = dev_root_opt.as_deref();
+        let (bd_map, (bucket_cands, bucket_sidecar, cargo_bd)) = std::thread::scope(|s| {
+            let h_bd = s.spawn(move || {
+                scan_r_drive_breakdown_skip(dev_opt_ref, &["cargo-build", "sccache"])
+            });
+            let mut local_bd = BTreeMap::new();
+            let mut local_cands = Vec::new();
+            let mut local_sidecar = BTreeMap::new();
+            let scan_ctx = CargoBucketScanCtx {
+                policy,
+                opts,
+                home: &home,
+                dev_root_opt: dev_opt_ref,
+                dev_tag,
+                watermark: &watermark,
+                cargo_busy,
+            };
+            let mut scan_out = CargoBucketScanOut {
+                r_breakdown: &mut local_bd,
+                candidates: &mut local_cands,
+                sidecar: &mut local_sidecar,
+            };
+            scan_cargo_buckets_into(&scan_ctx, &mut scan_out, &mut alloc_id);
+            (
+                h_bd.join().unwrap_or_default(),
+                (local_cands, local_sidecar, local_bd),
+            )
+        });
+        r_breakdown = bd_map;
+        for (k, v) in cargo_bd {
+            r_breakdown.insert(k, v);
+        }
+        candidates.extend(bucket_cands);
+        sidecar.extend(bucket_sidecar);
 
         // 2. Cargo registry\src unpacked cache across CARGO_HOME, <dev_root>\cargo, and ~/.cargo
         for reg_src in discover_cargo_registry_src_roots(&home, dev_root_opt.as_deref()) {
@@ -356,6 +561,8 @@ fn run_auto_gc_inner(
             }));
             }
         }
+    } else {
+        r_breakdown = cached_dev_breakdown;
     } // end ScanZone::DevDrive (#1 + #2 + #3)
 
     let dev_split_idx = candidates.len();
@@ -544,7 +751,7 @@ fn run_auto_gc_inner(
             }
         })
         .collect();
-    for &z in &zone_sel.scan_zones {
+    for &z in &active_zones_vec {
         let mut z_cands = Vec::new();
         let mut z_sidecar = BTreeMap::new();
         for (idx, c) in candidates.iter().enumerate() {
@@ -572,10 +779,10 @@ fn run_auto_gc_inner(
             },
         );
     }
-    if !zone_sel.scan_zones.is_empty() {
+    if !active_zones_vec.is_empty() {
         let _ = zone_store.save_atomic(out_dir);
     }
-    for z in &zone_sel.cached_zones {
+    for z in &cached_zones_vec {
         if let Some(ent) = zone_store.autogc.get(z.as_str()) {
             for cached_c in &ent.candidates {
                 if !Path::new(&cached_c.path).exists() {
@@ -608,6 +815,7 @@ fn run_auto_gc_inner(
         out_dir,
         log_file: &log_file,
     };
+    let scan_zone_ms = zone_sw.elapsed().as_millis() as u64;
     let exec_out = super::executors::execute_candidates_and_lzx(
         &exec_ctx,
         &mut candidates,
@@ -619,10 +827,12 @@ fn run_auto_gc_inner(
     let by_drive = exec_out.by_drive;
     let by_cat = exec_out.by_cat;
     let total_reclaimed_mb = exec_out.total_reclaimed_mb;
+    let probe_sessions_ms = exec_out.probe_sessions_ms;
+    let execute_ms = exec_out.execute_ms;
 
     // 8. Optional Context Audit summary
     let ctx_summary = if !opts.skip_context_audit {
-        if let Ok(ca) = invoke_context_audit(&home, out_dir, opts.main_dir, policy, false, &op_id) {
+        if let Ok(ca) = invoke_context_audit(&home, out_dir, opts.main_dir, policy, false, op_id) {
             serde_json::from_str::<Value>(&ca.agent_summary_json).ok()
         } else {
             None
@@ -631,11 +841,19 @@ fn run_auto_gc_inner(
         None
     };
 
-    let c_after = query_drive_free_gb(&sys_drv).unwrap_or(c_free);
+    let vols_after = query_fixed_volumes();
+    let c_after = dev_vol_free_from_list(&vols_after, &sys_drv)
+        .or_else(|| query_drive_free_gb(&sys_drv))
+        .unwrap_or(c_free);
     let r_after = dev_drv_opt
         .as_deref()
-        .and_then(query_drive_free_gb)
+        .and_then(|dd| dev_vol_free_from_list(&vols_after, dd).or_else(|| query_drive_free_gb(dd)))
         .or(r_free);
+    let r_used_after = dev_drv_opt
+        .as_deref()
+        .and_then(|dd| vols_after.iter().find(|v| v.drive.eq_ignore_ascii_case(dd)))
+        .map(|v| round_n(v.size_gb - v.free_gb, 2))
+        .unwrap_or(r_used);
     let watermark_after = evaluate_r_watermark(r_after, &policy.autogc).to_owned();
 
     let pending_bytes: u64 = candidates
@@ -671,15 +889,19 @@ fn run_auto_gc_inner(
         generated_at: maint_core::now_iso_utc(),
         mode: mode_str.to_owned(),
         duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
-        watermark: watermark_after,
+        watermark: watermark_after.clone(),
         active_processes: json!({
             "cargoOrRustc": cargo_busy,
             "rustAnalyzer": ra_busy,
         }),
         drives: json!({
+            "cFreeBeforeGb": c_free,
             "cFreeGb": c_after,
+            "rFreeBeforeGb": r_free.unwrap_or(0.0),
             "rFreeGb": r_after.unwrap_or(0.0),
-            "rUsedGb": r_used,
+            "rUsedGb": r_used_after,
+            "watermarkBefore": watermark,
+            "watermarkAfter": watermark_after,
         }),
         r_drive_breakdown_gb: r_breakdown,
         total_reclaimable_gb: round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
@@ -704,6 +926,14 @@ fn run_auto_gc_inner(
         }),
         context_audit: ctx_summary,
         sidecar_paths: "autogc-paths.json".to_owned(),
+        timings_ms: json!({
+            "lockWaitMs": lock_wait_ms,
+            "scanZoneMs": scan_zone_ms,
+            "probeSessionsMs": probe_sessions_ms,
+            "executeMs": execute_ms,
+            "totalMs": sw.elapsed().as_millis() as u64,
+        }),
+        deferred_reason: None,
         candidates,
         executed,
     };
@@ -765,7 +995,7 @@ fn run_auto_gc_inner(
                 day: Utc::now().format("%Y-%m-%d").to_string(),
                 source: "autogc".to_owned(),
                 mode: mode_str.to_owned(),
-                op_id: op_id.clone(),
+                op_id: op_id.to_owned(),
                 log_ref: format!(r"logs\{log_leaf}"),
                 realm: "DISK".to_owned(),
                 disk_reclaimed_mb: round_n(total_reclaimed_mb, 2),
@@ -782,8 +1012,16 @@ fn run_auto_gc_inner(
         let _ = build_maint_gc_trend_report(out_dir, opts.main_dir, false);
     }
 
+    append_gc_log(
+        &log_file,
+        &format!(
+            "[{}] Auto-GC DONE (Mode={mode_str}, Watermark={watermark_after}, WatermarkBefore={watermark}, Reclaimed={total_reclaimed_mb:.1}MB, Duration={:.1}s)",
+            Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            report.duration_sec
+        ),
+    );
     let msg = format!(
-        "mode={mode_str} watermark={watermark} reclaimedMb={:.1} pendingGb={}",
+        "mode={mode_str} watermarkAfter={watermark_after} watermarkBefore={watermark} reclaimedMb={:.1} pendingGb={}",
         total_reclaimed_mb, report.total_reclaimable_gb
     );
     let _ = write_maint_event(MaintEvent {
@@ -793,9 +1031,18 @@ fn run_auto_gc_inner(
         event: "autogc_done",
         message: &msg,
         level: LogLevel::Info,
-        op_id: &op_id,
+        op_id,
         data: None,
     });
 
     Ok(report)
+}
+
+fn dev_vol_free_from_list(
+    vols: &[maint_win32::filesystem_ntfs::VolumeSpaceInfo],
+    drv: &str,
+) -> Option<f64> {
+    vols.iter()
+        .find(|v| v.drive.eq_ignore_ascii_case(drv))
+        .map(|v| v.free_gb)
 }

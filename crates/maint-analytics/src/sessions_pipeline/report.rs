@@ -39,7 +39,15 @@ pub(super) struct ReportBuildInput<'a> {
     pub tok_res: &'a BuiltTokenAnalytics,
 }
 
-fn collect_devmem_summary(policy: Option<&Policy>) -> (i64, Vec<Value>) {
+struct DevMemSummary {
+    active_total: i64,
+    vec_total: i64,
+    unindexed_total: i64,
+    unindexed_warning: bool,
+    dbs: Vec<Value>,
+}
+
+fn collect_devmem_summary(policy: Option<&Policy>) -> DevMemSummary {
     let devmem_dir_opt: Option<PathBuf> = std::env::var("DEV_MEMORY_PROJECTS_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -62,6 +70,7 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> (i64, Vec<Value>) {
         });
     let mut devmem_dbs = Vec::new();
     let mut devmem_total_active = 0i64;
+    let mut devmem_total_vec = 0i64;
     if let Some(devmem_dir) = devmem_dir_opt.filter(|d| d.is_dir()) {
         let reg_map: HashMap<String, Value> =
             std::fs::read_to_string(devmem_dir.join("registry.json"))
@@ -90,7 +99,14 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> (i64, Vec<Value>) {
                         let vec_cnt: i64 = con
                             .query_row("SELECT COUNT(*) FROM memories_vec_rowids", [], |r| r.get(0))
                             .unwrap_or(0);
+                        let unindexed = act_cnt.saturating_sub(vec_cnt);
+                        let unindexed_ratio = if act_cnt > 0 {
+                            round_n(unindexed as f64 / act_cnt as f64, 3)
+                        } else {
+                            0.0
+                        };
                         devmem_total_active += act_cnt;
+                        devmem_total_vec += vec_cnt;
                         let proj_root = reg_map
                             .get(db_name)
                             .and_then(|v| v.get("project_root"))
@@ -101,13 +117,23 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> (i64, Vec<Value>) {
                             "projectRoot": proj_root,
                             "active": act_cnt,
                             "vectorIndexed": vec_cnt,
+                            "unindexed": unindexed,
+                            "unindexedRatio": unindexed_ratio,
                         }));
                     }
                 }
             }
         }
     }
-    (devmem_total_active, devmem_dbs)
+    let devmem_total_unindexed = devmem_total_active.saturating_sub(devmem_total_vec);
+    let devmem_unindexed_warning = devmem_total_unindexed >= 50 && devmem_total_vec == 0;
+    DevMemSummary {
+        active_total: devmem_total_active,
+        vec_total: devmem_total_vec,
+        unindexed_total: devmem_total_unindexed,
+        unindexed_warning: devmem_unindexed_warning,
+        dbs: devmem_dbs,
+    }
 }
 
 fn aggregate_top_workspaces(all_rows: &[SessionIndexRow]) -> Vec<Value> {
@@ -195,7 +221,7 @@ pub(super) fn build_unified_reports_and_summary(
     }
 
     let top_ws = aggregate_top_workspaces(inp.all_rows);
-    let (devmem_total_active, devmem_dbs) = collect_devmem_summary(inp.policy);
+    let devmem = collect_devmem_summary(inp.policy);
     let (mp_mem_total, mp_mem_global, mp_mem_project) = collect_magpie_memory_counts(inp.home);
     let high_sig_total = inp
         .all_rows
@@ -324,8 +350,11 @@ pub(super) fn build_unified_reports_and_summary(
             "topModels": inp.tok_res.report.by_model.iter().take(8).collect::<Vec<_>>(),
         },
         "devMemory": {
-            "activeTotal": devmem_total_active,
-            "projectDbs": devmem_dbs,
+            "activeTotal": devmem.active_total,
+            "vectorIndexedTotal": devmem.vec_total,
+            "unindexedTotal": devmem.unindexed_total,
+            "unindexedWarning": devmem.unindexed_warning,
+            "projectDbs": devmem.dbs,
         },
         "magpieMemory": {
             "entries": mp_mem_total,
@@ -368,8 +397,12 @@ pub(super) fn build_unified_reports_and_summary(
             fmt_commas_usd(t30.cost_usd),
         ),
         format!(
-            "- Dev-Memory 状态：现存活跃工程记忆 **{devmem_total_active}** 条（{} 个项目库）｜ Magpie 记忆索引：**{mp_mem_total}** 条（只读计数：工程={mp_mem_project} / 全局={mp_mem_global}）",
-            devmem_dbs.len()
+            "- Dev-Memory 状态：现存活跃工程记忆 **{}** 条（{} 个项目库，向量已索引 {} / 未索引 {}{}）｜ Magpie 记忆索引：**{mp_mem_total}** 条（只读计数：工程={mp_mem_project} / 全局={mp_mem_global}）",
+            devmem.active_total,
+            devmem.dbs.len(),
+            devmem.vec_total,
+            devmem.unindexed_total,
+            if devmem.unindexed_warning { " [WARN:未建向量索引]" } else { "" }
         ),
         String::new(),
         "## 各编程助手明细".to_owned(),

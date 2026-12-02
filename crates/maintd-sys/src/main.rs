@@ -16,8 +16,12 @@ use maint_win32::network_win::{is_clash_gui_proc, tcp_connect_probe, test_socks5
 use maint_win32::network_win::{query_service_state, WinServiceState};
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
-use maint_win32::sys_info::{enable_ctrl_c_handler, install_shutdown_event, stop_requested};
+use maint_win32::sys_info::{
+    enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
+    query_os_boot_and_uptime, stop_requested, take_wake_requested,
+};
 use maint_win32::{snapshot_process_names, terminate_process_pid};
+use serde::Deserialize;
 #[cfg(feature = "testing")]
 use serde::Serialize;
 use std::fs;
@@ -88,6 +92,18 @@ fn resolve_main_dir(cli_main: Option<PathBuf>) -> PathBuf {
     resolve_maint_home(cli_main.as_deref(), std::env::current_exe().ok().as_deref()).main_dir
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PrevSysStateMeta {
+    #[serde(rename = "cleanShutdown")]
+    clean_shutdown: Option<bool>,
+    #[serde(rename = "lastCleanShutdownUtc")]
+    last_clean_shutdown_utc: Option<String>,
+    #[serde(rename = "bootTimeUtc")]
+    boot_time_utc: String,
+    ts: String,
+}
+
 struct SysStateSnap<'a> {
     uptime_sec: u64,
     status: &'a str,
@@ -97,11 +113,15 @@ struct SysStateSnap<'a> {
     port_ready: Option<bool>,
     rapid_fails: u32,
     fault_notified: bool,
+    boot_time_utc: &'a str,
+    clean_shutdown: bool,
+    last_clean_shutdown_utc: Option<&'a str>,
+    last_wake_utc: Option<&'a str>,
 }
 
 fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     let val = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "daemon": "maintd-sys",
         "version": env!("CARGO_PKG_VERSION"),
         "il": "High",
@@ -115,6 +135,10 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         "portReady": snap.port_ready,
         "rapidFails": snap.rapid_fails,
         "faultNotified": snap.fault_notified,
+        "bootTimeUtc": snap.boot_time_utc,
+        "cleanShutdown": snap.clean_shutdown,
+        "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
+        "lastWakeUtc": snap.last_wake_utc,
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
@@ -213,7 +237,6 @@ fn main() {
             }
         }),
     );
-    install_shutdown_event(Arc::clone(&stop_ev));
 
     let wake_ev = Arc::new(
         NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
@@ -223,6 +246,7 @@ fn main() {
             }
         }),
     );
+    install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
     let _ = apply_proxy_hardening();
     optimize_tcp_stack_once(&svc_log);
@@ -313,6 +337,23 @@ fn main() {
     let state_path = resolve_out_dir_from_home(&main_dir, None)
         .join("state")
         .join("daemon-sys-state.json");
+    let (boot_dt, _, _) = query_os_boot_and_uptime();
+    let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let prev_sys: PrevSysStateMeta =
+        maint_core::sync::read_json_no_bom(&state_path).unwrap_or_default();
+    let last_clean_shutdown_utc = prev_sys.last_clean_shutdown_utc;
+    if prev_sys.clean_shutdown == Some(false) {
+        append_svc_log(
+            &svc_log,
+            "WARN",
+            &format!(
+                "daemon_unclean_restart prevBoot={} prevTs={} curBoot={boot_time_utc}",
+                prev_sys.boot_time_utc, prev_sys.ts
+            ),
+        );
+    }
+    let mut last_wake_utc: Option<String> = None;
+
     write_sys_state_snapshot(
         &state_path,
         &SysStateSnap {
@@ -328,10 +369,19 @@ fn main() {
             port_ready: None,
             rapid_fails: 0,
             fault_notified: false,
+            boot_time_utc: &boot_time_utc,
+            clean_shutdown: false,
+            last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+            last_wake_utc: None,
         },
     );
 
     while !stop_requested() {
+        if take_wake_requested() {
+            let w_iso = now_iso_utc();
+            last_wake_utc = Some(w_iso.clone());
+            append_svc_log(&svc_log, "INFO", &format!("power_resume wake_ts={w_iso}"));
+        }
         if !bridge_enabled {
             if last_snap.elapsed().as_secs() >= snap_interval_sec {
                 write_sys_state_snapshot(
@@ -345,6 +395,10 @@ fn main() {
                         port_ready: None,
                         rapid_fails: 0,
                         fault_notified: false,
+                        boot_time_utc: &boot_time_utc,
+                        clean_shutdown: false,
+                        last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+                        last_wake_utc: last_wake_utc.as_deref(),
                     },
                 );
                 last_snap = Instant::now();
@@ -360,7 +414,7 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            let _ = stop_ev.wait(stable_poll_ms);
+            let _ = NamedEvent::wait_any(&[&stop_ev, &wake_ev], stable_poll_ms);
             continue;
         }
         let procs = snapshot_process_names();
@@ -558,6 +612,10 @@ fn main() {
                     port_ready: last_port_ready,
                     rapid_fails,
                     fault_notified,
+                    boot_time_utc: &boot_time_utc,
+                    clean_shutdown: false,
+                    last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+                    last_wake_utc: last_wake_utc.as_deref(),
                 },
             );
             last_snap = Instant::now();
@@ -576,7 +634,7 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        let _ = stop_ev.wait(next_wait_ms);
+        let _ = NamedEvent::wait_any(&[&stop_ev, &wake_ev], next_wait_ms);
     }
 
     let _ = wake_ev.signal();
@@ -586,6 +644,7 @@ fn main() {
         .map(|p| p.pid)
         .collect();
     stop_all_bridges(&mut child, &final_pids);
+    let clean_ts = now_iso_utc();
     write_sys_state_snapshot(
         &state_path,
         &SysStateSnap {
@@ -597,9 +656,14 @@ fn main() {
             port_ready: Some(false),
             rapid_fails,
             fault_notified,
+            boot_time_utc: &boot_time_utc,
+            clean_shutdown: true,
+            last_clean_shutdown_utc: Some(&clean_ts),
+            last_wake_utc: last_wake_utc.as_deref(),
         },
     );
     append_svc_log(&svc_log, "INFO", "maintd-sys shutdown complete");
+    mark_shutdown_flushed();
 }
 
 #[cfg(test)]

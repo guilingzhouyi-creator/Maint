@@ -167,22 +167,31 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
         };
 
+        let post_wake = maint_win32::sys_info::query_power_transition()
+            .since_wake_sec
+            .is_some_and(|s| s < 90.0);
         let mut spike_triggers: Vec<String> = Vec::new();
         let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);
         if os_mem.commit_pct >= commit_warn {
             spike_triggers.push(format!("HIGH_COMMIT({}%)", os_mem.commit_pct));
         }
-        if delta.standby_squeezed {
+        if delta.standby_squeezed && !post_wake {
             spike_triggers.push(format!("STANDBY_SQUEEZE({}GB)", delta.standby_gb));
         }
-        if matches!(
-            delta.cache_regime.as_str(),
-            "HARD_FAULT_BURST" | "REPURPOSE_THRASH"
-        ) {
+        if !post_wake
+            && matches!(
+                delta.cache_regime.as_str(),
+                "HARD_FAULT_BURST" | "REPURPOSE_THRASH"
+            )
+        {
             spike_triggers.push(delta.cache_regime.clone());
         }
-        if !leak_alerts.is_empty() {
-            spike_triggers.push(format!("PID_GROWTH({})", leak_alerts.len()));
+        if !leak_alerts.is_empty() && !post_wake {
+            let lead = leak_alerts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| leak_alerts.len().to_string());
+            spike_triggers.push(format!("PID_GROWTH({}:{})", leak_alerts.len(), lead));
         }
 
         let sys_drv = policy.resolved_system_drive();
@@ -319,6 +328,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "msMpPrivMb": round_n(msmp_priv_mb, 1),
             "cFreeGb": c_free,
             "rFreeGb": r_free,
+            "diskWatermark": crate::autogc::evaluate_r_watermark(r_free, &policy.autogc),
             "top3": top3,
             "topFam3": top_fam3,
             "topIo3": top_io3,
@@ -390,6 +400,24 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                         serde_json::to_string(&spike_rec).unwrap_or_default()
                     );
                 }
+                let spike_msg = format!(
+                    "triggers=[{}] commit={}% used={}G standby={}G regime={}",
+                    spike_triggers.join(","),
+                    os_mem.commit_pct,
+                    os_mem.used_gb,
+                    delta.standby_gb,
+                    delta.cache_regime
+                );
+                let _ = write_maint_event(MaintEvent {
+                    out_dir: Some(&out_dir),
+                    main_dir: opts.main_dir,
+                    component: "governor",
+                    event: "spike_alert",
+                    message: &spike_msg,
+                    level: LogLevel::Warn,
+                    op_id: &op_id,
+                    data: None,
+                });
                 state.last_spike_alert_utc = Some(now_iso.clone());
             }
         }
@@ -464,12 +492,46 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             false
         };
 
-        // Watermark AutoGc trigger
+        // Watermark AutoGc trigger (aligned with yellow watermark 35.0GB + smoothed EWMA burn-rate awareness)
         let mut auto_gc_triggered = false;
+        if let Some(cur_r) = r_free {
+            match (
+                state.last_r_free_gb,
+                hours_since(state.last_r_free_ts_utc.as_deref()),
+            ) {
+                (Some(prev_r), Some(dh)) if dh >= (10.0 / 60.0) => {
+                    let inst_burn = (((prev_r - cur_r) / dh) * 24.0).clamp(0.0, 500.0);
+                    let next_ema = match state.r_burn_ema_gb_day {
+                        Some(old) => 0.35 * inst_burn + 0.65 * old,
+                        None => inst_burn,
+                    };
+                    state.r_burn_ema_gb_day = Some((next_ema * 100.0).round() / 100.0);
+                    state.last_r_free_gb = Some(cur_r);
+                    state.last_r_free_ts_utc = Some(now_iso.clone());
+                }
+                (None, _) => {
+                    state.last_r_free_gb = Some(cur_r);
+                    state.last_r_free_ts_utc = Some(now_iso.clone());
+                }
+                _ => {}
+            }
+        }
+        let r_burn_gb_day = state.r_burn_ema_gb_day;
         if !opts.dry_run && policy.autogc.governor_auto_trigger {
             let c_free_val = c_free.unwrap_or(999.0);
-            let r_trig = r_free
-                .is_some_and(|r| r < or_pos_f64(policy.autogc.auto_prune_r_drive_below_gb, 25.0));
+            let r_yellow_lim = or_pos_f64(
+                policy.autogc.auto_prune_r_drive_below_gb,
+                or_pos_f64(policy.autogc.watermark_yellow_gb, 35.0),
+            );
+            let r_below_yellow = r_free.is_some_and(|r| r < r_yellow_lim);
+            let r_burn_projected = match (r_free, r_burn_gb_day) {
+                (Some(r), Some(burn)) if burn >= 12.0 => {
+                    let days_to_yellow = (r - r_yellow_lim).max(0.0) / burn;
+                    days_to_yellow <= 0.5
+                }
+                _ => false,
+            };
+            let r_trig = r_below_yellow || r_burn_projected;
             let c_trig = c_free_val < or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
             let cool_h = if r_trig {
                 or_pos_f64(policy.autogc.governor_r_yellow_cooldown_hours, 4.0)
@@ -478,23 +540,16 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             };
             let cooled = hours_since(state.last_auto_gc_utc.as_deref()).is_none_or(|h| h >= cool_h);
             if (r_trig || c_trig) && cooled {
-                let _ = run_auto_gc(&AutoGcOpts {
-                    main_dir: opts.main_dir,
-                    out_dir_override: Some(&out_dir),
-                    approve: false,
-                    auto_safe_tier1: true,
-                    dry_run: false,
-                    include_dormant_scan: false,
-                    force_cargo_sweep: false,
-                    auto_compact_cold: true,
-                    skip_context_audit: true,
-                    ids: Vec::new(),
-                    categories: Vec::new(),
-                    compact_only: false,
-                    include_soft_locked: false,
-                    interleaved: !r_trig,
-                    all_zones: false,
-                });
+                let proactive_dev_only = r_burn_projected && !r_below_yellow && !c_trig;
+                let mut ag_opts = AutoGcOpts::new(opts.main_dir);
+                ag_opts.out_dir_override = Some(&out_dir);
+                ag_opts.auto_safe_tier1 = true;
+                ag_opts.auto_compact_cold = !proactive_dev_only;
+                ag_opts.interleaved = !r_below_yellow && !proactive_dev_only;
+                if proactive_dev_only {
+                    ag_opts.only_zones = vec![crate::scan_zones::ScanZone::DevDrive];
+                }
+                let _ = run_auto_gc(&ag_opts);
                 state.last_auto_gc_utc = Some(now_iso.clone());
                 auto_gc_triggered = true;
             }
@@ -525,11 +580,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 component: "governor",
                 event: "governor_tick",
                 message: &summary_msg,
-                level: if spike_triggers.is_empty() {
-                    LogLevel::Info
-                } else {
-                    LogLevel::Warn
-                },
+                level: LogLevel::Info,
                 op_id: &op_id,
                 data: None,
             });

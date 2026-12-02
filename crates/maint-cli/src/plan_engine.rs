@@ -210,23 +210,11 @@ pub(crate) fn build_plan_from_scan(
     }
 
     if matches!(target, CliPlanTarget::Autogc | CliPlanTarget::All) {
-        let ag = run_auto_gc(&AutoGcOpts {
-            main_dir,
-            out_dir_override: Some(out_dir),
-            approve: false,
-            auto_safe_tier1: false,
-            dry_run: true,
-            include_dormant_scan: false,
-            force_cargo_sweep: false,
-            auto_compact_cold: false,
-            skip_context_audit: true,
-            ids: Vec::new(),
-            categories: Vec::new(),
-            compact_only: false,
-            include_soft_locked: false,
-            interleaved: false,
-            all_zones: false,
-        })?;
+        let mut plan_ag = AutoGcOpts::new(main_dir);
+        plan_ag.out_dir_override = Some(out_dir);
+        plan_ag.dry_run = true;
+        plan_ag.ignore_boot_quiet = true;
+        let ag = run_auto_gc(&plan_ag)?;
         for cand in ag.candidates {
             if !cand.safe_auto || cand.locked || cand.reclaimable_bytes == 0 {
                 continue;

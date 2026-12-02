@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
-    WaitForSingleObject, EVENT_MODIFY_STATE,
+    WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE,
 };
 
 const MUTEX_SYNCHRONIZE: u32 = 0x0010_0000;
@@ -169,6 +169,22 @@ impl NamedEvent {
         unsafe { WaitForSingleObject(self.handle, timeout_ms) == WAIT_OBJECT_0 }
     }
 
+    /// Wait up to `timeout_ms` for any event in `events` to become signaled; returns its 0-based index.
+    #[must_use]
+    pub fn wait_any(events: &[&NamedEvent], timeout_ms: u32) -> Option<usize> {
+        if events.is_empty() || events.len() > 64 {
+            return None;
+        }
+        let handles: Vec<HANDLE> = events.iter().map(|e| e.handle).collect();
+        // SAFETY: `handles` holds `1..=64` live Win32 event handles owned by callers.
+        let rc = unsafe {
+            WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout_ms)
+        };
+        rc.checked_sub(WAIT_OBJECT_0)
+            .filter(|&idx| idx < handles.len() as u32)
+            .map(|idx| idx as usize)
+    }
+
     #[must_use]
     pub fn signal(&self) -> bool {
         // SAFETY: self.handle is valid while `&self` is alive.
@@ -236,5 +252,18 @@ mod tests {
             joined,
             Ok(Err(MaintError::LockTimeout { timeout_ms: 50, .. }))
         ));
+    }
+
+    #[test]
+    fn named_event_wait_any_returns_signaled_index() {
+        let Ok(ev0) = NamedEvent::create_auto_reset("Local\\PCMaintWaitAny0") else {
+            return;
+        };
+        let Ok(ev1) = NamedEvent::create_auto_reset("Local\\PCMaintWaitAny1") else {
+            return;
+        };
+        assert_eq!(NamedEvent::wait_any(&[&ev0, &ev1], 5), None);
+        assert!(ev1.signal());
+        assert_eq!(NamedEvent::wait_any(&[&ev0, &ev1], 50), Some(1));
     }
 }

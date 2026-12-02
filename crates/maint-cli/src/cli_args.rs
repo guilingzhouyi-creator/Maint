@@ -144,6 +144,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         all_zones: bool,
         #[arg(long)]
+        ignore_boot_quiet: bool,
+        #[arg(long)]
         skip_context_audit: bool,
         #[arg(long, value_delimiter = ',')]
         ids: Vec<String>,

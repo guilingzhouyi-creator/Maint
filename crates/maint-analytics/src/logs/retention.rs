@@ -146,8 +146,18 @@ pub fn save_maint_boot_snapshot_entry(
             if b_iso.is_empty() {
                 return;
             }
+            let b_dt = parse_utc_flex(&b_iso);
+            // Cluster +/-60s bootTimeUtc jitter (GetTickCount64 / fast-startup variance) into a single canonical row.
+            let existing_key = b_dt.and_then(|dt| {
+                by_boot.keys().find_map(|k| {
+                    let kdt = parse_utc_flex(k)?;
+                    let diff = (dt - kdt).num_seconds().abs();
+                    (diff <= 60).then(|| k.clone())
+                })
+            });
+            let target_key = existing_key.unwrap_or_else(|| b_iso.clone());
             if let Some(obj) = row.as_object_mut() {
-                obj.insert("bootTimeUtc".to_owned(), Value::String(b_iso.clone()));
+                obj.insert("bootTimeUtc".to_owned(), Value::String(target_key.clone()));
                 if obj.contains_key("capturedAt") {
                     let cap_iso = format_boot_iso(obj.get("capturedAt"));
                     if !cap_iso.is_empty() {
@@ -155,12 +165,12 @@ pub fn save_maint_boot_snapshot_entry(
                     }
                 }
             }
-            match by_boot.remove(&b_iso) {
+            match by_boot.remove(&target_key) {
                 Some(cur) => {
-                    by_boot.insert(b_iso, merge_boot_snapshot_rows(cur, row));
+                    by_boot.insert(target_key, merge_boot_snapshot_rows(cur, row));
                 }
                 None => {
-                    by_boot.insert(b_iso, row);
+                    by_boot.insert(target_key, row);
                 }
             }
         };
@@ -535,7 +545,7 @@ mod tests {
             "usedGb": 0.0
         });
         let spike_frame = json!({
-            "bootTimeUtc": "2026-12-01T01:02:46Z",
+            "bootTimeUtc": "2026-12-01T01:02:45Z",
             "capturedAt": "2026-12-01T01:08:00Z",
             "uptimeHours": 0.09,
             "usedGb": 11.8,

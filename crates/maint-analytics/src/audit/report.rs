@@ -13,7 +13,7 @@ use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick};
 use maint_win32::nvml::NvidiaTelemetry;
 use maint_win32::os_env::write_maint_event;
-use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus};
+use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus, VolumeDevDriveInfo};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -63,6 +63,8 @@ pub(super) struct AuditReportInput<'a> {
     pub nv: Option<&'a NvidiaTelemetry>,
     pub phys_disks: &'a [PhysicalDiskHealth],
     pub volumes: &'a [VolumeSpaceInfo],
+    pub vhdx_footprints: &'a [Value],
+    pub devdrive_volumes: &'a [VolumeDevDriveInfo],
     pub max_busy: f64,
     pub max_q: u32,
     pub max_lat: f64,
@@ -131,6 +133,8 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         nv,
         phys_disks,
         volumes,
+        vhdx_footprints,
+        devdrive_volumes,
         max_busy,
         max_q,
         max_lat,
@@ -182,6 +186,8 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         "m9": {
             "physicalDisks": phys_disks,
             "volumes": volumes,
+            "devDriveVolumes": devdrive_volumes,
+            "vhdxFootprints": vhdx_footprints,
             "maxBusyPct": max_busy,
             "maxQueueLen": max_q,
             "maxLatMs": max_lat,
@@ -206,6 +212,12 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             "otherLlmCount": llm_cnt,
             "vmmemRunning": vmmem_running,
             "vmmemPrivMb": round_n(vmmem_priv_mb, 1),
+            "devMemoryWarnErrors24h": log_an
+                .by_domain
+                .get("dev-memory")
+                .map(|d| d.warn_error)
+                .unwrap_or(0),
+            "devMemory": sess_v.and_then(|v| v.get("devMemory")).cloned(),
         },
         "contextAudit": ctx_val,
         "security": sec_val,

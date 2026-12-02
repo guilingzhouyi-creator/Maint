@@ -10,6 +10,7 @@ use crate::sessions_other::{
 };
 use crate::usage_ledger::LedgerSessionTokens;
 use maint_core::config::{expand_env_vars, AgentAdapterSpec, GeminiGovCfg, Policy};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -44,11 +45,7 @@ pub(super) fn scan_magpie_request_archive(
     now_ts: f64,
 ) -> MagpieRequestArchiveCands {
     let ra_dir = home.join(".config").join("magpie").join("request-archive");
-    let mut comp_paths = Vec::new();
-    let mut comp_logical = 0u64;
-    let mut prune_files = Vec::new();
-    let mut prune_physical = 0u64;
-    let (mut total_files, mut total_physical) = (0usize, 0u64);
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
     if ra_dir.is_dir() {
         let mut stack = vec![ra_dir];
         while let Some(cur) = stack.pop() {
@@ -66,19 +63,49 @@ pub(super) fn scan_magpie_request_archive(
                 if meta.is_dir() {
                     stack.push(p);
                 } else if meta.is_file() {
-                    let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
-                    total_files += 1;
-                    total_physical += p_sz;
-                    let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
-                    if age_d >= prune_days {
-                        prune_files.push(p.display().to_string());
-                        prune_physical += p_sz;
-                    } else if age_d >= comp_days && !is_c && l >= 8192 {
-                        comp_paths.push(p.display().to_string());
-                        comp_logical += l;
-                    }
+                    candidate_files.push(p);
                 }
             }
+        }
+    }
+    enum RaFileClass {
+        Compact(String, u64),
+        Prune(String, u64),
+        Keep,
+    }
+    let total_files = candidate_files.len();
+    let per_file: Vec<(u64, RaFileClass)> = candidate_files
+        .into_par_iter()
+        .map(|p| {
+            let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
+            let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
+            if age_d >= prune_days {
+                (p_sz, RaFileClass::Prune(p.display().to_string(), p_sz))
+            } else if age_d >= comp_days && !is_c && l >= 8192 {
+                (p_sz, RaFileClass::Compact(p.display().to_string(), l))
+            } else {
+                (p_sz, RaFileClass::Keep)
+            }
+        })
+        .collect();
+
+    let mut comp_paths = Vec::new();
+    let mut comp_logical = 0u64;
+    let mut prune_files = Vec::new();
+    let mut prune_physical = 0u64;
+    let mut total_physical = 0u64;
+    for (p_sz, cls) in per_file {
+        total_physical += p_sz;
+        match cls {
+            RaFileClass::Compact(cp, l) => {
+                comp_paths.push(cp);
+                comp_logical += l;
+            }
+            RaFileClass::Prune(pp, ps) => {
+                prune_files.push(pp);
+                prune_physical += ps;
+            }
+            RaFileClass::Keep => {}
         }
     }
     let cl_mb = mb_f(comp_logical);

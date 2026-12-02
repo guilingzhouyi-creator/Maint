@@ -49,23 +49,11 @@ mod tests {
                 },
             );
             assert!(maint_core::capabilities::init_maint_home(cfg_dir.path(), &reg, true).is_ok());
-            let res = run_auto_gc(&AutoGcOpts {
-                main_dir: cfg_dir.path(),
-                out_dir_override: Some(dir.path()),
-                approve: false,
-                auto_safe_tier1: false,
-                dry_run: true,
-                include_dormant_scan: false,
-                force_cargo_sweep: false,
-                auto_compact_cold: false,
-                skip_context_audit: true,
-                ids: Vec::new(),
-                categories: Vec::new(),
-                compact_only: false,
-                include_soft_locked: false,
-                interleaved: false,
-                all_zones: false,
-            });
+            let mut opts = AutoGcOpts::new(cfg_dir.path());
+            opts.out_dir_override = Some(dir.path());
+            opts.dry_run = true;
+            opts.ignore_boot_quiet = true;
+            let res = run_auto_gc(&opts);
             assert!(res.is_ok());
             if let Ok(rep) = res {
                 assert_eq!(rep.schema_version, "2.2");
@@ -172,23 +160,9 @@ mod tests {
             action_meta: serde_json::json!({}),
             executed: false,
         };
-        let opts_tier1 = AutoGcOpts {
-            main_dir: &dir,
-            out_dir_override: None,
-            approve: false,
-            auto_safe_tier1: true,
-            dry_run: false,
-            include_dormant_scan: false,
-            force_cargo_sweep: false,
-            auto_compact_cold: false,
-            skip_context_audit: true,
-            ids: vec!["GC-2".to_owned()],
-            categories: Vec::new(),
-            compact_only: false,
-            include_soft_locked: false,
-            interleaved: false,
-            all_zones: false,
-        };
+        let mut opts_tier1 = AutoGcOpts::new(&dir);
+        opts_tier1.auto_safe_tier1 = true;
+        opts_tier1.ids = vec!["GC-2".to_owned()];
         assert!(!executors::can_execute_candidate(
             &opts_tier1,
             &pol,
@@ -239,5 +213,96 @@ mod tests {
         assert!(fs::create_dir_all(&fp).is_ok());
         let found = super::scanners::bucket_top_level_crates(td.path());
         assert!(found.iter().any(|c| c == "opentoys-desktop"));
+    }
+
+    #[test]
+    fn mode_classification_distinguishes_audit_only_from_auto_safe() {
+        let dir = std::env::temp_dir();
+        let mut pol = maint_core::config::Policy::default();
+        pol.autogc.auto_safe_tier1 = false;
+        let opts = AutoGcOpts::new(&dir);
+        assert_eq!(
+            super::runner::resolve_effective_mode_str(&opts, &pol),
+            "AUDIT_ONLY"
+        );
+        pol.autogc.auto_safe_tier1 = true;
+        assert_eq!(
+            super::runner::resolve_effective_mode_str(&opts, &pol),
+            "AUTO_SAFE"
+        );
+    }
+
+    #[test]
+    fn lzx_lossless_allows_cold_agent_sessions_and_blocks_system_paths() {
+        let pol = maint_core::config::Policy {
+            protected_prefixes: vec![
+                r"%USERPROFILE%\.gemini\antigravity\brain".to_owned(),
+                r"C:\ProgramData\Package Cache".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let home = std::path::Path::new(r"C:\Users\tester");
+        let agy_brain = home.join(r".gemini\antigravity\brain\abc\session.pb");
+        let magpie_ra = home.join(r".config\magpie\request-archive\2026-11.json");
+        let sys_win = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
+        assert!(!executors::is_system_blocked_for_lzx(
+            &pol, home, &agy_brain
+        ));
+        assert!(!executors::is_system_blocked_for_lzx(
+            &pol, home, &magpie_ra
+        ));
+        assert!(executors::is_system_blocked_for_lzx(&pol, home, sys_win));
+        assert_eq!(
+            executors::classify_lzx_source(&agy_brain.to_string_lossy()),
+            "antigravity"
+        );
+        assert_eq!(
+            executors::classify_lzx_source(&magpie_ra.to_string_lossy()),
+            "magpieRequestArchive"
+        );
+    }
+
+    #[test]
+    fn boot_quiet_gate_defers_and_preserves_existing_report_when_not_red() {
+        let cfg_td = tempfile::tempdir().ok();
+        let out_td = tempfile::tempdir().ok();
+        assert!(cfg_td.is_some() && out_td.is_some());
+        if let (Some(cfg_dir), Some(out_dir)) = (cfg_td, out_td) {
+            let reg = maint_core::capabilities::build_capability_registry(
+                maint_core::capabilities::ProbeSnapshot {
+                    maint_home: cfg_dir.path().to_path_buf(),
+                    home_source: "test".to_owned(),
+                    out_dir: out_dir.path().to_path_buf(),
+                    system_drive: "C:".to_owned(),
+                    ..Default::default()
+                },
+            );
+            assert!(maint_core::capabilities::init_maint_home(cfg_dir.path(), &reg, true).is_ok());
+            // Configure absurdly large boot_quiet_minutes + permissive m1_full_gb=0 so deferral triggers reliably.
+            let pol_p = cfg_dir.path().join(r"config\policy.json");
+            let pol_raw = fs::read_to_string(&pol_p).unwrap_or_default();
+            if let Ok(mut pv) = serde_json::from_str::<serde_json::Value>(&pol_raw) {
+                pv["autogc"]["boot_quiet_minutes"] = serde_json::json!(999_999.0);
+                pv["thresholds"]["m1_full_gb"] = serde_json::json!(0.1);
+                let _ = fs::write(&pol_p, pv.to_string());
+            }
+            let rep_p = out_dir.path().join(r"reports\autogc-latest.json");
+            let _ = fs::create_dir_all(out_dir.path().join("reports"));
+            let _ = fs::write(&rep_p, "{\"sentinel\":true}\n");
+
+            let mut q_opts = AutoGcOpts::new(cfg_dir.path());
+            q_opts.out_dir_override = Some(out_dir.path());
+            q_opts.auto_safe_tier1 = true;
+            q_opts.auto_compact_cold = true;
+            q_opts.interleaved = true;
+            let res = run_auto_gc(&q_opts);
+            assert!(res.is_ok());
+            if let Ok(rep) = res {
+                assert_eq!(rep.mode, "DEFERRED_BOOT_QUIET");
+                assert!(rep.deferred_reason.is_some());
+            }
+            let kept = fs::read_to_string(&rep_p).unwrap_or_default();
+            assert!(kept.contains("\"sentinel\":true"));
+        }
     }
 }

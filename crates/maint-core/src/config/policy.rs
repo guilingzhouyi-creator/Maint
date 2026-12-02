@@ -175,6 +175,7 @@ pub struct AutoGcCfg {
     pub sccache_min_file_age_hours: f64,
     pub gradle_keep_versions: usize,
     pub openviking_min_files: usize,
+    pub boot_quiet_minutes: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

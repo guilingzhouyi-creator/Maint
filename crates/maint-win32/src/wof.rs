@@ -9,7 +9,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetCompressedFileSizeW, GetVolumeInformationByHandleW,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_SET_EXTERNAL_BACKING,
@@ -68,6 +69,81 @@ fn compressed_file_size(path: &Path) -> u64 {
         }
     }
     ((high as u64) << 32) | (low as u64)
+}
+
+/// Query `FSCTL_QUERY_PERSISTENT_VOLUME_STATE` to detect Windows Dev Drive (`DEV_VOLUME = 0x2000`).
+/// Returns `None` when volume device/IOCTL access is restricted or unsupported under current privileges.
+#[must_use]
+pub fn query_is_persistent_dev_volume(path: &Path) -> Option<bool> {
+    const FSCTL_QUERY_PERSISTENT_VOLUME_STATE_IOCTL: u32 = 0x0009_023C;
+    const PERSISTENT_VOLUME_STATE_DEV_VOLUME: u32 = 0x0000_2000;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileFsPersistentVolumeInfo {
+        volume_flags: u32,
+        flag_mask: u32,
+        version: u32,
+        reserved: u32,
+    }
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    let target: PathBuf = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        PathBuf::from(format!(r"\\.\{}:", (b[0] as char).to_ascii_uppercase()))
+    } else {
+        path.to_path_buf()
+    };
+    let wide = to_wide_nul(&target);
+    // SAFETY: attribute-only volume open + fallback directory open avoids requesting raw data read privileges.
+    let mut h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        let wide_dir = to_wide_nul(path);
+        // SAFETY: fallback read-attributes handle on mount directory if volume device path was refused.
+        h = unsafe {
+            CreateFileW(
+                wide_dir.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = FileHandleGuard(h);
+    let mut in_buf = FileFsPersistentVolumeInfo {
+        version: 1,
+        ..Default::default()
+    };
+    let mut out_buf = FileFsPersistentVolumeInfo::default();
+    let mut bytes_ret = 0u32;
+    // SAFETY: initialized input/output structs passed by valid size to `DeviceIoControl`.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_QUERY_PERSISTENT_VOLUME_STATE_IOCTL,
+            (&mut in_buf as *mut FileFsPersistentVolumeInfo).cast(),
+            std::mem::size_of::<FileFsPersistentVolumeInfo>() as u32,
+            (&mut out_buf as *mut FileFsPersistentVolumeInfo).cast(),
+            std::mem::size_of::<FileFsPersistentVolumeInfo>() as u32,
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    ok.then_some((out_buf.volume_flags & PERSISTENT_VOLUME_STATE_DEV_VOLUME) != 0)
 }
 
 /// Query filesystem name and volume flags directly via an open handle (`GetVolumeInformationByHandleW`).

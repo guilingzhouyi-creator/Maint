@@ -18,9 +18,13 @@ use maint_win32::network_win::{tcp_connect_probe, test_socks5_upstream};
 use maint_win32::os_env::write_maint_event;
 use maint_win32::snapshot_process_names;
 use maint_win32::sync::{NamedEvent, NamedMutex};
-use maint_win32::sys_info::{enable_ctrl_c_handler, install_shutdown_event, stop_requested};
+use maint_win32::sys_info::{
+    enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
+    query_os_boot_and_uptime, stop_requested, take_wake_requested,
+};
 use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 use maint_win32::win_tasks::run_scheduled_task;
+use serde::Deserialize;
 #[cfg(feature = "testing")]
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -75,29 +79,58 @@ struct UserSelfTest {
     current_tz: String,
 }
 
-fn write_user_state_snapshot(
-    path: &Path,
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PrevUserStateMeta {
+    #[serde(rename = "bootTimeUtc")]
+    boot_time_utc: String,
+    #[serde(rename = "cleanShutdown")]
+    clean_shutdown: Option<bool>,
+    #[serde(rename = "lastCleanShutdownUtc")]
+    last_clean_shutdown_utc: Option<String>,
+    ts: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AutoGcActiveLockMeta {
+    pid: u32,
+}
+
+struct UserStateSnap<'a> {
     uptime_sec: u64,
-    status: &str,
+    status: &'a str,
     proxy_active: bool,
     clash_online: Option<bool>,
-    last_exit_ip: &str,
-    target_win_tz: Option<&str>,
-) {
+    last_exit_ip: &'a str,
+    target_win_tz: Option<&'a str>,
+    boot_time_utc: &'a str,
+    clean_shutdown: bool,
+    last_clean_shutdown_utc: Option<&'a str>,
+    last_wake_utc: Option<&'a str>,
+    unclean_restart_detected: bool,
+}
+
+fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
     let val = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "daemon": "maintd-user",
         "version": env!("CARGO_PKG_VERSION"),
         "il": "Medium",
         "pid": std::process::id(),
         "ts": now_iso_utc(),
-        "uptimeSec": uptime_sec,
-        "status": status,
-        "proxyActive": proxy_active,
-        "clashOnline": clash_online,
-        "lastExitIp": last_exit_ip,
-        "targetWinTz": target_win_tz,
+        "uptimeSec": snap.uptime_sec,
+        "status": snap.status,
+        "proxyActive": snap.proxy_active,
+        "clashOnline": snap.clash_online,
+        "lastExitIp": snap.last_exit_ip,
+        "targetWinTz": snap.target_win_tz,
         "currentWinTz": query_current_windows_tz(),
+        "bootTimeUtc": snap.boot_time_utc,
+        "cleanShutdown": snap.clean_shutdown,
+        "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
+        "lastWakeUtc": snap.last_wake_utc,
+        "uncleanRestartDetected": snap.unclean_restart_detected,
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
@@ -231,7 +264,6 @@ fn main() {
             }
         }),
     );
-    install_shutdown_event(Arc::clone(&stop_ev));
 
     let wake_ev = Arc::new(
         NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
@@ -241,6 +273,7 @@ fn main() {
             }
         }),
     );
+    install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
     if args.once {
         if !args.skip_governor && main_dir.join(r"config\policy.json").is_file() {
@@ -278,19 +311,73 @@ fn main() {
     );
 
     let started_at = Instant::now();
-    let state_path = resolve_out_dir_from_home(&main_dir, None)
-        .join("state")
-        .join("daemon-user-state.json");
+    let out_dir = resolve_out_dir_from_home(&main_dir, None);
+    let state_path = out_dir.join("state").join("daemon-user-state.json");
+    let (boot_dt, _, _) = query_os_boot_and_uptime();
+    let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let prev_state: PrevUserStateMeta =
+        maint_core::sync::read_json_no_bom(&state_path).unwrap_or_default();
+    let unclean_restart_detected = prev_state.clean_shutdown == Some(false);
+    let last_clean_shutdown_utc = prev_state.last_clean_shutdown_utc;
+    if unclean_restart_detected {
+        let active_gc_lock = out_dir.join(r"logs\autogc-active.json");
+        if active_gc_lock.is_file() {
+            let lock_meta: AutoGcActiveLockMeta =
+                maint_core::sync::read_json_no_bom(&active_gc_lock).unwrap_or_default();
+            let alive = lock_meta.pid > 4
+                && snapshot_process_names()
+                    .iter()
+                    .any(|p| p.pid == lock_meta.pid);
+            if !alive {
+                let _ = std::fs::remove_file(&active_gc_lock);
+            }
+        }
+        let msg = format!(
+            "previous daemon exit was ungraceful (prevBoot={} prevTs={} curBoot={boot_time_utc})",
+            prev_state.boot_time_utc, prev_state.ts
+        );
+        let _ = write_maint_event(MaintEvent {
+            out_dir: Some(&out_dir),
+            main_dir: &main_dir,
+            component: "maintd-user",
+            event: "daemon_unclean_restart",
+            message: &msg,
+            level: LogLevel::Warn,
+            op_id: &op_id,
+            data: None,
+        });
+        append_user_log(&tz_log, "WARN", &msg);
+    }
+
     let mut last_clash_state: Option<bool> = None;
-    write_user_state_snapshot(&state_path, 0, "online", proxy_active, None, "", None);
+    let mut last_wake_utc: Option<String> = None;
+    write_user_state_snapshot(
+        &state_path,
+        &UserStateSnap {
+            uptime_sec: 0,
+            status: "online",
+            proxy_active,
+            clash_online: None,
+            last_exit_ip: "",
+            target_win_tz: None,
+            boot_time_utc: &boot_time_utc,
+            clean_shutdown: false,
+            last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+            last_wake_utc: None,
+            unclean_restart_detected,
+        },
+    );
     let mut down_count = 0u32;
     let mut target_win_tz: Option<String> = None;
     let mut last_exit_ip = String::new();
     let mut last_wsl_file_tz = String::new();
     let mut last_wsl_live_tz = String::new();
     let mut last_geo = Instant::now() - std::time::Duration::from_secs(180);
+    let mut last_geo_wall = chrono::Utc::now() - chrono::Duration::seconds(180);
     let mut last_sup_poke = Instant::now() - std::time::Duration::from_secs(120);
     let mut next_gov_at = Instant::now();
+    let mut wall_next_gov_at = chrono::Utc::now();
+    let mut last_loop_wall = chrono::Utc::now();
     let mut active_gov_iv_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
     let mut last_hb = Instant::now();
     let mut last_snap = Instant::now();
@@ -310,7 +397,23 @@ fn main() {
     let boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
 
     while !stop_requested() {
-        let mut state_changed = false;
+        let now_wall = chrono::Utc::now();
+        let wall_jump_sec = (now_wall - last_loop_wall).num_seconds();
+        last_loop_wall = now_wall;
+        let power_resumed = take_wake_requested() || wall_jump_sec >= 90;
+        let mut state_changed = power_resumed;
+        if power_resumed {
+            let w_iso = now_iso_utc();
+            last_wake_utc = Some(w_iso.clone());
+            append_user_log(
+                &tz_log,
+                "INFO",
+                &format!("power_resume reconciled jump_sec={wall_jump_sec} wake_ts={w_iso}"),
+            );
+            last_geo_wall = now_wall - chrono::Duration::seconds(geo_poll_sec as i64 + 1);
+            wall_next_gov_at = now_wall + chrono::Duration::seconds(15);
+            next_gov_at = Instant::now() + std::time::Duration::from_secs(15);
+        }
         let port_alive = if proxy_active {
             let clash_proc = snapshot_process_names().iter().any(|p| {
                 is_configured_upstream_proc(
@@ -355,6 +458,8 @@ fn main() {
                     if up_now {
                         last_geo =
                             Instant::now() - std::time::Duration::from_secs(geo_poll_sec * 2);
+                        last_geo_wall =
+                            now_wall - chrono::Duration::seconds((geo_poll_sec * 2) as i64);
                     } else {
                         target_win_tz = None;
                         last_exit_ip.clear();
@@ -392,7 +497,10 @@ fn main() {
                     }
                 }
 
-                if last_geo.elapsed().as_secs() >= geo_poll_sec {
+                if power_resumed
+                    || last_geo.elapsed().as_secs() >= geo_poll_sec
+                    || (now_wall - last_geo_wall).num_seconds() >= geo_poll_sec as i64
+                {
                     if let Some((exit_ip, iana)) =
                         probe_exit_geoip(upstream_port, &policy.network_profile.geoip_endpoints)
                     {
@@ -428,6 +536,7 @@ fn main() {
                         last_exit_ip = exit_ip;
                     }
                     last_geo = Instant::now();
+                    last_geo_wall = chrono::Utc::now();
                 }
             }
             alive_now
@@ -437,14 +546,22 @@ fn main() {
 
         let wake_triggered = wake_ev.wait(0);
         let now_tick = Instant::now();
+        let now_gov_wall = chrono::Utc::now();
         if !args.skip_governor
-            && (wake_triggered || now_tick >= next_gov_at)
+            && (wake_triggered || now_tick >= next_gov_at || now_gov_wall >= wall_next_gov_at)
             && main_dir.join(r"config\policy.json").is_file()
         {
+            let gov_reason = if wake_triggered {
+                "wake"
+            } else if power_resumed {
+                "power_resume"
+            } else {
+                "scheduled"
+            };
             let rep_res = run_runtime_governor(&GovernorOpts {
                 main_dir: &main_dir,
                 out_dir_override: None,
-                reason: if wake_triggered { "wake" } else { "scheduled" },
+                reason: gov_reason,
                 dry_run: args.dry_run,
                 force_memcache_report: false,
                 force_log_distill: false,
@@ -466,24 +583,35 @@ fn main() {
             );
             let step = std::time::Duration::from_secs(active_gov_iv_sec);
             let after_tick = Instant::now();
-            next_gov_at =
-                if wake_triggered || after_tick.saturating_duration_since(next_gov_at) >= step {
-                    after_tick + step
-                } else {
-                    next_gov_at + step
-                };
+            next_gov_at = if wake_triggered
+                || power_resumed
+                || after_tick.saturating_duration_since(next_gov_at) >= step
+            {
+                after_tick + step
+            } else {
+                next_gov_at + step
+            };
+            wall_next_gov_at =
+                chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
             state_changed = true;
         }
 
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
             write_user_state_snapshot(
                 &state_path,
-                started_at.elapsed().as_secs(),
-                "online",
-                proxy_active,
-                last_clash_state,
-                &last_exit_ip,
-                target_win_tz.as_deref(),
+                &UserStateSnap {
+                    uptime_sec: started_at.elapsed().as_secs(),
+                    status: "online",
+                    proxy_active,
+                    clash_online: last_clash_state,
+                    last_exit_ip: &last_exit_ip,
+                    target_win_tz: target_win_tz.as_deref(),
+                    boot_time_utc: &boot_time_utc,
+                    clean_shutdown: false,
+                    last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+                    last_wake_utc: last_wake_utc.as_deref(),
+                    unclean_restart_detected,
+                },
             );
             last_snap = Instant::now();
         }
@@ -512,19 +640,30 @@ fn main() {
         } else {
             poll_sleep_ms
         };
-        let _ = stop_ev.wait(wait_ms);
+        if NamedEvent::wait_any(&[&stop_ev, &wake_ev], wait_ms) == Some(1) {
+            let _ = wake_ev.signal();
+        }
     }
 
+    let clean_ts = now_iso_utc();
     write_user_state_snapshot(
         &state_path,
-        started_at.elapsed().as_secs(),
-        "stopped",
-        proxy_active,
-        Some(false),
-        &last_exit_ip,
-        target_win_tz.as_deref(),
+        &UserStateSnap {
+            uptime_sec: started_at.elapsed().as_secs(),
+            status: "stopped",
+            proxy_active,
+            clash_online: Some(false),
+            last_exit_ip: &last_exit_ip,
+            target_win_tz: target_win_tz.as_deref(),
+            boot_time_utc: &boot_time_utc,
+            clean_shutdown: true,
+            last_clean_shutdown_utc: Some(&clean_ts),
+            last_wake_utc: last_wake_utc.as_deref(),
+            unclean_restart_detected,
+        },
     );
     append_user_log(&tz_log, "INFO", "maintd-user shutdown complete");
+    mark_shutdown_flushed();
 }
 
 fn should_nudge_supervisor_on_boot<FReach, FMutex>(

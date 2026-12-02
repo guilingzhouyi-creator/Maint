@@ -10,11 +10,18 @@ use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
+
+#[inline]
+fn bytes_to_mb1(bytes: u64) -> f64 {
+    round_n(bytes as f64 / 1_048_576.0, 1)
+}
 
 pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec<String> {
     if !force_sweep && cap_mb > 0 {
@@ -28,37 +35,178 @@ pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec
     }
 }
 
-pub(super) fn compact_paths_lzx(policy: &Policy, paths: &[String], log_path: &Path) -> u64 {
-    if paths.is_empty() {
-        return 0;
+pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Path) -> bool {
+    let norm = maint_core::config::normalize_win_path(path).to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
     }
-    let mut before_total = 0u64;
-    let mut after_total = 0u64;
+    let home_low = maint_core::config::normalize_win_path(home).to_ascii_lowercase();
+    let blocked_sys = [
+        r":\windows\",
+        r":\programdata\package cache",
+        r":\program files",
+        r"\antigravityproxypair\setup",
+        r"\appdata\local\packages\",
+        r"\node_modules\",
+        r"\.git\",
+        r"\.cargo\bin\",
+        r"\.rustup\toolchains\",
+    ];
+    if blocked_sys.iter().any(|b| norm.contains(b)) {
+        return true;
+    }
+    if matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("exe" | "dll" | "sys")
+    ) {
+        return true;
+    }
+    let in_agent_session_store = [
+        r"\.gemini\",
+        r"\.codex\",
+        r"\.claude\",
+        r"\.cursor\",
+        r"\.windsurf\",
+        r"\.opencode\",
+        r"\.workbuddy\",
+        r"\.config\magpie\request-archive",
+    ]
+    .iter()
+    .any(|seg| norm.contains(seg));
+    if in_agent_session_store {
+        return !home_low.is_empty()
+            && !norm.starts_with(&home_low)
+            && policy.is_protected_path(path);
+    }
+    policy.is_protected_path(path)
+}
+
+#[derive(Debug, Default)]
+struct LzxCompactStats {
+    saved_bytes: u64,
+    compressed_files: u64,
+    skipped_files: u64,
+    skipped_protected: u64,
+    bytes_before: u64,
+    bytes_after: u64,
+    by_source: BTreeMap<String, usize>,
+}
+
+pub(super) fn classify_lzx_source(raw: &str) -> &'static str {
+    let low = raw.to_ascii_lowercase();
+    if low.contains(r"\.gemini\antigravity") {
+        "antigravity"
+    } else if low.contains(r"\request-archive") {
+        "magpieRequestArchive"
+    } else if low.contains(r"\.codex") {
+        "codex"
+    } else if low.contains(r"\.claude") {
+        "claude"
+    } else {
+        "otherAgents"
+    }
+}
+
+fn compact_paths_lzx_detailed(
+    policy: &Policy,
+    home: &Path,
+    paths: &[String],
+    log_path: &Path,
+) -> LzxCompactStats {
+    let mut stats = LzxCompactStats::default();
+    if paths.is_empty() {
+        return stats;
+    }
     for raw in paths {
-        let p = Path::new(raw);
-        if !p.exists() || policy.is_protected_path(p) {
-            continue;
-        }
-        let b = get_dir_stats_fast(p, true).physical_bytes;
-        before_total = before_total.saturating_add(b);
-        if p.is_dir() {
-            let sum = compress_path_tree_lzx(p, 4096);
-            append_gc_log(
-                log_path,
-                &format!(
+        *stats
+            .by_source
+            .entry(classify_lzx_source(raw).to_owned())
+            .or_insert(0) += 1;
+    }
+    struct PerPathOut {
+        compressed: u64,
+        skipped: u64,
+        protected: u64,
+        before: u64,
+        after: u64,
+        log_line: Option<String>,
+    }
+    let per_path: Vec<PerPathOut> = paths
+        .par_iter()
+        .map(|raw| {
+            let p = Path::new(raw);
+            if !p.exists() {
+                return PerPathOut {
+                    compressed: 0,
+                    skipped: 1,
+                    protected: 0,
+                    before: 0,
+                    after: 0,
+                    log_line: None,
+                };
+            }
+            if is_system_blocked_for_lzx(policy, home, p) {
+                return PerPathOut {
+                    compressed: 0,
+                    skipped: 0,
+                    protected: 1,
+                    before: 0,
+                    after: 0,
+                    log_line: None,
+                };
+            }
+            let b = get_dir_stats_fast(p, true).physical_bytes;
+            let (mut compressed, mut skipped, mut log_line) = (0u64, 0u64, None);
+            if p.is_dir() {
+                let sum = compress_path_tree_lzx(p, 4096);
+                compressed = sum.files_compressed;
+                skipped = sum.files_skipped;
+                log_line = Some(format!(
                     "compact_lzx dir={raw} compressed={} skipped={}",
                     sum.files_compressed, sum.files_skipped
-                ),
-            );
-        } else if p.is_file() {
-            if let Err(e) = compress_file_lzx(p) {
-                append_gc_log(log_path, &format!("WARN compact_lzx path={raw} err={e}"));
+                ));
+            } else if p.is_file() {
+                let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                if len >= 4096 {
+                    match compress_file_lzx(p) {
+                        Ok(true) => compressed = 1,
+                        Ok(false) => skipped = 1,
+                        Err(e) => {
+                            skipped = 1;
+                            log_line = Some(format!("WARN compact_lzx path={raw} err={e}"));
+                        }
+                    }
+                } else {
+                    skipped = 1;
+                }
             }
+            let a = get_dir_stats_fast(p, true).physical_bytes;
+            PerPathOut {
+                compressed,
+                skipped,
+                protected: 0,
+                before: b,
+                after: a,
+                log_line,
+            }
+        })
+        .collect();
+
+    for r in per_path {
+        stats.compressed_files += r.compressed;
+        stats.skipped_files += r.skipped;
+        stats.skipped_protected += r.protected;
+        stats.bytes_before = stats.bytes_before.saturating_add(r.before);
+        stats.bytes_after = stats.bytes_after.saturating_add(r.after);
+        if let Some(ln) = r.log_line {
+            append_gc_log(log_path, &ln);
         }
-        let a = get_dir_stats_fast(p, true).physical_bytes;
-        after_total = after_total.saturating_add(a);
     }
-    before_total.saturating_sub(after_total)
+    stats.saved_bytes = stats.bytes_before.saturating_sub(stats.bytes_after);
+    stats
 }
 
 pub(super) struct ExecOutcome {
@@ -67,6 +215,8 @@ pub(super) struct ExecOutcome {
     pub by_drive: BTreeMap<String, f64>,
     pub by_cat: BTreeMap<String, f64>,
     pub total_reclaimed_mb: f64,
+    pub probe_sessions_ms: u64,
+    pub execute_ms: u64,
 }
 
 pub(super) fn can_execute_candidate(
@@ -115,6 +265,7 @@ pub(super) fn execute_candidates_and_lzx(
         log_file,
     } = *ctx;
     // 6. Execute approved/safe candidates FIRST for Cargo/Sccache/ToolLogs, then run multi-agent session pipeline
+    let exec_sw = std::time::Instant::now();
     let mut executed: Vec<AutoGcExecutedEntry> = Vec::new();
     let mut ledger_items: Vec<GcLedgerItem> = Vec::new();
     let mut by_drive: BTreeMap<String, f64> = BTreeMap::new();
@@ -200,26 +351,26 @@ pub(super) fn execute_candidates_and_lzx(
                 }
             }
             "TrimSccacheLru" | "RemovePathsSidecar" => {
-                let mut freed_b = 0u64;
+                let freed_b = AtomicU64::new(0);
                 if let Some(paths) = sidecar.get(&cand.id) {
-                    for raw in paths {
+                    paths.par_iter().for_each(|raw| {
                         let p = Path::new(raw);
                         if policy.ensure_unprotected(p).is_ok() {
                             if p.is_file() {
                                 let b = p.metadata().map(|m| m.len()).unwrap_or(0);
                                 if fs::remove_file(p).is_ok() {
-                                    freed_b = freed_b.saturating_add(b);
+                                    freed_b.fetch_add(b, Ordering::Relaxed);
                                 }
                             } else if p.is_dir() {
                                 let b = get_dir_stats_fast(p, true).physical_bytes;
                                 if remove_tree_safe(policy, p, false).is_ok() {
-                                    freed_b = freed_b.saturating_add(b);
+                                    freed_b.fetch_add(b, Ordering::Relaxed);
                                 }
                             }
                         }
-                    }
+                    });
                 }
-                round_n(freed_b as f64 / 1_048_576.0, 1)
+                bytes_to_mb1(freed_b.load(Ordering::Relaxed))
             }
             "SqliteVacuum" => {
                 match crate::sqlite_maint::inspect_and_vacuum_sqlite(
@@ -248,11 +399,25 @@ pub(super) fn execute_candidates_and_lzx(
             _ => continue,
         };
         cand.executed = true;
+        cand.reclaimable_bytes = 0;
+        cand.reclaimable_mb = 0.0;
+        cand.reclaimable_gb = 0.0;
         executed.push(AutoGcExecutedEntry {
             id: cand.id.clone(),
             status: "EXECUTED".to_owned(),
             reclaimed_mb: recl_mb,
         });
+        append_gc_log(
+            log_file,
+            &format!(
+                "EXECUTED [{}] {} | {:.1} -> {:.1} MB (reclaimed={:.1} MB)",
+                cand.id,
+                cand.title,
+                cand.total_mb,
+                (cand.total_mb - recl_mb).max(0.0),
+                recl_mb
+            ),
+        );
         if recl_mb > 0.0 {
             let drv = gc_drive_key(&cand.path, "");
             let cn = gc_category_from_title(&cand.title, &cand.category);
@@ -268,25 +433,42 @@ pub(super) fn execute_candidates_and_lzx(
             });
         }
     }
+    let items_exec_ms = exec_sw.elapsed().as_millis() as u64;
 
-    // 7. Run unified multi-agent session clean + NTFS LZX compression
-    let pipe_mode = if !opts.dry_run && (opts.approve || opts.auto_compact_cold) {
+    // 7. Run unified multi-agent session clean + NTFS LZX compression unless targeted to non-session zones only
+    let run_ai_sessions = opts.only_zones.is_empty()
+        || opts
+            .only_zones
+            .contains(&crate::scan_zones::ScanZone::AiAgents);
+    let allow_session_exec = !opts.dry_run
+        && (opts.approve
+            || opts.auto_compact_cold
+            || opts.auto_safe_tier1
+            || policy.autogc.auto_safe_tier1);
+    let pipe_mode = if allow_session_exec && !opts.compact_only {
         "clean"
     } else {
         "audit-only"
     };
-    let pipe_res = run_unified_pipeline(&UnifiedPipelineOpts {
-        mode: pipe_mode,
-        home,
-        out_dir,
-        policy_cfg: &policy.gemini_governance,
-        main_dir: Some(opts.main_dir),
-        policy: Some(policy),
-        skip_magpie: false,
-        magpie_csv_file: None,
-        full_ledger_sync: false,
-    });
-    if let Ok(ref pr) = pipe_res {
+    let probe_sw = std::time::Instant::now();
+    let pipe_res = if run_ai_sessions {
+        Some(run_unified_pipeline(&UnifiedPipelineOpts {
+            mode: pipe_mode,
+            home,
+            out_dir,
+            policy_cfg: &policy.gemini_governance,
+            main_dir: Some(opts.main_dir),
+            policy: Some(policy),
+            skip_magpie: false,
+            magpie_csv_file: None,
+            full_ledger_sync: false,
+        }))
+    } else {
+        None
+    };
+    let probe_sessions_ms = probe_sw.elapsed().as_millis() as u64;
+    let mut lzx_exec_ms = 0u64;
+    if let Some(Ok(ref pr)) = pipe_res {
         let mut paths = pr.lzx_pending_paths.clone();
         if paths.is_empty() {
             let sess_json = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
@@ -305,31 +487,63 @@ pub(super) fn execute_candidates_and_lzx(
             sidecar.insert(id.clone(), paths.clone());
             let mut ex = false;
             let mut saved_mb = 0.0;
-            if !opts.dry_run && (opts.approve || opts.auto_compact_cold) {
-                let saved_b = compact_paths_lzx(policy, &paths, log_file);
-                saved_mb = round_n(saved_b as f64 / 1_048_576.0, 1);
+            let mut lzx_stats = LzxCompactStats::default();
+            for p_raw in &paths {
+                *lzx_stats
+                    .by_source
+                    .entry(classify_lzx_source(p_raw).to_owned())
+                    .or_insert(0) += 1;
+            }
+            if allow_session_exec {
+                let lzx_sw = std::time::Instant::now();
+                lzx_stats = compact_paths_lzx_detailed(policy, home, &paths, log_file);
+                lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
+                saved_mb = round_n(lzx_stats.saved_bytes as f64 / 1_048_576.0, 1);
                 ex = true;
                 executed.push(AutoGcExecutedEntry {
                     id: id.clone(),
                     status: "EXECUTED".to_owned(),
                     reclaimed_mb: saved_mb,
                 });
+                let title_str = format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len());
+                let before_mb_disp = round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1);
+                let after_mb_disp = round_n(lzx_stats.bytes_after as f64 / 1_048_576.0, 1);
+                append_gc_log(
+                    log_file,
+                    &format!(
+                        "EXECUTED [{id}] {title_str} | {before_mb_disp:.1} -> {after_mb_disp:.1} MB (reclaimed={saved_mb:.1} MB)"
+                    ),
+                );
                 if saved_mb > 0.0 {
                     total_reclaimed_mb += saved_mb;
-                    *by_drive.entry("LZX".to_owned()).or_insert(0.0) += saved_mb;
-                    *by_cat.entry("LZX Compact".to_owned()).or_insert(0.0) += saved_mb;
+                    *by_drive.entry("C".to_owned()).or_insert(0.0) += saved_mb;
+                    *by_cat.entry("AgentNtfsCompact".to_owned()).or_insert(0.0) += saved_mb;
+                    ledger_items.push(GcLedgerItem {
+                        id: id.clone(),
+                        cat: "AgentNtfsCompact".to_owned(),
+                        drive: "C".to_owned(),
+                        mb: saved_mb,
+                        target: paths.first().cloned().unwrap_or_default(),
+                    });
                 }
             }
-            let show_mb = if ex { saved_mb } else { est_mb };
+            let agy_cnt = lzx_stats.by_source.get("antigravity").copied().unwrap_or(0);
+            let dominant_path = if agy_cnt > paths.len() / 2 {
+                home.join(r".gemini\antigravity")
+            } else {
+                home.join(r".config\magpie\request-archive")
+            };
+            let show_mb = if ex {
+                round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1).max(saved_mb)
+            } else {
+                est_mb
+            };
             candidates.push(AutoGcCandidate {
                 id: id.clone(),
-                category: "MagpieArchiveCompact".to_owned(),
-                title: format!("冷会话/存档 LZX 无损压缩 ({} 文件)", paths.len()),
-                path: home
-                    .join(r".config\magpie\request-archive")
-                    .display()
-                    .to_string(),
-                total_bytes: None,
+                category: "AgentNtfsCompact".to_owned(),
+                title: format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len()),
+                path: dominant_path.display().to_string(),
+                total_bytes: (lzx_stats.bytes_before > 0).then_some(lzx_stats.bytes_before),
                 total_gb: round_n(show_mb / 1024.0, 2),
                 total_mb: show_mb,
                 reclaimable_bytes: if ex {
@@ -346,10 +560,26 @@ pub(super) fn execute_candidates_and_lzx(
                 safe_auto: true,
                 locked: false,
                 soft_locked: false,
-                reason: "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned(),
+                reason: if ex {
+                    format!(
+                        "原位 NTFS LZX 透明压缩完成 (compressed={} skipped={} protectedSkip={})",
+                        lzx_stats.compressed_files,
+                        lzx_stats.skipped_files,
+                        lzx_stats.skipped_protected
+                    )
+                } else {
+                    "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned()
+                },
                 action_kind: "CompactNtfsPaths".to_owned(),
                 action_meta: json!({
                     "pathCount": paths.len(),
+                    "sourceBreakdown": lzx_stats.by_source,
+                    "compressedFiles": lzx_stats.compressed_files,
+                    "skippedFiles": lzx_stats.skipped_files,
+                    "skippedProtected": lzx_stats.skipped_protected,
+                    "bytesBefore": lzx_stats.bytes_before,
+                    "bytesAfter": lzx_stats.bytes_after,
+                    "savedMb": saved_mb,
                     "samplePaths": paths.iter().take(3).cloned().collect::<Vec<_>>(),
                     "sidecarRef": format!("autogc-paths.json#{id}"),
                 }),
@@ -363,5 +593,7 @@ pub(super) fn execute_candidates_and_lzx(
         by_drive,
         by_cat,
         total_reclaimed_mb,
+        probe_sessions_ms,
+        execute_ms: items_exec_ms.saturating_add(lzx_exec_ms),
     }
 }

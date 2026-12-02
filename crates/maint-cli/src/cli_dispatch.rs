@@ -160,27 +160,28 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             include_soft_locked,
             interleaved,
             all_zones,
+            ignore_boot_quiet,
             skip_context_audit,
             ids,
             categories,
         } => {
-            let rep = run_auto_gc(&AutoGcOpts {
-                main_dir,
-                out_dir_override: cli.out_dir.as_deref(),
-                approve: g_approve,
-                auto_safe_tier1: all_safe || auto_safe_tier1,
-                dry_run: g_dry,
-                include_dormant_scan,
-                force_cargo_sweep,
-                auto_compact_cold,
-                skip_context_audit,
-                ids,
-                categories,
-                compact_only,
-                include_soft_locked,
-                interleaved,
-                all_zones,
-            })?;
+            let mut ag_opts = AutoGcOpts::new(main_dir);
+            ag_opts.out_dir_override = cli.out_dir.as_deref();
+            ag_opts.approve = g_approve;
+            ag_opts.auto_safe_tier1 = all_safe || auto_safe_tier1;
+            ag_opts.dry_run = g_dry;
+            ag_opts.include_dormant_scan = include_dormant_scan;
+            ag_opts.force_cargo_sweep = force_cargo_sweep;
+            ag_opts.auto_compact_cold = auto_compact_cold;
+            ag_opts.skip_context_audit = skip_context_audit;
+            ag_opts.ids = ids;
+            ag_opts.categories = categories;
+            ag_opts.compact_only = compact_only;
+            ag_opts.include_soft_locked = include_soft_locked;
+            ag_opts.interleaved = interleaved;
+            ag_opts.all_zones = all_zones;
+            ag_opts.ignore_boot_quiet = ignore_boot_quiet;
+            let rep = run_auto_gc(&ag_opts)?;
             if !g_quiet {
                 if g_agent {
                     let compact = json!({

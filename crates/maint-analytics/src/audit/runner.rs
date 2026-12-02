@@ -1,7 +1,8 @@
 use super::evaluator::classify_constraints;
 use super::hw_probe::{build_m6_value, collect_hardware_telemetry, summarize_process_telemetry};
 use super::net_sec::{
-    build_network_section, build_security_section, find_largest_wsl_vhdx, run_wsl_audit_script,
+    build_network_section, build_security_section, discover_host_vhdx_footprints,
+    find_largest_wsl_vhdx, run_wsl_audit_script,
 };
 use super::probe_helpers::{
     build_triage_value, compute_drive_space, extract_drive_prefix, load_or_refresh_sessions,
@@ -121,6 +122,16 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let m2_info = (!is_focused_domain)
         .then(|| find_largest_wsl_vhdx(&localapp))
         .flatten();
+    let vhdx_footprints = if is_focused_domain {
+        Vec::new()
+    } else {
+        discover_host_vhdx_footprints(&localapp)
+    };
+    let devdrive_volumes = if is_focused_domain {
+        Vec::new()
+    } else {
+        maint_win32::wmi_storage::query_volumes_devdrive_info()
+    };
     let wsl_snap = (!opts.no_wsl && opts.scope == AuditScope::Full && pt.vmmem_running)
         .then(|| crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro))
         .flatten()
@@ -350,6 +361,8 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         nv: hw.nv.as_ref(),
         phys_disks: &hw.phys_disks,
         volumes: &volumes,
+        vhdx_footprints: &vhdx_footprints,
+        devdrive_volumes: &devdrive_volumes,
         max_busy: hw.metrics.max_busy,
         max_q: hw.metrics.max_q,
         max_lat: hw.metrics.max_lat,

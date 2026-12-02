@@ -183,4 +183,26 @@ WSL_OC_BYTES=10485760|WSL_OC_EVENT=42\n";
         assert_eq!(acts[0]["cliArgs"][0], "report");
         assert_eq!(acts[0]["cliArgs"][1], "memcache");
     }
+
+    #[test]
+    fn discover_host_vhdx_footprints_includes_docker_and_wsl_disks() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let docker_vhdx = td.path().join(r"Docker\wsl\disk\docker_data.vhdx");
+        let wsl_vhdx = td.path().join(r"wsl\Ubuntu\ext4.vhdx");
+        if let Some(p) = docker_vhdx.parent() {
+            assert!(std::fs::create_dir_all(p).is_ok());
+        }
+        if let Some(p) = wsl_vhdx.parent() {
+            assert!(std::fs::create_dir_all(p).is_ok());
+        }
+        assert!(std::fs::write(&docker_vhdx, vec![0u8; 4096]).is_ok());
+        assert!(std::fs::write(&wsl_vhdx, vec![0u8; 2048]).is_ok());
+        let found = super::net_sec::discover_host_vhdx_footprints(&td.path().to_string_lossy());
+        let kinds: Vec<&str> = found
+            .iter()
+            .filter_map(|v| v.get("kind").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(kinds.contains(&"docker_desktop_data"));
+        assert!(kinds.contains(&"wsl2"));
+    }
 }

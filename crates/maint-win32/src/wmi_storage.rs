@@ -26,6 +26,17 @@ pub struct PhysicalDiskHealth {
     pub bus: String,
     pub size_gb: f64,
     pub health: String,
+    #[serde(rename = "temperatureC", skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<i64>,
+    #[serde(rename = "wearPct", skip_serializing_if = "Option::is_none")]
+    pub wear_pct: Option<u64>,
+    #[serde(
+        rename = "readErrorsUncorrected",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_errors_uncorrected: Option<u64>,
+    #[serde(rename = "powerOnHours", skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -44,6 +55,10 @@ pub struct VolumeDevDriveInfo {
     pub volume_flags: u32,
     pub health_status: i64,
     pub is_dev_drive: bool,
+    #[serde(rename = "devVolumeFlag", skip_serializing_if = "Option::is_none")]
+    pub dev_volume_flag: Option<bool>,
+    #[serde(rename = "defenderAsyncFilter")]
+    pub defender_async_filter: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -206,6 +221,59 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
     let Ok(svc) = connect_wmi_namespace(r"root\Microsoft\Windows\Storage") else {
         return out;
     };
+    #[derive(Clone, Copy, Default)]
+    struct DiskSmartMetrics {
+        temperature_c: Option<i64>,
+        wear_pct: Option<u64>,
+        read_errors_uncorrected: Option<u64>,
+        power_on_hours: Option<u64>,
+    }
+    let mut smart_by_id: std::collections::HashMap<String, DiskSmartMetrics> =
+        std::collections::HashMap::new();
+    // SAFETY: optional best-effort read-only WMI query for NVMe/SSD reliability telemetry.
+    unsafe {
+        let wql = BSTR::from("WQL");
+        let rq = BSTR::from(
+            "SELECT DeviceId, Temperature, Wear, ReadErrorsUncorrected, PowerOnHours FROM MSFT_StorageReliabilityCounter",
+        );
+        if let Ok(enm) = svc.ExecQuery(
+            &wql,
+            &rq,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        ) {
+            loop {
+                let mut objs: [Option<IWbemClassObject>; 1] = [None];
+                let mut ret = 0u32;
+                if enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_err() || ret == 0 {
+                    break;
+                }
+                if let Some(obj) = &objs[0] {
+                    let did = get_prop_str(obj, "DeviceId");
+                    if !did.is_empty() {
+                        let temperature_c = {
+                            let t = get_prop_i64(obj, "Temperature", -999);
+                            (t > -100 && t < 200).then_some(t)
+                        };
+                        let wear_pct = u64::try_from(get_prop_i64(obj, "Wear", -1)).ok();
+                        let read_errors_uncorrected =
+                            u64::try_from(get_prop_i64(obj, "ReadErrorsUncorrected", -1)).ok();
+                        let power_on_hours =
+                            u64::try_from(get_prop_i64(obj, "PowerOnHours", -1)).ok();
+                        smart_by_id.insert(
+                            did,
+                            DiskSmartMetrics {
+                                temperature_c,
+                                wear_pct,
+                                read_errors_uncorrected,
+                                power_on_hours,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
     // SAFETY: scoped WMI COM calls strictly read-only with bounded enumerator iteration.
     unsafe {
         let wql = BSTR::from("WQL");
@@ -254,6 +322,7 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
                     _ => "Other",
                 }
                 .to_owned();
+                let smart = smart_by_id.get(&id).copied().unwrap_or_default();
                 out.push(PhysicalDiskHealth {
                     id,
                     name,
@@ -261,6 +330,10 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
                     bus,
                     size_gb: (size_b / 1073741824.0 * 10.0).round() / 10.0,
                     health,
+                    temperature_c: smart.temperature_c,
+                    wear_pct: smart.wear_pct,
+                    read_errors_uncorrected: smart.read_errors_uncorrected,
+                    power_on_hours: smart.power_on_hours,
                 });
             }
         }
@@ -369,7 +442,29 @@ pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
         if filesystem.is_empty() && !fs_handle.is_empty() {
             filesystem = fs_handle;
         }
-        let is_dev_drive = file_system_type == 15 || filesystem.eq_ignore_ascii_case("ReFS");
+        let dev_volume_flag = crate::wof::query_is_persistent_dev_volume(Path::new(&root_str));
+        let is_dev_drive = dev_volume_flag == Some(true)
+            || file_system_type == 15
+            || filesystem.eq_ignore_ascii_case("ReFS");
+        let defender_async_filter = is_dev_drive.then(|| {
+            let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+            let pol_dis: u32 = hklm
+                .open_subkey(r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection")
+                .and_then(|k| k.get_value::<u32, _>("DisableAsyncScanOnDevDrive"))
+                .unwrap_or(0);
+            let rtp = hklm
+                .open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection")
+                .ok();
+            let rtp_dis: u32 = rtp
+                .as_ref()
+                .and_then(|k| k.get_value::<u32, _>("DisableAsyncScanOnDevDrive").ok())
+                .unwrap_or(0);
+            let dev_prot = rtp
+                .as_ref()
+                .and_then(|k| k.get_value::<u32, _>("EnableDevDriveProtection").ok())
+                .unwrap_or(1);
+            dev_prot != 0 && pol_dis == 0 && rtp_dis == 0
+        });
         out.push(VolumeDevDriveInfo {
             drive_letter,
             filesystem,
@@ -377,6 +472,8 @@ pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
             volume_flags,
             health_status,
             is_dev_drive,
+            dev_volume_flag,
+            defender_async_filter,
         });
     }
     out.sort_by(|a, b| a.drive_letter.cmp(&b.drive_letter));

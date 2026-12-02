@@ -64,6 +64,7 @@ pub(super) struct ProcessTelemetrySummary {
     pub handle_leaks: Vec<Value>,
     pub rt_families: Vec<Value>,
     pub heavy_worker_families: Vec<Value>,
+    pub heavy_worker_details: Vec<Value>,
     pub vmmem_priv_mb: f64,
     pub vmmem_running: bool,
     pub mcp_cnt: usize,
@@ -324,6 +325,42 @@ pub(super) fn summarize_process_telemetry(
     let mut ghost_commits: Vec<Value> = Vec::new();
     let mut handle_leaks: Vec<Value> = Vec::new();
     let mut fam_priv: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
+    let proc_parent_map: HashMap<u32, (u32, &str)> = procs
+        .iter()
+        .map(|p| (p.pid, (p.ppid, p.name.trim_end_matches(".exe"))))
+        .collect();
+    let summarize_proc_attr =
+        |p: &WinProcessInfo| -> (Option<String>, Option<String>, Option<String>) {
+            let cur_stem = p.name.trim_end_matches(".exe");
+            let parent_name = proc_parent_map.get(&p.ppid).map(|(_, nm)| (*nm).to_owned());
+            let mut anc_pid = p.ppid;
+            let mut root_host: Option<String> = None;
+            for _ in 0..5 {
+                let Some(&(next_ppid, nm)) = proc_parent_map.get(&anc_pid) else {
+                    break;
+                };
+                if !nm.eq_ignore_ascii_case(cur_stem) {
+                    root_host = Some(format!("{nm}#{anc_pid}"));
+                    break;
+                }
+                if next_ppid == 0 || next_ppid == anc_pid {
+                    break;
+                }
+                anc_pid = next_ppid;
+            }
+            let cmd_sum = maint_win32::memory_pdh::query_process_command_line(p.pid).map(|raw| {
+                let red = maint_core::redaction::redact_text(&raw);
+                if red.chars().count() > 220 {
+                    let mut s: String = red.chars().take(217).collect();
+                    s.push_str("...");
+                    s
+                } else {
+                    red
+                }
+            });
+            (parent_name, root_host, cmd_sum)
+        };
+    let mut heavy_worker_cands: Vec<&WinProcessInfo> = Vec::new();
     let mut vmmem_priv_mb = 0.0_f64;
     let mut vmmem_running = false;
     let mut mcp_cnt = 0usize;
@@ -382,12 +419,27 @@ pub(super) fn summarize_process_telemetry(
             && p.private_mb >= policy.thresholds.m6_ghost_commit_min_mb.max(300.0)
             && ratio >= policy.thresholds.m6_ghost_commit_ratio.max(3.2)
         {
+            let (parent_name, root_host, cmd_sum) = summarize_proc_attr(p);
             ghost_commits.push(json!({
                 "pid": p.pid,
+                "ppid": p.ppid,
+                "parentName": parent_name,
+                "rootHost": root_host,
                 "name": p.name,
                 "privMb": round_n(p.private_mb, 1),
                 "ratio": round_n(ratio, 2),
+                "cmdSummary": cmd_sum,
             }));
+        }
+        if p.private_mb >= 200.0
+            && (p.name_lower.contains("msedgewebview2")
+                || p.name_lower.contains("webviewhost")
+                || matches!(
+                    base_lower,
+                    "node" | "cargo" | "rustc" | "conhost" | "python"
+                ))
+        {
+            heavy_worker_cands.push(p);
         }
         let is_sys =
             p.name_lower == "system" || p.name_lower == "svchost" || p.name_lower == "explorer";
@@ -449,6 +501,24 @@ pub(super) fn summarize_process_telemetry(
         .collect();
     heavy_worker_families.truncate(8);
     rt_families.truncate(8);
+    heavy_worker_cands.sort_by(|a, b| b.private_mb.total_cmp(&a.private_mb));
+    let heavy_worker_details: Vec<Value> = heavy_worker_cands
+        .into_iter()
+        .take(12)
+        .map(|p| {
+            let (parent_name, root_host, cmd_sum) = summarize_proc_attr(p);
+            json!({
+                "pid": p.pid,
+                "name": p.name,
+                "privMb": round_n(p.private_mb, 1),
+                "wsMb": round_n(p.working_set_mb, 1),
+                "ppid": p.ppid,
+                "parentName": parent_name,
+                "rootHost": root_host,
+                "cmdSummary": cmd_sum,
+            })
+        })
+        .collect();
 
     ProcessTelemetrySummary {
         core_boot_gb: round_n(core_priv / 1024.0, 2),
@@ -462,6 +532,7 @@ pub(super) fn summarize_process_telemetry(
         handle_leaks,
         rt_families,
         heavy_worker_families,
+        heavy_worker_details,
         vmmem_priv_mb,
         vmmem_running,
         mcp_cnt,
@@ -524,6 +595,7 @@ pub(super) fn build_m6_value(
         "bootWinWsGb": round_n(pt.boot_ws / 1024.0, 2),
         "runtimeTopFamilies": pt.rt_families,
         "heavyWorkerFamilies": pt.heavy_worker_families,
+        "heavyWorkerDetails": pt.heavy_worker_details,
         "ghostCommits": pt.ghost_commits,
         "handleLeaks": pt.handle_leaks,
         "healthy": true,

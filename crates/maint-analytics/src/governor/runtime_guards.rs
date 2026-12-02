@@ -56,6 +56,12 @@ pub struct GovernorState {
     pub last_spike_alert_utc: Option<String>,
     #[serde(rename = "lastAutoGcUtc")]
     pub last_auto_gc_utc: Option<String>,
+    #[serde(rename = "lastRFreeGb")]
+    pub last_r_free_gb: Option<f64>,
+    #[serde(rename = "lastRFreeTsUtc")]
+    pub last_r_free_ts_utc: Option<String>,
+    #[serde(rename = "rBurnEmaGbDay")]
+    pub r_burn_ema_gb_day: Option<f64>,
     #[serde(rename = "lastCheckedUtc")]
     pub last_checked_utc: Option<String>,
     #[serde(rename = "pidTrackers")]

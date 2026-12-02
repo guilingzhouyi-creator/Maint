@@ -21,6 +21,62 @@ use walkdir::WalkDir;
 
 const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
 
+pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<(u64, Value)> = Vec::new();
+    let mut inspect_file = |kind: &str, p: PathBuf| {
+        if !p.is_file() {
+            return;
+        }
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) {
+            return;
+        }
+        let log_b = p.metadata().map(|m| m.len()).unwrap_or(0);
+        let phy_b = get_physical_file_size(&p).unwrap_or(log_b);
+        let log_gb = round_n(log_b as f64 / 1_073_741_824.0, 2);
+        let phy_gb = round_n(phy_b as f64 / 1_073_741_824.0, 2);
+        out.push((
+            phy_b,
+            json!({
+                "kind": kind,
+                "path": p.display().to_string(),
+                "logicalGb": log_gb,
+                "physicalGb": phy_gb,
+                "isSparse": phy_b < ((log_b as f64 * 0.96) as u64),
+            }),
+        ));
+    };
+
+    let base = Path::new(localapp);
+    for (kind, rel) in [
+        ("docker_desktop_data", r"Docker\wsl\disk\docker_data.vhdx"),
+        ("docker_wsl_data", r"Docker\wsl\data\ext4.vhdx"),
+    ] {
+        inspect_file(kind, base.join(rel));
+    }
+    for (kind, sub, depth) in [
+        ("wsl2", "wsl", 3usize),
+        ("wsl_store_pkg", "Packages", 3usize),
+    ] {
+        let root = base.join(sub);
+        if root.is_dir() {
+            for ent in WalkDir::new(&root).max_depth(depth).into_iter().flatten() {
+                if ent.file_type().is_file()
+                    && ent
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("ext4.vhdx")
+                {
+                    inspect_file(kind, ent.into_path());
+                }
+            }
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
 pub(super) fn find_largest_wsl_vhdx(localapp: &str) -> Option<(PathBuf, f64, f64)> {
     let mut best: Option<(PathBuf, u64, u64)> = None;
     let wsl_root = Path::new(localapp).join("wsl");

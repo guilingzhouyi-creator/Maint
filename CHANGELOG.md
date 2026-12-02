@@ -5,6 +5,17 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **win32,daemons,analytics**: Stage 13 shutdown/reboot/sleep lifecycle hardening, boot-quiet AutoGC gating, and generalized WebView2/VHDX/SMART/DevDrive/devMemory probes
+  - Spawn hidden top-level Win32 message pump in `maintd-user` / `maintd-sys` to capture `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `WM_POWERBROADCAST` (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`) with `NamedEvent::wait_any` and wall-clock deadline reconciliation
+  - Persist `cleanShutdown`, `bootTimeUtc`, `lastCleanShutdownUtc`, `lastWakeUtc`, and `uncleanRestartDetected` across `daemon-user-state.json` / `daemon-sys-state.json`, automatically clearing orphaned `autogc-active.json` locks after ungraceful exits
+  - Add configurable `autogc.boot_quiet_minutes` (`15m` default) + `--ignore-boot-quiet` escape flag to defer missed overnight GC catch-ups during cold boot unless disk free space crosses `RED`
+  - Add `AutoGcReport.timingsMs`, `logs/autogc-active.json` lock diagnostics, parallel Dev Drive breakdown walking, and burn-rate-aware Dev Drive yellow-watermark triggering in `governor` + `diskWatermark` in `runtime-trend.jsonl`
+  - Add `m6.heavyWorkerDetails` (ancestor `rootHost` + redacted commandline attribution), `m9.vhdxFootprints` (Docker Desktop `docker_data.vhdx` + WSL2/Store packages), `m9.devDriveVolumes` (`defenderAsyncFilter`), best-effort SMART reliability fields, and read-only `devMemory` `unindexedTotal` / `unindexedWarning`
+
+### Fixed
+- **analytics,logs**: resolve post-cleanup `rUsedGb` / `watermarkAfter`, `AUDIT_ONLY` classification, `GC-09` LZX lossless permissions & source breakdown, `auto-gc-*.log` backfill-compatible item logging, `boot-snapshots.jsonl` ±60s `bootTimeUtc` deduplication, and `governor_tick` / `spike_alert` separation
+
 ## [0.2.5] - 2026-12-01
 
 ### Added
