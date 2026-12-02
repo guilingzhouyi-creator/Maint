@@ -7,6 +7,7 @@ pub mod logging;
 pub mod manual;
 pub mod math;
 pub mod pal;
+pub mod pool;
 pub mod redaction;
 pub mod release_report;
 pub mod rules;
@@ -25,9 +26,10 @@ pub use changelog::{
     ChangelogLintReport, GitCommitInput, ParsedCommit, RecommendedBump,
 };
 pub use config::{
-    expand_env_vars, normalize_win_path, DnsDohConfig, DnsHealthState, DocsContractCfg,
-    ElevationRegistry, GovernanceMatrix, LoggingPolicy, Policy, PortsConfig, DEFAULT_OUT_DIR,
-    DEFAULT_PROXYPAIR_DIR,
+    catalog, expand_env_vars, normalize_win_path, DeployPipelineCfg, DnsDohConfig, DnsHealthState,
+    DocsContractCfg, ElevationRegistry, GovernanceMatrix, HotReloadCfg, LocaleTriplet,
+    LoggingPolicy, Policy, PortsConfig, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
+    TasksCatalogCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -46,6 +48,10 @@ pub use pal::{
     with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
     NoopLockPort, PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort, SystemClockPort,
     UnprivilegedPort,
+};
+pub use pool::{
+    global_io_buffer_pool, global_policy_pool, global_regex_pool, ByteBufferPool,
+    ConfigSnapshotPool, PolicySnapshot, PoolStats, PooledByteBuf, RegexPool,
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,

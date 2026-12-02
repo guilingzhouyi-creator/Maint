@@ -304,6 +304,12 @@ pub(crate) enum Cmd {
         include_elevated_tasks: bool,
         #[arg(long)]
         run_bench: bool,
+        #[arg(long)]
+        rollback: bool,
+        #[arg(long)]
+        force_restart_daemons: bool,
+        #[arg(long)]
+        no_auto_rollback: bool,
     },
     /// Increment three-part SemVer (auto PATCH or explicit MINOR/MAJOR), verify, build stripped PE32+ bins, and package ZIP + SHA256SUMS
     Release {
@@ -479,6 +485,8 @@ pub(crate) enum TasksCmd {
 pub(crate) enum DaemonCmd {
     /// Inspect resident High/Medium daemon mutex liveness and state JSON snapshots
     Status,
+    /// Trigger zero-downtime hot-reload of Policy & PortsConfig across resident High/Medium daemons
+    Reload,
 }
 
 #[derive(Debug, Subcommand)]

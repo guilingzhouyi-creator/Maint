@@ -1,8 +1,9 @@
+use maint_core::config::catalog;
 use maint_core::error::MaintError;
 use maint_core::TempSandboxDir;
 use maint_win32::hidden_command;
 use maint_win32::network_win::query_best_ipv4_interface_index;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -18,7 +19,8 @@ pub(crate) struct VerifyProdOpts {
     pub allow_legacy_shims: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct VerifyProdReport {
     pub ok: bool,
     pub home: String,
@@ -160,14 +162,18 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     );
 
     if !opts.allow_legacy_shims {
-        check(
-            !home.join("Invoke-Audit.ps1").exists(),
-            "Legacy wrapper Invoke-Audit.ps1 still exists in production home".to_owned(),
-        );
-        check(
-            !home.join("actions").exists(),
-            "Legacy wrapper directory actions\\ still exists in production home".to_owned(),
-        );
+        for shim in catalog::LEGACY_HOME_SHIMS {
+            check(
+                !home.join(shim).exists(),
+                format!("Legacy wrapper {shim} still exists in production home"),
+            );
+        }
+        for dir in catalog::LEGACY_HOME_DIRS {
+            check(
+                !home.join(dir).exists(),
+                format!("Legacy wrapper directory {dir}\\ still exists in production home"),
+            );
+        }
     }
 
     // 2. Native PE32+ zero-debug verification & zero self-test route surface
@@ -245,14 +251,16 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         );
     }
 
-    for rel in [
-        r"config\policy.json",
-        r"config\governance-matrix.json",
-        r"config\logging-policy.json",
-        r"config\elevation-registry.json",
-        r"bin\maint-build-manifest.json",
-    ] {
-        let fp = home.join(rel);
+    for cfg_name in catalog::CORE_CONFIG_FILES {
+        let fp = home.join(catalog::REL_CONFIG_DIR).join(cfg_name);
+        let parsed = maint_core::sync::read_json_no_bom::<Value>(&fp).ok();
+        check(
+            parsed.is_some(),
+            format!("Missing or invalid JSON: {}", fp.display()),
+        );
+    }
+    {
+        let fp = home.join(catalog::REL_BUILD_MANIFEST);
         let parsed = maint_core::sync::read_json_no_bom::<Value>(&fp).ok();
         check(
             parsed.is_some(),
@@ -260,7 +268,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         );
     }
 
-    for core_rel in [r"config\policy.json", r"config\logging-policy.json"] {
+    for core_rel in [catalog::REL_POLICY_JSON, catalog::REL_LOGGING_POLICY_JSON] {
         let raw = fs::read_to_string(home.join(core_rel)).unwrap_or_default();
         check(
             !contains_dev_leak(&raw),

@@ -605,6 +605,18 @@ fn canonical_autogc_key(raw: &str) -> String {
     out
 }
 
+fn signal_hot_reload(main_dir: &Path) -> Value {
+    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let user =
+        maint_win32::sync::NamedEvent::signal_existing(pol.hot_reload.resolved_user_reload_event());
+    let sys =
+        maint_win32::sync::NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+    json!({
+        "user": user,
+        "sys": sys,
+    })
+}
+
 fn handle_maint_zones(
     args: &Value,
     main_dir: &Path,
@@ -708,6 +720,11 @@ fn handle_maint_zones(
                 rendered.push('\n');
                 write_atomic_utf8(&local_path, &rendered)?;
             }
+            let hot_reload = if mutated {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
             Ok(json!({
                 "ok": true,
                 "action": "set_autogc_policy",
@@ -716,6 +733,7 @@ fn handle_maint_zones(
                 "policyLocalPath": local_path.display().to_string(),
                 "watermarkMode": next_autogc.normalized_watermark_mode(),
                 "autogc": next_autogc,
+                "hotReloadSignaled": hot_reload,
             }))
         }
         "set_wsl_policy" => {
@@ -760,6 +778,11 @@ fn handle_maint_zones(
                 rendered.push('\n');
                 write_atomic_utf8(&local_path, &rendered)?;
             }
+            let hot_reload = if mutated {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
             Ok(json!({
                 "ok": true,
                 "action": "set_wsl_policy",
@@ -767,6 +790,7 @@ fn handle_maint_zones(
                 "persisted": mutated,
                 "policyLocalPath": local_path.display().to_string(),
                 "wslClean": wsl_cfg,
+                "hotReloadSignaled": hot_reload,
             }))
         }
         "validate" => {
@@ -881,6 +905,11 @@ fn handle_maint_zones(
                 write_atomic_utf8(&local_path, &rendered)?;
             }
 
+            let hot_reload = if mutated {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
             Ok(json!({
                 "ok": true,
                 "action": action,
@@ -889,6 +918,7 @@ fn handle_maint_zones(
                 "policyLocalPath": local_path.display().to_string(),
                 "customZones": next_zones,
                 "customRules": next_rules,
+                "hotReloadSignaled": hot_reload,
             }))
         }
         _ => Err(DispatchErr::Protocol(
@@ -1769,6 +1799,11 @@ mod tests {
                 .and_then(Value::as_str),
             Some("pct")
         );
+        assert!(ag_set
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/hotReloadSignaled/user"))
+            .and_then(Value::as_bool)
+            .is_some());
 
         // Structured tool-level MaintErrorEnvelope on protected apply / missing path.
         let err_r = handle_jsonrpc_value(

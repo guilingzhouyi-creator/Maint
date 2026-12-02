@@ -7,11 +7,15 @@ use maint_core::config::{expand_env_vars, Policy, PortsConfig};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
+use maint_core::pool::global_policy_pool;
 #[cfg(test)]
 use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::doh::{apply_proxy_hardening, ensure_doh_tick};
-use maint_win32::network_win::{is_clash_gui_proc, tcp_connect_probe, test_socks5_upstream};
+use maint_win32::network_win::{
+    is_clash_gui_proc, set_winhttp_session_pool_max_entries, tcp_connect_probe,
+    test_socks5_upstream,
+};
 #[cfg(feature = "testing")]
 use maint_win32::network_win::{query_service_state, WinServiceState};
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
@@ -29,18 +33,25 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 #[cfg(feature = "testing")]
 use supervisor::resolve_bridge_exe;
 use supervisor::{
     append_svc_log, detect_huorong_active, ensure_windivert_running, forward_engine_errors,
-    is_configured_bridge, is_configured_upstream, is_proxybridge_proc, non_empty_or,
-    optimize_tcp_stack_once, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
-    stop_all_bridges, verify_bridge_integrity,
+    is_configured_bridge, is_configured_upstream, is_proxybridge_proc, optimize_tcp_stack_once,
+    resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges,
+    verify_bridge_integrity,
 };
 
-const PORT_DOWN_GRACE_POLLS: u32 = 3;
+fn ports_file_sig(setup_dir: &Path) -> u128 {
+    fs::metadata(setup_dir.join("ports.json"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -111,6 +122,8 @@ struct SysStateSnap<'a> {
     clean_shutdown: bool,
     last_clean_shutdown_utc: Option<&'a str>,
     last_wake_utc: Option<&'a str>,
+    config_generation: u64,
+    hot_reload_lkg: bool,
 }
 
 fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
@@ -133,6 +146,8 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         "cleanShutdown": snap.clean_shutdown,
         "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
         "lastWakeUtc": snap.last_wake_utc,
+        "configGeneration": snap.config_generation,
+        "hotReloadLkg": snap.hot_reload_lkg,
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
@@ -153,7 +168,12 @@ fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let args = Args::parse();
     let main_dir = resolve_main_dir(args.main_dir);
-    let policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
+    let initial_snap = global_policy_pool().snapshot_for(&main_dir).ok();
+    let mut policy = initial_snap
+        .as_ref()
+        .map_or_else(|| Arc::new(Policy::default()), |s| Arc::clone(&s.policy));
+    let mut cfg_generation = initial_snap.as_ref().map_or(0, |s| s.generation);
+    let mut hot_reload_lkg = false;
     let root = resolve_proxy_root(args.root_dir.clone(), &policy);
     let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
         root.join("setup")
@@ -242,12 +262,29 @@ fn main() {
             }
         }),
     );
+    let reload_ev_name = policy.hot_reload.resolved_sys_reload_event().to_owned();
+    let reload_ev = Arc::new(
+        NamedEvent::create_auto_reset(&reload_ev_name).unwrap_or_else(|_| {
+            match NamedEvent::create_auto_reset("Local\\MaintSysReloadFallback") {
+                Ok(e) => e,
+                Err(_) => std::process::exit(3),
+            }
+        }),
+    );
+    let doh_wait_ms_cfg = Arc::new(AtomicU32::new(
+        policy.daemon_schedule.resolved_doh_guard_wait_ms(),
+    ));
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
     let _ = apply_proxy_hardening();
     optimize_tcp_stack_once(&svc_log);
     if !args.skip_doh {
-        spawn_doh_guard_thread(setup_dir.clone(), archive_dir.clone(), Arc::clone(&wake_ev));
+        spawn_doh_guard_thread(
+            setup_dir.clone(),
+            archive_dir.clone(),
+            Arc::clone(&wake_ev),
+            Arc::clone(&doh_wait_ms_cfg),
+        );
     }
 
     let op_id = new_op_id("sysd");
@@ -268,30 +305,15 @@ fn main() {
         return;
     }
 
-    let ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
-    let up_role = non_empty_or(&policy.network_profile.upstream_role, "upstream");
-    let br_role = non_empty_or(&policy.network_profile.bridge_role, "bridge");
-    let upstream_port = ports_cfg_opt
-        .as_ref()
-        .and_then(|c| {
-            c.roles
-                .get(up_role)
-                .or_else(|| c.roles.get("clash_mixed"))
-                .map(|r| r.port)
-        })
-        .filter(|&p| p > 0)
-        .unwrap_or(0);
-    let bridge_port = ports_cfg_opt
-        .as_ref()
-        .and_then(|c| {
-            c.roles
-                .get(br_role)
-                .or_else(|| c.roles.get("proxy_bridge_socks"))
-                .map(|r| r.port)
-        })
-        .filter(|&p| p > 0)
-        .unwrap_or(0);
-    let bridge_enabled = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+    let mut ports_sig = ports_file_sig(&setup_dir);
+    let mut ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+    let (mut upstream_port, mut bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
+        c.resolve_proxy_ports(
+            &policy.network_profile.upstream_role,
+            &policy.network_profile.bridge_role,
+        )
+    });
+    let mut bridge_enabled = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
     if !bridge_enabled {
         append_svc_log(
             &svc_log,
@@ -300,15 +322,18 @@ fn main() {
         );
     }
 
-    let backoff_sched: Vec<u64> = policy.daemon_schedule.resolved_backoff_schedule();
-    let stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
-    let cb_after = policy.daemon_schedule.resolved_circuit_break_after();
-    let hb_sec = policy.daemon_schedule.resolved_sys_heartbeat_sec();
-    let base_poll_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
-    let stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
-    let snap_interval_sec = policy
+    let mut backoff_sched: Vec<u64> = policy.daemon_schedule.resolved_backoff_schedule();
+    let mut stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
+    let mut cb_after = policy.daemon_schedule.resolved_circuit_break_after();
+    let mut hb_sec = policy.daemon_schedule.resolved_sys_heartbeat_sec();
+    let mut base_poll_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
+    let mut stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+    let mut snap_interval_sec = policy
         .daemon_schedule
         .resolved_state_snapshot_interval_sec();
+    set_winhttp_session_pool_max_entries(policy.runtime_pools.http_session_pool_max_entries);
+    maint_core::global_io_buffer_pool()
+        .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
 
     let bridge_log = root.join("bridge.log");
     let bridge_err = root.join("bridge-error.log");
@@ -321,10 +346,12 @@ fn main() {
     let mut last_port_ready: Option<bool> = None;
     let mut last_hb = Instant::now();
     let mut last_snap = Instant::now();
+    let mut last_cfg_poll = Instant::now();
+    let mut reload_requested = false;
+    let mut last_reload_err: Option<String> = None;
     let started_at = Instant::now();
     let state_path = resolve_out_dir_from_home(&main_dir, None)
-        .join("state")
-        .join("daemon-sys-state.json");
+        .join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
     let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let prev_sys: PrevSysStateMeta =
@@ -361,17 +388,110 @@ fn main() {
             clean_shutdown: false,
             last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
             last_wake_utc: None,
+            config_generation: cfg_generation,
+            hot_reload_lkg,
         },
     );
 
     while !stop_requested() {
+        let mut state_changed = false;
+        let reload_iv = policy.hot_reload.resolved_check_interval_sec();
+        if policy.hot_reload.enabled
+            && (reload_requested || last_cfg_poll.elapsed().as_secs() >= reload_iv)
+        {
+            last_cfg_poll = Instant::now();
+            let snap_res = if reload_requested {
+                global_policy_pool().force_reload(&main_dir)
+            } else {
+                global_policy_pool().snapshot_for(&main_dir)
+            };
+            let cur_ports_sig = if policy.hot_reload.watch_ports_json {
+                ports_file_sig(&setup_dir)
+            } else {
+                ports_sig
+            };
+            if let Ok(snap) = snap_res {
+                hot_reload_lkg = snap.loaded_from_lkg;
+                if let Some(ref err_s) = snap.last_error {
+                    if last_reload_err.as_deref() != Some(err_s.as_str()) {
+                        append_svc_log(
+                            &svc_log,
+                            "WARN",
+                            &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
+                        );
+                        last_reload_err = Some(err_s.clone());
+                    }
+                } else {
+                    last_reload_err = None;
+                }
+                if snap.generation != cfg_generation || cur_ports_sig != ports_sig {
+                    let prev_up = upstream_port;
+                    let prev_br = bridge_port;
+                    let prev_en = bridge_enabled;
+                    policy = snap.policy;
+                    cfg_generation = snap.generation;
+                    if cur_ports_sig != ports_sig {
+                        ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+                        ports_sig = cur_ports_sig;
+                    }
+                    (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
+                        c.resolve_proxy_ports(
+                            &policy.network_profile.upstream_role,
+                            &policy.network_profile.bridge_role,
+                        )
+                    });
+                    bridge_enabled =
+                        policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+                    backoff_sched = policy.daemon_schedule.resolved_backoff_schedule();
+                    stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
+                    cb_after = policy.daemon_schedule.resolved_circuit_break_after();
+                    hb_sec = policy.daemon_schedule.resolved_sys_heartbeat_sec();
+                    base_poll_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
+                    stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+                    snap_interval_sec = policy
+                        .daemon_schedule
+                        .resolved_state_snapshot_interval_sec();
+                    doh_wait_ms_cfg.store(
+                        policy.daemon_schedule.resolved_doh_guard_wait_ms(),
+                        Ordering::Relaxed,
+                    );
+                    set_winhttp_session_pool_max_entries(
+                        policy.runtime_pools.http_session_pool_max_entries,
+                    );
+                    maint_core::global_io_buffer_pool()
+                        .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
+                    if prev_up != upstream_port
+                        || prev_br != bridge_port
+                        || (prev_en && !bridge_enabled)
+                    {
+                        let cur_pids: Vec<u32> = snapshot_process_names()
+                            .iter()
+                            .filter(|p| is_proxybridge_proc(&p.name_lower))
+                            .map(|p| p.pid)
+                            .collect();
+                        stop_all_bridges(&mut child, &cur_pids);
+                        last_port_ready = None;
+                        port_down_streak = 0;
+                        stable_hits = 0;
+                    }
+                    state_changed = true;
+                    append_svc_log(
+                        &svc_log,
+                        "INFO",
+                        &format!(
+                            "[HOT_RELOAD] gen={cfg_generation} enabled={bridge_enabled} upstream={upstream_port} bridge={bridge_port}"
+                        ),
+                    );
+                }
+            }
+        }
         if take_wake_requested() {
             let w_iso = now_iso_utc();
             last_wake_utc = Some(w_iso.clone());
             append_svc_log(&svc_log, "INFO", &format!("power_resume wake_ts={w_iso}"));
         }
         if !bridge_enabled {
-            if last_snap.elapsed().as_secs() >= snap_interval_sec {
+            if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
                 write_sys_state_snapshot(
                     &state_path,
                     &SysStateSnap {
@@ -387,6 +507,8 @@ fn main() {
                         clean_shutdown: false,
                         last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
                         last_wake_utc: last_wake_utc.as_deref(),
+                        config_generation: cfg_generation,
+                        hot_reload_lkg,
                     },
                 );
                 last_snap = Instant::now();
@@ -402,7 +524,8 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            let _ = NamedEvent::wait_any(&[&stop_ev, &wake_ev], stable_poll_ms);
+            reload_requested =
+                NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], stable_poll_ms) == Some(2);
             continue;
         }
         let procs = snapshot_process_names();
@@ -425,9 +548,9 @@ fn main() {
                 append_svc_log(
                     &svc_log,
                     "INFO",
-                    "Clash GUI exited; waiting 5s grace before stopping ProxyBridge",
+                    "Clash GUI exited; waiting grace before stopping ProxyBridge",
                 );
-                let _ = stop_ev.wait(5000);
+                let _ = stop_ev.wait(policy.daemon_schedule.resolved_clash_exit_grace_ms());
                 let still_up = snapshot_process_names()
                     .iter()
                     .any(|p| is_clash_gui_proc(&p.name_lower));
@@ -444,7 +567,8 @@ fn main() {
                     append_svc_log(&svc_log, "INFO", "ProxyBridge stopped after Clash exit");
                 }
             }
-            let _ = stop_ev.wait(stable_poll_ms);
+            reload_requested =
+                NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], stable_poll_ms) == Some(2);
             continue;
         }
 
@@ -469,9 +593,14 @@ fn main() {
             }
         }
 
-        forward_engine_errors(&bridge_err, &mut err_offset, &svc_log);
-        let mut state_changed = false;
-        let (port_ready, probe_ms) = tcp_connect_probe("127.0.0.1", bridge_port, 800);
+        forward_engine_errors(
+            &bridge_err,
+            &mut err_offset,
+            &svc_log,
+            policy.daemon_schedule.resolved_engine_error_chunk_bytes(),
+        );
+        let probe_timeout = policy.network_profile.resolved_probe_timeout_ms();
+        let (port_ready, probe_ms) = tcp_connect_probe("127.0.0.1", bridge_port, probe_timeout);
         if last_port_ready != Some(port_ready) {
             append_svc_log(
                 &svc_log,
@@ -520,13 +649,15 @@ fn main() {
         } else {
             stable_hits = 0;
             port_down_streak = port_down_streak.saturating_add(1);
-            if bridge_pids.is_empty() || port_down_streak >= PORT_DOWN_GRACE_POLLS {
+            if bridge_pids.is_empty()
+                || port_down_streak >= policy.daemon_schedule.resolved_port_down_grace_polls()
+            {
                 if !bridge_pids.is_empty() {
                     rapid_fails = rapid_fails.saturating_add(1);
                     stop_all_bridges(&mut child, &bridge_pids);
                     std::thread::sleep(Duration::from_millis(1000));
                 }
-                if test_socks5_upstream("127.0.0.1", upstream_port, 900) {
+                if test_socks5_upstream("127.0.0.1", upstream_port, probe_timeout) {
                     if let (Some(exe), Some(prof)) = (
                         verify_bridge_integrity(&root, &setup_dir, &svc_log),
                         resolve_bridge_profile(&setup_dir),
@@ -538,8 +669,11 @@ fn main() {
                         child = spawn_proxybridge(&exe, &prof, &root, &bridge_log, &bridge_err);
                         let mut bound = false;
                         if child.is_some() {
-                            for _ in 0..40 {
-                                std::thread::sleep(Duration::from_millis(500));
+                            let bind_attempts =
+                                policy.daemon_schedule.resolved_bridge_bind_probe_attempts();
+                            let bind_ms = policy.daemon_schedule.resolved_bridge_bind_probe_ms();
+                            for _ in 0..bind_attempts {
+                                std::thread::sleep(Duration::from_millis(bind_ms));
                                 if tcp_connect_probe("127.0.0.1", bridge_port, 400).0 {
                                     bound = true;
                                     break;
@@ -604,6 +738,8 @@ fn main() {
                     clean_shutdown: false,
                     last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
                     last_wake_utc: last_wake_utc.as_deref(),
+                    config_generation: cfg_generation,
+                    hot_reload_lkg,
                 },
             );
             last_snap = Instant::now();
@@ -622,7 +758,8 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        let _ = NamedEvent::wait_any(&[&stop_ev, &wake_ev], next_wait_ms);
+        reload_requested =
+            NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], next_wait_ms) == Some(2);
     }
 
     let _ = wake_ev.signal();
@@ -648,6 +785,8 @@ fn main() {
             clean_shutdown: true,
             last_clean_shutdown_utc: Some(&clean_ts),
             last_wake_utc: last_wake_utc.as_deref(),
+            config_generation: cfg_generation,
+            hot_reload_lkg,
         },
     );
     append_svc_log(&svc_log, "INFO", "maintd-sys shutdown complete");

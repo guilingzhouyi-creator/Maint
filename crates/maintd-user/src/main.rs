@@ -3,18 +3,22 @@
 mod cascade;
 
 use cascade::{
-    append_user_log, apply_user_proxy_state, is_configured_upstream_proc, non_empty_or,
-    probe_exit_geoip, sync_wsl_timezone, ProxyStateCtx,
+    append_user_log_cfg, apply_user_proxy_state, is_configured_upstream_proc, probe_exit_geoip,
+    sync_wsl_timezone, ProxyStateCtx,
 };
 use clap::Parser;
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
-use maint_core::config::{expand_env_vars, or_pos_u32, or_pos_u64, Policy, PortsConfig};
+use maint_core::config::{expand_env_vars, or_pos_u64, Policy, PortsConfig};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
+use maint_core::pool::global_policy_pool;
 use maint_core::sync::write_atomic_utf8;
-use maint_win32::network_win::{tcp_connect_probe, test_socks5_upstream};
+use maint_win32::network_win::{
+    invalidate_winhttp_sessions, set_winhttp_session_pool_max_entries, tcp_connect_probe,
+    test_socks5_upstream,
+};
 use maint_win32::os_env::write_maint_event;
 use maint_win32::snapshot_process_names;
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -30,7 +34,15 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
+
+fn ports_file_sig(setup_dir: &Path) -> u128 {
+    std::fs::metadata(setup_dir.join("ports.json"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -102,6 +114,8 @@ struct UserStateSnap<'a> {
     last_clean_shutdown_utc: Option<&'a str>,
     last_wake_utc: Option<&'a str>,
     unclean_restart_detected: bool,
+    config_generation: u64,
+    hot_reload_lkg: bool,
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -124,6 +138,8 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
         "lastWakeUtc": snap.last_wake_utc,
         "uncleanRestartDetected": snap.unclean_restart_detected,
+        "configGeneration": snap.config_generation,
+        "hotReloadLkg": snap.hot_reload_lkg,
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
@@ -173,7 +189,12 @@ fn main() {
         }
         return;
     }
-    let policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
+    let initial_snap = global_policy_pool().snapshot_for(&main_dir).ok();
+    let mut policy = initial_snap
+        .as_ref()
+        .map_or_else(|| Arc::new(Policy::default()), |s| Arc::clone(&s.policy));
+    let mut cfg_generation = initial_snap.as_ref().map_or(0, |s| s.generation);
+    let mut hot_reload_lkg = false;
     let root = args
         .root_dir
         .clone()
@@ -186,38 +207,39 @@ fn main() {
     let archive_dir = setup_dir.join("archive");
     let tz_log = root.join("timezone-cascade.log");
 
-    let ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
-    let up_role = non_empty_or(&policy.network_profile.upstream_role, "upstream");
-    let br_role = non_empty_or(&policy.network_profile.bridge_role, "bridge");
-    let upstream_port = ports_cfg_opt
-        .as_ref()
-        .and_then(|c| {
-            c.roles
-                .get(up_role)
-                .or_else(|| c.roles.get("clash_mixed"))
-                .map(|r| r.port)
-        })
-        .filter(|&p| p > 0)
-        .unwrap_or(0);
-    let bridge_port = ports_cfg_opt
-        .as_ref()
-        .and_then(|c| {
-            c.roles
-                .get(br_role)
-                .or_else(|| c.roles.get("proxy_bridge_socks"))
-                .map(|r| r.port)
-        })
-        .filter(|&p| p > 0)
-        .unwrap_or(0);
-    let proxy_active = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
-    let sup_mutex_name = policy.network_profile.resolved_supervisor_mutex();
-    let tz_mutex_name = policy.network_profile.resolved_tz_mutex();
-    let user_mutex_name = policy.network_profile.resolved_user_daemon_mutex();
-    let wake_ev_name = policy.network_profile.resolved_user_wake_event();
-    let stop_ev_name = policy.network_profile.resolved_user_stop_event();
-    let sup_task_name = policy.network_profile.resolved_supervisor_task_name();
-    let wsl_proxy_script = policy.network_profile.resolved_wsl_proxy_script();
-    let wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
+    let mut ports_sig = ports_file_sig(&setup_dir);
+    let mut ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+    let (mut upstream_port, mut bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
+        c.resolve_proxy_ports(
+            &policy.network_profile.upstream_role,
+            &policy.network_profile.bridge_role,
+        )
+    });
+    let mut proxy_active = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+    let sup_mutex_name = policy
+        .network_profile
+        .resolved_supervisor_mutex()
+        .to_owned();
+    let tz_mutex_name = policy.network_profile.resolved_tz_mutex().to_owned();
+    let user_mutex_name = policy
+        .network_profile
+        .resolved_user_daemon_mutex()
+        .to_owned();
+    let wake_ev_name = policy.network_profile.resolved_user_wake_event().to_owned();
+    let stop_ev_name = policy.network_profile.resolved_user_stop_event().to_owned();
+    let reload_ev_name = policy.hot_reload.resolved_user_reload_event().to_owned();
+    let mut sup_task_name = policy
+        .network_profile
+        .resolved_supervisor_task_name()
+        .to_owned();
+    let mut wsl_proxy_script = policy
+        .network_profile
+        .resolved_wsl_proxy_script()
+        .to_owned();
+    let mut wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
+    set_winhttp_session_pool_max_entries(policy.runtime_pools.http_session_pool_max_entries);
+    maint_core::global_io_buffer_pool()
+        .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
 
     #[cfg(feature = "testing")]
     if args.self_test {
@@ -237,16 +259,16 @@ fn main() {
         return;
     }
 
-    let Ok(Some(_tz_mtx)) = NamedMutex::acquire_single_instance(tz_mutex_name) else {
+    let Ok(Some(_tz_mtx)) = NamedMutex::acquire_single_instance(&tz_mutex_name) else {
         return;
     };
-    let Ok(Some(_usr_mtx)) = NamedMutex::acquire_single_instance(user_mutex_name) else {
+    let Ok(Some(_usr_mtx)) = NamedMutex::acquire_single_instance(&user_mutex_name) else {
         return;
     };
 
     enable_ctrl_c_handler();
     let stop_ev = Arc::new(
-        NamedEvent::create_auto_reset(stop_ev_name).unwrap_or_else(|_| {
+        NamedEvent::create_auto_reset(&stop_ev_name).unwrap_or_else(|_| {
             match NamedEvent::create_auto_reset("Local\\PCMaintStopFallback") {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
@@ -255,8 +277,16 @@ fn main() {
     );
 
     let wake_ev = Arc::new(
-        NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
+        NamedEvent::create_auto_reset(&wake_ev_name).unwrap_or_else(|_| {
             match NamedEvent::create_auto_reset("Local\\PCMaintWakeFallback") {
+                Ok(e) => e,
+                Err(_) => std::process::exit(3),
+            }
+        }),
+    );
+    let reload_ev = Arc::new(
+        NamedEvent::create_auto_reset(&reload_ev_name).unwrap_or_else(|_| {
+            match NamedEvent::create_auto_reset("Local\\PCMaintReloadFallback") {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
@@ -293,15 +323,19 @@ fn main() {
         op_id: &op_id,
         data: None,
     });
-    append_user_log(
+    append_user_log_cfg(
         &tz_log,
         "INFO",
-        &format!("maintd-user online upstream={upstream_port} bridge={bridge_port}"),
+        &format!(
+            "maintd-user online upstream={upstream_port} bridge={bridge_port} gen={cfg_generation}"
+        ),
+        policy.network_profile.resolved_user_log_rotate_bytes(),
+        policy.network_profile.resolved_user_log_keep_files(),
     );
 
     let started_at = Instant::now();
     let out_dir = resolve_out_dir_from_home(&main_dir, None);
-    let state_path = out_dir.join("state").join("daemon-user-state.json");
+    let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_USER_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
     let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let prev_state: PrevUserStateMeta =
@@ -309,7 +343,7 @@ fn main() {
     let unclean_restart_detected = prev_state.clean_shutdown == Some(false);
     let last_clean_shutdown_utc = prev_state.last_clean_shutdown_utc;
     if unclean_restart_detected {
-        let active_gc_lock = out_dir.join(r"logs\autogc-active.json");
+        let active_gc_lock = out_dir.join(maint_core::config::catalog::REL_AUTOGC_ACTIVE_LOCK);
         if active_gc_lock.is_file() {
             let lock_meta: AutoGcActiveLockMeta =
                 maint_core::sync::read_json_no_bom(&active_gc_lock).unwrap_or_default();
@@ -335,7 +369,13 @@ fn main() {
             op_id: &op_id,
             data: None,
         });
-        append_user_log(&tz_log, "WARN", &msg);
+        append_user_log_cfg(
+            &tz_log,
+            "WARN",
+            &msg,
+            policy.network_profile.resolved_user_log_rotate_bytes(),
+            policy.network_profile.resolved_user_log_keep_files(),
+        );
     }
 
     let mut last_clash_state: Option<bool> = None;
@@ -354,6 +394,8 @@ fn main() {
             last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
             last_wake_utc: None,
             unclean_restart_detected,
+            config_generation: cfg_generation,
+            hot_reload_lkg,
         },
     );
     let mut down_count = 0u32;
@@ -370,34 +412,138 @@ fn main() {
     let mut active_gov_iv_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
     let mut last_hb = Instant::now();
     let mut last_snap = Instant::now();
+    let mut last_cfg_poll = Instant::now();
+    let mut reload_requested = false;
+    let mut last_reload_err: Option<String> = None;
     let mut steady_polls = 0u32;
 
-    let geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 150);
-    let gov_interval_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
-    let hb_interval_sec = or_pos_u64(policy.daemon_schedule.user_heartbeat_sec, 1800);
-    let poll_sleep_ms = or_pos_u32(policy.daemon_schedule.poll_sleep_ms, 3000);
-    let stable_poll_ms = or_pos_u32(policy.daemon_schedule.stable_poll_sleep_ms, 9000);
-    let snap_interval_sec = or_pos_u64(policy.daemon_schedule.state_snapshot_interval_sec, 300);
-    let stable_req = or_pos_u32(policy.daemon_schedule.stable_polls_after_start, 4);
-    let boot_spike_win_sec = policy
+    let mut geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 150);
+    let mut gov_interval_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
+    let mut hb_interval_sec = or_pos_u64(policy.daemon_schedule.user_heartbeat_sec, 1800);
+    let mut poll_sleep_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
+    let mut stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+    let mut snap_interval_sec = policy
+        .daemon_schedule
+        .resolved_state_snapshot_interval_sec();
+    let mut stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
+    let mut boot_spike_win_sec = policy
         .daemon_schedule
         .boot_spike_window_min
         .saturating_mul(60);
-    let boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
+    let mut boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
 
     while !stop_requested() {
         let now_wall = chrono::Utc::now();
         let wall_jump_sec = (now_wall - last_loop_wall).num_seconds();
         last_loop_wall = now_wall;
-        let power_resumed = take_wake_requested() || wall_jump_sec >= 90;
+        let power_resumed = take_wake_requested()
+            || wall_jump_sec >= policy.daemon_schedule.resolved_power_resume_wall_jump_sec();
         let mut state_changed = power_resumed;
+
+        let reload_iv = policy.hot_reload.resolved_check_interval_sec();
+        if policy.hot_reload.enabled
+            && (reload_requested || last_cfg_poll.elapsed().as_secs() >= reload_iv)
+        {
+            last_cfg_poll = Instant::now();
+            let snap_res = if reload_requested {
+                reload_requested = false;
+                global_policy_pool().force_reload(&main_dir)
+            } else {
+                global_policy_pool().snapshot_for(&main_dir)
+            };
+            let cur_ports_sig = if policy.hot_reload.watch_ports_json {
+                ports_file_sig(&setup_dir)
+            } else {
+                ports_sig
+            };
+            if let Ok(snap) = snap_res {
+                hot_reload_lkg = snap.loaded_from_lkg;
+                if let Some(ref err_s) = snap.last_error {
+                    if last_reload_err.as_deref() != Some(err_s.as_str()) {
+                        append_user_log_cfg(
+                            &tz_log,
+                            "WARN",
+                            &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
+                            policy.network_profile.resolved_user_log_rotate_bytes(),
+                            policy.network_profile.resolved_user_log_keep_files(),
+                        );
+                        last_reload_err = Some(err_s.clone());
+                    }
+                } else {
+                    last_reload_err = None;
+                }
+                if snap.generation != cfg_generation || cur_ports_sig != ports_sig {
+                    let prev_up = upstream_port;
+                    let prev_active = proxy_active;
+                    policy = snap.policy;
+                    cfg_generation = snap.generation;
+                    if cur_ports_sig != ports_sig {
+                        ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+                        ports_sig = cur_ports_sig;
+                    }
+                    (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
+                        c.resolve_proxy_ports(
+                            &policy.network_profile.upstream_role,
+                            &policy.network_profile.bridge_role,
+                        )
+                    });
+                    proxy_active =
+                        policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+                    sup_task_name = policy
+                        .network_profile
+                        .resolved_supervisor_task_name()
+                        .to_owned();
+                    wsl_proxy_script = policy
+                        .network_profile
+                        .resolved_wsl_proxy_script()
+                        .to_owned();
+                    wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
+                    geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 150);
+                    gov_interval_sec =
+                        or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
+                    hb_interval_sec = or_pos_u64(policy.daemon_schedule.user_heartbeat_sec, 1800);
+                    poll_sleep_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
+                    stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+                    snap_interval_sec = policy
+                        .daemon_schedule
+                        .resolved_state_snapshot_interval_sec();
+                    stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
+                    boot_spike_win_sec = policy
+                        .daemon_schedule
+                        .boot_spike_window_min
+                        .saturating_mul(60);
+                    boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
+                    set_winhttp_session_pool_max_entries(
+                        policy.runtime_pools.http_session_pool_max_entries,
+                    );
+                    maint_core::global_io_buffer_pool()
+                        .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
+                    if prev_up != upstream_port || prev_active != proxy_active {
+                        invalidate_winhttp_sessions();
+                        last_clash_state = None;
+                    }
+                    state_changed = true;
+                    append_user_log_cfg(
+                        &tz_log,
+                        "INFO",
+                        &format!(
+                            "[HOT_RELOAD] gen={cfg_generation} proxy_active={proxy_active} upstream={upstream_port} bridge={bridge_port}"
+                        ),
+                        policy.network_profile.resolved_user_log_rotate_bytes(),
+                        policy.network_profile.resolved_user_log_keep_files(),
+                    );
+                }
+            }
+        }
         if power_resumed {
             let w_iso = now_iso_utc();
             last_wake_utc = Some(w_iso.clone());
-            append_user_log(
+            append_user_log_cfg(
                 &tz_log,
                 "INFO",
                 &format!("power_resume reconciled jump_sec={wall_jump_sec} wake_ts={w_iso}"),
+                policy.network_profile.resolved_user_log_rotate_bytes(),
+                policy.network_profile.resolved_user_log_keep_files(),
             );
             last_geo_wall = now_wall - chrono::Duration::seconds(geo_poll_sec as i64 + 1);
             wall_next_gov_at = now_wall + chrono::Duration::seconds(15);
@@ -410,14 +556,22 @@ fn main() {
                     &policy.network_profile.upstream_process_names,
                 )
             });
-            let alive_now = clash_proc && test_socks5_upstream("127.0.0.1", upstream_port, 900);
+            let probe_ms = policy.network_profile.resolved_probe_timeout_ms();
+            let alive_now =
+                clash_proc && test_socks5_upstream("127.0.0.1", upstream_port, probe_ms);
 
             let effective_up: Option<bool> = if alive_now {
                 down_count = 0;
                 Some(true)
             } else {
                 down_count = down_count.saturating_add(1);
-                let thresh = if clash_proc { 6 } else { 2 };
+                let thresh = if clash_proc {
+                    policy.daemon_schedule.resolved_upstream_down_thresh_proc()
+                } else {
+                    policy
+                        .daemon_schedule
+                        .resolved_upstream_down_thresh_no_proc()
+                };
                 if last_clash_state.is_none() && started_at.elapsed().as_secs() < 30 {
                     None
                 } else if down_count >= thresh {
@@ -435,13 +589,15 @@ fn main() {
                         apply_user_proxy_state(ProxyStateCtx {
                             enable: up_now,
                             upstream_port,
-                            wsl_proxy_script,
+                            wsl_proxy_script: &wsl_proxy_script,
                             fallback_iana_tz: policy.network_profile.fallback_iana_tz.as_deref(),
                             wsl_distro: wsl_distro.as_deref(),
                             archive_dir: &archive_dir,
                             log_path: &tz_log,
                             last_file_tz: &mut last_wsl_file_tz,
                             last_live_tz: &mut last_wsl_live_tz,
+                            locale_up: &policy.network_profile.locale_up,
+                            locale_down: &policy.network_profile.locale_down,
                         });
                     }
                     if up_now {
@@ -462,14 +618,16 @@ fn main() {
                 last_sup_poke.elapsed().as_secs(),
                 args.dry_run,
                 || tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
-                || NamedMutex::is_existing(sup_mutex_name),
+                || NamedMutex::is_existing(&sup_mutex_name),
             ) {
-                let _ = run_scheduled_task(sup_task_name);
+                let _ = run_scheduled_task(&sup_task_name);
                 last_sup_poke = Instant::now();
-                append_user_log(
+                append_user_log_cfg(
                     &tz_log,
                     "INFO",
                     &format!("Poked {sup_task_name} because bridge mutex absent"),
+                    policy.network_profile.resolved_user_log_rotate_bytes(),
+                    policy.network_profile.resolved_user_log_keep_files(),
                 );
             }
 
@@ -478,10 +636,12 @@ fn main() {
                     let cur_tz = query_current_windows_tz();
                     if !cur_tz.eq_ignore_ascii_case(want_tz) && !args.dry_run {
                         let ok = set_windows_tz(want_tz);
-                        append_user_log(
+                        append_user_log_cfg(
                             &tz_log,
                             "WARN",
                             &format!("timezone_drift {cur_tz} -> {want_tz} ok={ok}"),
+                            policy.network_profile.resolved_user_log_rotate_bytes(),
+                            policy.network_profile.resolved_user_log_keep_files(),
                         );
                     }
                 }
@@ -490,9 +650,11 @@ fn main() {
                     || last_geo.elapsed().as_secs() >= geo_poll_sec
                     || (now_wall - last_geo_wall).num_seconds() >= geo_poll_sec as i64
                 {
-                    if let Some((exit_ip, iana)) =
-                        probe_exit_geoip(upstream_port, &policy.network_profile.geoip_endpoints)
-                    {
+                    if let Some((exit_ip, iana)) = probe_exit_geoip(
+                        upstream_port,
+                        &policy.network_profile.geoip_endpoints,
+                        policy.network_profile.resolved_geoip_timeout_ms(),
+                    ) {
                         sync_wsl_timezone(
                             &iana,
                             wsl_distro.as_deref(),
@@ -507,18 +669,22 @@ fn main() {
                             let cur_tz = query_current_windows_tz();
                             if !cur_tz.eq_ignore_ascii_case(win_tz) && !args.dry_run {
                                 let ok = set_windows_tz(win_tz);
-                                append_user_log(
+                                append_user_log_cfg(
                                     &tz_log,
                                     "INFO",
                                     &format!(
                                         "node_tz_sync ip={exit_ip} iana={iana} {cur_tz} -> {win_tz} ok={ok}"
                                     ),
+                                    policy.network_profile.resolved_user_log_rotate_bytes(),
+                                    policy.network_profile.resolved_user_log_keep_files(),
                                 );
                             } else if last_exit_ip != exit_ip {
-                                append_user_log(
+                                append_user_log_cfg(
                                     &tz_log,
                                     "INFO",
                                     &format!("node_alive ip={exit_ip} iana={iana} tz={cur_tz}"),
+                                    policy.network_profile.resolved_user_log_rotate_bytes(),
+                                    policy.network_profile.resolved_user_log_keep_files(),
                                 );
                             }
                         }
@@ -600,6 +766,8 @@ fn main() {
                     last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
                     last_wake_utc: last_wake_utc.as_deref(),
                     unclean_restart_detected,
+                    config_generation: cfg_generation,
+                    hot_reload_lkg,
                 },
             );
             last_snap = Instant::now();
@@ -607,14 +775,16 @@ fn main() {
 
         if last_hb.elapsed().as_secs() >= hb_interval_sec {
             let bridge_ok = bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 300).0;
-            append_user_log(
+            append_user_log_cfg(
                 &tz_log,
                 "INFO",
                 &format!(
-                    "event=heartbeat uptime_min={} proxy_active={proxy_active} clash_up={port_alive} bridge={bridge_ok} gov_iv_sec={active_gov_iv_sec} exit_ip='{last_exit_ip}' tz={}",
+                    "event=heartbeat uptime_min={} proxy_active={proxy_active} clash_up={port_alive} bridge={bridge_ok} gov_iv_sec={active_gov_iv_sec} gen={cfg_generation} exit_ip='{last_exit_ip}' tz={}",
                     started_at.elapsed().as_secs() / 60,
                     query_current_windows_tz()
                 ),
+                policy.network_profile.resolved_user_log_rotate_bytes(),
+                policy.network_profile.resolved_user_log_keep_files(),
             );
             last_hb = Instant::now();
         }
@@ -629,8 +799,11 @@ fn main() {
         } else {
             poll_sleep_ms
         };
-        if NamedEvent::wait_any(&[&stop_ev, &wake_ev], wait_ms) == Some(1) {
+        let wait_rc = NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], wait_ms);
+        if wait_rc == Some(1) {
             let _ = wake_ev.signal();
+        } else if wait_rc == Some(2) {
+            reload_requested = true;
         }
     }
 
@@ -649,9 +822,17 @@ fn main() {
             last_clean_shutdown_utc: Some(&clean_ts),
             last_wake_utc: last_wake_utc.as_deref(),
             unclean_restart_detected,
+            config_generation: cfg_generation,
+            hot_reload_lkg,
         },
     );
-    append_user_log(&tz_log, "INFO", "maintd-user shutdown complete");
+    append_user_log_cfg(
+        &tz_log,
+        "INFO",
+        "maintd-user shutdown complete",
+        policy.network_profile.resolved_user_log_rotate_bytes(),
+        policy.network_profile.resolved_user_log_keep_files(),
+    );
     mark_shutdown_flushed();
 }
 

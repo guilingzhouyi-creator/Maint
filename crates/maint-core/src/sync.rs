@@ -28,7 +28,7 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Stream-hash a file in 64 KiB chunks, returning `(lowercase_hex_sha256, byte_len)`.
+/// Stream-hash a file using the shared `ByteBufferPool`, returning `(lowercase_hex_sha256, byte_len)`.
 pub fn sha256_hex_file(path: &Path) -> Result<(String, u64)> {
     let f = File::open(path).map_err(|source| MaintError::IoPath {
         path: path.to_path_buf(),
@@ -36,7 +36,7 @@ pub fn sha256_hex_file(path: &Path) -> Result<(String, u64)> {
     })?;
     let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = crate::pool::global_io_buffer_pool().acquire();
     let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf).map_err(|source| MaintError::IoPath {

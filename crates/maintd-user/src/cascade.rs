@@ -1,3 +1,4 @@
+use maint_core::config::LocaleTriplet;
 use maint_core::logging::rotate_log_file;
 use maint_core::now_iso_utc;
 use maint_core::sync::write_atomic_utf8;
@@ -15,7 +16,17 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 pub(crate) fn append_user_log(log_path: &Path, level: &str, msg: &str) {
-    let _ = rotate_log_file(log_path, 512 * 1024, 5, true);
+    append_user_log_cfg(log_path, level, msg, 512 * 1024, 5);
+}
+
+pub(crate) fn append_user_log_cfg(
+    log_path: &Path,
+    level: &str,
+    msg: &str,
+    rotate_bytes: u64,
+    keep_files: usize,
+) {
+    let _ = rotate_log_file(log_path, rotate_bytes.max(4096), keep_files.max(1), true);
     if let Some(p) = log_path.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -38,15 +49,6 @@ pub(crate) fn dedup_semicolon_list(raw: &str) -> String {
         }
     }
     out.join(";")
-}
-
-pub(crate) fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
-    let t = raw.trim();
-    if t.is_empty() {
-        fallback
-    } else {
-        t
-    }
 }
 
 pub(crate) fn is_configured_upstream_proc(name_lower: &str, names: &[String]) -> bool {
@@ -129,6 +131,8 @@ pub(crate) struct ProxyStateCtx<'a> {
     pub log_path: &'a Path,
     pub last_file_tz: &'a mut String,
     pub last_live_tz: &'a mut String,
+    pub locale_up: &'a LocaleTriplet,
+    pub locale_down: &'a LocaleTriplet,
 }
 
 pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
@@ -244,18 +248,18 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
     if let Ok(intl) =
         hkcu.open_subkey_with_flags(r"Control Panel\International", KEY_READ | KEY_WRITE)
     {
-        let (loc_name, s_lang, loc_hex) = if enable {
-            ("en-US", "ENU", "00000409")
+        let trip = if enable {
+            ctx.locale_up
         } else {
-            ("zh-CN", "CHS", "00000804")
+            ctx.locale_down
         };
-        if reg_set_str_if_diff(&intl, "LocaleName", loc_name) {
+        if reg_set_str_if_diff(&intl, "LocaleName", &trip.locale_name) {
             intl_changed = true;
         }
-        if reg_set_str_if_diff(&intl, "sLanguage", s_lang) {
+        if reg_set_str_if_diff(&intl, "sLanguage", &trip.s_language) {
             intl_changed = true;
         }
-        if reg_set_str_if_diff(&intl, "Locale", loc_hex) {
+        if reg_set_str_if_diff(&intl, "Locale", &trip.locale_hex) {
             intl_changed = true;
         }
     }
@@ -313,6 +317,7 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
 pub(crate) fn probe_exit_geoip(
     upstream_port: u16,
     endpoints: &[String],
+    timeout_ms: i32,
 ) -> Option<(String, String)> {
     let px = format!("127.0.0.1:{upstream_port}");
     for url in endpoints {
@@ -320,7 +325,7 @@ pub(crate) fn probe_exit_geoip(
         if u.is_empty() {
             continue;
         }
-        if let Ok(resp) = winhttp_request("GET", u, Some(&px), None, 3500) {
+        if let Ok(resp) = winhttp_request("GET", u, Some(&px), None, timeout_ms.max(500)) {
             if (200..300).contains(&resp.status) {
                 if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
                     if let Some(st) = v.get("status").and_then(Value::as_str) {

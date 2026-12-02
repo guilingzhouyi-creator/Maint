@@ -1,4 +1,4 @@
-use crate::agent_ops::{cmd_capabilities, cmd_daemon_status, cmd_schema};
+use crate::agent_ops::{cmd_capabilities, cmd_daemon_reload, cmd_daemon_status, cmd_schema};
 use crate::cli_args::{Cli, Cmd, DaemonCmd, ReportCmd};
 use crate::dispatch_admin::{dispatch_admin_cmd, AdminDispatchCtx};
 use crate::mcp_server::{run_mcp_serve, McpExposureProfile};
@@ -79,6 +79,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
         Cmd::Rollback { plan } => cmd_rollback_plan(&plan, &out_dir, g_dry, g_fmt, g_agent),
         Cmd::Daemon { action } => match action {
             DaemonCmd::Status => cmd_daemon_status(main_dir, &out_dir, g_fmt, g_agent),
+            DaemonCmd::Reload => cmd_daemon_reload(main_dir, &out_dir, g_fmt, g_agent),
         },
         Cmd::McpServe { profile } => run_mcp_serve(
             main_dir,

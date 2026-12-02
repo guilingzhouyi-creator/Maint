@@ -5,11 +5,11 @@ use maint_analytics::clean::CLEANUP_RULES;
 use maint_analytics::clean_catalog::{effective_recognition_zones, effective_registered_rules};
 use maint_analytics::discovery::probe_capabilities;
 use maint_analytics::sessions_pipeline::default_agent_adapters;
-use maint_core::config::Policy;
+use maint_core::config::{catalog, Policy};
 use maint_core::discovery::MaintHomeResolution;
 use maint_win32::os_env::is_current_process_admin;
 use maint_win32::snapshot_process_names;
-use maint_win32::sync::NamedMutex;
+use maint_win32::sync::{NamedEvent, NamedMutex};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -112,18 +112,10 @@ pub(crate) fn cmd_schema(
 
 pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
     let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
-    let sup_mutex = if pol.network_profile.supervisor_mutex.trim().is_empty() {
-        r"Global\AntigravityProxyPairSupervisor"
-    } else {
-        pol.network_profile.supervisor_mutex.trim()
-    };
-    let user_mutex = if pol.network_profile.user_daemon_mutex.trim().is_empty() {
-        r"Local\PCMaintUserDaemon"
-    } else {
-        pol.network_profile.user_daemon_mutex.trim()
-    };
-    let sys_state = read_state_json(&out_dir.join(r"state\daemon-sys-state.json"));
-    let user_state = read_state_json(&out_dir.join(r"state\daemon-user-state.json"));
+    let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
+    let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
+    let sys_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_SYS_STATE));
+    let user_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_USER_STATE));
     let procs = snapshot_process_names();
     let sys_pids: Vec<u32> = procs
         .iter()
@@ -170,6 +162,78 @@ pub(crate) fn cmd_daemon_status(
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
     let val = build_daemon_status_payload(main_dir, out_dir);
+    print_value(&val, format, agent_summary)?;
+    Ok(0)
+}
+
+fn state_generation(state: &Value) -> Option<u64> {
+    state.get("configGeneration").and_then(Value::as_u64)
+}
+
+pub(crate) fn cmd_daemon_reload(
+    main_dir: &Path,
+    out_dir: &Path,
+    format: Option<CliOutputFormat>,
+    agent_summary: bool,
+) -> anyhow::Result<i32> {
+    let pol = Policy::load_from_main_dir(main_dir)?;
+    pol.validate()?;
+
+    let sys_state_path = out_dir.join(catalog::REL_DAEMON_SYS_STATE);
+    let user_state_path = out_dir.join(catalog::REL_DAEMON_USER_STATE);
+    let sys_before = read_state_json(&sys_state_path);
+    let user_before = read_state_json(&user_state_path);
+    let sys_gen_before = state_generation(&sys_before);
+    let user_gen_before = state_generation(&user_before);
+
+    let user_ev = pol.hot_reload.resolved_user_reload_event();
+    let sys_ev = pol.hot_reload.resolved_sys_reload_event();
+    let user_signaled = NamedEvent::signal_existing(user_ev);
+    let sys_signaled = NamedEvent::signal_existing(sys_ev);
+
+    let mut sys_after = sys_before;
+    let mut user_after = user_before;
+    if user_signaled || sys_signaled {
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if user_signaled {
+                user_after = read_state_json(&user_state_path);
+            }
+            if sys_signaled {
+                sys_after = read_state_json(&sys_state_path);
+            }
+            let u_bumped = !user_signaled || state_generation(&user_after) != user_gen_before;
+            let s_bumped = !sys_signaled || state_generation(&sys_after) != sys_gen_before;
+            if u_bumped && s_bumped {
+                break;
+            }
+        }
+    }
+
+    let val = json!({
+        "ok": true,
+        "maintHome": main_dir.display().to_string(),
+        "outDir": out_dir.display().to_string(),
+        "policyVersion": pol.version,
+        "signal": {
+            "userEvent": user_ev,
+            "sysEvent": sys_ev,
+            "userSignaled": user_signaled,
+            "sysSignaled": sys_signaled,
+        },
+        "userDaemon": {
+            "mutexAlive": NamedMutex::is_existing(pol.network_profile.resolved_user_daemon_mutex()),
+            "generationBefore": user_gen_before,
+            "generationAfter": state_generation(&user_after),
+            "hotReloadLkg": user_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
+        },
+        "sysDaemon": {
+            "mutexAlive": NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex()),
+            "generationBefore": sys_gen_before,
+            "generationAfter": state_generation(&sys_after),
+            "hotReloadLkg": sys_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
+        }
+    });
     print_value(&val, format, agent_summary)?;
     Ok(0)
 }

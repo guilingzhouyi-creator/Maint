@@ -15,7 +15,6 @@ use maint_win32::filesystem_ntfs::{
 };
 use maint_win32::memory_pdh::{round_n, WinProcessInfo};
 use rayon::prelude::*;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -432,7 +431,9 @@ fn measure_registered_rule(
             if !dir.is_dir() {
                 return None;
             }
-            let rx = Regex::new(regex).ok()?;
+            let Ok(rx) = maint_core::global_regex_pool().get_or_compile(regex) else {
+                return None;
+            };
             let stale = eval_versioned_subdirs(&std_fs, dir, &rx, *min_count, *numeric_tail);
             let mut total_b: u64 = stale
                 .iter()
@@ -612,6 +613,7 @@ pub fn scan_audit_findings_dynamic(
     }
 
     let sys_drv = env.sys_drive.clone();
+    let rule_default_min_bytes = policy.thresholds.resolved_rule_default_min_mb() * 1_048_576;
     let probed: Vec<(String, AuditFinding)> = rules
         .par_iter()
         .filter_map(|r| {
@@ -622,8 +624,8 @@ pub fn scan_audit_findings_dynamic(
             }
             if let Some(trig_gb) = r.trigger_gb {
                 if (b as f64 / 1_073_741_824.0) < trig_gb && r.approval != "只报告" {
-                    // Below trigger_gb -> keep informational only if >= 250MB, else skip noise
-                    if b < 250 * 1_048_576 {
+                    // Below trigger_gb -> keep informational only if >= configured min, else skip noise
+                    if b < rule_default_min_bytes {
                         return None;
                     }
                 }
@@ -732,11 +734,12 @@ pub fn scan_audit_findings_dynamic(
 
 #[must_use]
 fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
-    let Ok(ver_rx) = Regex::new(r"^\d+(?:\.\d+)+$") else {
+    let rx_pool = maint_core::global_regex_pool();
+    let Ok(ver_rx) = rx_pool.get_or_compile(r"^\d+(?:\.\d+)+$") else {
         return Vec::new();
     };
     let excl_rx = (!policy.a6_exclude_dir_regex.trim().is_empty())
-        .then(|| Regex::new(&policy.a6_exclude_dir_regex).ok())
+        .then(|| rx_pool.get_or_compile(&policy.a6_exclude_dir_regex).ok())
         .flatten();
     let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());

@@ -24,6 +24,7 @@ pub use services::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, WinServiceState,
 };
 pub use winhttp::{
-    broadcast_setting_change, notify_wininet_proxy_changed, reset_winhttp_default_proxy,
-    test_doh_template_endpoint, winhttp_request, HttpResponse,
+    broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,
+    reset_winhttp_default_proxy, set_winhttp_session_pool_max_entries, test_doh_template_endpoint,
+    winhttp_request, winhttp_session_pool_stats, HttpResponse,
 };

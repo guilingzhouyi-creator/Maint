@@ -120,7 +120,7 @@ where
                     && last_byte[0] == b'\n';
                 if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
                     let mut lf_count = 0usize;
-                    let mut buf = [0u8; 65_536];
+                    let mut buf = crate::pool::global_io_buffer_pool().acquire();
                     while let Ok(n) = f.read(&mut buf) {
                         if n == 0 {
                             break;

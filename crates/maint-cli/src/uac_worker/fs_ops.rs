@@ -55,7 +55,7 @@ pub(super) fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
     round_n(before.saturating_sub(after) as f64 / 1_048_576.0, 2)
 }
 
-/// Clean elevated OS/driver temporary caches resolved dynamically from `%SystemRoot%` / `%LOCALAPPDATA%` / `%APPDATA%`.
+/// Clean elevated OS/driver temporary caches resolved dynamically from `policy.deploy_pipeline` and env vars.
 pub(super) fn execute_elevated_cache_cleanup(
     plan: &UacPlan,
     policy: &Policy,
@@ -63,28 +63,26 @@ pub(super) fn execute_elevated_cache_cleanup(
     executed: &mut Vec<String>,
 ) {
     if plan.sys_temp {
-        let stp = PathBuf::from(expand_env_vars(r"%SystemRoot%\Temp"));
-        let mb = clean_tree_mb(policy, &stp);
-        reclaim.record("A1-SYS", "System Temp", &stp, mb);
-        executed.push(format!("SysTemp:{mb}MB"));
+        for raw in policy.deploy_pipeline.resolved_elevated_temp_paths() {
+            let stp = PathBuf::from(expand_env_vars(&raw));
+            let mb = clean_tree_mb(policy, &stp);
+            reclaim.record("A1-SYS", "System Temp", &stp, mb);
+            executed.push(format!("SysTemp:{mb}MB"));
+        }
     }
 
     if plan.win_update {
-        let wud = PathBuf::from(expand_env_vars(
-            r"%SystemRoot%\SoftwareDistribution\Download",
-        ));
-        let mb = clean_tree_mb(policy, &wud);
-        reclaim.record("A8-WUD", "Windows Update", &wud, mb);
-        executed.push(format!("WinUpdate:{mb}MB"));
+        for raw in policy.deploy_pipeline.resolved_elevated_update_paths() {
+            let wud = PathBuf::from(expand_env_vars(&raw));
+            let mb = clean_tree_mb(policy, &wud);
+            reclaim.record("A8-WUD", "Windows Update", &wud, mb);
+            executed.push(format!("WinUpdate:{mb}MB"));
+        }
     }
 
     if plan.nvidia_cache {
-        let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let appdata = std::env::var("APPDATA").unwrap_or_default();
-        for p in [
-            Path::new(&localapp).join(r"NVIDIA\DXCache"),
-            Path::new(&appdata).join(r"NVIDIA\ComputeCache"),
-        ] {
+        for raw in policy.deploy_pipeline.resolved_elevated_nvidia_paths() {
+            let p = PathBuf::from(expand_env_vars(&raw));
             let mb = clean_tree_mb(policy, &p);
             reclaim.record("A2-NV", "NVIDIA Cache", &p, mb);
             executed.push(format!("NvidiaCache:{mb}MB"));
@@ -92,8 +90,12 @@ pub(super) fn execute_elevated_cache_cleanup(
     }
 }
 
-/// Atomically swap a binary/config pair, staging `.old-sync` with reboot-delete fallback on locked Windows binaries.
-pub(super) fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
+/// Atomically swap a binary/config pair, isolating displaced locked files in `purgatory_dir` on the same volume.
+pub(super) fn sync_file_pair_with_purgatory(
+    src: &Path,
+    dst: &Path,
+    purgatory_dir: Option<&Path>,
+) -> Result<()> {
     if !src.is_file() {
         return Err(MaintError::IoPath {
             path: src.to_path_buf(),
@@ -104,13 +106,32 @@ pub(super) fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
         fs::create_dir_all(par)?;
     }
     let old = dst.with_extension("old-sync");
-    let mut old_target = old.clone();
+    let mut old_target = if let Some(pdir) = purgatory_dir {
+        let same_drive = pdir
+            .to_string_lossy()
+            .get(..2)
+            .zip(dst.to_string_lossy().get(..2))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if same_drive && fs::create_dir_all(pdir).is_ok() {
+            let leaf = dst
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bin.exe");
+            pdir.join(format!("{leaf}.{}.old-sync", std::process::id()))
+        } else {
+            old.clone()
+        }
+    } else {
+        old.clone()
+    };
     if fs::symlink_metadata(&old).is_ok() {
         if let Err(err) = fs::remove_file(&old) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 let _ = maint_win32::schedule_delete_on_reboot(&old);
-                old_target = dst.with_extension(format!("{}.old-sync", std::process::id()));
-                let _ = fs::remove_file(&old_target);
+                if old_target == old {
+                    old_target = dst.with_extension(format!("{}.old-sync", std::process::id()));
+                    let _ = fs::remove_file(&old_target);
+                }
             }
         }
     }
@@ -141,8 +162,57 @@ pub(super) fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stop scheduled daemon tasks cleanly, wait for exit, force-terminate stragglers, and sweep `.old-sync` leftovers.
-pub(super) fn wait_stop_resident_daemons(bin_dir: &Path, user_task: &str, sup_task: Option<&str>) {
+/// Backward-compatible atomic swap helper without external purgatory directory.
+#[allow(dead_code)]
+pub(super) fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
+    sync_file_pair_with_purgatory(src, dst, None)
+}
+
+fn autogc_lock_is_alive(out_dir: &Path) -> bool {
+    let p = out_dir.join(maint_core::config::catalog::REL_AUTOGC_ACTIVE_LOCK);
+    if !p.is_file() {
+        return false;
+    }
+    let Ok(val) = maint_core::sync::read_json_no_bom::<serde_json::Value>(&p) else {
+        return false;
+    };
+    let pid = val
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    pid > 4 && snapshot_process_names().iter().any(|pr| pr.pid == pid)
+}
+
+/// Gracefully signal stop events, respect active AutoGC lock within budget, stop tasks, and sweep leftovers.
+pub(super) fn wait_stop_resident_daemons(
+    bin_dir: &Path,
+    out_dir: &Path,
+    policy: &Policy,
+    user_task: &str,
+    sup_task: Option<&str>,
+) {
+    let dp = &policy.deploy_pipeline;
+    let poll_ms = dp.resolved_daemon_stop_poll_ms().max(50);
+    let max_wait_ms = dp.resolved_daemon_stop_wait_ms().max(1000);
+    let kill_after_ms = dp.resolved_daemon_force_kill_after_ms();
+
+    // Respect active AutoGC briefly before tearing down user daemon.
+    let gc_grace_iters = 10u32;
+    for _ in 0..gc_grace_iters {
+        if !autogc_lock_is_alive(out_dir) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+    }
+
+    // 1. Signal clean in-process shutdown via NamedEvent first.
+    let _ = maint_win32::sync::NamedEvent::signal_existing(
+        policy.network_profile.resolved_sys_stop_event(),
+    );
+    let _ = maint_win32::sync::NamedEvent::signal_existing(
+        policy.network_profile.resolved_user_stop_event(),
+    );
+
     let mut tasks = Vec::new();
     if is_safe_task_name(user_task) {
         tasks.push(user_task.trim());
@@ -156,7 +226,11 @@ pub(super) fn wait_stop_resident_daemons(bin_dir: &Path, user_task: &str, sup_ta
     for tn in tasks {
         let _ = stop_scheduled_task(tn);
     }
-    for attempt in 0..30 {
+
+    let max_attempts = (max_wait_ms / poll_ms).max(1) as u32;
+    let kill_attempt = (kill_after_ms / poll_ms).max(1) as u32;
+    let mut terminated_once = false;
+    for attempt in 0..max_attempts {
         let procs = snapshot_process_names();
         let alive: Vec<u32> = procs
             .iter()
@@ -171,14 +245,15 @@ pub(super) fn wait_stop_resident_daemons(bin_dir: &Path, user_task: &str, sup_ta
         if alive.is_empty() {
             break;
         }
-        if attempt == 12 {
+        if !terminated_once && attempt >= kill_attempt {
+            terminated_once = true;
             for pid in alive {
                 let _ = terminate_process_pid(pid);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
     }
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    std::thread::sleep(std::time::Duration::from_millis(200));
     let _ = maint_core::sync::sweep_stale_sync_artifacts_in(
         bin_dir,
         std::time::Duration::from_secs(60),
@@ -188,9 +263,15 @@ pub(super) fn wait_stop_resident_daemons(bin_dir: &Path, user_task: &str, sup_ta
 /// Start supervisor and user resident daemons via scheduled tasks and verify processes appear.
 pub(super) fn ensure_start_resident_daemons(
     executed: &mut Vec<String>,
+    policy: &Policy,
     user_task: &str,
     sup_task: Option<&str>,
 ) {
+    let dp = &policy.deploy_pipeline;
+    let retries = dp.resolved_daemon_start_retries();
+    let probe_attempts = dp.resolved_daemon_start_probe_attempts();
+    let probe_ms = dp.resolved_daemon_start_probe_ms();
+
     let mut tasks = Vec::new();
     if is_safe_task_name(user_task) {
         tasks.push((user_task.trim(), "maintd-user"));
@@ -203,10 +284,10 @@ pub(super) fn ensure_start_resident_daemons(
     }
     for (tn, stem) in tasks {
         let mut alive = false;
-        for try_idx in 0..3 {
+        for try_idx in 0..retries {
             let _ = run_scheduled_task(tn);
-            for _ in 0..8 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+            for _ in 0..probe_attempts {
+                std::thread::sleep(std::time::Duration::from_millis(probe_ms));
                 if snapshot_process_names()
                     .iter()
                     .any(|p| p.name_lower.trim_end_matches(".exe") == stem)
@@ -218,7 +299,7 @@ pub(super) fn ensure_start_resident_daemons(
             if alive {
                 break;
             }
-            if try_idx < 2 {
+            if try_idx + 1 < retries {
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
         }

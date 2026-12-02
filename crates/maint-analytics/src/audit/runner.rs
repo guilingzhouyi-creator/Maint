@@ -278,8 +278,9 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         1,
     );
     let inc_cnt = log_an.recent_incidents.len();
+    let triage_trigger_mb = policy.thresholds.resolved_triage_cleanable_trigger_mb();
     let (verdict, mut exit_code) = classify_constraints(&constraints);
-    if !is_focused_domain && cleanable_bytes > 500 * 1_048_576 && exit_code == 0 {
+    if !is_focused_domain && cleanable_bytes > triage_trigger_mb * 1_048_576 && exit_code == 0 {
         exit_code = 10;
     }
     let pass_cnt = constraints.iter().filter(|c| c.pass).count();
@@ -306,10 +307,6 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         warn_error_count: log_an.warn_error_count,
         is_focused_domain,
     });
-    let triage_trigger_mb = maint_core::config::or_pos_u64(
-        policy.thresholds.triage_cleanable_trigger_mb,
-        maint_core::config::DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB,
-    );
     let triage_val = build_triage_value(
         &constraints,
         &findings_sum.totals,

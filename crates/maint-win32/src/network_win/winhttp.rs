@@ -21,6 +21,11 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 struct WinHttpHandle(*mut c_void);
+// SAFETY: WinHTTP HINTERNET session handles support concurrent `WinHttpConnect` calls and safe teardown on last drop.
+unsafe impl Send for WinHttpHandle {}
+// SAFETY: Shared session handles are wrapped in `Arc` and mutated only internally by WinHTTP thread-safe primitives.
+unsafe impl Sync for WinHttpHandle {}
+
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -30,6 +35,113 @@ impl Drop for WinHttpHandle {
             }
         }
     }
+}
+
+struct PooledSessionMap {
+    map: std::collections::HashMap<Option<String>, std::sync::Arc<WinHttpHandle>>,
+    max_entries: usize,
+    hits: u64,
+    misses: u64,
+}
+
+static WINHTTP_SESSION_POOL: std::sync::OnceLock<std::sync::Mutex<PooledSessionMap>> =
+    std::sync::OnceLock::new();
+
+fn session_pool() -> &'static std::sync::Mutex<PooledSessionMap> {
+    WINHTTP_SESSION_POOL.get_or_init(|| {
+        std::sync::Mutex::new(PooledSessionMap {
+            map: std::collections::HashMap::new(),
+            max_entries: 8,
+            hits: 0,
+            misses: 0,
+        })
+    })
+}
+
+/// Clear pooled WinHTTP session handles (e.g. after proxy port or DoH hot-reload).
+pub fn invalidate_winhttp_sessions() {
+    if let Ok(mut g) = session_pool().lock() {
+        g.map.clear();
+    }
+}
+
+/// Adjust maximum cached WinHTTP session handles (clamped >= 1).
+pub fn set_winhttp_session_pool_max_entries(max_entries: usize) {
+    if let Ok(mut g) = session_pool().lock() {
+        g.max_entries = max_entries.max(1);
+        while g.map.len() > g.max_entries {
+            let Some(k) = g.map.keys().next().cloned() else {
+                break;
+            };
+            g.map.remove(&k);
+        }
+    }
+}
+
+/// Inspect `(hits, misses, active_sessions)` in the shared WinHTTP session pool.
+#[must_use]
+pub fn winhttp_session_pool_stats() -> (u64, u64, usize) {
+    session_pool()
+        .lock()
+        .map_or((0, 0, 0), |g| (g.hits, g.misses, g.map.len()))
+}
+
+fn acquire_pooled_winhttp_session(
+    url: &str,
+    proxy_host_port: Option<&str>,
+) -> Result<std::sync::Arc<WinHttpHandle>> {
+    let key = proxy_host_port.map(str::to_owned);
+    if let Ok(mut g) = session_pool().lock() {
+        if let Some(hit) = g.map.get(&key).map(std::sync::Arc::clone) {
+            g.hits = g.hits.saturating_add(1);
+            return Ok(hit);
+        }
+    }
+
+    let agent = to_wide_null("PC-Maintenance-Rust/1.0");
+    let (access_type, proxy_w, bypass_w) = match proxy_host_port {
+        Some(px) => (
+            WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+            to_wide_null(px),
+            to_wide_null("<local>"),
+        ),
+        None => (WINHTTP_ACCESS_TYPE_NO_PROXY, Vec::new(), Vec::new()),
+    };
+    let p_proxy = if proxy_host_port.is_some() {
+        proxy_w.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+    let p_bypass = if proxy_host_port.is_some() {
+        bypass_w.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+
+    // SAFETY: UTF-16 NUL-terminated parameters; RAII wrapper closes handle cleanly when dropped.
+    let session = std::sync::Arc::new(WinHttpHandle(unsafe {
+        WinHttpOpen(agent.as_ptr(), access_type, p_proxy, p_bypass, 0)
+    }));
+    if session.0.is_null() {
+        // SAFETY: immediate Win32 GetLastError.
+        let code = unsafe { GetLastError() };
+        return Err(MaintError::Win32 {
+            api: "WinHttpOpen",
+            code,
+            detail: url.to_owned(),
+        });
+    }
+
+    if let Ok(mut g) = session_pool().lock() {
+        g.misses = g.misses.saturating_add(1);
+        if g.map.len() >= g.max_entries {
+            if let Some(evict) = g.map.keys().next().cloned() {
+                g.map.remove(&evict);
+            }
+        }
+        g.map.insert(key, std::sync::Arc::clone(&session));
+    }
+    Ok(session)
 }
 
 #[derive(Debug, Clone)]
@@ -75,38 +187,7 @@ pub fn winhttp_request(
     timeout_ms: i32,
 ) -> Result<HttpResponse> {
     let (https, host, port, path) = split_http_url(url)?;
-    let agent = to_wide_null("PC-Maintenance-Rust/1.0");
-    let (access_type, proxy_w, bypass_w) = match proxy_host_port {
-        Some(px) => (
-            WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-            to_wide_null(px),
-            to_wide_null("<local>"),
-        ),
-        None => (WINHTTP_ACCESS_TYPE_NO_PROXY, Vec::new(), Vec::new()),
-    };
-    let p_proxy = if proxy_host_port.is_some() {
-        proxy_w.as_ptr()
-    } else {
-        std::ptr::null()
-    };
-    let p_bypass = if proxy_host_port.is_some() {
-        bypass_w.as_ptr()
-    } else {
-        std::ptr::null()
-    };
-
-    // SAFETY: UTF-16 NUL-terminated parameters; RAII wrapper closes handle cleanly.
-    let session =
-        WinHttpHandle(unsafe { WinHttpOpen(agent.as_ptr(), access_type, p_proxy, p_bypass, 0) });
-    if session.0.is_null() {
-        // SAFETY: immediate Win32 GetLastError.
-        let code = unsafe { GetLastError() };
-        return Err(MaintError::Win32 {
-            api: "WinHttpOpen",
-            code,
-            detail: url.to_owned(),
-        });
-    }
+    let session = acquire_pooled_winhttp_session(url, proxy_host_port)?;
 
     let host_w = to_wide_null(&host);
     // SAFETY: `session.0` valid; `host_w` NUL-terminated.
@@ -290,5 +371,18 @@ pub fn broadcast_setting_change(area: &str) {
             500,
             &mut res,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winhttp_session_pool_caps_and_invalidates_cleanly() {
+        set_winhttp_session_pool_max_entries(4);
+        invalidate_winhttp_sessions();
+        let (_, _, active) = winhttp_session_pool_stats();
+        assert_eq!(active, 0);
     }
 }

@@ -35,6 +35,7 @@ pub const DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT: f64 = 20.0;
 pub const DEFAULT_SQLITE_VACUUM_MIN_WAL_MB: u64 = 4;
 pub const DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB: u64 = 500;
 pub const DEFAULT_A6_MIN_REPORT_MB: u64 = 20;
+pub const DEFAULT_RULE_MIN_MB: u64 = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -81,6 +82,27 @@ pub struct ThresholdsCfg {
     pub a11_unity_trigger_gb: f64,
     pub a6_min_report_mb: u64,
     pub triage_cleanable_trigger_mb: u64,
+    pub rule_default_min_mb: u64,
+}
+
+impl ThresholdsCfg {
+    #[must_use]
+    pub fn resolved_triage_cleanable_trigger_mb(&self) -> u64 {
+        or_pos_u64(
+            self.triage_cleanable_trigger_mb,
+            DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_a6_min_report_mb(&self) -> u64 {
+        or_pos_u64(self.a6_min_report_mb, DEFAULT_A6_MIN_REPORT_MB)
+    }
+
+    #[must_use]
+    pub fn resolved_rule_default_min_mb(&self) -> u64 {
+        or_pos_u64(self.rule_default_min_mb, DEFAULT_RULE_MIN_MB)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -583,6 +605,24 @@ impl Default for DohDefaultsCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct LocaleTriplet {
+    pub locale_name: String,
+    pub s_language: String,
+    pub locale_hex: String,
+}
+
+impl Default for LocaleTriplet {
+    fn default() -> Self {
+        Self {
+            locale_name: "en-US".to_owned(),
+            s_language: "ENU".to_owned(),
+            locale_hex: "00000409".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NetworkProfileCfg {
     pub enabled: bool,
     pub doh_guard_standalone: bool,
@@ -602,6 +642,12 @@ pub struct NetworkProfileCfg {
     pub wsl_proxy_script: String,
     pub fallback_iana_tz: Option<String>,
     pub geoip_endpoints: Vec<String>,
+    pub geoip_timeout_ms: i32,
+    pub probe_timeout_ms: u64,
+    pub user_log_rotate_bytes: u64,
+    pub user_log_keep_files: usize,
+    pub locale_up: LocaleTriplet,
+    pub locale_down: LocaleTriplet,
     pub doh_defaults: DohDefaultsCfg,
 }
 
@@ -629,6 +675,16 @@ impl Default for NetworkProfileCfg {
                 "http://ip-api.com/json/?fields=status,country,city,timezone,query".to_owned(),
                 "https://ipinfo.io/json".to_owned(),
             ],
+            geoip_timeout_ms: 3500,
+            probe_timeout_ms: 900,
+            user_log_rotate_bytes: 512 * 1024,
+            user_log_keep_files: 5,
+            locale_up: LocaleTriplet::default(),
+            locale_down: LocaleTriplet {
+                locale_name: "zh-CN".to_owned(),
+                s_language: "CHS".to_owned(),
+                locale_hex: "00000804".to_owned(),
+            },
             doh_defaults: DohDefaultsCfg::default(),
         }
     }
@@ -682,6 +738,30 @@ impl NetworkProfileCfg {
     pub fn resolved_wsl_proxy_script(&self) -> &str {
         non_empty_trimmed(&self.wsl_proxy_script, "/etc/profile.d/wsl_proxy.sh")
     }
+
+    #[must_use]
+    pub fn resolved_geoip_timeout_ms(&self) -> i32 {
+        if self.geoip_timeout_ms > 0 {
+            self.geoip_timeout_ms
+        } else {
+            3500
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_probe_timeout_ms(&self) -> u64 {
+        or_pos_u64(self.probe_timeout_ms, 900)
+    }
+
+    #[must_use]
+    pub fn resolved_user_log_rotate_bytes(&self) -> u64 {
+        or_pos_u64(self.user_log_rotate_bytes, 512 * 1024)
+    }
+
+    #[must_use]
+    pub fn resolved_user_log_keep_files(&self) -> usize {
+        or_pos_usize(self.user_log_keep_files, 5)
+    }
 }
 
 #[inline]
@@ -711,6 +791,15 @@ pub struct DaemonScheduleCfg {
     pub backoff_sec: Vec<u64>,
     pub circuit_break_after: u32,
     pub stable_polls_after_start: u32,
+    pub port_down_grace_polls: u32,
+    pub clash_exit_grace_ms: u32,
+    pub upstream_down_thresh_proc: u32,
+    pub upstream_down_thresh_no_proc: u32,
+    pub power_resume_wall_jump_sec: i64,
+    pub bridge_bind_probe_attempts: u32,
+    pub bridge_bind_probe_ms: u64,
+    pub engine_error_chunk_bytes: usize,
+    pub doh_guard_wait_ms: u32,
     pub user_daemon_task_name: String,
 }
 
@@ -731,6 +820,15 @@ impl Default for DaemonScheduleCfg {
             backoff_sec: vec![3, 6, 12, 24, 48, 60],
             circuit_break_after: 5,
             stable_polls_after_start: 4,
+            port_down_grace_polls: 3,
+            clash_exit_grace_ms: 5000,
+            upstream_down_thresh_proc: 6,
+            upstream_down_thresh_no_proc: 2,
+            power_resume_wall_jump_sec: 90,
+            bridge_bind_probe_attempts: 40,
+            bridge_bind_probe_ms: 500,
+            engine_error_chunk_bytes: 4096,
+            doh_guard_wait_ms: 600_000,
             user_daemon_task_name: r"\PC-Maintenance-RuntimeGovernor".to_owned(),
         }
     }
@@ -774,6 +872,63 @@ impl DaemonScheduleCfg {
     #[must_use]
     pub fn resolved_state_snapshot_interval_sec(&self) -> u64 {
         or_pos_u64(self.state_snapshot_interval_sec, 300)
+    }
+
+    #[must_use]
+    pub fn resolved_port_down_grace_polls(&self) -> u32 {
+        or_pos_u32(self.port_down_grace_polls, 3)
+    }
+
+    #[must_use]
+    pub fn resolved_clash_exit_grace_ms(&self) -> u32 {
+        or_pos_u32(self.clash_exit_grace_ms, 5000)
+    }
+
+    #[must_use]
+    pub fn resolved_upstream_down_thresh_proc(&self) -> u32 {
+        or_pos_u32(self.upstream_down_thresh_proc, 6)
+    }
+
+    #[must_use]
+    pub fn resolved_upstream_down_thresh_no_proc(&self) -> u32 {
+        or_pos_u32(self.upstream_down_thresh_no_proc, 2)
+    }
+
+    #[must_use]
+    pub fn resolved_power_resume_wall_jump_sec(&self) -> i64 {
+        if self.power_resume_wall_jump_sec > 0 {
+            self.power_resume_wall_jump_sec
+        } else {
+            90
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_bridge_bind_probe_attempts(&self) -> u32 {
+        or_pos_u32(self.bridge_bind_probe_attempts, 40)
+    }
+
+    #[must_use]
+    pub fn resolved_bridge_bind_probe_ms(&self) -> u64 {
+        or_pos_u64(self.bridge_bind_probe_ms, 500)
+    }
+
+    #[must_use]
+    pub fn resolved_engine_error_chunk_bytes(&self) -> usize {
+        or_pos_usize(self.engine_error_chunk_bytes, 4096)
+    }
+
+    #[must_use]
+    pub fn resolved_doh_guard_wait_ms(&self) -> u32 {
+        or_pos_u32(self.doh_guard_wait_ms, 600_000)
+    }
+
+    #[must_use]
+    pub fn resolved_user_daemon_task_name(&self) -> &str {
+        non_empty_trimmed(
+            &self.user_daemon_task_name,
+            r"\PC-Maintenance-RuntimeGovernor",
+        )
     }
 }
 
@@ -899,6 +1054,322 @@ impl Default for WslCleanCfg {
     }
 }
 
+/// Systematic upgrade/deploy pipeline controls, shadow-worker isolation, and rollback settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeployPipelineCfg {
+    pub uac_timeout_sec: u32,
+    pub use_shadow_uac_worker: bool,
+    pub auto_rollback_on_verify_fail: bool,
+    pub rollback_keep_generations: usize,
+    pub skip_daemon_restart_on_config_only: bool,
+    pub daemon_stop_wait_ms: u64,
+    pub daemon_stop_poll_ms: u64,
+    pub daemon_force_kill_after_ms: u64,
+    pub daemon_start_retries: u32,
+    pub daemon_start_probe_attempts: u32,
+    pub daemon_start_probe_ms: u64,
+    pub sandbox_verify_bench_iterations: usize,
+    pub cleanup_legacy_shims_default: bool,
+    pub elevated_temp_paths: Vec<String>,
+    pub elevated_update_paths: Vec<String>,
+    pub elevated_nvidia_paths: Vec<String>,
+}
+
+impl Default for DeployPipelineCfg {
+    fn default() -> Self {
+        Self {
+            uac_timeout_sec: 240,
+            use_shadow_uac_worker: true,
+            auto_rollback_on_verify_fail: true,
+            rollback_keep_generations: 1,
+            skip_daemon_restart_on_config_only: true,
+            daemon_stop_wait_ms: 5000,
+            daemon_stop_poll_ms: 150,
+            daemon_force_kill_after_ms: 2500,
+            daemon_start_retries: 3,
+            daemon_start_probe_attempts: 8,
+            daemon_start_probe_ms: 250,
+            sandbox_verify_bench_iterations: 2,
+            cleanup_legacy_shims_default: false,
+            elevated_temp_paths: Vec::new(),
+            elevated_update_paths: Vec::new(),
+            elevated_nvidia_paths: Vec::new(),
+        }
+    }
+}
+
+impl DeployPipelineCfg {
+    #[must_use]
+    pub fn resolved_uac_timeout_sec(&self) -> u32 {
+        or_pos_u32(self.uac_timeout_sec, 240)
+    }
+
+    #[must_use]
+    pub fn resolved_rollback_keep_generations(&self) -> usize {
+        self.rollback_keep_generations.max(1)
+    }
+
+    #[must_use]
+    pub fn resolved_daemon_stop_poll_ms(&self) -> u64 {
+        or_pos_u64(self.daemon_stop_poll_ms, 150)
+    }
+
+    #[must_use]
+    pub fn resolved_daemon_stop_wait_ms(&self) -> u64 {
+        or_pos_u64(self.daemon_stop_wait_ms, 5000)
+    }
+
+    #[must_use]
+    pub fn resolved_daemon_force_kill_after_ms(&self) -> u64 {
+        or_pos_u64(self.daemon_force_kill_after_ms, 2500)
+    }
+
+    #[must_use]
+    pub fn resolved_daemon_start_retries(&self) -> u32 {
+        or_pos_u32(self.daemon_start_retries, 3)
+    }
+
+    #[must_use]
+    pub fn resolved_daemon_start_probe_attempts(&self) -> u32 {
+        or_pos_u32(self.daemon_start_probe_attempts, 8)
+    }
+
+    #[must_use]
+    pub fn resolved_daemon_start_probe_ms(&self) -> u64 {
+        or_pos_u64(self.daemon_start_probe_ms, 250)
+    }
+
+    #[must_use]
+    pub fn resolved_bench_iterations(&self) -> usize {
+        or_pos_usize(self.sandbox_verify_bench_iterations, 2)
+    }
+
+    #[must_use]
+    pub fn resolved_elevated_temp_paths(&self) -> Vec<String> {
+        if self.elevated_temp_paths.is_empty() {
+            super::catalog::DEFAULT_ELEVATED_TEMP_PATHS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            self.elevated_temp_paths.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_elevated_update_paths(&self) -> Vec<String> {
+        if self.elevated_update_paths.is_empty() {
+            super::catalog::DEFAULT_ELEVATED_UPDATE_PATHS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            self.elevated_update_paths.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_elevated_nvidia_paths(&self) -> Vec<String> {
+        if self.elevated_nvidia_paths.is_empty() {
+            super::catalog::DEFAULT_ELEVATED_NVIDIA_PATHS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            self.elevated_nvidia_paths.clone()
+        }
+    }
+}
+
+/// Zero-downtime runtime configuration hot-reload settings for `maintd-user` and `maintd-sys`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotReloadCfg {
+    pub enabled: bool,
+    pub check_interval_sec: u64,
+    pub user_reload_event: String,
+    pub sys_reload_event: String,
+    pub watch_ports_json: bool,
+    pub rollback_to_lkg_on_invalid: bool,
+}
+
+impl Default for HotReloadCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval_sec: 10,
+            user_reload_event: r"Local\PCMaintUserDaemonReload".to_owned(),
+            sys_reload_event: r"Global\MaintSysReload".to_owned(),
+            watch_ports_json: true,
+            rollback_to_lkg_on_invalid: true,
+        }
+    }
+}
+
+impl HotReloadCfg {
+    #[must_use]
+    pub fn resolved_check_interval_sec(&self) -> u64 {
+        or_pos_u64(self.check_interval_sec, 10)
+    }
+
+    #[must_use]
+    pub fn resolved_user_reload_event(&self) -> &str {
+        non_empty_trimmed(&self.user_reload_event, r"Local\PCMaintUserDaemonReload")
+    }
+
+    #[must_use]
+    pub fn resolved_sys_reload_event(&self) -> &str {
+        non_empty_trimmed(&self.sys_reload_event, r"Global\MaintSysReload")
+    }
+}
+
+/// Declarative template for a windowless Windows Scheduled Task managed by `maint tasks install`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScheduledTaskTemplateSpec {
+    pub id: String,
+    pub task_path: String,
+    pub description: String,
+    pub target_binary: String,
+    pub arguments: String,
+    pub highest_run_level: bool,
+    pub trigger_kind: String,
+    pub time_hms: String,
+    pub day_of_week: String,
+    pub delay_iso: Option<String>,
+    pub include_network_profile_event: bool,
+    pub enabled: bool,
+}
+
+impl Default for ScheduledTaskTemplateSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            task_path: String::new(),
+            description: String::new(),
+            target_binary: "maintd-user.exe".to_owned(),
+            arguments: String::new(),
+            highest_run_level: false,
+            trigger_kind: "logon".to_owned(),
+            time_hms: "04:00:00".to_owned(),
+            day_of_week: "Sunday".to_owned(),
+            delay_iso: None,
+            include_network_profile_event: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TasksCatalogCfg {
+    pub specs: Vec<ScheduledTaskTemplateSpec>,
+}
+
+impl Default for TasksCatalogCfg {
+    fn default() -> Self {
+        Self {
+            specs: vec![
+                ScheduledTaskTemplateSpec {
+                    id: "runtime_governor".to_owned(),
+                    task_path: r"\PC-Maintenance-RuntimeGovernor".to_owned(),
+                    description: "Windowless Medium-IL RuntimeGovernor & TZ/Proxy Cascade daemon"
+                        .to_owned(),
+                    target_binary: "maintd-user.exe".to_owned(),
+                    arguments: String::new(),
+                    highest_run_level: false,
+                    trigger_kind: "logon".to_owned(),
+                    ..Default::default()
+                },
+                ScheduledTaskTemplateSpec {
+                    id: "boot_mem_probe".to_owned(),
+                    task_path: r"\PC-Maintenance-BootMemProbe".to_owned(),
+                    description: "Windowless cold-boot memory & startup spike probe (Logon+3m)"
+                        .to_owned(),
+                    target_binary: "maintd-user.exe".to_owned(),
+                    arguments: "--bg-exec audit --scope Quick --no-wsl --quiet".to_owned(),
+                    highest_run_level: false,
+                    trigger_kind: "logon".to_owned(),
+                    delay_iso: Some("PT3M".to_owned()),
+                    ..Default::default()
+                },
+                ScheduledTaskTemplateSpec {
+                    id: "rust_worker_gc".to_owned(),
+                    task_path: r"\PC-Maintenance-RustWorkerGC".to_owned(),
+                    description: "Windowless daily low-risk LZX/orphan AutoGC worker".to_owned(),
+                    target_binary: "maintd-user.exe".to_owned(),
+                    arguments: "--bg-exec autogc --auto-compact-cold --skip-context-audit"
+                        .to_owned(),
+                    highest_run_level: false,
+                    trigger_kind: "daily".to_owned(),
+                    time_hms: "04:00:00".to_owned(),
+                    ..Default::default()
+                },
+                ScheduledTaskTemplateSpec {
+                    id: "junk_scan".to_owned(),
+                    task_path: r"\PC-Maintenance-JunkScan".to_owned(),
+                    description: "Windowless weekly full host health audit".to_owned(),
+                    target_binary: "maintd-user.exe".to_owned(),
+                    arguments: "--bg-exec audit --scope Full --quiet".to_owned(),
+                    highest_run_level: false,
+                    trigger_kind: "weekly".to_owned(),
+                    time_hms: "06:00:00".to_owned(),
+                    day_of_week: "Sunday".to_owned(),
+                    ..Default::default()
+                },
+                ScheduledTaskTemplateSpec {
+                    id: "dns_doh_guard".to_owned(),
+                    task_path: r"\DNS-DoH-Guard".to_owned(),
+                    description: "Windowless High-IL DoH wakeup on logon and network change"
+                        .to_owned(),
+                    target_binary: "maintd-sys.exe".to_owned(),
+                    arguments: "--bg-doh-nudge".to_owned(),
+                    highest_run_level: true,
+                    trigger_kind: "logon".to_owned(),
+                    include_network_profile_event: true,
+                    ..Default::default()
+                },
+                ScheduledTaskTemplateSpec {
+                    id: "proxy_supervisor".to_owned(),
+                    task_path: r"\ProxyBridge-Supervisor".to_owned(),
+                    description: "Windowless High-IL ProxyBridge/WinDivert & DoH supervisor daemon"
+                        .to_owned(),
+                    target_binary: "maintd-sys.exe".to_owned(),
+                    arguments: String::new(),
+                    highest_run_level: true,
+                    trigger_kind: "logon".to_owned(),
+                    delay_iso: Some("PT20S".to_owned()),
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+}
+
+/// Configurable bounds for shared regex, I/O buffer, HTTP session, and parallel hash verification pools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimePoolsCfg {
+    pub regex_pool_max_entries: usize,
+    pub io_buffer_size_bytes: usize,
+    pub io_buffer_pool_max_slots: usize,
+    pub http_session_pool_max_entries: usize,
+    pub deploy_hash_threads: usize,
+}
+
+impl Default for RuntimePoolsCfg {
+    fn default() -> Self {
+        Self {
+            regex_pool_max_entries: 128,
+            io_buffer_size_bytes: 65_536,
+            io_buffer_pool_max_slots: 16,
+            http_session_pool_max_entries: 8,
+            deploy_hash_threads: 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Policy {
@@ -931,6 +1402,10 @@ pub struct Policy {
     pub system_tuning: SystemTuningCfg,
     pub network_profile: NetworkProfileCfg,
     pub daemon_schedule: DaemonScheduleCfg,
+    pub deploy_pipeline: DeployPipelineCfg,
+    pub hot_reload: HotReloadCfg,
+    pub tasks_catalog: TasksCatalogCfg,
+    pub runtime_pools: RuntimePoolsCfg,
     pub memory_bridge: MemoryBridgeCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub registered_zones: Vec<RecognitionZoneSpec>,

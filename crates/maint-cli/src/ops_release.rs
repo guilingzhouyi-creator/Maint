@@ -500,7 +500,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     });
 
     let release_bin_dir = resolve_target_release_dir(&repo_root)?;
-    let bins = ["maint.exe", "maintd-user.exe", "maintd-sys.exe"];
+    let bins = maint_core::config::catalog::CORE_BINARIES;
     for b in bins {
         let bp = release_bin_dir.join(b);
         if !bp.is_file() {
@@ -607,7 +607,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let mut manifest_files: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut current_files_stats: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut sha_lines: Vec<String> = Vec::new();
-    for b in bins {
+    for &b in bins {
         let src_b = release_bin_dir.join(b);
         let dst_b = bundle_bin.join(b);
         fs::copy(&src_b, &dst_b)?;
@@ -707,7 +707,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         "{mf_sha}  {bundle_name}/bin/maint-build-manifest.json"
     ));
 
-    for root_doc in ["README.md", "README.zh-CN.md", "CHANGELOG.md"] {
+    for root_doc in maint_core::config::catalog::RELEASE_ROOT_DOCS {
         let src = repo_root.join(root_doc);
         if src.is_file() {
             fs::copy(&src, bundle_dir.join(root_doc))?;
@@ -762,6 +762,9 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             install_tasks: false,
             include_elevated_tasks: false,
             run_bench: false,
+            rollback: false,
+            force_restart_daemons: false,
+            no_auto_rollback: false,
             dry_run: false,
         })?)
     } else {

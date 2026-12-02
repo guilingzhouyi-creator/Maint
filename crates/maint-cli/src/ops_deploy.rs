@@ -2,12 +2,13 @@ use crate::ops_bench::{run_bench_gate, BenchGateOpts};
 use crate::ops_changelog::{find_dossier_sources, resolve_changelog_repo_root};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts, VerifyProdReport};
 use crate::uac_worker::{
-    execute_uac_plan_inner, launch_uac_batch, GitCommitSpec, SyncPair, UacDoneReport, UacPlan,
+    execute_uac_plan_inner, launch_uac_batch_with_worker, GitCommitSpec, SyncPair, UacDoneReport,
+    UacPlan,
 };
 use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
-use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
+use maint_core::config::{catalog, expand_env_vars, normalize_win_path, Policy};
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
@@ -38,6 +39,9 @@ pub(crate) struct DeployOpts {
     pub install_tasks: bool,
     pub include_elevated_tasks: bool,
     pub run_bench: bool,
+    pub rollback: bool,
+    pub force_restart_daemons: bool,
+    pub no_auto_rollback: bool,
     pub dry_run: bool,
 }
 
@@ -50,6 +54,10 @@ pub(crate) struct DeployReport {
     pub target_home: String,
     #[serde(rename = "sourceBinDir")]
     pub source_bin_dir: String,
+    #[serde(rename = "hotReloaded")]
+    pub hot_reloaded: bool,
+    #[serde(rename = "rolledBack")]
+    pub rolled_back: bool,
     pub plan: UacPlan,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uac: Option<UacDoneReport>,
@@ -172,8 +180,295 @@ fn check_no_pdbs_in(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn detect_resident_daemons(target_home: &Path) -> bool {
+    let target_bin_dir = target_home.join(catalog::REL_BIN_DIR);
+    let target_bin_norm = normalize_win_path(&target_bin_dir).to_ascii_lowercase();
+    let target_bin_prefix = format!("{target_bin_norm}\\");
+    let target_procs = snapshot_processes(true);
+    target_procs.iter().any(|p| {
+        if !matches!(
+            p.name_lower.trim_end_matches(".exe"),
+            "maintd-sys" | "maintd-user"
+        ) {
+            return false;
+        }
+        if p.exe_path.trim().is_empty() {
+            return target_bin_dir.join(&p.name).is_file();
+        }
+        let exe_norm = normalize_win_path(Path::new(&p.exe_path)).to_ascii_lowercase();
+        exe_norm.starts_with(&target_bin_prefix)
+    })
+}
+
+fn binaries_differ_from_target(stage_shas: &BTreeMap<String, String>, target_home: &Path) -> bool {
+    let bin_dir = target_home.join(catalog::REL_BIN_DIR);
+    for b in catalog::CORE_BINARIES {
+        let tb = bin_dir.join(b);
+        if !tb.is_file() {
+            return true;
+        }
+        let Ok((target_sha, _)) = sha256_hex_file(&tb) else {
+            return true;
+        };
+        if stage_shas.get(*b) != Some(&target_sha) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dir_writable_probe(dir: &Path) -> bool {
+    let probe_dir = if dir.join(catalog::REL_CONFIG_DIR).is_dir() {
+        dir.join(catalog::REL_CONFIG_DIR)
+    } else if dir.is_dir() {
+        dir.to_path_buf()
+    } else {
+        return true;
+    };
+    let probe = probe_dir.join(format!(".maint_write_probe_{}.tmp", std::process::id()));
+    let ok = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+        .is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+fn run_verify_prod_out_of_process(
+    deployed_maint: &Path,
+    target_home: &Path,
+    out_dir_override: Option<&Path>,
+    expect_daemons: bool,
+    expect_network_proxy: bool,
+    allow_legacy_shims: bool,
+) -> anyhow::Result<VerifyProdReport> {
+    if deployed_maint.is_file() {
+        let mut cmd = hidden_command(deployed_maint);
+        cmd.arg("--home").arg(target_home);
+        if let Some(od) = out_dir_override {
+            cmd.arg("--out-dir").arg(od);
+        }
+        cmd.arg("verify-prod");
+        if expect_daemons {
+            cmd.arg("--expect-daemons");
+        }
+        if expect_network_proxy {
+            cmd.arg("--expect-network-proxy");
+        }
+        if allow_legacy_shims {
+            cmd.arg("--allow-legacy-shims");
+        }
+        cmd.args(["--format", "json"]);
+        if let Ok(out) = cmd.output() {
+            if let Ok(rep) = serde_json::from_slice::<VerifyProdReport>(&out.stdout) {
+                if !rep.home.trim().is_empty() {
+                    return Ok(rep);
+                }
+            }
+            let mut fallback = run_verify_prod(&VerifyProdOpts {
+                main_dir: target_home.to_path_buf(),
+                out_dir_override: out_dir_override.map(Path::to_path_buf),
+                expect_daemons,
+                expect_network_proxy,
+                allow_legacy_shims,
+            })?;
+            if fallback.ok && !out.status.success() {
+                fallback.ok = false;
+                fallback.errors.push(format!(
+                    "deployed verify-prod exited {:?} without valid JSON report",
+                    out.status.code()
+                ));
+            }
+            return Ok(fallback);
+        }
+    }
+    run_verify_prod(&VerifyProdOpts {
+        main_dir: target_home.to_path_buf(),
+        out_dir_override: out_dir_override.map(Path::to_path_buf),
+        expect_daemons,
+        expect_network_proxy,
+        allow_legacy_shims,
+    })
+}
+
+fn collect_backup_sync_pairs(
+    backup_root: &Path,
+    cur_dir: &Path,
+    target_home: &Path,
+    out: &mut Vec<SyncPair>,
+) -> anyhow::Result<()> {
+    for ent in fs::read_dir(cur_dir)? {
+        let ent = ent?;
+        let p = ent.path();
+        if ent.file_type()?.is_dir() {
+            collect_backup_sync_pairs(backup_root, &p, target_home, out)?;
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(backup_root) {
+                out.push(SyncPair {
+                    src: p.display().to_string(),
+                    dst: target_home.join(rel).display().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_deploy_audit(target_home: &Path, out_dir_override: Option<&Path>, row: &Value) {
+    let eff_out_dir = resolve_out_dir_from_home(target_home, out_dir_override);
+    let audit_path = eff_out_dir.join(catalog::REL_DEPLOY_AUDIT_LOG);
+    if let Some(par) = audit_path.parent() {
+        let _ = fs::create_dir_all(par);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&audit_path)
+    {
+        let _ = writeln!(f, "{row}");
+    }
+}
+
+/// Restore the last-good deployment snapshot from `<target_home>\.deploy-backup\last-good`.
+pub(crate) fn run_deploy_rollback(
+    target_home: &Path,
+    out_dir_override: Option<&Path>,
+    dry_run: bool,
+) -> anyhow::Result<DeployReport> {
+    let last_good_dir = target_home.join(catalog::REL_LAST_GOOD_BACKUP);
+    let backup_maint = last_good_dir.join(catalog::REL_BIN_DIR).join("maint.exe");
+    if !backup_maint.is_file() {
+        anyhow::bail!(
+            "no rollback snapshot found under {}",
+            last_good_dir.display()
+        );
+    }
+    let mut sync_pairs = Vec::new();
+    collect_backup_sync_pairs(&last_good_dir, &last_good_dir, target_home, &mut sync_pairs)?;
+    if sync_pairs.is_empty() {
+        anyhow::bail!(
+            "rollback snapshot under {} is empty",
+            last_good_dir.display()
+        );
+    }
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+    let op_id = format!("rollback-{stamp}");
+    let pol_cfg = Policy::load_from_main_dir(target_home).unwrap_or_default();
+    let has_resident_daemons = detect_resident_daemons(target_home);
+    let plan = UacPlan {
+        schema: 2,
+        op_id: op_id.clone(),
+        main_dir: target_home.display().to_string(),
+        out_dir_override: out_dir_override.map(|p| p.display().to_string()),
+        restart_daemons: has_resident_daemons,
+        notify_hot_reload: false,
+        backup_dir: None,
+        sync_pairs,
+        ..Default::default()
+    };
+
+    if dry_run {
+        return Ok(DeployReport {
+            ok: true,
+            dry_run: true,
+            target_home: target_home.display().to_string(),
+            source_bin_dir: last_good_dir
+                .join(catalog::REL_BIN_DIR)
+                .display()
+                .to_string(),
+            hot_reloaded: false,
+            rolled_back: true,
+            plan,
+            uac: None,
+            verify: None,
+        });
+    }
+
+    let plan_path = std::env::temp_dir().join(format!("maint_uac_rollback_{stamp}.json"));
+    write_atomic_utf8(
+        &plan_path,
+        &format!("{}\n", serde_json::to_string_pretty(&plan)?),
+    )?;
+    let needs_uac = plan.restart_daemons || !is_dir_writable_probe(target_home);
+    let timeout_sec = pol_cfg.deploy_pipeline.resolved_uac_timeout_sec();
+    let shadow_hint = pol_cfg
+        .deploy_pipeline
+        .use_shadow_uac_worker
+        .then_some(backup_maint.as_path());
+    let uac_res = if needs_uac {
+        launch_uac_batch_with_worker(&plan_path, timeout_sec, shadow_hint)
+    } else {
+        execute_uac_plan_inner(&plan_path)
+    };
+    let _ = fs::remove_file(&plan_path);
+    let _ = fs::remove_file(plan_path.with_extension("done"));
+    let uac = uac_res?;
+    if !uac.ok {
+        anyhow::bail!("rollback uac-batch failed: {}", uac.errors.join("; "));
+    }
+
+    let deployed_maint = target_home.join(catalog::REL_BIN_DIR).join("maint.exe");
+    let pol_after = Policy::load_from_main_dir(target_home).unwrap_or_default();
+    let verify = run_verify_prod_out_of_process(
+        &deployed_maint,
+        target_home,
+        out_dir_override,
+        has_resident_daemons,
+        has_resident_daemons && pol_after.network_profile.enabled,
+        !pol_after.deploy_pipeline.cleanup_legacy_shims_default,
+    )?;
+
+    let restored_ver = read_json_no_bom::<Value>(&target_home.join(catalog::REL_BUILD_MANIFEST))
+        .ok()
+        .and_then(|v| {
+            v.get("version")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+    record_deploy_audit(
+        target_home,
+        out_dir_override,
+        &json!({
+            "schema": 1,
+            "ts": maint_core::now_iso_utc(),
+            "opId": op_id,
+            "action": "rollback",
+            "restoredVersion": restored_ver,
+            "targetHome": target_home.display().to_string(),
+            "verifyOk": verify.ok,
+            "verifyAsserts": verify.asserts,
+            "verifyErrors": verify.errors,
+        }),
+    );
+
+    Ok(DeployReport {
+        ok: verify.ok,
+        dry_run: false,
+        target_home: target_home.display().to_string(),
+        source_bin_dir: last_good_dir
+            .join(catalog::REL_BIN_DIR)
+            .display()
+            .to_string(),
+        hot_reloaded: false,
+        rolled_back: true,
+        plan,
+        uac: Some(uac),
+        verify: Some(verify),
+    })
+}
+
 /// Native single-bundle zero-test, zero-debug deployer replacing `deploy-prod.ps1`.
 pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
+    if opts.rollback {
+        return run_deploy_rollback(
+            &opts.target_home,
+            opts.out_dir_override.as_deref(),
+            opts.dry_run,
+        );
+    }
+
     let cur_exe = std::env::current_exe()?;
     let source_bin_dir = opts
         .source_bin_dir
@@ -187,31 +482,92 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         );
     }
 
-    let bins = ["maint.exe", "maintd-user.exe", "maintd-sys.exe"];
+    let pol_cfg = Policy::load_from_main_dir(&opts.target_home).unwrap_or_default();
+    let cleanup_legacy =
+        opts.cleanup_legacy_shims || pol_cfg.deploy_pipeline.cleanup_legacy_shims_default;
+
+    let bins = catalog::CORE_BINARIES;
     check_no_pdbs_in(&source_bin_dir)?;
-    for b in bins {
-        let bp = source_bin_dir.join(b);
-        if !bp.is_file() {
-            anyhow::bail!("missing release binary: {}", bp.display());
-        }
-        let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
-    }
 
     let src_maint = source_bin_dir.join("maint.exe");
-    let maint_ver = probe_binary_version(&src_maint)?;
-    for b in &bins[1..] {
-        let bp = source_bin_dir.join(b);
-        let ver = probe_binary_version(&bp)?;
-        if ver != maint_ver {
-            anyhow::bail!(
-                "version mismatch across staged release binaries: maint.exe is {maint_ver}, {b} is {ver}"
-            );
-        }
-    }
     let help_out = hidden_command(&src_maint).arg("--help").output()?;
     let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
     if help_txt.contains("self-test") || help_txt.contains("selftest") {
         anyhow::bail!("refusing release maint.exe exposing self-test route");
+    }
+
+    let stage_td = TempSandboxDir::create(catalog::TEMP_STAGE_PREFIX)?;
+    let stage_dir = stage_td.path();
+    let stage_bin = stage_dir.join(catalog::REL_BIN_DIR);
+    let stage_cfg = stage_dir.join(catalog::REL_CONFIG_DIR);
+    let stage_doc = stage_dir.join(catalog::REL_DOCS_DIR);
+    let stage_lib = stage_dir.join(catalog::REL_LIB_DIR);
+    let stage_releases = stage_dir.join(catalog::REL_RELEASES_DIR);
+    fs::create_dir_all(&stage_bin)?;
+    fs::create_dir_all(&stage_cfg)?;
+    fs::create_dir_all(&stage_doc)?;
+    fs::create_dir_all(&stage_releases)?;
+
+    struct StagedBinaryArtifact<'a> {
+        name: &'a str,
+        ver: SemVer3,
+        sha256: String,
+        bytes: u64,
+        stage_path: PathBuf,
+    }
+
+    // Parallel PE32+ verification, version probing, staging copy, and SHA-256 computation.
+    let bin_results: Vec<anyhow::Result<StagedBinaryArtifact<'_>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = bins
+            .iter()
+            .map(|&b| {
+                let sdir = &source_bin_dir;
+                let sbin = &stage_bin;
+                scope.spawn(move || -> anyhow::Result<StagedBinaryArtifact<'_>> {
+                    let bp = sdir.join(b);
+                    if !bp.is_file() {
+                        anyhow::bail!("missing release binary: {}", bp.display());
+                    }
+                    let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
+                    let ver = probe_binary_version(&bp)?;
+                    let dst_stage = sbin.join(b);
+                    fs::copy(&bp, &dst_stage)?;
+                    let (sha256, bytes) = sha256_hex_file(&dst_stage)?;
+                    Ok(StagedBinaryArtifact {
+                        name: b,
+                        ver,
+                        sha256,
+                        bytes,
+                        stage_path: dst_stage,
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("binary staging worker panicked"))?
+            })
+            .collect()
+    });
+
+    let mut staged_bins = Vec::with_capacity(bins.len());
+    for res in bin_results {
+        staged_bins.push(res?);
+    }
+    let maint_ver = staged_bins
+        .first()
+        .map(|x| x.ver)
+        .ok_or_else(|| anyhow::anyhow!("no staged binaries resolved"))?;
+    for art in &staged_bins {
+        if art.ver != maint_ver {
+            anyhow::bail!(
+                "version mismatch across staged release binaries: maint.exe is {maint_ver}, {} is {}",
+                art.name,
+                art.ver
+            );
+        }
     }
 
     if opts.run_bench {
@@ -224,7 +580,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             include_live_host_readonly: false,
             skip_micro: true,
             strict_baseline: false,
-            iterations: 2,
+            iterations: pol_cfg
+                .deploy_pipeline
+                .sandbox_verify_bench_iterations
+                .max(1),
             out_json: None,
             out_md: None,
         })?;
@@ -236,22 +595,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    let stage_td = TempSandboxDir::create("maint_prod_stage")?;
-    let stage_dir = stage_td.path();
-    let stage_bin = stage_dir.join("bin");
-    let stage_cfg = stage_dir.join("config");
-    let stage_doc = stage_dir.join("docs");
-    let stage_lib = stage_dir.join("lib");
-    let stage_releases = stage_dir.join("releases");
-    fs::create_dir_all(&stage_bin)?;
-    fs::create_dir_all(&stage_cfg)?;
-    fs::create_dir_all(&stage_doc)?;
-    fs::create_dir_all(&stage_releases)?;
-
     let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
     let op_id = format!("deploy-{stamp}");
     let prev_deployed_version =
-        read_json_no_bom::<Value>(&opts.target_home.join(r"bin\maint-build-manifest.json"))
+        read_json_no_bom::<Value>(&opts.target_home.join(catalog::REL_BUILD_MANIFEST))
             .ok()
             .and_then(|v| {
                 v.get("version")
@@ -262,19 +609,20 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let mut manifest_files: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut artifact_sha256s: BTreeMap<String, String> = BTreeMap::new();
     let mut sync_pairs: Vec<SyncPair> = Vec::new();
-    for b in bins {
-        let src_b = source_bin_dir.join(b);
-        let dst_stage = stage_bin.join(b);
-        fs::copy(&src_b, &dst_stage)?;
-        let (sha, sz) = sha256_hex_file(&dst_stage)?;
-        artifact_sha256s.insert(b.to_owned(), sha.clone());
+    for art in staged_bins {
+        artifact_sha256s.insert(art.name.to_owned(), art.sha256.clone());
         manifest_files.insert(
-            b.to_owned(),
-            serde_json::json!({ "sha256": sha, "bytes": sz }),
+            art.name.to_owned(),
+            serde_json::json!({ "sha256": art.sha256, "bytes": art.bytes }),
         );
         sync_pairs.push(SyncPair {
-            src: dst_stage.display().to_string(),
-            dst: opts.target_home.join("bin").join(b).display().to_string(),
+            src: art.stage_path.display().to_string(),
+            dst: opts
+                .target_home
+                .join(catalog::REL_BIN_DIR)
+                .join(art.name)
+                .display()
+                .to_string(),
         });
     }
 
@@ -289,7 +637,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         src: manifest_stage.display().to_string(),
         dst: opts
             .target_home
-            .join(r"bin\maint-build-manifest.json")
+            .join(catalog::REL_BUILD_MANIFEST)
             .display()
             .to_string(),
     });
@@ -424,22 +772,17 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    if !opts.target_home.join(r"config\policy.json").is_file() {
+    if !opts.target_home.join(catalog::REL_POLICY_JSON).is_file() {
         let mut cap = probe_capabilities(Some(stage_dir), opts.out_dir_override.as_deref());
         cap.maint_home = opts.target_home.display().to_string();
         cap.out_dir = r"%LOCALAPPDATA%\PC-Maintenance".to_owned();
         let _ = init_maint_home(stage_dir, &cap, true)?;
-        for cfg_name in [
-            "policy.json",
-            "logging-policy.json",
-            "governance-matrix.json",
-            "elevation-registry.json",
-        ] {
+        for cfg_name in catalog::CORE_CONFIG_FILES {
             sync_pairs.push(SyncPair {
                 src: stage_cfg.join(cfg_name).display().to_string(),
                 dst: opts
                     .target_home
-                    .join("config")
+                    .join(catalog::REL_CONFIG_DIR)
                     .join(cfg_name)
                     .display()
                     .to_string(),
@@ -454,7 +797,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                 src: stage_cfg.join("policy.local.json").display().to_string(),
                 dst: opts
                     .target_home
-                    .join(r"config\policy.local.json")
+                    .join(catalog::REL_POLICY_LOCAL_JSON)
                     .display()
                     .to_string(),
             });
@@ -463,21 +806,13 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
 
     if let Some(ref ov_dir) = opts.site_overlay_dir {
         if ov_dir.is_dir() {
-            for ov_name in [
-                "policy.local.json",
-                "logging-policy.local.json",
-                "README.md",
-                "AGENTS.md",
-                "elevation-registry.json",
-                "policy.json",
-                "logging-policy.json",
-            ] {
+            for ov_name in catalog::SITE_OVERLAY_FILES {
                 let src_p = ov_dir.join(ov_name);
                 if src_p.is_file() {
                     let dst_rel = if ov_name.ends_with(".json") {
-                        format!("config\\{ov_name}")
+                        format!("{}\\{ov_name}", catalog::REL_CONFIG_DIR)
                     } else {
-                        ov_name.to_owned()
+                        (*ov_name).to_owned()
                     };
                     sync_pairs.push(SyncPair {
                         src: src_p.display().to_string(),
@@ -493,41 +828,35 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         remove_dirs.push("tests".to_owned());
     }
     let mut remove_files = Vec::new();
-    if let Ok(rd) = fs::read_dir(opts.target_home.join("bin")) {
+    if let Ok(rd) = fs::read_dir(opts.target_home.join(catalog::REL_BIN_DIR)) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
             let low = name.to_ascii_lowercase();
             if low.ends_with(".old-sync") || low.ends_with(".tmp-sync") {
-                remove_files.push(format!("bin\\{name}"));
+                remove_files.push(format!("{}\\{name}", catalog::REL_BIN_DIR));
             }
         }
     }
-    if opts.cleanup_legacy_shims {
-        if opts.target_home.join("Invoke-Audit.ps1").is_file() {
-            remove_files.push("Invoke-Audit.ps1".to_owned());
+    if cleanup_legacy {
+        for shim in catalog::LEGACY_HOME_SHIMS {
+            if opts.target_home.join(shim).is_file() {
+                remove_files.push((*shim).to_owned());
+            }
         }
-        if opts.target_home.join("actions").is_dir() {
-            remove_dirs.push("actions".to_owned());
+        for dir in catalog::LEGACY_HOME_DIRS {
+            if opts.target_home.join(dir).is_dir() {
+                remove_dirs.push((*dir).to_owned());
+            }
         }
     }
 
-    let target_bin_dir = opts.target_home.join("bin");
-    let target_bin_norm = normalize_win_path(&target_bin_dir).to_ascii_lowercase();
-    let target_bin_prefix = format!("{target_bin_norm}\\");
-    let target_procs = snapshot_processes(true);
-    let has_resident_daemons = target_procs.iter().any(|p| {
-        if !matches!(
-            p.name_lower.trim_end_matches(".exe"),
-            "maintd-sys" | "maintd-user"
-        ) {
-            return false;
-        }
-        if p.exe_path.trim().is_empty() {
-            return target_bin_dir.join(&p.name).is_file();
-        }
-        let exe_norm = normalize_win_path(Path::new(&p.exe_path)).to_ascii_lowercase();
-        exe_norm.starts_with(&target_bin_prefix)
-    });
+    let has_resident_daemons = detect_resident_daemons(&opts.target_home);
+    let binaries_changed = binaries_differ_from_target(&artifact_sha256s, &opts.target_home);
+    let need_restart = has_resident_daemons
+        && (binaries_changed
+            || opts.force_restart_daemons
+            || !pol_cfg.deploy_pipeline.skip_daemon_restart_on_config_only);
+    let notify_hot_reload = has_resident_daemons && !need_restart;
     let mut git_commits = Vec::new();
     if opts.target_home.join(".git").exists() {
         if let Some(ref msg) = opts.git_commit_msg {
@@ -556,7 +885,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         git_tag: format!("v{maint_ver}"),
         toolchain: detect_target_toolchain().to_owned(),
         target_home: opts.target_home.display().to_string(),
-        restart_daemons: has_resident_daemons,
+        restart_daemons: need_restart,
         artifact_sha256s,
         dossier_file: dossier_rel_name,
     };
@@ -587,6 +916,19 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .to_string(),
     });
 
+    let backup_dir_opt = if opts.target_home.join(catalog::REL_BIN_DIR).is_dir()
+        && pol_cfg.deploy_pipeline.resolved_rollback_keep_generations() > 0
+    {
+        Some(
+            opts.target_home
+                .join(catalog::REL_LAST_GOOD_BACKUP)
+                .display()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
     let plan = UacPlan {
         schema: 2,
         op_id: op_id.clone(),
@@ -596,7 +938,9 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .as_ref()
             .map(|p| p.display().to_string()),
         optimize_dev_drive_defender: opts.optimize_dev_drive_defender,
-        restart_daemons: has_resident_daemons,
+        restart_daemons: need_restart,
+        notify_hot_reload,
+        backup_dir: backup_dir_opt,
         install_tasks: opts.install_tasks,
         install_elevated_tasks: opts.include_elevated_tasks,
         sync_pairs,
@@ -612,6 +956,8 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             dry_run: true,
             target_home: opts.target_home.display().to_string(),
             source_bin_dir: source_bin_dir.display().to_string(),
+            hot_reloaded: notify_hot_reload,
+            rolled_back: false,
             plan,
             uac: None,
             verify: None,
@@ -627,9 +973,15 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let needs_uac = plan.restart_daemons
         || plan.optimize_dev_drive_defender
         || !plan.git_commits.is_empty()
-        || (plan.install_tasks && plan.install_elevated_tasks);
+        || (plan.install_tasks && plan.install_elevated_tasks)
+        || (has_resident_daemons && !is_dir_writable_probe(&opts.target_home));
+    let timeout_sec = pol_cfg.deploy_pipeline.resolved_uac_timeout_sec();
+    let shadow_hint = pol_cfg
+        .deploy_pipeline
+        .use_shadow_uac_worker
+        .then_some(src_maint.as_path());
     let uac_res = if needs_uac {
-        launch_uac_batch(&plan_path, 240)
+        launch_uac_batch_with_worker(&plan_path, timeout_sec, shadow_hint)
     } else {
         execute_uac_plan_inner(&plan_path)
     };
@@ -640,18 +992,23 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         anyhow::bail!("deploy uac-batch failed: {}", uac.errors.join("; "));
     }
 
-    if opts.cleanup_legacy_shims {
+    if cleanup_legacy {
         let shim_dir = opts
             .out_dir_override
             .clone()
             .unwrap_or_else(|| PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\PC-Maintenance")));
-        let local_shim = shim_dir.join("Invoke-AutoGc.ps1");
-        if local_shim.is_file() {
-            let _ = fs::remove_file(&local_shim);
+        for shim in catalog::LEGACY_OUT_SHIMS {
+            let local_shim = shim_dir.join(shim);
+            if local_shim.is_file() {
+                let _ = fs::remove_file(&local_shim);
+            }
         }
     }
 
-    let deployed_maint = opts.target_home.join(r"bin\maint.exe");
+    let deployed_maint = opts
+        .target_home
+        .join(catalog::REL_BIN_DIR)
+        .join("maint.exe");
     let _ = hidden_command(&deployed_maint)
         .args(["--home"])
         .arg(&opts.target_home)
@@ -659,43 +1016,56 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .output();
 
     let pol_after = Policy::load_from_main_dir(&opts.target_home).unwrap_or_default();
-    let verify = run_verify_prod(&VerifyProdOpts {
-        main_dir: opts.target_home.clone(),
-        out_dir_override: opts.out_dir_override.clone(),
-        expect_daemons: has_resident_daemons,
-        expect_network_proxy: has_resident_daemons && pol_after.network_profile.enabled,
-        allow_legacy_shims: !opts.cleanup_legacy_shims,
-    })?;
+    let verify = run_verify_prod_out_of_process(
+        &deployed_maint,
+        &opts.target_home,
+        opts.out_dir_override.as_deref(),
+        has_resident_daemons,
+        has_resident_daemons && pol_after.network_profile.enabled,
+        !cleanup_legacy,
+    )?;
 
-    let eff_out_dir =
-        resolve_out_dir_from_home(&opts.target_home, opts.out_dir_override.as_deref());
-    let audit_log_dir = eff_out_dir.join("logs");
-    if fs::create_dir_all(&audit_log_dir).is_ok() {
-        let audit_row = json!({
+    let mut rolled_back = false;
+    if !verify.ok
+        && !opts.no_auto_rollback
+        && pol_after.deploy_pipeline.auto_rollback_on_verify_fail
+        && opts
+            .target_home
+            .join(catalog::REL_LAST_GOOD_BACKUP)
+            .join(catalog::REL_BIN_DIR)
+            .join("maint.exe")
+            .is_file()
+        && run_deploy_rollback(&opts.target_home, opts.out_dir_override.as_deref(), false).is_ok()
+    {
+        rolled_back = true;
+    }
+
+    record_deploy_audit(
+        &opts.target_home,
+        opts.out_dir_override.as_deref(),
+        &json!({
             "schema": 1,
             "ts": maint_core::now_iso_utc(),
             "opId": op_id,
+            "action": if notify_hot_reload { "l1_hot_reload" } else { "l2_deploy" },
             "version": maint_ver.to_string(),
             "previousDeployedVersion": prev_deployed_version,
             "targetHome": opts.target_home.display().to_string(),
+            "hotReloaded": notify_hot_reload,
+            "rolledBack": rolled_back,
             "verifyOk": verify.ok,
             "verifyAsserts": verify.asserts,
             "verifyErrors": verify.errors,
-        });
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(audit_log_dir.join("deploy-audit.jsonl"))
-        {
-            let _ = writeln!(f, "{audit_row}");
-        }
-    }
+        }),
+    );
 
     Ok(DeployReport {
         ok: verify.ok,
         dry_run: false,
         target_home: opts.target_home.display().to_string(),
         source_bin_dir: source_bin_dir.display().to_string(),
+        hot_reloaded: notify_hot_reload,
+        rolled_back,
         plan,
         uac: Some(uac),
         verify: Some(verify),
@@ -820,4 +1190,51 @@ pub(crate) fn run_releases_show(
         main_dir.display()
     ))
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binaries_differ_detects_matching_and_changed_files() -> anyhow::Result<()> {
+        let td = TempSandboxDir::create("deploy_sha_diff")?;
+        let bin_dir = td.path().join(catalog::REL_BIN_DIR);
+        fs::create_dir_all(&bin_dir)?;
+        let mut shas = BTreeMap::new();
+        for b in catalog::CORE_BINARIES {
+            let fp = bin_dir.join(b);
+            write_atomic_utf8(&fp, &format!("payload-{b}"))?;
+            let (sha, _) = sha256_hex_file(&fp)?;
+            shas.insert((*b).to_owned(), sha);
+        }
+        anyhow::ensure!(!binaries_differ_from_target(&shas, td.path()));
+        write_atomic_utf8(&bin_dir.join("maintd-user.exe"), "changed-payload")?;
+        anyhow::ensure!(binaries_differ_from_target(&shas, td.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn collect_backup_sync_pairs_maps_relative_files() -> anyhow::Result<()> {
+        let td = TempSandboxDir::create("deploy_backup_pairs")?;
+        let home = td.path().join("home");
+        let last_good = home.join(catalog::REL_LAST_GOOD_BACKUP);
+        fs::create_dir_all(last_good.join("bin"))?;
+        fs::create_dir_all(last_good.join("config"))?;
+        write_atomic_utf8(&last_good.join("bin").join("maint.exe"), "v1")?;
+        write_atomic_utf8(&last_good.join("config").join("policy.json"), "{}")?;
+        let mut pairs = Vec::new();
+        collect_backup_sync_pairs(&last_good, &last_good, &home, &mut pairs)?;
+        anyhow::ensure!(pairs.len() == 2);
+        anyhow::ensure!(pairs
+            .iter()
+            .any(|p| p.dst == home.join("bin").join("maint.exe").display().to_string()));
+        anyhow::ensure!(pairs.iter().any(|p| p.dst
+            == home
+                .join("config")
+                .join("policy.json")
+                .display()
+                .to_string()));
+        Ok(())
+    }
 }

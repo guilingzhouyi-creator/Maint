@@ -35,14 +35,15 @@ pub use memory_pdh::{
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
-    flush_dns_resolver_cache, is_clash_gui_proc, is_loopback_http_reachable,
-    notify_wininet_proxy_changed, parse_loopback_http_port, probe_dns_udp_server,
-    query_active_adapters, query_best_ipv4_interface_index, query_default_routes,
-    query_listening_port_set, query_service_state, query_tcp_table, query_udp_v4_table,
-    set_interface_dns_servers, set_service_demand_start, start_service_by_name, tcp_connect_probe,
-    test_doh_template_endpoint, test_socks5_upstream, winhttp_request, DefaultRouteRow,
-    HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary, UdpEndpointRow,
-    WinServiceState,
+    flush_dns_resolver_cache, invalidate_winhttp_sessions, is_clash_gui_proc,
+    is_loopback_http_reachable, notify_wininet_proxy_changed, parse_loopback_http_port,
+    probe_dns_udp_server, query_active_adapters, query_best_ipv4_interface_index,
+    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
+    query_udp_v4_table, set_interface_dns_servers, set_service_demand_start,
+    set_winhttp_session_pool_max_entries, start_service_by_name, tcp_connect_probe,
+    test_doh_template_endpoint, test_socks5_upstream, winhttp_request, winhttp_session_pool_stats,
+    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary,
+    UdpEndpointRow, WinServiceState,
 };
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{

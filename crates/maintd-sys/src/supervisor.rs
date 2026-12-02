@@ -34,15 +34,6 @@ pub(crate) fn append_svc_log(log_path: &Path, level: &str, msg: &str) {
     }
 }
 
-pub(crate) fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
-    let t = raw.trim();
-    if t.is_empty() {
-        fallback
-    } else {
-        t
-    }
-}
-
 pub(crate) fn is_configured_upstream(name_lower: &str, cfg_names: &[String]) -> bool {
     if cfg_names.is_empty() {
         is_clash_gui_proc(name_lower)
@@ -214,7 +205,12 @@ pub(crate) fn stop_all_bridges(child: &mut Option<Child>, extra_pids: &[u32]) {
     }
 }
 
-pub(crate) fn forward_engine_errors(bridge_err: &Path, offset: &mut u64, svc_log: &Path) {
+pub(crate) fn forward_engine_errors(
+    bridge_err: &Path,
+    offset: &mut u64,
+    svc_log: &Path,
+    chunk_bytes: usize,
+) {
     let Ok(meta) = fs::metadata(bridge_err) else {
         return;
     };
@@ -231,11 +227,12 @@ pub(crate) fn forward_engine_errors(bridge_err: &Path, offset: &mut u64, svc_log
     if f.seek(SeekFrom::Start(*offset)).is_err() {
         return;
     }
-    let take = ((len - *offset).min(4096)) as usize;
-    let mut buf = vec![0u8; take];
-    if let Ok(n) = f.read(&mut buf) {
+    let mut pooled = maint_core::global_io_buffer_pool().acquire();
+    let max_take = chunk_bytes.clamp(512, pooled.len());
+    let take = ((len - *offset) as usize).min(max_take);
+    if let Ok(n) = f.read(&mut pooled[..take]) {
         *offset += n as u64;
-        let text = String::from_utf8_lossy(&buf[..n]);
+        let text = String::from_utf8_lossy(&pooled[..n]);
         for line in text.lines() {
             let t = line.trim();
             if !t.is_empty() {
@@ -259,12 +256,16 @@ pub(crate) fn spawn_doh_guard_thread(
     setup_dir: PathBuf,
     archive_dir: PathBuf,
     wake: Arc<NamedEvent>,
+    wait_ms_cfg: Arc<std::sync::atomic::AtomicU32>,
 ) {
     std::thread::spawn(move || {
         let watcher_hold = IpInterfaceWatcher::register(Arc::clone(&wake)).ok();
         while !stop_requested() {
             let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
-            let _ = wake.wait(600_000);
+            let wait_ms = wait_ms_cfg
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(10_000);
+            let _ = wake.wait(wait_ms);
         }
         drop(watcher_hold);
     });

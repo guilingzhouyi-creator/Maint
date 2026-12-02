@@ -9,7 +9,7 @@ pub use git_ops::GitCommitSpec;
 use chrono::Utc;
 use fs_ops::{
     ensure_start_resident_daemons, execute_elevated_cache_cleanup, execute_scoped_removals,
-    sync_file_pair, wait_stop_resident_daemons, ReclaimAccumulator,
+    sync_file_pair_with_purgatory, wait_stop_resident_daemons, ReclaimAccumulator,
 };
 use git_ops::execute_git_commit;
 use maint_analytics::gc::{
@@ -84,6 +84,10 @@ pub struct UacPlan {
     pub remove_dirs: Vec<String>,
     #[serde(rename = "restartDaemons")]
     pub restart_daemons: bool,
+    #[serde(rename = "notifyHotReload")]
+    pub notify_hot_reload: bool,
+    #[serde(rename = "backupDir", default)]
+    pub backup_dir: Option<String>,
     #[serde(rename = "installTasks")]
     pub install_tasks: bool,
     #[serde(rename = "installElevatedTasks")]
@@ -185,10 +189,12 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         let sup_task_opt = policy
             .network_profile
             .enabled
-            .then_some(policy.network_profile.supervisor_task_name.as_str());
+            .then_some(policy.network_profile.resolved_supervisor_task_name());
         wait_stop_resident_daemons(
-            &main_dir.join("bin"),
-            &policy.daemon_schedule.user_daemon_task_name,
+            &main_dir.join(maint_core::config::catalog::REL_BIN_DIR),
+            &out_dir,
+            &policy,
+            policy.daemon_schedule.resolved_user_daemon_task_name(),
             sup_task_opt,
         );
     }
@@ -215,6 +221,15 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     }
 
     apply_tasks_and_restart(&plan, &main_dir, &policy, &mut executed, &mut errors);
+    if plan.notify_hot_reload {
+        let usr_ok = maint_win32::sync::NamedEvent::signal_existing(
+            policy.hot_reload.resolved_user_reload_event(),
+        );
+        let sys_ok = maint_win32::sync::NamedEvent::signal_existing(
+            policy.hot_reload.resolved_sys_reload_event(),
+        );
+        executed.push(format!("HotReload:user={usr_ok},sys={sys_ok}"));
+    }
     apply_manual_note_and_git(&plan, &main_dir, &policy, &mut executed, &mut errors);
 
     record_uac_ledger_and_done(UacFinalizeCtx {
@@ -244,10 +259,35 @@ fn sync_plan_files_and_reload(
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
+    let purgatory_dir = main_dir
+        .join(maint_core::config::catalog::REL_BACKUP_ROOT)
+        .join("purgatory");
+    let backup_root = plan
+        .backup_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref bdir) = backup_root {
+        let _ = fs::create_dir_all(bdir);
+        for sp in &plan.sync_pairs {
+            let dst = PathBuf::from(expand_env_vars(&sp.dst));
+            if dst.is_file() {
+                if let Ok(rel) = dst.strip_prefix(main_dir) {
+                    let bdst = bdir.join(rel);
+                    if let Some(par) = bdst.parent() {
+                        let _ = fs::create_dir_all(par);
+                    }
+                    let _ = fs::copy(&dst, &bdst);
+                }
+            }
+        }
+        executed.push(format!("BackupSnapshot:{}", bdir.display()));
+    }
     for sp in &plan.sync_pairs {
         let src = PathBuf::from(expand_env_vars(&sp.src));
         let dst = PathBuf::from(expand_env_vars(&sp.dst));
-        match sync_file_pair(&src, &dst) {
+        match sync_file_pair_with_purgatory(&src, &dst, Some(&purgatory_dir)) {
             Ok(()) => executed.push(format!("Sync:{}->{}", src.display(), dst.display())),
             Err(e) => errors.push(format!(
                 "Sync failed {}->{}: {e}",
@@ -256,6 +296,10 @@ fn sync_plan_files_and_reload(
             )),
         }
     }
+    let _ = maint_core::sync::sweep_stale_sync_artifacts_in(
+        &purgatory_dir,
+        std::time::Duration::from_secs(1),
+    );
     if !plan.sync_pairs.is_empty() {
         if let Ok(reloaded) = Policy::load_from_main_dir(main_dir) {
             *policy = reloaded;
@@ -298,10 +342,11 @@ fn apply_tasks_and_restart(
         let sup_task_opt = policy
             .network_profile
             .enabled
-            .then_some(policy.network_profile.supervisor_task_name.as_str());
+            .then_some(policy.network_profile.resolved_supervisor_task_name());
         ensure_start_resident_daemons(
             executed,
-            &policy.daemon_schedule.user_daemon_task_name,
+            policy,
+            policy.daemon_schedule.resolved_user_daemon_task_name(),
             sup_task_opt,
         );
     }
@@ -448,17 +493,59 @@ fn record_uac_ledger_and_done(ctx: UacFinalizeCtx<'_>) -> Result<UacDoneReport> 
     Ok(done)
 }
 
-/// Launch single-UAC `maint.exe uac-worker` cleanly via `ShellExecuteExW(runas)`.
-pub fn launch_uac_batch(plan_path: &Path, timeout_sec: u32) -> Result<UacDoneReport> {
+struct ShadowExeGuard(Option<PathBuf>);
+impl Drop for ShadowExeGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Launch single-UAC `maint.exe uac-worker` with optional shadow worker isolation to avoid self-locking `bin\maint.exe`.
+pub fn launch_uac_batch_with_worker(
+    plan_path: &Path,
+    timeout_sec: u32,
+    shadow_worker_hint: Option<&Path>,
+) -> Result<UacDoneReport> {
     let cur_exe = std::env::current_exe()?;
     let abs_plan = std::path::absolute(plan_path)?;
+    let plan: UacPlan = read_json_no_bom(&abs_plan)?;
+
+    let cur_norm = maint_core::config::normalize_win_path(&cur_exe).to_ascii_lowercase();
+    let targets_self = plan.sync_pairs.iter().any(|sp| {
+        maint_core::config::normalize_win_path(Path::new(&expand_env_vars(&sp.dst)))
+            .to_ascii_lowercase()
+            == cur_norm
+    });
+
+    let mut _shadow_guard = ShadowExeGuard(None);
+    let worker_exe = if targets_self {
+        let src_worker = shadow_worker_hint
+            .filter(|p| p.is_file())
+            .unwrap_or(&cur_exe);
+        let shadow = std::env::temp_dir().join(format!(
+            "{}_{}.exe",
+            maint_core::config::catalog::TEMP_UAC_SHADOW_PREFIX,
+            new_op_id("shd")
+        ));
+        if fs::copy(src_worker, &shadow).is_ok() {
+            _shadow_guard = ShadowExeGuard(Some(shadow.clone()));
+            shadow
+        } else {
+            cur_exe
+        }
+    } else {
+        cur_exe
+    };
+
     if is_current_process_admin() {
         return run_uac_worker(&abs_plan);
     }
     let done_path = abs_plan.with_extension("done");
     let _ = fs::remove_file(&done_path);
     let args = format!("uac-worker --plan \"{}\"", abs_plan.display());
-    let exit = shell_execute_elevated(&cur_exe, &args, timeout_sec.saturating_mul(1000))?;
+    let exit = shell_execute_elevated(&worker_exe, &args, timeout_sec.saturating_mul(1000))?;
     if !done_path.is_file() {
         return Err(MaintError::Win32 {
             api: "ShellExecuteExW",
@@ -468,4 +555,9 @@ pub fn launch_uac_batch(plan_path: &Path, timeout_sec: u32) -> Result<UacDoneRep
     }
     let raw = fs::read_to_string(&done_path)?;
     Ok(serde_json::from_str::<UacDoneReport>(&raw)?)
+}
+
+/// Launch single-UAC `maint.exe uac-worker` cleanly via `ShellExecuteExW(runas)`.
+pub fn launch_uac_batch(plan_path: &Path, timeout_sec: u32) -> Result<UacDoneReport> {
+    launch_uac_batch_with_worker(plan_path, timeout_sec, None)
 }

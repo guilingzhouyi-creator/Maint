@@ -37,138 +37,93 @@ pub(crate) struct MaintTasksReport {
     pub errors: Vec<String>,
 }
 
-/// Build standard windowless Scheduled Task catalog for any Windows host (`maintd-user` / `maintd-sys`).
+/// Build standard windowless Scheduled Task catalog driven by `policy.tasks_catalog` with built-in SSOT defaults.
 #[must_use]
 pub(crate) fn build_default_task_specs(
     main_dir: &Path,
     policy: &Policy,
     include_elevated: bool,
 ) -> Vec<MaintTaskSpec> {
-    let bin_dir = main_dir.join("bin");
-    let user_exe = bin_dir.join("maintd-user.exe").display().to_string();
-    let sys_exe = bin_dir.join("maintd-sys.exe").display().to_string();
+    let bin_dir = main_dir.join(maint_core::config::catalog::REL_BIN_DIR);
     let work_dir = main_dir.display().to_string();
-
-    let gov_task = if policy
-        .daemon_schedule
-        .user_daemon_task_name
-        .trim()
-        .is_empty()
-    {
-        r"\PC-Maintenance-RuntimeGovernor".to_owned()
+    let templates = if policy.tasks_catalog.specs.is_empty() {
+        maint_core::config::TasksCatalogCfg::default().specs
     } else {
-        policy
-            .daemon_schedule
-            .user_daemon_task_name
-            .trim()
-            .to_owned()
+        policy.tasks_catalog.specs.clone()
     };
 
-    let mut specs = vec![
-        MaintTaskSpec {
-            task_path: gov_task,
-            description: "Windowless Medium-IL RuntimeGovernor & TZ/Proxy Cascade daemon"
-                .to_owned(),
-            command: user_exe.clone(),
-            arguments: String::new(),
-            working_dir: work_dir.clone(),
-            highest_run_level: false,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger: MaintTaskTrigger::Logon {
-                delay_iso: None,
-                include_network_profile_event: false,
-            },
-        },
-        MaintTaskSpec {
-            task_path: r"\PC-Maintenance-BootMemProbe".to_owned(),
-            description: "Windowless cold-boot memory & startup spike probe (Logon+3m)".to_owned(),
-            command: user_exe.clone(),
-            arguments: "--bg-exec audit --scope Quick --no-wsl --quiet".to_owned(),
-            working_dir: work_dir.clone(),
-            highest_run_level: false,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger: MaintTaskTrigger::Logon {
-                delay_iso: Some("PT3M".to_owned()),
-                include_network_profile_event: false,
-            },
-        },
-        MaintTaskSpec {
-            task_path: r"\PC-Maintenance-RustWorkerGC".to_owned(),
-            description: "Windowless daily low-risk LZX/orphan AutoGC worker".to_owned(),
-            command: user_exe.clone(),
-            arguments: "--bg-exec autogc --auto-compact-cold --skip-context-audit".to_owned(),
-            working_dir: work_dir.clone(),
-            highest_run_level: false,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger: MaintTaskTrigger::Daily {
-                time_hms: "04:00:00".to_owned(),
-            },
-        },
-        MaintTaskSpec {
-            task_path: r"\PC-Maintenance-JunkScan".to_owned(),
-            description: "Windowless weekly full host health audit".to_owned(),
-            command: user_exe,
-            arguments: "--bg-exec audit --scope Full --quiet".to_owned(),
-            working_dir: work_dir.clone(),
-            highest_run_level: false,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger: MaintTaskTrigger::Weekly {
-                time_hms: "06:00:00".to_owned(),
-                day_elem: "Sunday",
-            },
-        },
-    ];
-
-    if include_elevated {
-        let sup_task = if policy
-            .network_profile
-            .supervisor_task_name
-            .trim()
-            .is_empty()
-        {
-            r"\ProxyBridge-Supervisor".to_owned()
-        } else {
+    let mut specs = Vec::new();
+    for tpl in templates {
+        if !tpl.enabled || (tpl.highest_run_level && !include_elevated) {
+            continue;
+        }
+        let task_path = if tpl.id == "runtime_governor" {
+            policy
+                .daemon_schedule
+                .resolved_user_daemon_task_name()
+                .to_owned()
+        } else if tpl.id == "proxy_supervisor" {
             policy
                 .network_profile
-                .supervisor_task_name
-                .trim()
+                .resolved_supervisor_task_name()
                 .to_owned()
+        } else {
+            tpl.task_path.trim().to_owned()
+        };
+        if task_path.is_empty() {
+            continue;
+        }
+        let target_bin = if tpl.target_binary.trim().is_empty() {
+            if tpl.highest_run_level {
+                "maintd-sys.exe"
+            } else {
+                "maintd-user.exe"
+            }
+        } else {
+            tpl.target_binary.trim()
+        };
+        let command = bin_dir.join(target_bin).display().to_string();
+        let trigger = match tpl.trigger_kind.trim().to_ascii_lowercase().as_str() {
+            "daily" => MaintTaskTrigger::Daily {
+                time_hms: if tpl.time_hms.trim().is_empty() {
+                    "04:00:00".to_owned()
+                } else {
+                    tpl.time_hms.clone()
+                },
+            },
+            "weekly" => MaintTaskTrigger::Weekly {
+                time_hms: if tpl.time_hms.trim().is_empty() {
+                    "06:00:00".to_owned()
+                } else {
+                    tpl.time_hms.clone()
+                },
+                day_elem: match tpl.day_of_week.trim().to_ascii_lowercase().as_str() {
+                    "monday" => "Monday",
+                    "tuesday" => "Tuesday",
+                    "wednesday" => "Wednesday",
+                    "thursday" => "Thursday",
+                    "friday" => "Friday",
+                    "saturday" => "Saturday",
+                    _ => "Sunday",
+                },
+            },
+            _ => MaintTaskTrigger::Logon {
+                delay_iso: tpl.delay_iso.clone(),
+                include_network_profile_event: tpl.include_network_profile_event,
+            },
         };
         specs.push(MaintTaskSpec {
-            task_path: r"\DNS-DoH-Guard".to_owned(),
-            description: "Windowless High-IL DoH wakeup on logon and network change".to_owned(),
-            command: sys_exe.clone(),
-            arguments: "--bg-doh-nudge".to_owned(),
+            task_path,
+            description: tpl.description,
+            command,
+            arguments: tpl.arguments,
             working_dir: work_dir.clone(),
-            highest_run_level: true,
+            highest_run_level: tpl.highest_run_level,
             hidden: true,
             multiple_instances_ignore_new: true,
-            trigger: MaintTaskTrigger::Logon {
-                delay_iso: None,
-                include_network_profile_event: true,
-            },
-        });
-        specs.push(MaintTaskSpec {
-            task_path: sup_task,
-            description: "Windowless High-IL ProxyBridge/WinDivert & DoH supervisor daemon"
-                .to_owned(),
-            command: sys_exe,
-            arguments: String::new(),
-            working_dir: work_dir,
-            highest_run_level: true,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger: MaintTaskTrigger::Logon {
-                delay_iso: Some("PT20S".to_owned()),
-                include_network_profile_event: false,
-            },
+            trigger,
         });
     }
-
     specs
 }
 

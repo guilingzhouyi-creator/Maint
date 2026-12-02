@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod governance_cfg;
 pub mod logging_cfg;
 pub mod network_cfg;
@@ -21,17 +22,18 @@ pub use network_cfg::{
     RetiredPort, WslPortProxyCfg,
 };
 pub use policy::{
-    AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DevMemorySyncCfg,
-    DohDefaultsCfg, GeminiGovCfg, InferenceGovCfg, McpProfileCfg, MemoryBridgeCfg,
-    NetworkProfileCfg, Policy, RuntimeMonCfg, ScanZoneCfg, SystemTuningCfg, ThresholdsCfg,
+    AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DeployPipelineCfg,
+    DevMemorySyncCfg, DohDefaultsCfg, GeminiGovCfg, HotReloadCfg, InferenceGovCfg, LocaleTriplet,
+    McpProfileCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy, RuntimeMonCfg, RuntimePoolsCfg,
+    ScanZoneCfg, ScheduledTaskTemplateSpec, SystemTuningCfg, TasksCatalogCfg, ThresholdsCfg,
     WorkspaceAliasCfg, WslCleanCfg, WslGovCfg, DEFAULT_A6_MIN_REPORT_MB,
     DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB, DEFAULT_CARGO_CAP_RED_MB,
     DEFAULT_CARGO_CAP_YELLOW_MB, DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
     DEFAULT_CARGO_INCREMENTAL_WINDOW_H, DEFAULT_CARGO_SWEEP_DAYS_GREEN,
     DEFAULT_CARGO_SWEEP_DAYS_PRESSURE, DEFAULT_DORMANT_ARTIFACT_MIN_MB,
     DEFAULT_DORMANT_MIN_AGE_DAYS, DEFAULT_DORMANT_TOOL_MIN_MB, DEFAULT_GOV_C_LOW_COOLDOWN_H,
-    DEFAULT_GOV_R_YELLOW_COOLDOWN_H, DEFAULT_SCCACHE_CAP_GREEN_GB, DEFAULT_SCCACHE_CAP_RED_GB,
-    DEFAULT_SCCACHE_CAP_YELLOW_GB, DEFAULT_SCCACHE_MIN_AGE_H,
+    DEFAULT_GOV_R_YELLOW_COOLDOWN_H, DEFAULT_RULE_MIN_MB, DEFAULT_SCCACHE_CAP_GREEN_GB,
+    DEFAULT_SCCACHE_CAP_RED_GB, DEFAULT_SCCACHE_CAP_YELLOW_GB, DEFAULT_SCCACHE_MIN_AGE_H,
     DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT, DEFAULT_SQLITE_VACUUM_MIN_WAL_MB,
     DEFAULT_TIER1_MAX_ITEM_GB, DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB, DEFAULT_WATERMARK_RED_GB,
     DEFAULT_WATERMARK_RED_PCT, DEFAULT_WATERMARK_YELLOW_GB, DEFAULT_WATERMARK_YELLOW_PCT,

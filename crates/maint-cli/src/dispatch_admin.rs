@@ -259,8 +259,13 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     .ok()
                     .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
                     .unwrap_or_else(|| json!({}));
+                let sup_mutex = policy_opt
+                    .as_ref()
+                    .map_or(r"Global\AntigravityProxyPairSupervisor", |p| {
+                        p.network_profile.resolved_supervisor_mutex()
+                    });
                 let out = json!({
-                    "supervisorAlive": NamedMutex::is_existing(r"Global\AntigravityProxyPairSupervisor"),
+                    "supervisorAlive": NamedMutex::is_existing(sup_mutex),
                     "dnsHealth": st,
                 });
                 print_value(&out, g_fmt, g_agent)?;
@@ -433,6 +438,9 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             install_tasks,
             include_elevated_tasks,
             run_bench,
+            rollback,
+            force_restart_daemons,
+            no_auto_rollback,
         } => {
             let rep = run_deploy(&DeployOpts {
                 source_bin_dir,
@@ -446,6 +454,9 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 install_tasks,
                 include_elevated_tasks,
                 run_bench,
+                rollback,
+                force_restart_daemons,
+                no_auto_rollback,
                 dry_run: g_dry,
             })?;
             if g_fmt.is_some() || g_agent || rep.dry_run {
@@ -456,7 +467,10 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         "PROD_VERIFY_PASS home={} asserts={} logsBytes={}",
                         v.home, v.asserts, v.logs_bytes
                     );
-                    println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+                    println!(
+                        "DEPLOY_PROD_PASS target={} hotReloaded={} rolledBack={}",
+                        rep.target_home, rep.hot_reloaded, rep.rolled_back
+                    );
                 } else {
                     for err in &v.errors {
                         eprintln!("{err}");
@@ -467,10 +481,16 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         v.asserts,
                         v.errors.len()
                     );
-                    println!("DEPLOY_PROD_FAIL target={}", rep.target_home);
+                    println!(
+                        "DEPLOY_PROD_FAIL target={} rolledBack={}",
+                        rep.target_home, rep.rolled_back
+                    );
                 }
             } else {
-                println!("DEPLOY_PROD_PASS target={}", rep.target_home);
+                println!(
+                    "DEPLOY_PROD_PASS target={} hotReloaded={} rolledBack={}",
+                    rep.target_home, rep.hot_reloaded, rep.rolled_back
+                );
             }
             Ok(if rep.ok { 0 } else { 1 })
         }

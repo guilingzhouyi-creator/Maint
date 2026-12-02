@@ -120,6 +120,36 @@ impl PortsConfig {
     pub fn load(path: &Path) -> Result<Self> {
         crate::sync::read_json_no_bom(path)
     }
+
+    /// Resolve `(upstream_port, bridge_port)` using configured role names with legacy fallback keys.
+    #[must_use]
+    pub fn resolve_proxy_ports(&self, upstream_role: &str, bridge_role: &str) -> (u16, u16) {
+        let up_role = if upstream_role.trim().is_empty() {
+            "upstream"
+        } else {
+            upstream_role.trim()
+        };
+        let br_role = if bridge_role.trim().is_empty() {
+            "bridge"
+        } else {
+            bridge_role.trim()
+        };
+        let up = self
+            .roles
+            .get(up_role)
+            .or_else(|| self.roles.get("clash_mixed"))
+            .map(|r| r.port)
+            .filter(|&p| p > 0)
+            .unwrap_or(0);
+        let br = self
+            .roles
+            .get(br_role)
+            .or_else(|| self.roles.get("proxy_bridge_socks"))
+            .map(|r| r.port)
+            .filter(|&p| p > 0)
+            .unwrap_or(0);
+        (up, br)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
