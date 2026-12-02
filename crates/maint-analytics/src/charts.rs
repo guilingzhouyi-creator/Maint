@@ -2,26 +2,32 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 pub use maint_core::math::round_n;
 use serde_json::Value;
 
-/// Linear-interpolated quantile matching `Get-MaintQuantile`.
+/// Linear-interpolated quantile matching `Get-MaintQuantile` using O(N) Quickselect.
 #[must_use]
 pub fn quantile(values: &[f64], q: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    if sorted.len() == 1 {
-        return Some(round_n(sorted[0], 2));
+    let mut buf = values.to_vec();
+    if buf.len() == 1 {
+        return Some(round_n(buf[0], 2));
     }
     let clamped = q.clamp(0.0, 1.0);
-    let pos = (sorted.len() - 1) as f64 * clamped;
+    let pos = (buf.len() - 1) as f64 * clamped;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
+    let (_, lo_ref, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+    let lo_val = *lo_ref;
     if lo == hi {
-        return Some(round_n(sorted[lo], 2));
+        return Some(round_n(lo_val, 2));
     }
+    let hi_val = right
+        .iter()
+        .copied()
+        .min_by(f64::total_cmp)
+        .unwrap_or(lo_val);
     let frac = pos - lo as f64;
-    let interp = sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+    let interp = lo_val + frac * (hi_val - lo_val);
     Some(round_n(interp, 2))
 }
 
@@ -261,4 +267,23 @@ pub fn filetime_to_utc(ft: u64) -> DateTime<Utc> {
     Utc.timestamp_opt(unix_secs, sub_nanos)
         .single()
         .unwrap_or_else(Utc::now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantile;
+
+    #[test]
+    fn quickselect_quantile_handles_empty_singleton_even_odd_and_clamping() {
+        assert_eq!(quantile(&[], 0.5), None);
+        assert_eq!(quantile(&[42.0], 0.95), Some(42.0));
+        let pair = [10.0, 20.0];
+        assert!(quantile(&pair, 0.0).is_some_and(|v| (v - 10.0).abs() < 1e-9));
+        assert!(quantile(&pair, 1.0).is_some_and(|v| (v - 20.0).abs() < 1e-9));
+        assert!(quantile(&pair, 0.5).is_some_and(|v| (v - 15.0).abs() < 1e-9));
+        let odd = [50.0, 10.0, 40.0, 20.0, 30.0];
+        assert!(quantile(&odd, 0.5).is_some_and(|v| (v - 30.0).abs() < 1e-9));
+        assert!(quantile(&odd, 1.5).is_some_and(|v| (v - 50.0).abs() < 1e-9));
+        assert!(quantile(&odd, -0.5).is_some_and(|v| (v - 10.0).abs() < 1e-9));
+    }
 }

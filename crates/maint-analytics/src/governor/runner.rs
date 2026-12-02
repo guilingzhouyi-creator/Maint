@@ -196,8 +196,17 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
 
         let sys_drv = policy.resolved_system_drive();
         let dev_drv_opt = policy.resolved_dev_drive_prefix();
+        let fixed_vols = if !policy.autogc.watched_data_drives.is_empty()
+            || policy.autogc.normalized_watermark_mode() == "pct"
+        {
+            maint_win32::filesystem_ntfs::query_fixed_volumes()
+        } else {
+            Vec::new()
+        };
         let c_free = query_drive_free_gb(&sys_drv);
         let r_free = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
+        let (data_free_gb, data_watermark) =
+            crate::autogc::evaluate_watched_data_drives(&fixed_vols, &policy.autogc);
         let comp_mb = procs
             .iter()
             .find(|p| p.name_lower.starts_with("memory compression"))
@@ -209,7 +218,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .map(|p| p.private_mb)
             .fold(0.0_f64, f64::max);
         let mut by_priv_desc: Vec<&WinProcessInfo> = procs.iter().collect();
-        by_priv_desc.sort_by(|a, b| b.private_mb.total_cmp(&a.private_mb));
+        maint_core::sort_by_f64_key(&mut by_priv_desc, true, |p| p.private_mb);
         let top3: Vec<String> = by_priv_desc
             .iter()
             .take(3)
@@ -228,7 +237,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             *fam_map.entry(fam).or_insert(0.0) += p.private_mb;
         }
         let mut fam_vec: Vec<(String, f64)> = fam_map.into_iter().collect();
-        fam_vec.sort_by(|a, b| b.1.total_cmp(&a.1));
+        maint_core::sort_by_f64_key(&mut fam_vec, true, |x| x.1);
         let top_fam3: Vec<String> = fam_vec
             .into_iter()
             .take(3)
@@ -328,6 +337,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             "msMpPrivMb": round_n(msmp_priv_mb, 1),
             "cFreeGb": c_free,
             "rFreeGb": r_free,
+            "dataDriveFreeGb": data_free_gb,
+            "dataWatermark": data_watermark,
             "diskWatermark": crate::autogc::evaluate_r_watermark(r_free, &policy.autogc),
             "top3": top3,
             "topFam3": top_fam3,
@@ -557,21 +568,26 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             };
             let r_trig = r_below_yellow || r_burn_projected;
             let c_trig = c_free_val < or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
-            let cool_h = if r_trig {
+            let data_trig = data_watermark != "GREEN";
+            let cool_h = if r_trig || data_trig {
                 policy.autogc.resolved_gov_r_yellow_cooldown_hours()
             } else {
                 policy.autogc.resolved_gov_c_low_cooldown_hours()
             };
             let cooled = hours_since(state.last_auto_gc_utc.as_deref()).is_none_or(|h| h >= cool_h);
-            if (r_trig || c_trig) && cooled {
-                let proactive_dev_only = r_burn_projected && !r_below_yellow && !c_trig;
+            if (r_trig || c_trig || data_trig) && cooled {
+                let proactive_dev_only =
+                    r_burn_projected && !r_below_yellow && !c_trig && !data_trig;
+                let data_only = data_trig && !r_trig && !c_trig;
                 let mut ag_opts = AutoGcOpts::new(opts.main_dir);
                 ag_opts.out_dir_override = Some(&out_dir);
                 ag_opts.auto_safe_tier1 = true;
                 ag_opts.auto_compact_cold = !proactive_dev_only;
-                ag_opts.interleaved = !r_below_yellow && !proactive_dev_only;
+                ag_opts.interleaved = !r_below_yellow && !proactive_dev_only && !data_only;
                 if proactive_dev_only {
                     ag_opts.only_zones = vec![crate::scan_zones::ScanZone::DevDrive];
+                } else if data_only {
+                    ag_opts.only_zones = vec![crate::scan_zones::ScanZone::CachesBlindspot];
                 }
                 let _ = run_auto_gc(&ag_opts);
                 state.last_auto_gc_utc = Some(now_iso.clone());

@@ -5,6 +5,7 @@ pub mod charts;
 pub mod clean;
 pub mod clean_catalog;
 pub mod compute_guard;
+#[cfg(feature = "sqlite-sessions")]
 pub mod context_telemetry;
 pub mod dedup;
 pub mod discovery;
@@ -14,16 +15,21 @@ pub mod logs;
 pub mod memcache;
 pub mod probe_engine;
 pub mod scan_zones;
+#[cfg(feature = "sqlite-sessions")]
 pub mod sessions_antigravity;
 pub mod sessions_core;
+#[cfg(feature = "sqlite-sessions")]
 pub mod sessions_other;
+#[cfg(feature = "sqlite-sessions")]
 pub mod sessions_pipeline;
 pub mod shared;
+#[cfg(feature = "sqlite-sessions")]
 pub mod sqlite_maint;
+#[cfg(feature = "sqlite-sessions")]
 pub mod usage_ledger;
 pub mod wsl_clean;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite-sessions"))]
 mod tests {
     use super::charts::{ascii_bar, ascii_line_chart, quantile, AsciiLineChartOpts};
     use super::gc::{gc_clean_category_name, gc_drive_key, write_maint_gc_event, GcLedgerEvent};

@@ -199,7 +199,7 @@ pub fn sync_maint_gc_history(
         }
         if tot_mb > 0.0 {
             let ts_utc = resolve_log_ts(&done_ts, &cf);
-            items.sort_by(|a, b| b.mb.total_cmp(&a.mb));
+            maint_core::sort_by_f64_key(&mut items, true, |x| x.mb);
             items.truncate(12);
             dedup.push(GcLedgerEvent {
                 schema: 1,
@@ -272,7 +272,7 @@ pub fn sync_maint_gc_history(
         }
         if tot_mb > 0.0 && !items.is_empty() {
             let ts_utc = resolve_log_ts(&done_ts, &gf);
-            items.sort_by(|a, b| b.mb.total_cmp(&a.mb));
+            maint_core::sort_by_f64_key(&mut items, true, |x| x.mb);
             items.truncate(12);
             dedup.push(GcLedgerEvent {
                 schema: 1,

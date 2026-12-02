@@ -62,6 +62,7 @@ struct McpExposureContext {
     summary_only_plans: bool,
     proxy_configured: bool,
     prod_initialized: bool,
+    #[cfg(feature = "dev-ops")]
     repo_present: bool,
     manual_present: bool,
 }
@@ -80,7 +81,8 @@ fn compute_exposure_context(
             .join("releases")
             .join("deployments.jsonl")
             .is_file();
-    let repo_present = crate::ops_changelog::resolve_changelog_repo_root().is_ok();
+    #[cfg(feature = "dev-ops")]
+    let repo_present = crate::ops_deploy::resolve_changelog_repo_root().is_ok();
     let manual_raw = pol.manual_path.trim();
     let manual_present =
         !manual_raw.is_empty() && Path::new(&expand_env_vars(manual_raw)).is_file();
@@ -91,6 +93,7 @@ fn compute_exposure_context(
         summary_only_plans: pol.mcp.summary_only_plans,
         proxy_configured,
         prod_initialized,
+        #[cfg(feature = "dev-ops")]
         repo_present,
         manual_present,
     }
@@ -190,9 +193,12 @@ fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static str> {
         targets.push("verify_prod");
         targets.push("releases");
     }
+    #[cfg(feature = "dev-ops")]
     if ctx.repo_present {
         targets.push("changelog");
     }
+    #[cfg(not(feature = "dev-ops"))]
+    let _ = &ctx;
     targets
 }
 
@@ -420,6 +426,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                 }),
             ]);
         }
+        #[cfg(feature = "dev-ops")]
         if ctx.repo_present {
             tools.push(json!({
                 "name": "maint_changelog_preview",
@@ -1387,6 +1394,7 @@ fn dispatch_tool_call(
                 "net" => "maint_net_verify",
                 "verify_prod" => "maint_verify_prod",
                 "releases" => "maint_releases",
+                #[cfg(feature = "dev-ops")]
                 "changelog" => "maint_changelog_preview",
                 _ => {
                     return Err(DispatchErr::Protocol(
@@ -1430,8 +1438,9 @@ fn dispatch_tool_call(
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
+        #[cfg(feature = "dev-ops")]
         "maint_changelog_preview" => {
-            let root = crate::ops_changelog::resolve_changelog_repo_root()?;
+            let root = crate::ops_deploy::resolve_changelog_repo_root()?;
             let since = args.get("since").and_then(Value::as_str);
             let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
             let rep = crate::ops_changelog::run_changelog_preview(&root, since, to)?;

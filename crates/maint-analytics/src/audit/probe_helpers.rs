@@ -9,6 +9,7 @@ use crate::logs::save_maint_boot_snapshot_entry;
 use crate::scan_zones::{
     select_dynamic_zones, ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
 };
+#[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, Policy};
@@ -120,6 +121,7 @@ pub(super) fn load_or_refresh_sessions(
         return None;
     }
     let sess_json_p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
+    #[cfg(feature = "sqlite-sessions")]
     if opts.scope == AuditScope::Full {
         let _ = run_unified_pipeline(&UnifiedPipelineOpts {
             mode: "audit-only",
@@ -133,6 +135,8 @@ pub(super) fn load_or_refresh_sessions(
             full_ledger_sync: false,
         });
     }
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let _ = (opts, policy, home);
     read_json_no_bom(&sess_json_p).ok()
 }
 

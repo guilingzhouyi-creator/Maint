@@ -236,7 +236,7 @@ pub fn build_token_analytics(
             cost_usd: round_n(acc.cost, 4),
         })
         .collect();
-    by_workspace.sort_by(|a, b| {
+    by_workspace.sort_unstable_by(|a, b| {
         b.cost_usd
             .total_cmp(&a.cost_usd)
             .then_with(|| b.requests.cmp(&a.requests))

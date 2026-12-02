@@ -217,6 +217,16 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 doh_st.map(|(c, _)| c)
             ),
         );
+        for dev_sub in ["release", "bench", "changelog"] {
+            let dev_probe = run_cmd_capture(&maint_exe, &[dev_sub, "--help"]);
+            check(
+                dev_probe.as_ref().is_ok_and(|(c, _)| *c == 2),
+                format!(
+                    "Production maint {dev_sub} --help should exit 2 (stripped dev-ops domain), got {:?}",
+                    dev_probe.map(|(c, _)| c)
+                ),
+            );
+        }
     }
     if user_exe.is_file() {
         let uhelp = run_cmd_capture(&user_exe, &["--help"]);

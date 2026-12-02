@@ -1,9 +1,11 @@
 use super::runner::{AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts};
 use super::scanners::append_gc_log;
 use crate::gc::{gc_category_from_title, gc_drive_key, GcLedgerItem};
+#[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::Policy;
+#[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::round_n;
@@ -11,6 +13,7 @@ use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx, DEFAULT_LZX_MIN_BYTES};
 use rayon::prelude::*;
+#[cfg(feature = "sqlite-sessions")]
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -405,6 +408,7 @@ pub(super) fn execute_candidates_and_lzx(
                 bytes_to_mb1(stats.bytes_before.saturating_sub(stats.bytes_after))
             }
             "SqliteVacuum" => {
+                #[cfg(feature = "sqlite-sessions")]
                 match crate::sqlite_maint::inspect_and_vacuum_sqlite(
                     &crate::sqlite_maint::SqliteMaintOpts {
                         db_path: Path::new(&cand.path).to_path_buf(),
@@ -416,13 +420,18 @@ pub(super) fn execute_candidates_and_lzx(
                     Ok(rep) if rep.vacuumed => round_n(rep.reclaimed_bytes as f64 / 1_048_576.0, 2),
                     _ => continue,
                 }
+                #[cfg(not(feature = "sqlite-sessions"))]
+                continue;
             }
             "LegacyLedgerDuplicate" => {
-                let p = Path::new(&cand.path);
-                let out_root = p.parent().and_then(|d| d.parent());
-                let freed = out_root
+                #[cfg(feature = "sqlite-sessions")]
+                let freed = Path::new(&cand.path)
+                    .parent()
+                    .and_then(|d| d.parent())
                     .map(crate::usage_ledger::cleanup_superseded_legacy_ledger)
                     .unwrap_or(0);
+                #[cfg(not(feature = "sqlite-sessions"))]
+                let freed = 0u64;
                 if freed == 0 {
                     continue;
                 }
@@ -483,8 +492,11 @@ pub(super) fn execute_candidates_and_lzx(
         "audit-only"
     };
     let probe_sw = std::time::Instant::now();
-    let pipe_res = if run_ai_sessions {
-        Some(run_unified_pipeline(&UnifiedPipelineOpts {
+    #[cfg(feature = "sqlite-sessions")]
+    let mut lzx_exec_ms = 0u64;
+    #[cfg(feature = "sqlite-sessions")]
+    if run_ai_sessions {
+        if let Ok(pr) = run_unified_pipeline(&UnifiedPipelineOpts {
             mode: pipe_mode,
             home,
             out_dir,
@@ -494,131 +506,140 @@ pub(super) fn execute_candidates_and_lzx(
             skip_magpie: false,
             magpie_csv_file: None,
             full_ledger_sync: false,
-        }))
-    } else {
-        None
-    };
-    let probe_sessions_ms = probe_sw.elapsed().as_millis() as u64;
-    let mut lzx_exec_ms = 0u64;
-    if let Some(Ok(ref pr)) = pipe_res {
-        let mut paths = pr.lzx_pending_paths.clone();
-        if paths.is_empty() {
-            let sess_json = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
-            if let Ok(sv) = read_json_no_bom::<Value>(&sess_json) {
-                if let Some(arr) = sv.get("lzxPendingPaths").and_then(|v| v.as_array()) {
-                    paths = arr
-                        .iter()
-                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                        .collect();
+        }) {
+            let mut paths = pr.lzx_pending_paths.clone();
+            if paths.is_empty() {
+                let sess_json = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
+                if let Ok(sv) = read_json_no_bom::<Value>(&sess_json) {
+                    if let Some(arr) = sv.get("lzxPendingPaths").and_then(|v| v.as_array()) {
+                        paths = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                            .collect();
+                    }
                 }
             }
-        }
-        if !paths.is_empty() {
-            let est_mb = round_n(pr.lzx_est_saved_mb.max(pr.other_compact_est_save_mb), 1);
-            let id = alloc_id();
-            sidecar.insert(id.clone(), paths.clone());
-            let mut ex = false;
-            let mut saved_mb = 0.0;
-            let mut lzx_stats = LzxCompactStats::default();
-            for p_raw in &paths {
-                *lzx_stats
-                    .by_source
-                    .entry(classify_lzx_source(p_raw).to_owned())
-                    .or_insert(0) += 1;
-            }
-            if allow_session_exec {
-                let lzx_sw = std::time::Instant::now();
-                lzx_stats = compact_paths_lzx_detailed(policy, home, &paths, log_file);
-                lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
-                saved_mb = round_n(lzx_stats.saved_bytes as f64 / 1_048_576.0, 1);
-                ex = true;
-                executed.push(AutoGcExecutedEntry {
-                    id: id.clone(),
-                    status: "EXECUTED".to_owned(),
-                    reclaimed_mb: saved_mb,
-                });
-                let title_str = format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len());
-                let before_mb_disp = round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1);
-                let after_mb_disp = round_n(lzx_stats.bytes_after as f64 / 1_048_576.0, 1);
-                append_gc_log(
-                    log_file,
-                    &format!(
-                        "EXECUTED [{id}] {title_str} | {before_mb_disp:.1} -> {after_mb_disp:.1} MB (reclaimed={saved_mb:.1} MB)"
-                    ),
-                );
-                if saved_mb > 0.0 {
-                    total_reclaimed_mb += saved_mb;
-                    *by_drive.entry("C".to_owned()).or_insert(0.0) += saved_mb;
-                    *by_cat.entry("AgentNtfsCompact".to_owned()).or_insert(0.0) += saved_mb;
-                    ledger_items.push(GcLedgerItem {
+            if !paths.is_empty() {
+                let est_mb = round_n(pr.lzx_est_saved_mb.max(pr.other_compact_est_save_mb), 1);
+                let id = alloc_id();
+                sidecar.insert(id.clone(), paths.clone());
+                let mut ex = false;
+                let mut saved_mb = 0.0;
+                let mut lzx_stats = LzxCompactStats::default();
+                for p_raw in &paths {
+                    *lzx_stats
+                        .by_source
+                        .entry(classify_lzx_source(p_raw).to_owned())
+                        .or_insert(0) += 1;
+                }
+                if allow_session_exec {
+                    let lzx_sw = std::time::Instant::now();
+                    lzx_stats = compact_paths_lzx_detailed(policy, home, &paths, log_file);
+                    lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
+                    saved_mb = round_n(lzx_stats.saved_bytes as f64 / 1_048_576.0, 1);
+                    ex = true;
+                    executed.push(AutoGcExecutedEntry {
                         id: id.clone(),
-                        cat: "AgentNtfsCompact".to_owned(),
-                        drive: "C".to_owned(),
-                        mb: saved_mb,
-                        target: paths.first().cloned().unwrap_or_default(),
+                        status: "EXECUTED".to_owned(),
+                        reclaimed_mb: saved_mb,
                     });
+                    let title_str = format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len());
+                    let before_mb_disp = round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1);
+                    let after_mb_disp = round_n(lzx_stats.bytes_after as f64 / 1_048_576.0, 1);
+                    append_gc_log(
+                        log_file,
+                        &format!(
+                            "EXECUTED [{id}] {title_str} | {before_mb_disp:.1} -> {after_mb_disp:.1} MB (reclaimed={saved_mb:.1} MB)"
+                        ),
+                    );
+                    if saved_mb > 0.0 {
+                        total_reclaimed_mb += saved_mb;
+                        *by_drive.entry("C".to_owned()).or_insert(0.0) += saved_mb;
+                        *by_cat.entry("AgentNtfsCompact".to_owned()).or_insert(0.0) += saved_mb;
+                        ledger_items.push(GcLedgerItem {
+                            id: id.clone(),
+                            cat: "AgentNtfsCompact".to_owned(),
+                            drive: "C".to_owned(),
+                            mb: saved_mb,
+                            target: paths.first().cloned().unwrap_or_default(),
+                        });
+                    }
                 }
+                let agy_cnt = lzx_stats.by_source.get("antigravity").copied().unwrap_or(0);
+                let dominant_path = if agy_cnt > paths.len() / 2 {
+                    home.join(r".gemini\antigravity")
+                } else {
+                    home.join(r".config\magpie\request-archive")
+                };
+                let show_mb = if ex {
+                    round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1).max(saved_mb)
+                } else {
+                    est_mb
+                };
+                candidates.push(AutoGcCandidate {
+                    id: id.clone(),
+                    category: "AgentNtfsCompact".to_owned(),
+                    title: format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len()),
+                    path: dominant_path.display().to_string(),
+                    total_bytes: (lzx_stats.bytes_before > 0).then_some(lzx_stats.bytes_before),
+                    total_gb: round_n(show_mb / 1024.0, 2),
+                    total_mb: show_mb,
+                    reclaimable_bytes: if ex {
+                        0
+                    } else {
+                        (show_mb * 1_048_576.0) as u64
+                    },
+                    reclaimable_gb: if ex {
+                        0.0
+                    } else {
+                        round_n(show_mb / 1024.0, 2)
+                    },
+                    reclaimable_mb: if ex { 0.0 } else { show_mb },
+                    safe_auto: true,
+                    locked: false,
+                    soft_locked: false,
+                    reason: if ex {
+                        format!(
+                            "原位 NTFS LZX 透明压缩完成 (compressed={} skipped={} protectedSkip={})",
+                            lzx_stats.compressed_files,
+                            lzx_stats.skipped_files,
+                            lzx_stats.skipped_protected
+                        )
+                    } else {
+                        "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned()
+                    },
+                    action_kind: "CompactNtfsPaths".to_owned(),
+                    action_meta: json!({
+                        "pathCount": paths.len(),
+                        "sourceBreakdown": lzx_stats.by_source,
+                        "compressedFiles": lzx_stats.compressed_files,
+                        "skippedFiles": lzx_stats.skipped_files,
+                        "skippedProtected": lzx_stats.skipped_protected,
+                        "bytesBefore": lzx_stats.bytes_before,
+                        "bytesAfter": lzx_stats.bytes_after,
+                        "savedMb": saved_mb,
+                        "samplePaths": paths.iter().take(3).cloned().collect::<Vec<_>>(),
+                        "sidecarRef": format!("autogc-paths.json#{id}"),
+                    }),
+                    executed: ex,
+                });
             }
-            let agy_cnt = lzx_stats.by_source.get("antigravity").copied().unwrap_or(0);
-            let dominant_path = if agy_cnt > paths.len() / 2 {
-                home.join(r".gemini\antigravity")
-            } else {
-                home.join(r".config\magpie\request-archive")
-            };
-            let show_mb = if ex {
-                round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1).max(saved_mb)
-            } else {
-                est_mb
-            };
-            candidates.push(AutoGcCandidate {
-                id: id.clone(),
-                category: "AgentNtfsCompact".to_owned(),
-                title: format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len()),
-                path: dominant_path.display().to_string(),
-                total_bytes: (lzx_stats.bytes_before > 0).then_some(lzx_stats.bytes_before),
-                total_gb: round_n(show_mb / 1024.0, 2),
-                total_mb: show_mb,
-                reclaimable_bytes: if ex {
-                    0
-                } else {
-                    (show_mb * 1_048_576.0) as u64
-                },
-                reclaimable_gb: if ex {
-                    0.0
-                } else {
-                    round_n(show_mb / 1024.0, 2)
-                },
-                reclaimable_mb: if ex { 0.0 } else { show_mb },
-                safe_auto: true,
-                locked: false,
-                soft_locked: false,
-                reason: if ex {
-                    format!(
-                        "原位 NTFS LZX 透明压缩完成 (compressed={} skipped={} protectedSkip={})",
-                        lzx_stats.compressed_files,
-                        lzx_stats.skipped_files,
-                        lzx_stats.skipped_protected
-                    )
-                } else {
-                    "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned()
-                },
-                action_kind: "CompactNtfsPaths".to_owned(),
-                action_meta: json!({
-                    "pathCount": paths.len(),
-                    "sourceBreakdown": lzx_stats.by_source,
-                    "compressedFiles": lzx_stats.compressed_files,
-                    "skippedFiles": lzx_stats.skipped_files,
-                    "skippedProtected": lzx_stats.skipped_protected,
-                    "bytesBefore": lzx_stats.bytes_before,
-                    "bytesAfter": lzx_stats.bytes_after,
-                    "savedMb": saved_mb,
-                    "samplePaths": paths.iter().take(3).cloned().collect::<Vec<_>>(),
-                    "sidecarRef": format!("autogc-paths.json#{id}"),
-                }),
-                executed: ex,
-            });
         }
     }
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let lzx_exec_ms = {
+        let _ = (
+            run_ai_sessions,
+            allow_session_exec,
+            pipe_mode,
+            out_dir,
+            sidecar,
+            candidates,
+            alloc_id,
+        );
+        0u64
+    };
+    let probe_sessions_ms = probe_sw.elapsed().as_millis() as u64;
     ExecOutcome {
         executed,
         ledger_items,

@@ -289,6 +289,12 @@ pub struct AutoGcCfg {
     pub sqlite_vacuum_min_wal_mb: u64,
     #[serde(alias = "lzxBlockedSubstringsExtra")]
     pub lzx_blocked_substrings_extra: Vec<String>,
+    #[serde(alias = "watchedDataDrives")]
+    pub watched_data_drives: Vec<String>,
+    #[serde(alias = "dataDriveYellowGb")]
+    pub data_drive_yellow_gb: f64,
+    #[serde(alias = "dataDriveRedGb")]
+    pub data_drive_red_gb: f64,
 }
 
 impl Default for AutoGcCfg {
@@ -329,6 +335,9 @@ impl Default for AutoGcCfg {
             sqlite_vacuum_min_freelist_pct: DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT,
             sqlite_vacuum_min_wal_mb: DEFAULT_SQLITE_VACUUM_MIN_WAL_MB,
             lzx_blocked_substrings_extra: Vec::new(),
+            watched_data_drives: Vec::new(),
+            data_drive_yellow_gb: 50.0,
+            data_drive_red_gb: 25.0,
         }
     }
 }
@@ -478,6 +487,35 @@ impl AutoGcCfg {
         )
     }
 
+    /// Canonical uppercase `X:` drive roots for non-system data drives monitored alongside `C:`/`R:`.
+    #[must_use]
+    pub fn resolved_watched_data_drives(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in &self.watched_data_drives {
+            let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+            if trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':'
+            {
+                let norm = format!("{}:", (trimmed.as_bytes()[0] as char).to_ascii_uppercase());
+                if !out.iter().any(|existing| existing == &norm) {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn resolved_data_drive_yellow_gb(&self) -> f64 {
+        or_pos_f64(self.data_drive_yellow_gb, 50.0)
+    }
+
+    #[must_use]
+    pub fn resolved_data_drive_red_gb(&self) -> f64 {
+        or_pos_f64(self.data_drive_red_gb, 25.0).min(self.resolved_data_drive_yellow_gb())
+    }
+
     /// Validate watermark mode, percentage bounds, monotonic caps, and finite non-negatives.
     pub fn validate(&self) -> Result<()> {
         for (name, v) in [
@@ -502,8 +540,19 @@ impl AutoGcCfg {
                 "autogc.sqlite_vacuum_min_freelist_pct",
                 self.sqlite_vacuum_min_freelist_pct,
             ),
+            ("autogc.data_drive_yellow_gb", self.data_drive_yellow_gb),
+            ("autogc.data_drive_red_gb", self.data_drive_red_gb),
         ] {
             validate_non_neg(name, v)?;
+        }
+        if self.data_drive_yellow_gb > 0.0
+            && self.data_drive_red_gb > 0.0
+            && self.data_drive_red_gb > self.data_drive_yellow_gb
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.data_drive_red_gb ({}) cannot exceed autogc.data_drive_yellow_gb ({})",
+                self.data_drive_red_gb, self.data_drive_yellow_gb
+            )));
         }
         let wm_mode = self.watermark_mode.trim();
         if !wm_mode.is_empty()

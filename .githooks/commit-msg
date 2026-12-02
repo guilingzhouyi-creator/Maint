@@ -14,12 +14,10 @@ if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
 fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-if [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
-    exec "$REPO_ROOT/target/release/maint.exe" changelog lint-commit --file "$MSG_FILE"
-elif [ -x "/c/Maintenance/bin/maint.exe" ]; then
-    exec "/c/Maintenance/bin/maint.exe" changelog lint-commit --file "$MSG_FILE"
-elif [ -x "C:/Maintenance/bin/maint.exe" ]; then
-    exec "C:/Maintenance/bin/maint.exe" changelog lint-commit --file "$MSG_FILE"
+if [ -x "$REPO_ROOT/target/release/maint-dev.exe" ]; then
+    exec "$REPO_ROOT/target/release/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
+elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
+    exec "$REPO_ROOT/target/debug/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
 fi
 
 # POSIX shell fallback when maint.exe has not been built yet.

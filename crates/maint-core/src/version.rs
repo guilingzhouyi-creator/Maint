@@ -1,7 +1,9 @@
 use crate::error::{MaintError, Result};
+#[cfg(feature = "dev-ops")]
 use crate::sync::{read_utf8_no_bom, write_atomic_utf8};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+#[cfg(feature = "dev-ops")]
 use std::path::Path;
 use std::str::FromStr;
 
@@ -104,6 +106,7 @@ impl FromStr for SemVer3 {
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// Explicit intent controlling `MAJOR.MINOR` vs automated unbounded `PATCH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BumpIntent {
@@ -129,6 +132,7 @@ pub enum BumpIntent {
     },
 }
 
+#[cfg(feature = "dev-ops")]
 /// Compute next version enforcing explicit MAJOR/MINOR governance and unbounded PATCH increments.
 pub fn compute_next_version(current: SemVer3, intent: BumpIntent) -> Result<SemVer3> {
     match intent {
@@ -219,6 +223,7 @@ pub fn compute_next_version(current: SemVer3, intent: BumpIntent) -> Result<SemV
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// Extract `[workspace.package].version` from root `Cargo.toml`.
 pub fn read_workspace_version(cargo_toml: &Path) -> Result<SemVer3> {
     let text = read_utf8_no_bom(cargo_toml)?;
@@ -231,6 +236,7 @@ pub fn read_workspace_version(cargo_toml: &Path) -> Result<SemVer3> {
     SemVer3::parse_strict(raw)
 }
 
+#[cfg(feature = "dev-ops")]
 fn find_workspace_version_str(text: &str) -> Option<&str> {
     let mut in_ws_pkg = false;
     for line in text.lines() {
@@ -257,6 +263,7 @@ fn find_workspace_version_str(text: &str) -> Option<&str> {
     None
 }
 
+#[cfg(feature = "dev-ops")]
 /// Atomically rewrite `[workspace.package].version` inside root `Cargo.toml`, preserving formatting and comments.
 pub fn write_workspace_version_atomic(cargo_toml: &Path, next: SemVer3) -> Result<()> {
     let text = read_utf8_no_bom(cargo_toml)?;
@@ -313,6 +320,7 @@ pub fn write_workspace_version_atomic(cargo_toml: &Path, next: SemVer3) -> Resul
     write_atomic_utf8(cargo_toml, &final_text)
 }
 
+#[cfg(feature = "dev-ops")]
 /// Promote `## [Unreleased]` notes into `## [X.Y.Z] - YYYY-MM-DD` (retaining `## [Unreleased]`).
 /// When `composed_body` is `Some(...)`, it replaces the promoted section body cleanly.
 /// Returns `Ok(true)` if `CHANGELOG.md` was updated, `Ok(false)` if that version heading already exists.
@@ -387,11 +395,13 @@ pub fn stamp_changelog_with_notes(
     Ok(true)
 }
 
+#[cfg(feature = "dev-ops")]
 /// Backward-compatible wrapper promoting `## [Unreleased]` notes into `## [X.Y.Z] - YYYY-MM-DD`.
 pub fn stamp_changelog_release(changelog: &Path, version: SemVer3, date_iso: &str) -> Result<bool> {
     stamp_changelog_with_notes(changelog, version, date_iso, None)
 }
 
+#[cfg(feature = "dev-ops")]
 fn trim_blank_edge_lines<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
     let start = lines
         .iter()
@@ -430,17 +440,21 @@ mod tests {
         assert!(SemVer3::parse_strict("0.2.0-beta.1").is_err());
         assert!(SemVer3::parse_strict("0.2").is_err());
 
-        let v999 = SemVer3::new(0, 2, 999);
-        assert_eq!(
-            compute_next_version(v999, BumpIntent::AutoPatch).ok(),
-            Some(SemVer3::new(0, 2, 1000))
-        );
+        #[cfg(feature = "dev-ops")]
+        {
+            let v999 = SemVer3::new(0, 2, 999);
+            assert_eq!(
+                compute_next_version(v999, BumpIntent::AutoPatch).ok(),
+                Some(SemVer3::new(0, 2, 1000))
+            );
+        }
         assert_eq!(
             SemVer3::new(0, 2, 70_000).to_win32_fixed_u16(),
             [0, 2, 65535, 0]
         );
     }
 
+    #[cfg(feature = "dev-ops")]
     #[test]
     fn bump_intent_enforces_explicit_major_and_minor_guards() {
         let cur = SemVer3::new(0, 2, 17);
@@ -494,6 +508,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(feature = "dev-ops")]
     #[test]
     fn workspace_toml_and_changelog_round_trip_cleanly() {
         let Ok(td) = tempfile::tempdir() else {

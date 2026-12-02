@@ -2,10 +2,11 @@ use super::cargo_buckets::{scan_cargo_buckets_into, CargoBucketScanCtx, CargoBuc
 use super::rules::{build_candidate, CandidateSpec};
 use super::scanners::{
     append_gc_log, collect_sccache_lru_candidates, discover_cargo_registry_src_roots,
-    evaluate_dev_watermark, latest_write_age_days, prune_gradle_old_versions,
-    scan_dormant_project_artifacts, scan_dormant_tools, scan_r_drive_breakdown_skip,
-    sccache_cap_for_watermark,
+    evaluate_dev_watermark, evaluate_watched_data_drives, latest_write_age_days,
+    prune_gradle_old_versions, scan_dormant_project_artifacts, scan_dormant_tools,
+    scan_r_drive_breakdown_skip, sccache_cap_for_watermark,
 };
+#[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
 use crate::scan_zones::{
@@ -450,6 +451,7 @@ fn run_auto_gc_inner(
         .map(|v| round_n(v.size_gb - v.free_gb, 2))
         .unwrap_or(0.0);
     let watermark = evaluate_dev_watermark(r_free, r_size, eff_autogc).to_owned();
+    let (data_free, data_watermark) = evaluate_watched_data_drives(&vols, eff_autogc);
     let pwr_idle = query_power_and_idle_status();
     let defer_heavy = cargo_busy
         || (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
@@ -460,6 +462,7 @@ fn run_auto_gc_inner(
         && opts.only_zones.is_empty()
         && !opts.all_zones
         && watermark == "GREEN"
+        && data_watermark == "GREEN"
         && !opts.force_cargo_sweep
         && !opts.include_dormant_scan;
     let zone_sel = select_interleaved_zones(
@@ -471,7 +474,7 @@ fn run_auto_gc_inner(
             c_free_gb: c_free,
             r_free_gb: r_free,
             force_all: !use_interleaved,
-            emergency: watermark != "GREEN",
+            emergency: watermark != "GREEN" || data_watermark != "GREEN",
             defer_heavy,
             has_dev_drive: dev_root_opt.is_some(),
             c_usn_head,
@@ -837,65 +840,69 @@ fn run_auto_gc_inner(
         }
     }
 
-    let ledger_db = crate::usage_ledger::usage_ledger_db_path(out_dir);
-    if let Some((legacy_db, legacy_bytes)) =
-        crate::usage_ledger::superseded_legacy_ledger_bytes(out_dir)
+    #[cfg(feature = "sqlite-sessions")]
     {
-        let id = alloc_id();
-        candidates.push(build_candidate(CandidateSpec {
-            id,
-            category: "SqliteVacuum",
-            title: "历史 SQLite 账本冗余副本".to_owned(),
-            path: &legacy_db,
-            total_bytes_for_display: legacy_bytes,
-            reclaimable_bytes: legacy_bytes,
-            safe_auto: true,
-            locked: false,
-            reason: "canonical sessions/usage-ledger.sqlite 已接管；可安全移除遗留副本".to_owned(),
-            action_kind: "LegacyLedgerDuplicate",
-            action_meta: json!({
-                "canonical": ledger_db.display().to_string(),
-                "legacyBytes": legacy_bytes,
-            }),
-        }));
-    }
-    let sql_min_freelist = eff_autogc.resolved_sqlite_vacuum_min_freelist_pct();
-    let sql_min_wal = eff_autogc.resolved_sqlite_vacuum_min_wal_bytes();
-    if let Ok(sql_rep) =
-        crate::sqlite_maint::inspect_and_vacuum_sqlite(&crate::sqlite_maint::SqliteMaintOpts {
-            db_path: ledger_db.clone(),
-            min_freelist_pct: sql_min_freelist,
-            min_wal_bytes: sql_min_wal,
-            dry_run: true,
-        })
-    {
-        let needs_maint =
-            sql_rep.before_freelist_pct >= sql_min_freelist || sql_rep.wal_bytes >= sql_min_wal;
-        if needs_maint {
-            let est_recl = ((sql_rep.before_bytes as f64) * (sql_rep.before_freelist_pct / 100.0))
-                as u64
-                + sql_rep.wal_bytes;
+        let ledger_db = crate::usage_ledger::usage_ledger_db_path(out_dir);
+        if let Some((legacy_db, legacy_bytes)) =
+            crate::usage_ledger::superseded_legacy_ledger_bytes(out_dir)
+        {
             let id = alloc_id();
             candidates.push(build_candidate(CandidateSpec {
                 id,
                 category: "SqliteVacuum",
-                title: "SQLite 账本 WAL CheckPoint + VACUUM".to_owned(),
-                path: &ledger_db,
-                total_bytes_for_display: sql_rep.before_bytes + sql_rep.wal_bytes,
-                reclaimable_bytes: est_recl.max(1024),
+                title: "历史 SQLite 账本冗余副本".to_owned(),
+                path: &legacy_db,
+                total_bytes_for_display: legacy_bytes,
+                reclaimable_bytes: legacy_bytes,
                 safe_auto: true,
                 locked: false,
-                reason: format!(
-                    "碎片率 {:.1}%, WAL {:.1} MB, 执行无锁 VACUUM",
-                    sql_rep.before_freelist_pct,
-                    sql_rep.wal_bytes as f64 / 1_048_576.0
-                ),
-                action_kind: "SqliteVacuum",
+                reason: "canonical sessions/usage-ledger.sqlite 已接管；可安全移除遗留副本"
+                    .to_owned(),
+                action_kind: "LegacyLedgerDuplicate",
                 action_meta: json!({
-                    "freelistPct": sql_rep.before_freelist_pct,
-                    "walBytes": sql_rep.wal_bytes,
+                    "canonical": ledger_db.display().to_string(),
+                    "legacyBytes": legacy_bytes,
                 }),
             }));
+        }
+        let sql_min_freelist = eff_autogc.resolved_sqlite_vacuum_min_freelist_pct();
+        let sql_min_wal = eff_autogc.resolved_sqlite_vacuum_min_wal_bytes();
+        if let Ok(sql_rep) =
+            crate::sqlite_maint::inspect_and_vacuum_sqlite(&crate::sqlite_maint::SqliteMaintOpts {
+                db_path: ledger_db.clone(),
+                min_freelist_pct: sql_min_freelist,
+                min_wal_bytes: sql_min_wal,
+                dry_run: true,
+            })
+        {
+            let needs_maint =
+                sql_rep.before_freelist_pct >= sql_min_freelist || sql_rep.wal_bytes >= sql_min_wal;
+            if needs_maint {
+                let est_recl = ((sql_rep.before_bytes as f64)
+                    * (sql_rep.before_freelist_pct / 100.0)) as u64
+                    + sql_rep.wal_bytes;
+                let id = alloc_id();
+                candidates.push(build_candidate(CandidateSpec {
+                    id,
+                    category: "SqliteVacuum",
+                    title: "SQLite 账本 WAL CheckPoint + VACUUM".to_owned(),
+                    path: &ledger_db,
+                    total_bytes_for_display: sql_rep.before_bytes + sql_rep.wal_bytes,
+                    reclaimable_bytes: est_recl.max(1024),
+                    safe_auto: true,
+                    locked: false,
+                    reason: format!(
+                        "碎片率 {:.1}%, WAL {:.1} MB, 执行无锁 VACUUM",
+                        sql_rep.before_freelist_pct,
+                        sql_rep.wal_bytes as f64 / 1_048_576.0
+                    ),
+                    action_kind: "SqliteVacuum",
+                    action_meta: json!({
+                        "freelistPct": sql_rep.before_freelist_pct,
+                        "walBytes": sql_rep.wal_bytes,
+                    }),
+                }));
+            }
         }
     }
 
@@ -1047,6 +1054,7 @@ fn run_auto_gc_inner(
     }
 
     // 8. Optional Context Audit summary
+    #[cfg(feature = "sqlite-sessions")]
     let ctx_summary = if !opts.skip_context_audit {
         if let Ok(ca) = invoke_context_audit(&home, out_dir, opts.main_dir, policy, false, op_id) {
             serde_json::from_str::<Value>(&ca.agent_summary_json).ok()
@@ -1056,6 +1064,8 @@ fn run_auto_gc_inner(
     } else {
         None
     };
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let ctx_summary: Option<Value> = None;
 
     let vols_after = query_fixed_volumes();
     let c_after = dev_vol_free_from_list(&vols_after, &sys_drv)
@@ -1121,6 +1131,8 @@ fn run_auto_gc_inner(
             "rFreeGb": r_after.unwrap_or(0.0),
             "rUsedGb": r_used_after,
             "devSizeGb": r_size_after.unwrap_or(0.0),
+            "dataDriveFreeGb": data_free,
+            "dataWatermark": data_watermark,
             "watermarkMode": eff_autogc.normalized_watermark_mode(),
             "watermarkBefore": watermark,
             "watermarkAfter": watermark_after,

@@ -188,7 +188,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     );
     let min_bytes = opts.min_kb.max(1).saturating_mul(1024);
     let is_refs = is_refs_volume_path(&opts.root);
-    let mut by_size: HashMap<u64, Vec<(PathBuf, i64)>> = HashMap::new();
+    let mut sized_files: Vec<(u64, i64, PathBuf)> = Vec::new();
     let mut scanned_files = 0usize;
 
     if opts.root.is_dir() {
@@ -227,25 +227,22 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             }
             let mtime_ns = meta_mtime_ns(&meta);
             scanned_files += 1;
-            by_size
-                .entry(len)
-                .or_default()
-                .push((p.to_path_buf(), mtime_ns));
+            sized_files.push((len, mtime_ns, p.to_path_buf()));
         }
     }
 
-    let size_candidates: Vec<(u64, PathBuf, i64)> = by_size
-        .into_iter()
-        .filter(|(_, paths)| paths.len() >= 2)
-        .flat_map(|(sz, paths)| paths.into_iter().map(move |(p, mt)| (sz, p, mt)))
-        .collect();
-    let size_buckets = {
-        let mut s = std::collections::HashSet::new();
-        for (sz, _, _) in &size_candidates {
-            s.insert(*sz);
+    // Flat sort + contiguous grouping replaces HashMap<u64, Vec<(PathBuf, i64)>> (~203 KiB RawTable bloat).
+    sized_files.sort_unstable_by_key(|item| item.0);
+    let mut size_candidates: Vec<(u64, PathBuf, i64)> = Vec::new();
+    let mut size_buckets = 0usize;
+    for grp in sized_files.chunk_by(|a, b| a.0 == b.0) {
+        if grp.len() >= 2 {
+            size_buckets += 1;
+            for (sz, mt, p) in grp {
+                size_candidates.push((*sz, p.clone(), *mt));
+            }
         }
-        s.len()
-    };
+    }
 
     // Stage 2: Parallel 4 KiB head + tail partial hash with optional persistent edge cache (Czkawka pattern)
     let mut edge_cache = load_edge_cache(opts.cache_dir.as_deref());

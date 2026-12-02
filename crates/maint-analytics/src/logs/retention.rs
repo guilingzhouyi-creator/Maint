@@ -301,10 +301,10 @@ pub fn invoke_maint_log_retention(
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let prot_rxs: Vec<Regex> = lc
+        let prot_rxs: Vec<std::sync::Arc<Regex>> = lc
             .protected_patterns
             .iter()
-            .filter_map(|p| Regex::new(p).ok())
+            .filter_map(|p| maint_core::global_regex_pool().get_or_compile(p).ok())
             .collect();
         let is_prot = |name: &str| -> bool {
             never_set.contains(&name.to_ascii_lowercase())

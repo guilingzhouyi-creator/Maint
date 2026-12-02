@@ -933,6 +933,12 @@ pub fn effective_registered_rules(policy: &Policy) -> Vec<RegisteredRuleSpec> {
     merge_rule_specs(builtin_registered_rules(), &policy.registered_rules)
 }
 
+#[inline]
+#[must_use]
+pub fn resolve_rule_origin_opt(ori: &PathOriginSpec, env: &HostPathEnv) -> Option<PathBuf> {
+    resolve_origin_path(ori, env)
+}
+
 /// Build dynamic blindspot directory skip-list from all active zones & resolved rules so custom zones never double-count.
 #[must_use]
 pub fn collect_blindspot_skip_names(

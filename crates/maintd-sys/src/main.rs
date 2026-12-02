@@ -2,7 +2,6 @@
 
 mod supervisor;
 
-use clap::Parser;
 use maint_core::config::{expand_env_vars, Policy, PortsConfig};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
@@ -53,27 +52,75 @@ fn ports_file_sig(setup_dir: &Path) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "maintd-sys",
-    version,
-    about = "Elevated ProxyBridge Supervisor + Event DoH Guard"
-)]
+#[derive(Debug, Default)]
 struct Args {
     #[cfg(feature = "testing")]
-    #[arg(long)]
     self_test: bool,
-    #[arg(long)]
     once: bool,
-    #[arg(long)]
     root_dir: Option<PathBuf>,
-    #[arg(long)]
     main_dir: Option<PathBuf>,
-    #[arg(long)]
     skip_doh: bool,
     /// Windowless High-IL DoH wake/nudge entrypoint for Scheduled Tasks (`\DNS-DoH-Guard`).
-    #[arg(long)]
     bg_doh_nudge: bool,
+}
+
+impl Args {
+    fn try_parse_from<I, T>(iter: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        let mut out = Self::default();
+        let mut it = iter.into_iter().map(Into::into);
+        let _prog = it.next();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                #[cfg(feature = "testing")]
+                "--self-test" => out.self_test = true,
+                "--once" => out.once = true,
+                "--skip-doh" => out.skip_doh = true,
+                "--bg-doh-nudge" => out.bg_doh_nudge = true,
+                "--root-dir" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "missing --root-dir value".to_owned())?;
+                    out.root_dir = Some(PathBuf::from(v));
+                }
+                "--main-dir" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "missing --main-dir value".to_owned())?;
+                    out.main_dir = Some(PathBuf::from(v));
+                }
+                "-V" | "--version" => {
+                    return Err(format!("maintd-sys {}", env!("CARGO_PKG_VERSION")))
+                }
+                "-h" | "--help" => {
+                    return Err("maintd-sys [--once] [--skip-doh] [--bg-doh-nudge] [--root-dir PATH] [--main-dir PATH]".to_owned());
+                }
+                other => return Err(format!("unknown flag: {other}")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_cli() -> Self {
+        let raw: Vec<String> = std::env::args().collect();
+        match Self::try_parse_from(raw.iter().cloned()) {
+            Ok(a) => a,
+            Err(msg) => {
+                if raw
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-V" | "--version" | "-h" | "--help"))
+                {
+                    println!("{msg}");
+                    std::process::exit(0);
+                }
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -169,7 +216,7 @@ fn verify_admin_or_exit() -> bool {
 
 fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
-    let args = Args::parse();
+    let args = Args::parse_cli();
     let main_dir = resolve_main_dir(args.main_dir);
     let initial_snap = global_policy_pool().snapshot_for(&main_dir).ok();
     let mut policy = initial_snap

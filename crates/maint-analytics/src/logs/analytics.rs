@@ -12,7 +12,6 @@ use maint_core::logging::{get_line_utc, read_any_log_lines};
 use maint_core::redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text, sha1_hex8,
 };
-use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -59,7 +58,10 @@ pub fn get_maint_log_analytics(
         regex::escape(&j_ext)
     );
     let mut sources: Vec<PathBuf> = Vec::new();
-    if let (Ok(rot_rx), Ok(rd)) = (Regex::new(&rot_rx_str), std::fs::read_dir(&log_dir)) {
+    if let (Ok(rot_rx), Ok(rd)) = (
+        maint_core::global_regex_pool().get_or_compile(&rot_rx_str),
+        std::fs::read_dir(&log_dir),
+    ) {
         let mut arch: Vec<(DateTime<Utc>, PathBuf)> = rd
             .flatten()
             .filter_map(|e| {

@@ -6,7 +6,6 @@ use cascade::{
     append_user_log_cfg, apply_user_proxy_state, is_configured_upstream_proc, probe_exit_geoip,
     sync_wsl_timezone, ProxyStateCtx,
 };
-use clap::Parser;
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_core::config::{expand_env_vars, or_pos_u64, Policy, PortsConfig};
@@ -44,35 +43,82 @@ fn ports_file_sig(setup_dir: &Path) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "maintd-user",
-    version,
-    about = "Medium-IL Clash/Timezone Cascade + RuntimeGovernor"
-)]
+#[derive(Debug, Default)]
 struct Args {
     #[cfg(feature = "testing")]
-    #[arg(long)]
     self_test: bool,
-    #[arg(long)]
     once: bool,
-    #[arg(long)]
     dry_run: bool,
-    #[arg(long)]
     skip_governor: bool,
-    #[arg(long)]
     root_dir: Option<PathBuf>,
-    #[arg(long)]
     main_dir: Option<PathBuf>,
     /// Execute sibling `maint.exe` completely windowless (`CREATE_NO_WINDOW`) for Scheduled Tasks.
-    #[arg(long)]
     bg_exec: bool,
-    #[arg(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        requires = "bg_exec"
-    )]
     bg_args: Vec<String>,
+}
+
+impl Args {
+    fn try_parse_from<I, T>(iter: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        let mut out = Self::default();
+        let mut it = iter.into_iter().map(Into::into);
+        let _prog = it.next();
+        while let Some(arg) = it.next() {
+            if out.bg_exec {
+                out.bg_args.push(arg);
+                continue;
+            }
+            match arg.as_str() {
+                #[cfg(feature = "testing")]
+                "--self-test" => out.self_test = true,
+                "--once" => out.once = true,
+                "--dry-run" => out.dry_run = true,
+                "--skip-governor" => out.skip_governor = true,
+                "--bg-exec" => out.bg_exec = true,
+                "--root-dir" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "missing --root-dir value".to_owned())?;
+                    out.root_dir = Some(PathBuf::from(v));
+                }
+                "--main-dir" => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| "missing --main-dir value".to_owned())?;
+                    out.main_dir = Some(PathBuf::from(v));
+                }
+                "-V" | "--version" => {
+                    return Err(format!("maintd-user {}", env!("CARGO_PKG_VERSION")))
+                }
+                "-h" | "--help" => {
+                    return Err("maintd-user [--once] [--dry-run] [--skip-governor] [--root-dir PATH] [--main-dir PATH] [--bg-exec ...]".to_owned());
+                }
+                other => return Err(format!("unknown flag: {other}")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_cli() -> Self {
+        let raw: Vec<String> = std::env::args().collect();
+        match Self::try_parse_from(raw.iter().cloned()) {
+            Ok(a) => a,
+            Err(msg) => {
+                if raw
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-V" | "--version" | "-h" | "--help"))
+                {
+                    println!("{msg}");
+                    std::process::exit(0);
+                }
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -179,7 +225,7 @@ fn run_windowless_maint_exec(exe_p: Option<&Path>, main_dir: &Path, bg_args: &[S
 
 fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
-    let args = Args::parse();
+    let args = Args::parse_cli();
     let exe_p = std::env::current_exe().ok();
     let main_dir = resolve_maint_home(args.main_dir.as_deref(), exe_p.as_deref()).main_dir;
     if args.bg_exec {

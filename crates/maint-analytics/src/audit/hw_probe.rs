@@ -476,10 +476,8 @@ pub(super) fn summarize_process_telemetry(
             })
         })
         .collect();
-    rt_families.sort_by(|a, b| {
-        val_f64(b, "privMb")
-            .unwrap_or(0.0)
-            .total_cmp(&val_f64(a, "privMb").unwrap_or(0.0))
+    maint_core::sort_by_f64_key(&mut rt_families, true, |v| {
+        val_f64(v, "privMb").unwrap_or(0.0)
     });
     let dup_min = or_pos_f64(policy.thresholds.m6_dup_worker_min_mb, 500.0);
     let dup_fail = or_pos_f64(policy.thresholds.m6_dup_worker_fail_mb, 1500.0);
@@ -501,7 +499,7 @@ pub(super) fn summarize_process_telemetry(
         .collect();
     heavy_worker_families.truncate(8);
     rt_families.truncate(8);
-    heavy_worker_cands.sort_by(|a, b| b.private_mb.total_cmp(&a.private_mb));
+    maint_core::sort_by_f64_key(&mut heavy_worker_cands, true, |p| p.private_mb);
     let heavy_worker_details: Vec<Value> = heavy_worker_cands
         .into_iter()
         .take(12)

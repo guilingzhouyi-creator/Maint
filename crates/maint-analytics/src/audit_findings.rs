@@ -491,11 +491,25 @@ pub fn scan_audit_findings_dynamic(
     let zones = effective_recognition_zones(policy);
     let mut rules = effective_registered_rules(policy);
     rules.retain(|r| {
-        want_zone(&r.zone_id)
-            && (full_scan
-                || !(r.zone_id == ZONE_CACHES_BLINDSPOT
-                    && r.id == "A13"
-                    && !r.lock_procs.is_empty()))
+        if !want_zone(&r.zone_id) {
+            return false;
+        }
+        if !full_scan
+            && r.zone_id == ZONE_CACHES_BLINDSPOT
+            && r.id == "A13"
+            && !r.lock_procs.is_empty()
+        {
+            return false;
+        }
+        // Lightweight O(1) stat prune before dispatching rules to worker pool.
+        if let Some(ref ori) = r.origin {
+            if let Some(p) = crate::clean_catalog::resolve_rule_origin_opt(ori, &env) {
+                if !p.exists() {
+                    return false;
+                }
+            }
+        }
+        true
     });
 
     let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();

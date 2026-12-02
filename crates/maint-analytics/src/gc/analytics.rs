@@ -459,7 +459,7 @@ pub fn get_maint_gc_analytics(
     );
 
     let mut cats: Vec<CatAcc> = cat_acc.into_values().collect();
-    cats.sort_by(|a, b| b.mb.total_cmp(&a.mb));
+    maint_core::sort_by_f64_key(&mut cats, true, |c| c.mb);
     let by_category: Vec<GcCategorySummary> = cats
         .into_iter()
         .map(|c| {
@@ -488,7 +488,7 @@ pub fn get_maint_gc_analytics(
         .collect();
 
     let mut srcs: Vec<SrcAcc> = src_acc.into_values().collect();
-    srcs.sort_by(|a, b| {
+    srcs.sort_unstable_by(|a, b| {
         b.disk_mb
             .total_cmp(&a.disk_mb)
             .then_with(|| b.mem_mb.total_cmp(&a.mem_mb))

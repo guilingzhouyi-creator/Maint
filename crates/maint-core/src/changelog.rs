@@ -1,13 +1,19 @@
+#[cfg(feature = "dev-ops")]
 use crate::error::{MaintError, Result};
+#[cfg(feature = "dev-ops")]
 use crate::sync::{read_utf8_no_bom, write_atomic_utf8};
 use crate::version::SemVer3;
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "dev-ops")]
+use serde::Deserialize;
+use serde::Serialize;
+#[cfg(feature = "dev-ops")]
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 pub const RELEASE_PLACEHOLDER_MARKER: &str = "Automated release package";
 
+#[cfg(feature = "dev-ops")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecommendedBump {
@@ -16,6 +22,7 @@ pub enum RecommendedBump {
     Major,
 }
 
+#[cfg(feature = "dev-ops")]
 impl RecommendedBump {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -27,6 +34,7 @@ impl RecommendedBump {
     }
 }
 
+#[cfg(feature = "dev-ops")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangelogSection {
     Breaking,
@@ -36,6 +44,7 @@ pub enum ChangelogSection {
     Changed,
 }
 
+#[cfg(feature = "dev-ops")]
 impl ChangelogSection {
     #[must_use]
     pub const fn heading(self) -> &'static str {
@@ -49,6 +58,7 @@ impl ChangelogSection {
     }
 }
 
+#[cfg(feature = "dev-ops")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GitCommitInput {
     pub hash: String,
@@ -60,6 +70,7 @@ pub struct GitCommitInput {
     pub date_iso: String,
 }
 
+#[cfg(feature = "dev-ops")]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ParsedCommit {
     #[serde(rename = "shortHash")]
@@ -87,10 +98,12 @@ pub struct ChangelogLintReport {
     pub errors: Vec<String>,
 }
 
+#[cfg(feature = "dev-ops")]
 const VALID_TYPES: &[&str] = &[
     "feat", "fix", "perf", "refactor", "docs", "style", "test", "build", "ci", "chore",
 ];
 
+#[cfg(feature = "dev-ops")]
 /// Parse custom git log stream formatted with `--format=%H%x1f%h%x1f%s%x1f%b%x1f%ad%x1e --date=short`.
 #[must_use]
 pub fn parse_git_log_records(raw: &str) -> Vec<GitCommitInput> {
@@ -126,6 +139,7 @@ pub fn parse_git_log_records(raw: &str) -> Vec<GitCommitInput> {
     out
 }
 
+#[cfg(feature = "dev-ops")]
 fn split_conventional_header(subject: &str) -> Option<(&str, Option<&str>, bool, &str)> {
     let colon_idx = subject.find(':')?;
     let head = subject[..colon_idx].trim_end();
@@ -156,6 +170,7 @@ fn split_conventional_header(subject: &str) -> Option<(&str, Option<&str>, bool,
     Some((kind, scope, breaking, desc))
 }
 
+#[cfg(feature = "dev-ops")]
 /// Validate commit message file/content against Conventional Commits (allowing `Merge` / `Revert`).
 pub fn validate_commit_message(raw_msg: &str) -> Result<()> {
     let first_line = raw_msg
@@ -201,6 +216,7 @@ pub fn validate_commit_message(raw_msg: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "dev-ops")]
 /// Extract structured non-trailer bullet details from a commit message body.
 #[must_use]
 pub fn extract_commit_details(body: &str) -> Vec<String> {
@@ -235,6 +251,7 @@ pub fn extract_commit_details(body: &str) -> Vec<String> {
     details
 }
 
+#[cfg(feature = "dev-ops")]
 /// Parse one git commit into structured changelog metadata, filtering release-chore commits.
 #[must_use]
 pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
@@ -293,6 +310,7 @@ pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
     })
 }
 
+#[cfg(feature = "dev-ops")]
 /// Convert raw git commits into filtered `ParsedCommit` items.
 #[must_use]
 pub fn parse_commits_for_changelog(commits: &[GitCommitInput]) -> Vec<ParsedCommit> {
@@ -302,6 +320,7 @@ pub fn parse_commits_for_changelog(commits: &[GitCommitInput]) -> Vec<ParsedComm
         .collect()
 }
 
+#[cfg(feature = "dev-ops")]
 /// Recommend next SemVer bump tier strictly from parsed commit semantics.
 #[must_use]
 pub fn recommend_bump_from_commits(commits: &[ParsedCommit]) -> RecommendedBump {
@@ -314,6 +333,7 @@ pub fn recommend_bump_from_commits(commits: &[ParsedCommit]) -> RecommendedBump 
     RecommendedBump::Patch
 }
 
+#[cfg(feature = "dev-ops")]
 /// Extract trimmed body directly beneath `## [Unreleased]` up to the next `## [` heading.
 #[must_use]
 pub fn extract_unreleased_body(changelog_text: &str) -> String {
@@ -331,6 +351,7 @@ pub fn extract_unreleased_body(changelog_text: &str) -> String {
     lines[unrel_idx + 1..next_idx].join("\n").trim().to_owned()
 }
 
+#[cfg(feature = "dev-ops")]
 /// Render parsed commits grouped into Keep-a-Changelog sections, deduplicating short hashes already present in `filter_existing`.
 #[must_use]
 pub fn render_commits_markdown(commits: &[ParsedCommit], filter_existing: &str) -> String {
@@ -379,6 +400,7 @@ pub fn render_commits_markdown(commits: &[ParsedCommit], filter_existing: &str) 
     out.trim_end().to_owned()
 }
 
+#[cfg(feature = "dev-ops")]
 /// Compose release notes by fusing curated `## [Unreleased]` content with deduplicated commit sections.
 pub fn compose_release_body(
     changelog_text: &str,
@@ -405,6 +427,7 @@ pub fn compose_release_body(
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// Sync new unreleased commits idempotently into `## [Unreleased]` of `CHANGELOG.md`.
 pub fn sync_unreleased_section(changelog_path: &Path, commits: &[ParsedCommit]) -> Result<bool> {
     let text = read_utf8_no_bom(changelog_path)?;
@@ -665,6 +688,7 @@ fn rewrite_line_links(line: &str, deployed_root: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "dev-ops")]
     #[test]
     fn conventional_commit_parser_and_recommender_handle_all_tiers() {
         assert!(validate_commit_message("feat(cli): add changelog lint\n\n# comment").is_ok());

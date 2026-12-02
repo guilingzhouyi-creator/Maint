@@ -5,19 +5,18 @@ use maint_core::error::MaintError;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
     compose_release_body, compute_artifact_delta, extract_unreleased_body, extract_version_section,
-    find_repo_root_near, lint_changelog_text, parse_commits_for_changelog, parse_git_log_records,
-    parse_git_numstat, read_workspace_version, recommend_bump_from_commits,
-    render_release_dossier_markdown, sync_unreleased_section, validate_commit_message,
-    ArtifactDelta, BenchDeltaHighlight, ChangelogLintReport, CheckStatus, ParsedCommit,
-    RecommendedBump, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier, SemVer3,
-    VerificationGateEntry,
+    lint_changelog_text, parse_commits_for_changelog, parse_git_log_records, parse_git_numstat,
+    read_workspace_version, recommend_bump_from_commits, render_release_dossier_markdown,
+    sync_unreleased_section, validate_commit_message, ArtifactDelta, BenchDeltaHighlight,
+    ChangelogLintReport, CheckStatus, ParsedCommit, RecommendedBump, ReleaseBenchSummary,
+    ReleaseChangeSummary, ReleaseDossier, SemVer3, VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ChangelogPreviewReport {
@@ -53,31 +52,6 @@ pub(crate) struct ChangelogSyncReport {
     pub commits_count: usize,
     #[serde(rename = "renderedNotes")]
     pub rendered_notes: String,
-}
-
-pub(crate) fn find_dossier_sources(
-    repo_root: Option<&Path>,
-    source_bin_dir: &Path,
-    ver: SemVer3,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let md_name = format!("v{ver}.md");
-    let js_name = format!("release-manifest-v{ver}.json");
-    let mut candidates = Vec::new();
-    if let Some(root) = repo_root {
-        candidates.push(root.join("docs").join("releases"));
-    }
-    if let Some(parent) = source_bin_dir.parent() {
-        candidates.push(parent.join("docs").join("releases"));
-        candidates.push(parent.join("releases"));
-    }
-    for dir in candidates {
-        let md_p = dir.join(&md_name);
-        if md_p.is_file() {
-            let js_p = dir.join(&js_name);
-            return (Some(md_p), js_p.is_file().then_some(js_p));
-        }
-    }
-    (None, None)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -455,23 +429,6 @@ pub(crate) fn run_changelog_report(
         dossier,
         markdown,
     })
-}
-
-pub(crate) fn resolve_changelog_repo_root() -> anyhow::Result<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(r) = find_repo_root_near(&cwd) {
-            return Ok(r);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(r) = find_repo_root_near(&exe) {
-            return Ok(r);
-        }
-    }
-    Err(
-        MaintError::InvalidConfig("cannot locate workspace Cargo.toml repository root".to_owned())
-            .into(),
-    )
 }
 
 pub(crate) fn resolve_prev_release_tag(repo_root: &Path) -> Option<String> {

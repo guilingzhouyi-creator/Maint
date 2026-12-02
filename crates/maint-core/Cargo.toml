@@ -12,6 +12,7 @@ workspace = true
 [features]
 sqlite = ["dep:rusqlite"]
 testing = ["dep:parking_lot"]
+dev-ops = []
 
 [dependencies]
 aho-corasick.workspace = true

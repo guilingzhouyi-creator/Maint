@@ -34,7 +34,7 @@ unimplemented = "deny"
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }
 maint-win32 = { path = "crates/maint-win32" }
-maint-analytics = { path = "crates/maint-analytics" }
+maint-analytics = { path = "crates/maint-analytics", default-features = false }
 
 anyhow = "1.0"
 aho-corasick = "1.1"
@@ -46,7 +46,7 @@ libloading = "0.9"
 memchr = "2.8"
 parking_lot = "0.12"
 rayon = "1.12"
-regex = "1.13"
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 ruzstd = "0.9"
 serde = { version = "1.0", features = ["derive"] }
@@ -70,14 +70,28 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 debug-assertions = false
 overflow-checks = false
 strip = "symbols"
 panic = "abort"
 
+[profile.release.package.maint-core]
+opt-level = 3
+[profile.release.package.maint-win32]
+opt-level = 3
+[profile.release.package.maint-analytics]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = "s"
+[profile.release.package.heck]
+opt-level = "s"
+[profile.release.package.walkdir]
+opt-level = "s"
+[profile.release.package.rayon-core]
+opt-level = "s"
 [profile.release.package.serde]
 opt-level = "s"
 [profile.release.package.serde_json]
@@ -85,6 +99,10 @@ opt-level = "s"
 [profile.release.package.chrono]
 opt-level = "s"
 [profile.release.package.clap]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.clap_lex]
 opt-level = "s"
 [profile.release.package.libsqlite3-sys]
 opt-level = "s"

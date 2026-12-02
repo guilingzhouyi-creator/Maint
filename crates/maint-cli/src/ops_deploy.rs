@@ -1,5 +1,5 @@
+#[cfg(feature = "dev-ops")]
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
-use crate::ops_changelog::{find_dossier_sources, resolve_changelog_repo_root};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts, VerifyProdReport};
 use crate::uac_worker::{
     execute_uac_plan_inner, launch_uac_batch_with_worker, GitCommitSpec, SyncPair, UacDoneReport,
@@ -571,28 +571,33 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     if opts.run_bench {
-        let rep = run_bench_gate(&BenchGateOpts {
-            record: false,
-            exe_path: Some(src_maint.clone()),
-            live_home: opts.target_home.clone(),
-            baseline_path: None,
-            sandbox_only: true,
-            include_live_host_readonly: false,
-            skip_micro: true,
-            strict_baseline: false,
-            iterations: pol_cfg
-                .deploy_pipeline
-                .sandbox_verify_bench_iterations
-                .max(1),
-            out_json: None,
-            out_md: None,
-        })?;
-        if !rep.ok {
-            anyhow::bail!(
-                "pre-deploy sandbox benchmark gate failed (failures={})",
-                rep.fail_count
-            );
+        #[cfg(feature = "dev-ops")]
+        {
+            let rep = run_bench_gate(&BenchGateOpts {
+                record: false,
+                exe_path: Some(src_maint.clone()),
+                live_home: opts.target_home.clone(),
+                baseline_path: None,
+                sandbox_only: true,
+                include_live_host_readonly: false,
+                skip_micro: true,
+                strict_baseline: false,
+                iterations: pol_cfg
+                    .deploy_pipeline
+                    .sandbox_verify_bench_iterations
+                    .max(1),
+                out_json: None,
+                out_md: None,
+            })?;
+            if !rep.ok {
+                anyhow::bail!(
+                    "pre-deploy sandbox benchmark gate failed (failures={})",
+                    rep.fail_count
+                );
+            }
         }
+        #[cfg(not(feature = "dev-ops"))]
+        anyhow::bail!("deploy --run-bench requires maint-dev (--features dev-ops)");
     }
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
@@ -1189,6 +1194,48 @@ pub(crate) fn run_releases_show(
         "release dossier for v{ver} not found under {}\\releases or workspace docs/releases",
         main_dir.display()
     ))
+    .into())
+}
+
+pub(crate) fn find_dossier_sources(
+    repo_root: Option<&Path>,
+    source_bin_dir: &Path,
+    ver: SemVer3,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let md_name = format!("v{ver}.md");
+    let js_name = format!("release-manifest-v{ver}.json");
+    let mut candidates = Vec::new();
+    if let Some(root) = repo_root {
+        candidates.push(root.join("docs").join("releases"));
+    }
+    if let Some(parent) = source_bin_dir.parent() {
+        candidates.push(parent.join("docs").join("releases"));
+        candidates.push(parent.join("releases"));
+    }
+    for dir in candidates {
+        let md_p = dir.join(&md_name);
+        if md_p.is_file() {
+            let js_p = dir.join(&js_name);
+            return (Some(md_p), js_p.is_file().then_some(js_p));
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn resolve_changelog_repo_root() -> anyhow::Result<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(r) = find_repo_root_near(&cwd) {
+            return Ok(r);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(r) = find_repo_root_near(&exe) {
+            return Ok(r);
+        }
+    }
+    Err(maint_core::MaintError::InvalidConfig(
+        "cannot locate workspace Cargo.toml repository root".to_owned(),
+    )
     .into())
 }
 

@@ -1,10 +1,15 @@
+#[cfg(feature = "dev-ops")]
 use crate::changelog::{render_commits_markdown, ParsedCommit};
 use crate::error::{MaintError, Result};
+#[cfg(feature = "dev-ops")]
 use crate::math::round_n;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "dev-ops")]
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+#[cfg(feature = "dev-ops")]
 /// Objective pass/fail/not-run state for automated release verification gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -14,6 +19,7 @@ pub enum CheckStatus {
     NotRun,
 }
 
+#[cfg(feature = "dev-ops")]
 impl CheckStatus {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -25,6 +31,7 @@ impl CheckStatus {
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// One measured release verification step (`fmt`, `clippy`, `cargo test`, `PE32+`, `bench`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationGateEntry {
@@ -36,6 +43,7 @@ pub struct VerificationGateEntry {
     pub duration_ms: Option<u64>,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Per-subsystem code diff aggregation derived strictly from `git diff --numstat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AreaChangeStat {
@@ -47,6 +55,7 @@ pub struct AreaChangeStat {
     pub sample_paths: Vec<String>,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Full git diff provenance summary across a release range.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReleaseChangeSummary {
@@ -64,6 +73,7 @@ pub struct ReleaseChangeSummary {
     pub areas: Vec<AreaChangeStat>,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Binary artifact size, SHA-256 fingerprint, and objective delta vs prior baseline/release.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactDelta {
@@ -80,6 +90,7 @@ pub struct ArtifactDelta {
     pub delta_pct: Option<f64>,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Highlighted benchmark observation recorded from `maint bench`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchDeltaHighlight {
@@ -95,6 +106,7 @@ pub struct BenchDeltaHighlight {
     pub status: String,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Summary of benchmark execution for a release (or explicit `executed=false` when skipped).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReleaseBenchSummary {
@@ -110,6 +122,7 @@ pub struct ReleaseBenchSummary {
     pub highlights: Vec<BenchDeltaHighlight>,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Dual machine/human release report describing exact changes, verified improvements, and checksums.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseDossier {
@@ -167,6 +180,7 @@ pub struct DeploymentLedgerEntry {
     pub dossier_file: String,
 }
 
+#[cfg(feature = "dev-ops")]
 /// Map a repository-relative path into a deterministic logical subsystem bucket.
 #[must_use]
 pub fn classify_repo_area(rel_path: &str) -> &'static str {
@@ -190,6 +204,7 @@ pub fn classify_repo_area(rel_path: &str) -> &'static str {
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// Parse `git diff --numstat` output into deterministic per-area file and line change statistics.
 #[must_use]
 pub fn parse_git_numstat(
@@ -265,6 +280,7 @@ pub fn parse_git_numstat(
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// Extract an objective pass/fail/ignored summary from captured `cargo test` stdout/stderr.
 #[must_use]
 pub fn parse_cargo_test_summary(raw_output: &str) -> String {
@@ -313,6 +329,7 @@ pub fn parse_cargo_test_summary(raw_output: &str) -> String {
     )
 }
 
+#[cfg(feature = "dev-ops")]
 /// Compute exact binary byte/percent delta against a reference byte count when available.
 #[must_use]
 pub fn compute_artifact_delta(
@@ -342,6 +359,7 @@ pub fn compute_artifact_delta(
     }
 }
 
+#[cfg(feature = "dev-ops")]
 /// Render an objective, human-readable release dossier (`docs/releases/vX.Y.Z.md`) with zero fabricated metrics.
 #[must_use]
 pub fn render_release_dossier_markdown(d: &ReleaseDossier) -> String {
@@ -564,6 +582,7 @@ pub fn render_deployments_index_markdown(entries: &[DeploymentLedgerEntry]) -> S
 mod tests {
     use super::*;
 
+    #[cfg(feature = "dev-ops")]
     #[test]
     fn parse_git_numstat_groups_by_crate_and_sorts_deterministically() {
         let raw = "\
@@ -580,6 +599,7 @@ mod tests {
         assert_eq!(sum.areas[2].area, "docs");
     }
 
+    #[cfg(feature = "dev-ops")]
     #[test]
     fn parse_cargo_test_summary_aggregates_suites_objectively() {
         let raw = "\
@@ -594,6 +614,7 @@ test result: ok. 21 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fin
         );
     }
 
+    #[cfg(feature = "dev-ops")]
     #[test]
     fn render_release_dossier_marks_skipped_bench_explicitly_and_ledger_appends_cleanly() {
         let d = ReleaseDossier {
@@ -670,6 +691,37 @@ test result: ok. 21 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fin
                 let idx_md = render_deployments_index_markdown(&list);
                 assert!(idx_md.contains("[v0.2.5.md](v0.2.5.md)"));
                 assert!(idx_md.contains("`0.2.4`"));
+            }
+        }
+    }
+
+    #[test]
+    fn deployment_ledger_jsonl_and_index_round_trip_without_dev_ops() {
+        let mut shas = BTreeMap::new();
+        shas.insert("maint.exe".to_owned(), "abc".to_owned());
+        let row = DeploymentLedgerEntry {
+            schema: 1,
+            deployed_at_utc: "2026-12-02T00:05:00Z".to_owned(),
+            op_id: "deploy-1".to_owned(),
+            previous_deployed_version: Some("0.9.0".to_owned()),
+            version: "0.10.0".to_owned(),
+            source_git_commit: "deadbee".to_owned(),
+            git_tag: "v0.10.0".to_owned(),
+            toolchain: "stable-x86_64-pc-windows-gnu".to_owned(),
+            target_home: r"C:\Maintenance".to_owned(),
+            restart_daemons: true,
+            artifact_sha256s: shas,
+            dossier_file: "v0.10.0.md".to_owned(),
+        };
+        let jl = append_deployment_ledger_jsonl("", &row);
+        assert!(jl.is_ok());
+        if let Ok(text) = jl {
+            let parsed = parse_deployment_ledger(&text);
+            assert!(parsed.is_ok());
+            if let Ok(list) = parsed {
+                assert_eq!(list.len(), 1);
+                let idx_md = render_deployments_index_markdown(&list);
+                assert!(idx_md.contains("[v0.10.0.md](v0.10.0.md)"));
             }
         }
     }

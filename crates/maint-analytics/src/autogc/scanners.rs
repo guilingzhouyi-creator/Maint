@@ -52,6 +52,46 @@ pub fn evaluate_r_watermark(r_free_gb: Option<f64>, cfg: &AutoGcCfg) -> &'static
     evaluate_dev_watermark(r_free_gb, None, cfg)
 }
 
+/// Evaluate watched non-system data drives (`watched_data_drives`, e.g. `D:`) returning `(min_free_gb, watermark)`.
+#[must_use]
+pub fn evaluate_watched_data_drives(
+    vols: &[maint_win32::filesystem_ntfs::VolumeSpaceInfo],
+    cfg: &AutoGcCfg,
+) -> (Option<f64>, &'static str) {
+    let drives = cfg.resolved_watched_data_drives();
+    if drives.is_empty() {
+        return (None, "GREEN");
+    }
+    let mut min_free: Option<f64> = None;
+    for drv in drives {
+        let free_opt = vols
+            .iter()
+            .find(|v| {
+                v.drive
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(&drv)
+            })
+            .map(|v| v.free_gb)
+            .or_else(|| maint_win32::filesystem_ntfs::query_drive_free_gb(&drv));
+        if let Some(fg) = free_opt {
+            min_free = Some(min_free.map_or(fg, |cur| cur.min(fg)));
+        }
+    }
+    let Some(min_gb) = min_free else {
+        return (None, "GREEN");
+    };
+    let red = cfg.resolved_data_drive_red_gb();
+    let yellow = cfg.resolved_data_drive_yellow_gb().max(red);
+    let wm = if min_gb < red {
+        "RED"
+    } else if min_gb < yellow {
+        "YELLOW"
+    } else {
+        "GREEN"
+    };
+    (Some(round_n(min_gb, 2)), wm)
+}
+
 pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64 {
     cfg.resolved_sccache_cap_gb(watermark)
 }
@@ -205,6 +245,31 @@ fn is_kondo_skip_dir(name: &str) -> bool {
     )
 }
 
+fn is_kondo_monorepo_frontend_src(dir: &Path) -> bool {
+    let Some(nm) = dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let is_noise_sub = matches!(
+        nm,
+        "src"
+            | "test"
+            | "tests"
+            | "__tests__"
+            | "docs"
+            | "assets"
+            | "public"
+            | "static"
+            | "locales"
+            | "fixtures"
+            | "examples"
+            | "scripts"
+    );
+    is_noise_sub
+        && dir
+            .parent()
+            .is_some_and(|p| p.join("package.json").is_file() || p.join("pyproject.toml").is_file())
+}
+
 fn dir_has_leaf_project_marker(dir: &Path) -> bool {
     // Prune compiled/single-ecosystem leaves cleanly while allowing `package.json` / `pyproject.toml`
     // polyglot monorepos to keep descending for nested Cargo/Go/Gradle subprojects.
@@ -326,7 +391,8 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                             }
                             let nm = e.file_name().to_str().unwrap_or("");
                             if e.file_type().is_dir() {
-                                if is_kondo_skip_dir(nm) {
+                                if is_kondo_skip_dir(nm) || is_kondo_monorepo_frontend_src(e.path())
+                                {
                                     return false;
                                 }
                                 if e.path().parent().is_some_and(dir_has_leaf_project_marker) {

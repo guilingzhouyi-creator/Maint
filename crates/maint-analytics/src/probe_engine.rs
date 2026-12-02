@@ -53,6 +53,7 @@ impl HostRuleEvaluator {
         }
     }
 
+    #[cfg(feature = "sqlite-sessions")]
     fn eval_sqlite_matcher(
         resolved: &Path,
         table: Option<&str>,
@@ -124,6 +125,32 @@ impl HostRuleEvaluator {
         }
         eval.eval_ms = sw.elapsed().as_millis() as u64;
         eval
+    }
+
+    #[cfg(not(feature = "sqlite-sessions"))]
+    fn eval_sqlite_matcher(
+        resolved: &Path,
+        _table: Option<&str>,
+        _count_sql: Option<&str>,
+        min_size_mb: f64,
+    ) -> ProbeEvaluation {
+        let sz = resolved.metadata().map(|m| m.len()).unwrap_or(0);
+        ProbeEvaluation {
+            resolved_path: Some(resolved.display().to_string()),
+            exists: resolved.is_file(),
+            total_bytes: sz,
+            matched_logical_bytes: if (sz as f64 / 1_048_576.0) >= min_size_mb {
+                sz
+            } else {
+                0
+            },
+            matched_physical_bytes: if (sz as f64 / 1_048_576.0) >= min_size_mb {
+                sz
+            } else {
+                0
+            },
+            ..Default::default()
+        }
     }
 }
 

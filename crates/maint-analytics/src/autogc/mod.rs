@@ -9,7 +9,7 @@ pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 pub use runner::{run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
 pub use scanners::{
     collect_redundant_incremental_sessions, discover_cargo_registry_src_roots,
-    evaluate_dev_watermark, evaluate_r_watermark,
+    evaluate_dev_watermark, evaluate_r_watermark, evaluate_watched_data_drives,
 };
 
 #[cfg(test)]
@@ -75,6 +75,40 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.watermark_red_pct = 15.0;
         cfg.sccache_cap_red_gb = 9.0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn watched_data_drives_evaluate_thresholds_and_validate() {
+        let mut cfg = AutoGcCfg {
+            watched_data_drives: vec!["d:\\".to_owned(), "D:".to_owned()],
+            data_drive_yellow_gb: 50.0,
+            data_drive_red_gb: 25.0,
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolved_watched_data_drives(), vec!["D:".to_owned()]);
+        let mk_vol = |free_gb: f64| maint_win32::filesystem_ntfs::VolumeSpaceInfo {
+            drive: "D:\\".to_owned(),
+            fs: "NTFS".to_owned(),
+            size_gb: 500.0,
+            free_gb,
+            free_pct: (free_gb / 500.0) * 100.0,
+            used_pct: 100.0 - (free_gb / 500.0) * 100.0,
+        };
+        assert_eq!(
+            super::evaluate_watched_data_drives(&[mk_vol(60.0)], &cfg),
+            (Some(60.0), "GREEN")
+        );
+        assert_eq!(
+            super::evaluate_watched_data_drives(&[mk_vol(42.5)], &cfg),
+            (Some(42.5), "YELLOW")
+        );
+        assert_eq!(
+            super::evaluate_watched_data_drives(&[mk_vol(19.0)], &cfg),
+            (Some(19.0), "RED")
+        );
+
+        cfg.data_drive_red_gb = 60.0;
         assert!(cfg.validate().is_err());
     }
 
@@ -349,5 +383,46 @@ mod tests {
             let kept = fs::read_to_string(&rep_p).unwrap_or_default();
             assert!(kept.contains("\"sentinel\":true"));
         }
+    }
+
+    #[test]
+    fn kondo_discovery_prunes_frontend_src_while_keeping_nested_cargo_manifests() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let app = td.path().join("web-app");
+        let nm = app.join("node_modules/pkg");
+        let fe_src = app.join("src/components");
+        let tauri_tgt = app.join("src-tauri/target/debug");
+        let sub_rust = app.join("fractal-git/target/debug");
+        let _ = fs::create_dir_all(&nm);
+        let _ = fs::create_dir_all(&fe_src);
+        let _ = fs::create_dir_all(&tauri_tgt);
+        let _ = fs::create_dir_all(&sub_rust);
+        let _ = fs::write(app.join("package.json"), "{}");
+        let _ = fs::write(nm.join("index.js"), "x");
+        let _ = fs::write(fe_src.join("App.tsx"), "x");
+        let _ = fs::write(app.join("src-tauri/Cargo.toml"), "[package]\nname=\"t\"");
+        let _ = fs::write(tauri_tgt.join("a.rlib"), "0123456789");
+        let _ = fs::write(app.join("fractal-git/Cargo.toml"), "[package]\nname=\"f\"");
+        let _ = fs::write(sub_rust.join("b.rlib"), "0123456789");
+
+        let pol = maint_core::config::Policy {
+            code_roots: vec![td.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let found = super::scanners::discover_dev_projects_kondo(&pol, td.path());
+        let roots: Vec<String> = found
+            .iter()
+            .filter_map(|p| {
+                p.root_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        assert!(roots.contains(&"web-app".to_owned()), "roots={roots:?}");
+        assert!(roots.contains(&"src-tauri".to_owned()), "roots={roots:?}");
+        assert!(roots.contains(&"fractal-git".to_owned()), "roots={roots:?}");
     }
 }

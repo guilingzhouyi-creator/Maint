@@ -10,6 +10,7 @@ use super::probe_helpers::{
     resolve_findings_summary, AuditHistoryInput, ResolveFindingsInput,
 };
 use crate::charts::val_f64;
+#[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::build_maint_gc_trend_report;
 use crate::logs::{get_maint_log_analytics, LogFilterOpts};
@@ -206,6 +207,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         .transpose()?;
     let sec_val = (matches!(opts.scope, AuditScope::Full | AuditScope::Security))
         .then(|| build_security_section(&policy, opts.main_dir));
+    #[cfg(feature = "sqlite-sessions")]
     let ctx_val = (opts.scope == AuditScope::Context || opts.include_context)
         .then(|| {
             invoke_context_audit(&home, &out_dir, opts.main_dir, &policy, false, &op_id)
@@ -213,6 +215,8 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
                 .and_then(|c| serde_json::from_str::<Value>(&c.agent_summary_json).ok())
         })
         .flatten();
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let ctx_val: Option<Value> = None;
 
     let registry = super::rules::ConstraintRegistry::from_policy_and_dir(&policy, opts.main_dir);
     let constraints =

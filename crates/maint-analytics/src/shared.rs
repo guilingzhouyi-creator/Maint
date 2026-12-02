@@ -124,11 +124,8 @@ fn summarize_phase_families(
             })
         })
         .collect();
-    out.sort_by(|a, b| {
-        b.get("privMb")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            .total_cmp(&a.get("privMb").and_then(Value::as_f64).unwrap_or(0.0))
+    maint_core::sort_by_f64_key(&mut out, true, |v| {
+        v.get("privMb").and_then(Value::as_f64).unwrap_or(0.0)
     });
     out.truncate(5);
     out
@@ -196,7 +193,7 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
         }
     }
 
-    offenders.sort_by(|a, b| b.0.total_cmp(&a.0));
+    maint_core::sort_by_f64_key(&mut offenders, true, |x| x.0);
     offenders.truncate(6);
     let startup_offenders: Vec<String> = offenders.into_iter().map(|(_, s)| s).collect();
 

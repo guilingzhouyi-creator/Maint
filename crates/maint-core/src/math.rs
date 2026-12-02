@@ -25,6 +25,26 @@ pub fn round_n(val: f64, digits: i32) -> f64 {
     (val * f).round() / f
 }
 
+/// Non-inlined unstable `f64::total_cmp` slice sorter eliminating DriftSort stable-sort monomorph bloat (~800 KiB).
+#[inline(never)]
+pub fn sort_f64_by_total(slice: &mut [f64], descending: bool) {
+    if descending {
+        slice.sort_unstable_by(|a, b| b.total_cmp(a));
+    } else {
+        slice.sort_unstable_by(f64::total_cmp);
+    }
+}
+
+/// Non-inlined unstable key-based float sorter for audit/report structs.
+#[inline(never)]
+pub fn sort_by_f64_key<T>(slice: &mut [T], descending: bool, mut key: impl FnMut(&T) -> f64) {
+    if descending {
+        slice.sort_unstable_by(|a, b| key(b).total_cmp(&key(a)));
+    } else {
+        slice.sort_unstable_by(|a, b| key(a).total_cmp(&key(b)));
+    }
+}
+
 #[inline]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {

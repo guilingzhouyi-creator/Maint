@@ -19,12 +19,16 @@ pub mod version;
 pub use capabilities::{
     build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot,
 };
+#[cfg(feature = "dev-ops")]
 pub use changelog::{
-    compose_release_body, extract_commit_details, extract_unreleased_body, extract_version_section,
-    lint_changelog_text, parse_commits_for_changelog, parse_conventional_commit,
-    parse_git_log_records, recommend_bump_from_commits, render_commits_markdown,
-    rewrite_unresolvable_doc_links_for_prod, sync_unreleased_section, validate_commit_message,
-    ChangelogLintReport, GitCommitInput, ParsedCommit, RecommendedBump,
+    compose_release_body, extract_commit_details, extract_unreleased_body,
+    parse_commits_for_changelog, parse_conventional_commit, parse_git_log_records,
+    recommend_bump_from_commits, render_commits_markdown, sync_unreleased_section,
+    validate_commit_message, GitCommitInput, ParsedCommit, RecommendedBump,
+};
+pub use changelog::{
+    extract_version_section, lint_changelog_text, rewrite_unresolvable_doc_links_for_prod,
+    ChangelogLintReport,
 };
 pub use config::{
     catalog, expand_env_vars, normalize_win_path, DeployPipelineCfg, DnsDohConfig, DnsHealthState,
@@ -45,7 +49,9 @@ pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
     validate_utf8_no_bom_nl,
 };
-pub use math::{format_utc_iso, now_iso_utc, percent_decode, round_n};
+pub use math::{
+    format_utc_iso, now_iso_utc, percent_decode, round_n, sort_by_f64_key, sort_f64_by_total,
+};
 pub use pal::{
     with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
     NoopLockPort, PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort, SystemClockPort,
@@ -64,11 +70,14 @@ pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
 };
 pub use release_report::{
-    append_deployment_ledger_jsonl, classify_repo_area, compute_artifact_delta,
-    parse_cargo_test_summary, parse_deployment_ledger, parse_git_numstat,
-    render_deployments_index_markdown, render_release_dossier_markdown, AreaChangeStat,
-    ArtifactDelta, BenchDeltaHighlight, CheckStatus, DeploymentLedgerEntry, ReleaseBenchSummary,
-    ReleaseChangeSummary, ReleaseDossier, VerificationGateEntry,
+    append_deployment_ledger_jsonl, parse_deployment_ledger, render_deployments_index_markdown,
+    DeploymentLedgerEntry,
+};
+#[cfg(feature = "dev-ops")]
+pub use release_report::{
+    classify_repo_area, compute_artifact_delta, parse_cargo_test_summary, parse_git_numstat,
+    render_release_dossier_markdown, AreaChangeStat, ArtifactDelta, BenchDeltaHighlight,
+    CheckStatus, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier, VerificationGateEntry,
 };
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
@@ -84,9 +93,11 @@ pub use sync::{
     sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, strip_utf8_bom,
     sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
 };
+pub use version::SemVer3;
+#[cfg(feature = "dev-ops")]
 pub use version::{
     compute_next_version, read_workspace_version, stamp_changelog_release,
-    stamp_changelog_with_notes, write_workspace_version_atomic, BumpIntent, SemVer3,
+    stamp_changelog_with_notes, write_workspace_version_atomic, BumpIntent,
 };
 
 #[cfg(test)]

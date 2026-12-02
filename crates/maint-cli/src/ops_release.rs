@@ -486,16 +486,53 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         });
     }
 
-    let (_, build_ms) = run_cargo_captured(
+    let (_, build_cli_ms) = run_cargo_captured(
         &repo_root,
-        &["build", "--release", "--locked", "--bins"],
-        "cargo build --release --bins",
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "maint-cli",
+            "--bin",
+            "maint",
+        ],
+        "cargo build --release maint",
     )?;
+    let (_, build_user_ms) = run_cargo_captured(
+        &repo_root,
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "maintd-user",
+            "--bin",
+            "maintd-user",
+        ],
+        "cargo build --release maintd-user",
+    )?;
+    let (_, build_sys_ms) = run_cargo_captured(
+        &repo_root,
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "maintd-sys",
+            "--bin",
+            "maintd-sys",
+        ],
+        "cargo build --release maintd-sys",
+    )?;
+    let build_ms = build_cli_ms + build_user_ms + build_sys_ms;
     gates.push(VerificationGateEntry {
         name: "release binary build".to_owned(),
-        command: "cargo build --release --locked --bins".to_owned(),
+        command: "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)"
+            .to_owned(),
         status: CheckStatus::Pass,
-        summary: "built stripped PE32+ release binaries (`--locked`)".to_owned(),
+        summary: "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)"
+            .to_owned(),
         duration_ms: Some(build_ms),
     });
 

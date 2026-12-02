@@ -27,7 +27,31 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
+
+fn compile_cached_regex(pat: &str) -> Option<Arc<Regex>> {
+    let clean = pat.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    maint_core::global_regex_pool().get_or_compile(clean).ok()
+}
+
+fn versioned_ext_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    #[allow(clippy::expect_used)]
+    RX.get_or_init(|| {
+        Regex::new(r"^(.*)-(\d+(?:\.\d+)+)(?:-(?:win32|linux|darwin|alpine)-[a-z0-9]+)?$")
+            .expect("static regex")
+    })
+}
+
+fn numeric_tail_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    #[allow(clippy::expect_used)]
+    RX.get_or_init(|| Regex::new(r"^(.*)-(\d+)$").expect("static regex"))
+}
 
 /// Decode a local VS Code `file:///` URI (`file:///c%3A/...`) into a Windows `PathBuf`, ignoring remote/virtual URIs.
 #[must_use]
@@ -106,13 +130,11 @@ fn is_ascii_guid(s: &str) -> bool {
 }
 
 fn dir_or_file_bytes(p: &Path) -> u64 {
-    if p.is_file() {
-        return p.metadata().map(|m| m.len()).unwrap_or(0);
+    match fs::metadata(p) {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(m) if m.is_dir() => get_dir_stats_fast(p, false).logical_bytes,
+        _ => 0,
     }
-    if p.is_dir() {
-        return get_dir_stats_fast(p, false).logical_bytes;
-    }
-    0
 }
 
 fn is_dir_locked(dir: &Path) -> bool {
@@ -154,7 +176,7 @@ fn append_line(log_file: &Path, line: &str) {
 struct CleanRunCtx<'a> {
     policy: &'a Policy,
     opts: &'a CleanOpts<'a>,
-    log_file: &'a Path,
+    log_buf: String,
     dry_run: bool,
     is_cargo: bool,
     home: &'a str,
@@ -170,28 +192,38 @@ struct CleanRunCtx<'a> {
 }
 
 impl<'a> CleanRunCtx<'a> {
+    fn log_line(&mut self, line: &str) {
+        use std::fmt::Write as _;
+        let ts = Utc::now().format("%H:%M:%S");
+        let _ = writeln!(self.log_buf, "[{ts}] {line}");
+    }
+
     fn remove_safe(&mut self, cur_cat: &str, target: &Path, contents_only: bool) {
-        if target.as_os_str().is_empty() || !target.exists() {
+        self.remove_safe_with_known(cur_cat, target, None, contents_only);
+    }
+
+    fn remove_safe_with_known(
+        &mut self,
+        cur_cat: &str,
+        target: &Path,
+        known_bytes: Option<u64>,
+        contents_only: bool,
+    ) {
+        if target.as_os_str().is_empty() || (known_bytes.is_none() && !target.exists()) {
             return;
         }
         if self.policy.is_protected_path(target) {
-            append_line(
-                self.log_file,
-                &format!("REFUSED_PROTECTED: {}", target.display()),
-            );
+            self.log_line(&format!("REFUSED_PROTECTED: {}", target.display()));
             return;
         }
-        let b_bytes = dir_or_file_bytes(target);
+        let b_bytes = known_bytes.unwrap_or_else(|| dir_or_file_bytes(target));
         let b_mb = round_n(b_bytes as f64 / 1_048_576.0, 2);
         if b_bytes == 0 {
             return;
         }
         let target_str = target.display().to_string();
         if self.dry_run {
-            append_line(
-                self.log_file,
-                &format!("DRYRUN {b_mb:>8.1} MB  {target_str}"),
-            );
+            self.log_line(&format!("DRYRUN {b_mb:>8.1} MB  {target_str}"));
             self.actions.push(CleanActionResult {
                 category: cur_cat.to_owned(),
                 target: target_str,
@@ -209,10 +241,9 @@ impl<'a> CleanRunCtx<'a> {
         let freed_bytes = b_bytes.saturating_sub(a_bytes);
         let freed_mb = round_n(freed_bytes as f64 / 1_048_576.0, 2);
         let skipped = res.unwrap_or(1) as usize;
-        append_line(
-            self.log_file,
-            &format!("RESULT {b_mb:>8.1} -> {a_mb:>8.1} MB (skipped={skipped})  {target_str}"),
-        );
+        self.log_line(&format!(
+            "RESULT {b_mb:>8.1} -> {a_mb:>8.1} MB (skipped={skipped})  {target_str}"
+        ));
         if freed_mb > 0.0 {
             let drv = gc_drive_key(&target_str, "");
             let cn = gc_clean_category_name(cur_cat, &target_str);
@@ -248,38 +279,51 @@ pub struct CleanupRuleSpec {
 }
 
 fn clean_a1_temp(ctx: &mut CleanRunCtx<'_>) {
-    let excl_rx = Regex::new(&ctx.policy.a1_temp_exclude_regex).ok();
-    let cut_days = Utc::now() - Duration::days(ctx.opts.max_temp_days.max(1));
-    let cut_swap = Utc::now() - Duration::hours(24);
+    let excl_rx = compile_cached_regex(&ctx.policy.a1_temp_exclude_regex);
+    let now_sys = std::time::SystemTime::now();
+    let cut_days = now_sys
+        .checked_sub(StdDuration::from_secs(
+            (ctx.opts.max_temp_days.max(1) as u64) * 86_400,
+        ))
+        .unwrap_or(now_sys);
+    let cut_swap = now_sys
+        .checked_sub(StdDuration::from_secs(24 * 3600))
+        .unwrap_or(now_sys);
     if let Ok(entries) = fs::read_dir(ctx.temp_dir) {
         for ent in entries.flatten() {
-            let p = ent.path();
-            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if nm.starts_with("proc-macro-srv") && p.is_dir() {
+            let name_os = ent.file_name();
+            let nm = name_os.to_str().unwrap_or("");
+            let is_dir = ent.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir && nm.starts_with("proc-macro-srv") {
                 continue;
             }
             if excl_rx.as_ref().is_some_and(|r| r.is_match(nm)) {
                 continue;
             }
-            let mt = ent
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(chrono::DateTime::<Utc>::from)
-                .unwrap_or_else(Utc::now);
-            if p.is_dir() && is_ascii_guid(nm) && mt < cut_swap {
+            let Ok(meta) = ent.metadata() else {
+                continue;
+            };
+            let mt = meta.modified().unwrap_or(now_sys);
+            if is_dir && is_ascii_guid(nm) && mt < cut_swap {
+                let p = ent.path();
                 let sf = p.join("swap.vhdx");
                 if sf.is_file() && !is_file_locked(&sf) {
                     ctx.remove_safe("A1", &p, false);
                 }
                 continue;
             }
-            if mt < cut_days
-                || (p.is_dir()
-                    && mt < cut_swap
-                    && fs::read_dir(&p).is_ok_and(|mut it| it.next().is_none()))
-            {
-                ctx.remove_safe("A1", &p, false);
+            if mt < cut_days {
+                let p = ent.path();
+                if is_dir {
+                    ctx.remove_safe("A1", &p, false);
+                } else if meta.len() > 0 {
+                    ctx.remove_safe_with_known("A1", &p, Some(meta.len()), false);
+                }
+            } else if is_dir && mt < cut_swap {
+                let p = ent.path();
+                if fs::read_dir(&p).is_ok_and(|mut it| it.next().is_none()) {
+                    ctx.remove_safe("A1", &p, false);
+                }
             }
         }
     }
@@ -375,15 +419,12 @@ fn clean_single_chromium_ide_store(
                 }
             }
         }
-        if let Ok(rx) =
-            Regex::new(r"^(.*)-(\d+(?:\.\d+)+)(?:-(?:win32|linux|darwin|alpine)-[a-z0-9]+)?$")
-        {
-            let stale = eval_versioned_subdirs(&StdFileSystemPort, &ext_dir, &rx, 2, false);
-            for ent in stale {
-                let target = ext_dir.join(&ent.name);
-                if target.is_dir() && !is_dir_locked(&target) {
-                    ctx.remove_safe("A3", &target, false);
-                }
+        let rx = versioned_ext_rx();
+        let stale = eval_versioned_subdirs(&StdFileSystemPort, &ext_dir, rx, 2, false);
+        for ent in stale {
+            let target = ext_dir.join(&ent.name);
+            if target.is_dir() && !is_dir_locked(&target) {
+                ctx.remove_safe("A3", &target, false);
             }
         }
     }
@@ -409,6 +450,7 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
 }
 
 /// Prune `event` table inside a SQLite conversation DB (`A5 opencode.db`) while strictly preserving `session`/`message`/`part` (R6).
+#[cfg(feature = "sqlite-sessions")]
 pub fn prune_sqlite_event_table(db_path: &Path, dry_run: bool) -> Result<(u64, u64, u64, bool)> {
     if !db_path.is_file() {
         return Ok((0, 0, 0, true));
@@ -448,13 +490,18 @@ pub fn prune_sqlite_event_table(db_path: &Path, dry_run: bool) -> Result<(u64, u
     ))
 }
 
+#[cfg(not(feature = "sqlite-sessions"))]
+pub fn prune_sqlite_event_table(_db_path: &Path, _dry_run: bool) -> Result<(u64, u64, u64, bool)> {
+    Ok((0, 0, 0, true))
+}
+
 fn clean_a5_opencode_events(ctx: &mut CleanRunCtx<'_>) {
     let procs = snapshot_process_names();
     let active = procs
         .iter()
         .any(|p| p.name_lower.trim_end_matches(".exe").contains("opencode"));
     if active {
-        append_line(ctx.log_file, "SKIP_RUNNING_OPENCODE: A5");
+        ctx.log_line("SKIP_RUNNING_OPENCODE: A5");
         return;
     }
     let db_path = Path::new(ctx.home).join(r".local\share\opencode\opencode.db");
@@ -462,10 +509,7 @@ fn clean_a5_opencode_events(ctx: &mut CleanRunCtx<'_>) {
         return;
     }
     let Ok((cnt, before_b, after_b, ok)) = prune_sqlite_event_table(&db_path, ctx.dry_run) else {
-        append_line(
-            ctx.log_file,
-            "WARN_SQLITE_A5: opencode.db open/prune failed",
-        );
+        ctx.log_line("WARN_SQLITE_A5: opencode.db open/prune failed");
         return;
     };
     if cnt == 0 {
@@ -475,12 +519,9 @@ fn clean_a5_opencode_events(ctx: &mut CleanRunCtx<'_>) {
     let a_mb = round_n(after_b as f64 / 1_048_576.0, 2);
     let freed_mb = round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 2);
     let target_str = db_path.display().to_string();
-    append_line(
-        ctx.log_file,
-        &format!(
-            "A5 opencode.db event_rows={cnt} integrity_ok={ok} {b_mb:.1}->{a_mb:.1} MB (freed={freed_mb:.1} MB)"
-        ),
-    );
+    ctx.log_line(&format!(
+        "A5 opencode.db event_rows={cnt} integrity_ok={ok} {b_mb:.1}->{a_mb:.1} MB (freed={freed_mb:.1} MB)"
+    ));
     if !ctx.dry_run && freed_mb > 0.0 {
         let drv = gc_drive_key(&target_str, "");
         self_record_external_clean(ctx, "A5", &target_str, &drv, freed_mb);
@@ -770,13 +811,12 @@ fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(ctx.localapp).join("ms-playwright"));
     if pw_root.is_dir() {
-        if let Ok(rx) = Regex::new(r"^(.*)-(\d+)$") {
-            let stale = eval_versioned_subdirs(&StdFileSystemPort, &pw_root, &rx, 2, true);
-            for ent in stale {
-                let target = pw_root.join(&ent.name);
-                if target.is_dir() && !is_dir_locked(&target) {
-                    ctx.remove_safe("A13", &target, false);
-                }
+        let rx = numeric_tail_rx();
+        let stale = eval_versioned_subdirs(&StdFileSystemPort, &pw_root, rx, 2, true);
+        for ent in stale {
+            let target = pw_root.join(&ent.name);
+            if target.is_dir() && !is_dir_locked(&target) {
+                ctx.remove_safe("A13", &target, false);
             }
         }
     }
@@ -794,10 +834,13 @@ fn clean_b4_codex(ctx: &mut CleanRunCtx<'_>) {
 fn clean_a15_scoped_dirs(ctx: &mut CleanRunCtx<'_>) {
     if let Ok(entries) = fs::read_dir(ctx.temp_dir) {
         for ent in entries.flatten() {
-            let p = ent.path();
-            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if p.is_dir() && nm.starts_with("scoped_dir") && !is_dir_locked(&p) {
-                ctx.remove_safe("A15", &p, false);
+            let name_os = ent.file_name();
+            let nm = name_os.to_str().unwrap_or("");
+            if nm.starts_with("scoped_dir") && ent.file_type().is_ok_and(|t| t.is_dir()) {
+                let p = ent.path();
+                if !is_dir_locked(&p) {
+                    ctx.remove_safe("A15", &p, false);
+                }
             }
         }
     }
@@ -903,7 +946,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     let mut ctx = CleanRunCtx {
         policy: &policy,
         opts: &opts,
-        log_file: &log_file,
+        log_buf: String::with_capacity(4096),
         dry_run,
         is_cargo,
         home: &home,
@@ -921,7 +964,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     let env = build_host_path_env(&policy);
     let reg_rules = effective_registered_rules(&policy);
     for cat in &opts.categories {
-        append_line(&log_file, &format!("--- Category {cat} ---"));
+        ctx.log_line(&format!("--- Category {cat} ---"));
         if let Some(spec) = CLEANUP_RULES.iter().find(|r| r.id == cat.as_str()) {
             (spec.run)(&mut ctx);
             continue;
@@ -936,7 +979,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                 running_lower.contains(lp.trim_end_matches(".exe").to_ascii_lowercase().as_str())
             });
             if locked {
-                append_line(&log_file, &format!("SKIP_LOCKED_RULE: {}", rule.id));
+                ctx.log_line(&format!("SKIP_LOCKED_RULE: {}", rule.id));
                 continue;
             }
             let Some(ref origin) = rule.origin else {
@@ -959,15 +1002,13 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                     exclude_regex,
                     ..
                 } => {
-                    let rx = (!exclude_regex.trim().is_empty())
-                        .then(|| Regex::new(exclude_regex).ok())
-                        .flatten();
+                    let rx = compile_cached_regex(exclude_regex);
                     for ent in eval_aged_entries(
                         &StdFileSystemPort,
                         &SystemClockPort,
                         &target,
                         *min_age_days,
-                        rx.as_ref(),
+                        rx.as_deref(),
                     ) {
                         ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
                     }
@@ -978,7 +1019,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                     numeric_tail,
                     ..
                 } => {
-                    if let Ok(rx) = Regex::new(regex) {
+                    if let Some(rx) = compile_cached_regex(regex) {
                         for ent in eval_versioned_subdirs(
                             &StdFileSystemPort,
                             &target,
@@ -1041,7 +1082,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     }
 
     if opts.include_wsl || policy.wsl_clean.include_in_clean {
-        append_line(&log_file, "--- WSL opt-in T1 safe clean ---");
+        ctx.log_line("--- WSL opt-in T1 safe clean ---");
         let wsl_res =
             crate::wsl_clean::run_wsl_safe_clean(&policy, &out_dir, dry_run, !opts.include_wsl)?;
         if !wsl_res.skipped {
@@ -1066,7 +1107,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                 });
             }
         } else {
-            append_line(&log_file, &format!("WSL_SKIP: {}", wsl_res.skip_reason));
+            ctx.log_line(&format!("WSL_SKIP: {}", wsl_res.skip_reason));
         }
     }
 
@@ -1074,7 +1115,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         let exp = expand_env_vars(raw_p);
         let low = exp.to_ascii_lowercase();
         if is_cargo && (low.contains("target") || low.contains("cargo")) {
-            append_line(&log_file, &format!("SKIP_RUNNING_CARGO: {exp}"));
+            ctx.log_line(&format!("SKIP_RUNNING_CARGO: {exp}"));
             continue;
         }
         ctx.remove_safe("EXPLICIT", Path::new(&exp), false);
@@ -1086,8 +1127,14 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         mut items,
         actions,
         tot_mb,
+        log_buf,
         ..
     } = ctx;
+    if !log_buf.is_empty() {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file) {
+            let _ = f.write_all(log_buf.as_bytes());
+        }
+    }
 
     let m1_after = query_drive_free_gb(&sys_drv).unwrap_or(0.0);
     let r_after = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
@@ -1120,7 +1167,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     });
 
     if !dry_run && tot_mb >= 0.1 {
-        items.sort_by(|a, b| b.mb.total_cmp(&a.mb));
+        maint_core::sort_by_f64_key(&mut items, true, |x| x.mb);
         items.truncate(12);
         let log_leaf = log_file
             .file_name()
@@ -1233,6 +1280,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite-sessions")]
     #[test]
     fn prune_sqlite_event_table_deletes_only_events_and_keeps_sessions() {
         let Ok(td) = tempfile::tempdir() else {

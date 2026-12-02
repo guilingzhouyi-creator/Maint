@@ -13,16 +13,20 @@ bench = false
 [lints]
 workspace = true
 
+[features]
+default = ["sqlite-sessions"]
+sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:ruzstd"]
+
 [dependencies]
-maint-core = { workspace = true, features = ["sqlite"] }
+maint-core.workspace = true
 maint-win32.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 memchr.workspace = true
 rayon.workspace = true
 regex.workspace = true
-rusqlite.workspace = true
-ruzstd.workspace = true
+rusqlite = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 walkdir.workspace = true

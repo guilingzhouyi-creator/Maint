@@ -3,9 +3,20 @@ name = "maint-cli"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "maint_cli"
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "maint"
 path = "src/main.rs"
+bench = false
+
+[[bin]]
+name = "maint-dev"
+path = "src/bin/maint_dev.rs"
+required-features = ["dev-ops"]
 bench = false
 
 [[test]]
@@ -17,11 +28,12 @@ workspace = true
 
 [features]
 testing = ["maint-core/testing"]
+dev-ops = ["maint-core/dev-ops"]
 
 [dependencies]
 maint-core.workspace = true
 maint-win32.workspace = true
-maint-analytics.workspace = true
+maint-analytics = { workspace = true, features = ["sqlite-sessions"] }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

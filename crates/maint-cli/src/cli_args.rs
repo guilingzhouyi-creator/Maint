@@ -314,6 +314,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         no_auto_rollback: bool,
     },
+    #[cfg(feature = "dev-ops")]
     /// Increment three-part SemVer (auto PATCH or explicit MINOR/MAJOR), verify, build stripped PE32+ bins, and package ZIP + SHA256SUMS
     Release {
         #[arg(long)]
@@ -351,6 +352,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         git_tag: bool,
     },
+    #[cfg(feature = "dev-ops")]
     /// Run 3-layer zero-regression benchmark and SLA verification gate
     Bench {
         #[arg(long)]
@@ -394,6 +396,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         ignore_hw_guard: bool,
     },
+    #[cfg(feature = "dev-ops")]
     /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report
     Changelog {
         #[command(subcommand)]
@@ -429,6 +432,7 @@ pub(crate) enum ReleasesCmd {
     },
 }
 
+#[cfg(feature = "dev-ops")]
 #[derive(Debug, Subcommand)]
 pub(crate) enum ChangelogCmd {
     /// Preview categorized changelog notes and recommended SemVer bump since previous tag (T0 read-only)
