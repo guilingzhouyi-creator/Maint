@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
+### Added
+- **core,win32,analytics,cli**: Stage 18 probe precision, FileId hardlink dedup, PrefixTrie, ProbeIR generics, and MCP custom AutoGC discovery (`c8e97f9`)
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

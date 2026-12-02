@@ -1,0 +1,261 @@
+{
+  "schema": 1,
+  "version": "0.7.0",
+  "previousVersion": "0.6.0",
+  "releaseDate": "2026-12-02",
+  "generatedAtUtc": "2026-12-02T10:47:22Z",
+  "sourceRange": "v0.6.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "",
+  "commits": [
+    {
+      "shortHash": "c8e97f9",
+      "kind": "feat",
+      "scope": "core,win32,analytics,cli",
+      "description": "Stage 18 probe precision, FileId hardlink dedup, PrefixTrie, ProbeIR generics, and MCP custom AutoGC discovery",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.6.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 28,
+    "insertions": 2860,
+    "deletions": 376,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 11,
+        "insertions": 1056,
+        "deletions": 266,
+        "samplePaths": [
+          "crates/maint-analytics/benches/analytics_hotpaths.rs",
+          "crates/maint-analytics/src/audit_findings.rs",
+          "crates/maint-analytics/src/autogc/cargo_buckets.rs",
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/autogc/rules.rs",
+          "crates/maint-analytics/src/autogc/runner.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 9,
+        "insertions": 1130,
+        "deletions": 95,
+        "samplePaths": [
+          "crates/maint-core/benches/core_hotpaths.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/config/prefix_trie.rs",
+          "crates/maint-core/src/lib.rs",
+          "crates/maint-core/src/pool.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 5,
+        "insertions": 380,
+        "deletions": 6,
+        "samplePaths": [
+          "crates/maint-cli/src/agent_ops.rs",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/protocol.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 3,
+        "insertions": 294,
+        "deletions": 9,
+        "samplePaths": [
+          "crates/maint-win32/benches/win32_probes.rs",
+          "crates/maint-win32/src/filesystem_ntfs.rs",
+          "crates/maint-win32/src/lib.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 10686976,
+      "sha256": "36a1cdeb912b2d8667bfb79b1c3ca627a29e3a10d1c3ad4b3385c5da20d8512f",
+      "prevBytes": 10497024,
+      "prevSource": "v0.6.0",
+      "deltaBytes": 189952,
+      "deltaPct": 1.81
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 3211264,
+      "sha256": "8784a4e4efd00c64b8e0968750e9ee78bf71fc1c9cee65035d8e33e9a7800e2e",
+      "prevBytes": 3185152,
+      "prevSource": "v0.6.0",
+      "deltaBytes": 26112,
+      "deltaPct": 0.82
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 7084544,
+      "sha256": "1c7f87c6d01754df9e553568308757a15fe5af0cbeee51c876a3e1ce4fe521f8",
+      "prevBytes": 6948352,
+      "prevSource": "v0.6.0",
+      "deltaBytes": 136192,
+      "deltaPct": 1.96
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 2,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 9527808.0,
+        "current": 10686976.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 12.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2887168.0,
+        "current": 3211264.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 11.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 7407616.0,
+        "current": 7084544.0,
+        "maxSla": 9000000.0,
+        "deltaPct": -4.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_nt",
+        "unit": "us",
+        "baseline": 14199.55,
+        "current": 21662.1,
+        "maxSla": 50000.0,
+        "deltaPct": 52.6,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_query_analytics_1k",
+        "unit": "us",
+        "baseline": 1531.7,
+        "current": 1369.1,
+        "maxSla": 15000.0,
+        "deltaPct": -10.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 145.67,
+        "current": 177.5,
+        "maxSla": 300.0,
+        "deltaPct": 21.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 1029.38,
+        "current": 1141.82,
+        "maxSla": 2500.0,
+        "deltaPct": 10.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 148.46,
+        "current": 166.66,
+        "maxSla": 2500.0,
+        "deltaPct": 12.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 501.06,
+        "current": 1157.48,
+        "maxSla": 2000.0,
+        "deltaPct": 131.0,
+        "status": "WARN"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1179
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 18945
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 289
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "147 passed, 0 failed, 0 ignored across 8 active suites (11 total test targets)",
+      "durationMs": 58189
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked --bins",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries (`--locked`)",
+      "durationMs": 152561
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.7.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=2)",
+      "durationMs": 118728
+    }
+  ]
+}
