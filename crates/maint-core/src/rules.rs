@@ -124,6 +124,32 @@ pub enum RuleMatcherSpec {
         #[serde(rename = "checkIntegrity", default)]
         check_integrity: bool,
     },
+    /// Generalized SQLite health & bloat matcher (read-only audit + optional prune/VACUUM on an allowed table).
+    SqliteHealth {
+        #[serde(default)]
+        table: Option<String>,
+        #[serde(rename = "countSql", default)]
+        count_sql: Option<String>,
+        #[serde(rename = "checkIntegrity", default)]
+        check_integrity: bool,
+        #[serde(rename = "minSizeMb", default)]
+        min_size_mb: f64,
+    },
+    /// Zero-byte zombie empty directories older than `min_age_hours`.
+    ZombieEmptyDirs {
+        #[serde(rename = "minAgeHours", default)]
+        min_age_hours: u32,
+    },
+    /// Generalized aged oversized logs / stale `.bak`/`.old` files respecting path exclusions.
+    AgedLogsAndBackups {
+        extensions: Vec<String>,
+        #[serde(rename = "minSizeBytes", default)]
+        min_size_bytes: u64,
+        #[serde(rename = "minAgeDays", default)]
+        min_age_days: u32,
+        #[serde(rename = "excludePathRegex", default)]
+        exclude_path_regex: String,
+    },
     RecycleBinQuery,
     OrphanRegistryAndPathAudit,
     ReadOnlyNotice,
@@ -526,6 +552,25 @@ where
                     r.id
                 )));
             }
+            RuleMatcherSpec::AgedLogsAndBackups {
+                extensions,
+                exclude_path_regex,
+                ..
+            } => {
+                if extensions.is_empty() || extensions.iter().any(|e| e.trim().is_empty()) {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "AgedLogsAndBackups in rule `{}` requires non-empty extensions",
+                        r.id
+                    )));
+                }
+                if !exclude_path_regex.trim().is_empty() && Regex::new(exclude_path_regex).is_err()
+                {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "invalid excludePathRegex in rule `{}`: {exclude_path_regex}",
+                        r.id
+                    )));
+                }
+            }
             _ => {}
         }
         if r.cleanable {
@@ -623,6 +668,30 @@ pub fn eval_versioned_subdirs(
         stale.extend(items.into_iter().skip(1).map(|(_, ent)| ent));
     }
     stale
+}
+
+/// Pure matcher identifying empty zombie subdirectories older than `min_age_hours`.
+#[must_use]
+pub fn eval_zombie_empty_dirs(
+    fs: &dyn FileSystemPort,
+    clock: &dyn ClockPort,
+    dir: &Path,
+    min_age_hours: u32,
+    exclude_rx: Option<&Regex>,
+) -> Vec<DirEntryMeta> {
+    let Ok(entries) = fs.read_dir_entries(dir) else {
+        return Vec::new();
+    };
+    let cutoff = clock.now_utc() - Duration::hours(i64::from(min_age_hours.max(1)));
+    entries
+        .into_iter()
+        .filter(|e| e.is_dir && e.modified_utc < cutoff)
+        .filter(|e| exclude_rx.is_none_or(|rx| !rx.is_match(&e.name)))
+        .filter(|e| {
+            let sub = dir.join(&e.name);
+            fs.read_dir_entries(&sub).is_ok_and(|kids| kids.is_empty())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -724,5 +793,27 @@ mod tests {
         let stale_pw = eval_versioned_subdirs(&fs, Path::new(r"Z:\pw"), &pw_rx, 2, true);
         assert_eq!(stale_pw.len(), 1);
         assert_eq!(stale_pw[0].name, "chromium-1140");
+
+        fs.insert_dir_entry(r"Z:\Zombies", "empty_old", true, 0, now - Duration::days(3));
+        fs.insert_dir_entry(
+            r"Z:\Zombies",
+            "fresh_empty",
+            true,
+            0,
+            now - Duration::hours(2),
+        );
+        fs.insert_dir_entry(r"Z:\Zombies", "dsh-skip", true, 0, now - Duration::days(5));
+        fs.insert_dir_entry(r"Z:\Zombies", "non_empty", true, 0, now - Duration::days(5));
+        fs.insert_dir_entry(
+            r"Z:\Zombies\non_empty",
+            "keep.txt",
+            false,
+            12,
+            now - Duration::days(5),
+        );
+        let zombies =
+            eval_zombie_empty_dirs(&fs, &clock, Path::new(r"Z:\Zombies"), 24, rx.as_ref());
+        assert_eq!(zombies.len(), 1);
+        assert_eq!(zombies[0].name, "empty_old");
     }
 }

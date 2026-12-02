@@ -11,8 +11,8 @@ use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
 use maint_core::math::{percent_decode, round_n};
 use maint_core::pal::{StdFileSystemPort, SystemClockPort};
 use maint_core::rules::{
-    eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, resolve_origin_path,
-    RuleMatcherSpec,
+    eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, eval_zombie_empty_dirs,
+    resolve_origin_path, RuleMatcherSpec,
 };
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::filesystem_ntfs::{
@@ -58,6 +58,7 @@ pub struct CleanOpts<'a> {
     pub paths: Vec<String>,
     pub approve: bool,
     pub max_temp_days: i64,
+    pub include_wsl: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -278,32 +279,55 @@ fn clean_a1_temp(ctx: &mut CleanRunCtx<'_>) {
             }
         }
     }
+    // Clean aged zero-byte zombie empty directories in %TEMP% safely.
+    let zombie_hours = u32::try_from(ctx.opts.max_temp_days.max(1) * 24).unwrap_or(168);
+    for z in eval_zombie_empty_dirs(
+        &StdFileSystemPort,
+        &SystemClockPort,
+        ctx.temp_dir,
+        zombie_hours,
+        excl_rx.as_ref(),
+    ) {
+        if !z.name.starts_with("proc-macro-srv") {
+            ctx.remove_safe("A1", &ctx.temp_dir.join(&z.name), false);
+        }
+    }
 }
 
-fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
-    let ws_dir = Path::new(ctx.appdata).join(r"Code\User\workspaceStorage");
-    if let Ok(entries) = fs::read_dir(&ws_dir) {
-        for ent in entries.flatten() {
-            let d = ent.path();
-            let wj = d.join("workspace.json");
-            if wj.is_file() {
-                if let Ok(raw) = fs::read_to_string(&wj) {
-                    if let Ok(v) =
-                        serde_json::from_str::<serde_json::Value>(maint_core::strip_utf8_bom(&raw))
-                    {
-                        let uri_opt = v
-                            .get("folder")
-                            .and_then(|x| x.as_str())
-                            .or_else(|| v.get("workspace").and_then(|x| x.as_str()));
-                        if let Some(uri) = uri_opt {
-                            if let Some(target_path) = decode_vscode_file_uri(uri) {
-                                let drive_ok = target_path
-                                    .to_str()
-                                    .and_then(|s| s.get(..2))
-                                    .map(|drv| PathBuf::from(format!("{drv}\\")).is_dir())
-                                    .unwrap_or(false);
-                                if drive_ok && !target_path.exists() {
-                                    ctx.remove_safe("A3", &d, false);
+fn clean_single_chromium_ide_store(
+    ctx: &mut CleanRunCtx<'_>,
+    app_dir_name: &str,
+    ext_dir_name: &str,
+    lock_names: &[&str],
+    procs: &[maint_win32::WinProcessName],
+    clean_stale_workspaces: bool,
+) {
+    let base_app = Path::new(ctx.appdata).join(app_dir_name);
+    if clean_stale_workspaces {
+        let ws_dir = base_app.join(r"User\workspaceStorage");
+        if let Ok(entries) = fs::read_dir(&ws_dir) {
+            for ent in entries.flatten() {
+                let d = ent.path();
+                let wj = d.join("workspace.json");
+                if wj.is_file() {
+                    if let Ok(raw) = fs::read_to_string(&wj) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                            maint_core::strip_utf8_bom(&raw),
+                        ) {
+                            let uri_opt = v
+                                .get("folder")
+                                .and_then(|x| x.as_str())
+                                .or_else(|| v.get("workspace").and_then(|x| x.as_str()));
+                            if let Some(uri) = uri_opt {
+                                if let Some(target_path) = decode_vscode_file_uri(uri) {
+                                    let drive_ok = target_path
+                                        .to_str()
+                                        .and_then(|s| s.get(..2))
+                                        .map(|drv| PathBuf::from(format!("{drv}\\")).is_dir())
+                                        .unwrap_or(false);
+                                    if drive_ok && !target_path.exists() {
+                                        ctx.remove_safe("A3", &d, false);
+                                    }
                                 }
                             }
                         }
@@ -312,40 +336,36 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
             }
         }
     }
-    ctx.remove_safe(
-        "A3",
-        &Path::new(ctx.appdata).join(r"Code\CachedExtensionVSIXs"),
-        true,
-    );
-    let cd_dir = Path::new(ctx.appdata).join(r"Code\CachedData");
-    if let Ok(entries) = fs::read_dir(&cd_dir) {
-        let mut dirs: Vec<_> = entries
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .map(|e| {
-                let mt = e
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                (mt, e.path())
-            })
-            .collect();
-        dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, old_d) in dirs.into_iter().skip(1) {
-            ctx.remove_safe("A3", &old_d, false);
+
+    let ide_busy = procs.iter().any(|p| {
+        let nm = p.name_lower.trim_end_matches(".exe");
+        lock_names.contains(&nm)
+    });
+
+    if !ide_busy {
+        ctx.remove_safe("A3", &base_app.join("CachedExtensionVSIXs"), true);
+        let cd_dir = base_app.join("CachedData");
+        if let Ok(entries) = fs::read_dir(&cd_dir) {
+            let mut dirs: Vec<_> = entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| {
+                    let mt = e
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    (mt, e.path())
+                })
+                .collect();
+            dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, old_d) in dirs.into_iter().skip(1) {
+                ctx.remove_safe("A3", &old_d, false);
+            }
         }
     }
 
-    // Also prune obsolete/old multi-version VS Code extensions when VS Code & rust-analyzer are not active.
-    let procs = snapshot_process_names();
-    let ide_busy = procs.iter().any(|p| {
-        matches!(
-            p.name_lower.trim_end_matches(".exe"),
-            "code" | "rust-analyzer" | "rust-analyzer-proc-macro-srv"
-        )
-    });
-    let ext_dir = Path::new(ctx.home).join(r".vscode\extensions");
+    let ext_dir = Path::new(ctx.home).join(ext_dir_name).join("extensions");
     if !ide_busy && ext_dir.is_dir() {
         let obs_path = ext_dir.join(".obsolete");
         if obs_path.is_file() {
@@ -375,6 +395,25 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
                 }
             }
         }
+    }
+}
+
+fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
+    let procs = snapshot_process_names();
+    clean_single_chromium_ide_store(
+        ctx,
+        "Code",
+        ".vscode",
+        &["code", "rust-analyzer", "rust-analyzer-proc-macro-srv"],
+        &procs,
+        true,
+    );
+    for (app_dir, ext_dir, locks) in [
+        ("Antigravity", ".antigravity", &["antigravity"][..]),
+        ("Cursor", ".cursor", &["cursor"][..]),
+        ("Windsurf", ".windsurf", &["windsurf"][..]),
+    ] {
+        clean_single_chromium_ide_store(ctx, app_dir, ext_dir, locks, &procs, false);
     }
 }
 
@@ -539,8 +578,29 @@ fn clean_a8_updaters(ctx: &mut CleanRunCtx<'_>) {
         for ent in entries.flatten() {
             let p = ent.path();
             let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if p.is_dir() && (nm.ends_with("-updater") || nm.starts_with("app_shell_cache_")) {
+            if !p.is_dir() {
+                continue;
+            }
+            if nm.ends_with("-updater") || nm.starts_with("app_shell_cache_") {
                 ctx.remove_safe("A8", &p, true);
+                continue;
+            }
+            // Squirrel updater residue: preserve RELEASES while removing cached `packages\*.nupkg`.
+            if p.join("Update.exe").is_file() {
+                let pkg_dir = p.join("packages");
+                if let Ok(pkgs) = fs::read_dir(&pkg_dir) {
+                    for pk in pkgs.flatten() {
+                        let pp = pk.path();
+                        if pp.is_file()
+                            && pp
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("nupkg"))
+                        {
+                            ctx.remove_safe("A8", &pp, false);
+                        }
+                    }
+                }
             }
         }
     }
@@ -554,13 +614,128 @@ fn clean_a10_ipch(ctx: &mut CleanRunCtx<'_>) {
     );
 }
 
+fn clean_crashpad_reports_under(ctx: &mut CleanRunCtx<'_>, root: &Path, depth: usize) {
+    if depth > 3 || !root.is_dir() {
+        return;
+    }
+    let cp_rep = root.join(r"Crashpad\reports");
+    if cp_rep.is_dir() {
+        if let Ok(files) = fs::read_dir(&cp_rep) {
+            for f in files.flatten() {
+                let fp = f.path();
+                if fp.is_file()
+                    && fp
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dmp"))
+                    && !is_file_locked(&fp)
+                {
+                    ctx.remove_safe("A12", &fp, false);
+                }
+            }
+        }
+        return;
+    }
+    if depth < 3 {
+        if let Ok(subs) = fs::read_dir(root) {
+            for s in subs.flatten() {
+                let sp = s.path();
+                let nm = sp.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                if sp.is_dir() && !matches!(nm, "Temp" | "Packages" | "WinGet" | "cache") {
+                    clean_crashpad_reports_under(ctx, &sp, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+fn clean_aged_large_logs_under(
+    ctx: &mut CleanRunCtx<'_>,
+    root: &Path,
+    depth: usize,
+    cut_utc: chrono::DateTime<Utc>,
+    min_bytes: u64,
+) {
+    if depth > 3 || !root.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nm_low = nm.to_ascii_lowercase();
+        if p.is_dir() {
+            if depth < 3
+                && !matches!(
+                    nm_low.as_str(),
+                    "temp"
+                        | "packages"
+                        | "winget"
+                        | "pc-maintenance"
+                        | ".minecraft"
+                        | "saved games"
+                )
+                && !nm_low.contains("terraria")
+            {
+                clean_aged_large_logs_under(ctx, &p, depth + 1, cut_utc, min_bytes);
+            }
+            continue;
+        }
+        let is_log =
+            nm_low.ends_with(".log") || nm_low.ends_with(".log.1") || nm_low.ends_with(".log.old");
+        if !is_log {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if meta.len() < min_bytes {
+            continue;
+        }
+        let mt = meta
+            .modified()
+            .ok()
+            .map(chrono::DateTime::<Utc>::from)
+            .unwrap_or_else(Utc::now);
+        if mt < cut_utc && !is_file_locked(&p) {
+            ctx.remove_safe("A12", &p, false);
+        }
+    }
+}
+
 fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
     let cd_dir = Path::new(ctx.localapp).join("CrashDumps");
     if let Ok(entries) = fs::read_dir(&cd_dir) {
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("dmp") {
+            if p.extension().and_then(|s| s.to_str()) == Some("dmp") && !is_file_locked(&p) {
                 ctx.remove_safe("A12", &p, false);
+            }
+        }
+    }
+    for base in [Path::new(ctx.localapp), Path::new(ctx.appdata)] {
+        clean_crashpad_reports_under(ctx, base, 0);
+        let cut_7d = Utc::now() - Duration::days(7);
+        clean_aged_large_logs_under(ctx, base, 0, cut_7d, 5 * 1024 * 1024);
+    }
+    let thumb_dir = Path::new(ctx.localapp).join(r"Microsoft\Windows\Explorer");
+    let cut_7d = Utc::now() - Duration::days(7);
+    if let Ok(entries) = fs::read_dir(&thumb_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if nm.to_ascii_lowercase().starts_with("thumbcache_") && p.is_file() {
+                let mt = ent
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(chrono::DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                if mt < cut_7d && !is_file_locked(&p) {
+                    ctx.remove_safe("A12", &p, false);
+                }
             }
         }
     }
@@ -816,8 +991,66 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                 RuleMatcherSpec::DirSize => {
                     ctx.remove_safe(&rule.id, &target, true);
                 }
+                RuleMatcherSpec::ZombieEmptyDirs { min_age_hours } => {
+                    for z in eval_zombie_empty_dirs(
+                        &StdFileSystemPort,
+                        &SystemClockPort,
+                        &target,
+                        *min_age_hours,
+                        None,
+                    ) {
+                        ctx.remove_safe(&rule.id, &target.join(&z.name), false);
+                    }
+                }
+                RuleMatcherSpec::SqliteHealth {
+                    table: Some(tbl), ..
+                } if tbl == "event" && target.is_file() => {
+                    if let Ok((cnt, before_b, after_b, ok)) =
+                        prune_sqlite_event_table(&target, dry_run)
+                    {
+                        if cnt > 0 && !dry_run && ok && before_b > after_b {
+                            self_record_external_clean(
+                                &mut ctx,
+                                &rule.id,
+                                &target.display().to_string(),
+                                &sys_drv,
+                                round_n((before_b - after_b) as f64 / 1_048_576.0, 2),
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    if opts.include_wsl || policy.wsl_clean.include_in_clean {
+        append_line(&log_file, "--- WSL opt-in T1 safe clean ---");
+        let wsl_res =
+            crate::wsl_clean::run_wsl_safe_clean(&policy, &out_dir, dry_run, !opts.include_wsl)?;
+        if !wsl_res.skipped {
+            for act in wsl_res.actions {
+                if !dry_run && act.status == "CLEANED" && act.freed_mb >= 0.05 {
+                    self_record_external_clean(
+                        &mut ctx,
+                        &act.id,
+                        &act.target,
+                        &format!("WSL:{}", wsl_res.distro),
+                        act.freed_mb,
+                    );
+                }
+                ctx.actions.push(CleanActionResult {
+                    category: act.id,
+                    target: act.target,
+                    before_mb: act.freed_mb,
+                    after_mb: 0.0,
+                    freed_mb: act.freed_mb,
+                    skipped: usize::from(act.status == "DRYRUN"),
+                    status: act.status,
+                });
+            }
+        } else {
+            append_line(&log_file, &format!("WSL_SKIP: {}", wsl_res.skip_reason));
         }
     }
 
@@ -962,6 +1195,7 @@ mod tests {
             paths: vec![],
             approve: false,
             max_temp_days: 7,
+            include_wsl: false,
         });
         assert!(
             dry.is_ok(),
@@ -975,6 +1209,7 @@ mod tests {
             paths: vec![],
             approve: true,
             max_temp_days: 7,
+            include_wsl: false,
         });
         assert!(
             approved.is_err(),

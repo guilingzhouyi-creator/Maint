@@ -24,7 +24,7 @@ pub use policy::{
     AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DevMemorySyncCfg,
     DohDefaultsCfg, GeminiGovCfg, InferenceGovCfg, McpProfileCfg, MemoryBridgeCfg,
     NetworkProfileCfg, Policy, RuntimeMonCfg, ScanZoneCfg, SystemTuningCfg, ThresholdsCfg,
-    WorkspaceAliasCfg, WslGovCfg,
+    WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
 };
 
 #[inline]

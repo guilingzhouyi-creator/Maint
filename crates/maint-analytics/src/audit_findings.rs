@@ -471,6 +471,64 @@ fn measure_registered_rule(
             }
             Some(dbp.metadata().map(|m| m.len()).unwrap_or(0))
         }
+        RuleMatcherSpec::SqliteHealth {
+            table,
+            count_sql,
+            min_size_mb,
+            ..
+        } => {
+            let dbp = p_opt?;
+            if !dbp.is_file() {
+                return None;
+            }
+            let sz = dbp.metadata().map(|m| m.len()).unwrap_or(0);
+            if (sz as f64 / 1_048_576.0) < *min_size_mb {
+                return Some(0);
+            }
+            if let Some(sql_txt) = count_sql.as_ref().filter(|s| !s.trim().is_empty()) {
+                let con = rusqlite::Connection::open_with_flags(
+                    dbp,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .ok()?;
+                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
+                let cnt: i64 = con.query_row(sql_txt, [], |r| r.get(0)).unwrap_or(0);
+                if cnt <= 0 {
+                    return Some(0);
+                }
+            } else if let Some(tbl) = table.as_ref().filter(|s| !s.trim().is_empty()) {
+                let con = rusqlite::Connection::open_with_flags(
+                    dbp,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .ok()?;
+                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
+                let cnt: i64 = con
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| r.get(0))
+                    .unwrap_or(0);
+                if cnt <= 0 {
+                    return Some(0);
+                }
+            }
+            Some(sz)
+        }
+        RuleMatcherSpec::ZombieEmptyDirs { min_age_hours } => {
+            let dir = p_opt?;
+            if !dir.is_dir() {
+                return None;
+            }
+            let cnt = maint_core::eval_zombie_empty_dirs(
+                &std_fs,
+                &maint_core::SystemClockPort,
+                dir,
+                *min_age_hours,
+                None,
+            )
+            .len() as u64;
+            Some(cnt * 4096)
+        }
         _ => {
             let p = p_opt?;
             if !p.exists() {
@@ -601,6 +659,23 @@ pub fn scan_audit_findings_dynamic(
                 .or_default()
                 .extend(list);
         }
+        if full_scan {
+            let venv_issues = collect_dev_stale_venvs(policy);
+            by_zone
+                .entry(ZONE_DEV_DRIVE.to_owned())
+                .or_default()
+                .extend(venv_issues.clone());
+            items.extend(venv_issues);
+        }
+    }
+
+    if full_scan && want_zone(ZONE_CACHES_BLINDSPOT) {
+        let a6 = collect_a6_multi_version_dirs(policy);
+        by_zone
+            .entry(ZONE_CACHES_BLINDSPOT.to_owned())
+            .or_default()
+            .extend(a6.clone());
+        items.extend(a6);
     }
 
     if want_zone(ZONE_AI_AGENTS) {
@@ -644,6 +719,160 @@ pub fn scan_audit_findings_dynamic(
     }
 
     (summarize_audit_findings(policy, items), by_zone)
+}
+
+#[must_use]
+fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
+    let Ok(ver_rx) = Regex::new(r"^\d+(?:\.\d+)+$") else {
+        return Vec::new();
+    };
+    let excl_rx = (!policy.a6_exclude_dir_regex.trim().is_empty())
+        .then(|| Regex::new(&policy.a6_exclude_dir_regex).ok())
+        .flatten();
+    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+    let pf86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned());
+
+    let mut roots: Vec<(PathBuf, usize)> = vec![(PathBuf::from(pf), 2), (PathBuf::from(pf86), 2)];
+    if !localapp.is_empty() {
+        roots.push((Path::new(&localapp).join("Programs"), 2));
+    }
+
+    let mut out = Vec::new();
+    let mut inspect_dir = |app_dir: &Path| {
+        let low = app_dir.to_string_lossy().to_ascii_lowercase();
+        if low.contains(r"\microsoft\edge")
+            || low.contains("windowsapps")
+            || low.contains(r"\windows ")
+        {
+            return;
+        }
+        if excl_rx.as_ref().is_some_and(|r| r.is_match(&low)) {
+            return;
+        }
+        let Ok(children) = fs::read_dir(app_dir) else {
+            return;
+        };
+        let mut vers: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for ch in children.flatten() {
+            let p = ch.path();
+            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if p.is_dir() && ver_rx.is_match(nm) {
+                let mt = ch
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                vers.push((mt, p));
+            }
+        }
+        if vers.len() >= 2 {
+            vers.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let old_b: u64 = vers
+                .iter()
+                .skip(1)
+                .map(|(_, p)| dir_finding_bytes(p, true))
+                .sum();
+            if old_b >= 20 * 1_048_576 {
+                let name = format!(
+                    "多版本软件目录 ({} 个版本): {}",
+                    vers.len(),
+                    app_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("app")
+                );
+                out.push(make_finding(FindingInput {
+                    id: "A6",
+                    name: &name,
+                    path: app_dir,
+                    bytes: old_b,
+                    approval: "是",
+                    elevate: true,
+                    cleanable: false,
+                    running_lock: false,
+                    note: "需确认非硬链接共存并获批后提权清理旧版",
+                }));
+            }
+        }
+    };
+
+    for (root, max_d) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        inspect_dir(&root);
+        if let Ok(l1) = fs::read_dir(&root) {
+            for e1 in l1.flatten() {
+                let p1 = e1.path();
+                if p1.is_dir() {
+                    inspect_dir(&p1);
+                    if max_d >= 2 {
+                        if let Ok(l2) = fs::read_dir(&p1) {
+                            for e2 in l2.flatten() {
+                                if e2.path().is_dir() {
+                                    inspect_dir(&e2.path());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+fn collect_dev_stale_venvs(policy: &Policy) -> Vec<AuditFinding> {
+    let mut out = Vec::new();
+    for raw_root in &policy.code_roots {
+        let root = PathBuf::from(maint_core::expand_env_vars(raw_root));
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(l1) = fs::read_dir(&root) else {
+            continue;
+        };
+        for proj in l1.flatten() {
+            let pp = proj.path();
+            if !pp.is_dir() {
+                continue;
+            }
+            let venv = pp.join(".venv");
+            let cfg = venv.join("pyvenv.cfg");
+            if !cfg.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&cfg) {
+                for ln in raw.lines() {
+                    if let Some((k, v)) = ln.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("home") {
+                            let base = Path::new(v.trim());
+                            if !base.exists() {
+                                let b = dir_finding_bytes(&venv, false);
+                                out.push(make_finding(FindingInput {
+                                    id: "B5",
+                                    name: "失效 .venv 基解释器",
+                                    path: &venv,
+                                    bytes: b.max(4096),
+                                    approval: "按R1",
+                                    elevate: false,
+                                    cleanable: false,
+                                    running_lock: false,
+                                    note:
+                                        "pyvenv.cfg 指向不存在 Python；建议 uv venv --python 重建",
+                                }));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[must_use]

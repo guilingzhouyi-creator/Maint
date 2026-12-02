@@ -162,9 +162,16 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             items: &mut items,
         };
         execute_elevated_cache_cleanup(&plan, &policy, &mut reclaim, &mut executed);
-        apply_task_and_msi_actions(&plan, &mut executed, &mut errors);
+        apply_task_and_msi_actions(&plan, &out_dir, &mut executed, &mut errors);
         apply_system_tuning(&plan, &policy, &out_dir, &mut executed, &mut errors);
-        compact_plan_vhdx(&plan, &out_dir, &mut reclaim, &mut executed, &mut errors);
+        compact_plan_vhdx(
+            &plan,
+            &policy,
+            &out_dir,
+            &mut reclaim,
+            &mut executed,
+            &mut errors,
+        );
     }
 
     if plan.proxy_hardening {
@@ -310,15 +317,25 @@ fn apply_manual_note_and_git(
     if let Some(ref note) = plan.manual_log_note {
         let man = PathBuf::from(expand_env_vars(&policy.manual_path));
         if man.is_file() && !note.trim().is_empty() {
-            match fs::read_to_string(&man) {
-                Ok(cur) => {
-                    let stamp = Utc::now().format("%Y-%m-%d").to_string();
-                    let updated = format!("<!-- maint-update: {stamp} {note} -->\n{cur}");
-                    match write_atomic_utf8(&man, &updated) {
-                        Ok(()) => executed.push("ManualLog:updated".to_owned()),
-                        Err(e) => errors.push(format!("ManualLog write failed: {e}")),
+            match fs::read(&man) {
+                Ok(raw) => match maint_core::validate_utf8_no_bom_nl(&raw) {
+                    Ok((cur, _)) => {
+                        let stamp = Utc::now().format("%Y-%m-%d %H:%M").to_string();
+                        let trimmed = note.trim();
+                        let line = if trimmed.starts_with("[v") || trimmed.starts_with("[maint|") {
+                            trimmed.to_owned()
+                        } else {
+                            format!("[maint|{stamp}] {trimmed}")
+                        };
+                        match maint_core::append_manual_history_line(cur, &line)
+                            .and_then(|updated| write_atomic_utf8(&man, &updated))
+                        {
+                            Ok(()) => executed.push("ManualLog:appended".to_owned()),
+                            Err(e) => errors.push(format!("ManualLog write failed: {e}")),
+                        }
                     }
-                }
+                    Err(e) => errors.push(format!("ManualLog invalid UTF-8/BOM: {e}")),
+                },
                 Err(e) => errors.push(format!("ManualLog read failed: {e}")),
             }
         }

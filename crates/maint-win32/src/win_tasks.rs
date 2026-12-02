@@ -28,6 +28,26 @@ pub struct ScheduledTaskInfo {
     pub name: String,
     pub enabled: bool,
     pub highest_run_level: bool,
+    pub exec_command: Option<String>,
+    pub exec_arguments: Option<String>,
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = xml.find(&open)? + open.len();
+    let e = xml[s..].find(&close)? + s;
+    let val = xml[s..e].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(
+            val.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\""),
+        )
+    }
 }
 
 fn connect_task_service() -> Result<(ComGuard, ITaskService)> {
@@ -119,11 +139,28 @@ fn collect_folder_tasks(folder: &ITaskFolder, out: &mut Vec<ScheduledTaskInfo>, 
                                 p.RunLevel(&mut rl).is_ok() && rl == TASK_RUNLEVEL_HIGHEST
                             });
                         if !uri.is_empty() {
+                            let (exec_command, exec_arguments) =
+                                if !uri.to_ascii_lowercase().starts_with(r"\microsoft\") {
+                                    t.Xml()
+                                        .ok()
+                                        .map(|b| {
+                                            let xml = b.to_string();
+                                            (
+                                                extract_xml_tag_value(&xml, "Command"),
+                                                extract_xml_tag_value(&xml, "Arguments"),
+                                            )
+                                        })
+                                        .unwrap_or((None, None))
+                                } else {
+                                    (None, None)
+                                };
                             out.push(ScheduledTaskInfo {
                                 uri,
                                 name,
                                 enabled,
                                 highest_run_level,
+                                exec_command,
+                                exec_arguments,
                             });
                         }
                     }

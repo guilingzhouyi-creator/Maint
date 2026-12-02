@@ -187,6 +187,7 @@ pub(crate) fn build_plan_from_scan(
             paths: Vec::new(),
             approve: false,
             max_temp_days,
+            include_wsl: false,
         })?;
         for act in rep.actions {
             if act.before_mb <= 0.0 {

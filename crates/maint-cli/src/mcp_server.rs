@@ -18,7 +18,7 @@ use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use maint_core::config::{expand_env_vars, local_overlay_path, Policy};
+use maint_core::config::{expand_env_vars, local_overlay_path, Policy, WslCleanCfg};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
@@ -170,7 +170,15 @@ impl From<MaintError> for DispatchErr {
 }
 
 fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static str> {
-    let mut targets = vec!["capabilities", "daemons", "tasks", "context", "dedup"];
+    let mut targets = vec![
+        "capabilities",
+        "daemons",
+        "tasks",
+        "context",
+        "dedup",
+        "path_collisions",
+        "eventlog",
+    ];
     if ctx.proxy_configured {
         targets.push("net");
     }
@@ -247,6 +255,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "onlyZones": { "type": "array", "items": { "type": "string" } },
                         "allSafe": { "type": "boolean", "default": true },
                         "autoCompactCold": { "type": "boolean", "default": false },
+                        "includeWsl": { "type": "boolean", "default": false },
                         "mode": { "type": "string", "enum": ["audit", "audit-only", "distill"], "default": "audit" },
                         "reason": { "type": "string", "default": "mcp" }
                     },
@@ -255,16 +264,17 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
             }),
             json!({
                 "name": "maint_zones",
-                "description": "Inspect, validate, or dynamically register/unregister recognition zones & rules in policy.local.json (dryRun=true default, protected_prefixes enforced).",
+                "description": "Inspect, validate, register/unregister recognition zones & rules, or customize wsl_clean settings in policy.local.json (dryRun=true default, protected_prefixes enforced).",
                 "annotations": annotations_mut(false, true),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "validate", "register_zone", "unregister_zone", "register_rule", "unregister_rule"], "default": "list" },
+                        "action": { "type": "string", "enum": ["list", "validate", "register_zone", "unregister_zone", "register_rule", "unregister_rule", "get_wsl_policy", "set_wsl_policy"], "default": "list" },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
                         "approve": { "type": "boolean", "default": false },
                         "zone": { "type": "object" },
                         "rule": { "type": "object" },
+                        "wslPolicy": { "type": "object" },
                         "id": { "type": "string" },
                         "name": { "type": "string" }
                     }
@@ -590,9 +600,66 @@ fn handle_maint_zones(
                 "ok": true,
                 "customZones": current_pol.registered_zones,
                 "customRules": current_pol.registered_rules,
+                "wslClean": current_pol.wsl_clean,
                 "effectiveZoneCount": zones.len(),
                 "effectiveRuleCount": rules.len(),
                 "effectiveZoneIds": zones.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(),
+            }))
+        }
+        "get_wsl_policy" => Ok(json!({
+            "ok": true,
+            "wslClean": current_pol.wsl_clean,
+            "policyLocalPath": local_path.display().to_string(),
+        })),
+        "set_wsl_policy" => {
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let w_val = args.get("wslPolicy").ok_or_else(|| {
+                MaintError::InvalidConfig("missing `wslPolicy` object".to_owned())
+            })?;
+            let wsl_cfg: WslCleanCfg =
+                serde_json::from_value(w_val.clone()).map_err(MaintError::from)?;
+            let mut simulated = current_pol.clone();
+            simulated.wsl_clean = wsl_cfg.clone();
+            simulated.validate()?;
+
+            let mutated = !dry_run && approve;
+            if mutated {
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
+                        path: parent.to_path_buf(),
+                        source: e,
+                    })?;
+                }
+                let mut local_val: Value = if local_path.is_file() {
+                    read_json_no_bom(&local_path)?
+                } else {
+                    json!({})
+                };
+                if let Some(obj) = local_val.as_object_mut() {
+                    obj.insert(
+                        "wsl_clean".to_owned(),
+                        serde_json::to_value(&wsl_cfg).map_err(MaintError::from)?,
+                    );
+                }
+                let mut rendered =
+                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+                rendered.push('\n');
+                write_atomic_utf8(&local_path, &rendered)?;
+            }
+            Ok(json!({
+                "ok": true,
+                "action": "set_wsl_policy",
+                "dryRun": !mutated,
+                "persisted": mutated,
+                "policyLocalPath": local_path.display().to_string(),
+                "wslClean": wsl_cfg,
             }))
         }
         "validate" => {
@@ -778,6 +845,10 @@ fn handle_maint_maintain(
                     .unwrap_or(false);
             opts.categories = categories;
             opts.only_zones = only_zones;
+            opts.include_wsl = args
+                .get("includeWsl")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             opts.dry_run = !allow_mut;
             let res = run_auto_gc(&opts)?;
             let reclaimed_mb: f64 = res.executed.iter().map(|e| e.reclaimed_mb).sum();
@@ -810,6 +881,10 @@ fn handle_maint_maintain(
                 paths: Vec::new(),
                 approve: allow_mut,
                 max_temp_days: 7,
+                include_wsl: args
+                    .get("includeWsl")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })?;
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
@@ -1079,6 +1154,8 @@ fn dispatch_tool_call(
                 "tasks" => "maint_tasks_status",
                 "context" => "maint_context",
                 "dedup" => "maint_dedup",
+                "path_collisions" => "maint_path_collisions",
+                "eventlog" => "maint_eventlog",
                 "net" => "maint_net_verify",
                 "verify_prod" => "maint_verify_prod",
                 "releases" => "maint_releases",
@@ -1091,6 +1168,18 @@ fn dispatch_tool_call(
                 }
             };
             dispatch_tool_call(mapped, args, main_dir, out_dir, ctx)
+        }
+        "maint_path_collisions" => {
+            let max_g = args.get("maxGroups").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let rep = maint_win32::sys_info::scan_path_executable_collisions(max_g);
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+        }
+        "maint_eventlog" => {
+            let hours = args.get("hours").and_then(Value::as_u64).unwrap_or(168) as u32;
+            let rep = maint_win32::sys_info::query_recent_system_events(hours, 20);
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_dedup" => {
             let raw_path = args
@@ -1457,6 +1546,39 @@ mod tests {
                 .and_then(|v| v.pointer("/result/structuredContent/persisted"))
                 .and_then(Value::as_bool),
             Some(true)
+        );
+
+        let wsl_res = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "set_wsl_policy",
+                        "dryRun": false,
+                        "approve": true,
+                        "wslPolicy": { "includeInClean": true, "keepVscVersions": 3 }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            wsl_res
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            wsl_res
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/wslClean/keepVscVersions"))
+                .and_then(Value::as_u64),
+            Some(3)
         );
 
         // Structured tool-level MaintErrorEnvelope on protected apply / missing path.

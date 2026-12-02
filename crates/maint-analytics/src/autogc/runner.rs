@@ -45,6 +45,7 @@ pub struct AutoGcOpts<'a> {
     pub interleaved: bool,
     pub all_zones: bool,
     pub ignore_boot_quiet: bool,
+    pub include_wsl: bool,
     pub only_zones: Vec<ScanZone>,
 }
 
@@ -69,6 +70,7 @@ impl<'a> AutoGcOpts<'a> {
             interleaved: false,
             all_zones: false,
             ignore_boot_quiet: false,
+            include_wsl: false,
             only_zones: Vec::new(),
         }
     }
@@ -822,13 +824,66 @@ fn run_auto_gc_inner(
         &mut sidecar,
         &mut alloc_id,
     );
-    let executed = exec_out.executed;
-    let ledger_items = exec_out.ledger_items;
-    let by_drive = exec_out.by_drive;
-    let by_cat = exec_out.by_cat;
-    let total_reclaimed_mb = exec_out.total_reclaimed_mb;
+    let mut executed = exec_out.executed;
+    let mut ledger_items = exec_out.ledger_items;
+    let mut by_drive = exec_out.by_drive;
+    let mut by_cat = exec_out.by_cat;
+    let mut total_reclaimed_mb = exec_out.total_reclaimed_mb;
     let probe_sessions_ms = exec_out.probe_sessions_ms;
     let execute_ms = exec_out.execute_ms;
+
+    if (opts.include_wsl || policy.wsl_clean.include_in_autogc) && !opts.compact_only {
+        let wsl_dry = opts.dry_run || !(opts.approve && opts.auto_safe_tier1);
+        if let Ok(wsl_rep) =
+            crate::wsl_clean::run_wsl_safe_clean(policy, out_dir, wsl_dry, !opts.include_wsl)
+        {
+            if !wsl_rep.skipped {
+                for act in wsl_rep.actions {
+                    let cid = alloc_id();
+                    let act_bytes = (act.freed_mb * 1_048_576.0) as u64;
+                    let did_clean = !wsl_dry && act.status == "CLEANED";
+                    candidates.push(AutoGcCandidate {
+                        id: cid.clone(),
+                        category: format!("Wsl{}", act.id),
+                        title: format!("WSL {}: {}", act.id, act.note),
+                        path: act.target.clone(),
+                        total_bytes: Some(act_bytes),
+                        total_gb: round_n(act_bytes as f64 / 1_073_741_824.0, 2),
+                        total_mb: act.freed_mb,
+                        reclaimable_bytes: act_bytes,
+                        reclaimable_gb: round_n(act_bytes as f64 / 1_073_741_824.0, 2),
+                        reclaimable_mb: act.freed_mb,
+                        safe_auto: true,
+                        locked: false,
+                        soft_locked: false,
+                        reason: act.note,
+                        action_kind: "WslSafeClean".to_owned(),
+                        action_meta: json!({ "distro": wsl_rep.distro }),
+                        executed: did_clean,
+                    });
+                    if did_clean && act.freed_mb >= 0.05 {
+                        total_reclaimed_mb += act.freed_mb;
+                        *by_drive
+                            .entry(format!("WSL:{}", wsl_rep.distro))
+                            .or_insert(0.0) += act.freed_mb;
+                        *by_cat.entry(format!("WSL {}", act.id)).or_insert(0.0) += act.freed_mb;
+                        ledger_items.push(crate::gc::GcLedgerItem {
+                            id: cid.clone(),
+                            cat: format!("WSL {}", act.id),
+                            drive: format!("WSL:{}", wsl_rep.distro),
+                            mb: act.freed_mb,
+                            target: act.target,
+                        });
+                        executed.push(AutoGcExecutedEntry {
+                            id: cid,
+                            status: "CLEANED".to_owned(),
+                            reclaimed_mb: act.freed_mb,
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     // 8. Optional Context Audit summary
     let ctx_summary = if !opts.skip_context_audit {

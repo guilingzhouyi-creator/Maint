@@ -21,9 +21,9 @@ pub use doh::{
 };
 pub use filesystem_ntfs::{
     get_dir_stats_fast, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
-    is_ntfs_or_wof_compressed, is_refs_volume_path, query_drive_free_gb, query_fixed_volumes,
-    remove_tree_safe, schedule_delete_on_reboot, stat_file_physical, DirStats, PhysicalFileStat,
-    VolumeSpaceInfo,
+    is_ntfs_or_wof_compressed, is_refs_volume_path, query_drive_free_gb, query_file_sparse_flag,
+    query_fixed_volumes, remove_tree_safe, schedule_delete_on_reboot, stat_file_physical, DirStats,
+    PhysicalFileStat, VolumeSpaceInfo,
 };
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
@@ -56,14 +56,17 @@ pub use pe_audit::{
 };
 pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
-    list_installed_display_names, reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff,
-    reg_set_u64_if_diff,
+    export_hklm_subkey_backup, list_installed_display_names, reg_del_if_present,
+    reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff, scan_orphan_registry_and_path,
+    OrphanAuditSummary, OrphanSystemEntry,
 };
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{
     enable_ctrl_c_handler, find_path_executables, install_shutdown_event, query_defender_telemetry,
-    query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
-    shell_execute_elevated, stop_requested, DefenderTelemetry,
+    query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage,
+    query_recent_system_events, query_sysmain_state, scan_path_executable_collisions,
+    shell_execute_elevated, stop_requested, DefenderTelemetry, EventLogSample, PathCollisionGroup,
+    PathShadowAudit, ReliabilityEventSummary,
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 pub use win_tasks::{

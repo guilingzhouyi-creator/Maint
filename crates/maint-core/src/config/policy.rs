@@ -399,6 +399,45 @@ impl Default for McpProfileCfg {
     }
 }
 
+/// Customizable opt-in WSL safe-cleanup configuration (off by default to protect CON-WSL-01 sleep invariants).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WslCleanCfg {
+    #[serde(rename = "includeInClean")]
+    pub include_in_clean: bool,
+    #[serde(rename = "includeInAutogc")]
+    pub include_in_autogc: bool,
+    #[serde(rename = "cleanMergedWorktrees")]
+    pub clean_merged_worktrees: bool,
+    #[serde(rename = "keepVscVersions")]
+    pub keep_vsc_versions: usize,
+    #[serde(rename = "keepNvmVersions")]
+    pub keep_nvm_versions: usize,
+    #[serde(rename = "cleanOpencodeEvents")]
+    pub clean_opencode_events: bool,
+    #[serde(rename = "protectedPrefixes")]
+    pub protected_prefixes: Vec<String>,
+}
+
+impl Default for WslCleanCfg {
+    fn default() -> Self {
+        Self {
+            include_in_clean: false,
+            include_in_autogc: false,
+            clean_merged_worktrees: false,
+            keep_vsc_versions: 2,
+            keep_nvm_versions: 2,
+            clean_opencode_events: true,
+            protected_prefixes: vec![
+                ".codex/sessions".to_owned(),
+                ".codex/packages".to_owned(),
+                ".local/share/uv/python".to_owned(),
+                ".gemini/antigravity".to_owned(),
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Policy {
@@ -436,6 +475,8 @@ pub struct Policy {
     pub registered_zones: Vec<RecognitionZoneSpec>,
     pub registered_rules: Vec<RegisteredRuleSpec>,
     pub mcp: McpProfileCfg,
+    #[serde(rename = "wsl_clean")]
+    pub wsl_clean: WslCleanCfg,
 }
 
 fn validate_non_neg(name: &str, v: f64) -> Result<()> {
@@ -525,6 +566,11 @@ impl Policy {
                 "autogc.watermark_red_gb ({}) cannot exceed autogc.watermark_yellow_gb ({})",
                 self.autogc.watermark_red_gb, self.autogc.watermark_yellow_gb
             )));
+        }
+        if self.wsl_clean.keep_vsc_versions == 0 || self.wsl_clean.keep_nvm_versions == 0 {
+            return Err(MaintError::InvalidConfig(
+                "wsl_clean.keepVscVersions and keepNvmVersions must be >= 1".to_owned(),
+            ));
         }
         for (name, rx) in [
             ("a1_temp_exclude_regex", &self.a1_temp_exclude_regex),

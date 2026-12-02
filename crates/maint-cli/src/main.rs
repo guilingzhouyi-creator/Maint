@@ -7,6 +7,7 @@ mod mcp_server;
 mod ops_bench;
 mod ops_changelog;
 mod ops_deploy;
+mod ops_manual;
 mod ops_release;
 mod ops_tasks;
 mod ops_verify;

@@ -156,6 +156,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         ignore_boot_quiet: bool,
         #[arg(long)]
+        include_wsl: bool,
+        #[arg(long)]
         skip_context_audit: bool,
         #[arg(long, value_delimiter = ',')]
         ids: Vec<String>,
@@ -169,6 +171,8 @@ pub(crate) enum Cmd {
         paths: Vec<String>,
         #[arg(long, default_value_t = 7)]
         max_temp_days: i64,
+        #[arg(long)]
+        wsl: bool,
     },
     Report {
         #[command(subcommand)]
@@ -378,6 +382,11 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: ReleasesCmd,
     },
+    /// Inspect, append, snapshot, or archive the host maintenance manual (§D/§2/§G)
+    Manual {
+        #[command(subcommand)]
+        kind: ManualCmd,
+    },
     #[cfg(feature = "testing")]
     SelfTest,
 }
@@ -532,4 +541,26 @@ pub(crate) enum DohCmd {
     },
     #[cfg(feature = "testing")]
     Selftest,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ManualCmd {
+    /// Append a formatted §D history line safely inside the manual history code fence
+    Log {
+        #[arg(long, default_value = "Antigravity")]
+        agent: String,
+        #[arg(long, default_value = "")]
+        sections: String,
+        #[arg(long, default_value = "")]
+        reclaim: String,
+        #[arg(long)]
+        note: String,
+    },
+    /// Update the `> **最近快照` baseline line in the manual from latest audit metrics
+    Snapshot,
+    /// Move excess history lines beyond `--keep-latest` into `archive_path` via pure append (§G / R13)
+    Archive {
+        #[arg(long, default_value_t = 3)]
+        keep_latest: usize,
+    },
 }

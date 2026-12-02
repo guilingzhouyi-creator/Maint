@@ -169,6 +169,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             interleaved,
             all_zones,
             ignore_boot_quiet,
+            include_wsl,
             skip_context_audit,
             ids,
             categories,
@@ -189,6 +190,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             ag_opts.interleaved = interleaved;
             ag_opts.all_zones = all_zones;
             ag_opts.ignore_boot_quiet = ignore_boot_quiet;
+            ag_opts.include_wsl = include_wsl;
             let rep = run_auto_gc(&ag_opts)?;
             if !g_quiet {
                 if g_agent {
@@ -215,6 +217,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             categories,
             paths,
             max_temp_days,
+            wsl,
         } => {
             let rep = run_clean(CleanOpts {
                 main_dir,
@@ -227,6 +230,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 paths,
                 approve: g_approve,
                 max_temp_days,
+                include_wsl: wsl,
             })?;
             if !g_quiet {
                 print_value(&rep, g_fmt, g_agent)?;

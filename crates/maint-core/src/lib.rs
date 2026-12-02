@@ -4,6 +4,7 @@ pub mod config;
 pub mod discovery;
 pub mod error;
 pub mod logging;
+pub mod manual;
 pub mod math;
 pub mod pal;
 pub mod redaction;
@@ -36,6 +37,10 @@ pub use logging::{
     append_raw, compress_file_to_gz, get_line_utc, new_op_id, parse_utc_datetime,
     read_any_log_lines, rotate_log_file, write_maint_event_with, LogLevel, MaintEvent,
 };
+pub use manual::{
+    append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
+    validate_utf8_no_bom_nl,
+};
 pub use math::{format_utc_iso, now_iso_utc, percent_decode, round_n};
 pub use pal::{
     with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
@@ -54,8 +59,8 @@ pub use release_report::{
 };
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
-    eval_versioned_subdirs, is_valid_registry_id, merge_rule_specs, merge_zone_specs,
-    resolve_origin_path, validate_zones_and_rules, HostPathEnv, PathOriginSpec,
+    eval_versioned_subdirs, eval_zombie_empty_dirs, is_valid_registry_id, merge_rule_specs,
+    merge_zone_specs, resolve_origin_path, validate_zones_and_rules, HostPathEnv, PathOriginSpec,
     RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };

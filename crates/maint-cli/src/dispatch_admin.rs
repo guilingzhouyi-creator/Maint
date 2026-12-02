@@ -1,10 +1,11 @@
-use crate::cli_args::{ChangelogCmd, Cmd, DohCmd, ReleasesCmd, TasksCmd};
+use crate::cli_args::{ChangelogCmd, Cmd, DohCmd, ManualCmd, ReleasesCmd, TasksCmd};
 use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
 use crate::ops_changelog::{
     resolve_changelog_repo_root, run_changelog_lint, run_changelog_lint_commit,
     run_changelog_notes, run_changelog_preview, run_changelog_report, run_changelog_sync,
 };
 use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, DeployOpts};
+use crate::ops_manual::{run_manual_archive, run_manual_log, run_manual_snapshot};
 use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{run_tasks_install, run_tasks_status, run_tasks_uninstall};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
@@ -699,6 +700,42 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             print_value(&val, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
             Ok(0)
         }
+        Cmd::Manual { kind } => match kind {
+            ManualCmd::Log {
+                agent,
+                sections,
+                reclaim,
+                note,
+            } => {
+                let val = run_manual_log(
+                    main_dir,
+                    &out_dir,
+                    &agent,
+                    &sections,
+                    &reclaim,
+                    &note,
+                    g_approve && !g_dry,
+                )?;
+                if !g_quiet {
+                    print_value(&val, g_fmt, g_agent)?;
+                }
+                Ok(0)
+            }
+            ManualCmd::Snapshot => {
+                let val = run_manual_snapshot(main_dir, &out_dir, g_approve && !g_dry)?;
+                if !g_quiet {
+                    print_value(&val, g_fmt, g_agent)?;
+                }
+                Ok(0)
+            }
+            ManualCmd::Archive { keep_latest } => {
+                let val = run_manual_archive(main_dir, &out_dir, keep_latest, g_approve && !g_dry)?;
+                if !g_quiet {
+                    print_value(&val, g_fmt, g_agent)?;
+                }
+                Ok(0)
+            }
+        },
         _ => Ok(2),
     }
 }

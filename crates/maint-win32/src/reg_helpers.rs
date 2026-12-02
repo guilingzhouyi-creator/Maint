@@ -94,7 +94,70 @@ pub struct OrphanAuditSummary {
     pub service_count: usize,
     #[serde(rename = "deadPathCount")]
     pub dead_path_count: usize,
+    #[serde(rename = "startupCount")]
+    pub startup_count: usize,
+    #[serde(rename = "taskScriptCount")]
+    pub task_script_count: usize,
     pub samples: Vec<OrphanSystemEntry>,
+}
+
+/// Export an HKLM uninstall subkey via `reg.exe export` prior to elevated deletion (`A14` backup).
+pub fn export_hklm_subkey_backup(subkey: &str, out_reg_path: &Path) -> std::io::Result<()> {
+    if !(subkey.starts_with(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\")
+        || subkey.starts_with(r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "disallowed registry backup subkey",
+        ));
+    }
+    if let Some(par) = out_reg_path.parent() {
+        std::fs::create_dir_all(par)?;
+    }
+    let full = format!(r"HKLM\{subkey}");
+    let out_s = out_reg_path.to_string_lossy().into_owned();
+    let out = crate::os_env::hidden_command("reg.exe")
+        .args(["export", &full, &out_s, "/y"])
+        .output()?;
+    if out.status.success() && out_reg_path.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "reg export failed for {full}: {}",
+            crate::os_env::decode_win_cli_bytes(&out.stderr).trim()
+        )))
+    }
+}
+
+fn extract_script_path_tokens(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = args.trim();
+    while !rest.is_empty() {
+        let token = if let Some(after_q) = rest.strip_prefix('"') {
+            if let Some(end) = after_q.find('"') {
+                rest = after_q[end + 1..].trim_start();
+                &after_q[..end]
+            } else {
+                rest = "";
+                after_q
+            }
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let tok = &rest[..end];
+            rest = rest[end..].trim_start();
+            tok
+        };
+        let low = token.to_ascii_lowercase();
+        if (low.ends_with(".ps1")
+            || low.ends_with(".vbs")
+            || low.ends_with(".bat")
+            || low.ends_with(".cmd"))
+            && (token.contains(":\\") || token.starts_with('%'))
+        {
+            out.push(token.to_owned());
+        }
+    }
+    out
 }
 
 /// Extract the leading `.exe` path from a Windows Uninstall/Service command string (stripping quotes and CLI flags).
@@ -264,6 +327,91 @@ pub fn scan_orphan_registry_and_path(max_samples: usize) -> OrphanAuditSummary {
                         missing_target: expanded,
                         source: hive.to_owned(),
                     });
+                }
+            }
+        }
+    }
+
+    for (root, sub_path, hive) in [
+        (
+            &hklm,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            r"HKLM\Run",
+        ),
+        (
+            &hklm,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"HKLM\RunOnce",
+        ),
+        (
+            &hkcu,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"HKCU\Run",
+        ),
+        (
+            &hkcu,
+            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+            r"HKCU\RunOnce",
+        ),
+    ] {
+        let Ok(rk) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
+            continue;
+        };
+        for (val_name, val_res) in rk.enum_values().flatten() {
+            let cmd = val_res.to_string();
+            if let Some(exe) = extract_leading_exe_path(&cmd) {
+                let p = Path::new(&exe);
+                if p.is_absolute() && !p.exists() {
+                    sum.startup_count += 1;
+                    if sum.samples.len() < max_samples {
+                        sum.samples.push(OrphanSystemEntry {
+                            kind: "startup_run".to_owned(),
+                            name: val_name,
+                            missing_target: exe,
+                            source: hive.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(tasks) = crate::win_tasks::query_all_tasks() {
+        for t in tasks {
+            let uri_low = t.uri.to_ascii_lowercase();
+            if uri_low.starts_with(r"\microsoft\") {
+                continue;
+            }
+            if let Some(ref raw_cmd) = t.exec_command {
+                let expanded_cmd = expand_env_vars(raw_cmd.trim().trim_matches('"'));
+                let p = Path::new(&expanded_cmd);
+                if p.is_absolute() && !p.exists() {
+                    sum.task_script_count += 1;
+                    if sum.samples.len() < max_samples {
+                        sum.samples.push(OrphanSystemEntry {
+                            kind: "task_exec".to_owned(),
+                            name: t.name.clone(),
+                            missing_target: expanded_cmd,
+                            source: t.uri.clone(),
+                        });
+                    }
+                }
+            }
+            if let Some(ref args) = t.exec_arguments {
+                for raw_tok in extract_script_path_tokens(args) {
+                    let expanded = expand_env_vars(&raw_tok);
+                    let p = Path::new(&expanded);
+                    if p.is_absolute() && !p.exists() {
+                        sum.task_script_count += 1;
+                        if sum.samples.len() < max_samples {
+                            sum.samples.push(OrphanSystemEntry {
+                                kind: "task_script".to_owned(),
+                                name: t.name.clone(),
+                                missing_target: expanded,
+                                source: t.uri.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }

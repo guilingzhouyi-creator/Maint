@@ -742,6 +742,16 @@ pub fn join_nonempty_children(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Query NTFS `FILE_ATTRIBUTE_SPARSE_FILE` flag on `path` without spawning `fsutil.exe`.
+#[must_use]
+pub fn query_file_sparse_flag(path: &Path) -> Option<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTR_SPARSE_FILE: u32 = 0x0200;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.file_attributes() & FILE_ATTR_SPARSE_FILE) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

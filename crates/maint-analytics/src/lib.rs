@@ -19,6 +19,7 @@ pub mod sessions_pipeline;
 pub mod shared;
 pub mod sqlite_maint;
 pub mod usage_ledger;
+pub mod wsl_clean;
 
 #[cfg(test)]
 mod tests {

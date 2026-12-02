@@ -403,16 +403,35 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         .count();
 
     let orphan_audit = maint_win32::reg_helpers::scan_orphan_registry_and_path(12);
-    // C3: metadata-only credential inventory (file presence + age, env key names only; never read secret values per R6).
+    let reliability_events = maint_win32::sys_info::query_recent_system_events(168, 12);
+    let path_collisions = maint_win32::sys_info::scan_path_executable_collisions(12);
+    // C3: metadata-only credential inventory across built-in & registered adapter stores (never read secret values per R6).
     let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let mut cred_files: Vec<Value> = Vec::new();
-    for rel in [
+    let mut cred_candidates: Vec<PathBuf> = [
         r".claude\settings.json",
         r".codex\auth.json",
         r".local\share\opencode\auth.json",
         r".config\magpie\logins.json",
-    ] {
-        let cp = home_dir.join(rel);
+    ]
+    .iter()
+    .map(|r| home_dir.join(r))
+    .collect();
+    for spec in &policy.agent_adapters {
+        if !spec.enabled {
+            continue;
+        }
+        for raw_sp in &spec.store_paths {
+            let base = PathBuf::from(maint_core::expand_env_vars(raw_sp));
+            for leaf in ["auth.json", "settings.json", "credentials.json"] {
+                let p = base.join(leaf);
+                if !cred_candidates.contains(&p) {
+                    cred_candidates.push(p);
+                }
+            }
+        }
+    }
+    let mut cred_files: Vec<Value> = Vec::new();
+    for cp in cred_candidates {
         if cp.is_file() {
             let age_days = cp
                 .metadata()
@@ -420,7 +439,11 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
                 .and_then(|m| m.modified().ok())
                 .and_then(|mt| std::time::SystemTime::now().duration_since(mt).ok())
                 .map_or(0.0, |d| round_n(d.as_secs_f64() / 86_400.0, 1));
-            cred_files.push(json!({ "path": rel, "ageDays": age_days }));
+            let rel_disp = cp
+                .strip_prefix(&home_dir)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| cp.display().to_string());
+            cred_files.push(json!({ "path": rel_disp, "ageDays": age_days }));
         }
     }
     let mut secret_env_keys: Vec<String> = std::env::vars_os()
@@ -446,6 +469,8 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         "adminScriptsCount": admin_scripts_total,
         "adminScriptsBad": admin_scripts_bad,
         "orphanAudit": orphan_audit,
+        "reliabilityEvents": reliability_events,
+        "pathCollisions": path_collisions,
         "credentialInventory": {
             "files": cred_files,
             "envKeyNames": secret_env_keys,

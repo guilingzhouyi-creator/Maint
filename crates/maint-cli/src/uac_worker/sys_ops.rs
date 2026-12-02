@@ -3,9 +3,10 @@ use super::UacPlan;
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::now_iso_utc;
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
-use maint_win32::filesystem_ntfs::get_physical_file_size;
+use maint_win32::filesystem_ntfs::{get_physical_file_size, query_file_sparse_flag};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::{decode_win_cli_bytes, hidden_command};
+use maint_win32::reg_helpers::export_hklm_subkey_backup;
 use maint_win32::sys_info::query_defender_telemetry;
 use maint_win32::win_tasks::{delete_scheduled_task, set_scheduled_task_enabled};
 use maint_win32::wmi_storage::{
@@ -40,6 +41,7 @@ pub(super) fn is_safe_defender_exclusion(raw: &str) -> bool {
 
 pub(super) fn apply_task_and_msi_actions(
     plan: &UacPlan,
+    out_dir: &Path,
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
@@ -72,14 +74,35 @@ pub(super) fn apply_task_and_msi_actions(
     }
     if !plan.prune_dead_hklm.is_empty() {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        for sub in &plan.prune_dead_hklm {
+        let bak_dir = out_dir.join(r"backups\reg");
+        for (idx, sub) in plan.prune_dead_hklm.iter().enumerate() {
             if sub.starts_with(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\")
                 || sub.starts_with(
                     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\",
                 )
             {
+                let safe_leaf = sub
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("key")
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>();
+                let bak_file = bak_dir.join(format!("{}-{idx}-{safe_leaf}.reg", plan.op_id));
+                if let Err(be) = export_hklm_subkey_backup(sub, &bak_file) {
+                    errors.push(format!("RegBackup {sub}: {be}"));
+                    continue;
+                }
                 match hklm.delete_subkey_all(sub) {
-                    Ok(()) => executed.push(format!("PruneDeadHklm:{sub}")),
+                    Ok(()) => {
+                        executed.push(format!("PruneDeadHklm:{sub}(bak={})", bak_file.display()))
+                    }
                     Err(e) => errors.push(format!("PruneDeadHklm {sub}: {e}")),
                 }
             } else {
@@ -238,11 +261,17 @@ pub(super) fn apply_system_tuning(
 
 pub(super) fn compact_plan_vhdx(
     plan: &UacPlan,
+    policy: &Policy,
     out_dir: &Path,
     reclaim: &mut ReclaimAccumulator<'_>,
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
+    let distro = if policy.wsl_governor.distro.trim().is_empty() {
+        "Ubuntu"
+    } else {
+        policy.wsl_governor.distro.trim()
+    };
     for raw_v in &plan.vhdx_paths {
         let vp = PathBuf::from(expand_env_vars(raw_v));
         if vp.is_file()
@@ -250,6 +279,10 @@ pub(super) fn compact_plan_vhdx(
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
         {
+            let was_sparse = query_file_sparse_flag(&vp).unwrap_or(false);
+            let _ = hidden_command("wsl.exe")
+                .args(["-d", distro, "-u", "root", "--", "fstrim", "-v", "/"])
+                .output();
             match hidden_command("wsl.exe").arg("--shutdown").output() {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => errors.push(format!(
@@ -257,6 +290,25 @@ pub(super) fn compact_plan_vhdx(
                     decode_win_cli_bytes(&o.stderr).trim()
                 )),
                 Err(e) => errors.push(format!("wsl --shutdown spawn failed: {e}")),
+            }
+            if was_sparse {
+                match hidden_command("wsl.exe")
+                    .args([
+                        "--manage",
+                        distro,
+                        "--set-sparse",
+                        "false",
+                        "--allow-unsafe",
+                    ])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => executed.push("VhdxSparseOff:true".to_owned()),
+                    Ok(o) => errors.push(format!(
+                        "wsl --set-sparse false failed: {}",
+                        decode_win_cli_bytes(&o.stderr).trim()
+                    )),
+                    Err(e) => errors.push(format!("wsl --set-sparse false spawn: {e}")),
+                }
             }
             let before_b = get_physical_file_size(&vp).unwrap_or(0);
             let script = format!(
@@ -281,9 +333,22 @@ pub(super) fn compact_plan_vhdx(
                 let _ = fs::remove_file(&tmp_s);
             }
             let after_b = get_physical_file_size(&vp).unwrap_or(before_b);
+            if was_sparse {
+                match hidden_command("wsl.exe")
+                    .args(["--manage", distro, "--set-sparse", "true", "--allow-unsafe"])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => executed.push("VhdxSparseOn:true".to_owned()),
+                    Ok(o) => errors.push(format!(
+                        "wsl --set-sparse true failed: {}",
+                        decode_win_cli_bytes(&o.stderr).trim()
+                    )),
+                    Err(e) => errors.push(format!("wsl --set-sparse true spawn: {e}")),
+                }
+            }
             let mb = round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 2);
             reclaim.record("M2-VHDX", "WSL VHDX Compact", &vp, mb);
-            executed.push(format!("VhdxCompact:{mb}MB"));
+            executed.push(format!("VhdxCompact(sparse={was_sparse}):{mb}MB"));
         }
     }
 }
