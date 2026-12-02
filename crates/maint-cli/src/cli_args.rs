@@ -5,6 +5,13 @@ use maint_analytics::audit::AuditScope;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliMcpProfile {
+    Core,
+    Standard,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliAuditScope {
     Quick,
     Full,
@@ -93,7 +100,10 @@ pub(crate) enum Cmd {
         action: DaemonCmd,
     },
     /// Cold-start synchronous stdio JSON-RPC 2.0 MCP server
-    McpServe,
+    McpServe {
+        #[arg(long, value_enum, ignore_case = true)]
+        profile: Option<CliMcpProfile>,
+    },
     Audit {
         #[arg(long, value_enum, ignore_case = true, default_value_t = CliAuditScope::Quick)]
         scope: CliAuditScope,

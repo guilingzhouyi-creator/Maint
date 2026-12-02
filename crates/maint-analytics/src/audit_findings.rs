@@ -1,10 +1,21 @@
-use crate::clean_catalog::resolve_catalog_probes;
+use crate::clean_catalog::{
+    build_host_path_env, collect_blindspot_skip_names, effective_recognition_zones,
+    effective_registered_rules,
+};
 use crate::scan_zones::ScanZone;
 use crate::shared::is_proc_macro_temp_dir;
 use maint_core::config::{or_pos_f64, or_pos_u32, Policy};
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, get_dir_stats_parallel, is_file_locked};
+use maint_core::pal::StdFileSystemPort;
+use maint_core::rules::{
+    eval_keep_newest_subdirs, eval_versioned_subdirs, resolve_origin_path, RegisteredRuleSpec,
+    RuleMatcherSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
+};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_fast, get_dir_stats_parallel, is_file_locked, query_recycle_bin_bytes,
+};
 use maint_win32::memory_pdh::{round_n, WinProcessInfo};
 use rayon::prelude::*;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -395,53 +406,95 @@ fn collect_dev_drive_cargo_zone(
     }
 }
 
-fn collect_blind_spot_zone(
-    policy: &Policy,
-    home: &Path,
-    localapp: &str,
-    appdata: &str,
-    by_zone: &mut BTreeMap<ScanZone, Vec<AuditFinding>>,
-    items: &mut Vec<AuditFinding>,
-) {
-    let known_skip: HashSet<&str> = [
-        "temp",
-        "windows",
-        "microsoft",
-        "packages",
-        "programs",
-        "nvidia",
-        "nvidia corporation",
-        "d3dscache",
-        "crashdumps",
-        "antigravityproxypair",
-        "pc-maintenance",
-        "wsl",
-        "code",
-        "antigravity",
-        ".cargo",
-        ".rustup",
-        ".gemini",
-        ".codex",
-        ".claude",
-        ".config",
-    ]
-    .into_iter()
-    .collect();
-    let blind = scan_blind_spot_dirs(policy, home, localapp, appdata, &known_skip);
-    by_zone
-        .entry(ScanZone::CachesBlindspot)
-        .or_default()
-        .extend(blind.clone());
-    items.extend(blind);
+fn measure_registered_rule(
+    rule: &RegisteredRuleSpec,
+    p_opt: Option<&PathBuf>,
+    sys_drv: &str,
+) -> Option<u64> {
+    let std_fs = StdFileSystemPort;
+    match &rule.matcher {
+        RuleMatcherSpec::RecycleBinQuery => {
+            let root = format!("{sys_drv}\\");
+            let (bytes, _) = query_recycle_bin_bytes(Some(&root))?;
+            Some(bytes)
+        }
+        RuleMatcherSpec::VersionedSubdirs {
+            regex,
+            min_count,
+            numeric_tail,
+            clean_obsolete,
+            ..
+        } => {
+            let dir = p_opt?;
+            if !dir.is_dir() {
+                return None;
+            }
+            let rx = Regex::new(regex).ok()?;
+            let stale = eval_versioned_subdirs(&std_fs, dir, &rx, *min_count, *numeric_tail);
+            let mut total_b: u64 = stale
+                .iter()
+                .map(|e| dir_finding_bytes(&dir.join(&e.name), rule.use_phys))
+                .sum();
+            if *clean_obsolete && dir.join(".obsolete").is_file() {
+                total_b = total_b.saturating_add(4096);
+            }
+            Some(total_b)
+        }
+        RuleMatcherSpec::KeepNewestSubdirs { keep } => {
+            let dir = p_opt?;
+            if !dir.is_dir() {
+                return None;
+            }
+            let old = eval_keep_newest_subdirs(&std_fs, dir, *keep);
+            let total_b: u64 = old
+                .iter()
+                .map(|e| dir_finding_bytes(&dir.join(&e.name), rule.use_phys))
+                .sum();
+            Some(total_b)
+        }
+        RuleMatcherSpec::SqliteTablePrune { table, .. } => {
+            let dbp = p_opt?;
+            if !dbp.is_file() {
+                return None;
+            }
+            let con = rusqlite::Connection::open_with_flags(
+                dbp,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()?;
+            let _ = con.busy_timeout(std::time::Duration::from_millis(400));
+            let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
+            let cnt: i64 = con.query_row(&sql, [], |r| r.get(0)).unwrap_or(0);
+            if cnt <= 0 {
+                return Some(0);
+            }
+            Some(dbp.metadata().map(|m| m.len()).unwrap_or(0))
+        }
+        _ => {
+            let p = p_opt?;
+            if !p.exists() {
+                return None;
+            }
+            let b = if p.is_file() {
+                p.metadata().map(|m| m.len()).unwrap_or(0)
+            } else if rule.use_phys {
+                dir_finding_bytes_parallel(p, true)
+            } else {
+                dir_finding_bytes(p, false)
+            };
+            Some(b)
+        }
+    }
 }
 
-/// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` and `totals`.
+/// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` plus dynamic registered zones.
 pub fn scan_audit_findings(
     policy: &Policy,
     procs: &[WinProcessInfo],
     full_scan: bool,
 ) -> FindingsSummary {
-    scan_audit_findings_zoned(policy, procs, full_scan, None).0
+    scan_audit_findings_dynamic(policy, procs, full_scan, None).0
 }
 
 pub fn scan_audit_findings_zoned(
@@ -450,73 +503,108 @@ pub fn scan_audit_findings_zoned(
     full_scan: bool,
     active_zones: Option<&HashSet<ScanZone>>,
 ) -> (FindingsSummary, BTreeMap<ScanZone, Vec<AuditFinding>>) {
-    let want_zone = |z: ScanZone| active_zones.is_none_or(|s| s.contains(&z));
-    let home_str = std::env::var("USERPROFILE").unwrap_or_default();
-    let home = PathBuf::from(&home_str);
-    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    let dev_root_opt = policy.resolved_dev_drive();
-    let win_dir = std::env::var("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!(r"{}\Windows", policy.resolved_system_drive())));
-    let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+    let active_ids: Option<HashSet<String>> =
+        active_zones.map(|s| s.iter().map(|z| z.as_str().to_owned()).collect());
+    let (summary, dyn_map) =
+        scan_audit_findings_dynamic(policy, procs, full_scan, active_ids.as_ref());
+    let mut legacy_map: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
+    for (zid, list) in dyn_map {
+        if let Some(z) = ScanZone::from_id(&zid) {
+            legacy_map.insert(z, list);
+        }
+    }
+    (summary, legacy_map)
+}
 
-    let mut by_zone: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
+/// Dynamic string-zoned findings scanner backing both built-in [`ScanZone`]s and custom registered zones.
+pub fn scan_audit_findings_dynamic(
+    policy: &Policy,
+    procs: &[WinProcessInfo],
+    full_scan: bool,
+    active_zone_ids: Option<&HashSet<String>>,
+) -> (FindingsSummary, BTreeMap<String, Vec<AuditFinding>>) {
+    let want_zone = |zid: &str| active_zone_ids.is_none_or(|s| s.contains(zid));
+    let env = build_host_path_env(policy);
+    let zones = effective_recognition_zones(policy);
+    let mut rules = effective_registered_rules(policy);
+    rules.retain(|r| want_zone(&r.zone_id));
+
+    let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+    let mut by_zone: BTreeMap<String, Vec<AuditFinding>> = BTreeMap::new();
     let mut items: Vec<AuditFinding> = Vec::new();
 
-    if want_zone(ScanZone::OsTemp) {
-        collect_os_temp_zone(policy, &mut by_zone, &mut items);
+    if want_zone(ZONE_OS_TEMP) {
+        let mut legacy_os: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
+        collect_os_temp_zone(policy, &mut legacy_os, &mut items);
+        if let Some(list) = legacy_os.remove(&ScanZone::OsTemp) {
+            by_zone
+                .entry(ZONE_OS_TEMP.to_owned())
+                .or_default()
+                .extend(list);
+        }
     }
 
-    let mut probe_specs = resolve_catalog_probes(
-        &home,
-        &localapp,
-        &appdata,
-        &win_dir,
-        dev_root_opt.as_deref(),
-        &running,
-    );
-    probe_specs.retain(|s| want_zone(s.zone));
-
-    let probed: Vec<(ScanZone, AuditFinding)> = probe_specs
-        .into_par_iter()
-        .filter_map(|s| {
-            let b = if s.use_phys {
-                dir_finding_bytes_parallel(&s.path, true)
-            } else {
-                dir_finding_bytes(&s.path, false)
-            };
-            if b < 1_048_576 && s.id != "A8" && s.id != "A1" {
+    let sys_drv = env.sys_drive.clone();
+    let probed: Vec<(String, AuditFinding)> = rules
+        .par_iter()
+        .filter_map(|r| {
+            let p_opt = r.origin.as_ref().and_then(|o| resolve_origin_path(o, &env));
+            let b = measure_registered_rule(r, p_opt.as_ref(), &sys_drv)?;
+            if b < r.min_report_bytes {
                 return None;
             }
+            if let Some(trig_gb) = r.trigger_gb {
+                if (b as f64 / 1_073_741_824.0) < trig_gb && r.approval != "只报告" {
+                    // Below trigger_gb -> keep informational only if >= 250MB, else skip noise
+                    if b < 250 * 1_048_576 {
+                        return None;
+                    }
+                }
+            }
+            let disp_path =
+                p_opt.unwrap_or_else(|| PathBuf::from(format!("{sys_drv}\\$Recycle.Bin")));
+            let locked = r
+                .lock_procs
+                .iter()
+                .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
+            let cleanable_eff = r.cleanable
+                && b > 0
+                && r.trigger_gb
+                    .is_none_or(|tg| (b as f64 / 1_073_741_824.0) >= tg);
             Some((
-                s.zone,
+                r.zone_id.clone(),
                 make_finding(FindingInput {
-                    id: s.id,
-                    name: s.name,
-                    path: &s.path,
+                    id: &r.id,
+                    name: &r.name,
+                    path: &disp_path,
                     bytes: b,
-                    approval: s.approval,
-                    elevate: s.elevate,
-                    cleanable: s.cleanable && b > 0,
-                    running_lock: s.locked,
-                    note: s.note,
+                    approval: &r.approval,
+                    elevate: r.elevate,
+                    cleanable: cleanable_eff,
+                    running_lock: locked,
+                    note: &r.note,
                 }),
             ))
         })
         .collect();
-    for (z, f) in probed {
-        by_zone.entry(z).or_default().push(f.clone());
+    for (zid, f) in probed {
+        by_zone.entry(zid).or_default().push(f.clone());
         items.push(f);
     }
 
-    if want_zone(ScanZone::DevDrive) {
-        collect_dev_drive_cargo_zone(dev_root_opt.as_deref(), &mut by_zone, &mut items);
+    if want_zone(ZONE_DEV_DRIVE) {
+        let mut legacy_dev: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
+        collect_dev_drive_cargo_zone(env.dev_root.as_deref(), &mut legacy_dev, &mut items);
+        if let Some(list) = legacy_dev.remove(&ScanZone::DevDrive) {
+            by_zone
+                .entry(ZONE_DEV_DRIVE.to_owned())
+                .or_default()
+                .extend(list);
+        }
     }
 
-    if want_zone(ScanZone::AiAgents) {
-        // M5 opencode.db notice
-        let ocdb = home.join(r".local\share\opencode\opencode.db");
+    if want_zone(ZONE_AI_AGENTS) {
+        let ocdb = env.home.join(r".local\share\opencode\opencode.db");
         if ocdb.is_file() {
             let b = ocdb.metadata().map(|m| m.len()).unwrap_or(0);
             let f = make_finding(FindingInput {
@@ -528,18 +616,31 @@ pub fn scan_audit_findings_zoned(
                 elevate: false,
                 cleanable: false,
                 running_lock: false,
-                note: "受保护聊天记录",
+                note: "受保护聊天记录 (A5 仅清理 event 表)",
             });
             by_zone
-                .entry(ScanZone::AiAgents)
+                .entry(ZONE_AI_AGENTS.to_owned())
                 .or_default()
                 .push(f.clone());
             items.push(f);
         }
     }
 
-    if full_scan && want_zone(ScanZone::CachesBlindspot) {
-        collect_blind_spot_zone(policy, &home, &localapp, &appdata, &mut by_zone, &mut items);
+    if full_scan && want_zone(ZONE_CACHES_BLINDSPOT) {
+        let known_skip_dyn = collect_blindspot_skip_names(&zones, &rules, &env);
+        let skip_refs: HashSet<&str> = known_skip_dyn.iter().map(String::as_str).collect();
+        let blind = scan_blind_spot_dirs(
+            policy,
+            &env.home,
+            &env.local_app.to_string_lossy(),
+            &env.app_data.to_string_lossy(),
+            &skip_refs,
+        );
+        by_zone
+            .entry(ZONE_CACHES_BLINDSPOT.to_owned())
+            .or_default()
+            .extend(blind.clone());
+        items.extend(blind);
     }
 
     (summarize_audit_findings(policy, items), by_zone)

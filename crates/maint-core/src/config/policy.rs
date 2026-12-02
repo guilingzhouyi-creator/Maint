@@ -1,5 +1,6 @@
 use crate::config::{expand_env_vars, normalize_win_path, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR};
 use crate::error::{MaintError, Result};
+use crate::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -378,6 +379,26 @@ pub struct AgentAdapterSpec {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpProfileCfg {
+    pub profile: String,
+    pub expose_mutation_tools: bool,
+    pub default_dry_run: bool,
+    pub summary_only_plans: bool,
+}
+
+impl Default for McpProfileCfg {
+    fn default() -> Self {
+        Self {
+            profile: "standard".to_owned(),
+            expose_mutation_tools: true,
+            default_dry_run: true,
+            summary_only_plans: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Policy {
@@ -412,6 +433,9 @@ pub struct Policy {
     pub daemon_schedule: DaemonScheduleCfg,
     pub memory_bridge: MemoryBridgeCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
+    pub registered_zones: Vec<RecognitionZoneSpec>,
+    pub registered_rules: Vec<RegisteredRuleSpec>,
+    pub mcp: McpProfileCfg,
 }
 
 fn validate_non_neg(name: &str, v: f64) -> Result<()> {
@@ -518,6 +542,9 @@ impl Policy {
                 "inference_governance.endpoint must start with http:// or https:// (got {ep})"
             )));
         }
+        validate_zones_and_rules(&self.registered_zones, &self.registered_rules, None, |p| {
+            self.is_protected_path(p)
+        })?;
         Ok(())
     }
 

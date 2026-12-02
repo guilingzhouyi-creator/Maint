@@ -78,12 +78,75 @@ pub trait HttpPort: Send + Sync {
     ) -> Result<PalHttpResponse>;
 }
 
+/// Directory entry metadata exposed through [`FileSystemPort`] without leaking OS specifics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryMeta {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_utc: DateTime<Utc>,
+}
+
 /// Read-only filesystem metadata probe abstraction for testable cleaners and scanners.
 pub trait FileSystemPort: Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
     fn is_file(&self, path: &Path) -> bool;
     fn read_to_string(&self, path: &Path) -> Result<String>;
+    fn read_dir_entries(&self, path: &Path) -> Result<Vec<DirEntryMeta>>;
+}
+
+/// Live OS filesystem adapter implementing [`FileSystemPort`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdFileSystemPort;
+
+impl FileSystemPort for StdFileSystemPort {
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn read_to_string(&self, path: &Path) -> Result<String> {
+        std::fs::read_to_string(path).map_err(|source| crate::error::MaintError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    fn read_dir_entries(&self, path: &Path) -> Result<Vec<DirEntryMeta>> {
+        let rd = std::fs::read_dir(path).map_err(|source| crate::error::MaintError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut out = Vec::new();
+        for ent in rd.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(ent.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let modified_utc = meta
+                .modified()
+                .ok()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(Utc::now);
+            out.push(DirEntryMeta {
+                name: ent.file_name().to_string_lossy().into_owned(),
+                is_dir: meta.is_dir(),
+                size_bytes: meta.len(),
+                modified_utc,
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Default lock-free adapter for headless / single-process unit contexts.
@@ -149,6 +212,7 @@ pub mod testing {
     #[derive(Debug, Default)]
     pub struct FakeFileSystem {
         files: Mutex<HashMap<String, String>>,
+        dirs: Mutex<HashMap<String, Vec<DirEntryMeta>>>,
     }
 
     impl FakeFileSystem {
@@ -165,6 +229,28 @@ pub mod testing {
                 .to_ascii_lowercase();
             self.files.lock().insert(key, content.into());
         }
+
+        pub fn insert_dir_entry(
+            &self,
+            parent: impl AsRef<Path>,
+            name: &str,
+            is_dir: bool,
+            size_bytes: u64,
+            modified_utc: DateTime<Utc>,
+        ) {
+            let key = parent
+                .as_ref()
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            self.dirs.lock().entry(key).or_default().push(DirEntryMeta {
+                name: name.to_owned(),
+                is_dir,
+                size_bytes,
+                modified_utc,
+            });
+        }
     }
 
     impl FileSystemPort for FakeFileSystem {
@@ -173,13 +259,15 @@ pub mod testing {
         }
 
         fn is_dir(&self, path: &Path) -> bool {
-            let mut key = path
+            let trimmed = path
                 .to_string_lossy()
                 .replace('/', "\\")
+                .trim_end_matches('\\')
                 .to_ascii_lowercase();
-            if !key.ends_with('\\') {
-                key.push('\\');
+            if self.dirs.lock().contains_key(&trimmed) {
+                return true;
             }
+            let key = format!("{trimmed}\\");
             self.files.lock().keys().any(|k| k.starts_with(&key))
         }
 
@@ -204,6 +292,15 @@ pub mod testing {
                     path: path.to_path_buf(),
                     source: std::io::Error::new(std::io::ErrorKind::NotFound, "mock missing"),
                 })
+        }
+
+        fn read_dir_entries(&self, path: &Path) -> Result<Vec<DirEntryMeta>> {
+            let key = path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            Ok(self.dirs.lock().get(&key).cloned().unwrap_or_default())
         }
     }
 

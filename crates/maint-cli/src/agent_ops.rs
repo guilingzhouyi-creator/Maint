@@ -2,6 +2,7 @@ use crate::protocol::{build_cli_schema, print_value, CliOutputFormat};
 use maint_analytics::audit::CONSTRAINT_SPECS;
 use maint_analytics::autogc::AUTOGC_RULES;
 use maint_analytics::clean::CLEANUP_RULES;
+use maint_analytics::clean_catalog::{effective_recognition_zones, effective_registered_rules};
 use maint_analytics::discovery::probe_capabilities;
 use maint_analytics::sessions_pipeline::default_agent_adapters;
 use maint_core::config::Policy;
@@ -34,6 +35,18 @@ pub(crate) fn build_capabilities_payload_for_home(
             }
         })
         .unwrap_or_else(|| default_agent_adapters().len());
+    let effective_zones = policy_opt
+        .as_ref()
+        .map(effective_recognition_zones)
+        .unwrap_or_else(|| maint_core::rules::builtin_recognition_zones(&Default::default()));
+    let effective_rules = policy_opt
+        .as_ref()
+        .map(effective_registered_rules)
+        .unwrap_or_else(maint_analytics::clean_catalog::builtin_registered_rules);
+    let exe_str = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| r"C:\Maintenance\bin\maint.exe".to_owned());
     json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -47,12 +60,21 @@ pub(crate) fn build_capabilities_payload_for_home(
             "cleanupRuleCount": CLEANUP_RULES.len(),
             "autogcRuleCount": AUTOGC_RULES.len(),
             "activeAgentAdapters": adapter_count,
+            "recognitionZoneCount": effective_zones.len(),
+            "registeredRuleCount": effective_rules.len(),
         },
         "protocol": {
             "formats": ["json", "jsonl", "md", "human"],
             "exitCodes": [0, 1, 10, 20, 30],
             "mcpServeSupported": true,
+            "mcpProfiles": ["core", "standard", "full"],
+            "mcpResourcesSupported": true,
+            "mcpPromptsSupported": true,
             "planRollbackSupported": true,
+        },
+        "mcpSnippet": {
+            "command": exe_str,
+            "args": ["--home", main_dir.display().to_string(), "mcp-serve"]
         }
     })
 }

@@ -8,6 +8,7 @@ pub mod math;
 pub mod pal;
 pub mod redaction;
 pub mod release_report;
+pub mod rules;
 pub mod store;
 pub mod sync;
 pub mod version;
@@ -37,8 +38,9 @@ pub use logging::{
 };
 pub use math::{format_utc_iso, now_iso_utc, percent_decode, round_n};
 pub use pal::{
-    with_lock_port, ClockPort, CommandOutput, FileSystemPort, HttpPort, LockPort, NoopLockPort,
-    PalHttpResponse, PrivilegePort, ProcessPort, SystemClockPort, UnprivilegedPort,
+    with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
+    NoopLockPort, PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort, SystemClockPort,
+    UnprivilegedPort,
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
@@ -49,6 +51,13 @@ pub use release_report::{
     render_deployments_index_markdown, render_release_dossier_markdown, AreaChangeStat,
     ArtifactDelta, BenchDeltaHighlight, CheckStatus, DeploymentLedgerEntry, ReleaseBenchSummary,
     ReleaseChangeSummary, ReleaseDossier, VerificationGateEntry,
+};
+pub use rules::{
+    builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
+    eval_versioned_subdirs, is_valid_registry_id, merge_rule_specs, merge_zone_specs,
+    resolve_origin_path, validate_zones_and_rules, HostPathEnv, PathOriginSpec,
+    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
+    ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::RollingStore;
 pub use sync::{

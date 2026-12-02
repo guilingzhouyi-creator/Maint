@@ -10,7 +10,33 @@ use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
 use maint_win32::sys_info::{find_path_executables, query_defender_telemetry};
 use maint_win32::wmi_storage::query_video_controllers;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Probe dynamic toolchain cache environment overrides without spawning subprocesses.
+#[must_use]
+pub fn probe_tool_cache_paths() -> BTreeMap<String, String> {
+    let mut tool_cache_paths: BTreeMap<String, String> = BTreeMap::new();
+    for (cache_key, env_name) in [
+        ("npm_cache", "npm_config_cache"),
+        ("uv_cache", "UV_CACHE_DIR"),
+        ("go_cache", "GOCACHE"),
+        ("go_mod_cache", "GOMODCACHE"),
+        ("playwright_browsers", "PLAYWRIGHT_BROWSERS_PATH"),
+        ("cargo_target_dir", "CARGO_TARGET_DIR"),
+        ("cargo_home", "CARGO_HOME"),
+        ("rustup_home", "RUSTUP_HOME"),
+        ("pip_cache_dir", "PIP_CACHE_DIR"),
+    ] {
+        if let Ok(val) = std::env::var(env_name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                tool_cache_paths.insert(cache_key.to_owned(), trimmed.to_owned());
+            }
+        }
+    }
+    tool_cache_paths
+}
 
 /// Parse UTF-16LE (default `wsl.exe --list --quiet`) or UTF-8 stdout into clean distro names.
 #[must_use]
@@ -216,5 +242,6 @@ pub fn probe_capabilities(
         memory_bridge_available,
         toolchains,
         windows_optimization,
+        tool_cache_paths: probe_tool_cache_paths(),
     })
 }

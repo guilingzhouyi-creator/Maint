@@ -2,6 +2,7 @@ use crate::config::{ElevationRegistry, GovernanceMatrix, LoggingPolicy, Policy, 
 use crate::error::Result;
 use crate::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +135,8 @@ pub struct CapabilityRegistry {
     pub toolchains: Vec<String>,
     #[serde(rename = "windowsOptimization", default)]
     pub windows_optimization: WindowsOptimizationCapability,
+    #[serde(rename = "toolCachePaths", default)]
+    pub tool_cache_paths: BTreeMap<String, String>,
     #[serde(rename = "degradedOrSkipped")]
     pub degraded_or_skipped: Vec<SkippedCapability>,
 }
@@ -153,6 +156,7 @@ pub struct ProbeSnapshot {
     pub memory_bridge_available: bool,
     pub toolchains: Vec<String>,
     pub windows_optimization: WindowsOptimizationCapability,
+    pub tool_cache_paths: BTreeMap<String, String>,
 }
 
 /// Construct a deterministic `CapabilityRegistry` classifying optional subsystems gracefully.
@@ -163,7 +167,13 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
         .iter()
         .find(|v| !v.is_system && v.is_dev_drive)
         .or_else(|| snap.volumes.iter().find(|v| !v.is_system))
-        .map(|v| format!(r"{}\", v.drive.trim_end_matches(['\\', '/'])));
+        .map(|v| {
+            format!(
+                "{}{}",
+                v.drive.trim_end_matches(['\\', '/']),
+                std::path::MAIN_SEPARATOR
+            )
+        });
 
     let mut skipped = Vec::new();
     if dev_drive.is_none() {
@@ -213,6 +223,7 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
         memory_bridge_available: snap.memory_bridge_available,
         toolchains: snap.toolchains,
         windows_optimization: snap.windows_optimization,
+        tool_cache_paths: snap.tool_cache_paths,
         degraded_or_skipped: skipped,
     }
 }

@@ -1,0 +1,728 @@
+use crate::capabilities::CapabilityRegistry;
+use crate::config::ScanZoneCfg;
+use crate::error::{MaintError, Result};
+use crate::pal::{ClockPort, DirEntryMeta, FileSystemPort};
+use chrono::Duration;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+pub const ZONE_OS_TEMP: &str = "os_temp";
+pub const ZONE_DEV_DRIVE: &str = "dev_drive";
+pub const ZONE_AI_AGENTS: &str = "ai_agents";
+pub const ZONE_CACHES_BLINDSPOT: &str = "caches_blindspot";
+
+/// Pure OS-agnostic recognition zone specification supporting built-in and user-registered zones.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RecognitionZoneSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(rename = "ttlHours")]
+    pub ttl_hours: f64,
+    pub heavy: bool,
+    #[serde(rename = "usesDevDrive")]
+    pub uses_dev_drive: bool,
+    #[serde(rename = "requiresCapabilities")]
+    pub requires_capabilities: Vec<String>,
+    #[serde(rename = "blindspotSkipNames")]
+    pub blindspot_skip_names: Vec<String>,
+    pub enabled: bool,
+}
+
+impl Default for RecognitionZoneSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            ttl_hours: 12.0,
+            heavy: false,
+            uses_dev_drive: false,
+            requires_capabilities: Vec::new(),
+            blindspot_skip_names: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Declarative path anchor resolved against a pure [`HostPathEnv`] snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PathOriginSpec {
+    WindowsDir {
+        rel: String,
+    },
+    LocalAppData {
+        rel: String,
+    },
+    AppData {
+        rel: String,
+    },
+    ProgramData {
+        rel: String,
+    },
+    UserHome {
+        rel: String,
+    },
+    DevRoot {
+        rel: String,
+    },
+    SystemDrive {
+        rel: String,
+    },
+    ToolCache {
+        key: String,
+        #[serde(default)]
+        fallback: Option<Box<PathOriginSpec>>,
+        #[serde(default)]
+        sub: String,
+    },
+    EnvVar {
+        key: String,
+        #[serde(default)]
+        sub: String,
+        #[serde(default)]
+        fallback: Option<Box<PathOriginSpec>>,
+    },
+    Absolute {
+        path: String,
+    },
+}
+
+/// Declarative rule evaluation / cleanup matcher primitive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleMatcherSpec {
+    #[default]
+    DirSize,
+    AgedEntries {
+        #[serde(rename = "minAgeDays")]
+        min_age_days: u32,
+        #[serde(rename = "excludeRegex", default)]
+        exclude_regex: String,
+        #[serde(rename = "staleSwapVhdxHours", default)]
+        stale_swap_vhdx_hours: Option<u32>,
+    },
+    KeepNewestSubdirs {
+        keep: usize,
+    },
+    VersionedSubdirs {
+        regex: String,
+        #[serde(rename = "minCount")]
+        min_count: usize,
+        #[serde(rename = "cleanObsolete", default)]
+        clean_obsolete: bool,
+        #[serde(rename = "numericTail", default)]
+        numeric_tail: bool,
+        #[serde(rename = "readonlyPatterns", default)]
+        readonly_patterns: Vec<String>,
+    },
+    StaleVscodeWorkspaces,
+    SqliteTablePrune {
+        table: String,
+        #[serde(rename = "checkIntegrity", default)]
+        check_integrity: bool,
+    },
+    RecycleBinQuery,
+    OrphanRegistryAndPathAudit,
+    ReadOnlyNotice,
+}
+
+/// Unified declarative probe + safe remediation rule specification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RegisteredRuleSpec {
+    pub id: String,
+    #[serde(rename = "zoneId")]
+    pub zone_id: String,
+    pub name: String,
+    pub origin: Option<PathOriginSpec>,
+    pub matcher: RuleMatcherSpec,
+    pub approval: String,
+    #[serde(rename = "actionTier")]
+    pub action_tier: String,
+    pub elevate: bool,
+    pub cleanable: bool,
+    #[serde(rename = "usePhys")]
+    pub use_phys: bool,
+    #[serde(rename = "minReportBytes")]
+    pub min_report_bytes: u64,
+    #[serde(rename = "triggerGb")]
+    pub trigger_gb: Option<f64>,
+    #[serde(rename = "lockProcs")]
+    pub lock_procs: Vec<String>,
+    #[serde(rename = "requiresCapabilities")]
+    pub requires_capabilities: Vec<String>,
+    pub note: String,
+    pub enabled: bool,
+}
+
+impl Default for RegisteredRuleSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: String::new(),
+            origin: None,
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "按R1".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            elevate: false,
+            cleanable: false,
+            use_phys: false,
+            min_report_bytes: 1_048_576,
+            trigger_gb: None,
+            lock_procs: Vec::new(),
+            requires_capabilities: Vec::new(),
+            note: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Injected host directory roots and discovered toolchain cache paths for pure origin resolution.
+#[derive(Debug, Clone, Default)]
+pub struct HostPathEnv {
+    pub home: PathBuf,
+    pub local_app: PathBuf,
+    pub app_data: PathBuf,
+    pub program_data: PathBuf,
+    pub sys_root: PathBuf,
+    pub sys_drive: String,
+    pub dev_root: Option<PathBuf>,
+    pub env_vars: BTreeMap<String, String>,
+    pub tool_cache_paths: BTreeMap<String, String>,
+}
+
+fn join_rel_segments(base: &Path, rel: &str) -> PathBuf {
+    rel.split(['/', '\\'])
+        .filter(|seg| !seg.trim().is_empty())
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg.trim()))
+}
+
+/// Resolve a [`PathOriginSpec`] purely against an injected [`HostPathEnv`].
+#[must_use]
+pub fn resolve_origin_path(spec: &PathOriginSpec, env: &HostPathEnv) -> Option<PathBuf> {
+    match spec {
+        PathOriginSpec::WindowsDir { rel } => {
+            (!env.sys_root.as_os_str().is_empty()).then(|| join_rel_segments(&env.sys_root, rel))
+        }
+        PathOriginSpec::LocalAppData { rel } => {
+            (!env.local_app.as_os_str().is_empty()).then(|| join_rel_segments(&env.local_app, rel))
+        }
+        PathOriginSpec::AppData { rel } => {
+            (!env.app_data.as_os_str().is_empty()).then(|| join_rel_segments(&env.app_data, rel))
+        }
+        PathOriginSpec::ProgramData { rel } => (!env.program_data.as_os_str().is_empty())
+            .then(|| join_rel_segments(&env.program_data, rel)),
+        PathOriginSpec::UserHome { rel } => {
+            (!env.home.as_os_str().is_empty()).then(|| join_rel_segments(&env.home, rel))
+        }
+        PathOriginSpec::DevRoot { rel } => env
+            .dev_root
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|dr| join_rel_segments(dr, rel)),
+        PathOriginSpec::SystemDrive { rel } => {
+            let trimmed = env.sys_drive.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let root = format!(
+                    "{}{}",
+                    trimmed.trim_end_matches(['\\', '/']),
+                    std::path::MAIN_SEPARATOR
+                );
+                Some(join_rel_segments(Path::new(&root), rel))
+            }
+        }
+        PathOriginSpec::ToolCache { key, fallback, sub } => {
+            if let Some(hit) = env
+                .tool_cache_paths
+                .get(key)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let base = PathBuf::from(hit.trim());
+                return Some(if sub.trim().is_empty() {
+                    base
+                } else {
+                    join_rel_segments(&base, sub)
+                });
+            }
+            fallback
+                .as_deref()
+                .and_then(|fb| resolve_origin_path(fb, env))
+                .map(|b| {
+                    if sub.trim().is_empty() {
+                        b
+                    } else {
+                        join_rel_segments(&b, sub)
+                    }
+                })
+        }
+        PathOriginSpec::EnvVar { key, sub, fallback } => {
+            let found = env.env_vars.iter().find_map(|(k, v)| {
+                (k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+                    .then(|| PathBuf::from(v.trim()))
+            });
+            if let Some(base) = found {
+                return Some(if sub.trim().is_empty() {
+                    base
+                } else {
+                    join_rel_segments(&base, sub)
+                });
+            }
+            fallback
+                .as_deref()
+                .and_then(|fb| resolve_origin_path(fb, env))
+                .map(|b| {
+                    if sub.trim().is_empty() {
+                        b
+                    } else {
+                        join_rel_segments(&b, sub)
+                    }
+                })
+        }
+        PathOriginSpec::Absolute { path } => {
+            let t = path.trim();
+            (!t.is_empty()).then(|| PathBuf::from(t))
+        }
+    }
+}
+
+/// Evaluate whether a host [`CapabilityRegistry`] satisfies a declarative capability gate token.
+#[must_use]
+pub fn capability_satisfied(req: &str, caps: &CapabilityRegistry) -> bool {
+    let trimmed = req.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    match low.as_str() {
+        "gpu" => caps.gpu.present,
+        "nvml" => caps.gpu.nvml_available,
+        "nvidia" => {
+            caps.gpu.nvml_available
+                || caps
+                    .gpu
+                    .adapter_names
+                    .iter()
+                    .any(|n| n.to_ascii_lowercase().contains("nvidia"))
+        }
+        "dev_drive" => caps.dev_drive_root.is_some(),
+        "wsl" => !caps.wsl_distros.is_empty(),
+        "proxy" => caps.proxy_stack.configured,
+        _ if low.starts_with("toolchain:") => {
+            let tc = low.trim_start_matches("toolchain:");
+            caps.toolchains.iter().any(|t| t.eq_ignore_ascii_case(tc))
+        }
+        _ if low.starts_with("agent:") => {
+            let ag = low.trim_start_matches("agent:");
+            caps.agent_stores
+                .iter()
+                .any(|s| s.present && s.id.eq_ignore_ascii_case(ag))
+        }
+        _ => true,
+    }
+}
+
+/// Default built-in recognition zones compatible with legacy `ScanZone` IDs.
+#[must_use]
+pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> {
+    let ttl_or = |v: f64, def: f64| if v > 0.0 { v } else { def };
+    vec![
+        RecognitionZoneSpec {
+            id: ZONE_OS_TEMP.to_owned(),
+            label: "OS Temp & Staging".to_owned(),
+            ttl_hours: ttl_or(cfg.os_temp_ttl_hours, 6.0),
+            heavy: false,
+            uses_dev_drive: false,
+            requires_capabilities: Vec::new(),
+            blindspot_skip_names: vec!["temp".to_owned(), "crashdumps".to_owned()],
+            enabled: true,
+        },
+        RecognitionZoneSpec {
+            id: ZONE_DEV_DRIVE.to_owned(),
+            label: "Dev Drive Workloads".to_owned(),
+            ttl_hours: ttl_or(cfg.dev_drive_ttl_hours, 12.0),
+            heavy: true,
+            uses_dev_drive: true,
+            requires_capabilities: vec!["dev_drive".to_owned()],
+            blindspot_skip_names: Vec::new(),
+            enabled: true,
+        },
+        RecognitionZoneSpec {
+            id: ZONE_AI_AGENTS.to_owned(),
+            label: "AI Assistant Stores".to_owned(),
+            ttl_hours: ttl_or(cfg.ai_agents_ttl_hours, 12.0),
+            heavy: false,
+            uses_dev_drive: false,
+            requires_capabilities: Vec::new(),
+            blindspot_skip_names: vec![
+                ".gemini".to_owned(),
+                ".codex".to_owned(),
+                ".claude".to_owned(),
+                ".config".to_owned(),
+                "antigravity".to_owned(),
+            ],
+            enabled: true,
+        },
+        RecognitionZoneSpec {
+            id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            label: "Host Caches & Blindspots".to_owned(),
+            ttl_hours: ttl_or(cfg.caches_blindspot_ttl_hours, 24.0),
+            heavy: true,
+            uses_dev_drive: false,
+            requires_capabilities: Vec::new(),
+            blindspot_skip_names: vec![
+                "windows".to_owned(),
+                "microsoft".to_owned(),
+                "packages".to_owned(),
+                "programs".to_owned(),
+                "nvidia".to_owned(),
+                "nvidia corporation".to_owned(),
+                "d3dscache".to_owned(),
+                "antigravityproxypair".to_owned(),
+                "pc-maintenance".to_owned(),
+                "wsl".to_owned(),
+                "code".to_owned(),
+                ".cargo".to_owned(),
+                ".rustup".to_owned(),
+            ],
+            enabled: true,
+        },
+    ]
+}
+
+/// Merge built-in recognition zones with user-registered zones (custom zones override matching IDs or append cleanly).
+#[must_use]
+pub fn merge_zone_specs(
+    cfg: &ScanZoneCfg,
+    custom: &[RecognitionZoneSpec],
+) -> Vec<RecognitionZoneSpec> {
+    let mut out = builtin_recognition_zones(cfg);
+    for cz in custom {
+        let id_clean = cz.id.trim();
+        if id_clean.is_empty() {
+            continue;
+        }
+        if let Some(pos) = out.iter().position(|z| z.id.eq_ignore_ascii_case(id_clean)) {
+            if cz.enabled {
+                out[pos] = cz.clone();
+            } else {
+                out.remove(pos);
+            }
+        } else if cz.enabled {
+            out.push(cz.clone());
+        }
+    }
+    out.into_iter().filter(|z| z.enabled).collect()
+}
+
+/// Merge built-in rules with custom policy-registered rules (unique `(id, name, zone_id)`).
+#[must_use]
+pub fn merge_rule_specs(
+    builtin: Vec<RegisteredRuleSpec>,
+    custom: &[RegisteredRuleSpec],
+) -> Vec<RegisteredRuleSpec> {
+    let mut out = builtin;
+    for cr in custom {
+        if cr.id.trim().is_empty() || cr.name.trim().is_empty() {
+            continue;
+        }
+        if let Some(pos) = out.iter().position(|r| {
+            r.id.eq_ignore_ascii_case(&cr.id) && r.name.eq_ignore_ascii_case(&cr.name)
+        }) {
+            if cr.enabled {
+                out[pos] = cr.clone();
+            } else {
+                out.remove(pos);
+            }
+        } else if cr.enabled {
+            out.push(cr.clone());
+        }
+    }
+    out.into_iter().filter(|r| r.enabled).collect()
+}
+
+/// Check safe identifier syntax (`[A-Za-z0-9_-]{1,64}`).
+#[must_use]
+pub fn is_valid_registry_id(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Validate registered recognition zones and rules for schema, regex safety, and protected-path invariants.
+pub fn validate_zones_and_rules<F>(
+    zones: &[RecognitionZoneSpec],
+    rules: &[RegisteredRuleSpec],
+    env: Option<&HostPathEnv>,
+    is_protected: F,
+) -> Result<()>
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut seen_zones = HashSet::new();
+    for z in zones {
+        if !is_valid_registry_id(&z.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid registered zone id `{}` (allowed: [A-Za-z0-9_-])",
+                z.id
+            )));
+        }
+        if !z.ttl_hours.is_finite() || z.ttl_hours < 0.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "zone `{}` ttlHours must be finite and >= 0",
+                z.id
+            )));
+        }
+        if !seen_zones.insert(z.id.to_ascii_lowercase()) {
+            return Err(MaintError::InvalidConfig(format!(
+                "duplicate registered zone id `{}`",
+                z.id
+            )));
+        }
+    }
+    for r in rules {
+        if !is_valid_registry_id(&r.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid registered rule id `{}`",
+                r.id
+            )));
+        }
+        if !is_valid_registry_id(&r.zone_id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid zoneId `{}` on rule `{}`",
+                r.zone_id, r.id
+            )));
+        }
+        if !matches!(
+            r.action_tier.as_str(),
+            "T0_REPORT" | "T1_USER_AUTO_SAFE" | "T2_CONFIRM" | "T3_ELEVATED"
+        ) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid actionTier `{}` on rule `{}`",
+                r.action_tier, r.id
+            )));
+        }
+        match &r.matcher {
+            RuleMatcherSpec::AgedEntries { exclude_regex, .. }
+                if !exclude_regex.trim().is_empty() && Regex::new(exclude_regex).is_err() =>
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid excludeRegex in rule `{}`: {exclude_regex}",
+                    r.id
+                )));
+            }
+            RuleMatcherSpec::VersionedSubdirs { regex, .. }
+                if !regex.trim().is_empty() && Regex::new(regex).is_err() =>
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid version regex in rule `{}`: {regex}",
+                    r.id
+                )));
+            }
+            _ => {}
+        }
+        if r.cleanable {
+            if let (Some(env_ref), Some(origin)) = (env, r.origin.as_ref()) {
+                if let Some(resolved) = resolve_origin_path(origin, env_ref) {
+                    if is_protected(&resolved) {
+                        return Err(MaintError::ProtectedPath {
+                            path: resolved.display().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pure offline matcher over [`FileSystemPort`] + [`ClockPort`] returning directories/files older than `min_age_days`.
+#[must_use]
+pub fn eval_aged_entries(
+    fs: &dyn FileSystemPort,
+    clock: &dyn ClockPort,
+    dir: &Path,
+    min_age_days: u32,
+    exclude_rx: Option<&Regex>,
+) -> Vec<DirEntryMeta> {
+    let Ok(entries) = fs.read_dir_entries(dir) else {
+        return Vec::new();
+    };
+    let cutoff = clock.now_utc() - Duration::days(i64::from(min_age_days.max(1)));
+    entries
+        .into_iter()
+        .filter(|e| exclude_rx.is_none_or(|rx| !rx.is_match(&e.name)))
+        .filter(|e| e.modified_utc < cutoff)
+        .collect()
+}
+
+/// Pure matcher returning old subdirectories beyond the newest `keep` sorted by `modified_utc` descending.
+#[must_use]
+pub fn eval_keep_newest_subdirs(
+    fs: &dyn FileSystemPort,
+    dir: &Path,
+    keep: usize,
+) -> Vec<DirEntryMeta> {
+    let Ok(entries) = fs.read_dir_entries(dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<DirEntryMeta> = entries.into_iter().filter(|e| e.is_dir).collect();
+    subdirs.sort_by_key(|a| std::cmp::Reverse(a.modified_utc));
+    subdirs.into_iter().skip(keep).collect()
+}
+
+/// Pure matcher grouping versioned subdirectories by `(prefix, version)` and returning older entries when group size `>= min_count`.
+#[must_use]
+pub fn eval_versioned_subdirs(
+    fs: &dyn FileSystemPort,
+    dir: &Path,
+    name_rx: &Regex,
+    min_count: usize,
+    numeric_tail: bool,
+) -> Vec<DirEntryMeta> {
+    let Ok(entries) = fs.read_dir_entries(dir) else {
+        return Vec::new();
+    };
+    let mut groups: HashMap<String, Vec<(Vec<u64>, DirEntryMeta)>> = HashMap::new();
+    for ent in entries.into_iter().filter(|e| e.is_dir) {
+        if let Some(caps) = name_rx.captures(&ent.name) {
+            let key = caps
+                .get(1)
+                .map_or_else(|| ent.name.clone(), |m| m.as_str().to_ascii_lowercase());
+            let ver_s = caps.get(2).map_or("", |m| m.as_str());
+            let ver_vec: Vec<u64> = if numeric_tail {
+                ver_s.parse::<u64>().map(|n| vec![n]).unwrap_or_default()
+            } else {
+                ver_s
+                    .split('.')
+                    .filter_map(|p| p.parse::<u64>().ok())
+                    .collect()
+            };
+            if !ver_vec.is_empty() {
+                groups.entry(key).or_default().push((ver_vec, ent));
+            }
+        }
+    }
+    let min_req = min_count.max(2);
+    let mut stale = Vec::new();
+    for (_, mut items) in groups {
+        if items.len() < min_req {
+            continue;
+        }
+        items.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.modified_utc.cmp(&a.1.modified_utc))
+        });
+        stale.extend(items.into_iter().skip(1).map(|(_, ent)| ent));
+    }
+    stale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pal::testing::{FakeFileSystem, FixedClockPort};
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn zone_and_rule_merge_and_origin_resolution_are_pure() {
+        let cfg = ScanZoneCfg::default();
+        let custom_zones = vec![RecognitionZoneSpec {
+            id: "unity_assets".to_owned(),
+            label: "Unity Asset Caches".to_owned(),
+            ttl_hours: 24.0,
+            heavy: true,
+            uses_dev_drive: false,
+            requires_capabilities: vec![],
+            blindspot_skip_names: vec!["unity".to_owned()],
+            enabled: true,
+        }];
+        let merged = merge_zone_specs(&cfg, &custom_zones);
+        assert_eq!(merged.len(), 5);
+        assert!(merged.iter().any(|z| z.id == "unity_assets"));
+
+        let mut env = HostPathEnv {
+            local_app: PathBuf::from(r"Z:\LocalApp"),
+            ..Default::default()
+        };
+        env.tool_cache_paths
+            .insert("playwright_browsers".to_owned(), r"D:\pw-cache".to_owned());
+        let origin = PathOriginSpec::ToolCache {
+            key: "playwright_browsers".to_owned(),
+            fallback: Some(Box::new(PathOriginSpec::LocalAppData {
+                rel: "ms-playwright".to_owned(),
+            })),
+            sub: String::new(),
+        };
+        assert_eq!(
+            resolve_origin_path(&origin, &env),
+            Some(PathBuf::from(r"D:\pw-cache"))
+        );
+
+        env.tool_cache_paths.clear();
+        assert_eq!(
+            resolve_origin_path(&origin, &env),
+            Some(PathBuf::from(r"Z:\LocalApp").join("ms-playwright"))
+        );
+    }
+
+    #[test]
+    fn validate_zones_and_rules_refuses_cleanable_protected_target() {
+        let env = HostPathEnv {
+            home: PathBuf::from(r"Z:\Users\dev"),
+            ..Default::default()
+        };
+        let rule = RegisteredRuleSpec {
+            id: "BAD_CUSTOM".to_owned(),
+            zone_id: "ai_agents".to_owned(),
+            name: "touch protected".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".codex\sessions".to_owned(),
+            }),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            ..Default::default()
+        };
+        let res = validate_zones_and_rules(&[], &[rule], Some(&env), |p| {
+            p.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("sessions")
+        });
+        assert!(matches!(res, Err(MaintError::ProtectedPath { .. })));
+    }
+
+    #[test]
+    fn offline_pal_matchers_evaluate_aged_newest_and_versioned_dirs() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
+            .single()
+            .unwrap_or_else(Utc::now);
+        let clock = FixedClockPort::new(now);
+        let fs = FakeFileSystem::new();
+        fs.insert_dir_entry(r"Z:\Temp", "old_dir", true, 0, now - Duration::days(10));
+        fs.insert_dir_entry(r"Z:\Temp", "fresh_dir", true, 0, now - Duration::days(2));
+        fs.insert_dir_entry(r"Z:\Temp", "dsh-agent", true, 0, now - Duration::days(30));
+
+        let rx = Regex::new(r"^(dsh-|commandcode)").ok();
+        let aged = eval_aged_entries(&fs, &clock, Path::new(r"Z:\Temp"), 7, rx.as_ref());
+        assert_eq!(aged.len(), 1);
+        assert_eq!(aged[0].name, "old_dir");
+
+        fs.insert_dir_entry(r"Z:\pw", "chromium-1140", true, 10, now - Duration::days(5));
+        fs.insert_dir_entry(r"Z:\pw", "chromium-1155", true, 10, now - Duration::days(1));
+        fs.insert_dir_entry(r"Z:\pw", "ffmpeg-1010", true, 10, now - Duration::days(3));
+        let Ok(pw_rx) = Regex::new(r"^(.*)-(\d+)$") else {
+            return;
+        };
+        let stale_pw = eval_versioned_subdirs(&fs, Path::new(r"Z:\pw"), &pw_rx, 2, true);
+        assert_eq!(stale_pw.len(), 1);
+        assert_eq!(stale_pw[0].name, "chromium-1140");
+    }
+}

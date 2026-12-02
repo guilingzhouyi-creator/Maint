@@ -1,3 +1,4 @@
+use crate::clean_catalog::{build_host_path_env, effective_registered_rules};
 use crate::gc::{
     build_maint_gc_trend_report, gc_clean_category_name, gc_drive_key, write_maint_gc_event,
     GcLedgerEvent, GcLedgerItem,
@@ -8,6 +9,11 @@ use maint_core::config::{expand_env_vars, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
 use maint_core::math::{percent_decode, round_n};
+use maint_core::pal::{StdFileSystemPort, SystemClockPort};
+use maint_core::rules::{
+    eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, resolve_origin_path,
+    RuleMatcherSpec,
+};
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_fast, is_file_locked, query_drive_free_gb, remove_tree_safe,
@@ -330,6 +336,158 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
             ctx.remove_safe("A3", &old_d, false);
         }
     }
+
+    // Also prune obsolete/old multi-version VS Code extensions when VS Code & rust-analyzer are not active.
+    let procs = snapshot_process_names();
+    let ide_busy = procs.iter().any(|p| {
+        matches!(
+            p.name_lower.trim_end_matches(".exe"),
+            "code" | "rust-analyzer" | "rust-analyzer-proc-macro-srv"
+        )
+    });
+    let ext_dir = Path::new(ctx.home).join(r".vscode\extensions");
+    if !ide_busy && ext_dir.is_dir() {
+        let obs_path = ext_dir.join(".obsolete");
+        if obs_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&obs_path) {
+                if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                    maint_core::strip_utf8_bom(&raw),
+                ) {
+                    for (dir_name, flag) in map {
+                        if flag.as_bool() == Some(true) {
+                            let target = ext_dir.join(&dir_name);
+                            if target.is_dir() && !is_dir_locked(&target) {
+                                ctx.remove_safe("A3", &target, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rx) =
+            Regex::new(r"^(.*)-(\d+(?:\.\d+)+)(?:-(?:win32|linux|darwin|alpine)-[a-z0-9]+)?$")
+        {
+            let stale = eval_versioned_subdirs(&StdFileSystemPort, &ext_dir, &rx, 2, false);
+            for ent in stale {
+                let target = ext_dir.join(&ent.name);
+                if target.is_dir() && !is_dir_locked(&target) {
+                    ctx.remove_safe("A3", &target, false);
+                }
+            }
+        }
+    }
+}
+
+/// Prune `event` table inside a SQLite conversation DB (`A5 opencode.db`) while strictly preserving `session`/`message`/`part` (R6).
+pub fn prune_sqlite_event_table(db_path: &Path, dry_run: bool) -> Result<(u64, u64, u64, bool)> {
+    if !db_path.is_file() {
+        return Ok((0, 0, 0, true));
+    }
+    let before_bytes = db_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let flags = if dry_run {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let con = rusqlite::Connection::open_with_flags(db_path, flags)
+        .map_err(|e| maint_core::error::MaintError::InvalidConfig(e.to_string()))?;
+    let _ = con.busy_timeout(StdDuration::from_millis(1500));
+    let event_cnt: i64 = con
+        .query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))
+        .unwrap_or(0);
+    if event_cnt <= 0 || dry_run {
+        return Ok((
+            u64::try_from(event_cnt).unwrap_or(0),
+            before_bytes,
+            before_bytes,
+            true,
+        ));
+    }
+    con.execute_batch("DELETE FROM event; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| maint_core::error::MaintError::InvalidConfig(e.to_string()))?;
+    let integrity: String = con
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap_or_else(|_| "error".to_owned());
+    drop(con);
+    let after_bytes = db_path.metadata().map(|m| m.len()).unwrap_or(before_bytes);
+    Ok((
+        u64::try_from(event_cnt).unwrap_or(0),
+        before_bytes,
+        after_bytes,
+        integrity.eq_ignore_ascii_case("ok"),
+    ))
+}
+
+fn clean_a5_opencode_events(ctx: &mut CleanRunCtx<'_>) {
+    let procs = snapshot_process_names();
+    let active = procs
+        .iter()
+        .any(|p| p.name_lower.trim_end_matches(".exe").contains("opencode"));
+    if active {
+        append_line(ctx.log_file, "SKIP_RUNNING_OPENCODE: A5");
+        return;
+    }
+    let db_path = Path::new(ctx.home).join(r".local\share\opencode\opencode.db");
+    if !db_path.is_file() {
+        return;
+    }
+    let Ok((cnt, before_b, after_b, ok)) = prune_sqlite_event_table(&db_path, ctx.dry_run) else {
+        append_line(
+            ctx.log_file,
+            "WARN_SQLITE_A5: opencode.db open/prune failed",
+        );
+        return;
+    };
+    if cnt == 0 {
+        return;
+    }
+    let b_mb = round_n(before_b as f64 / 1_048_576.0, 2);
+    let a_mb = round_n(after_b as f64 / 1_048_576.0, 2);
+    let freed_mb = round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 2);
+    let target_str = db_path.display().to_string();
+    append_line(
+        ctx.log_file,
+        &format!(
+            "A5 opencode.db event_rows={cnt} integrity_ok={ok} {b_mb:.1}->{a_mb:.1} MB (freed={freed_mb:.1} MB)"
+        ),
+    );
+    if !ctx.dry_run && freed_mb > 0.0 {
+        let drv = gc_drive_key(&target_str, "");
+        self_record_external_clean(ctx, "A5", &target_str, &drv, freed_mb);
+    }
+    ctx.actions.push(CleanActionResult {
+        category: "A5".to_owned(),
+        target: target_str,
+        before_mb: b_mb,
+        after_mb: a_mb,
+        freed_mb: if ctx.dry_run { 0.0 } else { freed_mb },
+        skipped: usize::from(!ok),
+        status: if ctx.dry_run {
+            "DRYRUN".to_owned()
+        } else {
+            "EXECUTED".to_owned()
+        },
+    });
+}
+
+fn self_record_external_clean(
+    ctx: &mut CleanRunCtx<'_>,
+    id: &str,
+    target_str: &str,
+    drv: &str,
+    freed_mb: f64,
+) {
+    let cn = gc_clean_category_name(id, target_str);
+    ctx.tot_mb += freed_mb;
+    *ctx.by_drive.entry(drv.to_owned()).or_insert(0.0) += freed_mb;
+    *ctx.by_cat.entry(cn.clone()).or_insert(0.0) += freed_mb;
+    ctx.items.push(GcLedgerItem {
+        id: id.to_owned(),
+        cat: cn,
+        drive: drv.to_owned(),
+        mb: freed_mb,
+        target: target_str.to_owned(),
+    });
 }
 
 fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
@@ -429,6 +587,22 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
 
 fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
     ctx.remove_safe("A13", &Path::new(ctx.home).join(r".rustup\tmp"), true);
+    let pw_root = std::env::var("PLAYWRIGHT_BROWSERS_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(ctx.localapp).join("ms-playwright"));
+    if pw_root.is_dir() {
+        if let Ok(rx) = Regex::new(r"^(.*)-(\d+)$") {
+            let stale = eval_versioned_subdirs(&StdFileSystemPort, &pw_root, &rx, 2, true);
+            for ent in stale {
+                let target = pw_root.join(&ent.name);
+                if target.is_dir() && !is_dir_locked(&target) {
+                    ctx.remove_safe("A13", &target, false);
+                }
+            }
+        }
+    }
     if !ctx.dry_run {
         let _ = run_command_bounded("pnpm", &["store", "prune"], StdDuration::from_secs(25));
     }
@@ -467,6 +641,11 @@ pub const CLEANUP_RULES: &[CleanupRuleSpec] = &[
         id: "A4",
         action_tier: "T1_USER_AUTO_SAFE",
         run: clean_a4_pkg_caches,
+    },
+    CleanupRuleSpec {
+        id: "A5",
+        action_tier: "T1_USER_AUTO_SAFE",
+        run: clean_a5_opencode_events,
     },
     CleanupRuleSpec {
         id: "A8",
@@ -562,10 +741,83 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         tot_mb: 0.0,
     };
 
+    let env = build_host_path_env(&policy);
+    let reg_rules = effective_registered_rules(&policy);
     for cat in &opts.categories {
         append_line(&log_file, &format!("--- Category {cat} ---"));
         if let Some(spec) = CLEANUP_RULES.iter().find(|r| r.id == cat.as_str()) {
             (spec.run)(&mut ctx);
+            continue;
+        }
+        // Execute any T1_USER_AUTO_SAFE declarative registered rule matching id or zone_id.
+        for rule in reg_rules.iter().filter(|r| {
+            r.cleanable
+                && r.action_tier == "T1_USER_AUTO_SAFE"
+                && (r.id.eq_ignore_ascii_case(cat) || r.zone_id.eq_ignore_ascii_case(cat))
+        }) {
+            let locked = rule.lock_procs.iter().any(|lp| {
+                running_lower.contains(lp.trim_end_matches(".exe").to_ascii_lowercase().as_str())
+            });
+            if locked {
+                append_line(&log_file, &format!("SKIP_LOCKED_RULE: {}", rule.id));
+                continue;
+            }
+            let Some(ref origin) = rule.origin else {
+                continue;
+            };
+            let Some(target) = resolve_origin_path(origin, &env) else {
+                continue;
+            };
+            if !target.exists() {
+                continue;
+            }
+            match &rule.matcher {
+                RuleMatcherSpec::KeepNewestSubdirs { keep } => {
+                    for old in eval_keep_newest_subdirs(&StdFileSystemPort, &target, *keep) {
+                        ctx.remove_safe(&rule.id, &target.join(&old.name), false);
+                    }
+                }
+                RuleMatcherSpec::AgedEntries {
+                    min_age_days,
+                    exclude_regex,
+                    ..
+                } => {
+                    let rx = (!exclude_regex.trim().is_empty())
+                        .then(|| Regex::new(exclude_regex).ok())
+                        .flatten();
+                    for ent in eval_aged_entries(
+                        &StdFileSystemPort,
+                        &SystemClockPort,
+                        &target,
+                        *min_age_days,
+                        rx.as_ref(),
+                    ) {
+                        ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
+                    }
+                }
+                RuleMatcherSpec::VersionedSubdirs {
+                    regex,
+                    min_count,
+                    numeric_tail,
+                    ..
+                } => {
+                    if let Ok(rx) = Regex::new(regex) {
+                        for ent in eval_versioned_subdirs(
+                            &StdFileSystemPort,
+                            &target,
+                            &rx,
+                            *min_count,
+                            *numeric_tail,
+                        ) {
+                            ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
+                        }
+                    }
+                }
+                RuleMatcherSpec::DirSize => {
+                    ctx.remove_safe(&rule.id, &target, true);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -728,5 +980,51 @@ mod tests {
             approved.is_err(),
             "approve mutation must fail closed when safelist empty"
         );
+    }
+
+    #[test]
+    fn prune_sqlite_event_table_deletes_only_events_and_keeps_sessions() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let dbp = td.path().join("opencode.db");
+        let Ok(con) = rusqlite::Connection::open(&dbp) else {
+            return;
+        };
+        assert!(con
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT);
+                 CREATE TABLE event (id INTEGER PRIMARY KEY, payload TEXT);
+                 INSERT INTO session VALUES ('ses_1', 'keep me');
+                 INSERT INTO event (payload) VALUES ('evt_a'), ('evt_b');",
+            )
+            .is_ok());
+        drop(con);
+
+        let dry = prune_sqlite_event_table(&dbp, true);
+        assert!(dry.is_ok());
+        if let Ok((cnt, _, _, ok)) = dry {
+            assert_eq!(cnt, 2);
+            assert!(ok);
+        }
+
+        let exec = prune_sqlite_event_table(&dbp, false);
+        assert!(exec.is_ok());
+        if let Ok((cnt, _, _, ok)) = exec {
+            assert_eq!(cnt, 2);
+            assert!(ok);
+        }
+
+        let Ok(verify_con) = rusqlite::Connection::open(&dbp) else {
+            return;
+        };
+        let ev_left: i64 = verify_con
+            .query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))
+            .unwrap_or(-1);
+        let sess_left: i64 = verify_con
+            .query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0))
+            .unwrap_or(-1);
+        assert_eq!(ev_left, 0);
+        assert_eq!(sess_left, 1);
     }
 }

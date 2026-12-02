@@ -1,5 +1,12 @@
+use crate::discovery::probe_tool_cache_paths;
 use crate::scan_zones::ScanZone;
-use std::collections::HashSet;
+use maint_core::config::Policy;
+use maint_core::rules::{
+    merge_rule_specs, merge_zone_specs, resolve_origin_path, HostPathEnv, PathOriginSpec,
+    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
+    ZONE_CACHES_BLINDSPOT, ZONE_OS_TEMP,
+};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Declarative path resolution origin for cleanup & audit probes (`CleanerML`-inspired SSOT).
@@ -397,6 +404,290 @@ pub fn resolve_catalog_probes(
         });
     }
     out
+}
+
+fn origin_to_spec(origin: CatalogPathOrigin) -> PathOriginSpec {
+    match origin {
+        CatalogPathOrigin::WindowsDir(rel) => PathOriginSpec::WindowsDir {
+            rel: rel.to_owned(),
+        },
+        CatalogPathOrigin::LocalAppData(rel) => PathOriginSpec::LocalAppData {
+            rel: rel.to_owned(),
+        },
+        CatalogPathOrigin::AppData(rel) => PathOriginSpec::AppData {
+            rel: rel.to_owned(),
+        },
+        CatalogPathOrigin::UserHome(rel) => PathOriginSpec::UserHome {
+            rel: rel.to_owned(),
+        },
+        CatalogPathOrigin::DevRoot(rel) => PathOriginSpec::DevRoot {
+            rel: rel.to_owned(),
+        },
+    }
+}
+
+/// Build [`HostPathEnv`] once per scan/clean pass using live env dirs and toolchain cache overrides.
+#[must_use]
+pub fn build_host_path_env(policy: &Policy) -> HostPathEnv {
+    let mut env_vars = BTreeMap::new();
+    for k in [
+        "npm_config_cache",
+        "UV_CACHE_DIR",
+        "GOCACHE",
+        "GOMODCACHE",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "CARGO_TARGET_DIR",
+        "PIP_CACHE_DIR",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            if !v.trim().is_empty() {
+                env_vars.insert(k.to_owned(), v);
+            }
+        }
+    }
+    let sys_drv = policy.resolved_system_drive();
+    let sys_root = std::env::var("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(format!(r"{sys_drv}\Windows")));
+    let prog_data = std::env::var("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(format!(r"{sys_drv}\ProgramData")));
+    HostPathEnv {
+        home: PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()),
+        local_app: PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()),
+        app_data: PathBuf::from(std::env::var("APPDATA").unwrap_or_default()),
+        program_data: prog_data,
+        sys_root,
+        sys_drive: sys_drv,
+        dev_root: policy.resolved_dev_drive(),
+        env_vars,
+        tool_cache_paths: probe_tool_cache_paths(),
+    }
+}
+
+/// Unified built-in declarative rule specs covering `CLEAN_CATALOG` plus internalized C: manual rules.
+#[must_use]
+pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
+    let mut rules: Vec<RegisteredRuleSpec> = CLEAN_CATALOG
+        .iter()
+        .map(|e| RegisteredRuleSpec {
+            id: e.id.to_owned(),
+            zone_id: e.zone.as_str().to_owned(),
+            name: e.name.to_owned(),
+            origin: Some(origin_to_spec(e.path_origin)),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: e.approval.to_owned(),
+            action_tier: e.action_tier.to_owned(),
+            elevate: e.elevate,
+            cleanable: e.cleanable,
+            use_phys: e.use_phys,
+            min_report_bytes: if matches!(e.id, "A1" | "A8") {
+                0
+            } else {
+                1_048_576
+            },
+            trigger_gb: None,
+            lock_procs: e.lock_procs.iter().map(|s| (*s).to_owned()).collect(),
+            requires_capabilities: Vec::new(),
+            note: e.note.to_owned(),
+            enabled: true,
+        })
+        .collect();
+
+    rules.extend([
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "NVIDIA GLCache".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"NVIDIA\GLCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "按R1".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            trigger_gb: Some(5.0),
+            requires_capabilities: vec!["nvidia".to_owned()],
+            note: ">5GB 可清理，<5GB 按需可再生清理".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A9".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "NVIDIA app UpdateFramework".to_owned(),
+            origin: Some(PathOriginSpec::ProgramData {
+                rel: r"NVIDIA Corporation\NVIDIA app\UpdateFramework".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "按R1".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            trigger_gb: Some(2.0),
+            requires_capabilities: vec!["nvidia".to_owned()],
+            note: ">2GB 可通过 uac-batch 提权清理（严禁碰 NGX）".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A3".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "VS Code 旧版/废弃扩展 (.vscode\\extensions)".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".vscode\extensions".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::VersionedSubdirs {
+                regex: r"^(.*)-(\d+(?:\.\d+)+)(?:-(?:win32|linux|darwin|alpine)-[a-z0-9]+)?$"
+                    .to_owned(),
+                min_count: 2,
+                clean_obsolete: true,
+                numeric_tail: false,
+                readonly_patterns: Vec::new(),
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            lock_procs: vec![
+                "code".to_owned(),
+                "code.exe".to_owned(),
+                "rust-analyzer".to_owned(),
+            ],
+            note: "仅清 .obsolete 与同扩展旧版本；被 IDE 占用跳过".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A7".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "系统回收站 (C:\\$Recycle.Bin)".to_owned(),
+            origin: None,
+            matcher: RuleMatcherSpec::RecycleBinQuery,
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            trigger_gb: Some(1.0),
+            note: "SHQueryRecycleBinW 只读统计，>1GB 列入待批".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A11".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Unity 包与 UPM 缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Unity\cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            trigger_gb: Some(2.0),
+            lock_procs: vec!["unity".to_owned(), "unity.exe".to_owned()],
+            note: ">2GB 仅清 packages/npm/upm，严禁碰 Editor/licenses".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Playwright 浏览器旧版本内核".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "playwright_browsers".to_owned(),
+                fallback: Some(Box::new(PathOriginSpec::LocalAppData {
+                    rel: "ms-playwright".to_owned(),
+                })),
+                sub: String::new(),
+            }),
+            matcher: RuleMatcherSpec::VersionedSubdirs {
+                regex: r"^(.*)-(\d+)$".to_owned(),
+                min_count: 2,
+                clean_obsolete: false,
+                numeric_tail: true,
+                readonly_patterns: Vec::new(),
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            lock_procs: vec!["chrome".to_owned(), "chromium".to_owned()],
+            note: "按浏览器前缀仅保留最高编号版本".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A5".to_owned(),
+            zone_id: ZONE_AI_AGENTS.to_owned(),
+            name: "Win opencode.db event 审计表可回收".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".local\share\opencode\opencode.db".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::SqliteTablePrune {
+                table: "event".to_owned(),
+                check_integrity: true,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            lock_procs: vec!["opencode".to_owned(), "opencode.exe".to_owned()],
+            note: "仅清空 event 表并 VACUUM，严禁触碰 session/message/part (R6)".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A10".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "VS Code Remote Server 历史版本 (~\\.vscode-server)".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".vscode-server\bin".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::KeepNewestSubdirs { keep: 1 },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            note: "仅保留最新 1 个 remote server 版本目录".to_owned(),
+            ..Default::default()
+        },
+    ]);
+    rules
+}
+
+/// Effective recognition zones merging built-in defaults with `policy.registered_zones`.
+#[must_use]
+pub fn effective_recognition_zones(policy: &Policy) -> Vec<RecognitionZoneSpec> {
+    merge_zone_specs(&policy.scan_zones, &policy.registered_zones)
+}
+
+/// Effective rules merging built-in catalog + internalized manual rules with `policy.registered_rules`.
+#[must_use]
+pub fn effective_registered_rules(policy: &Policy) -> Vec<RegisteredRuleSpec> {
+    merge_rule_specs(builtin_registered_rules(), &policy.registered_rules)
+}
+
+/// Build dynamic blindspot directory skip-list from all active zones & resolved rules so custom zones never double-count.
+#[must_use]
+pub fn collect_blindspot_skip_names(
+    zones: &[RecognitionZoneSpec],
+    rules: &[RegisteredRuleSpec],
+    env: &HostPathEnv,
+) -> HashSet<String> {
+    let mut skip = HashSet::new();
+    for z in zones {
+        for s in &z.blindspot_skip_names {
+            let clean = s.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                skip.insert(clean);
+            }
+        }
+    }
+    for r in rules {
+        if let Some(origin) = &r.origin {
+            if let Some(resolved) = resolve_origin_path(origin, env) {
+                for base in [&env.home, &env.local_app, &env.app_data] {
+                    if !base.as_os_str().is_empty() {
+                        if let Ok(rel) = resolved.strip_prefix(base) {
+                            if let Some(first) = rel.components().next() {
+                                let seg = first.as_os_str().to_string_lossy().to_ascii_lowercase();
+                                if !seg.is_empty() && seg != ".local" {
+                                    skip.insert(seg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    skip
 }
 
 #[cfg(test)]

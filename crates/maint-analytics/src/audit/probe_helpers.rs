@@ -1,12 +1,13 @@
 use super::hw_probe::{HardwareSample, ProcessTelemetrySummary};
 use super::runner::{AuditConstraintRow, AuditOpts, AuditScope};
 use crate::audit_findings::{
-    scan_audit_findings_zoned, summarize_audit_findings, AuditFinding, FindingsSummary,
+    scan_audit_findings_dynamic, summarize_audit_findings, AuditFinding, FindingsSummary,
 };
 use crate::charts::{parse_utc_flex, val_f64, val_str};
+use crate::clean_catalog::effective_recognition_zones;
 use crate::logs::save_maint_boot_snapshot_entry;
 use crate::scan_zones::{
-    select_interleaved_zones, ScanZone, ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
+    select_dynamic_zones, ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
 };
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Utc};
@@ -183,9 +184,12 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let c_healthy = or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
     let emergency = c_free < c_healthy || (dev_drv_prefix.is_some() && r_free < r_yellow);
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
-    let sel = select_interleaved_zones(
+    let zones = effective_recognition_zones(policy);
+    let sel = select_dynamic_zones(
         &zone_store.audit,
         &mut zone_store.next_audit_cursor,
+        &zones,
+        None,
         &ZoneProbeInput {
             cfg: &policy.scan_zones,
             now_utc,
@@ -197,7 +201,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             has_dev_drive: dev_drv_prefix.is_some(),
         },
     );
-    let active_set = sel.scan_set();
+    let active_set = sel.scan_id_set();
     let zone_sw = Instant::now();
     let (_, scanned_map) = if active_set.is_empty() {
         (
@@ -208,7 +212,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             BTreeMap::new(),
         )
     } else {
-        scan_audit_findings_zoned(
+        scan_audit_findings_dynamic(
             policy,
             procs,
             opts.scope == AuditScope::Full,
@@ -216,10 +220,10 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
         )
     };
     let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
-    for z in &sel.scan_zones {
-        let z_items = scanned_map.get(z).cloned().unwrap_or_default();
+    for zid in &sel.scan_zone_ids {
+        let z_items = scanned_map.get(zid).cloned().unwrap_or_default();
         zone_store.audit.insert(
-            z.as_str().to_owned(),
+            zid.clone(),
             ZoneAuditCacheEntry {
                 scanned_utc: now_iso.to_owned(),
                 duration_ms: z_dur_ms,
@@ -229,46 +233,31 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             },
         );
     }
-    if !sel.scan_zones.is_empty() {
+    if !sel.scan_zone_ids.is_empty() {
         let _ = zone_store.save_atomic(out_dir);
     }
     let mut merged_items: Vec<AuditFinding> = Vec::new();
-    for z in ScanZone::all() {
-        if z.uses_dev_drive() && dev_drv_prefix.is_none() {
+    for z in &zones {
+        if z.uses_dev_drive && dev_drv_prefix.is_none() {
             continue;
         }
-        if let Some(ent) = zone_store.audit.get(z.as_str()) {
+        if let Some(ent) = zone_store.audit.get(&z.id) {
             merged_items.extend(ent.findings.clone());
-        } else if let Some(z_items) = scanned_map.get(&z) {
+        } else if let Some(z_items) = scanned_map.get(&z.id) {
             merged_items.extend(z_items.clone());
         }
     }
     let mut summary = summarize_audit_findings(policy, merged_items);
     if let Some(m) = summary.totals.as_object_mut() {
-        m.insert(
-            "zonesScanned".to_owned(),
-            json!(sel
-                .scan_zones
-                .iter()
-                .map(|z| z.as_str())
-                .collect::<Vec<_>>()),
-        );
-        m.insert(
-            "zonesCached".to_owned(),
-            json!(sel
-                .cached_zones
-                .iter()
-                .map(|z| z.as_str())
-                .collect::<Vec<_>>()),
-        );
-        m.insert(
-            "zonesDeferred".to_owned(),
-            json!(sel
-                .deferred_zones
-                .iter()
-                .map(|z| z.as_str())
-                .collect::<Vec<_>>()),
-        );
+        m.insert("zonesScanned".to_owned(), json!(sel.scan_zone_ids));
+        m.insert("zonesCached".to_owned(), json!(sel.cached_zone_ids));
+        m.insert("zonesDeferred".to_owned(), json!(sel.deferred_zone_ids));
+        if !sel.skipped_by_cap.is_empty() {
+            m.insert(
+                "zonesSkippedByCapability".to_owned(),
+                json!(sel.skipped_by_cap),
+            );
+        }
     }
     summary
 }

@@ -107,11 +107,24 @@ pub(super) fn find_largest_wsl_vhdx(localapp: &str) -> Option<(PathBuf, f64, f64
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct WslWorktreeEntry {
+    pub name: String,
+    pub bytes: u64,
+    pub last_date: String,
+    pub dirty: u64,
+    pub merged: String,
+    pub git_type: String,
+    pub main_repo: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct WslAuditSnapshot {
     pub used_gb: f64,
     pub dev_gb: f64,
     pub oc_mb: Option<f64>,
     pub oc_events: Option<u64>,
+    pub worktrees: Vec<WslWorktreeEntry>,
+    pub vscode_server_old_mb: f64,
 }
 
 /// Parse pipe- and newline-delimited metrics emitted by `wsl_audit.sh` (plus legacy M3/M4 keys).
@@ -121,8 +134,34 @@ pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
     let mut dev_gb = 0.0_f64;
     let mut oc_mb: Option<f64> = None;
     let mut oc_events: Option<u64> = None;
+    let mut worktrees = Vec::new();
+    let mut vscode_server_old_bytes = 0u64;
 
     for raw_line in out_s.lines() {
+        let trimmed_line = raw_line.trim();
+        if let Some(rest) = trimmed_line.strip_prefix("WT|") {
+            let cols: Vec<&str> = rest.split('|').collect();
+            if cols.len() >= 7 {
+                worktrees.push(WslWorktreeEntry {
+                    name: cols[0].trim().to_owned(),
+                    bytes: cols[1].trim().parse::<u64>().unwrap_or(0),
+                    last_date: cols[2].trim().to_owned(),
+                    dirty: cols[3].trim().parse::<u64>().unwrap_or(0),
+                    merged: cols[4].trim().to_owned(),
+                    git_type: cols[5].trim().to_owned(),
+                    main_repo: cols[6].trim().to_owned(),
+                });
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed_line.strip_prefix("WSL_VSC_OLD|") {
+            let cols: Vec<&str> = rest.split('|').collect();
+            if cols.len() >= 3 {
+                vscode_server_old_bytes = vscode_server_old_bytes
+                    .saturating_add(cols[2].trim().parse::<u64>().unwrap_or(0));
+            }
+            continue;
+        }
         for field in raw_line.split('|') {
             let trimmed = field.trim();
             if let Some((k, v)) = trimmed.split_once('=') {
@@ -164,6 +203,8 @@ pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
         dev_gb,
         oc_mb,
         oc_events,
+        worktrees,
+        vscode_server_old_mb: round_n(vscode_server_old_bytes as f64 / 1_048_576.0, 1),
     })
 }
 
@@ -361,6 +402,40 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         })
         .count();
 
+    let orphan_audit = maint_win32::reg_helpers::scan_orphan_registry_and_path(12);
+    // C3: metadata-only credential inventory (file presence + age, env key names only; never read secret values per R6).
+    let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let mut cred_files: Vec<Value> = Vec::new();
+    for rel in [
+        r".claude\settings.json",
+        r".codex\auth.json",
+        r".local\share\opencode\auth.json",
+        r".config\magpie\logins.json",
+    ] {
+        let cp = home_dir.join(rel);
+        if cp.is_file() {
+            let age_days = cp
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mt| std::time::SystemTime::now().duration_since(mt).ok())
+                .map_or(0.0, |d| round_n(d.as_secs_f64() / 86_400.0, 1));
+            cred_files.push(json!({ "path": rel, "ageDays": age_days }));
+        }
+    }
+    let mut secret_env_keys: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| {
+            let ks = k.to_string_lossy().into_owned();
+            let up = ks.to_ascii_uppercase();
+            (up.contains("API_KEY")
+                || up.contains("SECRET")
+                || up.contains("TOKEN")
+                || up.contains("PASSWORD"))
+            .then_some(ks)
+        })
+        .collect();
+    secret_env_keys.sort();
+
     json!({
         "defenderRtpEnabled": def.rtp_enabled,
         "devDriveProtection": def.dev_drive_protection,
@@ -370,5 +445,10 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         "unregisteredHighestTasks": unreg_tasks,
         "adminScriptsCount": admin_scripts_total,
         "adminScriptsBad": admin_scripts_bad,
+        "orphanAudit": orphan_audit,
+        "credentialInventory": {
+            "files": cred_files,
+            "envKeyNames": secret_env_keys,
+        },
     })
 }

@@ -134,7 +134,11 @@ WSL_USED_GB=12G|WSL_SIZE_GB=1007G|WSL_AVAIL_GB=944G|WSL_USE_PCT=2%\n\
 SECTION=M4\n\
 DEV_BYTES=536870912\n\
 SECTION=M5\n\
-WSL_OC_BYTES=10485760|WSL_OC_EVENT=42\n";
+WSL_OC_BYTES=10485760|WSL_OC_EVENT=42\n\
+SECTION=B1\n\
+WT|feat-branch|2048|2026-12-01|0|yes|wt|/home/u/repo\n\
+SECTION=A10_WSL\n\
+WSL_VSC_OLD|/home/u/.vscode-server/bin|2|2097152\n";
         let snap = parse_wsl_audit_output(sample);
         assert!(snap.is_some());
         if let Some(s) = snap {
@@ -142,6 +146,9 @@ WSL_OC_BYTES=10485760|WSL_OC_EVENT=42\n";
             assert_eq!(s.dev_gb, 0.5);
             assert_eq!(s.oc_mb, Some(10.0));
             assert_eq!(s.oc_events, Some(42));
+            assert_eq!(s.worktrees.len(), 1);
+            assert_eq!(s.worktrees[0].merged, "yes");
+            assert_eq!(s.vscode_server_old_mb, 2.0);
         }
 
         let legacy = "M3_USED_GB=8.5\nM4_DEV_GB=1.25\n";

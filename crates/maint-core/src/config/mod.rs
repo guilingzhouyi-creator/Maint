@@ -22,8 +22,9 @@ pub use network_cfg::{
 };
 pub use policy::{
     AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DevMemorySyncCfg,
-    DohDefaultsCfg, GeminiGovCfg, InferenceGovCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy,
-    RuntimeMonCfg, ScanZoneCfg, SystemTuningCfg, ThresholdsCfg, WorkspaceAliasCfg, WslGovCfg,
+    DohDefaultsCfg, GeminiGovCfg, InferenceGovCfg, McpProfileCfg, MemoryBridgeCfg,
+    NetworkProfileCfg, Policy, RuntimeMonCfg, ScanZoneCfg, SystemTuningCfg, ThresholdsCfg,
+    WorkspaceAliasCfg, WslGovCfg,
 };
 
 #[inline]

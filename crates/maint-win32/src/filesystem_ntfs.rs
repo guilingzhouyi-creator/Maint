@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_EXTERNAL_BACKING, WOF_EXTERNAL_INFO};
 use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
 const DRIVE_FIXED_U32: u32 = 3;
 const WOF_COMPRESSION_LZX: u32 = 1;
@@ -697,6 +698,34 @@ pub fn query_drive_free_gb(root: &str) -> Option<f64> {
     // SAFETY: `v` NUL-terminated root path; three valid stack u64 outputs.
     if unsafe { GetDiskFreeSpaceExW(v.as_ptr(), &mut avail, &mut tot, &mut free) } != 0 {
         Some((avail as f64 / 1073741824.0 * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+/// Query Recycle Bin total bytes and item count via `SHQueryRecycleBinW` without enumerating `C:\$Recycle.Bin`.
+#[must_use]
+pub fn query_recycle_bin_bytes(drive_root: Option<&str>) -> Option<(u64, u64)> {
+    let wide = drive_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let mut root = raw.replace('/', "\\");
+            if !root.ends_with('\\') {
+                root.push('\\');
+            }
+            to_wide_nul(&root)
+        });
+    let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
+    let ptr = wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    // SAFETY: `info.cbSize` is initialized and `ptr` is either null or NUL-terminated UTF-16.
+    let hr = unsafe { SHQueryRecycleBinW(ptr, &mut info) };
+    if hr == 0 {
+        Some((
+            u64::try_from(info.i64Size).unwrap_or(0),
+            u64::try_from(info.i64NumItems).unwrap_or(0),
+        ))
     } else {
         None
     }

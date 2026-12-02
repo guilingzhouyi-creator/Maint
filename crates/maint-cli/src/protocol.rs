@@ -153,7 +153,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         json!({ "name": "bench", "tier": "T0_READONLY", "args": ["--record", "--sandbox-only", "--include-live-host-readonly", "--skip-micro", "--iterations <N>"], "summary": "Execute 3-layer zero-regression binary, microbench, and CLI SLA verification" }),
         json!({ "name": "uac-batch", "tier": "T3_ELEVATED_BATCH", "args": ["--plan <FILE>", "--sys-temp", "--win-update", "--nvidia-cache", "--vss-check", "--proxy-hardening", "--git-commit-msg <MSG>"], "summary": "Execute allowlisted elevated tasks in a single UAC prompt" }),
         json!({ "name": "dedup", "tier": "T0_READONLY", "args": ["--path <DIR>", "--min-kb <N>", "--refs-clone"], "summary": "Staged 3-tier duplicate file finder with optional ReFS CoW block clone (--approve)" }),
-        json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": [], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP server (14 tools)" }),
+        json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": ["--profile <core|standard|full>"], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP v2 server (dynamic capability-gated tools, resources/*, prompts/*, structured MaintErrorEnvelope)" }),
     ];
 
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {

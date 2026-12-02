@@ -5,17 +5,92 @@ use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::plan_engine::{
     apply_plan_file, build_plan_from_scan, rollback_plan_file, CliPlanTarget,
 };
+use crate::protocol::build_cli_schema;
 use maint_analytics::audit::{run_audit, AuditOpts, AuditScope};
+use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
+use maint_analytics::clean::{run_clean, CleanOpts};
+use maint_analytics::clean_catalog::{
+    build_host_path_env, effective_recognition_zones, effective_registered_rules,
+};
 use maint_analytics::context_telemetry::invoke_context_audit;
 use maint_analytics::gc::build_maint_gc_trend_report;
+use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
-use maint_core::config::Policy;
-use maint_core::sync::write_atomic_utf8;
+use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
+use maint_core::config::{expand_env_vars, local_overlay_path, Policy};
+use maint_core::error::{MaintError, MaintErrorEnvelope};
+use maint_core::rules::{validate_zones_and_rules, RecognitionZoneSpec, RegisteredRuleSpec};
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::doh::verify_ports_contract;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpExposureProfile {
+    Core,
+    Standard,
+    Full,
+}
+
+impl McpExposureProfile {
+    #[must_use]
+    pub(crate) fn from_str_opt(raw: Option<&str>) -> Self {
+        match raw
+            .unwrap_or("standard")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "core" | "minimal" => Self::Core,
+            "full" | "all" => Self::Full,
+            _ => Self::Standard,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct McpExposureContext {
+    profile: McpExposureProfile,
+    expose_mutations: bool,
+    default_dry_run: bool,
+    summary_only_plans: bool,
+    proxy_configured: bool,
+    prod_initialized: bool,
+    repo_present: bool,
+    manual_present: bool,
+}
+
+fn compute_exposure_context(
+    main_dir: &Path,
+    profile_override: Option<McpExposureProfile>,
+) -> McpExposureContext {
+    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let profile = profile_override
+        .unwrap_or_else(|| McpExposureProfile::from_str_opt(Some(&pol.mcp.profile)));
+    let ports_file = pol.resolved_proxy_setup_dir().join("ports.json");
+    let proxy_configured = pol.network_profile.enabled && ports_file.is_file();
+    let prod_initialized = main_dir.join("config").join("policy.json").is_file()
+        || main_dir
+            .join("releases")
+            .join("deployments.jsonl")
+            .is_file();
+    let repo_present = crate::ops_changelog::resolve_changelog_repo_root().is_ok();
+    let manual_raw = pol.manual_path.trim();
+    let manual_present =
+        !manual_raw.is_empty() && Path::new(&expand_env_vars(manual_raw)).is_file();
+    McpExposureContext {
+        profile,
+        expose_mutations: pol.mcp.expose_mutation_tools,
+        default_dry_run: pol.mcp.default_dry_run,
+        summary_only_plans: pol.mcp.summary_only_plans,
+        proxy_configured,
+        prod_initialized,
+        repo_present,
+        manual_present,
+    }
+}
 
 fn rpc_ok(id: Value, result: Value) -> Value {
     json!({
@@ -36,149 +111,844 @@ fn rpc_err(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn tool_defs() -> Value {
-    json!([
-        {
-            "name": "maint_capabilities",
-            "description": "Probe host hardware, volumes, WSL distros, GPU/NVML, proxy stack, and rule catalogs (T0 read-only).",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        },
-        {
+fn annotations_ro() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
+
+fn annotations_mut(destructive: bool, idempotent: bool) -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": false
+    })
+}
+
+fn map_error_envelope(err: anyhow::Error) -> MaintErrorEnvelope {
+    if let Some(me) = err.downcast_ref::<MaintError>() {
+        me.to_envelope()
+    } else {
+        MaintErrorEnvelope {
+            ok: false,
+            exit_code: 1,
+            error_code: "E_RUNTIME".to_owned(),
+            message: err.to_string(),
+            retryable: false,
+            hint: "Inspect logs via `maint_reports(kind='logs')` or verify arguments.".to_owned(),
+        }
+    }
+}
+
+struct ToolRpcErr(MaintErrorEnvelope);
+
+impl From<anyhow::Error> for ToolRpcErr {
+    fn from(err: anyhow::Error) -> Self {
+        Self(map_error_envelope(err))
+    }
+}
+
+enum DispatchErr {
+    Protocol(i64, String),
+    Tool(ToolRpcErr),
+}
+
+impl From<anyhow::Error> for DispatchErr {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Tool(ToolRpcErr(map_error_envelope(err)))
+    }
+}
+
+impl From<MaintError> for DispatchErr {
+    fn from(err: MaintError) -> Self {
+        Self::Tool(ToolRpcErr(err.to_envelope()))
+    }
+}
+
+fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static str> {
+    let mut targets = vec!["capabilities", "daemons", "tasks", "context", "dedup"];
+    if ctx.proxy_configured {
+        targets.push("net");
+    }
+    if ctx.prod_initialized {
+        targets.push("verify_prod");
+        targets.push("releases");
+    }
+    if ctx.repo_present {
+        targets.push("changelog");
+    }
+    targets
+}
+
+fn tool_defs(ctx: &McpExposureContext) -> Value {
+    let mut tools = vec![
+        json!({
             "name": "maint_audit",
-            "description": "Run structured hardware/OS/network/security/agent audit and return verdict + triage.nextActions (T0 read-only).",
+            "description": "Run hardware/OS/network/security/agent audit and return verdict + triage.nextActions (T0 read-only).",
+            "annotations": annotations_ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "scope": { "type": "string", "enum": ["Quick", "Full", "Security", "Network", "Context"] },
-                    "noWsl": { "type": "boolean" },
-                    "includeContext": { "type": "boolean" }
+                    "scope": { "type": "string", "enum": ["Quick", "Full", "Security", "Network", "Context"], "default": "Quick" },
+                    "noWsl": { "type": "boolean", "default": true },
+                    "includeContext": { "type": "boolean", "default": false },
+                    "allZones": { "type": "boolean", "default": false }
                 }
             }
-        },
-        {
-            "name": "maint_plan",
-            "description": "Build a fingerprinted, 30m-TTL remediation plan JSON file from dry-run scans (T0 read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string", "enum": ["clean", "autogc", "dedup", "all"] },
-                    "categories": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        },
-        {
-            "name": "maint_apply_plan",
-            "description": "Apply a validated plan via quarantine or LZX compression (T1 safe, requires approve=true to mutate).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "planPath": { "type": "string" },
-                    "approve": { "type": "boolean" },
-                    "dryRun": { "type": "boolean" }
-                },
-                "required": ["planPath"]
-            }
-        },
-        {
-            "name": "maint_rollback_plan",
-            "description": "Restore items from a plan's rollback manifest (T1 safe).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "planPath": { "type": "string" },
-                    "dryRun": { "type": "boolean" }
-                },
-                "required": ["planPath"]
-            }
-        },
-        {
-            "name": "maint_daemon_status",
-            "description": "Inspect High/Medium resident daemon state snapshots and mutex liveness (T0 read-only).",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        },
-        {
+        }),
+        json!({
             "name": "maint_reports",
-            "description": "Generate structured analytics report (logs | memcache | gc).",
+            "description": "Inspect structured reports (`gc`, `memcache`, `logs`, `sessions`) with section filtering and pagination (T0 read-only).",
+            "annotations": annotations_ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["logs", "memcache", "gc"] },
-                    "hours": { "type": "integer" }
+                    "kind": { "type": "string", "enum": ["logs", "memcache", "gc", "sessions"] },
+                    "section": { "type": "string", "enum": ["summary", "categories", "daily", "recent", "insights", "all"], "default": "summary" },
+                    "limit": { "type": "integer", "default": 20 },
+                    "hours": { "type": "integer", "default": 24 }
                 },
                 "required": ["kind"]
             }
-        },
-        {
-            "name": "maint_dedup",
-            "description": "Read-only 3-stage duplicate file finder (Size -> 4KB Edge -> Full SHA-256) respecting protected paths (T0 dry-run).",
+        }),
+        json!({
+            "name": "maint_plan",
+            "description": "Build a fingerprinted, 30m-TTL remediation plan JSON file from dry-run scans (T0 read-only; summaryOnly=true avoids context bloat).",
+            "annotations": annotations_ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "target": { "type": "string", "enum": ["clean", "autogc", "dedup", "all"], "default": "clean" },
+                    "categories": { "type": "array", "items": { "type": "string" } },
+                    "summaryOnly": { "type": "boolean", "default": ctx.summary_only_plans },
+                    "maxSteps": { "type": "integer", "default": 25 }
+                }
+            }
+        }),
+    ];
+
+    if ctx.expose_mutations {
+        tools.extend([
+            json!({
+                "name": "maint_maintain",
+                "description": "Unified maintenance executor (`autogc`, `clean`, `governor`, `distill`). Defaults to dryRun=true; requires dryRun=false + approve=true to mutate.",
+                "annotations": annotations_mut(true, false),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["autogc", "clean", "governor", "distill"] },
+                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
+                        "approve": { "type": "boolean", "default": false },
+                        "categories": { "type": "array", "items": { "type": "string" } },
+                        "onlyZones": { "type": "array", "items": { "type": "string" } },
+                        "allSafe": { "type": "boolean", "default": true },
+                        "autoCompactCold": { "type": "boolean", "default": false },
+                        "mode": { "type": "string", "enum": ["audit", "audit-only", "distill"], "default": "audit" },
+                        "reason": { "type": "string", "default": "mcp" }
+                    },
+                    "required": ["action"]
+                }
+            }),
+            json!({
+                "name": "maint_zones",
+                "description": "Inspect, validate, or dynamically register/unregister recognition zones & rules in policy.local.json (dryRun=true default, protected_prefixes enforced).",
+                "annotations": annotations_mut(false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "validate", "register_zone", "unregister_zone", "register_rule", "unregister_rule"], "default": "list" },
+                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
+                        "approve": { "type": "boolean", "default": false },
+                        "zone": { "type": "object" },
+                        "rule": { "type": "object" },
+                        "id": { "type": "string" },
+                        "name": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "maint_apply_plan",
+                "description": "Apply a validated plan via quarantine or LZX compression (T1 safe, requires approve=true and dryRun=false to mutate).",
+                "annotations": annotations_mut(true, false),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "planPath": { "type": "string" },
+                        "approve": { "type": "boolean", "default": false },
+                        "dryRun": { "type": "boolean", "default": true }
+                    },
+                    "required": ["planPath"]
+                }
+            }),
+        ]);
+    }
+
+    if ctx.profile != McpExposureProfile::Core {
+        if ctx.expose_mutations {
+            tools.push(json!({
+                "name": "maint_rollback_plan",
+                "description": "Restore items from a plan's rollback manifest (T1 safe).",
+                "annotations": annotations_mut(false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "planPath": { "type": "string" },
+                        "dryRun": { "type": "boolean", "default": false }
+                    },
+                    "required": ["planPath"]
+                }
+            }));
+        }
+        let targets = dynamic_inspect_targets(ctx);
+        tools.push(json!({
+            "name": "maint_inspect",
+            "description": "Consolidated host/subsystem inspector dynamically scoped to active host capabilities (T0 read-only).",
+            "annotations": annotations_ro(),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "enum": targets },
                     "path": { "type": "string" },
-                    "minKb": { "type": "integer" }
-                },
-                "required": ["path"]
-            }
-        },
-        {
-            "name": "maint_changelog_preview",
-            "description": "Inspect Conventional Commits since previous tag, recommended SemVer bump, and rendered CHANGELOG preview (T0 read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
+                    "minKb": { "type": "integer", "default": 64 },
+                    "forceRefresh": { "type": "boolean", "default": false },
+                    "action": { "type": "string", "enum": ["list", "show"], "default": "list" },
+                    "version": { "type": "string" },
                     "since": { "type": "string" },
-                    "to": { "type": "string" }
-                }
+                    "to": { "type": "string" },
+                    "setupDir": { "type": "string" },
+                    "expectDaemons": { "type": "boolean", "default": false },
+                    "expectNetworkProxy": { "type": "boolean", "default": false }
+                },
+                "required": ["target"]
             }
+        }));
+    }
+
+    if ctx.profile == McpExposureProfile::Full {
+        tools.extend([
+            json!({
+                "name": "maint_capabilities",
+                "description": "Probe host hardware, volumes, WSL distros, GPU/NVML, toolchain caches, and rule catalogs (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            }),
+            json!({
+                "name": "maint_daemon_status",
+                "description": "Inspect High/Medium resident daemon state snapshots and mutex liveness (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            }),
+            json!({
+                "name": "maint_dedup",
+                "description": "Read-only 3-stage duplicate file finder respecting protected paths (T0 dry-run).",
+                "annotations": annotations_ro(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "minKb": { "type": "integer" } },
+                    "required": ["path"]
+                }
+            }),
+            json!({
+                "name": "maint_context",
+                "description": "Collect multi-assistant context health, transcript/ledger metrics, and handoff telemetry (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": { "type": "object", "properties": { "forceRefresh": { "type": "boolean" } } }
+            }),
+            json!({
+                "name": "maint_tasks_status",
+                "description": "Inspect windowless Scheduled Task catalog (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            }),
+        ]);
+        if ctx.proxy_configured {
+            tools.push(json!({
+                "name": "maint_net_verify",
+                "description": "Validate port-band allocation, WinNAT excluded ranges, PortProxy, and DoH DNS configuration (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": { "type": "object", "properties": { "setupDir": { "type": "string" } } }
+            }));
+        }
+        if ctx.prod_initialized {
+            tools.extend([
+                json!({
+                    "name": "maint_verify_prod",
+                    "description": "Verify production home PE32+ zero-debug headers, VersionInfo, manifest/CHANGELOG parity, and daemon health (T0 read-only).",
+                    "annotations": annotations_ro(),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "expectDaemons": { "type": "boolean" }, "expectNetworkProxy": { "type": "boolean" } }
+                    }
+                }),
+                json!({
+                    "name": "maint_releases",
+                    "description": "Inspect deployed rollout history ledger or read a specific version's optimization dossier (T0 read-only).",
+                    "annotations": annotations_ro(),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "action": { "type": "string", "enum": ["list", "show"] }, "version": { "type": "string" } }
+                    }
+                }),
+            ]);
+        }
+        if ctx.repo_present {
+            tools.push(json!({
+                "name": "maint_changelog_preview",
+                "description": "Inspect Conventional Commits since previous tag, recommended SemVer bump, and CHANGELOG preview (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": { "type": "object", "properties": { "since": { "type": "string" }, "to": { "type": "string" } } }
+            }));
+        }
+    }
+
+    Value::Array(tools)
+}
+
+fn resource_defs(ctx: &McpExposureContext) -> Value {
+    let mut res = vec![
+        json!({ "uri": "maint://config/capabilities", "name": "Host Capabilities & Tool Cache Paths", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/zones", "name": "Effective Recognition Zones Registry", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/rules", "name": "Effective Probe & Cleanup Rules Registry", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/schema", "name": "CLI & MCP Schema Contract", "mimeType": "application/json" }),
+        json!({ "uri": "maint://reports/audit-latest", "name": "Latest Host Audit Report", "mimeType": "application/json" }),
+        json!({ "uri": "maint://reports/autogc-latest", "name": "Latest Auto-GC Report", "mimeType": "application/json" }),
+        json!({ "uri": "maint://analytics/sessions", "name": "AI Assistant Sessions & Magpie Analytics", "mimeType": "text/markdown" }),
+    ];
+    if ctx.prod_initialized {
+        res.push(json!({
+            "uri": "maint://releases/deployments",
+            "name": "Production Deployments Ledger (last 20)",
+            "mimeType": "application/json"
+        }));
+    }
+    if ctx.manual_present {
+        res.push(json!({
+            "uri": "maint://manual/guide",
+            "name": "C: Maintenance Manual Anchor",
+            "mimeType": "text/markdown"
+        }));
+    }
+    Value::Array(res)
+}
+
+fn read_mcp_resource(
+    uri: &str,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<(String, String), (i64, String)> {
+    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    match uri {
+        "maint://config/capabilities" => Ok((
+            "application/json".to_owned(),
+            serde_json::to_string_pretty(&build_capabilities_payload(main_dir, out_dir))
+                .unwrap_or_default(),
+        )),
+        "maint://config/zones" => {
+            let zones = effective_recognition_zones(&pol);
+            let payload = json!({
+                "ok": true,
+                "customCount": pol.registered_zones.len(),
+                "effectiveCount": zones.len(),
+                "zones": zones,
+            });
+            Ok((
+                "application/json".to_owned(),
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            ))
+        }
+        "maint://config/rules" => {
+            let rules = effective_registered_rules(&pol);
+            let payload = json!({
+                "ok": true,
+                "customCount": pol.registered_rules.len(),
+                "effectiveCount": rules.len(),
+                "rules": rules,
+            });
+            Ok((
+                "application/json".to_owned(),
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            ))
+        }
+        "maint://config/schema" => Ok((
+            "application/json".to_owned(),
+            serde_json::to_string_pretty(&build_cli_schema(None)).unwrap_or_default(),
+        )),
+        "maint://reports/audit-latest" => {
+            let p = out_dir.join(r"reports\audit-latest.json");
+            let txt = std::fs::read_to_string(&p).map_err(|e| {
+                (
+                    -32002,
+                    format!("audit-latest missing ({}): {e}", p.display()),
+                )
+            })?;
+            Ok(("application/json".to_owned(), txt))
+        }
+        "maint://reports/autogc-latest" => {
+            let p = out_dir.join(r"reports\autogc-latest.json");
+            let txt = std::fs::read_to_string(&p).map_err(|e| {
+                (
+                    -32002,
+                    format!("autogc-latest missing ({}): {e}", p.display()),
+                )
+            })?;
+            Ok(("application/json".to_owned(), txt))
+        }
+        "maint://analytics/sessions" => {
+            let p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.md");
+            let txt = std::fs::read_to_string(&p).map_err(|e| {
+                (
+                    -32002,
+                    format!("sessions report missing ({}): {e}", p.display()),
+                )
+            })?;
+            Ok(("text/markdown".to_owned(), txt))
+        }
+        "maint://releases/deployments" => {
+            let entries = crate::ops_deploy::run_releases_list(main_dir, out_dir)
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok((
+                "application/json".to_owned(),
+                serde_json::to_string_pretty(&entries).unwrap_or_default(),
+            ))
+        }
+        "maint://manual/guide" => {
+            let raw = expand_env_vars(pol.manual_path.trim());
+            let txt = std::fs::read_to_string(&raw)
+                .map_err(|e| (-32002, format!("manual missing ({raw}): {e}")))?;
+            Ok(("text/markdown".to_owned(), txt))
+        }
+        _ => Err((-32002, format!("unknown resource URI `{uri}`"))),
+    }
+}
+
+fn prompt_defs() -> Value {
+    json!([
+        {
+            "name": "maint_routine_checkup",
+            "description": "Guided safe checkup workflow matching the host maintenance manual.",
+            "arguments": [
+                { "name": "scope", "description": "Audit scope (Quick | Full)", "required": false }
+            ]
         },
         {
-            "name": "maint_context",
-            "description": "Collect multi-assistant context health, transcript/ledger metrics, and handoff telemetry (T0 read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "forceRefresh": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "maint_net_verify",
-            "description": "Validate port-band allocation, WinNAT excluded ranges, PortProxy, and DoH DNS configuration (T0 read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "setupDir": { "type": "string" }
-                }
-            }
-        },
-        {
-            "name": "maint_tasks_status",
-            "description": "Inspect windowless Scheduled Task catalog including Elevated/Limited visibility and editability (T0 read-only).",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        },
-        {
-            "name": "maint_verify_prod",
-            "description": "Verify production home PE32+ zero-debug headers, VersionInfo, manifest/CHANGELOG parity, and daemon health (T0 read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "expectDaemons": { "type": "boolean" },
-                    "expectNetworkProxy": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "maint_releases",
-            "description": "Inspect deployed rollout history ledger (`deployments.jsonl`) or read a specific version's objective change & optimization dossier (T0 read-only).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "show"] },
-                    "version": { "type": "string" }
-                }
-            }
+            "name": "maint_disk_triage",
+            "description": "Investigate Dev Drive / system drive pressure and stage reversible cleanup plans.",
+            "arguments": []
         }
     ])
+}
+
+fn get_mcp_prompt(name: &str, args: &Value) -> std::result::Result<Value, (i64, String)> {
+    match name {
+        "maint_routine_checkup" => {
+            let scope = args.get("scope").and_then(Value::as_str).unwrap_or("Quick");
+            Ok(json!({
+                "description": "Safe host checkup workflow",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!("1. Call `maint_audit` with scope=`{scope}`.\n2. Read `maint://analytics/sessions` or call `maint_maintain(action='distill', mode='audit')` if AI session stores need inspection.\n3. Review findings and build a plan via `maint_plan(target='all', summaryOnly=true)` before asking user approval for `maint_apply_plan`.")
+                    }
+                }]
+            }))
+        }
+        "maint_disk_triage" => Ok(json!({
+            "description": "Dev Drive & System Drive disk triage workflow",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "1. Call `maint_reports(kind='gc', section='insights')` and inspect `maint://reports/autogc-latest`.\n2. Preview recoverable items safely with `maint_maintain(action='autogc', dryRun=true)`.\n3. Register missing custom project/cache dirs with `maint_zones` (`dryRun=true` preview first) or generate a fingerprinted plan with `maint_plan`."
+                }
+            }]
+        })),
+        _ => Err((-32602, format!("unknown prompt `{name}`"))),
+    }
+}
+
+fn handle_maint_zones(
+    args: &Value,
+    main_dir: &Path,
+    default_dry_run: bool,
+) -> std::result::Result<Value, DispatchErr> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    let pol_path = main_dir.join("config").join("policy.json");
+    let local_path = local_overlay_path(&pol_path)
+        .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
+    let current_pol = Policy::load_from_main_dir(main_dir)?;
+
+    match action {
+        "list" => {
+            let zones = effective_recognition_zones(&current_pol);
+            let rules = effective_registered_rules(&current_pol);
+            Ok(json!({
+                "ok": true,
+                "customZones": current_pol.registered_zones,
+                "customRules": current_pol.registered_rules,
+                "effectiveZoneCount": zones.len(),
+                "effectiveRuleCount": rules.len(),
+                "effectiveZoneIds": zones.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(),
+            }))
+        }
+        "validate" => {
+            let env = build_host_path_env(&current_pol);
+            validate_zones_and_rules(
+                &current_pol.registered_zones,
+                &current_pol.registered_rules,
+                Some(&env),
+                |p| current_pol.is_protected_path(p),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "validated": true,
+                "customZoneCount": current_pol.registered_zones.len(),
+                "customRuleCount": current_pol.registered_rules.len(),
+            }))
+        }
+        "register_zone" | "unregister_zone" | "register_rule" | "unregister_rule" => {
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut local_val: Value = if local_path.is_file() {
+                read_json_no_bom(&local_path)?
+            } else {
+                json!({})
+            };
+            let mut next_zones = current_pol.registered_zones.clone();
+            let mut next_rules = current_pol.registered_rules.clone();
+
+            match action {
+                "register_zone" => {
+                    let z_val = args.get("zone").ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `zone` object".to_owned())
+                    })?;
+                    let zone: RecognitionZoneSpec =
+                        serde_json::from_value(z_val.clone()).map_err(MaintError::from)?;
+                    next_zones.retain(|z| !z.id.eq_ignore_ascii_case(&zone.id));
+                    next_zones.push(zone);
+                }
+                "unregister_zone" => {
+                    let zid = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| MaintError::InvalidConfig("missing zone `id`".to_owned()))?;
+                    next_zones.retain(|z| !z.id.eq_ignore_ascii_case(zid));
+                }
+                "register_rule" => {
+                    let r_val = args.get("rule").ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `rule` object".to_owned())
+                    })?;
+                    let rule: RegisteredRuleSpec =
+                        serde_json::from_value(r_val.clone()).map_err(MaintError::from)?;
+                    next_rules.retain(|r| {
+                        !(r.id.eq_ignore_ascii_case(&rule.id)
+                            && r.name.eq_ignore_ascii_case(&rule.name))
+                    });
+                    next_rules.push(rule);
+                }
+                "unregister_rule" => {
+                    let rid = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| MaintError::InvalidConfig("missing rule `id`".to_owned()))?;
+                    let name_opt = args.get("name").and_then(Value::as_str);
+                    next_rules.retain(|r| {
+                        let id_hit = r.id.eq_ignore_ascii_case(rid);
+                        let name_hit = name_opt.is_none_or(|n| r.name.eq_ignore_ascii_case(n));
+                        !(id_hit && name_hit)
+                    });
+                }
+                _ => {}
+            }
+
+            let env = build_host_path_env(&current_pol);
+            let mut simulated = current_pol.clone();
+            simulated.registered_zones = next_zones.clone();
+            simulated.registered_rules = next_rules.clone();
+            simulated.validate()?;
+            validate_zones_and_rules(
+                &simulated.registered_zones,
+                &simulated.registered_rules,
+                Some(&env),
+                |p| simulated.is_protected_path(p),
+            )?;
+
+            let mutated = !dry_run && approve;
+            if mutated {
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
+                        path: parent.to_path_buf(),
+                        source: e,
+                    })?;
+                }
+                if let Some(obj) = local_val.as_object_mut() {
+                    obj.insert(
+                        "registered_zones".to_owned(),
+                        serde_json::to_value(&next_zones).map_err(MaintError::from)?,
+                    );
+                    obj.insert(
+                        "registered_rules".to_owned(),
+                        serde_json::to_value(&next_rules).map_err(MaintError::from)?,
+                    );
+                }
+                let mut rendered =
+                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+                rendered.push('\n');
+                write_atomic_utf8(&local_path, &rendered)?;
+            }
+
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "dryRun": !mutated,
+                "persisted": mutated,
+                "policyLocalPath": local_path.display().to_string(),
+                "customZones": next_zones,
+                "customRules": next_rules,
+            }))
+        }
+        _ => Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown maint_zones action `{action}`"),
+        )),
+    }
+}
+
+fn handle_maint_maintain(
+    args: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    default_dry_run: bool,
+) -> std::result::Result<Value, DispatchErr> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DispatchErr::Protocol(-32602, "missing action".to_owned()))?;
+    let dry_run = args
+        .get("dryRun")
+        .and_then(Value::as_bool)
+        .unwrap_or(default_dry_run);
+    let approve = args
+        .get("approve")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allow_mut = !dry_run && approve;
+
+    match action {
+        "autogc" => {
+            let categories: Vec<String> = args
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let only_zones: Vec<maint_analytics::scan_zones::ScanZone> = args
+                .get("onlyZones")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(maint_analytics::scan_zones::ScanZone::from_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut opts = AutoGcOpts::new(main_dir);
+            opts.out_dir_override = Some(out_dir);
+            opts.approve = allow_mut;
+            opts.auto_safe_tier1 =
+                allow_mut && args.get("allSafe").and_then(Value::as_bool).unwrap_or(true);
+            opts.auto_compact_cold = allow_mut
+                && args
+                    .get("autoCompactCold")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            opts.categories = categories;
+            opts.only_zones = only_zones;
+            opts.dry_run = !allow_mut;
+            let res = run_auto_gc(&opts)?;
+            let reclaimed_mb: f64 = res.executed.iter().map(|e| e.reclaimed_mb).sum();
+            Ok(json!({
+                "ok": true,
+                "action": "autogc",
+                "dryRun": !allow_mut,
+                "watermark": res.watermark,
+                "totalReclaimableGb": res.total_reclaimable_gb,
+                "reclaimedMb": reclaimed_mb,
+                "candidateCount": res.candidates.len(),
+                "executedCount": res.executed.len(),
+            }))
+        }
+        "clean" => {
+            let categories: Vec<String> = args
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["A1".to_owned(), "A3".to_owned(), "A15".to_owned()]);
+            let rep = run_clean(CleanOpts {
+                main_dir,
+                out_dir_override: Some(out_dir),
+                categories,
+                paths: Vec::new(),
+                approve: allow_mut,
+                max_temp_days: 7,
+            })?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+        }
+        "governor" => {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp")
+                .to_owned();
+            let rep = run_runtime_governor(&GovernorOpts {
+                main_dir,
+                out_dir_override: Some(out_dir),
+                reason: &reason,
+                dry_run: !allow_mut,
+                force_memcache_report: false,
+                force_log_distill: false,
+                skip_wsl: false,
+                wsl_only: false,
+                inference_only: false,
+                immediate_if_idle: false,
+            })?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+        }
+        "distill" => {
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("audit");
+            let eff_mode = if mode == "distill" && !allow_mut {
+                "audit"
+            } else {
+                mode
+            };
+            let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+            let policy = Policy::load_from_main_dir(main_dir)?;
+            let rep = run_unified_pipeline(&UnifiedPipelineOpts {
+                mode: eff_mode,
+                home: &home,
+                out_dir,
+                policy_cfg: &policy.gemini_governance,
+                main_dir: Some(main_dir),
+                policy: Some(&policy),
+                skip_magpie: false,
+                magpie_csv_file: None,
+                full_ledger_sync: false,
+            })?;
+            let mut val = serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(paths) = obj.get("lzxPendingPaths").and_then(Value::as_array) {
+                    let count = paths.len();
+                    obj.insert("lzxPendingCount".to_owned(), json!(count));
+                    obj.remove("lzxPendingPaths");
+                }
+            }
+            Ok(val)
+        }
+        _ => Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown maint_maintain action `{action}`"),
+        )),
+    }
+}
+
+fn handle_maint_reports(
+    args: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    let kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DispatchErr::Protocol(-32602, "missing kind".to_owned()))?;
+    let section = args
+        .get("section")
+        .and_then(Value::as_str)
+        .unwrap_or("summary");
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24);
+    match kind {
+        "logs" => {
+            let an = get_maint_log_analytics(
+                Some(out_dir),
+                main_dir,
+                &LogFilterOpts {
+                    hours,
+                    ..Default::default()
+                },
+            )?;
+            serde_json::to_value(an)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+        }
+        "memcache" => {
+            let built = build_maint_mem_cache_report(out_dir, main_dir, hours, None)?;
+            Ok(json!({ "ok": true, "summary": built.analytics.summary }))
+        }
+        "gc" => {
+            let built = build_maint_gc_trend_report(out_dir, main_dir, false)?;
+            let an = built.analytics;
+            match section {
+                "categories" => Ok(json!({
+                    "ok": true,
+                    "byCategory": an.by_category.into_iter().take(limit).collect::<Vec<_>>(),
+                })),
+                "daily" => Ok(json!({
+                    "ok": true,
+                    "dailySeries": an.daily_series.into_iter().rev().take(limit).collect::<Vec<_>>(),
+                })),
+                "recent" => Ok(json!({
+                    "ok": true,
+                    "recentRuns": an.recent_runs.into_iter().take(limit).collect::<Vec<_>>(),
+                })),
+                "insights" => Ok(json!({
+                    "ok": true,
+                    "insights": an.insights,
+                    "summary": an.summary,
+                })),
+                "all" => Ok(serde_json::to_value(an)
+                    .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?),
+                _ => Ok(json!({ "ok": true, "summary": an.summary, "insights": an.insights })),
+            }
+        }
+        "sessions" => {
+            let p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
+            let v: Value = read_json_no_bom(&p)?;
+            match section {
+                "all" => Ok(v),
+                _ => Ok(json!({
+                    "ok": true,
+                    "generatedAt": v.get("generatedAt"),
+                    "totals": v.get("totals"),
+                    "agents": v.get("agents"),
+                })),
+            }
+        }
+        _ => Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown report kind `{kind}`"),
+        )),
+    }
 }
 
 fn dispatch_tool_call(
@@ -186,7 +956,8 @@ fn dispatch_tool_call(
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
-) -> std::result::Result<Value, (i64, String)> {
+    ctx: &McpExposureContext,
+) -> std::result::Result<Value, DispatchErr> {
     match name {
         "maint_capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
         "maint_daemon_status" => Ok(build_daemon_status_payload(main_dir, out_dir)),
@@ -203,6 +974,10 @@ fn dispatch_tool_call(
                 .get("includeContext")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let all_zones = args
+                .get("allZones")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let res = run_audit(&AuditOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
@@ -211,11 +986,10 @@ fn dispatch_tool_call(
                 quiet: true,
                 agent_summary: true,
                 include_context,
-                all_zones: false,
-            })
-            .map_err(|e| (-32000, e.to_string()))?;
+                all_zones,
+            })?;
             serde_json::from_str::<Value>(&res.agent_summary_json)
-                .map_err(|e| (-32000, e.to_string()))
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_plan" => {
             let tgt = match args
@@ -238,74 +1012,93 @@ fn dispatch_tool_call(
                         .collect()
                 })
                 .unwrap_or_default();
-            let plan = build_plan_from_scan(main_dir, out_dir, tgt, &cats, 7)
-                .map_err(|e| (-32000, e.to_string()))?;
+            let summary_only = args
+                .get("summaryOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(ctx.summary_only_plans);
+            let max_steps = args.get("maxSteps").and_then(Value::as_u64).unwrap_or(25) as usize;
+            let plan = build_plan_from_scan(main_dir, out_dir, tgt, &cats, 7)?;
             let saved = out_dir.join("plans").join(format!("{}.json", plan.plan_id));
-            let text = serde_json::to_string_pretty(&plan).map_err(|e| (-32000, e.to_string()))?;
-            write_atomic_utf8(&saved, &format!("{text}\n")).map_err(|e| (-32000, e.to_string()))?;
-            Ok(json!({ "ok": true, "planPath": saved.display().to_string(), "plan": plan }))
+            let text = serde_json::to_string_pretty(&plan)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
+            write_atomic_utf8(&saved, &format!("{text}\n"))?;
+            let est_mb: f64 = plan.steps.iter().map(|s| s.estimated_mb).sum();
+            if summary_only {
+                Ok(json!({
+                    "ok": true,
+                    "planPath": saved.display().to_string(),
+                    "planId": plan.plan_id,
+                    "expiresAtUtc": plan.expires_at_utc,
+                    "stepCount": plan.steps.len(),
+                    "estimatedMb": (est_mb * 100.0).round() / 100.0,
+                    "previewSteps": plan.steps.iter().take(max_steps).collect::<Vec<_>>(),
+                }))
+            } else {
+                Ok(json!({ "ok": true, "planPath": saved.display().to_string(), "plan": plan }))
+            }
         }
         "maint_apply_plan" => {
             let plan_path = args
                 .get("planPath")
                 .and_then(Value::as_str)
-                .ok_or_else(|| (-32602, "missing planPath".to_owned()))?;
+                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
             let approve = args
                 .get("approve")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
-            apply_plan_file(Path::new(plan_path), out_dir, dry_run, approve)
-                .map_err(|e| (-32000, e.to_string()))
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(!approve || ctx.default_dry_run);
+            Ok(apply_plan_file(
+                Path::new(plan_path),
+                out_dir,
+                dry_run,
+                approve,
+            )?)
         }
         "maint_rollback_plan" => {
             let plan_path = args
                 .get("planPath")
                 .and_then(Value::as_str)
-                .ok_or_else(|| (-32602, "missing planPath".to_owned()))?;
+                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
             let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
-            rollback_plan_file(Path::new(plan_path), out_dir, dry_run)
-                .map_err(|e| (-32000, e.to_string()))
+            Ok(rollback_plan_file(Path::new(plan_path), out_dir, dry_run)?)
         }
-        "maint_reports" => {
-            let kind = args
-                .get("kind")
+        "maint_reports" => handle_maint_reports(args, main_dir, out_dir),
+        "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
+        "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
+        "maint_inspect" => {
+            let target = args
+                .get("target")
                 .and_then(Value::as_str)
-                .ok_or_else(|| (-32602, "missing kind".to_owned()))?;
-            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24);
-            match kind {
-                "logs" => {
-                    let an = get_maint_log_analytics(
-                        Some(out_dir),
-                        main_dir,
-                        &LogFilterOpts {
-                            hours,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| (-32000, e.to_string()))?;
-                    serde_json::to_value(an).map_err(|e| (-32000, e.to_string()))
+                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
+            let mapped = match target {
+                "capabilities" => "maint_capabilities",
+                "daemons" => "maint_daemon_status",
+                "tasks" => "maint_tasks_status",
+                "context" => "maint_context",
+                "dedup" => "maint_dedup",
+                "net" => "maint_net_verify",
+                "verify_prod" => "maint_verify_prod",
+                "releases" => "maint_releases",
+                "changelog" => "maint_changelog_preview",
+                _ => {
+                    return Err(DispatchErr::Protocol(
+                        -32602,
+                        format!("unknown maint_inspect target `{target}`"),
+                    ))
                 }
-                "memcache" => {
-                    let built = build_maint_mem_cache_report(out_dir, main_dir, hours, None)
-                        .map_err(|e| (-32000, e.to_string()))?;
-                    Ok(json!({ "ok": true, "summary": built.analytics.summary }))
-                }
-                "gc" => {
-                    let built = build_maint_gc_trend_report(out_dir, main_dir, false)
-                        .map_err(|e| (-32000, e.to_string()))?;
-                    Ok(json!({ "ok": true, "summary": built.analytics.summary }))
-                }
-                _ => Err((-32602, format!("unknown report kind `{kind}`"))),
-            }
+            };
+            dispatch_tool_call(mapped, args, main_dir, out_dir, ctx)
         }
         "maint_dedup" => {
             let raw_path = args
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or_else(|| (-32602, "missing path".to_owned()))?;
+                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing path".to_owned()))?;
             let min_kb = args.get("minKb").and_then(Value::as_u64).unwrap_or(64);
-            let pol = maint_core::config::Policy::load_from_main_dir(main_dir).unwrap_or_default();
+            let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
             let rep = maint_analytics::dedup::run_dedup(
                 &pol,
                 &maint_analytics::dedup::DedupOpts {
@@ -314,30 +1107,28 @@ fn dispatch_tool_call(
                     refs_clone: false,
                     dry_run: true,
                 },
-            )
-            .map_err(|e| (-32000, e.to_string()))?;
-            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+            )?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_changelog_preview" => {
-            let root = crate::ops_changelog::resolve_changelog_repo_root()
-                .map_err(|e| (-32000, e.to_string()))?;
+            let root = crate::ops_changelog::resolve_changelog_repo_root()?;
             let since = args.get("since").and_then(Value::as_str);
             let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
-            let rep = crate::ops_changelog::run_changelog_preview(&root, since, to)
-                .map_err(|e| (-32000, e.to_string()))?;
-            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+            let rep = crate::ops_changelog::run_changelog_preview(&root, since, to)?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_context" => {
             let force_refresh = args
                 .get("forceRefresh")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let pol = Policy::load_from_main_dir(main_dir).map_err(|e| (-32000, e.to_string()))?;
+            let pol = Policy::load_from_main_dir(main_dir)?;
             let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-            let built = invoke_context_audit(&home, out_dir, main_dir, &pol, force_refresh, "mcp")
-                .map_err(|e| (-32000, e.to_string()))?;
+            let built = invoke_context_audit(&home, out_dir, main_dir, &pol, force_refresh, "mcp")?;
             serde_json::from_str::<Value>(&built.agent_summary_json)
-                .map_err(|e| (-32000, e.to_string()))
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_net_verify" => {
             let pol = Policy::load_from_main_dir(main_dir).ok();
@@ -346,14 +1137,15 @@ fn dispatch_tool_call(
                 .and_then(Value::as_str)
                 .map(PathBuf::from);
             let sdir = resolve_setup_dir(cli_dir, pol.as_ref());
-            let rep = verify_ports_contract(&sdir).map_err(|e| (-32000, e.to_string()))?;
-            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+            let rep = verify_ports_contract(&sdir)?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_tasks_status" => {
             let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
-            let rep =
-                run_tasks_status(main_dir, &pol, true).map_err(|e| (-32000, e.to_string()))?;
-            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+            let rep = run_tasks_status(main_dir, &pol, true)?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_verify_prod" => {
             let expect_daemons = args
@@ -370,28 +1162,34 @@ fn dispatch_tool_call(
                 expect_daemons,
                 expect_network_proxy,
                 allow_legacy_shims: false,
-            })
-            .map_err(|e| (-32000, e.to_string()))?;
-            serde_json::to_value(rep).map_err(|e| (-32000, e.to_string()))
+            })?;
+            serde_json::to_value(rep)
+                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_releases" => {
             let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
             match act {
                 "show" => {
                     let ver = args.get("version").and_then(Value::as_str);
-                    crate::ops_deploy::run_releases_show(main_dir, ver)
-                        .map_err(|e| (-32000, e.to_string()))
+                    Ok(crate::ops_deploy::run_releases_show(main_dir, ver)?)
                 }
-                _ => crate::ops_deploy::run_releases_list(main_dir, out_dir)
-                    .map_err(|e| (-32000, e.to_string())),
+                _ => Ok(crate::ops_deploy::run_releases_list(main_dir, out_dir)?),
             }
         }
-        _ => Err((-32601, format!("unknown tool `{name}`"))),
+        _ => Err(DispatchErr::Protocol(
+            -32601,
+            format!("unknown tool `{name}`"),
+        )),
     }
 }
 
 /// Handle a single decoded JSON-RPC 2.0 request/notification value. Returns `None` for notifications.
-pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<Value> {
+pub(crate) fn handle_jsonrpc_value_with_profile(
+    req: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    profile_override: Option<McpExposureProfile>,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id_opt = req.get("id").cloned();
     let is_notif = id_opt.is_none() || id_opt.as_ref().is_some_and(Value::is_null);
@@ -400,13 +1198,18 @@ pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path)
         return None;
     }
     let id = id_opt.unwrap_or(Value::Null);
+    let ctx = compute_exposure_context(main_dir, profile_override);
 
     let resp = match method {
         "initialize" => rpc_ok(
             id,
             json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false },
+                    "prompts": { "listChanged": false }
+                },
                 "serverInfo": {
                     "name": "pc-maintenance-rs",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -414,14 +1217,46 @@ pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path)
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({ "tools": tool_defs() })),
+        "tools/list" => rpc_ok(id, json!({ "tools": tool_defs(&ctx) })),
+        "resources/list" => rpc_ok(id, json!({ "resources": resource_defs(&ctx) })),
+        "resources/read" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.uri"));
+            };
+            match read_mcp_resource(uri, main_dir, out_dir) {
+                Ok((mime, text)) => rpc_ok(
+                    id,
+                    json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": mime,
+                            "text": text
+                        }]
+                    }),
+                ),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
+        "prompts/list" => rpc_ok(id, json!({ "prompts": prompt_defs() })),
+        "prompts/get" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.name"));
+            };
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            match get_mcp_prompt(name, args) {
+                Ok(val) => rpc_ok(id, val),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
         "tools/call" => {
             let params = req.get("params").unwrap_or(&Value::Null);
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_err(id, -32602, "missing params.name"));
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            match dispatch_tool_call(name, args, main_dir, out_dir) {
+            match dispatch_tool_call(name, args, main_dir, out_dir, &ctx) {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
                     rpc_ok(
@@ -433,7 +1268,18 @@ pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path)
                         }),
                     )
                 }
-                Err((code, msg)) => rpc_err(id, code, &msg),
+                Err(DispatchErr::Protocol(code, msg)) => rpc_err(id, code, &msg),
+                Err(DispatchErr::Tool(ToolRpcErr(env))) => {
+                    let text = serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_owned());
+                    rpc_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": env,
+                            "isError": true,
+                        }),
+                    )
+                }
             }
         }
         "" => rpc_err(id, -32600, "missing JSON-RPC method"),
@@ -442,8 +1288,17 @@ pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path)
     Some(resp)
 }
 
+#[cfg(test)]
+pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<Value> {
+    handle_jsonrpc_value_with_profile(req, main_dir, out_dir, None)
+}
+
 /// Cold-start synchronous stdio JSON-RPC 2.0 MCP loop exiting cleanly on EOF.
-pub(crate) fn run_mcp_serve(main_dir: &Path, out_dir: &Path) -> anyhow::Result<i32> {
+pub(crate) fn run_mcp_serve(
+    main_dir: &Path,
+    out_dir: &Path,
+    profile_override: Option<McpExposureProfile>,
+) -> anyhow::Result<i32> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -454,7 +1309,7 @@ pub(crate) fn run_mcp_serve(main_dir: &Path, out_dir: &Path) -> anyhow::Result<i
             continue;
         }
         let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_jsonrpc_value(&req, main_dir, out_dir),
+            Ok(req) => handle_jsonrpc_value_with_profile(&req, main_dir, out_dir, profile_override),
             Err(e) => Some(rpc_err(Value::Null, -32700, &format!("parse error: {e}"))),
         };
         if let Some(val) = resp {
@@ -471,7 +1326,7 @@ mod tests {
     use maint_core::capabilities::{build_capability_registry, init_maint_home, ProbeSnapshot};
 
     #[test]
-    fn mcp_jsonrpc_initialize_list_and_capabilities_work_without_daemon() {
+    fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         let td = tempfile::tempdir().ok();
         assert!(td.is_some());
         let Some(dir) = td else { return };
@@ -491,13 +1346,10 @@ mod tests {
             &home,
             &out_dir,
         );
-        assert_eq!(
-            init_r
-                .as_ref()
-                .and_then(|v| v.pointer("/result/serverInfo/name"))
-                .and_then(Value::as_str),
-            Some("pc-maintenance-rs")
-        );
+        assert!(init_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/capabilities/resources"))
+            .is_some());
 
         let notif = handle_jsonrpc_value(
             &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -506,24 +1358,68 @@ mod tests {
         );
         assert!(notif.is_none());
 
-        let list_r = handle_jsonrpc_value(
+        // Standard profile dynamically exposes minimal 8-tool surface (vs old 14+).
+        let list_std = handle_jsonrpc_value(
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             &home,
             &out_dir,
         );
-        let tools_len = list_r
+        let tools_std = list_std
             .as_ref()
             .and_then(|v| v.pointer("/result/tools"))
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        assert_eq!(tools_len, 14);
+            .and_then(Value::as_array);
+        assert_eq!(tools_std.map_or(0, Vec::len), 8);
+        assert!(tools_std.is_some_and(|arr| {
+            arr.iter()
+                .all(|t| t.pointer("/annotations/readOnlyHint").is_some())
+        }));
 
+        // Core profile reduces surface further to 6 tools.
+        let list_core = handle_jsonrpc_value_with_profile(
+            &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
+            &home,
+            &out_dir,
+            Some(McpExposureProfile::Core),
+        );
+        assert_eq!(
+            list_core
+                .as_ref()
+                .and_then(|v| v.pointer("/result/tools"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            6
+        );
+
+        // Resources & Prompts work offline.
+        let res_r = handle_jsonrpc_value(
+            &json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"maint://config/zones"}}),
+            &home,
+            &out_dir,
+        );
+        assert!(res_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/contents/0/text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("os_temp")));
+
+        let prompt_r = handle_jsonrpc_value(
+            &json!({"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"maint_routine_checkup","arguments":{"scope":"Full"}}}),
+            &home,
+            &out_dir,
+        );
+        assert!(prompt_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/messages/0/content/text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("Full")));
+
+        // Legacy tool names still dispatch seamlessly via consolidated handler or direct match.
         let call_r = handle_jsonrpc_value(
             &json!({
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": 5,
                 "method": "tools/call",
-                "params": { "name": "maint_capabilities", "arguments": {} }
+                "params": { "name": "maint_inspect", "arguments": { "target": "capabilities" } }
             }),
             &home,
             &out_dir,
@@ -536,10 +1432,56 @@ mod tests {
             Some(true)
         );
 
+        // Register custom zone safely into policy.local.json when dryRun=false + approve=true.
+        let z_reg = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_zones",
+                    "arguments": {
+                        "action": "register_zone",
+                        "dryRun": false,
+                        "approve": true,
+                        "zone": { "id": "custom_sdk", "label": "Custom SDK", "ttlHours": 12.0 }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            z_reg
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Structured tool-level MaintErrorEnvelope on protected apply / missing path.
+        let err_r = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "maint_apply_plan", "arguments": { "planPath": "Z:\\missing\\plan.json" } }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            err_r
+                .as_ref()
+                .and_then(|v| v.pointer("/result/isError"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
         let unknown_r = handle_jsonrpc_value(
             &json!({
                 "jsonrpc": "2.0",
-                "id": 4,
+                "id": 8,
                 "method": "tools/call",
                 "params": { "name": "does_not_exist" }
             }),

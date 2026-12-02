@@ -1,7 +1,7 @@
 use crate::agent_ops::{cmd_capabilities, cmd_daemon_status, cmd_schema};
 use crate::cli_args::{Cli, Cmd, DaemonCmd, ReportCmd};
 use crate::dispatch_admin::{dispatch_admin_cmd, AdminDispatchCtx};
-use crate::mcp_server::run_mcp_serve;
+use crate::mcp_server::{run_mcp_serve, McpExposureProfile};
 use crate::plan_engine::{cmd_apply_plan, cmd_plan, cmd_rollback_plan, PlanCmdOpts};
 use crate::protocol::{print_value, CliOutputFormat};
 use maint_analytics::audit::{run_audit, AuditOpts};
@@ -80,7 +80,15 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
         Cmd::Daemon { action } => match action {
             DaemonCmd::Status => cmd_daemon_status(main_dir, &out_dir, g_fmt, g_agent),
         },
-        Cmd::McpServe => run_mcp_serve(main_dir, &out_dir),
+        Cmd::McpServe { profile } => run_mcp_serve(
+            main_dir,
+            &out_dir,
+            profile.map(|p| match p {
+                crate::cli_args::CliMcpProfile::Core => McpExposureProfile::Core,
+                crate::cli_args::CliMcpProfile::Standard => McpExposureProfile::Standard,
+                crate::cli_args::CliMcpProfile::Full => McpExposureProfile::Full,
+            }),
+        ),
         Cmd::Audit {
             scope,
             no_wsl,

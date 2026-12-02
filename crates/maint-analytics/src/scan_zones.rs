@@ -1,8 +1,13 @@
 use crate::audit_findings::AuditFinding;
 use crate::autogc::AutoGcCandidate;
 use chrono::{DateTime, Utc};
+use maint_core::capabilities::CapabilityRegistry;
 use maint_core::config::ScanZoneCfg;
 use maint_core::error::Result;
+use maint_core::rules::{
+    builtin_recognition_zones, capability_satisfied, RecognitionZoneSpec, ZONE_AI_AGENTS,
+    ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
+};
 use maint_core::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -31,10 +36,21 @@ impl ScanZone {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::OsTemp => "os_temp",
-            Self::DevDrive => "dev_drive",
-            Self::AiAgents => "ai_agents",
-            Self::CachesBlindspot => "caches_blindspot",
+            Self::OsTemp => ZONE_OS_TEMP,
+            Self::DevDrive => ZONE_DEV_DRIVE,
+            Self::AiAgents => ZONE_AI_AGENTS,
+            Self::CachesBlindspot => ZONE_CACHES_BLINDSPOT,
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            ZONE_OS_TEMP => Some(Self::OsTemp),
+            ZONE_DEV_DRIVE => Some(Self::DevDrive),
+            ZONE_AI_AGENTS => Some(Self::AiAgents),
+            ZONE_CACHES_BLINDSPOT => Some(Self::CachesBlindspot),
+            _ => None,
         }
     }
 
@@ -152,6 +168,43 @@ impl ZoneSelection {
     }
 }
 
+/// Capability-aware selection across arbitrary built-in + custom-registered [`RecognitionZoneSpec`]s.
+#[derive(Debug, Clone, Default)]
+pub struct DynamicZoneSelection {
+    pub scan_zone_ids: Vec<String>,
+    pub cached_zone_ids: Vec<String>,
+    pub deferred_zone_ids: Vec<String>,
+    pub skipped_by_cap: Vec<String>,
+}
+
+impl DynamicZoneSelection {
+    #[must_use]
+    pub fn scan_id_set(&self) -> HashSet<String> {
+        self.scan_zone_ids.iter().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn to_builtin_selection(&self) -> ZoneSelection {
+        ZoneSelection {
+            scan_zones: self
+                .scan_zone_ids
+                .iter()
+                .filter_map(|id| ScanZone::from_id(id))
+                .collect(),
+            cached_zones: self
+                .cached_zone_ids
+                .iter()
+                .filter_map(|id| ScanZone::from_id(id))
+                .collect(),
+            deferred_zones: self
+                .deferred_zone_ids
+                .iter()
+                .filter_map(|id| ScanZone::from_id(id))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneProbeInput<'a> {
     pub cfg: &'a ScanZoneCfg,
@@ -194,25 +247,47 @@ impl ZoneMetaView for ZoneAutoGcCacheEntry {
     }
 }
 
+/// Select dynamic recognition zones interleaving across runs while enforcing TTL, volume deltas, and capability gates.
 #[must_use]
-pub fn select_interleaved_zones<T: ZoneMetaView>(
+pub fn select_dynamic_zones<T: ZoneMetaView>(
     cache: &BTreeMap<String, T>,
     cursor: &mut usize,
+    zones: &[RecognitionZoneSpec],
+    caps: Option<&CapabilityRegistry>,
     input: &ZoneProbeInput<'_>,
-) -> ZoneSelection {
-    let all: Vec<ScanZone> = ScanZone::all()
-        .into_iter()
-        .filter(|z| !z.uses_dev_drive() || input.has_dev_drive)
-        .collect();
-    if all.is_empty() {
-        return ZoneSelection::default();
+) -> DynamicZoneSelection {
+    let mut eligible: Vec<&RecognitionZoneSpec> = Vec::with_capacity(zones.len());
+    let mut skipped_by_cap: Vec<String> = Vec::new();
+    for z in zones.iter().filter(|z| z.enabled) {
+        if z.uses_dev_drive && !input.has_dev_drive {
+            skipped_by_cap.push(format!("{}:missing_dev_drive", z.id));
+            continue;
+        }
+        if let Some(c) = caps {
+            if let Some(missing) = z
+                .requires_capabilities
+                .iter()
+                .find(|req| !capability_satisfied(req, c))
+            {
+                skipped_by_cap.push(format!("{}:{missing}", z.id));
+                continue;
+            }
+        }
+        eligible.push(z);
+    }
+    if eligible.is_empty() {
+        return DynamicZoneSelection {
+            skipped_by_cap,
+            ..Default::default()
+        };
     }
 
     if input.force_all || input.emergency || !input.cfg.interleaved_enabled {
-        return ZoneSelection {
-            scan_zones: all,
-            cached_zones: Vec::new(),
-            deferred_zones: Vec::new(),
+        return DynamicZoneSelection {
+            scan_zone_ids: eligible.into_iter().map(|z| z.id.clone()).collect(),
+            cached_zone_ids: Vec::new(),
+            deferred_zone_ids: Vec::new(),
+            skipped_by_cap,
         };
     }
 
@@ -222,19 +297,23 @@ pub fn select_interleaved_zones<T: ZoneMetaView>(
         0.5
     };
     let max_pick = input.cfg.interleaved_max_zones_per_run.max(1);
-    let len = all.len();
+    let len = eligible.len();
     let start = *cursor % len;
 
-    let mut scan_zones = Vec::new();
-    let mut cached_zones = Vec::new();
-    let mut deferred_zones = Vec::new();
+    let mut scan_zone_ids = Vec::new();
+    let mut cached_zone_ids = Vec::new();
+    let mut deferred_zone_ids = Vec::new();
     let mut last_picked_offset: Option<usize> = None;
 
     for offset in 0..len {
         let idx = (start + offset) % len;
-        let zone = all[idx];
-        let ttl = zone.ttl_hours(input.cfg);
-        let entry = cache.get(zone.as_str());
+        let zone = eligible[idx];
+        let ttl = if zone.ttl_hours > 0.0 {
+            zone.ttl_hours
+        } else {
+            12.0
+        };
+        let entry = cache.get(&zone.id);
 
         let (age_h, vol_changed) = match entry {
             Some(ent) => {
@@ -243,12 +322,12 @@ pub fn select_interleaved_zones<T: ZoneMetaView>(
                         (input.now_utc - dt.with_timezone(&Utc)).num_seconds() as f64 / 3600.0
                     })
                     .unwrap_or(ttl + 1.0);
-                let prev_vol = if zone.uses_dev_drive() {
+                let prev_vol = if zone.uses_dev_drive {
                     ent.prev_r_free()
                 } else {
                     ent.prev_c_free()
                 };
-                let cur_vol = if zone.uses_dev_drive() {
+                let cur_vol = if zone.uses_dev_drive {
                     input.r_free_gb
                 } else {
                     Some(input.c_free_gb)
@@ -263,18 +342,18 @@ pub fn select_interleaved_zones<T: ZoneMetaView>(
         };
 
         let is_due = entry.is_none() || age_h >= ttl || vol_changed;
-        if is_due && scan_zones.len() < max_pick {
-            if input.defer_heavy && zone.is_heavy() && entry.is_some() && age_h < ttl * 2.0 {
-                deferred_zones.push(zone);
-                cached_zones.push(zone);
+        if is_due && scan_zone_ids.len() < max_pick {
+            if input.defer_heavy && zone.heavy && entry.is_some() && age_h < ttl * 2.0 {
+                deferred_zone_ids.push(zone.id.clone());
+                cached_zone_ids.push(zone.id.clone());
             } else {
-                scan_zones.push(zone);
+                scan_zone_ids.push(zone.id.clone());
                 last_picked_offset = Some(offset);
             }
         } else if entry.is_some() {
-            cached_zones.push(zone);
+            cached_zone_ids.push(zone.id.clone());
         } else {
-            deferred_zones.push(zone);
+            deferred_zone_ids.push(zone.id.clone());
         }
     }
 
@@ -282,11 +361,22 @@ pub fn select_interleaved_zones<T: ZoneMetaView>(
         *cursor = (start + off + 1) % len;
     }
 
-    ZoneSelection {
-        scan_zones,
-        cached_zones,
-        deferred_zones,
+    DynamicZoneSelection {
+        scan_zone_ids,
+        cached_zone_ids,
+        deferred_zone_ids,
+        skipped_by_cap,
     }
+}
+
+#[must_use]
+pub fn select_interleaved_zones<T: ZoneMetaView>(
+    cache: &BTreeMap<String, T>,
+    cursor: &mut usize,
+    input: &ZoneProbeInput<'_>,
+) -> ZoneSelection {
+    let zones = builtin_recognition_zones(input.cfg);
+    select_dynamic_zones(cache, cursor, &zones, None, input).to_builtin_selection()
 }
 
 #[cfg(test)]
