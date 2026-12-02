@@ -1,4 +1,7 @@
-use crate::config::{ElevationRegistry, GovernanceMatrix, LoggingPolicy, Policy, ThresholdsCfg};
+use crate::config::{
+    ElevationRegistry, GovernanceMatrix, LoggingPolicy, NetworkProfileCfg, Policy, PortsConfig,
+    ThresholdsCfg,
+};
 use crate::error::Result;
 use crate::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,37 @@ pub struct ProxyCapability {
     pub ports_json_present: bool,
     pub bridge_exe_present: bool,
     pub clash_detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NetworkManagementDisclosure {
+    #[serde(rename = "disclosureNeeded", default)]
+    pub disclosure_needed: bool,
+    #[serde(rename = "currentlyManaged", default)]
+    pub currently_managed: bool,
+    #[serde(rename = "portsConfigPresent", default)]
+    pub ports_config_present: bool,
+    #[serde(rename = "activePreset", default)]
+    pub active_preset: String,
+    #[serde(rename = "detectedListenersCount", default)]
+    pub detected_listeners_count: usize,
+    #[serde(rename = "listeningPortsSample", default)]
+    pub listening_ports_sample: Vec<String>,
+    #[serde(rename = "availablePresets", default)]
+    pub available_presets: Vec<String>,
+    #[serde(rename = "promptSummary", default)]
+    pub prompt_summary: String,
+    #[serde(skip)]
+    pub discovered_listeners: Vec<(u16, String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetworkInitMode {
+    #[default]
+    Ask,
+    Managed,
+    Skip,
+    Preset(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -137,6 +171,8 @@ pub struct CapabilityRegistry {
     pub windows_optimization: WindowsOptimizationCapability,
     #[serde(rename = "toolCachePaths", default)]
     pub tool_cache_paths: BTreeMap<String, String>,
+    #[serde(rename = "networkDisclosure", default)]
+    pub network_disclosure: NetworkManagementDisclosure,
     #[serde(rename = "degradedOrSkipped")]
     pub degraded_or_skipped: Vec<SkippedCapability>,
 }
@@ -157,6 +193,7 @@ pub struct ProbeSnapshot {
     pub toolchains: Vec<String>,
     pub windows_optimization: WindowsOptimizationCapability,
     pub tool_cache_paths: BTreeMap<String, String>,
+    pub network_disclosure: NetworkManagementDisclosure,
 }
 
 /// Construct a deterministic `CapabilityRegistry` classifying optional subsystems gracefully.
@@ -197,8 +234,8 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
     }
     if !snap.proxy_stack.configured {
         skipped.push(SkippedCapability {
-            id: "proxy_stack".to_owned(),
-            reason: "ProxyBridge/ports.json not configured; proxy & DoH probes skipped".to_owned(),
+            id: "network_stack".to_owned(),
+            reason: "network_profile neutral/disabled by default; opt in via `maint init --network-mode managed|preset` or MCP `maint_net_config`".to_owned(),
         });
     }
     if !snap.memory_bridge_available {
@@ -224,6 +261,7 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
         toolchains: snap.toolchains,
         windows_optimization: snap.windows_optimization,
         tool_cache_paths: snap.tool_cache_paths,
+        network_disclosure: snap.network_disclosure,
         degraded_or_skipped: skipped,
     }
 }
@@ -236,13 +274,28 @@ pub struct InitReport {
     pub written_files: Vec<String>,
     #[serde(rename = "skippedFiles")]
     pub skipped_files: Vec<String>,
+    #[serde(
+        rename = "networkGovernanceNotice",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub network_governance_notice: Option<String>,
 }
 
-/// Generate a standalone baseline config layout under `<main_dir>\config\` derived from discovered capabilities.
+/// Generate a standalone baseline config layout under `<main_dir>\config\` with neutral defaults unless opted-in.
 pub fn init_maint_home(
     main_dir: &Path,
     registry: &CapabilityRegistry,
     force: bool,
+) -> Result<InitReport> {
+    init_maint_home_with_network(main_dir, registry, force, NetworkInitMode::Ask)
+}
+
+/// Generate standalone baseline config layout and optionally configure normalized local network port/stack governance.
+pub fn init_maint_home_with_network(
+    main_dir: &Path,
+    registry: &CapabilityRegistry,
+    force: bool,
+    net_mode: NetworkInitMode,
 ) -> Result<InitReport> {
     let cfg_dir = main_dir.join("config");
     fs::create_dir_all(&cfg_dir)?;
@@ -300,7 +353,46 @@ pub fn init_maint_home(
         .first()
         .cloned()
         .unwrap_or_else(|| "auto".to_owned());
-    policy.network_profile.enabled = registry.proxy_stack.configured;
+
+    let mut extra_ports_doc: Option<PortsConfig> = None;
+    let mut notice: Option<String> = None;
+    match &net_mode {
+        NetworkInitMode::Managed => {
+            policy.network_ssot_path = r"config\ports.json".to_owned();
+            policy.network_profile = NetworkProfileCfg::preset_local_ports();
+            extra_ports_doc = Some(PortsConfig::build_neutral_managed_template(
+                &registry.network_disclosure.discovered_listeners,
+            ));
+        }
+        NetworkInitMode::Preset(preset) => {
+            let p_low = preset.trim().to_ascii_lowercase();
+            if p_low == "proxypair_doh" || p_low == "proxypair" {
+                policy.network_ssot_path = r"config\ports.json".to_owned();
+                policy.network_profile = NetworkProfileCfg::preset_proxypair();
+                extra_ports_doc = Some(PortsConfig::preset_proxypair());
+            } else if p_low == "local_ports" || p_low == "local" {
+                policy.network_ssot_path = r"config\ports.json".to_owned();
+                policy.network_profile = NetworkProfileCfg::preset_local_ports();
+                extra_ports_doc = Some(PortsConfig::build_neutral_managed_template(
+                    &registry.network_disclosure.discovered_ports(),
+                ));
+            } else {
+                policy.network_profile = NetworkProfileCfg::default();
+                policy.network_profile.managed_by_user = Some(false);
+            }
+        }
+        NetworkInitMode::Skip => {
+            policy.network_profile = NetworkProfileCfg::default();
+            policy.network_profile.managed_by_user = Some(false);
+        }
+        NetworkInitMode::Ask => {
+            policy.network_profile = NetworkProfileCfg::default();
+            if registry.network_disclosure.disclosure_needed {
+                notice = Some(registry.network_disclosure.prompt_summary.clone());
+            }
+        }
+    }
+    let net_elev_enabled = policy.network_profile.enabled;
     policy.memory_bridge.enabled = Some(registry.memory_bridge_available);
     policy.autogc = crate::config::AutoGcCfg {
         auto_safe_tier1: false,
@@ -312,7 +404,7 @@ pub fn init_maint_home(
     policy.runtime_monitoring.trend_min_interval_sec = 120.0;
     policy.validate()?;
 
-    let files = [
+    let mut files: Vec<(&str, String)> = vec![
         (
             "policy.json",
             format!("{}\n", serde_json::to_string_pretty(&policy)?),
@@ -329,7 +421,7 @@ pub fn init_maint_home(
             format!(
                 "{}\n",
                 serde_json::to_string_pretty(&ElevationRegistry::default_for_capabilities(
-                    registry.proxy_stack.configured,
+                    net_elev_enabled,
                     home_ref,
                 ))?
             ),
@@ -342,6 +434,12 @@ pub fn init_maint_home(
             ),
         ),
     ];
+    if let Some(ports_cfg) = extra_ports_doc {
+        files.push((
+            "ports.json",
+            format!("{}\n", serde_json::to_string_pretty(&ports_cfg)?),
+        ));
+    }
 
     for (name, body) in files {
         let p = cfg_dir.join(name);
@@ -376,7 +474,15 @@ pub fn init_maint_home(
         maint_home: main_dir.display().to_string(),
         written_files: written,
         skipped_files: skipped,
+        network_governance_notice: notice,
     })
+}
+
+impl NetworkManagementDisclosure {
+    #[must_use]
+    pub fn discovered_ports(&self) -> Vec<(u16, String, String)> {
+        self.discovered_listeners.clone()
+    }
 }
 
 #[cfg(test)]

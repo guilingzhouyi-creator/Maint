@@ -5,48 +5,85 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **core,win32,analytics,cli,daemons**: Stage 22–23 config-driven network stack, first-install disclosure, generic pooling, and hot-path optimization
+  - Generalized `NetworkProfileCfg` (`HttpClientPolicyCfg`, `NetworkLogRotationCfg`, `DohGuardPolicyCfg`, `SupervisorPolicyCfg`, `Policy.process_families`) and `PortsConfig` (`ClientBindingFormat`, `ClientPortBinding`), moving site-specific ProxyPair/DoH/vendor defaults into `preset_local_ports` and `preset_proxypair` while keeping `Default::default()` neutral (`enabled: false`).
+  - Added live listening-port `NetworkManagementDisclosure` (`maint-analytics::discovery`, `maint-core::capabilities`), `maint init --network-mode ask|managed|skip|preset` / `--network-preset neutral|local_ports|proxypair_doh`, and the MCP `maint_net_config` tool (`list_presets`, `get`, `apply_preset`, `set_config`) with LKG validation, atomic persistence, cache invalidation, and daemon hot-reload signaling.
+  - Added generic `ConfigSnapshotCache<T>` (`Policy`, `PortsConfig`, `DnsDohConfig`, `GovernanceMatrix` with `PoolStats.evictions`), shared kernel/UTF-16 buffer pools (`global_aligned_u64_pool`, `global_u16_scratch_pool`), typed MCP dispatch helpers (`invoke_typed`, `invoke_typed_ctx`), and `Cow<'static, str>` constraint metadata in `maint-analytics`.
+
+### Changed
+- Converted `maint-win32::doh` (`common.rs`, `guard.rs`, `resolver.rs`, `verify.rs`), `maintd-sys::supervisor`, and `maintd-user::cascade` to table-driven registry policy enforcement, config-driven TCP/driver/log-rotation policies, and generic `ClientPortBinding` contract checks.
+- Switched uncached config/matrix loaders across `maint-analytics` and `maint-cli` (`mcp_server.rs`, `agent_ops.rs`) to `global_policy_pool`, `cached_governance_matrix`, and `cached_ports_config`, anchoring `resolved_proxy_setup_dir_in(main_dir)` in MCP config workflows.
+
+### Performance
+- Updated `snapshot_processes` and `query_process_command_line` (`processes.rs`) to reuse `global_aligned_u64_pool` / `global_io_buffer_pool` on a single `NtQuerySystemInformation` pass with lazy ToolHelp fallback (`snapshot_processes_nt` `-53.1%` vs `v0.10.0` baseline to `6,654.65 us`).
+- Pooled NTFS traversal buffers via `to_extended_wide_into` (`filesystem_ntfs.rs`) and WinHTTP chunk/session buffers (`winhttp.rs` FIFO/LRU tracking + `winhttp_request_with_policy`), and added a `120s` same-volume emergency cooldown in `scan_zones::select_dynamic_zones` (`sandbox_audit_quick` `-2.4%` vs `v0.10.0` baseline to `1,004.39 ms`; `163 passed`, `0` clippy warnings, `25` bench metrics `failCount=0`).
+
 ## [0.10.0] - 2026-12-02
 
 ### Added
 - **cli,core,analytics,daemons**: Stage 21 PE32+ size reduction, kernel probe/sort tuning, and dev-ops domain isolation (`f9ef19b`)
+  - Isolated developer release, changelog, and benchmark workflows into a separate `maint-dev` binary gated behind `--features dev-ops` (`crates/maint-cli/src/bin/maint_dev.rs`, `crates/maint-cli/Cargo.toml`), streamlining the production `maint.exe` surface and routing `.githooks/commit-msg` to `maint-dev.exe`.
+  - Added external data-drive low-watermark monitoring (`watched_data_drives` / `DataDriveWatchCfg` / `DataDriveWatchSummary` in `policy.rs`, `autogc/scanners.rs`, `autogc/mod.rs`, `autogc/runner.rs`, `governor/runner.rs`) so non-system workspaces such as `D:` participate in pressure-aware AutoGC scheduling.
+
+### Performance
+- Tuned workspace `[profile.release]` (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`) while preserving `opt-level = 3` on `maint-core`, `maint-win32`, and `maint-analytics`, trimming default `regex` features, and gating `sqlite-sessions` off background daemons (`maintd-user`, `maintd-sys`).
+- Extracted non-inlined unstable float sorters (`sort_f64_by_total`, `sort_by_f64_key` in `crates/maint-core/src/math.rs`) to eliminate DriftSort stable-sort monomorphization bloat (`~800 KiB`) alongside kernel probe/executor refinements in `maint-analytics`.
+- Reduced stripped PE32+ binary footprints with `151 passed` (`cargo test`), `0 warnings` (`cargo clippy`), and `25` bench metrics `PASS` (`failCount=0`): `maint.exe` `10,932,224 B -> 8,062,464 B` (`-26.25%`), `maintd-sys.exe` `3,253,248 B -> 2,228,224 B` (`-31.51%`), and `maintd-user.exe` `7,265,792 B -> 3,756,032 B` (`-48.31%`), with `sandbox_plan_clean` at `651.42 ms`.
 
 ## [0.9.0] - 2026-12-02
 
 ### Added
 - **win32,analytics,cli,daemons**: Stage 20 monorepo Cargo attribution, BleachBit sub-caches, CompactGUI LZX prefilter, Czkawka edge cache, and NTFS USN cursor (`19d5ba3`)
+  - Added `<0.1 ms` NTFS USN Change Journal head cursor probing (`query_ntfs_usn_head` via `FSCTL_QUERY_USN_JOURNAL` in `crates/maint-win32/src/usn_journal.rs`) to detect volume churn without scanning `$MFT`, falling back gracefully on ReFS or unprivileged handles.
+  - Added monorepo Cargo target attribution (`crates/maint-analytics/src/autogc/cargo_buckets.rs`), expanded BleachBit-inspired application sub-caches in `clean_catalog.rs`, added CompactGUI-style `wof.rs` LZX prefiltering, and integrated Czkawka-style edge pre-screening in `dedup.rs` (`156 passed`, `25` bench metrics `PASS`).
 
 ## [0.8.0] - 2026-12-02
 
 ### Added
 - **core,win32,analytics,cli**: Stage 19 runtime-dispatched AVX2/SSE2 simd_utf16, Aho-Corasick/memchr streams, typed SoA memcache, and ComputeGuard hardware safety (`ee766c6`)
+  - Added runtime-dispatched x86_64 `AVX2` / `SSE2` / scalar UTF-16 helpers (`crates/maint-win32/src/simd_utf16.rs`, capped at 256-bit `AVX2` via `SimdDispatchMode`), `hw_guard.rs` (`BackgroundThreadPriorityGuard` + TTL-cached NVMe temperature probe), and `compute_guard.rs` (`ComputeGuardEval` bounding Rayon threads and AC/battery/fullscreen/thermal deferrals).
+  - Upgraded log redaction and anomaly signature scanning to `Aho-Corasick` / `memchr` streams (`redaction.rs`, `logs/distill.rs`) and migrated `memcache` trend/analytics (`trend_io.rs`, `memcache/analytics.rs`) to typed Struct-of-Arrays (SoA) buffers.
+
+### Performance
+- Measured regression-suite speedups in `docs/releases/v0.8.0.md` (`152 passed`, `25` bench metrics `PASS`): `memcache_3072_report_build` improved `-51.1%` (`20,409.75 us -> 9,986.35 us`), `anomaly_signature_1k_lines` `-22.6%` (`4,040.2 us -> 3,128.2 us`), `sandbox_memcache_3072_report` `-16.5%` (`46.02 ms -> 38.42 ms`), and `redact_text_mixed_4_lines` `-13.7%` (`3.71 us -> 3.2 us`).
 
 ## [0.7.0] - 2026-12-02
 
 ### Added
 - **core,win32,analytics,cli**: Stage 18 probe precision, FileId hardlink dedup, PrefixTrie, ProbeIR generics, and MCP custom AutoGC discovery (`c8e97f9`)
+  - Added component-wise case-insensitive `PathPrefixTrie` (`crates/maint-core/src/config/prefix_trie.rs`) for `O(depth)` `policy.protected_prefixes` filtering and introduced generic `ProbeIR` / `MatchedLeaf` projections (`crates/maint-core/src/probe_ir.rs`) backed by `HostRuleEvaluator` (`crates/maint-analytics/src/probe_engine.rs`).
+  - Added `FileId` hardlink deduplication in `filesystem_ntfs.rs`, exposed custom AutoGC rule discovery via `mcp_server.rs` / `agent_ops.rs`, and added microbenchmarks across `core_hotpaths`, `win32_probes`, and `analytics_hotpaths` (`147 passed`).
 
 ## [0.6.0] - 2026-12-02
 
 ### Added
 - **core,win32,analytics,cli,daemons**: Stage 17 deploy pipeline with shadow UAC, auto-rollback, daemon hot-reload, and kernel pooling (`4dc5aca`)
+  - Added staged shadow UAC execution, automatic rollback safeguards, and canonical binary/config catalog & network port contracts (`config/catalog.rs`, `config/network_cfg.rs`, `ops_deploy.rs`, `ops_verify.rs`, `uac_worker/`).
+  - Added bounded object/regex/buffer and config hot-reload pools (`crates/maint-core/src/pool.rs`, `PoolStats`) alongside daemon supervision/cascade and WinHTTP updates (`maintd-sys/src/supervisor.rs`, `maintd-user/src/cascade.rs`, `network_win/winhttp.rs`; `143 passed`).
 
 ## [0.5.0] - 2026-12-02
 
 ### Added
 - **core,win32,analytics,cli**: Stage 16 AutoGC dynamic watermarks and dehardcoded kernel thresholds (`b8a9675`)
+  - Externalized scan, triage, AutoGC, and daemon thresholds into SSOT `Policy` configuration (`crates/maint-core/src/config/policy.rs`) and dynamically calibrated AutoGC actions against live free-space watermarks across `autogc/`, `governor/runner.rs`, and `gc/analytics.rs` (`138 passed`).
 
 ## [0.4.0] - 2026-12-02
 
 ### Added
 - **core,win32,analytics,cli**: Stage 15 manual ledger engine, generalized probes, and opt-in WSL clean (`7d47b32`)
+  - Added UTF-8 BOM-less manual ledger parsing and fenced-history maintenance (`crates/maint-core/src/manual.rs`, `crates/maint-cli/src/ops_manual.rs`), opt-in running-distro-safe WSL clean (`crates/maint-analytics/src/wsl_clean.rs`, querying `wsl.exe --list --running --quiet` without waking stopped VMs), and expanded system/registry/task probes (`sys_info.rs`, `reg_helpers.rs`, `win_tasks.rs`).
 
 ### Performance
 - **win32,analytics**: bound A1/A12/A14 hot paths and Quick interleaved emergency threshold (`fee74a9`)
+  - Bounded `A1`/`A12`/`A14` probe hot paths and tuned `Quick` interleaved emergency thresholds (`usage_ledger_query_analytics_1k` improved `-14%` to `1,317.9 us`, `sandbox_audit_quick` `1,159.97 ms` PASS; `137 passed`).
 
 ## [0.3.0] - 2026-12-02
 
 ### Added
 - **core,analytics,win32,cli**: Stage 14 pure Zone/Rule kernel, manual rules, and MCP v2 (`2ca58b4`)
+  - Introduced pure OS-agnostic `RecognitionZoneSpec` and zone/rule evaluation primitives (`crates/maint-core/src/rules.rs`, `pal.rs`) decoupled from Win32 I/O (`scan_zones.rs`, `clean_catalog.rs`).
+  - Expanded MCP v2 server routing (`crates/maint-cli/src/mcp_server.rs`, `protocol.rs`, `agent_ops.rs`) and registry/NTFS probe helpers (`133 passed`).
 
 ## [0.2.7] - 2026-12-02
 
@@ -60,7 +97,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [0.2.6] - 2026-12-02
 
 ### Added
-- **win32,daemons,analytics**: Stage 13 shutdown/reboot/sleep lifecycle hardening, boot-quiet AutoGC gating, and generalized WebView2/VHDX/SMART/DevDrive/devMemory probes
+- **win32,daemons,analytics**: Stage 13 shutdown/reboot/sleep lifecycle hardening, boot-quiet AutoGC gating, and generalized WebView2/VHDX/SMART/DevDrive/devMemory probes (`6083c52`)
   - Spawn hidden top-level Win32 message pump in `maintd-user` / `maintd-sys` to capture `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `WM_POWERBROADCAST` (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`) with `NamedEvent::wait_any` and wall-clock deadline reconciliation
   - Persist `cleanShutdown`, `bootTimeUtc`, `lastCleanShutdownUtc`, `lastWakeUtc`, and `uncleanRestartDetected` across `daemon-user-state.json` / `daemon-sys-state.json`, automatically clearing orphaned `autogc-active.json` locks after ungraceful exits
   - Add configurable `autogc.boot_quiet_minutes` (`15m` default) + `--ignore-boot-quiet` escape flag to defer missed overnight GC catch-ups during cold boot unless disk free space crosses `RED`
@@ -69,14 +106,6 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - **analytics,logs**: resolve post-cleanup `rUsedGb` / `watermarkAfter`, `AUDIT_ONLY` classification, `GC-09` LZX lossless permissions & source breakdown, `auto-gc-*.log` backfill-compatible item logging, `boot-snapshots.jsonl` ±60s `bootTimeUtc` deduplication, and `governor_tick` / `spike_alert` separation
-
-### Added
-- **win32,daemons,analytics**: Stage 13 lifecycle hardening, AutoGC precision, and generalized probes (`6083c52`)
-  - Spawn hidden top-level Win32 message pump in maintd-user/maintd-sys for WM_QUERYENDSESSION, WM_ENDSESSION, and WM_POWERBROADCAST (suspend/wake) with NamedEvent::wait_any and wall-clock deadline reconciliation
-  - Persist cleanShutdown, bootTimeUtc, lastCleanShutdownUtc, lastWakeUtc, and uncleanRestartDetected across daemon state files with orphaned autogc-active.json recovery
-  - Add boot_quiet_minutes deferral gate, --ignore-boot-quiet, AutoGc lock-holder diagnostics, only_zones targeted scanning, and parallelized LZX/sidecar/archive loops
-  - Fix post-cleanup rUsedGb/watermarkAfter, AUDIT_ONLY classification, GC-09 lossless AI LZX compression, auto-gc-*.log backfill parity, boot-snapshots +-60s dedup, and governor tick/spike separation
-  - Add governor EWMA burn-rate trigger, m6.heavyWorkerDetails rootHost attribution, m9.vhdxFootprints, DevDrive defenderAsyncFilter, and devMemory unindexed/error probes
 
 ## [0.2.5] - 2026-12-01
 

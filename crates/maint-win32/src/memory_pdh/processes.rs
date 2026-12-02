@@ -89,60 +89,34 @@ pub fn snapshot_process_names() -> Vec<WinProcessName> {
     out
 }
 
-/// Fast single-pass kernel + ToolHelp snapshot covering Protected/System processes plus I/O & paths.
+/// Fast single-pass kernel (primary) + ToolHelp (fallback) snapshot covering Protected/System processes plus I/O & paths.
 pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
-    let mut ppid_map: HashMap<u32, (u32, String)> = HashMap::with_capacity(384);
-    // SAFETY: snapshot read-only process list; closed at end of block.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if !snap.is_null() && snap != (-1isize as HANDLE) {
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `pe.dwSize` set to struct size; `snap` valid.
-        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-            loop {
-                let end = pe
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(pe.szExeFile.len());
-                let nm = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                ppid_map.insert(pe.th32ProcessID, (pe.th32ParentProcessID, nm));
-                // SAFETY: `pe` continues iteration on valid snapshot.
-                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                    break;
-                }
-            }
-        }
-        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
-        unsafe {
-            let _ = CloseHandle(snap);
-        }
-    }
-
-    let mut out = query_nt_processes(&ppid_map);
+    let mut out = query_nt_processes(None);
     if out.is_empty() {
-        for (&pid, &(ppid, ref nm)) in &ppid_map {
-            out.push(WinProcessInfo {
-                pid,
-                ppid,
-                name: nm.clone(),
-                name_lower: nm.to_ascii_lowercase(),
-                private_mb: 0.0,
-                working_set_mb: 0.0,
-                peak_ws_mb: 0.0,
-                handle_count: 0,
-                threads: 0,
-                create_filetime_100ns: 0,
-                cpu_total_ms: 0.0,
-                io_read_bytes: 0,
-                io_write_bytes: 0,
-                page_faults: 0,
-                gdi_objects: 0,
-                user_objects: 0,
-                exe_path: String::new(),
-            });
+        let ppid_map = collect_toolhelp_ppid_map();
+        out = query_nt_processes(Some(&ppid_map));
+        if out.is_empty() {
+            for (&pid, &(ppid, ref nm)) in &ppid_map {
+                out.push(WinProcessInfo {
+                    pid,
+                    ppid,
+                    name: nm.clone(),
+                    name_lower: nm.to_ascii_lowercase(),
+                    private_mb: 0.0,
+                    working_set_mb: 0.0,
+                    peak_ws_mb: 0.0,
+                    handle_count: 0,
+                    threads: 0,
+                    create_filetime_100ns: 0,
+                    cpu_total_ms: 0.0,
+                    io_read_bytes: 0,
+                    io_write_bytes: 0,
+                    page_faults: 0,
+                    gdi_objects: 0,
+                    user_objects: 0,
+                    exe_path: String::new(),
+                });
+            }
         }
     }
 
@@ -230,17 +204,54 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
     out
 }
 
-fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessInfo> {
-    let mut cap = 512usize * 1024;
-    let mut buf: Vec<u8> = vec![0u8; cap];
+fn collect_toolhelp_ppid_map() -> HashMap<u32, (u32, String)> {
+    let mut ppid_map: HashMap<u32, (u32, String)> = HashMap::with_capacity(384);
+    // SAFETY: snapshot read-only process list; closed at end of block.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && snap != (-1isize as HANDLE) {
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `pe.dwSize` set to struct size; `snap` valid.
+        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+            loop {
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let nm = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                ppid_map.insert(pe.th32ProcessID, (pe.th32ParentProcessID, nm));
+                // SAFETY: `pe` continues iteration on valid snapshot.
+                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                    break;
+                }
+            }
+        }
+        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+    }
+    ppid_map
+}
+
+fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<WinProcessInfo> {
+    let mut u64_buf = maint_core::global_aligned_u64_pool().acquire();
+    const INIT_U64S: usize = 65_536; // 512 KiB initial slab
+    if u64_buf.len() < INIT_U64S {
+        u64_buf.resize(INIT_U64S, 0);
+    }
     let mut ret_len = 0u32;
     loop {
-        // SAFETY: `buf` holds `cap` writable bytes; `SystemProcessInformation` writes linked records.
+        let cap_bytes = u64_buf.len() * std::mem::size_of::<u64>();
+        // SAFETY: `u64_buf` holds `cap_bytes` writable bytes; `SystemProcessInformation` writes linked records.
         let status = unsafe {
             NtQuerySystemInformation(
                 SystemProcessInformation,
-                buf.as_mut_ptr().cast(),
-                cap as u32,
+                u64_buf.as_mut_ptr().cast(),
+                cap_bytes as u32,
                 &mut ret_len,
             )
         };
@@ -248,13 +259,21 @@ fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessI
             break;
         }
         // STATUS_INFO_LENGTH_MISMATCH = 0xC0000004 (i32 = -1073741820)
-        if status == -1_073_741_820i32 && (ret_len as usize) > cap {
-            cap = (ret_len as usize) + 65_536;
-            buf.resize(cap, 0);
+        if status == -1_073_741_820i32 && (ret_len as usize) > cap_bytes {
+            let need_u64 = ((ret_len as usize) + 65_536).div_ceil(std::mem::size_of::<u64>());
+            u64_buf.resize(need_u64, 0);
             continue;
         }
         return Vec::new();
     }
+
+    let valid_bytes = if (ret_len as usize) > 0 {
+        (ret_len as usize).min(u64_buf.len() * std::mem::size_of::<u64>())
+    } else {
+        u64_buf.len() * std::mem::size_of::<u64>()
+    };
+    // SAFETY: `u64_buf` is initialized for at least `valid_bytes` bytes; read-only view for iteration.
+    let buf = unsafe { std::slice::from_raw_parts(u64_buf.as_ptr().cast::<u8>(), valid_bytes) };
 
     let mut result = Vec::with_capacity(384);
     let mut off = 0usize;
@@ -265,8 +284,7 @@ fn query_nt_processes(ppid_map: &HashMap<u32, (u32, String)>) -> Vec<WinProcessI
         };
         let pid = spi.UniqueProcessId as usize as u32;
         let (ppid, fallback_name) = ppid_map
-            .get(&pid)
-            .cloned()
+            .and_then(|m| m.get(&pid).cloned())
             .unwrap_or_else(|| (spi.Reserved2 as usize as u32, String::new()));
 
         let (name, name_lower) = if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
@@ -395,15 +413,19 @@ pub fn query_process_command_line(pid: u32) -> Option<String> {
     if h.is_null() {
         return None;
     }
-    let mut buf = vec![0u8; 8192];
+    let mut buf = maint_core::global_io_buffer_pool().acquire();
+    if buf.len() < 8192 {
+        buf.resize(8192, 0);
+    }
     let mut ret_len = 0u32;
+    let query_len = buf.len().min(65_536) as u32;
     // SAFETY: `h` valid handle; `buf` large enough for `UNICODE_STRING` + command line.
     let status = unsafe {
         NtQueryInformationProcess(
             h,
             ProcessCommandLineInformation,
             buf.as_mut_ptr().cast(),
-            buf.len() as u32,
+            query_len,
             &mut ret_len,
         )
     };

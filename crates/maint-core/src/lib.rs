@@ -17,7 +17,8 @@ pub mod sync;
 pub mod version;
 
 pub use capabilities::{
-    build_capability_registry, init_maint_home, CapabilityRegistry, ProbeSnapshot,
+    build_capability_registry, init_maint_home, init_maint_home_with_network, CapabilityRegistry,
+    InitReport, NetworkInitMode, NetworkManagementDisclosure, ProbeSnapshot,
 };
 #[cfg(feature = "dev-ops")]
 pub use changelog::{
@@ -58,9 +59,12 @@ pub use pal::{
     UnprivilegedPort,
 };
 pub use pool::{
-    global_io_buffer_pool, global_path_vec_pool, global_policy_pool, global_regex_pool,
-    ByteBufferPool, ConfigSnapshotPool, ObjectPool, PathVecPool, PolicySnapshot, PoolStats,
-    PooledByteBuf, PooledGuard, RegexPool,
+    all_core_pool_stats, cached_doh_config, cached_governance_matrix, cached_ports_config,
+    global_aligned_u64_pool, global_doh_cache, global_governance_cache, global_io_buffer_pool,
+    global_path_vec_pool, global_policy_pool, global_ports_cache, global_regex_pool,
+    global_u16_scratch_pool, AlignedU64Pool, ByteBufferPool, CachedSnapshot, ConfigSnapshotCache,
+    ConfigSnapshotPool, CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats,
+    PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
 };
 pub use probe_ir::{
     evaluate_rule_matcher_pure, project_target, MatchedLeaf, ProbeEvaluation, ProbeProjection,

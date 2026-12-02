@@ -57,17 +57,32 @@ fn to_win32_search_pattern(dir: &Path) -> Vec<u16> {
 }
 
 #[inline]
-pub fn to_extended_wide(p: &Path) -> Vec<u16> {
-    let raw = p.to_string_lossy().replace('/', "\\");
-    let full = if raw.starts_with(r"\\?\") {
-        raw
-    } else if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
-        format!(r"\\?\{raw}")
+pub fn to_extended_wide_into(p: &Path, out: &mut Vec<u16>) {
+    out.clear();
+    let s = p.to_string_lossy();
+    let needs_prefix = !s.starts_with(r"\\?\")
+        && !s.starts_with("//?/")
+        && s.len() >= 2
+        && s.as_bytes()[1] == b':';
+    if needs_prefix {
+        out.extend(r"\\?\".encode_utf16());
+    }
+    if s.contains('/') {
+        for ch in s.chars() {
+            let mut b = [0u16; 2];
+            let c = if ch == '/' { '\\' } else { ch };
+            out.extend_from_slice(c.encode_utf16(&mut b));
+        }
     } else {
-        raw
-    };
-    let mut v: Vec<u16> = full.encode_utf16().collect();
-    v.push(0);
+        out.extend(s.encode_utf16());
+    }
+    out.push(0);
+}
+
+#[inline]
+pub fn to_extended_wide(p: &Path) -> Vec<u16> {
+    let mut v = Vec::with_capacity(p.as_os_str().len() + 8);
+    to_extended_wide_into(p, &mut v);
     v
 }
 
@@ -199,11 +214,18 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     } else {
         HashSet::new()
     };
-    let mut raw_buf = vec![0u64; 8192]; // 64 KiB, strictly 8-byte aligned for `FILE_ID_BOTH_DIR_INFO`
-    let mut stack = vec![root.to_path_buf()];
+    const SCAN_U64S: usize = 8192; // 64 KiB strictly 8-byte aligned for `FILE_ID_BOTH_DIR_INFO`
+    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+    if raw_buf.len() < SCAN_U64S {
+        raw_buf.resize(SCAN_U64S, 0);
+    }
+    let mut stack = maint_core::global_path_vec_pool().acquire();
+    stack.clear();
+    stack.push(root.to_path_buf());
+    let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
 
     while let Some(cur) = stack.pop() {
-        let dir_wide = to_extended_wide(&cur);
+        to_extended_wide_into(&cur, &mut dir_wide);
         // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle is closed cleanly below.
         let handle = unsafe {
             CreateFileW(
@@ -225,7 +247,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
             continue;
         }
 
-        let buf_bytes_len = raw_buf.len() * size_of::<u64>();
+        let buf_bytes_len = SCAN_U64S * size_of::<u64>();
         let mut info_class = FileIdBothDirectoryRestartInfo;
         let mut failed_unsupported = false;
 

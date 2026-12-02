@@ -1,13 +1,13 @@
 use super::common::query_portproxy_target;
 use crate::network_win::query_tcp_table;
 use crate::os_env::decode_win_cli_bytes;
-use maint_core::config::PortsConfig;
+use maint_core::config::{expand_env_vars, ClientBindingFormat, ClientPortBinding, PortRole};
 use maint_core::error::Result;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortCheckItem {
@@ -57,9 +57,59 @@ fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
     ranges
 }
 
-/// Complete Rust equivalent of `setup\tools\verify-ports.ps1` (pure read-only port-band governance).
+fn resolve_binding_path(raw: &str, setup_dir: &Path) -> PathBuf {
+    let sub = raw.replace("%PROXY_SETUP%", &setup_dir.display().to_string());
+    PathBuf::from(expand_env_vars(&sub))
+}
+
+fn extract_binding_port(path: &Path, binding: &ClientPortBinding) -> Option<u16> {
+    match binding.format {
+        ClientBindingFormat::YamlPrefix => {
+            let txt = fs::read_to_string(path).ok()?;
+            let prefix = binding.query.trim();
+            txt.lines().find_map(|l| {
+                let after = l.trim().strip_prefix(prefix)?;
+                after.trim().parse::<u16>().ok()
+            })
+        }
+        ClientBindingFormat::JsonPointer => {
+            let v = maint_core::sync::read_json_no_bom::<Value>(path).ok()?;
+            let target = v.pointer(binding.query.trim()).or_else(|| {
+                let alt = binding.alt_query.trim();
+                (!alt.is_empty()).then(|| v.pointer(alt)).flatten()
+            })?;
+            target
+                .as_u64()
+                .or_else(|| target.as_str()?.trim().parse::<u64>().ok())
+                .and_then(|n| u16::try_from(n).ok())
+        }
+    }
+}
+
+fn verify_client_binding(
+    setup_dir: &Path,
+    binding: &ClientPortBinding,
+    roles: &BTreeMap<String, PortRole>,
+) -> Option<PortCheckItem> {
+    let expected = roles
+        .get(binding.expected_role.trim())
+        .map(|r| r.port)
+        .unwrap_or(0);
+    if expected == 0 {
+        return None;
+    }
+    let path = resolve_binding_path(&binding.path, setup_dir);
+    let got = extract_binding_port(&path, binding)?;
+    Some(PortCheckItem {
+        name: binding.label.clone(),
+        ok: got == expected,
+        detail: format!("got {got}, want {expected}"),
+    })
+}
+
+/// Config-driven port-band & external client binding governance (`verify_ports_contract`).
 pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
-    let cfg = PortsConfig::load(&setup_dir.join("ports.json"))?;
+    let cfg = maint_core::cached_ports_config(&setup_dir.join("ports.json"))?;
     let mut checks = Vec::new();
     let mut push = |name: &str, ok: bool, detail: String| {
         checks.push(PortCheckItem {
@@ -88,18 +138,20 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
         },
     );
 
-    // 2. Duplicate static port check
+    // 2. Duplicate static port check across all roles & bands dynamically
     let mut seen_ports: HashMap<u16, String> = HashMap::new();
     let mut dups = Vec::new();
     for (rk, rv) in &cfg.roles {
-        if let Some(prev) = seen_ports.insert(rv.port, rk.clone()) {
-            dups.push(format!("{}({rk}/{prev})", rv.port));
+        if rv.port > 0 {
+            if let Some(prev) = seen_ports.insert(rv.port, rk.clone()) {
+                dups.push(format!("{}({rk}/{prev})", rv.port));
+            }
         }
     }
-    for bn in ["aiServices", "devDaemons"] {
-        if let Some(band) = cfg.bands.get(bn) {
-            for svc in &band.registered_services {
-                for &sp in &svc.ports {
+    for band in cfg.bands.values() {
+        for svc in &band.registered_services {
+            for &sp in &svc.ports {
+                if sp > 0 {
                     if let Some(prev) = seen_ports.insert(sp, svc.name.clone()) {
                         dups.push(format!("{sp}({}/{prev})", svc.name));
                     }
@@ -141,16 +193,13 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
             }
         }
     }
-    for bn in ["aiServices", "devDaemons"] {
-        if let Some(band) = cfg.bands.get(bn) {
-            for svc in &band.registered_services {
-                if svc.exposure_policy == "LoopbackOnly" {
-                    for &sp in &svc.ports {
-                        for c in listeners.iter().filter(|r| r.local_port == sp) {
-                            if c.local_addr != "127.0.0.1" && c.local_addr != "::1" {
-                                exp_violations
-                                    .push(format!("{}:{sp} on {}", svc.name, c.local_addr));
-                            }
+    for band in cfg.bands.values() {
+        for svc in &band.registered_services {
+            if svc.exposure_policy == "LoopbackOnly" {
+                for &sp in &svc.ports {
+                    for c in listeners.iter().filter(|r| r.local_port == sp) {
+                        if c.local_addr != "127.0.0.1" && c.local_addr != "::1" {
+                            exp_violations.push(format!("{}:{sp} on {}", svc.name, c.local_addr));
                         }
                     }
                 }
@@ -177,142 +226,99 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
             !wp_ex,
             format!("port {}", wpp.port),
         );
-        let up_port = cfg.roles.get("upstream").map(|r| r.port).unwrap_or(0);
+        let role_key = if wpp.target_port_role.trim().is_empty() {
+            "upstream"
+        } else {
+            wpp.target_port_role.trim()
+        };
+        let up_port = cfg.roles.get(role_key).map(|r| r.port).unwrap_or(0);
         if up_port > 0 {
             let want = format!("127.0.0.1/{up_port}");
             let got = query_portproxy_target(wpp.port);
             push(
-                "WSL PortProxy target == upstream",
+                &format!("WSL PortProxy target == {role_key}"),
                 got.as_deref() == Some(want.as_str()),
                 format!("got {}, want {want}", got.as_deref().unwrap_or("<missing>")),
             );
         }
     }
 
-    // 5. Band clearance
-    for bn in [
-        "coreProxy",
-        "bridgeRelay",
-        "aiServices",
-        "workspaceDev",
-        "devDaemons",
-    ] {
-        if let Some(b) = cfg.bands.get(bn) {
-            let [lo, hi] = b.range;
-            let hit = excl_tcp
-                .iter()
-                .chain(excl_udp.iter())
-                .any(|&(s, e)| lo <= e && hi >= s);
-            push(
-                &format!("band {bn} ({lo}-{hi}) clear of exclusions"),
-                !hit,
-                format!("tcp={} udp={}", excl_tcp.len(), excl_udp.len()),
-            );
-        }
+    // 5. Dynamic band exclusion clearance across every configured band
+    for (bn, b) in &cfg.bands {
+        let [lo, hi] = b.range;
+        let hit = excl_tcp
+            .iter()
+            .chain(excl_udp.iter())
+            .any(|&(s, e)| lo <= e && hi >= s);
+        push(
+            &format!("band {bn} ({lo}-{hi}) clear of exclusions"),
+            !hit,
+            format!("tcp={} udp={}", excl_tcp.len(), excl_udp.len()),
+        );
     }
 
-    // 6. Live Clash / Bridge profile / Studio JSON checks
-    let up_port = cfg.roles.get("upstream").map(|r| r.port).unwrap_or(0);
-    let relay_port = cfg.roles.get("relay").map(|r| r.port).unwrap_or(0);
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    if !appdata.is_empty() && up_port > 0 {
-        let clash_dir = Path::new(&appdata).join("io.github.clash-verge-rev.clash-verge-rev");
-        let verge_yaml = clash_dir.join("verge.yaml");
-        if let Ok(txt) = fs::read_to_string(&verge_yaml) {
-            let got = txt
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("verge_mixed_port:"))
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .unwrap_or(0);
-            push(
-                "Clash verge_mixed_port == upstream",
-                got == up_port,
-                format!("got {got}, want {up_port}"),
-            );
-        }
-        for (fname, label) in [
-            ("config.yaml", "Clash template config.yaml"),
-            ("clash-verge.yaml", "generated runtime config"),
-        ] {
-            let p = clash_dir.join(fname);
-            if let Ok(txt) = fs::read_to_string(&p) {
-                let got = txt
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("mixed-port:"))
-                    .and_then(|v| v.trim().parse::<u16>().ok())
-                    .unwrap_or(0);
-                push(
-                    &format!("{label} mixed-port == upstream"),
-                    got == up_port,
-                    format!("got {got}, want {up_port}"),
-                );
-            }
-        }
-        let studio = Path::new(&appdata)
-            .join("Antigravity Studio")
-            .join("config.v2.json");
-        if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&studio) {
-            let sp = v.get("proxy_port").and_then(Value::as_u64).unwrap_or(0) as u16;
-            let op = v
-                .get("outbound_proxy")
-                .and_then(|o| o.get("port"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u16;
-            if relay_port > 0 {
-                push(
-                    "Studio proxy_port == relay",
-                    sp == relay_port,
-                    format!("got {sp}, want {relay_port}"),
-                );
-            }
-            push(
-                "Studio outbound port == upstream",
-                op == up_port,
-                format!("got {op}, want {up_port}"),
-            );
-        }
-    }
-    if !localapp.is_empty() {
-        for p in [
-            setup_dir.join("antigravity.pbprofile"),
-            Path::new(&localapp)
-                .join("ProxyBridge")
-                .join("antigravity.pbprofile"),
-        ] {
-            if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&p) {
-                let got = v
-                    .get("ProxyConfigs")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(|o| o.get("Port"))
-                    .and_then(|pv| {
-                        pv.as_u64()
-                            .or_else(|| pv.as_str()?.trim().parse::<u64>().ok())
-                    })
-                    .unwrap_or(0) as u16;
-                let dir_tag = p
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("profile");
-                push(
-                    &format!("bridge profile upstream port ({dir_tag})"),
-                    got == up_port,
-                    format!("got {got}, want {up_port}"),
-                );
-            }
+    // 6. Declarative external client profile bindings from `ports.json` (`clientBindings`)
+    for binding in &cfg.client_bindings {
+        if let Some(item) = verify_client_binding(setup_dir, binding, &cfg.roles) {
+            checks.push(item);
         }
     }
 
     let failed = checks.iter().filter(|c| !c.ok).count();
     let passed = checks.len() - failed;
-    let _ = json!({});
-    let _ = BTreeMap::<String, u16>::new();
     Ok(PortsVerifyReport {
         ok: failed == 0,
         passed_count: passed,
         failed_count: failed,
         checks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_client_binding_parses_yaml_and_json_pointer() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let yaml_p = td.path().join("client.yaml");
+        let json_p = td.path().join("studio.json");
+        let _ = fs::write(&yaml_p, "mode: rule\nmixed-port: 7897\n");
+        let _ = fs::write(&json_p, r#"{"outbound_proxy":{"port":7897}}"#);
+
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "upstream".to_owned(),
+            PortRole {
+                port: 7897,
+                ..Default::default()
+            },
+        );
+        let c1 = verify_client_binding(
+            td.path(),
+            &ClientPortBinding {
+                label: "yaml check".to_owned(),
+                path: yaml_p.display().to_string(),
+                format: ClientBindingFormat::YamlPrefix,
+                query: "mixed-port:".to_owned(),
+                expected_role: "upstream".to_owned(),
+                alt_query: String::new(),
+            },
+            &roles,
+        );
+        let c2 = verify_client_binding(
+            td.path(),
+            &ClientPortBinding {
+                label: "json ptr check".to_owned(),
+                path: json_p.display().to_string(),
+                format: ClientBindingFormat::JsonPointer,
+                query: "/outbound_proxy/port".to_owned(),
+                expected_role: "upstream".to_owned(),
+                alt_query: String::new(),
+            },
+            &roles,
+        );
+        assert!(c1.is_some_and(|x| x.ok));
+        assert!(c2.is_some_and(|x| x.ok));
+    }
 }

@@ -1,7 +1,21 @@
 use super::runner::AuditConstraintRow;
 use maint_core::config::{GovernanceConstraintSpec, GovernanceMatrix, Policy};
+use maint_core::pool::cached_governance_matrix;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+
+fn canonical_sev(s: &str) -> Cow<'static, str> {
+    match s {
+        "S0_INFO" => Cow::Borrowed("S0_INFO"),
+        "S1_LOW" => Cow::Borrowed("S1_LOW"),
+        "S2_MEDIUM" => Cow::Borrowed("S2_MEDIUM"),
+        "S2_WARN" => Cow::Borrowed("S2_WARN"),
+        "S3_HIGH" => Cow::Borrowed("S3_HIGH"),
+        "S4_CRITICAL" => Cow::Borrowed("S4_CRITICAL"),
+        _ => Cow::Owned(s.to_owned()),
+    }
+}
 
 /// Declarative binding between a constraint rule ID, baseline fallback severity, and default action tier.
 #[derive(Debug, Clone, Copy)]
@@ -151,11 +165,11 @@ impl ConstraintRegistry {
             main_dir,
             r"config\governance-matrix.json",
         );
-        let matrix_by_id = GovernanceMatrix::load(&gm_path)
+        let matrix_by_id = cached_governance_matrix(&gm_path)
             .map(|gm| {
                 gm.constraints
-                    .into_iter()
-                    .map(|c| (c.id.clone(), c))
+                    .iter()
+                    .map(|c| (c.id.clone(), c.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -200,11 +214,11 @@ impl ConstraintRegistry {
             id: id.to_owned(),
             pass,
             sev: if pass {
-                "S0_INFO".to_owned()
+                Cow::Borrowed("S0_INFO")
             } else {
-                fail_sev.to_owned()
+                canonical_sev(fail_sev)
             },
-            tier: tier.to_owned(),
+            tier: Cow::Borrowed(tier),
             detail,
         }
     }

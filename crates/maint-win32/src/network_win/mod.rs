@@ -26,5 +26,6 @@ pub use services::{
 pub use winhttp::{
     broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,
     reset_winhttp_default_proxy, set_winhttp_session_pool_max_entries, test_doh_template_endpoint,
-    winhttp_request, winhttp_session_pool_stats, HttpResponse,
+    test_doh_template_endpoint_for, winhttp_request, winhttp_request_with_policy,
+    winhttp_session_pool_stats, winhttp_session_pool_stats_full, HttpResponse,
 };

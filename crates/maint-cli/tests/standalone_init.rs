@@ -42,6 +42,12 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         assert!(vols > 0, "expected discovered fixed volumes > 0");
+        assert!(
+            v.pointer("/initialized/networkGovernanceNotice")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "expected first-install networkGovernanceNotice disclosure"
+        );
     }
 
     for rel in [
@@ -268,7 +274,7 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
             parsed
                 .ok()
                 .and_then(|v| v.get("tasks").and_then(Value::as_array).map(Vec::len)),
-            Some(6)
+            Some(5)
         );
     }
 

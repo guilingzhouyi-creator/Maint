@@ -10,13 +10,12 @@ use maint_core::pool::global_policy_pool;
 #[cfg(test)]
 use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
-use maint_win32::doh::{apply_proxy_hardening, ensure_doh_tick};
-use maint_win32::network_win::{
-    is_clash_gui_proc, set_winhttp_session_pool_max_entries, tcp_connect_probe,
-    test_socks5_upstream,
-};
+use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with};
 #[cfg(feature = "testing")]
-use maint_win32::network_win::{query_service_state, WinServiceState};
+use maint_win32::network_win::query_service_state;
+use maint_win32::network_win::{
+    set_winhttp_session_pool_max_entries, tcp_connect_probe, test_socks5_upstream,
+};
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
@@ -38,10 +37,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 #[cfg(feature = "testing")]
 use supervisor::resolve_bridge_exe;
 use supervisor::{
-    append_svc_log, detect_huorong_active, ensure_windivert_running, forward_engine_errors,
-    is_configured_bridge, is_configured_upstream, is_proxybridge_proc, optimize_tcp_stack_once,
-    resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges,
-    verify_bridge_integrity,
+    append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
+    is_configured_bridge, is_configured_upstream, optimize_tcp_stack_once, resolve_bridge_profile,
+    spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, verify_bridge_integrity,
 };
 
 fn ports_file_sig(setup_dir: &Path) -> u128 {
@@ -236,8 +234,14 @@ fn main() {
     if args.bg_doh_nudge {
         let wake_name = policy.network_profile.resolved_sys_wake_event();
         let signaled = NamedEvent::signal_existing(wake_name);
-        if !signaled && is_current_process_admin() {
-            let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
+        if !signaled && is_current_process_admin() && policy.network_profile.enabled {
+            let _ = ensure_doh_tick_with(
+                &setup_dir,
+                &archive_dir,
+                &policy.network_profile,
+                true,
+                true,
+            );
         }
         return;
     }
@@ -257,10 +261,16 @@ fn main() {
 
     #[cfg(feature = "testing")]
     if args.self_test {
+        let sup_pol = &policy.network_profile.supervisor_policy;
         let ports_ok = PortsConfig::load(&setup_dir.join("ports.json")).is_ok();
-        let exe_ok = resolve_bridge_exe(&root, &setup_dir).is_some();
-        let prof_ok = resolve_bridge_profile(&setup_dir).is_some();
-        let wd = format!("{:?}", query_service_state("WinDivert"));
+        let exe_ok = resolve_bridge_exe(&root, &setup_dir, sup_pol).is_some();
+        let prof_ok = resolve_bridge_profile(&root, &setup_dir, sup_pol).is_some();
+        let drv = sup_pol.packet_driver_service.trim();
+        let wd = if drv.is_empty() {
+            "NotConfigured".to_owned()
+        } else {
+            format!("{:?}", query_service_state(drv))
+        };
         let res = SelfTestResult {
             ok: ports_ok && exe_ok && prof_ok,
             is_admin: is_current_process_admin(),
@@ -270,7 +280,7 @@ fn main() {
             bridge_profile_present: prof_ok,
             windivert_state: wd,
             supervisor_mutex_held: NamedMutex::is_existing(
-                maint_core::config::NetworkProfileCfg::default().resolved_supervisor_mutex(),
+                policy.network_profile.resolved_supervisor_mutex(),
             ),
         };
         if let Ok(js) = serde_json::to_string(&res) {
@@ -326,10 +336,13 @@ fn main() {
     ));
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
-    let _ = apply_proxy_hardening();
-    optimize_tcp_stack_once(&svc_log);
+    if policy.network_profile.enabled {
+        let _ = apply_proxy_hardening_with(&policy.network_profile);
+        optimize_tcp_stack_once(&policy.network_profile.supervisor_policy, &svc_log);
+    }
     if !args.skip_doh {
         spawn_doh_guard_thread(
+            main_dir.clone(),
             setup_dir.clone(),
             archive_dir.clone(),
             Arc::clone(&wake_ev),
@@ -351,7 +364,15 @@ fn main() {
     append_svc_log(&svc_log, "INFO", "maintd-sys supervisor online");
 
     if args.once {
-        let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
+        if policy.network_profile.enabled {
+            let _ = ensure_doh_tick_with(
+                &setup_dir,
+                &archive_dir,
+                &policy.network_profile,
+                true,
+                true,
+            );
+        }
         return;
     }
 
@@ -519,7 +540,12 @@ fn main() {
                     {
                         let cur_pids: Vec<u32> = snapshot_process_names()
                             .iter()
-                            .filter(|p| is_proxybridge_proc(&p.name_lower))
+                            .filter(|p| {
+                                is_configured_bridge(
+                                    &p.name_lower,
+                                    &policy.network_profile.bridge_process_names,
+                                )
+                            })
                             .map(|p| p.pid)
                             .collect();
                         stop_all_bridges(&mut child, &cur_pids);
@@ -607,13 +633,21 @@ fn main() {
                     "Clash GUI exited; waiting grace before stopping ProxyBridge",
                 );
                 let _ = stop_ev.wait(policy.daemon_schedule.resolved_clash_exit_grace_ms());
-                let still_up = snapshot_process_names()
-                    .iter()
-                    .any(|p| is_clash_gui_proc(&p.name_lower));
+                let still_up = snapshot_process_names().iter().any(|p| {
+                    is_configured_upstream(
+                        &p.name_lower,
+                        &policy.network_profile.upstream_process_names,
+                    )
+                });
                 if !still_up {
                     let cur_pids: Vec<u32> = snapshot_process_names()
                         .iter()
-                        .filter(|p| is_proxybridge_proc(&p.name_lower))
+                        .filter(|p| {
+                            is_configured_bridge(
+                                &p.name_lower,
+                                &policy.network_profile.bridge_process_names,
+                            )
+                        })
                         .map(|p| p.pid)
                         .collect();
                     stop_all_bridges(&mut child, &cur_pids);
@@ -715,11 +749,27 @@ fn main() {
                 }
                 if test_socks5_upstream("127.0.0.1", upstream_port, probe_timeout) {
                     if let (Some(exe), Some(prof)) = (
-                        verify_bridge_integrity(&root, &setup_dir, &svc_log),
-                        resolve_bridge_profile(&setup_dir),
+                        verify_bridge_integrity(
+                            &root,
+                            &setup_dir,
+                            &policy.network_profile.supervisor_policy,
+                            &svc_log,
+                        ),
+                        resolve_bridge_profile(
+                            &root,
+                            &setup_dir,
+                            &policy.network_profile.supervisor_policy,
+                        ),
                     ) {
-                        ensure_windivert_running(&exe, &svc_log);
-                        optimize_tcp_stack_once(&svc_log);
+                        ensure_packet_driver_running(
+                            &exe,
+                            &policy.network_profile.supervisor_policy,
+                            &svc_log,
+                        );
+                        optimize_tcp_stack_once(
+                            &policy.network_profile.supervisor_policy,
+                            &svc_log,
+                        );
                         err_offset = 0;
                         let start_ts = Instant::now();
                         child = spawn_proxybridge(&exe, &prof, &root, &bridge_log, &bridge_err);
@@ -824,7 +874,9 @@ fn main() {
     let _ = wake_ev.signal();
     let final_pids: Vec<u32> = snapshot_process_names()
         .iter()
-        .filter(|p| is_proxybridge_proc(&p.name_lower))
+        .filter(|p| {
+            is_configured_bridge(&p.name_lower, &policy.network_profile.bridge_process_names)
+        })
         .map(|p| p.pid)
         .collect();
     stop_all_bridges(&mut child, &final_pids);

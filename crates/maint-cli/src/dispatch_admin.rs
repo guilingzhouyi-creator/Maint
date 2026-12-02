@@ -29,8 +29,8 @@ use maint_core::sync::write_atomic_utf8;
 #[cfg(feature = "testing")]
 use maint_win32::doh::doh_guard_decision;
 use maint_win32::doh::{
-    apply_proxy_hardening, ensure_doh_tick, restore_dns_baseline, set_doh_resolver,
-    verify_ports_contract, DohApplyOpts, DohRestoreOpts,
+    apply_proxy_hardening_with, ensure_doh_tick_with, restore_dns_baseline_with,
+    set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohRestoreOpts,
 };
 use maint_win32::os_env::{decode_win_cli_bytes, is_current_process_admin};
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -188,14 +188,22 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             DohCmd::Check { setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
                 let arch = sdir.join("archive");
-                let r = ensure_doh_tick(&sdir, &arch, true, false)?;
+                let net_cfg = policy_opt
+                    .as_ref()
+                    .map(|p| p.network_profile.clone())
+                    .unwrap_or_default();
+                let r = ensure_doh_tick_with(&sdir, &arch, &net_cfg, true, false)?;
                 print_value(&r, g_fmt, g_agent)?;
                 Ok(0)
             }
             DohCmd::Ensure { setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
                 let arch = sdir.join("archive");
-                let r = ensure_doh_tick(&sdir, &arch, g_quiet, true)?;
+                let net_cfg = policy_opt
+                    .as_ref()
+                    .map(|p| p.network_profile.clone())
+                    .unwrap_or_default();
+                let r = ensure_doh_tick_with(&sdir, &arch, &net_cfg, g_quiet, true)?;
                 if !g_quiet {
                     print_value(&r, g_fmt, g_agent)?;
                 }
@@ -209,46 +217,57 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             } => {
                 let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
                 let arch = sdir.join("archive");
-                let dd = policy_opt
+                let net_cfg = policy_opt
                     .as_ref()
-                    .map(|p| p.network_profile.doh_defaults.clone())
+                    .map(|p| p.network_profile.clone())
                     .unwrap_or_default();
-                let rc = set_doh_resolver(
+                let dd = net_cfg.doh_defaults.clone();
+                let rc = set_doh_resolver_with(
                     &sdir,
                     &arch,
                     DohApplyOpts {
                         server: server.unwrap_or(dd.server),
                         secondary: secondary.unwrap_or(dd.secondary),
                         template: template.unwrap_or(dd.template),
+                        probe_timeout_sec: net_cfg.doh_policy.resolved_probe_timeout_sec(),
                         ..Default::default()
                     },
+                    &net_cfg,
                 )?;
                 Ok(rc)
             }
             DohCmd::Restore { full, setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
                 let arch = sdir.join("archive");
-                let rc = restore_dns_baseline(
+                let net_cfg = policy_opt
+                    .as_ref()
+                    .map(|p| p.network_profile.clone())
+                    .unwrap_or_default();
+                let rc = restore_dns_baseline_with(
                     &sdir,
                     &arch,
                     DohRestoreOpts {
                         quiet: g_quiet,
                         full,
-                        fallback_iana_tz: policy_opt
-                            .as_ref()
-                            .and_then(|p| p.network_profile.fallback_iana_tz.clone()),
+                        fallback_iana_tz: net_cfg.fallback_iana_tz.clone(),
                     },
+                    &net_cfg,
                 )?;
                 Ok(rc)
             }
             DohCmd::Nudge { setup_dir } => {
                 let admin = is_current_process_admin();
-                let signaled = NamedEvent::signal_existing(r"Global\MaintSysDohWake");
+                let net_cfg = policy_opt
+                    .as_ref()
+                    .map(|p| p.network_profile.clone())
+                    .unwrap_or_default();
+                let signaled = NamedEvent::signal_existing(net_cfg.resolved_sys_wake_event());
                 let mut fallback_ran = false;
                 if !signaled && admin {
                     let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
                     let arch = sdir.join("archive");
-                    fallback_ran = ensure_doh_tick(&sdir, &arch, g_quiet, false).is_ok();
+                    fallback_ran =
+                        ensure_doh_tick_with(&sdir, &arch, &net_cfg, g_quiet, false).is_ok();
                 }
                 if !g_quiet {
                     print_value(
@@ -268,7 +287,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     .unwrap_or_else(|| json!({}));
                 let sup_mutex = policy_opt
                     .as_ref()
-                    .map_or(r"Global\AntigravityProxyPairSupervisor", |p| {
+                    .map_or(r"Global\MaintNetworkSupervisor", |p| {
                         p.network_profile.resolved_supervisor_mutex()
                     });
                 let out = json!({
@@ -292,7 +311,11 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             }
         },
         Cmd::Harden => {
-            let msgs = apply_proxy_hardening()?;
+            let net_cfg = policy_opt
+                .as_ref()
+                .map(|p| p.network_profile.clone())
+                .unwrap_or_default();
+            let msgs = apply_proxy_hardening_with(&net_cfg)?;
             print_value(&msgs, g_fmt, g_agent)?;
             Ok(0)
         }

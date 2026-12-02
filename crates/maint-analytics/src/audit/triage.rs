@@ -119,7 +119,7 @@ pub fn build_next_actions_with_threshold(
             "CON-ELEV-01" | "CON-DISK-03" | "CON-MEM-01" => {
                 push_unique(action_entry(
                     "elevated.inspect_uac",
-                    row.tier.as_str(),
+                    row.tier.as_ref(),
                     format!("{}: {}", row.id, row.detail),
                     vec![
                         "audit".to_owned(),
@@ -132,7 +132,7 @@ pub fn build_next_actions_with_threshold(
             "CON-MEM-03" => {
                 push_unique(action_entry(
                     "inspect.con-mem-03",
-                    row.tier.as_str(),
+                    row.tier.as_ref(),
                     format!("{}: {}", row.id, row.detail),
                     vec![
                         "report".to_owned(),
@@ -174,7 +174,7 @@ pub fn build_next_actions_with_threshold(
             _ => {
                 push_unique(action_entry(
                     &format!("inspect.{}", row.id.to_ascii_lowercase()),
-                    row.tier.as_str(),
+                    row.tier.as_ref(),
                     format!("{}: {}", row.id, row.detail),
                     vec!["audit".to_owned(), "--scope".to_owned(), "Quick".to_owned()],
                     None,

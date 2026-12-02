@@ -9,7 +9,7 @@ use crate::rules::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -632,7 +632,7 @@ pub struct WorkspaceAliasCfg {
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct DohDefaultsCfg {
     pub server: String,
@@ -643,8 +643,10 @@ pub struct DohDefaultsCfg {
     pub ipv6_template: String,
 }
 
-impl Default for DohDefaultsCfg {
-    fn default() -> Self {
+impl DohDefaultsCfg {
+    /// Optional preset carrying AliDNS/DNSPod IPv4 bootstrap defaults for ProxyPair users.
+    #[must_use]
+    pub fn preset_proxypair() -> Self {
         Self {
             server: "1.12.12.12".to_owned(),
             secondary: "120.53.53.53".to_owned(),
@@ -652,6 +654,293 @@ impl Default for DohDefaultsCfg {
             ipv6_server: String::new(),
             ipv6_secondary: String::new(),
             ipv6_template: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HttpClientPolicyCfg {
+    pub user_agent: String,
+    pub proxy_bypass: String,
+    pub no_proxy: String,
+    pub session_pool_max: usize,
+    pub max_response_bytes: usize,
+}
+
+impl Default for HttpClientPolicyCfg {
+    fn default() -> Self {
+        Self {
+            user_agent: "PC-Maintenance-Rust/1.0".to_owned(),
+            proxy_bypass: "<local>".to_owned(),
+            no_proxy: "localhost,127.0.0.1".to_owned(),
+            session_pool_max: 8,
+            max_response_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
+impl HttpClientPolicyCfg {
+    #[must_use]
+    pub fn resolved_user_agent(&self) -> &str {
+        non_empty_trimmed(&self.user_agent, "PC-Maintenance-Rust/1.0")
+    }
+
+    #[must_use]
+    pub fn resolved_proxy_bypass(&self) -> &str {
+        non_empty_trimmed(&self.proxy_bypass, "<local>")
+    }
+
+    #[must_use]
+    pub fn resolved_no_proxy(&self) -> &str {
+        non_empty_trimmed(&self.no_proxy, "localhost,127.0.0.1")
+    }
+
+    #[must_use]
+    pub fn resolved_session_pool_max(&self) -> usize {
+        or_pos_usize(self.session_pool_max, 8)
+    }
+
+    #[must_use]
+    pub fn resolved_max_response_bytes(&self) -> usize {
+        or_pos_usize(self.max_response_bytes, 2 * 1024 * 1024)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct NetworkLogRotationCfg {
+    /// Directory scope: `"root"` or `"archive"`.
+    pub scope: String,
+    pub file_name: String,
+    pub max_bytes: u64,
+    pub keep_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DohGuardPolicyCfg {
+    pub browser_registry_keys: Vec<String>,
+    pub browser_doh_templates: Vec<String>,
+    pub browser_preferred_languages: String,
+    pub disable_quic: bool,
+    pub disable_non_proxied_udp: bool,
+    pub stale_servers_to_purge: Vec<String>,
+    pub probe_domains: Vec<String>,
+    pub probe_timeout_sec: u64,
+    pub retry_delay_sec: u64,
+    pub failopen_cooldown_minutes: i64,
+    pub restart_flag_file: String,
+}
+
+impl Default for DohGuardPolicyCfg {
+    fn default() -> Self {
+        Self {
+            browser_registry_keys: Vec::new(),
+            browser_doh_templates: Vec::new(),
+            browser_preferred_languages: String::new(),
+            disable_quic: false,
+            disable_non_proxied_udp: false,
+            stale_servers_to_purge: Vec::new(),
+            probe_domains: vec!["example.com".to_owned()],
+            probe_timeout_sec: 12,
+            retry_delay_sec: 5,
+            failopen_cooldown_minutes: 30,
+            restart_flag_file: String::new(),
+        }
+    }
+}
+
+impl DohGuardPolicyCfg {
+    #[must_use]
+    pub fn preset_proxypair() -> Self {
+        Self {
+            browser_registry_keys: vec![
+                r"SOFTWARE\Policies\Google\Chrome".to_owned(),
+                r"SOFTWARE\Policies\Microsoft\Edge".to_owned(),
+            ],
+            browser_doh_templates: vec![
+                "https://223.5.5.5/dns-query{?dns}".to_owned(),
+                "https://1.12.12.12/dns-query{?dns}".to_owned(),
+                "https://dns.alidns.com/dns-query{?dns}".to_owned(),
+                "https://doh.pub/dns-query{?dns}".to_owned(),
+            ],
+            browser_preferred_languages: "en-US,en".to_owned(),
+            disable_quic: true,
+            disable_non_proxied_udp: true,
+            stale_servers_to_purge: vec![
+                "120.53.53.53".to_owned(),
+                "223.5.5.5".to_owned(),
+                "223.6.6.6".to_owned(),
+                "1.12.12.12".to_owned(),
+                "2400:3200::1".to_owned(),
+            ],
+            probe_domains: vec!["example.com".to_owned(), "www.baidu.com".to_owned()],
+            probe_timeout_sec: 12,
+            retry_delay_sec: 5,
+            failopen_cooldown_minutes: 30,
+            restart_flag_file: "restart-mihomo.flag".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_probe_domains(&self) -> Vec<&str> {
+        let clean: Vec<&str> = self
+            .probe_domains
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            vec!["example.com"]
+        } else {
+            clean
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_probe_timeout_sec(&self) -> u64 {
+        or_pos_u64(self.probe_timeout_sec, 12)
+    }
+
+    #[must_use]
+    pub fn resolved_retry_delay_sec(&self) -> u64 {
+        or_pos_u64(self.retry_delay_sec, 5)
+    }
+
+    #[must_use]
+    pub fn resolved_failopen_cooldown_minutes(&self) -> i64 {
+        if self.failopen_cooldown_minutes > 0 {
+            self.failopen_cooldown_minutes
+        } else {
+            30
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SupervisorPolicyCfg {
+    pub bridge_exe_candidates: Vec<String>,
+    pub bridge_profile_candidates: Vec<String>,
+    pub bridge_hash_rel_path: String,
+    pub packet_driver_service: String,
+    pub packet_driver_sys_file: String,
+    pub portproxy_fw_rule_prefix: String,
+    pub portproxy_remote_cidrs: String,
+    pub cleanup_firewall_rules: Vec<String>,
+    pub tcpip6_disabled_components: Option<u32>,
+    pub tcp_fin_wait2_delay: Option<u32>,
+    pub tcp_timed_wait_delay: Option<u32>,
+    pub tcp_max_user_port: Option<u32>,
+    pub wsl_proxy_disable_flag: String,
+    pub log_rotations: Vec<NetworkLogRotationCfg>,
+}
+
+impl Default for SupervisorPolicyCfg {
+    fn default() -> Self {
+        Self {
+            bridge_exe_candidates: Vec::new(),
+            bridge_profile_candidates: Vec::new(),
+            bridge_hash_rel_path: String::new(),
+            packet_driver_service: String::new(),
+            packet_driver_sys_file: String::new(),
+            portproxy_fw_rule_prefix: "Maint WSL proxy".to_owned(),
+            portproxy_remote_cidrs: "172.16.0.0/12,192.168.0.0/16,127.0.0.1".to_owned(),
+            cleanup_firewall_rules: Vec::new(),
+            tcpip6_disabled_components: None,
+            tcp_fin_wait2_delay: None,
+            tcp_timed_wait_delay: None,
+            tcp_max_user_port: None,
+            wsl_proxy_disable_flag: "wsl-proxy-disabled.flag".to_owned(),
+            log_rotations: Vec::new(),
+        }
+    }
+}
+
+impl SupervisorPolicyCfg {
+    #[must_use]
+    pub fn preset_proxypair() -> Self {
+        Self {
+            bridge_exe_candidates: vec![
+                r"%ProgramFiles%\ProxyBridge\ProxyBridge_CLI.exe".to_owned(),
+                r"%PROXY_SETUP%\ProxyBridge_CLI.exe".to_owned(),
+                r"%PROXY_ROOT%\ProxyBridge_CLI.exe".to_owned(),
+            ],
+            bridge_profile_candidates: vec![
+                r"%LOCALAPPDATA%\ProxyBridge\antigravity.pbprofile".to_owned(),
+                r"%PROXY_SETUP%\antigravity.pbprofile".to_owned(),
+            ],
+            bridge_hash_rel_path: r"archive\proxybridge-cli.sha256".to_owned(),
+            packet_driver_service: "WinDivert".to_owned(),
+            packet_driver_sys_file: "WinDivert64.sys".to_owned(),
+            portproxy_fw_rule_prefix: "CCSwitch WSL proxy".to_owned(),
+            portproxy_remote_cidrs: "172.16.0.0/12,192.168.0.0/16,127.0.0.1".to_owned(),
+            cleanup_firewall_rules: vec![
+                "AntigravityProxyPair-Block-Direct-IPv6-Outbound".to_owned(),
+                "AntigravityProxyPair-Allow-Mihomo-IPv6-Outbound".to_owned(),
+            ],
+            tcpip6_disabled_components: Some(40),
+            tcp_fin_wait2_delay: Some(30),
+            tcp_timed_wait_delay: Some(30),
+            tcp_max_user_port: Some(65534),
+            wsl_proxy_disable_flag: "wsl-proxy-disabled.flag".to_owned(),
+            log_rotations: vec![
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "service.log".to_owned(),
+                    max_bytes: 2 * 1024 * 1024,
+                    keep_files: 6,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "cascade.log".to_owned(),
+                    max_bytes: 512 * 1024,
+                    keep_files: 5,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "stack.log".to_owned(),
+                    max_bytes: 512 * 1024,
+                    keep_files: 5,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "timezone-cascade.log".to_owned(),
+                    max_bytes: 512 * 1024,
+                    keep_files: 5,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "bridge.log".to_owned(),
+                    max_bytes: 8 * 1024 * 1024,
+                    keep_files: 10,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "bridge-error.log".to_owned(),
+                    max_bytes: 1024 * 1024,
+                    keep_files: 4,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "runner.log".to_owned(),
+                    max_bytes: 1024 * 1024,
+                    keep_files: 3,
+                },
+                NetworkLogRotationCfg {
+                    scope: "root".to_owned(),
+                    file_name: "fatal.log".to_owned(),
+                    max_bytes: 1024 * 1024,
+                    keep_files: 3,
+                },
+                NetworkLogRotationCfg {
+                    scope: "archive".to_owned(),
+                    file_name: "dns-guard.log".to_owned(),
+                    max_bytes: 512 * 1024,
+                    keep_files: 5,
+                },
+            ],
         }
     }
 }
@@ -678,6 +967,8 @@ impl Default for LocaleTriplet {
 #[serde(default)]
 pub struct NetworkProfileCfg {
     pub enabled: bool,
+    pub preset: String,
+    pub managed_by_user: Option<bool>,
     pub doh_guard_standalone: bool,
     pub proxy_root: String,
     pub upstream_role: String,
@@ -702,12 +993,69 @@ pub struct NetworkProfileCfg {
     pub locale_up: LocaleTriplet,
     pub locale_down: LocaleTriplet,
     pub doh_defaults: DohDefaultsCfg,
+    pub http_client: HttpClientPolicyCfg,
+    pub doh_policy: DohGuardPolicyCfg,
+    pub supervisor_policy: SupervisorPolicyCfg,
 }
 
 impl Default for NetworkProfileCfg {
     fn default() -> Self {
         Self {
+            enabled: false,
+            preset: "neutral".to_owned(),
+            managed_by_user: None,
+            doh_guard_standalone: false,
+            proxy_root: String::new(),
+            upstream_role: String::new(),
+            bridge_role: String::new(),
+            upstream_process_names: Vec::new(),
+            bridge_process_names: Vec::new(),
+            supervisor_mutex: r"Global\MaintNetworkSupervisor".to_owned(),
+            user_daemon_mutex: r"Local\PCMaintUserDaemon".to_owned(),
+            tz_mutex: r"Local\MaintTimezoneCascadeWatcher".to_owned(),
+            user_wake_event: r"Local\PCMaintUserDaemonWake".to_owned(),
+            user_stop_event: r"Local\PCMaintUserDaemonStop".to_owned(),
+            sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
+            sys_stop_event: r"Global\MaintSysStop".to_owned(),
+            supervisor_task_name: String::new(),
+            wsl_proxy_script: String::new(),
+            fallback_iana_tz: None,
+            geoip_endpoints: Vec::new(),
+            geoip_timeout_ms: 3500,
+            probe_timeout_ms: 900,
+            user_log_rotate_bytes: 512 * 1024,
+            user_log_keep_files: 5,
+            locale_up: LocaleTriplet::default(),
+            locale_down: LocaleTriplet::default(),
+            doh_defaults: DohDefaultsCfg::default(),
+            http_client: HttpClientPolicyCfg::default(),
+            doh_policy: DohGuardPolicyCfg::default(),
+            supervisor_policy: SupervisorPolicyCfg::default(),
+        }
+    }
+}
+
+impl NetworkProfileCfg {
+    /// Neutral local port & stack governance preset (no third-party proxy vendor defaults).
+    #[must_use]
+    pub fn preset_local_ports() -> Self {
+        Self {
             enabled: true,
+            preset: "local_ports".to_owned(),
+            managed_by_user: Some(true),
+            doh_guard_standalone: false,
+            proxy_root: r"%LOCALAPPDATA%\PC-Maintenance\network".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Explicit opt-in ProxyPair + Clash Verge/Mihomo + DoH preset preserving full legacy stack orchestration.
+    #[must_use]
+    pub fn preset_proxypair() -> Self {
+        Self {
+            enabled: true,
+            preset: "proxypair_doh".to_owned(),
+            managed_by_user: Some(true),
             doh_guard_standalone: false,
             proxy_root: DEFAULT_PROXYPAIR_DIR.to_owned(),
             upstream_role: "upstream".to_owned(),
@@ -738,18 +1086,19 @@ impl Default for NetworkProfileCfg {
                 s_language: "CHS".to_owned(),
                 locale_hex: "00000804".to_owned(),
             },
-            doh_defaults: DohDefaultsCfg::default(),
+            doh_defaults: DohDefaultsCfg::preset_proxypair(),
+            http_client: HttpClientPolicyCfg {
+                no_proxy: "localhost,127.0.0.1,192.168.*,10.*".to_owned(),
+                ..HttpClientPolicyCfg::default()
+            },
+            doh_policy: DohGuardPolicyCfg::preset_proxypair(),
+            supervisor_policy: SupervisorPolicyCfg::preset_proxypair(),
         }
     }
-}
 
-impl NetworkProfileCfg {
     #[must_use]
     pub fn resolved_supervisor_mutex(&self) -> &str {
-        non_empty_trimmed(
-            &self.supervisor_mutex,
-            r"Global\AntigravityProxyPairSupervisor",
-        )
+        non_empty_trimmed(&self.supervisor_mutex, r"Global\MaintNetworkSupervisor")
     }
 
     #[must_use]
@@ -759,7 +1108,7 @@ impl NetworkProfileCfg {
 
     #[must_use]
     pub fn resolved_tz_mutex(&self) -> &str {
-        non_empty_trimmed(&self.tz_mutex, r"Local\AntigravityTimezoneCascadeWatcher")
+        non_empty_trimmed(&self.tz_mutex, r"Local\MaintTimezoneCascadeWatcher")
     }
 
     #[must_use]
@@ -784,12 +1133,12 @@ impl NetworkProfileCfg {
 
     #[must_use]
     pub fn resolved_supervisor_task_name(&self) -> &str {
-        non_empty_trimmed(&self.supervisor_task_name, r"\ProxyBridge-Supervisor")
+        self.supervisor_task_name.trim()
     }
 
     #[must_use]
     pub fn resolved_wsl_proxy_script(&self) -> &str {
-        non_empty_trimmed(&self.wsl_proxy_script, "/etc/profile.d/wsl_proxy.sh")
+        self.wsl_proxy_script.trim()
     }
 
     #[must_use]
@@ -1533,6 +1882,7 @@ pub struct Policy {
     pub mcp: McpProfileCfg,
     #[serde(rename = "wsl_clean")]
     pub wsl_clean: WslCleanCfg,
+    pub process_families: BTreeMap<String, String>,
     #[doc(hidden)]
     #[serde(skip)]
     pub protected_trie_cache: Arc<RwLock<Option<Arc<PathPrefixTrie>>>>,
@@ -1743,6 +2093,32 @@ impl Policy {
             }
         }
         PathBuf::from(expand_env_vars(&self.network_profile.proxy_root)).join("setup")
+    }
+
+    /// Resolve setup dir relative to `main_dir` when `network_ssot_path` or `proxy_root` is relative.
+    #[must_use]
+    pub fn resolved_proxy_setup_dir_in(&self, main_dir: &Path) -> PathBuf {
+        let ssot = self.network_ssot_path.trim();
+        if !ssot.is_empty() {
+            let p = PathBuf::from(expand_env_vars(ssot));
+            let abs = if p.is_absolute() { p } else { main_dir.join(p) };
+            if let Some(parent) = abs.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        let root_raw = self.network_profile.proxy_root.trim();
+        if root_raw.is_empty() {
+            return main_dir.join("config");
+        }
+        let root_p = PathBuf::from(expand_env_vars(root_raw));
+        let abs_root = if root_p.is_absolute() {
+            root_p
+        } else {
+            main_dir.join(root_p)
+        };
+        abs_root.join("setup")
     }
 
     /// Whether the memory bridge hook is active (explicit `memory_bridge.enabled` overrides `dev_memory_sync.enabled`).

@@ -13,13 +13,17 @@ use maint_analytics::clean_catalog::{
     build_host_path_env, effective_recognition_zones, effective_registered_rules,
 };
 use maint_analytics::context_telemetry::invoke_context_audit;
+use maint_analytics::discovery::probe_capabilities;
 use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use maint_core::config::{expand_env_vars, local_overlay_path, AutoGcCfg, Policy, WslCleanCfg};
+use maint_core::config::{
+    expand_env_vars, local_overlay_path, AutoGcCfg, DnsDohConfig, NetworkProfileCfg, Policy,
+    PortsConfig, WslCleanCfg,
+};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::rules::{
     validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec,
@@ -27,6 +31,8 @@ use maint_core::rules::{
 };
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::doh::verify_ports_contract;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -67,14 +73,21 @@ struct McpExposureContext {
     manual_present: bool,
 }
 
+fn cached_policy_or_default(main_dir: &Path) -> std::sync::Arc<Policy> {
+    maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()))
+}
+
 fn compute_exposure_context(
     main_dir: &Path,
     profile_override: Option<McpExposureProfile>,
 ) -> McpExposureContext {
-    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let pol = cached_policy_or_default(main_dir);
     let profile = profile_override
         .unwrap_or_else(|| McpExposureProfile::from_str_opt(Some(&pol.mcp.profile)));
-    let ports_file = pol.resolved_proxy_setup_dir().join("ports.json");
+    let ports_file = pol.resolved_proxy_setup_dir_in(main_dir).join("ports.json");
     let proxy_configured = pol.network_profile.enabled && ports_file.is_file();
     let prod_initialized = main_dir.join("config").join("policy.json").is_file()
         || main_dir
@@ -319,6 +332,29 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
     }
 
     if ctx.profile != McpExposureProfile::Core {
+        tools.push(json!({
+            "name": "maint_net_config",
+            "description": "Inspect, normalize, preset-switch, or customize network ports & stack governance (ports.json, DoH, WinHTTP, supervisor policies) with dry-run validation and daemon hot-reload.",
+            "annotations": annotations_mut(false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "list_presets", "apply_preset", "set_config"],
+                        "default": "get"
+                    },
+                    "preset": { "type": "string", "enum": ["neutral", "local_ports", "proxypair_doh"] },
+                    "networkSsotPath": { "type": "string" },
+                    "networkProfile": { "type": "object" },
+                    "portsConfig": { "type": "object" },
+                    "dnsDohConfig": { "type": "object" },
+                    "processFamilies": { "type": "object" },
+                    "approve": { "type": "boolean", "default": false },
+                    "dryRun": { "type": "boolean", "default": true }
+                }
+            }
+        }));
         if ctx.expose_mutations {
             tools.push(json!({
                 "name": "maint_rollback_plan",
@@ -472,7 +508,7 @@ fn read_mcp_resource(
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<(String, String), (i64, String)> {
-    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let pol = cached_policy_or_default(main_dir);
     match uri {
         "maint://config/capabilities" => Ok((
             "application/json".to_owned(),
@@ -624,7 +660,7 @@ fn canonical_autogc_key(raw: &str) -> String {
 }
 
 fn signal_hot_reload(main_dir: &Path) -> Value {
-    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let pol = cached_policy_or_default(main_dir);
     let user =
         maint_win32::sync::NamedEvent::signal_existing(pol.hot_reload.resolved_user_reload_event());
     let sys =
@@ -644,7 +680,9 @@ fn handle_maint_zones(
     let pol_path = main_dir.join("config").join("policy.json");
     let local_path = local_overlay_path(&pol_path)
         .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
-    let current_pol = Policy::load_from_main_dir(main_dir)?;
+    let current_pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
 
     match action {
         "list" => {
@@ -750,7 +788,7 @@ fn handle_maint_zones(
             }
             let next_autogc: AutoGcCfg =
                 serde_json::from_value(merged_val).map_err(MaintError::from)?;
-            let mut simulated = current_pol.clone();
+            let mut simulated = (*current_pol).clone();
             simulated.autogc = next_autogc.clone();
             simulated.validate()?;
 
@@ -813,7 +851,7 @@ fn handle_maint_zones(
             })?;
             let wsl_cfg: WslCleanCfg =
                 serde_json::from_value(w_val.clone()).map_err(MaintError::from)?;
-            let mut simulated = current_pol.clone();
+            let mut simulated = (*current_pol).clone();
             simulated.wsl_clean = wsl_cfg.clone();
             simulated.validate()?;
 
@@ -956,7 +994,7 @@ fn handle_maint_zones(
             }
 
             let env = build_host_path_env(&current_pol);
-            let mut simulated = current_pol.clone();
+            let mut simulated = (*current_pol).clone();
             simulated.registered_zones = next_zones.clone();
             simulated.registered_rules = next_rules.clone();
             simulated.registered_autogc_paths = next_autogc.clone();
@@ -1017,6 +1055,277 @@ fn handle_maint_zones(
         _ => Err(DispatchErr::Protocol(
             -32602,
             format!("unknown maint_zones action `{action}`"),
+        )),
+    }
+}
+
+fn handle_maint_net_config(
+    args: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    default_dry_run: bool,
+) -> std::result::Result<Value, DispatchErr> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
+    let current_policy = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| (*s.policy).clone())
+        .unwrap_or_default();
+
+    match action {
+        "list_presets" => Ok(json!({
+            "ok": true,
+            "presets": [
+                {
+                    "id": "neutral",
+                    "description": "Minimal neutral default with network management disabled (zero third-party proxy assumptions).",
+                    "networkProfile": NetworkProfileCfg::default()
+                },
+                {
+                    "id": "local_ports",
+                    "description": "Normalized host local port inventory and LoopbackOnly verification template without third-party proxy vendor software.",
+                    "networkProfile": NetworkProfileCfg::preset_local_ports()
+                },
+                {
+                    "id": "proxypair_doh",
+                    "description": "Full ProxyBridge + Mihomo/ClashVerge + DoH Guard + browser policy hardening preset.",
+                    "networkProfile": NetworkProfileCfg::preset_proxypair()
+                }
+            ]
+        })),
+        "get" => {
+            let cap = probe_capabilities(Some(main_dir), Some(out_dir));
+            let sdir = current_policy.resolved_proxy_setup_dir_in(main_dir);
+            let ports_p = sdir.join("ports.json");
+            let doh_p = sdir.join(r"archive\dns-doh-config.json");
+            let ports = if ports_p.is_file() {
+                maint_core::cached_ports_config(&ports_p)
+                    .ok()
+                    .map(|a| (*a).clone())
+            } else {
+                None
+            };
+            let doh = if doh_p.is_file() {
+                maint_core::cached_doh_config(&doh_p)
+                    .ok()
+                    .map(|a| (*a).clone())
+            } else {
+                None
+            };
+            Ok(json!({
+                "ok": true,
+                "networkSsotPath": current_policy.network_ssot_path,
+                "setupDir": sdir.display().to_string(),
+                "networkProfile": current_policy.network_profile,
+                "portsConfig": ports,
+                "dnsDohConfig": doh,
+                "networkDisclosure": cap.network_disclosure,
+                "poolStats": maint_core::all_core_pool_stats(),
+            }))
+        }
+        "apply_preset" | "set_config" => {
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mutated = !dry_run && approve;
+
+            let base_policy_p = main_dir.join(maint_core::config::catalog::REL_POLICY_JSON);
+            let local_p = local_overlay_path(&base_policy_p).unwrap_or_else(|| {
+                main_dir.join(maint_core::config::catalog::REL_POLICY_LOCAL_JSON)
+            });
+            let mut local_val: Value = if local_p.is_file() {
+                read_json_no_bom(&local_p).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            let mut simulated = current_policy.clone();
+            let mut next_ports_opt: Option<PortsConfig> = None;
+            let mut next_doh_opt: Option<DnsDohConfig> = None;
+
+            if action == "apply_preset" {
+                let preset = args
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local_ports")
+                    .trim()
+                    .to_ascii_lowercase();
+                match preset.as_str() {
+                    "neutral" => {
+                        simulated.network_profile = NetworkProfileCfg::default();
+                        simulated.network_profile.managed_by_user = Some(false);
+                    }
+                    "local_ports" | "local" => {
+                        let cap = probe_capabilities(Some(main_dir), Some(out_dir));
+                        simulated.network_ssot_path = r"config\ports.json".to_owned();
+                        simulated.network_profile = NetworkProfileCfg::preset_local_ports();
+                        next_ports_opt = Some(PortsConfig::build_neutral_managed_template(
+                            &cap.network_disclosure.discovered_ports(),
+                        ));
+                    }
+                    "proxypair_doh" | "proxypair" => {
+                        simulated.network_profile = NetworkProfileCfg::preset_proxypair();
+                        if simulated.network_ssot_path.trim().is_empty() {
+                            simulated.network_ssot_path = r"config\ports.json".to_owned();
+                        }
+                        if !simulated
+                            .resolved_proxy_setup_dir_in(main_dir)
+                            .join("ports.json")
+                            .is_file()
+                        {
+                            next_ports_opt = Some(PortsConfig::preset_proxypair());
+                        }
+                    }
+                    other => {
+                        return Err(DispatchErr::Protocol(
+                            -32602,
+                            format!("unknown network preset `{other}`"),
+                        ));
+                    }
+                }
+            } else {
+                if let Some(ssot) = args.get("networkSsotPath").and_then(Value::as_str) {
+                    simulated.network_ssot_path = ssot.trim().to_owned();
+                }
+                if let Some(np_val) = args.get("networkProfile") {
+                    let merged_np = if let Ok(mut cur_v) =
+                        serde_json::to_value(&simulated.network_profile)
+                    {
+                        if let (Some(dst), Some(src)) = (cur_v.as_object_mut(), np_val.as_object())
+                        {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        cur_v
+                    } else {
+                        np_val.clone()
+                    };
+                    simulated.network_profile =
+                        serde_json::from_value(merged_np).map_err(MaintError::from)?;
+                    simulated.network_profile.managed_by_user = Some(true);
+                }
+                if let Some(pf_val) = args.get("processFamilies") {
+                    let parsed_pf: std::collections::BTreeMap<String, String> =
+                        serde_json::from_value(pf_val.clone()).map_err(MaintError::from)?;
+                    simulated.process_families = parsed_pf;
+                }
+                if let Some(pc_val) = args.get("portsConfig") {
+                    let parsed_pc: PortsConfig =
+                        serde_json::from_value(pc_val.clone()).map_err(MaintError::from)?;
+                    next_ports_opt = Some(parsed_pc);
+                }
+                if let Some(dc_val) = args.get("dnsDohConfig") {
+                    let parsed_dc: DnsDohConfig =
+                        serde_json::from_value(dc_val.clone()).map_err(MaintError::from)?;
+                    next_doh_opt = Some(parsed_dc);
+                }
+            }
+
+            simulated.validate()?;
+            let sdir = if simulated.network_ssot_path.trim().is_empty()
+                && simulated.network_profile.proxy_root.trim().is_empty()
+            {
+                main_dir.join("config")
+            } else {
+                simulated.resolved_proxy_setup_dir_in(main_dir)
+            };
+            let ports_path = if simulated.network_ssot_path.trim().is_empty() {
+                main_dir.join("config").join("ports.json")
+            } else {
+                let raw_ssot = PathBuf::from(expand_env_vars(simulated.network_ssot_path.trim()));
+                if raw_ssot.is_absolute() {
+                    raw_ssot
+                } else {
+                    main_dir.join(raw_ssot)
+                }
+            };
+            let doh_path = sdir.join(r"archive\dns-doh-config.json");
+
+            if mutated {
+                if let Some(parent) = local_p.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
+                        path: parent.to_path_buf(),
+                        source: e,
+                    })?;
+                }
+                if let Some(obj) = local_val.as_object_mut() {
+                    obj.insert(
+                        "network_ssot_path".to_owned(),
+                        json!(simulated.network_ssot_path),
+                    );
+                    obj.insert(
+                        "network_profile".to_owned(),
+                        serde_json::to_value(&simulated.network_profile)
+                            .map_err(MaintError::from)?,
+                    );
+                    if !simulated.process_families.is_empty()
+                        || args.get("processFamilies").is_some()
+                    {
+                        obj.insert(
+                            "process_families".to_owned(),
+                            serde_json::to_value(&simulated.process_families)
+                                .map_err(MaintError::from)?,
+                        );
+                    }
+                }
+                let mut rendered =
+                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+                rendered.push('\n');
+                write_atomic_utf8(&local_p, &rendered)?;
+
+                if let Some(ref pc) = next_ports_opt {
+                    if let Some(p_parent) = ports_path.parent() {
+                        std::fs::create_dir_all(p_parent).map_err(|e| MaintError::IoPath {
+                            path: p_parent.to_path_buf(),
+                            source: e,
+                        })?;
+                    }
+                    let mut p_txt = serde_json::to_string_pretty(pc).map_err(MaintError::from)?;
+                    p_txt.push('\n');
+                    write_atomic_utf8(&ports_path, &p_txt)?;
+                    maint_core::global_ports_cache().invalidate(&ports_path);
+                }
+                if let Some(ref dc) = next_doh_opt {
+                    if let Some(d_parent) = doh_path.parent() {
+                        std::fs::create_dir_all(d_parent).map_err(|e| MaintError::IoPath {
+                            path: d_parent.to_path_buf(),
+                            source: e,
+                        })?;
+                    }
+                    let mut d_txt = serde_json::to_string_pretty(dc).map_err(MaintError::from)?;
+                    d_txt.push('\n');
+                    write_atomic_utf8(&doh_path, &d_txt)?;
+                    maint_core::global_doh_cache().invalidate(&doh_path);
+                }
+                let _ = maint_core::global_policy_pool().force_reload(main_dir);
+            }
+
+            let hot_reload = if mutated {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "dryRun": !mutated,
+                "persisted": mutated,
+                "policyLocalPath": local_p.display().to_string(),
+                "portsJsonPath": ports_path.display().to_string(),
+                "networkSsotPath": simulated.network_ssot_path,
+                "networkProfile": simulated.network_profile,
+                "portsConfigWritten": mutated && next_ports_opt.is_some(),
+                "dohConfigWritten": mutated && next_doh_opt.is_some(),
+                "hotReloadSignaled": hot_reload,
+            }))
+        }
+        _ => Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown maint_net_config action `{action}`"),
         )),
     }
 }
@@ -1153,7 +1462,9 @@ fn handle_maint_maintain(
                 mode
             };
             let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-            let policy = Policy::load_from_main_dir(main_dir)?;
+            let policy = maint_core::pool::global_policy_pool()
+                .snapshot_for(main_dir)?
+                .policy;
             let rep = run_unified_pipeline(&UnifiedPipelineOpts {
                 mode: eff_mode,
                 home: &home,
@@ -1259,6 +1570,184 @@ fn handle_maint_reports(
             format!("unknown report kind `{kind}`"),
         )),
     }
+}
+
+#[inline]
+fn serialize_tool_result<R: Serialize>(res: R) -> std::result::Result<Value, DispatchErr> {
+    serde_json::to_value(res)
+        .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+}
+
+fn invoke_typed<A, R>(
+    args: &Value,
+    exec: fn(A) -> std::result::Result<R, DispatchErr>,
+) -> std::result::Result<Value, DispatchErr>
+where
+    A: DeserializeOwned + Default,
+    R: Serialize,
+{
+    let typed: A = if args.is_null() {
+        A::default()
+    } else {
+        serde_json::from_value(args.clone())
+            .map_err(|e| DispatchErr::Protocol(-32602, format!("invalid params: {e}")))?
+    };
+    serialize_tool_result(exec(typed)?)
+}
+
+fn invoke_typed_ctx<A, R>(
+    args: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    exec: fn(A, &Path, &Path) -> std::result::Result<R, DispatchErr>,
+) -> std::result::Result<Value, DispatchErr>
+where
+    A: DeserializeOwned + Default,
+    R: Serialize,
+{
+    let typed: A = if args.is_null() {
+        A::default()
+    } else {
+        serde_json::from_value(args.clone())
+            .map_err(|e| DispatchErr::Protocol(-32602, format!("invalid params: {e}")))?
+    };
+    serialize_tool_result(exec(typed, main_dir, out_dir)?)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PathCollisionsArgs {
+    max_groups: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct EventLogArgs {
+    hours: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DedupArgs {
+    path: Option<String>,
+    min_kb: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct NetVerifyArgs {
+    setup_dir: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct VerifyProdArgs {
+    expect_daemons: Option<bool>,
+    expect_network_proxy: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ContextArgs {
+    force_refresh: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct EmptyArgs {}
+
+fn exec_path_collisions(a: PathCollisionsArgs) -> std::result::Result<Value, DispatchErr> {
+    serialize_tool_result(maint_win32::sys_info::scan_path_executable_collisions(
+        a.max_groups.unwrap_or(20),
+    ))
+}
+
+fn exec_eventlog(a: EventLogArgs) -> std::result::Result<Value, DispatchErr> {
+    serialize_tool_result(maint_win32::sys_info::query_recent_system_events(
+        a.hours.unwrap_or(168),
+        20,
+    ))
+}
+
+fn exec_dedup(
+    a: DedupArgs,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    let raw_path = a
+        .path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DispatchErr::Protocol(-32602, "missing path".to_owned()))?;
+    let pol = cached_policy_or_default(main_dir);
+    serialize_tool_result(maint_analytics::dedup::run_dedup(
+        &pol,
+        &maint_analytics::dedup::DedupOpts {
+            root: PathBuf::from(raw_path),
+            min_kb: a.min_kb.unwrap_or(64),
+            refs_clone: false,
+            dry_run: true,
+            ignore_hw_guard: false,
+            cache_dir: Some(out_dir.join("state")),
+        },
+    )?)
+}
+
+fn exec_context(
+    a: ContextArgs,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    let pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let built = invoke_context_audit(
+        &home,
+        out_dir,
+        main_dir,
+        &pol,
+        a.force_refresh.unwrap_or(false),
+        "mcp",
+    )?;
+    serde_json::from_str::<Value>(&built.agent_summary_json)
+        .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+}
+
+fn exec_net_verify(
+    a: NetVerifyArgs,
+    main_dir: &Path,
+    _out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    let pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| s.policy);
+    let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), pol.as_deref());
+    serialize_tool_result(verify_ports_contract(&sdir)?)
+}
+
+fn exec_tasks_status(
+    _a: EmptyArgs,
+    main_dir: &Path,
+    _out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    let pol = cached_policy_or_default(main_dir);
+    serialize_tool_result(run_tasks_status(main_dir, &pol, true)?)
+}
+
+fn exec_verify_prod(
+    a: VerifyProdArgs,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    serialize_tool_result(run_verify_prod(&VerifyProdOpts {
+        main_dir: main_dir.to_path_buf(),
+        out_dir_override: Some(out_dir.to_path_buf()),
+        expect_daemons: a.expect_daemons.unwrap_or(false),
+        expect_network_proxy: a.expect_network_proxy.unwrap_or(false),
+        allow_legacy_shims: false,
+    })?)
 }
 
 fn dispatch_tool_call(
@@ -1378,6 +1867,7 @@ fn dispatch_tool_call(
         "maint_reports" => handle_maint_reports(args, main_dir, out_dir),
         "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
+        "maint_net_config" => handle_maint_net_config(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_inspect" => {
             let target = args
                 .get("target")
@@ -1405,95 +1895,22 @@ fn dispatch_tool_call(
             };
             dispatch_tool_call(mapped, args, main_dir, out_dir, ctx)
         }
-        "maint_path_collisions" => {
-            let max_g = args.get("maxGroups").and_then(Value::as_u64).unwrap_or(20) as usize;
-            let rep = maint_win32::sys_info::scan_path_executable_collisions(max_g);
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
-        "maint_eventlog" => {
-            let hours = args.get("hours").and_then(Value::as_u64).unwrap_or(168) as u32;
-            let rep = maint_win32::sys_info::query_recent_system_events(hours, 20);
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
-        "maint_dedup" => {
-            let raw_path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing path".to_owned()))?;
-            let min_kb = args.get("minKb").and_then(Value::as_u64).unwrap_or(64);
-            let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
-            let rep = maint_analytics::dedup::run_dedup(
-                &pol,
-                &maint_analytics::dedup::DedupOpts {
-                    root: Path::new(raw_path).to_path_buf(),
-                    min_kb,
-                    refs_clone: false,
-                    dry_run: true,
-                    ignore_hw_guard: false,
-                    cache_dir: Some(out_dir.join("state")),
-                },
-            )?;
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
+        "maint_path_collisions" => invoke_typed(args, exec_path_collisions),
+        "maint_eventlog" => invoke_typed(args, exec_eventlog),
+        "maint_dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
         #[cfg(feature = "dev-ops")]
         "maint_changelog_preview" => {
             let root = crate::ops_deploy::resolve_changelog_repo_root()?;
             let since = args.get("since").and_then(Value::as_str);
             let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
-            let rep = crate::ops_changelog::run_changelog_preview(&root, since, to)?;
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+            serialize_tool_result(crate::ops_changelog::run_changelog_preview(
+                &root, since, to,
+            )?)
         }
-        "maint_context" => {
-            let force_refresh = args
-                .get("forceRefresh")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let pol = Policy::load_from_main_dir(main_dir)?;
-            let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-            let built = invoke_context_audit(&home, out_dir, main_dir, &pol, force_refresh, "mcp")?;
-            serde_json::from_str::<Value>(&built.agent_summary_json)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
-        "maint_net_verify" => {
-            let pol = Policy::load_from_main_dir(main_dir).ok();
-            let cli_dir = args
-                .get("setupDir")
-                .and_then(Value::as_str)
-                .map(PathBuf::from);
-            let sdir = resolve_setup_dir(cli_dir, pol.as_ref());
-            let rep = verify_ports_contract(&sdir)?;
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
-        "maint_tasks_status" => {
-            let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
-            let rep = run_tasks_status(main_dir, &pol, true)?;
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
-        "maint_verify_prod" => {
-            let expect_daemons = args
-                .get("expectDaemons")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let expect_network_proxy = args
-                .get("expectNetworkProxy")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let rep = run_verify_prod(&VerifyProdOpts {
-                main_dir: main_dir.to_path_buf(),
-                out_dir_override: Some(out_dir.to_path_buf()),
-                expect_daemons,
-                expect_network_proxy,
-                allow_legacy_shims: false,
-            })?;
-            serde_json::to_value(rep)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
+        "maint_context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
+        "maint_net_verify" => invoke_typed_ctx(args, main_dir, out_dir, exec_net_verify),
+        "maint_tasks_status" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
+        "maint_verify_prod" => invoke_typed_ctx(args, main_dir, out_dir, exec_verify_prod),
         "maint_releases" => {
             let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
             match act {
@@ -1686,7 +2103,7 @@ mod tests {
         );
         assert!(notif.is_none());
 
-        // Standard profile dynamically exposes minimal 8-tool surface (vs old 14+).
+        // Standard profile dynamically exposes 9-tool surface (including maint_net_config).
         let list_std = handle_jsonrpc_value(
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             &home,
@@ -1696,11 +2113,57 @@ mod tests {
             .as_ref()
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array);
-        assert_eq!(tools_std.map_or(0, Vec::len), 8);
+        assert_eq!(tools_std.map_or(0, Vec::len), 9);
         assert!(tools_std.is_some_and(|arr| {
             arr.iter()
                 .all(|t| t.pointer("/annotations/readOnlyHint").is_some())
         }));
+
+        // MCP maint_net_config supports preset listing and custom/normalized local_ports persistence.
+        let net_presets = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": "maint_net_config", "arguments": { "action": "list_presets" } }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            net_presets
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/presets"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            3
+        );
+        let net_apply = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_net_config",
+                    "arguments": {
+                        "action": "apply_preset",
+                        "preset": "local_ports",
+                        "dryRun": false,
+                        "approve": true
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            net_apply
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(home.join("config").join("ports.json").is_file());
 
         // Core profile reduces surface further to 6 tools.
         let list_core = handle_jsonrpc_value_with_profile(

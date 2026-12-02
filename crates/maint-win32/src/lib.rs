@@ -18,9 +18,10 @@ pub mod wmi_storage;
 pub mod wof;
 
 pub use doh::{
-    apply_proxy_hardening, doh_guard_decision, ensure_doh_tick, restore_dns_baseline,
-    set_doh_resolver, verify_ports_contract, DohApplyOpts, DohGuardReport, DohRestoreOpts,
-    PortsVerifyReport,
+    apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
+    ensure_doh_tick, ensure_doh_tick_with, restore_dns_baseline, restore_dns_baseline_with,
+    set_doh_resolver, set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohGuardReport,
+    DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
 pub use filesystem_ntfs::{
     get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, get_physical_file_size,
@@ -45,9 +46,9 @@ pub use network_win::{
     query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
     query_udp_v4_table, set_interface_dns_servers, set_service_demand_start,
     set_winhttp_session_pool_max_entries, start_service_by_name, tcp_connect_probe,
-    test_doh_template_endpoint, test_socks5_upstream, winhttp_request, winhttp_session_pool_stats,
-    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, TcpRow, TcpStatsSummary,
-    UdpEndpointRow, WinServiceState,
+    test_doh_template_endpoint, test_doh_template_endpoint_for, test_socks5_upstream,
+    winhttp_request, winhttp_session_pool_stats, DefaultRouteRow, HttpResponse, IpInterfaceWatcher,
+    NetworkAdapterInfo, TcpRow, TcpStatsSummary, UdpEndpointRow, WinServiceState,
 };
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{

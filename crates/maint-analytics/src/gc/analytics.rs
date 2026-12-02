@@ -26,11 +26,16 @@ pub fn get_maint_gc_analytics(
         sync_maint_gc_history(out_dir, main_dir, false)?;
     }
 
-    let pol_opt = Policy::load_from_main_dir(main_dir).ok();
+    let pol_opt = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| s.policy);
     let sys_drv = pol_opt
-        .as_ref()
+        .as_deref()
         .map_or_else(|| "C:".to_owned(), Policy::resolved_system_drive);
-    let dev_drv_opt = pol_opt.as_ref().and_then(Policy::resolved_dev_drive_prefix);
+    let dev_drv_opt = pol_opt
+        .as_deref()
+        .and_then(Policy::resolved_dev_drive_prefix);
     let rep_dir = out_dir.join("reports");
     let rows = read_maint_gc_ledger(out_dir);
     let now_utc = Utc::now();

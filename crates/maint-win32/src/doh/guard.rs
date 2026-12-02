@@ -1,25 +1,26 @@
 use super::common::{
-    append_dns_log, compact_proxypair_logs, delete_doh_well_known_server, doh_guard_decision,
-    enforce_browser_policies, ensure_wsl_portproxy, find_primary_adapter, read_doh_health,
-    read_doh_registered_servers, same_str_set, save_doh_health, test_dns_resolve_udp_or_os,
-    DohGuardReport,
+    append_dns_log, compact_network_logs, delete_doh_well_known_server, doh_guard_decision,
+    enforce_browser_policies_with, ensure_wsl_portproxy_with, find_primary_adapter,
+    read_doh_health, read_doh_registered_servers, same_str_set, save_doh_health,
+    test_dns_resolve_udp_or_os, DohGuardReport,
 };
-use super::resolver::{set_doh_resolver, DohApplyOpts};
+use super::resolver::{set_doh_resolver_with, DohApplyOpts};
 use crate::memory_pdh::snapshot_process_names;
 use crate::network_win::{
     adapter_dns_by_family, flush_dns_resolver_cache, set_interface_dns_servers,
 };
 use crate::os_env::is_current_process_admin;
 use chrono::{Datelike, Duration, NaiveDateTime, Utc};
-use maint_core::config::{DnsDohConfig, PortsConfig};
+use maint_core::config::NetworkProfileCfg;
 use maint_core::error::Result;
 use std::fs;
 use std::path::Path;
 
-/// Periodic / event-driven guard matching `ensure-doh.ps1` cleanly in pure Rust + Win32.
-pub fn ensure_doh_tick(
+/// Periodic / event-driven guard driven by [`NetworkProfileCfg`].
+pub fn ensure_doh_tick_with(
     setup_dir: &Path,
     archive_dir: &Path,
+    net_cfg: &NetworkProfileCfg,
     quiet: bool,
     enforce_policies: bool,
 ) -> Result<DohGuardReport> {
@@ -29,51 +30,67 @@ pub fn ensure_doh_tick(
     let log_file = archive_dir.join("dns-guard.log");
     let root_dir = setup_dir.parent().unwrap_or(setup_dir);
     let mut logs = Vec::new();
+    let doh_pol = &net_cfg.doh_policy;
+    let sup_pol = &net_cfg.supervisor_policy;
 
     if enforce_policies {
         let mut policy_msgs = Vec::new();
-        let n = enforce_browser_policies(&mut |m| policy_msgs.push(m.to_owned()));
+        let n = enforce_browser_policies_with(doh_pol, &mut |m| policy_msgs.push(m.to_owned()));
         for pm in &policy_msgs {
             append_dns_log(&log_file, "DNS", "dns_guard", "browser_guard", pm, "INFO");
             logs.push(pm.clone());
         }
-        compact_proxypair_logs(root_dir, archive_dir);
-        let reload_flag = archive_dir.join("restart-mihomo.flag");
-        if reload_flag.is_file() && fs::remove_file(&reload_flag).is_ok() {
-            for p in snapshot_process_names() {
-                if p.name_lower == "verge-mihomo.exe" {
-                    let _ = crate::memory_pdh::terminate_process_pid(p.pid);
+        compact_network_logs(root_dir, archive_dir, sup_pol);
+        let reload_name = doh_pol.restart_flag_file.trim();
+        if !reload_name.is_empty() {
+            let reload_flag = archive_dir.join(reload_name);
+            if reload_flag.is_file() && fs::remove_file(&reload_flag).is_ok() {
+                for p in snapshot_process_names() {
+                    let is_up = net_cfg.upstream_process_names.iter().any(|u| {
+                        let clean = u.trim().to_ascii_lowercase();
+                        !clean.is_empty() && p.name_lower.contains(&clean)
+                    });
+                    if is_up {
+                        let _ = crate::memory_pdh::terminate_process_pid(p.pid);
+                    }
                 }
+                append_dns_log(
+                    &log_file,
+                    "DNS",
+                    "dns_guard",
+                    "core_restart",
+                    "upstream restarted by elevated guard",
+                    "INFO",
+                );
             }
-            append_dns_log(
-                &log_file,
-                "DNS",
-                "dns_guard",
-                "core_restart",
-                "verge-mihomo restarted by elevated guard",
-                "INFO",
-            );
         }
         let _ = n;
     }
 
-    let pp_aligned = if let Some((wsl_p, up_p)) = PortsConfig::load(&setup_dir.join("ports.json"))
-        .ok()
-        .and_then(|pc| {
-            let w = pc
-                .bridges
-                .wsl_port_proxy
-                .as_ref()
-                .map(|b| b.port)
-                .filter(|&p| p > 0)?;
-            let u = pc
-                .roles
-                .get("upstream")
-                .map(|r| r.port)
-                .filter(|&p| p > 0)?;
-            Some((w, u))
-        }) {
-        let (aligned, pp_changed) = ensure_wsl_portproxy(wsl_p, up_p);
+    let up_role = if net_cfg.upstream_role.trim().is_empty() {
+        "upstream"
+    } else {
+        net_cfg.upstream_role.trim()
+    };
+    let pp_aligned = if let Some((wsl_p, up_p)) =
+        maint_core::cached_ports_config(&setup_dir.join("ports.json"))
+            .ok()
+            .and_then(|pc| {
+                let wpp = pc.bridges.wsl_port_proxy.as_ref()?;
+                let w = Some(wpp.port).filter(|&p| p > 0)?;
+                let target_role = if wpp.target_port_role.trim().is_empty() {
+                    up_role
+                } else {
+                    wpp.target_port_role.trim()
+                };
+                let u = pc
+                    .roles
+                    .get(target_role)
+                    .map(|r| r.port)
+                    .filter(|&p| p > 0)?;
+                Some((w, u))
+            }) {
+        let (aligned, pp_changed) = ensure_wsl_portproxy_with(wsl_p, up_p, sup_pol);
         if pp_changed {
             let msg = format!("portproxy 0.0.0.0:{wsl_p} -> 127.0.0.1:{up_p} aligned");
             append_dns_log(&log_file, "DNS", "dns_guard", "portproxy", &msg, "INFO");
@@ -85,9 +102,11 @@ pub fn ensure_doh_tick(
     };
 
     if flag_file.is_file() {
-        for stale in ["120.53.53.53", "223.5.5.5", "223.6.6.6", "1.12.12.12"] {
-            if read_doh_registered_servers().contains(stale) && is_current_process_admin() {
-                delete_doh_well_known_server(stale);
+        let reg_srvs = read_doh_registered_servers();
+        for stale in &doh_pol.stale_servers_to_purge {
+            let clean = stale.trim();
+            if !clean.is_empty() && reg_srvs.contains(clean) && is_current_process_admin() {
+                delete_doh_well_known_server(clean);
             }
         }
         return Ok(DohGuardReport {
@@ -103,7 +122,7 @@ pub fn ensure_doh_tick(
         });
     }
 
-    let Ok(cfg) = DnsDohConfig::load(&config_file) else {
+    let Ok(cfg) = maint_core::cached_doh_config(&config_file) else {
         return Ok(DohGuardReport {
             action: "no_config".to_owned(),
             decision: "skip".to_owned(),
@@ -170,10 +189,17 @@ pub fn ensure_doh_tick(
     };
     let on_doh = cur4.first().is_some_and(|c| all_doh_srvs.contains(c));
 
-    let mut healthy = test_dns_resolve_udp_or_os(&cur4, "example.com");
+    let probe_domains = doh_pol.resolved_probe_domains();
+    let probe_domain = probe_domains[0];
+    let retry_sec = doh_pol.resolved_retry_delay_sec();
+    let mut healthy = probe_domains
+        .iter()
+        .any(|dom| test_dns_resolve_udp_or_os(&cur4, dom));
     if !healthy {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        healthy = test_dns_resolve_udp_or_os(&cur4, "example.com");
+        std::thread::sleep(std::time::Duration::from_secs(retry_sec));
+        healthy = probe_domains
+            .iter()
+            .any(|dom| test_dns_resolve_udp_or_os(&cur4, dom));
     }
 
     let mut h = read_doh_health(&health_file);
@@ -263,8 +289,9 @@ pub fn ensure_doh_tick(
             let _ = flush_dns_resolver_cache();
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let recovered = test_dns_resolve_udp_or_os(&[], "example.com");
-        h.cooldown_until = (now_utc + Duration::minutes(30))
+        let recovered = test_dns_resolve_udp_or_os(&[], probe_domain);
+        let cd_mins = doh_pol.resolved_failopen_cooldown_minutes();
+        h.cooldown_until = (now_utc + Duration::minutes(cd_mins))
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         h.failures = 0;
@@ -331,7 +358,7 @@ pub fn ensure_doh_tick(
         ),
         "INFO",
     );
-    let ec = set_doh_resolver(
+    let ec = set_doh_resolver_with(
         setup_dir,
         archive_dir,
         DohApplyOpts {
@@ -341,9 +368,11 @@ pub fn ensure_doh_tick(
             ipv6_server: cfg.ipv6.clone(),
             ipv6_secondary: cfg.ipv6_secondary.clone(),
             ipv6_template: cfg.ipv6_template.clone(),
+            probe_timeout_sec: doh_pol.resolved_probe_timeout_sec(),
             quiet,
             ..Default::default()
         },
+        net_cfg,
     )?;
     append_dns_log(
         &log_file,
@@ -365,4 +394,20 @@ pub fn ensure_doh_tick(
         set_index: set_idx,
         logs,
     })
+}
+
+/// Neutral compatibility wrapper calling [`ensure_doh_tick_with`] under default policy.
+pub fn ensure_doh_tick(
+    setup_dir: &Path,
+    archive_dir: &Path,
+    quiet: bool,
+    enforce_policies: bool,
+) -> Result<DohGuardReport> {
+    ensure_doh_tick_with(
+        setup_dir,
+        archive_dir,
+        &NetworkProfileCfg::default(),
+        quiet,
+        enforce_policies,
+    )
 }

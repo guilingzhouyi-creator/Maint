@@ -1,5 +1,5 @@
 use crate::agent_ops::{cmd_capabilities, cmd_daemon_reload, cmd_daemon_status, cmd_schema};
-use crate::cli_args::{Cli, Cmd, DaemonCmd, ReportCmd};
+use crate::cli_args::{Cli, CliNetworkInitMode, Cmd, DaemonCmd, ReportCmd};
 use crate::dispatch_admin::{dispatch_admin_cmd, AdminDispatchCtx};
 use crate::mcp_server::{run_mcp_serve, McpExposureProfile};
 use crate::plan_engine::{cmd_apply_plan, cmd_plan, cmd_rollback_plan, PlanCmdOpts};
@@ -18,7 +18,7 @@ use maint_analytics::logs::{
 };
 use maint_analytics::memcache::{build_maint_mem_cache_report, format_mem_cache_agent_summary};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use maint_core::capabilities::init_maint_home;
+use maint_core::capabilities::{init_maint_home_with_network, NetworkInitMode};
 use maint_core::config::Policy;
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::now_iso_utc;
@@ -40,13 +40,33 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
     let g_quiet = cli.quiet;
 
     match cli.cmd {
-        Cmd::Init { discover: _, force } => {
+        Cmd::Init {
+            discover: _,
+            force,
+            network_mode,
+            network_preset,
+        } => {
             fs::create_dir_all(out_dir.join("logs"))?;
             fs::create_dir_all(out_dir.join("reports"))?;
             fs::create_dir_all(out_dir.join("analytics"))?;
             let mut registry = probe_capabilities(Some(main_dir), Some(&out_dir));
             registry.home_source = home_res.source.to_owned();
-            let init_rep = init_maint_home(main_dir, &registry, force)?;
+            let resolved_net_mode = match network_mode {
+                CliNetworkInitMode::Managed => NetworkInitMode::Managed,
+                CliNetworkInitMode::Skip => NetworkInitMode::Skip,
+                CliNetworkInitMode::Preset => NetworkInitMode::Preset(
+                    network_preset.unwrap_or_else(|| "local_ports".to_owned()),
+                ),
+                CliNetworkInitMode::Ask => {
+                    if let Some(p) = network_preset {
+                        NetworkInitMode::Preset(p)
+                    } else {
+                        NetworkInitMode::Ask
+                    }
+                }
+            };
+            let init_rep =
+                init_maint_home_with_network(main_dir, &registry, force, resolved_net_mode)?;
             let payload = json!({
                 "ok": true,
                 "maintHome": main_dir.display().to_string(),

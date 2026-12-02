@@ -125,6 +125,7 @@ pub(crate) struct ProxyStateCtx<'a> {
     pub enable: bool,
     pub upstream_port: u16,
     pub wsl_proxy_script: &'a str,
+    pub no_proxy: &'a str,
     pub fallback_iana_tz: Option<&'a str>,
     pub wsl_distro: Option<&'a str>,
     pub archive_dir: &'a Path,
@@ -151,7 +152,7 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
                 ("HTTP_PROXY", proxy_url.as_str()),
                 ("HTTPS_PROXY", proxy_url.as_str()),
                 ("ALL_PROXY", proxy_url.as_str()),
-                ("NO_PROXY", "localhost,127.0.0.1,192.168.*,10.*"),
+                ("NO_PROXY", ctx.no_proxy),
                 ("NODE_OPTIONS", "--use-env-proxy"),
                 ("BASH_ENV", wsl_proxy_script),
             ] {

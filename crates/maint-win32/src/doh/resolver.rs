@@ -1,15 +1,16 @@
 use super::common::{
-    append_dns_log, delete_doh_well_known_server, enforce_browser_policies, ensure_doh_template,
-    find_primary_adapter, test_dns_resolve_udp_or_os, DnsAppliedState, DnsBaseline,
+    append_dns_log, delete_doh_well_known_server, enforce_browser_policies_with,
+    ensure_doh_template, find_primary_adapter, test_dns_resolve_udp_or_os, DnsAppliedState,
+    DnsBaseline,
 };
 use crate::network_win::{
     adapter_dns_by_family, broadcast_setting_change, flush_dns_resolver_cache,
     notify_wininet_proxy_changed, query_active_adapters, reset_winhttp_default_proxy,
-    set_interface_dns_servers, test_doh_template_endpoint,
+    set_interface_dns_servers, test_doh_template_endpoint_for,
 };
 use crate::os_env::is_current_process_admin;
 use chrono::Utc;
-use maint_core::config::DnsDohConfig;
+use maint_core::config::{DnsDohConfig, NetworkProfileCfg};
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
 use std::collections::HashSet;
@@ -35,9 +36,9 @@ pub struct DohApplyOpts {
 impl Default for DohApplyOpts {
     fn default() -> Self {
         Self {
-            server: "1.12.12.12".to_owned(),
-            secondary: "120.53.53.53".to_owned(),
-            template: "https://doh.pub/dns-query".to_owned(),
+            server: String::new(),
+            secondary: String::new(),
+            template: String::new(),
             ipv6_server: String::new(),
             ipv6_secondary: String::new(),
             ipv6_template: String::new(),
@@ -49,11 +50,12 @@ impl Default for DohApplyOpts {
     }
 }
 
-/// Apply DoH resolver with baseline capture, RFC8484 preflight & auto-rollback.
-pub fn set_doh_resolver(
+/// Apply DoH resolver with baseline capture, RFC8484 preflight & auto-rollback under [`NetworkProfileCfg`].
+pub fn set_doh_resolver_with(
     setup_dir: &Path,
     archive_dir: &Path,
     mut opts: DohApplyOpts,
+    net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
     let baseline_file = archive_dir.join("dns-baseline.json");
     let applied_file = archive_dir.join("dns-applied.json");
@@ -158,9 +160,22 @@ pub fn set_doh_resolver(
         return Ok(0);
     }
 
+    if !opts.baseline_only && (opts.server.trim().is_empty() || opts.template.trim().is_empty()) {
+        append_dns_log(
+            &log_file,
+            "DNS",
+            "dns_switch",
+            "done",
+            "exit=2 reason=missing_doh_server_or_template",
+            "ERROR",
+        );
+        return Ok(2);
+    }
+
+    let probe_domains = net_cfg.doh_policy.resolved_probe_domains();
     let probe_timeout_ms =
         (opts.probe_timeout_sec.saturating_mul(1000)).min(i32::MAX as u64) as i32;
-    if !test_doh_template_endpoint(&opts.template, probe_timeout_ms) {
+    if !test_doh_template_endpoint_for(&opts.template, probe_domains[0], probe_timeout_ms) {
         append_dns_log(
             &log_file,
             "DNS",
@@ -173,7 +188,7 @@ pub fn set_doh_resolver(
     }
     if !opts.ipv6_server.is_empty()
         && !opts.ipv6_template.is_empty()
-        && !test_doh_template_endpoint(&opts.ipv6_template, probe_timeout_ms)
+        && !test_doh_template_endpoint_for(&opts.ipv6_template, probe_domains[0], probe_timeout_ms)
     {
         opts.ipv6_server.clear();
     }
@@ -235,10 +250,11 @@ pub fn set_doh_resolver(
     let _ = fs::remove_file(&flag_file);
 
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let ok = test_dns_resolve_udp_or_os(&[opts.server.clone()], "example.com")
-        && test_dns_resolve_udp_or_os(&[opts.server.clone()], "www.baidu.com");
+    let ok = probe_domains
+        .iter()
+        .all(|dom| test_dns_resolve_udp_or_os(&[opts.server.clone()], dom));
     if !ok {
-        let _ = restore_dns_baseline(
+        let _ = restore_dns_baseline_with(
             setup_dir,
             archive_dir,
             DohRestoreOpts {
@@ -246,6 +262,7 @@ pub fn set_doh_resolver(
                 full: false,
                 ..Default::default()
             },
+            net_cfg,
         );
         append_dns_log(
             &log_file,
@@ -261,6 +278,10 @@ pub fn set_doh_resolver(
     Ok(0)
 }
 
+pub fn set_doh_resolver(setup_dir: &Path, archive_dir: &Path, opts: DohApplyOpts) -> Result<i32> {
+    set_doh_resolver_with(setup_dir, archive_dir, opts, &NetworkProfileCfg::default())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DohRestoreOpts {
     pub quiet: bool,
@@ -268,17 +289,28 @@ pub struct DohRestoreOpts {
     pub fallback_iana_tz: Option<String>,
 }
 
-/// Restore OS DNS settings back to `dns-baseline.json` (or DHCP) and opt out via `dns-doh-disabled.flag`.
-pub fn restore_dns_baseline(
+/// Restore OS DNS settings back to `dns-baseline.json` (or DHCP) and opt out cleanly under [`NetworkProfileCfg`].
+pub fn restore_dns_baseline_with(
     _setup_dir: &Path,
     archive_dir: &Path,
     opts: DohRestoreOpts,
+    net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
     let baseline_file = archive_dir.join("dns-baseline.json");
     let applied_file = archive_dir.join("dns-applied.json");
     let config_file = archive_dir.join("dns-doh-config.json");
     let flag_file = archive_dir.join("dns-doh-disabled.flag");
-    let wsl_flag_file = archive_dir.join("wsl-proxy-disabled.flag");
+    let wsl_flag_name = if net_cfg
+        .supervisor_policy
+        .wsl_proxy_disable_flag
+        .trim()
+        .is_empty()
+    {
+        "wsl-proxy-disabled.flag"
+    } else {
+        net_cfg.supervisor_policy.wsl_proxy_disable_flag.trim()
+    };
+    let wsl_flag_file = archive_dir.join(wsl_flag_name);
     let tz_iana_file = archive_dir.join("current-tz.iana");
     let log_file = archive_dir.join("dns-restore.log");
     let _ = fs::create_dir_all(archive_dir);
@@ -362,14 +394,17 @@ pub fn restore_dns_baseline(
         }
     }
     if servers.is_empty() {
-        for s in ["1.12.12.12", "2400:3200::1", "223.5.5.5", "120.53.53.53"] {
-            servers.insert(s.to_owned());
+        for s in &net_cfg.doh_policy.stale_servers_to_purge {
+            let clean = s.trim();
+            if !clean.is_empty() {
+                servers.insert(clean.to_owned());
+            }
         }
     }
     for s in servers {
         delete_doh_well_known_server(&s);
     }
-    let _ = enforce_browser_policies(&mut |_| {});
+    let _ = enforce_browser_policies_with(&net_cfg.doh_policy, &mut |_| {});
 
     if opts.full {
         let _ = reset_winhttp_default_proxy();
@@ -378,8 +413,9 @@ pub fn restore_dns_baseline(
             for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_OPTIONS"] {
                 let _ = env_k.delete_value(v);
             }
-            if env_k.get_value::<String, _>("BASH_ENV").ok().as_deref()
-                == Some("/etc/profile.d/wsl_proxy.sh")
+            let wsl_script = net_cfg.resolved_wsl_proxy_script();
+            if !wsl_script.is_empty()
+                && env_k.get_value::<String, _>("BASH_ENV").ok().as_deref() == Some(wsl_script)
             {
                 let _ = env_k.delete_value("BASH_ENV");
             }
@@ -419,8 +455,11 @@ pub fn restore_dns_baseline(
     broadcast_setting_change("Environment");
 
     std::thread::sleep(std::time::Duration::from_secs(1));
-    let ok = test_dns_resolve_udp_or_os(&[], "example.com")
-        || test_dns_resolve_udp_or_os(&[], "www.baidu.com");
+    let ok = net_cfg
+        .doh_policy
+        .resolved_probe_domains()
+        .iter()
+        .any(|dom| test_dns_resolve_udp_or_os(&[], dom));
     append_dns_log(
         &log_file,
         "DNS",
@@ -431,4 +470,12 @@ pub fn restore_dns_baseline(
     );
     let _ = opts.quiet;
     Ok(if ok { 0 } else { 1 })
+}
+
+pub fn restore_dns_baseline(
+    setup_dir: &Path,
+    archive_dir: &Path,
+    opts: DohRestoreOpts,
+) -> Result<i32> {
+    restore_dns_baseline_with(setup_dir, archive_dir, opts, &NetworkProfileCfg::default())
 }

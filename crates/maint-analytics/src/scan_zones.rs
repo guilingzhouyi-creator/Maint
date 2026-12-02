@@ -320,7 +320,7 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
         };
     }
 
-    if input.force_all || input.emergency || !input.cfg.interleaved_enabled {
+    if input.force_all || !input.cfg.interleaved_enabled {
         return DynamicZoneSelection {
             scan_zone_ids: eligible.into_iter().map(|z| z.id.clone()).collect(),
             cached_zone_ids: Vec::new(),
@@ -334,8 +334,14 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
     } else {
         0.5
     };
-    let max_pick = input.cfg.interleaved_max_zones_per_run.max(1);
     let len = eligible.len();
+    let max_pick = if input.emergency {
+        len
+    } else {
+        input.cfg.interleaved_max_zones_per_run.max(1)
+    };
+    // Prevent rapid back-to-back Quick audits or daemons from re-walking all zones within 120s unless volume changed or USN churned.
+    const EMERGENCY_CACHE_FLOOR_H: f64 = 120.0 / 3600.0;
     let start = *cursor % len;
 
     let mut scan_zone_ids = Vec::new();
@@ -399,14 +405,21 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
             None => (ttl + 1.0, false, false, false),
         };
 
-        let effective_ttl = if usn_quiet && !vol_changed {
+        let effective_ttl = if input.emergency {
+            EMERGENCY_CACHE_FLOOR_H
+        } else if usn_quiet && !vol_changed {
             ttl * 2.0
         } else {
             ttl
         };
         let is_due = entry.is_none() || age_h >= effective_ttl || vol_changed || usn_churned;
         if is_due && scan_zone_ids.len() < max_pick {
-            if input.defer_heavy && zone.heavy && entry.is_some() && age_h < ttl * 2.0 {
+            if !input.emergency
+                && input.defer_heavy
+                && zone.heavy
+                && entry.is_some()
+                && age_h < ttl * 2.0
+            {
                 deferred_zone_ids.push(zone.id.clone());
                 cached_zone_ids.push(zone.id.clone());
             } else {
@@ -589,6 +602,29 @@ mod tests {
             },
         );
         assert_eq!(emerg.scan_zones.len(), 4);
+
+        // Emergency with sub-120s fresh cache and unchanged volumes reuses cache instead of thrashing.
+        for ent in cache.values_mut() {
+            ent.scanned_utc = (now - Duration::seconds(20)).to_rfc3339();
+            ent.r_free_gb = Some(18.0);
+        }
+        let emerg_fresh = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(18.0),
+                force_all: false,
+                emergency: true,
+                defer_heavy: true,
+                has_dev_drive: true,
+                c_usn_head: None,
+            },
+        );
+        assert!(emerg_fresh.scan_zones.is_empty());
+        assert_eq!(emerg_fresh.cached_zones.len(), 4);
     }
 
     #[test]

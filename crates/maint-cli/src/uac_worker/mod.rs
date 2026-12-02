@@ -20,7 +20,7 @@ use maint_core::discovery::resolve_maint_home;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
-use maint_win32::doh::apply_proxy_hardening;
+use maint_win32::doh::apply_proxy_hardening_with;
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
@@ -179,7 +179,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     }
 
     if plan.proxy_hardening {
-        match apply_proxy_hardening() {
+        match apply_proxy_hardening_with(&policy.network_profile) {
             Ok(msgs) => executed.push(format!("ProxyHardening:{}", msgs.join(","))),
             Err(e) => errors.push(format!("ProxyHardening failed: {e}")),
         }

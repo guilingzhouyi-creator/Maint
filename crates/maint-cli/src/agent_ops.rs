@@ -24,9 +24,12 @@ pub(crate) fn build_capabilities_payload_for_home(
     let main_dir = &home_res.main_dir;
     let mut cap = probe_capabilities(Some(main_dir), Some(out_dir));
     cap.home_source = home_res.source.to_owned();
-    let policy_opt = Policy::load_from_main_dir(main_dir).ok();
+    let policy_opt = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| s.policy);
     let adapter_count = policy_opt
-        .as_ref()
+        .as_deref()
         .map(|p| {
             if p.agent_adapters.is_empty() {
                 default_agent_adapters().len()
@@ -36,11 +39,11 @@ pub(crate) fn build_capabilities_payload_for_home(
         })
         .unwrap_or_else(|| default_agent_adapters().len());
     let effective_zones = policy_opt
-        .as_ref()
+        .as_deref()
         .map(effective_recognition_zones)
         .unwrap_or_else(|| maint_core::rules::builtin_recognition_zones(&Default::default()));
     let effective_rules = policy_opt
-        .as_ref()
+        .as_deref()
         .map(effective_registered_rules)
         .unwrap_or_else(maint_analytics::clean_catalog::builtin_registered_rules);
     let exe_str = std::env::current_exe()

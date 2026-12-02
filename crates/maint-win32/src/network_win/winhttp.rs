@@ -1,5 +1,8 @@
 use super::probe_tables::{base64url_no_pad, build_dns_a_query};
+use maint_core::config::HttpClientPolicyCfg;
 use maint_core::error::{MaintError, Result};
+use maint_core::pool::{global_io_buffer_pool, PoolStats};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -37,11 +40,15 @@ impl Drop for WinHttpHandle {
     }
 }
 
+type SessionPoolKey = (Option<String>, String, String);
+
 struct PooledSessionMap {
-    map: std::collections::HashMap<Option<String>, std::sync::Arc<WinHttpHandle>>,
+    map: HashMap<SessionPoolKey, std::sync::Arc<WinHttpHandle>>,
+    order: VecDeque<SessionPoolKey>,
     max_entries: usize,
     hits: u64,
     misses: u64,
+    evictions: u64,
 }
 
 static WINHTTP_SESSION_POOL: std::sync::OnceLock<std::sync::Mutex<PooledSessionMap>> =
@@ -50,10 +57,12 @@ static WINHTTP_SESSION_POOL: std::sync::OnceLock<std::sync::Mutex<PooledSessionM
 fn session_pool() -> &'static std::sync::Mutex<PooledSessionMap> {
     WINHTTP_SESSION_POOL.get_or_init(|| {
         std::sync::Mutex::new(PooledSessionMap {
-            map: std::collections::HashMap::new(),
+            map: HashMap::new(),
+            order: VecDeque::new(),
             max_entries: 8,
             hits: 0,
             misses: 0,
+            evictions: 0,
         })
     })
 }
@@ -62,6 +71,7 @@ fn session_pool() -> &'static std::sync::Mutex<PooledSessionMap> {
 pub fn invalidate_winhttp_sessions() {
     if let Ok(mut g) = session_pool().lock() {
         g.map.clear();
+        g.order.clear();
     }
 }
 
@@ -70,10 +80,16 @@ pub fn set_winhttp_session_pool_max_entries(max_entries: usize) {
     if let Ok(mut g) = session_pool().lock() {
         g.max_entries = max_entries.max(1);
         while g.map.len() > g.max_entries {
-            let Some(k) = g.map.keys().next().cloned() else {
+            if let Some(evict) = g.order.pop_front() {
+                if g.map.remove(&evict).is_some() {
+                    g.evictions = g.evictions.saturating_add(1);
+                }
+            } else if let Some(k) = g.map.keys().next().cloned() {
+                g.map.remove(&k);
+                g.evictions = g.evictions.saturating_add(1);
+            } else {
                 break;
-            };
-            g.map.remove(&k);
+            }
         }
     }
 }
@@ -86,24 +102,64 @@ pub fn winhttp_session_pool_stats() -> (u64, u64, usize) {
         .map_or((0, 0, 0), |g| (g.hits, g.misses, g.map.len()))
 }
 
+/// Inspect full [`PoolStats`] telemetry for the shared WinHTTP session pool.
+#[must_use]
+pub fn winhttp_session_pool_stats_full() -> PoolStats {
+    session_pool().lock().map_or_else(
+        |_| PoolStats {
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            entries: 0,
+        },
+        |g| PoolStats {
+            hits: g.hits,
+            misses: g.misses,
+            evictions: g.evictions,
+            entries: g.map.len(),
+        },
+    )
+}
+
 fn acquire_pooled_winhttp_session(
     url: &str,
     proxy_host_port: Option<&str>,
+    user_agent: &str,
+    proxy_bypass: &str,
 ) -> Result<std::sync::Arc<WinHttpHandle>> {
-    let key = proxy_host_port.map(str::to_owned);
+    let ua = if user_agent.trim().is_empty() {
+        "PC-Maintenance-Rust/1.0"
+    } else {
+        user_agent.trim()
+    };
+    let bypass = if proxy_bypass.trim().is_empty() {
+        "<local>"
+    } else {
+        proxy_bypass.trim()
+    };
+    let key: SessionPoolKey = (
+        proxy_host_port.map(str::to_owned),
+        ua.to_owned(),
+        bypass.to_owned(),
+    );
     if let Ok(mut g) = session_pool().lock() {
         if let Some(hit) = g.map.get(&key).map(std::sync::Arc::clone) {
             g.hits = g.hits.saturating_add(1);
+            if let Some(pos) = g.order.iter().position(|k| k == &key) {
+                if let Some(k) = g.order.remove(pos) {
+                    g.order.push_back(k);
+                }
+            }
             return Ok(hit);
         }
     }
 
-    let agent = to_wide_null("PC-Maintenance-Rust/1.0");
+    let agent = to_wide_null(ua);
     let (access_type, proxy_w, bypass_w) = match proxy_host_port {
         Some(px) => (
             WINHTTP_ACCESS_TYPE_NAMED_PROXY,
             to_wide_null(px),
-            to_wide_null("<local>"),
+            to_wide_null(bypass),
         ),
         None => (WINHTTP_ACCESS_TYPE_NO_PROXY, Vec::new(), Vec::new()),
     };
@@ -135,10 +191,16 @@ fn acquire_pooled_winhttp_session(
     if let Ok(mut g) = session_pool().lock() {
         g.misses = g.misses.saturating_add(1);
         if g.map.len() >= g.max_entries {
-            if let Some(evict) = g.map.keys().next().cloned() {
+            if let Some(evict) = g.order.pop_front() {
+                if g.map.remove(&evict).is_some() {
+                    g.evictions = g.evictions.saturating_add(1);
+                }
+            } else if let Some(evict) = g.map.keys().next().cloned() {
                 g.map.remove(&evict);
+                g.evictions = g.evictions.saturating_add(1);
             }
         }
+        g.order.push_back(key.clone());
         g.map.insert(key, std::sync::Arc::clone(&session));
     }
     Ok(session)
@@ -186,8 +248,35 @@ pub fn winhttp_request(
     extra_headers: Option<&str>,
     timeout_ms: i32,
 ) -> Result<HttpResponse> {
+    winhttp_request_with_policy(
+        method,
+        url,
+        proxy_host_port,
+        extra_headers,
+        timeout_ms,
+        &HttpClientPolicyCfg::default(),
+    )
+}
+
+/// Config-driven Windows native HTTP(S) client using [`HttpClientPolicyCfg`] agent/bypass/size limits.
+pub fn winhttp_request_with_policy(
+    method: &str,
+    url: &str,
+    proxy_host_port: Option<&str>,
+    extra_headers: Option<&str>,
+    timeout_ms: i32,
+    policy: &HttpClientPolicyCfg,
+) -> Result<HttpResponse> {
+    if policy.session_pool_max > 0 {
+        set_winhttp_session_pool_max_entries(policy.session_pool_max);
+    }
     let (https, host, port, path) = split_http_url(url)?;
-    let session = acquire_pooled_winhttp_session(url, proxy_host_port)?;
+    let session = acquire_pooled_winhttp_session(
+        url,
+        proxy_host_port,
+        &policy.user_agent,
+        &policy.proxy_bypass,
+    )?;
 
     let host_w = to_wide_null(&host);
     // SAFETY: `session.0` valid; `host_w` NUL-terminated.
@@ -275,37 +364,43 @@ pub fn winhttp_request(
     }
 
     let mut body = Vec::new();
-    const MAX_BODY: usize = 2 * 1024 * 1024;
+    let max_body = if policy.max_response_bytes > 0 {
+        policy.max_response_bytes.clamp(4096, 16 * 1024 * 1024)
+    } else {
+        2 * 1024 * 1024
+    };
+    let mut scratch = global_io_buffer_pool().acquire();
+    let scratch_cap = scratch.len().max(1);
     loop {
         let mut avail = 0u32;
         // SAFETY: queries chunk byte size ready to read.
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
             break;
         }
-        let to_read = (avail as usize).min(65_536);
-        if body.len() + to_read > MAX_BODY {
+        let to_read = (avail as usize)
+            .min(scratch_cap)
+            .min(max_body.saturating_sub(body.len()));
+        if to_read == 0 {
             break;
         }
-        let prev_len = body.len();
-        body.resize(prev_len + to_read, 0);
         let mut downloaded = 0u32;
-        // SAFETY: slice tail matches allocated space `to_read`.
+        // SAFETY: `scratch` holds at least `to_read` writable bytes.
         if unsafe {
             WinHttpReadData(
                 req.0,
-                body[prev_len..].as_mut_ptr().cast(),
+                scratch.as_mut_ptr().cast(),
                 to_read as u32,
                 &mut downloaded,
             )
         } == 0
         {
-            body.truncate(prev_len);
             break;
         }
-        body.truncate(prev_len + downloaded as usize);
-        if downloaded == 0 {
+        let n = (downloaded as usize).min(to_read);
+        if n == 0 {
             break;
         }
+        body.extend_from_slice(&scratch[..n]);
     }
 
     Ok(HttpResponse {
@@ -314,10 +409,15 @@ pub fn winhttp_request(
     })
 }
 
-/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`).
+/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) for a specific domain.
 #[must_use]
-pub fn test_doh_template_endpoint(template: &str, timeout_ms: i32) -> bool {
-    let q = build_dns_a_query("example.com");
+pub fn test_doh_template_endpoint_for(template: &str, domain: &str, timeout_ms: i32) -> bool {
+    let q_dom = if domain.trim().is_empty() {
+        "example.com"
+    } else {
+        domain.trim()
+    };
+    let q = build_dns_a_query(q_dom);
     let b64 = base64url_no_pad(&q);
     let url = format!("{}/?dns={b64}", template.trim_end_matches('/')).replace("/?dns=", "?dns=");
     let Ok(resp) = winhttp_request(
@@ -334,6 +434,12 @@ pub fn test_doh_template_endpoint(template: &str, timeout_ms: i32) -> bool {
     }
     let ancount = u16::from_be_bytes([resp.body[6], resp.body[7]]);
     ancount > 0
+}
+
+/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) with `example.com`.
+#[must_use]
+pub fn test_doh_template_endpoint(template: &str, timeout_ms: i32) -> bool {
+    test_doh_template_endpoint_for(template, "example.com", timeout_ms)
 }
 
 /// Notify WinINET (`INTERNET_OPTION_SETTINGS_CHANGED=39`, `INTERNET_OPTION_REFRESH=37`).

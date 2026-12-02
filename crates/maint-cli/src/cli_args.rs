@@ -5,6 +5,14 @@ use maint_analytics::audit::AuditScope;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliNetworkInitMode {
+    Ask,
+    Managed,
+    Skip,
+    Preset,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliMcpProfile {
     Core,
     Standard,
@@ -66,6 +74,10 @@ pub(crate) enum Cmd {
         discover: bool,
         #[arg(long)]
         force: bool,
+        #[arg(long, value_enum, ignore_case = true, default_value_t = CliNetworkInitMode::Ask)]
+        network_mode: CliNetworkInitMode,
+        #[arg(long)]
+        network_preset: Option<String>,
     },
     /// Emit live discovered host capabilities and declarative governance catalogs
     Capabilities,

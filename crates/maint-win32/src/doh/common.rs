@@ -5,7 +5,9 @@ use crate::network_win::{
 use crate::os_env::is_current_process_admin;
 use crate::reg_helpers::{reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff};
 use chrono::Utc;
-use maint_core::config::DnsHealthState;
+use maint_core::config::{
+    DnsHealthState, DohGuardPolicyCfg, NetworkProfileCfg, SupervisorPolicyCfg,
+};
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::rotate_log_file;
 use maint_core::sync::write_atomic_utf8;
@@ -120,15 +122,65 @@ pub(super) fn append_dns_log(
     }
 }
 
-/// Enforce Edge + Chrome HKLM anti-leak policies without registry write churn when aligned.
-pub fn enforce_browser_policies(log_cb: &mut impl FnMut(&str)) -> usize {
-    let want_doh_tpl = "https://223.5.5.5/dns-query{?dns} https://1.12.12.12/dns-query{?dns} https://dns.alidns.com/dns-query{?dns} https://doh.pub/dns-query{?dns}";
+#[derive(Debug, Clone, Copy)]
+pub enum RegPolicyVal<'a> {
+    Sz(&'a str),
+    Dword(u32),
+    SzIfEmpty(&'a str),
+}
+
+/// Apply a declarative table of registry policy entries only when values differ.
+pub fn apply_reg_policy_batch(
+    key: &RegKey,
+    leaf: &str,
+    entries: &[(&str, RegPolicyVal<'_>, bool)],
+    log_cb: &mut impl FnMut(&str),
+) -> usize {
+    let mut updates = 0usize;
+    for &(name, val, emit_log) in entries {
+        let changed = match val {
+            RegPolicyVal::Sz(s) => reg_set_str_if_diff(key, name, s),
+            RegPolicyVal::Dword(d) => reg_set_u32_if_diff(key, name, d),
+            RegPolicyVal::SzIfEmpty(s) => {
+                key.get_value::<String, _>(name)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                    && reg_set_str_if_diff(key, name, s)
+            }
+        };
+        if changed {
+            updates += 1;
+            if emit_log {
+                let disp = match val {
+                    RegPolicyVal::Sz(s) | RegPolicyVal::SzIfEmpty(s) => s.to_owned(),
+                    RegPolicyVal::Dword(d) => d.to_string(),
+                };
+                log_cb(&format!("policy=\"{leaf}\" name={name} val={disp}"));
+            }
+        }
+    }
+    updates
+}
+
+/// Enforce browser anti-leak policies strictly from `DohGuardPolicyCfg` without unsolicited writes when empty.
+pub fn enforce_browser_policies_with(
+    cfg: &DohGuardPolicyCfg,
+    log_cb: &mut impl FnMut(&str),
+) -> usize {
+    if cfg.browser_registry_keys.is_empty() {
+        return 0;
+    }
+    let want_doh_tpl = cfg
+        .browser_doh_templates
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut updates = 0usize;
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    for sub in [
-        r"SOFTWARE\Policies\Google\Chrome",
-        r"SOFTWARE\Policies\Microsoft\Edge",
-    ] {
+    for sub in &cfg.browser_registry_keys {
         let Ok((key, _)) = hklm.create_subkey_with_flags(sub, KEY_READ | KEY_WRITE) else {
             continue;
         };
@@ -136,100 +188,107 @@ pub fn enforce_browser_policies(log_cb: &mut impl FnMut(&str)) -> usize {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Browser");
-        if reg_set_str_if_diff(&key, "DnsOverHttpsMode", "secure") {
-            updates += 1;
-            log_cb(&format!(
-                "policy=\"{leaf}\" name=DnsOverHttpsMode val=secure"
+        let mut entries: Vec<(&str, RegPolicyVal<'_>, bool)> = Vec::with_capacity(12);
+        if !want_doh_tpl.is_empty() {
+            entries.push(("DnsOverHttpsMode", RegPolicyVal::Sz("secure"), true));
+            entries.push((
+                "DnsOverHttpsTemplates",
+                RegPolicyVal::Sz(&want_doh_tpl),
+                true,
+            ));
+            entries.push(("BuiltinDnsClientEnabled", RegPolicyVal::Dword(1), false));
+        }
+        if cfg.disable_non_proxied_udp {
+            entries.push((
+                "WebRtcIPHandling",
+                RegPolicyVal::Sz("disable_non_proxied_udp"),
+                true,
+            ));
+            entries.push((
+                "WebRtcLocalhostIpHandling",
+                RegPolicyVal::Sz("disable_non_proxied_udp"),
+                false,
             ));
         }
-        if reg_set_str_if_diff(&key, "DnsOverHttpsTemplates", want_doh_tpl) {
-            updates += 1;
-            log_cb(&format!(
-                "policy=\"{leaf}\" name=DnsOverHttpsTemplates val=multi_ip_bootstrap"
+        if cfg.disable_quic {
+            entries.push(("QuicAllowed", RegPolicyVal::Dword(0), true));
+        }
+        entries.push(("DefaultGeolocationSetting", RegPolicyVal::Dword(2), false));
+        if !cfg.browser_preferred_languages.trim().is_empty() {
+            entries.push((
+                "DefinePreferredLanguages",
+                RegPolicyVal::SzIfEmpty(cfg.browser_preferred_languages.trim()),
+                false,
             ));
         }
-        if reg_set_u32_if_diff(&key, "BuiltinDnsClientEnabled", 1) {
-            updates += 1;
-        }
-        if reg_set_str_if_diff(&key, "WebRtcIPHandling", "disable_non_proxied_udp") {
-            updates += 1;
-            log_cb(&format!(
-                "policy=\"{leaf}\" name=WebRtcIPHandling val=disable_non_proxied_udp"
-            ));
-        }
-        if reg_set_str_if_diff(&key, "WebRtcLocalhostIpHandling", "disable_non_proxied_udp") {
-            updates += 1;
-        }
-        if reg_set_u32_if_diff(&key, "QuicAllowed", 0) {
-            updates += 1;
-            log_cb(&format!("policy=\"{leaf}\" name=QuicAllowed val=0"));
-        }
-        if reg_set_u32_if_diff(&key, "DefaultGeolocationSetting", 2) {
-            updates += 1;
-        }
-        if key
-            .get_value::<String, _>("DefinePreferredLanguages")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-            && reg_set_str_if_diff(&key, "DefinePreferredLanguages", "en-US,en")
-        {
-            updates += 1;
-        }
-        if reg_set_u32_if_diff(&key, "NetworkPredictionOptions", 2) {
-            updates += 1;
-        }
-        if reg_set_u32_if_diff(&key, "MetricsReportingEnabled", 0) {
-            updates += 1;
-        }
-        if reg_set_u32_if_diff(&key, "UrlKeyedAnonymizedDataCollectionEnabled", 0) {
-            updates += 1;
-        }
-        if reg_set_u32_if_diff(&key, "AlternateErrorPagesEnabled", 0) {
-            updates += 1;
-        }
+        entries.push(("NetworkPredictionOptions", RegPolicyVal::Dword(2), false));
+        entries.push(("MetricsReportingEnabled", RegPolicyVal::Dword(0), false));
+        entries.push((
+            "UrlKeyedAnonymizedDataCollectionEnabled",
+            RegPolicyVal::Dword(0),
+            false,
+        ));
+        entries.push(("AlternateErrorPagesEnabled", RegPolicyVal::Dword(0), false));
+        updates += apply_reg_policy_batch(&key, leaf, &entries, log_cb);
     }
     updates
 }
 
-/// Apply full anti-leak system + browser hardening (`apply-hardening` equivalent).
-pub fn apply_proxy_hardening() -> Result<Vec<String>> {
+/// Enforce browser anti-leak policies using neutral defaults (no-op unless configured).
+pub fn enforce_browser_policies(log_cb: &mut impl FnMut(&str)) -> usize {
+    enforce_browser_policies_with(&DohGuardPolicyCfg::default(), log_cb)
+}
+
+/// Apply anti-leak system + browser hardening driven by [`NetworkProfileCfg`].
+pub fn apply_proxy_hardening_with(net_cfg: &NetworkProfileCfg) -> Result<Vec<String>> {
     if !is_current_process_admin() {
         return Err(MaintError::RequiresAdmin {
             op: "apply_proxy_hardening",
         });
     }
     let mut notes = Vec::new();
-    let n_pol = enforce_browser_policies(&mut |msg| notes.push(msg.to_owned()));
+    let n_pol =
+        enforce_browser_policies_with(&net_cfg.doh_policy, &mut |msg| notes.push(msg.to_owned()));
     notes.push(format!("Browser policies updated: {n_pol}"));
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(cap) = hklm.open_subkey_with_flags(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
-        KEY_WRITE,
-    ) {
-        let _ = cap.set_value("Value", &"Allow");
-        notes.push("Location Consent set to Allow".to_owned());
+    if !net_cfg.doh_policy.browser_registry_keys.is_empty() {
+        if let Ok(cap) = hklm.open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            KEY_WRITE,
+        ) {
+            let _ = cap.set_value("Value", &"Allow");
+            notes.push("Location Consent set to Allow".to_owned());
+        }
+        let _ = crate::network_win::set_service_demand_start("lfsvc");
+        if let Ok(lf) =
+            hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services\lfsvc", KEY_WRITE)
+        {
+            let _ = lf.set_value("Start", &3u32);
+        }
+        let _ = crate::network_win::start_service_by_name("lfsvc");
     }
-    let _ = crate::network_win::set_service_demand_start("lfsvc");
-    if let Ok(lf) =
-        hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services\lfsvc", KEY_WRITE)
-    {
-        let _ = lf.set_value("Start", &3u32);
+    if let Some(disabled_components) = net_cfg.supervisor_policy.tcpip6_disabled_components {
+        if let Ok((t6, _)) =
+            hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
+        {
+            let _ = t6.set_value("DisabledComponents", &disabled_components);
+            notes.push(format!(
+                "Tcpip6 DisabledComponents=0x{disabled_components:x} ({disabled_components})"
+            ));
+        }
     }
-    let _ = crate::network_win::start_service_by_name("lfsvc");
-    if let Ok((t6, _)) = hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
-    {
-        let _ = t6.set_value("DisabledComponents", &40u32);
-        notes.push("Tcpip6 DisabledComponents=0x28 (40)".to_owned());
-    }
-    for rule_name in [
-        "AntigravityProxyPair-Block-Direct-IPv6-Outbound",
-        "AntigravityProxyPair-Allow-Mihomo-IPv6-Outbound",
-    ] {
-        let _ = delete_firewall_rule(rule_name);
+    for rule_name in &net_cfg.supervisor_policy.cleanup_firewall_rules {
+        if !rule_name.trim().is_empty() {
+            let _ = delete_firewall_rule(rule_name.trim());
+        }
     }
     Ok(notes)
+}
+
+/// Apply anti-leak system + browser hardening under neutral policy defaults.
+pub fn apply_proxy_hardening() -> Result<Vec<String>> {
+    apply_proxy_hardening_with(&NetworkProfileCfg::default())
 }
 
 pub(super) fn query_portproxy_target(listen_port: u16) -> Option<String> {
@@ -241,8 +300,12 @@ pub(super) fn query_portproxy_target(listen_port: u16) -> Option<String> {
     pp.get_value::<String, _>(&key).ok()
 }
 
-/// Ensure WSL2 `0.0.0.0:<wsl_port> -> 127.0.0.1:<upstream_port>` PortProxy + firewall rule match `ports.json`.
-pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
+/// Ensure WSL2 `0.0.0.0:<wsl_port> -> 127.0.0.1:<upstream_port>` PortProxy + firewall rule match config.
+pub fn ensure_wsl_portproxy_with(
+    wsl_port: u16,
+    upstream_port: u16,
+    sup: &SupervisorPolicyCfg,
+) -> (bool, bool) {
     let want = format!("127.0.0.1/{upstream_port}");
     if query_portproxy_target(wsl_port).as_deref() == Some(want.as_str()) {
         return (true, false);
@@ -267,12 +330,23 @@ pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
         .status()
         .is_ok_and(|s| s.success());
     if ok {
-        let _ = set_firewall_rule_remote_addresses(
-            &format!("CCSwitch WSL proxy {wsl_port}"),
-            "172.16.0.0/12,192.168.0.0/16,127.0.0.1",
-        );
+        let prefix = if sup.portproxy_fw_rule_prefix.trim().is_empty() {
+            "Maint WSL proxy"
+        } else {
+            sup.portproxy_fw_rule_prefix.trim()
+        };
+        let cidrs = if sup.portproxy_remote_cidrs.trim().is_empty() {
+            "172.16.0.0/12,192.168.0.0/16,127.0.0.1"
+        } else {
+            sup.portproxy_remote_cidrs.trim()
+        };
+        let _ = set_firewall_rule_remote_addresses(&format!("{prefix} {wsl_port}"), cidrs);
     }
     (ok, ok)
+}
+
+pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
+    ensure_wsl_portproxy_with(wsl_port, upstream_port, &SupervisorPolicyCfg::default())
 }
 
 pub(super) fn find_primary_adapter() -> Option<NetworkAdapterInfo> {
@@ -297,24 +371,20 @@ pub(super) fn test_dns_resolve_udp_or_os(dns_servers: &[String], name: &str) -> 
     format!("{name}:80").to_socket_addrs().is_ok()
 }
 
-pub(super) fn compact_proxypair_logs(root_dir: &Path, archive_dir: &Path) {
-    let caps: &[(&Path, &str, u64, usize)] = &[
-        (root_dir, "service.log", 2 * 1024 * 1024, 6),
-        (root_dir, "cascade.log", 512 * 1024, 5),
-        (root_dir, "stack.log", 512 * 1024, 5),
-        (root_dir, "timezone-cascade.log", 512 * 1024, 5),
-        (root_dir, "bridge.log", 8 * 1024 * 1024, 10),
-        (root_dir, "bridge-error.log", 1024 * 1024, 4),
-        (root_dir, "runner.log", 1024 * 1024, 3),
-        (root_dir, "fatal.log", 1024 * 1024, 3),
-        (archive_dir, "dns-guard.log", 512 * 1024, 5),
-        (archive_dir, "dns-switch.log", 512 * 1024, 5),
-        (archive_dir, "dns-restore.log", 512 * 1024, 5),
-    ];
-    for &(dir, fname, max_bytes, keep) in caps {
+pub(super) fn compact_network_logs(root_dir: &Path, archive_dir: &Path, sup: &SupervisorPolicyCfg) {
+    for spec in &sup.log_rotations {
+        let fname = spec.file_name.trim();
+        if fname.is_empty() || spec.max_bytes == 0 || spec.keep_files == 0 {
+            continue;
+        }
+        let dir = if spec.scope.eq_ignore_ascii_case("archive") {
+            archive_dir
+        } else {
+            root_dir
+        };
         let p = dir.join(fname);
         if p.is_file() {
-            let _ = rotate_log_file(&p, max_bytes, keep, true);
+            let _ = rotate_log_file(&p, spec.max_bytes, spec.keep_files, true);
         }
     }
 }

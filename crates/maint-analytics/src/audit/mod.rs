@@ -28,8 +28,8 @@ mod tests {
         let pass_only = vec![AuditConstraintRow {
             id: "CON-DISK-01".to_owned(),
             pass: true,
-            sev: "S0_INFO".to_owned(),
-            tier: "T2".to_owned(),
+            sev: std::borrow::Cow::Borrowed("S0_INFO"),
+            tier: std::borrow::Cow::Borrowed("T2"),
             detail: "ok".to_owned(),
         }];
         assert_eq!(classify_constraints(&pass_only), ("HEALTHY", 0));
@@ -37,8 +37,8 @@ mod tests {
         let med = vec![AuditConstraintRow {
             id: "CON-MEM-01".to_owned(),
             pass: false,
-            sev: "S2_MEDIUM".to_owned(),
-            tier: "T3".to_owned(),
+            sev: std::borrow::Cow::Borrowed("S2_MEDIUM"),
+            tier: std::borrow::Cow::Borrowed("T3"),
             detail: "warn".to_owned(),
         }];
         assert_eq!(classify_constraints(&med), ("ATTENTION", 10));
@@ -46,8 +46,8 @@ mod tests {
         let crit = vec![AuditConstraintRow {
             id: "CON-PORT-04".to_owned(),
             pass: false,
-            sev: "S4_CRITICAL".to_owned(),
-            tier: "T3".to_owned(),
+            sev: std::borrow::Cow::Borrowed("S4_CRITICAL"),
+            tier: std::borrow::Cow::Borrowed("T3"),
             detail: "crit".to_owned(),
         }];
         assert_eq!(classify_constraints(&crit), ("BLOCKED", 10));
@@ -177,8 +177,8 @@ WSL_VSC_OLD|/home/u/.vscode-server/bin|2|2097152\n";
         let rows = vec![AuditConstraintRow {
             id: "CON-MEM-03".to_owned(),
             pass: false,
-            sev: "S2_WARN".to_owned(),
-            tier: "T1_USER_AUTO_SAFE".to_owned(),
+            sev: std::borrow::Cow::Borrowed("S2_WARN"),
+            tier: std::borrow::Cow::Borrowed("T1_USER_AUTO_SAFE"),
             detail: "Ghost=1[msedgewebview2(17628:573.1MB/3.81x)], HandleLeak=0, Standby=16.1GB, ProcPriv=14.2GB".to_owned(),
         }];
         let acts = super::triage::build_next_actions(&rows, &json!({}), "C:");

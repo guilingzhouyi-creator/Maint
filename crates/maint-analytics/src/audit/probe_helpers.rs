@@ -433,7 +433,7 @@ pub(super) fn build_triage_value(
     let mut anomalies: Vec<Value> = Vec::new();
     for c in constraints {
         if !c.pass {
-            let bucket = match c.sev.as_str() {
+            let bucket = match c.sev.as_ref() {
                 "S4_CRITICAL" => "critical",
                 "S3_HIGH" => "high",
                 "S2_MEDIUM" => "medium",

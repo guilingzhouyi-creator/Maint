@@ -298,7 +298,15 @@ mod tests {
 
     #[test]
     fn default_task_specs_use_windowless_daemons_not_console_maint() {
-        let pol = Policy::default();
+        let mut pol = Policy::default();
+        let neutral_specs = build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, true);
+        assert_eq!(neutral_specs.len(), 5);
+        assert_eq!(
+            neutral_specs.iter().filter(|s| s.highest_run_level).count(),
+            1
+        );
+
+        pol.network_profile = maint_core::config::NetworkProfileCfg::preset_proxypair();
         let specs = build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, true);
         assert_eq!(specs.len(), 6);
         assert_eq!(specs.iter().filter(|s| s.highest_run_level).count(), 2);

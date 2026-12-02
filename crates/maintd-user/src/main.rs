@@ -30,6 +30,8 @@ use maint_win32::win_tasks::run_scheduled_task;
 use serde::Deserialize;
 #[cfg(feature = "testing")]
 use serde::Serialize;
+#[cfg(feature = "testing")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -128,6 +130,7 @@ struct UserSelfTest {
     clash_upstream: bool,
     bridge_port_open: bool,
     current_tz: String,
+    supervisor_alive: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -295,7 +298,7 @@ fn main() {
                 && test_socks5_upstream("127.0.0.1", upstream_port, 400),
             bridge_port_open: bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
             current_tz: query_current_windows_tz(),
-            supervisor_alive: NamedMutex::is_existing(sup_mutex_name),
+            supervisor_alive: NamedMutex::is_existing(&sup_mutex_name),
         };
         if let Ok(js) = serde_json::to_string(&out) {
             let mut line = js;
@@ -636,6 +639,7 @@ fn main() {
                             enable: up_now,
                             upstream_port,
                             wsl_proxy_script: &wsl_proxy_script,
+                            no_proxy: policy.network_profile.http_client.resolved_no_proxy(),
                             fallback_iana_tz: policy.network_profile.fallback_iana_tz.as_deref(),
                             wsl_distro: wsl_distro.as_deref(),
                             archive_dir: &archive_dir,

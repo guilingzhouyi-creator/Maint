@@ -384,7 +384,8 @@ pub(super) fn summarize_process_telemetry(
         if p.name_lower.starts_with("memory compression") {
             comp_mb = round_n(p.working_set_mb, 1);
         }
-        let f_name = crate::shared::classify_process_family(&p.name).to_owned();
+        let f_name = crate::shared::classify_process_family_with(&p.name, &policy.process_families)
+            .to_owned();
         let ent = fam_priv.entry(f_name).or_insert((0, 0.0, 0.0, 0.0, 0));
         ent.0 += 1;
         ent.1 += p.private_mb;

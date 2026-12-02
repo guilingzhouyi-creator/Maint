@@ -222,7 +222,9 @@ fn dev_vol_size_from_list(
 /// Complete Rust equivalent of `actions\Invoke-AutoGc.ps1` (Schema 2.2 + sidecar + ledger).
 pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     let sw = Instant::now();
-    let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    let policy = maint_core::pool::global_policy_pool()
+        .snapshot_for(opts.main_dir)?
+        .policy;
     let eff_autogc = resolve_effective_autogc(&policy.autogc, opts)?;
     if opts.approve && !opts.dry_run {
         policy.require_mutation_safelist()?;

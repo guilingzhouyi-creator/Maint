@@ -901,7 +901,9 @@ pub const CLEANUP_RULES: &[CleanupRuleSpec] = &[
 
 /// Serial user-tier cleanup (`Invoke-Clean` parity) honoring `Policy::ensure_unprotected` strictly.
 pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
-    let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    let policy = maint_core::pool::global_policy_pool()
+        .snapshot_for(opts.main_dir)?
+        .policy;
     let out_dir = opts
         .out_dir_override
         .map(PathBuf::from)

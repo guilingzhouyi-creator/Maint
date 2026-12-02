@@ -19,7 +19,10 @@ pub fn get_maint_mem_cache_analytics(
 ) -> Result<MemCacheAnalytics> {
     let rep_dir = out_dir.join("reports");
     let log_dir = out_dir.join("logs");
-    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
     let cfg = McThresholds::from_policy(&pol);
 
     let now_utc = Utc::now();

@@ -1,6 +1,4 @@
-use maint_core::config::{
-    expand_env_vars, DnsDohConfig, DnsHealthState, ElevationRegistry, Policy, PortsConfig,
-};
+use maint_core::config::{expand_env_vars, DnsHealthState, ElevationRegistry, Policy};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_win32::doh::verify_ports_contract;
@@ -233,42 +231,53 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
         }));
     }
     let ports_rep = verify_ports_contract(&proxy_dir).ok();
-    let sup_mtx = policy.network_profile.supervisor_mutex.trim();
+    let sup_mtx = policy.network_profile.resolved_supervisor_mutex().trim();
     let mtx_alive = if sup_mtx.is_empty() {
         false
     } else {
         NamedMutex::is_existing(sup_mtx)
     };
-    let wd_state = query_service_state("WinDivert");
-    let windivert_running = matches!(wd_state, WinServiceState::Running);
+    let drv_name = policy
+        .network_profile
+        .supervisor_policy
+        .packet_driver_service
+        .trim();
+    let (wd_state, windivert_running) = if drv_name.is_empty() {
+        (WinServiceState::Missing, false)
+    } else {
+        let st = query_service_state(drv_name);
+        let run = matches!(st, WinServiceState::Running);
+        (st, run)
+    };
     let pb_proc = procs.iter().any(|p| {
-        policy
-            .network_profile
-            .bridge_process_names
-            .iter()
-            .any(|b| p.name_lower.contains(&b.to_ascii_lowercase()))
-            || p.name_lower.contains("proxybridge")
+        policy.network_profile.bridge_process_names.iter().any(|b| {
+            let cl = b.trim().to_ascii_lowercase();
+            !cl.is_empty() && p.name_lower.contains(&cl)
+        })
     });
     let clash_proc = procs.iter().any(|p| {
         policy
             .network_profile
             .upstream_process_names
             .iter()
-            .any(|u| p.name_lower.contains(&u.to_ascii_lowercase()))
-            || p.name_lower.contains("clash")
+            .any(|u| {
+                let cl = u.trim().to_ascii_lowercase();
+                !cl.is_empty() && p.name_lower.contains(&cl)
+            })
     });
 
     let (tcp_rows, tcp_stats) = query_tcp_table();
     let mut wildcard_ports: Vec<u16> = Vec::new();
-    let loopback_only_ports: HashSet<u16> = if let Ok(pc) = PortsConfig::load(&ports_path) {
-        pc.roles
-            .values()
-            .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
-            .map(|r| r.port)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let loopback_only_ports: HashSet<u16> =
+        if let Ok(pc) = maint_core::cached_ports_config(&ports_path) {
+            pc.roles
+                .values()
+                .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
+                .map(|r| r.port)
+                .collect()
+        } else {
+            HashSet::new()
+        };
     for r in &tcp_rows {
         if r.state == 2
             && (r.local_addr == "0.0.0.0" || r.local_addr == "::")
@@ -281,7 +290,7 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
 
     let doh_cfg_p = proxy_dir.join(r"archive\dns-doh-config.json");
     let doh_health_p = proxy_dir.join(r"archive\dns-health.json");
-    let doh_cfg = DnsDohConfig::load(&doh_cfg_p).ok();
+    let doh_cfg = maint_core::cached_doh_config(&doh_cfg_p).ok();
     let doh_health = fs::read_to_string(&doh_health_p)
         .ok()
         .and_then(|s| serde_json::from_str::<DnsHealthState>(maint_core::strip_utf8_bom(&s)).ok());

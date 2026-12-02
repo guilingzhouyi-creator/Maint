@@ -17,13 +17,13 @@ use crate::logs::{get_maint_log_analytics, LogFilterOpts};
 use crate::memcache::build_maint_mem_cache_report;
 use crate::shared::{probe_inference_health, resolve_inference_base_url};
 use chrono::Utc;
-use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::logging::new_op_id;
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -66,8 +66,8 @@ pub struct AuditOpts<'a> {
 pub struct AuditConstraintRow {
     pub id: String,
     pub pass: bool,
-    pub sev: String,
-    pub tier: String,
+    pub sev: Cow<'static, str>,
+    pub tier: Cow<'static, str>,
     pub detail: String,
 }
 
@@ -88,7 +88,9 @@ pub struct AuditRunResult {
 /// Complete Rust equivalent of `Invoke-Audit.ps1` across `Quick|Full|Security|Network|Context`.
 pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let sw = Instant::now();
-    let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    let policy = maint_core::pool::global_policy_pool()
+        .snapshot_for(opts.main_dir)?
+        .policy;
     let out_dir = opts
         .out_dir_override
         .map(PathBuf::from)

@@ -5,13 +5,32 @@ use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, WinProcessInfo};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-/// Unified runtime process-family normalization shared across `audit` and `governor`.
+static EMPTY_CUSTOM_FAMILIES: BTreeMap<String, String> = BTreeMap::new();
+
+/// Unified runtime process-family normalization shared across `audit` and `governor`,
+/// checking `custom` (`Policy.process_families`) before the built-in mapping.
 #[must_use]
-pub fn classify_process_family(raw_name: &str) -> &str {
+pub fn classify_process_family_with<'a>(
+    raw_name: &'a str,
+    custom: &'a BTreeMap<String, String>,
+) -> &'a str {
     let base = raw_name.strip_suffix(".exe").unwrap_or(raw_name);
+    if !custom.is_empty() {
+        let low = base.to_ascii_lowercase();
+        if let Some(mapped) = custom.get(&low).or_else(|| custom.get(raw_name)) {
+            if !mapped.trim().is_empty() {
+                return mapped.trim();
+            }
+        }
+        if let Some((_, mapped)) = custom.iter().find(|(k, v)| {
+            !v.trim().is_empty() && k.trim().trim_end_matches(".exe").eq_ignore_ascii_case(base)
+        }) {
+            return mapped.trim();
+        }
+    }
     match base.to_ascii_lowercase().as_str() {
         "antigravity" | "language_server" => "Antigravity",
         "code" => "Code",
@@ -28,6 +47,12 @@ pub fn classify_process_family(raw_name: &str) -> &str {
         "ollama" | "llama-server" => "LocalLLM",
         _ => base,
     }
+}
+
+/// Unified runtime process-family normalization shared across `audit` and `governor`.
+#[must_use]
+pub fn classify_process_family(raw_name: &str) -> &str {
+    classify_process_family_with(raw_name, &EMPTY_CUSTOM_FAMILIES)
 }
 
 /// Shared guard recognizing live Rust-analyzer `proc-macro-srv*` temporary folders.
@@ -159,7 +184,7 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
         if !(-1.0..=startup_win).contains(&off_min) {
             continue;
         }
-        let fam = classify_process_family(&p.name).to_owned();
+        let fam = classify_process_family_with(&p.name, &inp.policy.process_families).to_owned();
         if off_min <= boot_win {
             boot_cnt += 1;
             boot_ws += p.working_set_mb;
@@ -287,7 +312,8 @@ pub fn probe_inference_health(
 
 #[cfg(test)]
 mod tests {
-    use super::classify_process_family;
+    use super::{classify_process_family, classify_process_family_with};
+    use std::collections::BTreeMap;
 
     #[test]
     fn classify_process_family_normalizes_general_dev_runtimes() {
@@ -301,5 +327,24 @@ mod tests {
         );
         assert_eq!(classify_process_family("ollama.exe"), "LocalLLM");
         assert_eq!(classify_process_family("chrome.exe"), "chrome");
+    }
+
+    #[test]
+    fn classify_process_family_with_honors_custom_map_case_insensitively() {
+        let mut custom = BTreeMap::new();
+        custom.insert("my-agent.exe".to_owned(), "CustomAgent".to_owned());
+        custom.insert("chrome".to_owned(), "BrowserPool".to_owned());
+        assert_eq!(
+            classify_process_family_with("MY-AGENT.exe", &custom),
+            "CustomAgent"
+        );
+        assert_eq!(
+            classify_process_family_with("chrome.exe", &custom),
+            "BrowserPool"
+        );
+        assert_eq!(
+            classify_process_family_with("ollama.exe", &custom),
+            "LocalLLM"
+        );
     }
 }

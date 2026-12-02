@@ -4,9 +4,13 @@ pub mod resolver;
 pub mod verify;
 
 pub use common::{
-    apply_proxy_hardening, doh_guard_decision, enforce_browser_policies, ensure_wsl_portproxy,
-    DnsAppliedState, DnsBaseline, DohGuardReport,
+    apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
+    enforce_browser_policies, enforce_browser_policies_with, ensure_wsl_portproxy,
+    ensure_wsl_portproxy_with, DnsAppliedState, DnsBaseline, DohGuardReport, RegPolicyVal,
 };
-pub use guard::ensure_doh_tick;
-pub use resolver::{restore_dns_baseline, set_doh_resolver, DohApplyOpts, DohRestoreOpts};
+pub use guard::{ensure_doh_tick, ensure_doh_tick_with};
+pub use resolver::{
+    restore_dns_baseline, restore_dns_baseline_with, set_doh_resolver, set_doh_resolver_with,
+    DohApplyOpts, DohRestoreOpts,
+};
 pub use verify::{verify_ports_contract, PortCheckItem, PortsVerifyReport};

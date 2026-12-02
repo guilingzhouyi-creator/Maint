@@ -1,5 +1,6 @@
-use maint_core::config::{DocsContractCfg, PortsConfig};
+use maint_core::config::DocsContractCfg;
 use maint_core::error::Result;
+use maint_core::pool::cached_ports_config;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -110,8 +111,8 @@ fn check_prose_density(text: &str) -> (f64, f64, usize) {
 pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result<DocsVerifyReport> {
     let ports_path = setup_dir.join("ports.json");
     let retired_ports: Vec<u16> = if ports_path.is_file() {
-        PortsConfig::load(&ports_path)
-            .map(|p| p.retired.into_iter().map(|r| r.port).collect())
+        cached_ports_config(&ports_path)
+            .map(|p| p.retired.iter().map(|r| r.port).collect())
             .unwrap_or_default()
     } else {
         Vec::new()

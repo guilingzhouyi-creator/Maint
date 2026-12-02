@@ -10,7 +10,7 @@ use crate::logs::{
 };
 use crate::memcache::{build_maint_mem_cache_report, save_maint_runtime_trend_entry};
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy};
+use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
@@ -33,7 +33,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickReport> {
-    let policy = Policy::load_from_main_dir(opts.main_dir)?;
+    let policy = maint_core::pool::global_policy_pool()
+        .snapshot_for(opts.main_dir)?
+        .policy;
     let out_dir = opts
         .out_dir_override
         .map(PathBuf::from)
@@ -233,7 +235,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .collect();
         let mut fam_map: BTreeMap<String, f64> = BTreeMap::new();
         for p in &procs {
-            let fam = crate::shared::classify_process_family(&p.name).to_owned();
+            let fam =
+                crate::shared::classify_process_family_with(&p.name, &policy.process_families)
+                    .to_owned();
             *fam_map.entry(fam).or_insert(0.0) += p.private_mb;
         }
         let mut fam_vec: Vec<(String, f64)> = fam_map.into_iter().collect();

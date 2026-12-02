@@ -1,11 +1,13 @@
 use maint_core::capabilities::{
     build_capability_registry, parse_wslconfig_settings, CapabilityRegistry, DiscoveredAgentStore,
-    DiscoveredVolume, GpuCapability, ProbeSnapshot, ProxyCapability, WindowsOptimizationCapability,
+    DiscoveredVolume, GpuCapability, NetworkManagementDisclosure, ProbeSnapshot, ProxyCapability,
+    WindowsOptimizationCapability,
 };
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use maint_win32::memory_pdh::snapshot_processes;
+use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
 use maint_win32::sys_info::{find_path_executables, query_defender_telemetry};
@@ -95,9 +97,12 @@ pub fn probe_capabilities(
 ) -> CapabilityRegistry {
     let exe_p = std::env::current_exe().ok();
     let res = resolve_maint_home(explicit_home, exe_p.as_deref());
-    let policy = Policy::load_from_main_dir(&res.main_dir).ok();
+    let policy = maint_core::pool::global_policy_pool()
+        .snapshot_for(&res.main_dir)
+        .ok()
+        .map(|s| s.policy);
     let out_dir = resolve_out_dir_from_home(&res.main_dir, explicit_out_dir);
-    let sys_drv = policy.as_ref().map_or_else(
+    let sys_drv = policy.as_deref().map_or_else(
         || {
             std::env::var("SystemDrive")
                 .unwrap_or_else(|_| "C:".to_owned())
@@ -131,37 +136,115 @@ pub fn probe_capabilities(
         nvml_available: nv.is_some(),
     };
 
-    let setup_dir = policy.as_ref().map_or_else(
-        || {
-            PathBuf::from(expand_env_vars(
-                r"%LOCALAPPDATA%\AntigravityProxyPair\setup",
-            ))
-        },
-        Policy::resolved_proxy_setup_dir,
-    );
-    let ports_present = setup_dir.join("ports.json").is_file();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
-    let bridge_present = [
-        PathBuf::from(pf).join(r"ProxyBridge\ProxyBridge_CLI.exe"),
-        setup_dir.join("ProxyBridge_CLI.exe"),
-        setup_dir
-            .parent()
-            .map_or_else(PathBuf::new, |p| p.join("ProxyBridge_CLI.exe")),
-    ]
-    .into_iter()
-    .any(|p| p.is_file());
     let procs = snapshot_processes(false);
-    let clash_detected = procs.iter().any(|p| {
-        p.name_lower.contains("verge-mihomo")
-            || p.name_lower.contains("clash-verge")
-            || p.name_lower.contains("clash")
+    let setup_dir_opt = policy
+        .as_ref()
+        .filter(|p| {
+            !p.network_ssot_path.trim().is_empty()
+                || !p.network_profile.proxy_root.trim().is_empty()
+        })
+        .map(|p| p.resolved_proxy_setup_dir_in(&res.main_dir))
+        .or_else(|| {
+            let candidate = res.main_dir.join("config").join("ports.json");
+            candidate.is_file().then(|| res.main_dir.join("config"))
+        });
+    let ports_present = setup_dir_opt
+        .as_ref()
+        .is_some_and(|d| d.join("ports.json").is_file());
+    let bridge_present = policy.as_ref().is_some_and(|pol| {
+        let sdir = pol.resolved_proxy_setup_dir();
+        let root_d = sdir.parent().unwrap_or(&sdir);
+        pol.network_profile
+            .supervisor_policy
+            .bridge_exe_candidates
+            .iter()
+            .any(|raw| {
+                let expanded = expand_env_vars(
+                    &raw.replace("%PROXY_SETUP%", &sdir.display().to_string())
+                        .replace("%PROXY_ROOT%", &root_d.display().to_string()),
+                );
+                !expanded.trim().is_empty() && Path::new(expanded.trim()).is_file()
+            })
     });
-    let proxy_enabled = policy.as_ref().is_none_or(|p| p.network_profile.enabled);
+    let clash_detected = policy.as_ref().is_some_and(|pol| {
+        !pol.network_profile.upstream_process_names.is_empty()
+            && procs.iter().any(|p| {
+                pol.network_profile
+                    .upstream_process_names
+                    .iter()
+                    .any(|u| p.name_lower.contains(&u.trim().to_ascii_lowercase()))
+            })
+    });
+    let proxy_enabled = policy.as_ref().is_some_and(|p| p.network_profile.enabled);
     let proxy_stack = ProxyCapability {
         configured: proxy_enabled && ports_present,
         ports_json_present: ports_present,
         bridge_exe_present: bridge_present,
         clash_detected,
+    };
+
+    let (tcp_rows, _) = query_tcp_table();
+    let proc_by_pid: std::collections::HashMap<u32, &str> =
+        procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    let mut seen_listen: std::collections::BTreeSet<(u16, String)> =
+        std::collections::BTreeSet::new();
+    let mut discovered_listeners: Vec<(u16, String, String)> = Vec::new();
+    let mut listening_ports_sample: Vec<String> = Vec::new();
+    for r in tcp_rows
+        .into_iter()
+        .filter(|r| r.state == 2 && r.local_port > 0)
+    {
+        let pname = proc_by_pid
+            .get(&r.pid)
+            .copied()
+            .unwrap_or("system")
+            .to_owned();
+        if !seen_listen.insert((r.local_port, pname.clone())) {
+            continue;
+        }
+        let exposure = if r.local_addr == "127.0.0.1" || r.local_addr == "::1" {
+            "LoopbackOnly".to_owned()
+        } else {
+            "LocalOrLan".to_owned()
+        };
+        if listening_ports_sample.len() < 16 {
+            listening_ports_sample.push(format!("{}:{}({})", r.local_addr, r.local_port, pname));
+        }
+        discovered_listeners.push((r.local_port, pname, exposure));
+    }
+    let currently_managed = proxy_enabled;
+    let disclosure_needed = !currently_managed
+        && policy
+            .as_ref()
+            .is_none_or(|p| p.network_profile.managed_by_user.is_none());
+    let active_preset = policy.as_ref().map_or_else(
+        || "neutral".to_owned(),
+        |p| {
+            let pr = p.network_profile.preset.trim();
+            if pr.is_empty() {
+                "neutral".to_owned()
+            } else {
+                pr.to_owned()
+            }
+        },
+    );
+    let listener_cnt = seen_listen.len();
+    let network_disclosure = NetworkManagementDisclosure {
+        disclosure_needed,
+        currently_managed,
+        ports_config_present: ports_present,
+        active_preset,
+        detected_listeners_count: listener_cnt,
+        listening_ports_sample,
+        available_presets: vec![
+            "neutral".to_owned(),
+            "local_ports".to_owned(),
+            "proxypair_doh".to_owned(),
+        ],
+        prompt_summary: format!(
+            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s). Default remains neutral; choose whether Maint should normalize and manage local network ports & stack policies via `maint init --network-mode managed|skip|preset` (--network-preset local_ports|proxypair_doh) or MCP `maint_net_config`."
+        ),
+        discovered_listeners,
     };
 
     let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
@@ -268,5 +351,6 @@ pub fn probe_capabilities(
         toolchains,
         windows_optimization,
         tool_cache_paths: probe_tool_cache_paths(),
+        network_disclosure,
     })
 }

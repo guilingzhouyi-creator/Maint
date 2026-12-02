@@ -1,8 +1,10 @@
+use maint_core::config::{expand_env_vars, NetworkProfileCfg, SupervisorPolicyCfg};
 use maint_core::logging::rotate_log_file;
 use maint_core::now_iso_utc;
+use maint_core::pool::global_policy_pool;
 use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
-use maint_win32::doh::ensure_doh_tick;
+use maint_win32::doh::ensure_doh_tick_with;
 use maint_win32::network_win::{
     is_clash_gui_proc, query_service_state, start_service_by_name, IpInterfaceWatcher,
     WinServiceState,
@@ -54,34 +56,52 @@ pub(crate) fn is_configured_bridge(name_lower: &str, cfg_names: &[String]) -> bo
     }
 }
 
-pub(crate) fn resolve_bridge_exe(root: &Path, setup_dir: &Path) -> Option<PathBuf> {
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
-    [
-        PathBuf::from(pf).join(r"ProxyBridge\ProxyBridge_CLI.exe"),
-        setup_dir.join("ProxyBridge_CLI.exe"),
-        root.join("ProxyBridge_CLI.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
+fn expand_supervisor_candidate(raw: &str, root: &Path, setup_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let replaced = trimmed
+        .replace("%PROXY_SETUP%", &setup_dir.display().to_string())
+        .replace("%PROXY_ROOT%", &root.display().to_string());
+    let expanded = expand_env_vars(&replaced);
+    (!expanded.trim().is_empty()).then(|| PathBuf::from(expanded.trim()))
 }
 
-pub(crate) fn resolve_bridge_profile(setup_dir: &Path) -> Option<PathBuf> {
-    let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let candidates = [
-        (!localapp.is_empty())
-            .then(|| PathBuf::from(&localapp).join(r"ProxyBridge\antigravity.pbprofile")),
-        Some(setup_dir.join("antigravity.pbprofile")),
-    ];
-    candidates.into_iter().flatten().find(|p| p.is_file())
+pub(crate) fn resolve_bridge_exe(
+    root: &Path,
+    setup_dir: &Path,
+    sup: &SupervisorPolicyCfg,
+) -> Option<PathBuf> {
+    sup.bridge_exe_candidates
+        .iter()
+        .filter_map(|raw| expand_supervisor_candidate(raw, root, setup_dir))
+        .find(|p| p.is_file())
+}
+
+pub(crate) fn resolve_bridge_profile(
+    root: &Path,
+    setup_dir: &Path,
+    sup: &SupervisorPolicyCfg,
+) -> Option<PathBuf> {
+    sup.bridge_profile_candidates
+        .iter()
+        .filter_map(|raw| expand_supervisor_candidate(raw, root, setup_dir))
+        .find(|p| p.is_file())
 }
 
 pub(crate) fn verify_bridge_integrity(
     root: &Path,
     setup_dir: &Path,
+    sup: &SupervisorPolicyCfg,
     log_path: &Path,
 ) -> Option<PathBuf> {
-    let exe_cand = resolve_bridge_exe(root, setup_dir)?;
-    let hash_file = setup_dir.join(r"archive\proxybridge-cli.sha256");
+    let exe_cand = resolve_bridge_exe(root, setup_dir, sup)?;
+    let hash_rel = sup.bridge_hash_rel_path.trim();
+    if hash_rel.is_empty() {
+        return Some(exe_cand);
+    }
+    let hash_file = setup_dir.join(hash_rel);
     if let Ok((actual, _)) = sha256_hex_file(&exe_cand) {
         if hash_file.is_file() {
             if let Ok(expected) = fs::read_to_string(&hash_file) {
@@ -91,7 +111,8 @@ pub(crate) fn verify_bridge_integrity(
                         log_path,
                         "ERROR",
                         &format!(
-                            "ProxyBridge_CLI.exe SHA-256 mismatch! expected={exp_clean} actual={actual}"
+                            "{} SHA-256 mismatch! expected={exp_clean} actual={actual}",
+                            exe_cand.display()
                         ),
                     );
                     return None;
@@ -104,7 +125,14 @@ pub(crate) fn verify_bridge_integrity(
     Some(exe_cand)
 }
 
-pub(crate) fn optimize_tcp_stack_once(log_path: &Path) {
+pub(crate) fn optimize_tcp_stack_once(sup: &SupervisorPolicyCfg, log_path: &Path) {
+    let (Some(want_fin), Some(want_tw), Some(want_mup)) = (
+        sup.tcp_fin_wait2_delay,
+        sup.tcp_timed_wait_delay,
+        sup.tcp_max_user_port,
+    ) else {
+        return;
+    };
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let Ok(tcp) = hklm.open_subkey_with_flags(
         r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
@@ -115,30 +143,49 @@ pub(crate) fn optimize_tcp_stack_once(log_path: &Path) {
     let fin_cur = tcp.get_value::<u32, _>("TcpFinWait2Delay").ok();
     let tw_cur = tcp.get_value::<u32, _>("TcpTimedWaitDelay").ok();
     let mup_cur = tcp.get_value::<u32, _>("MaxUserPort").ok();
-    if fin_cur != Some(30) || tw_cur != Some(30) || mup_cur != Some(65534) {
-        let _ = tcp.set_value("TcpFinWait2Delay", &30u32);
-        let _ = tcp.set_value("TcpTimedWaitDelay", &30u32);
-        let _ = tcp.set_value("MaxUserPort", &65534u32);
+    if fin_cur != Some(want_fin) || tw_cur != Some(want_tw) || mup_cur != Some(want_mup) {
+        let _ = tcp.set_value("TcpFinWait2Delay", &want_fin);
+        let _ = tcp.set_value("TcpTimedWaitDelay", &want_tw);
+        let _ = tcp.set_value("MaxUserPort", &want_mup);
         append_svc_log(
             log_path,
             "INFO",
-            "Optimized TCP stack (TcpFinWait2Delay=30s, TcpTimedWaitDelay=30s, MaxUserPort=65534)",
+            &format!(
+                "Optimized TCP stack (TcpFinWait2Delay={want_fin}s, TcpTimedWaitDelay={want_tw}s, MaxUserPort={want_mup})"
+            ),
         );
     }
 }
 
-pub(crate) fn ensure_windivert_running(exe_path: &Path, log_path: &Path) {
-    match query_service_state("WinDivert") {
+pub(crate) fn ensure_packet_driver_running(
+    exe_path: &Path,
+    sup: &SupervisorPolicyCfg,
+    log_path: &Path,
+) {
+    let svc_name = sup.packet_driver_service.trim();
+    if svc_name.is_empty() {
+        return;
+    }
+    match query_service_state(svc_name) {
         WinServiceState::Running | WinServiceState::StartPending => {}
         WinServiceState::Missing => {
-            let sys_same = exe_path
-                .parent()
-                .is_some_and(|p| p.join("WinDivert64.sys").is_file());
+            let sys_file = sup.packet_driver_sys_file.trim();
+            let sys_same = !sys_file.is_empty()
+                && exe_path
+                    .parent()
+                    .is_some_and(|p| p.join(sys_file).is_file());
             if !sys_same {
                 append_svc_log(
                     log_path,
                     "WARN",
-                    "WinDivert driver service and WinDivert64.sys both missing",
+                    &format!(
+                        "{svc_name} driver service and {} both missing",
+                        if sys_file.is_empty() {
+                            "<sys>"
+                        } else {
+                            sys_file
+                        }
+                    ),
                 );
             }
         }
@@ -147,15 +194,15 @@ pub(crate) fn ensure_windivert_running(exe_path: &Path, log_path: &Path) {
                 log_path,
                 "WARN",
                 &format!(
-                    "WinDivert state={}; attempting StartService",
+                    "{svc_name} state={}; attempting StartService",
                     other.as_str()
                 ),
             );
-            if let Err(e) = start_service_by_name("WinDivert") {
+            if let Err(e) = start_service_by_name(svc_name) {
                 append_svc_log(
                     log_path,
                     "ERROR",
-                    &format!("WinDivert StartService failed: {e}"),
+                    &format!("{svc_name} StartService failed: {e}"),
                 );
             } else {
                 std::thread::sleep(Duration::from_millis(800));
@@ -253,6 +300,7 @@ pub(crate) fn is_proxybridge_proc(name_lower: &str) -> bool {
 }
 
 pub(crate) fn spawn_doh_guard_thread(
+    main_dir: PathBuf,
     setup_dir: PathBuf,
     archive_dir: PathBuf,
     wake: Arc<NamedEvent>,
@@ -261,7 +309,13 @@ pub(crate) fn spawn_doh_guard_thread(
     std::thread::spawn(move || {
         let watcher_hold = IpInterfaceWatcher::register(Arc::clone(&wake)).ok();
         while !stop_requested() {
-            let _ = ensure_doh_tick(&setup_dir, &archive_dir, true, true);
+            let net_cfg = global_policy_pool()
+                .snapshot_for(&main_dir)
+                .map(|s| s.policy.network_profile.clone())
+                .unwrap_or_else(|_| NetworkProfileCfg::default());
+            if net_cfg.enabled {
+                let _ = ensure_doh_tick_with(&setup_dir, &archive_dir, &net_cfg, true, true);
+            }
             let wait_ms = wait_ms_cfg
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .max(10_000);

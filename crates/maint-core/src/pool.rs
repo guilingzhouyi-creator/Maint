@@ -1,11 +1,12 @@
 //! Bounded kernel object, regex, buffer, and hot-reload configuration snapshot pools.
 
-use crate::config::{local_overlay_path, Policy};
+use crate::config::{local_overlay_path, DnsDohConfig, GovernanceMatrix, Policy, PortsConfig};
 use crate::error::{MaintError, Result};
 use crate::sync::sha256_hex_file;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use std::time::UNIX_EPOCH;
 pub struct PoolStats {
     pub hits: u64,
     pub misses: u64,
+    pub evictions: u64,
     pub entries: usize,
 }
 
@@ -27,6 +29,7 @@ pub struct RegexPool {
     max_entries: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
+    evictions: AtomicU64,
 }
 
 impl RegexPool {
@@ -37,6 +40,7 @@ impl RegexPool {
             max_entries: AtomicUsize::new(max_entries.max(8)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -61,9 +65,11 @@ impl RegexPool {
             if guard.len() >= cap {
                 let drop_n = (cap / 2).max(1);
                 let victim_keys: Vec<String> = guard.keys().take(drop_n).cloned().collect();
+                let removed = victim_keys.len() as u64;
                 for k in victim_keys {
                     guard.remove(&k);
                 }
+                self.evictions.fetch_add(removed, Ordering::Relaxed);
             }
             guard.insert(pattern.to_owned(), Arc::clone(&compiled));
         }
@@ -76,6 +82,7 @@ impl RegexPool {
         PoolStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
             entries,
         }
     }
@@ -97,6 +104,7 @@ pub struct ObjectPool<T: Default, F: Fn() -> T> {
     max_slots: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
+    evictions: AtomicU64,
 }
 
 impl<T: Default, F: Fn() -> T> ObjectPool<T, F> {
@@ -115,6 +123,7 @@ impl<T: Default, F: Fn() -> T> ObjectPool<T, F> {
             max_slots: AtomicUsize::new(max_slots.max(1)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -146,9 +155,11 @@ impl<T: Default, F: Fn() -> T> ObjectPool<T, F> {
             if let Ok(mut g) = self.slots.lock() {
                 if g.len() < cap {
                     g.push(item);
+                    return;
                 }
             }
         }
+        self.evictions.fetch_add(1, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -157,6 +168,7 @@ impl<T: Default, F: Fn() -> T> ObjectPool<T, F> {
         PoolStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
             entries,
         }
     }
@@ -210,12 +222,67 @@ pub fn global_path_vec_pool() -> &'static PathVecPool {
         .get_or_init(|| ObjectPool::new(16, make_path_vec, reset_path_vec, retain_path_vec))
 }
 
+pub type AlignedU64Pool = ObjectPool<Vec<u64>, fn() -> Vec<u64>>;
+pub type U16ScratchPool = ObjectPool<Vec<u16>, fn() -> Vec<u16>>;
+
+fn make_aligned_u64_vec() -> Vec<u64> {
+    vec![0u64; 8192]
+}
+
+fn reset_aligned_u64_vec(v: &mut Vec<u64>) {
+    if v.len() < 8192 {
+        v.resize(8192, 0);
+    }
+}
+
+fn retain_aligned_u64_vec(v: &Vec<u64>) -> bool {
+    v.capacity() <= 131_072 // <= 1 MiB (covers 64 KiB dir scans and typical 512 KiB NT buffers)
+}
+
+static GLOBAL_ALIGNED_U64_POOL: OnceLock<AlignedU64Pool> = OnceLock::new();
+
+/// Shared 8-byte aligned kernel query slab pool (`64 KiB` base slot, up to `1 MiB` capacity retained).
+#[must_use]
+pub fn global_aligned_u64_pool() -> &'static AlignedU64Pool {
+    GLOBAL_ALIGNED_U64_POOL.get_or_init(|| {
+        ObjectPool::new(
+            12,
+            make_aligned_u64_vec,
+            reset_aligned_u64_vec,
+            retain_aligned_u64_vec,
+        )
+    })
+}
+
+fn make_u16_scratch() -> Vec<u16> {
+    Vec::with_capacity(512)
+}
+
+fn reset_u16_scratch(v: &mut Vec<u16>) {
+    v.clear();
+}
+
+fn retain_u16_scratch(v: &Vec<u16>) -> bool {
+    v.capacity() <= 8192
+}
+
+static GLOBAL_U16_SCRATCH_POOL: OnceLock<U16ScratchPool> = OnceLock::new();
+
+/// Shared reusable UTF-16 buffer pool for Win32 wide-string calls.
+#[must_use]
+pub fn global_u16_scratch_pool() -> &'static U16ScratchPool {
+    GLOBAL_U16_SCRATCH_POOL.get_or_init(|| {
+        ObjectPool::new(16, make_u16_scratch, reset_u16_scratch, retain_u16_scratch)
+    })
+}
+
 pub struct ByteBufferPool {
     slots: Mutex<Vec<Vec<u8>>>,
     buf_capacity: usize,
     max_slots: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
+    evictions: AtomicU64,
 }
 
 pub struct PooledByteBuf<'a> {
@@ -252,9 +319,11 @@ impl Drop for PooledByteBuf<'_> {
                 if let Ok(mut g) = self.pool.slots.lock() {
                     if g.len() < max_s {
                         g.push(v);
+                        return;
                     }
                 }
             }
+            self.pool.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -268,6 +337,7 @@ impl ByteBufferPool {
             max_slots: AtomicUsize::new(max_slots.max(1)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -303,6 +373,7 @@ impl ByteBufferPool {
         PoolStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
             entries,
         }
     }
@@ -315,6 +386,212 @@ pub fn global_io_buffer_pool() -> &'static ByteBufferPool {
     GLOBAL_IO_BUFFER_POOL.get_or_init(|| ByteBufferPool::new(64 * 1024, 16))
 }
 
+#[derive(Debug)]
+pub struct CachedSnapshot<T> {
+    pub value: Arc<T>,
+    pub generation: u64,
+    pub fingerprint: String,
+    pub loaded_from_lkg: bool,
+    pub last_error: Option<String>,
+}
+
+impl<T> Clone for CachedSnapshot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            value: Arc::clone(&self.value),
+            generation: self.generation,
+            fingerprint: self.fingerprint.clone(),
+            loaded_from_lkg: self.loaded_from_lkg,
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedSnapshotEntry<T> {
+    stat_sig: String,
+    snapshot: CachedSnapshot<T>,
+}
+
+impl<T> Clone for CachedSnapshotEntry<T> {
+    fn clone(&self) -> Self {
+        Self {
+            stat_sig: self.stat_sig.clone(),
+            snapshot: self.snapshot.clone(),
+        }
+    }
+}
+
+/// Non-generic multi-file stat fingerprint helper (prevents generic monomorphization bloat).
+#[inline(never)]
+#[must_use]
+fn files_stat_sig(paths: &[&Path]) -> String {
+    let mut out = String::with_capacity(paths.len() * 28);
+    for (idx, p) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push('|');
+        }
+        match fs::metadata(p) {
+            Ok(m) => {
+                let ns = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                let _ = write!(out, "{}:{ns}", m.len());
+            }
+            Err(_) => out.push_str("missing"),
+        }
+    }
+    out
+}
+
+/// Non-generic multi-file SHA-256 fingerprint helper.
+#[inline(never)]
+#[must_use]
+fn files_content_sha(paths: &[&Path]) -> String {
+    let mut out = String::with_capacity(paths.len() * 66);
+    for (idx, p) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push(':');
+        }
+        if p.is_file() {
+            match sha256_hex_file(p) {
+                Ok((h, _)) => out.push_str(&h),
+                Err(_) => out.push_str("none"),
+            }
+        } else {
+            out.push_str("none");
+        }
+    }
+    out
+}
+
+/// Generic bounded, Last-Known-Good safe hot-reload cache for typed JSON/config documents.
+pub struct ConfigSnapshotCache<T> {
+    entries: RwLock<HashMap<PathBuf, CachedSnapshotEntry<T>>>,
+    max_entries: AtomicUsize,
+    hits: AtomicU64,
+    reloads: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl<T> ConfigSnapshotCache<T> {
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            max_entries: AtomicUsize::new(max_entries.max(4)),
+            hits: AtomicU64::new(0),
+            reloads: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    pub fn get_or_load_with(
+        &self,
+        key: &Path,
+        watch_paths: &[&Path],
+        bypass_stat: bool,
+        loader: impl FnOnce() -> Result<T>,
+    ) -> Result<CachedSnapshot<T>> {
+        let stat_sig = files_stat_sig(watch_paths);
+        if !bypass_stat {
+            if let Ok(guard) = self.entries.read() {
+                if let Some(ent) = guard.get(key) {
+                    if ent.stat_sig == stat_sig {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(ent.snapshot.clone());
+                    }
+                }
+            }
+        }
+
+        let content_fp = files_content_sha(watch_paths);
+        if !bypass_stat {
+            if let Ok(guard) = self.entries.read() {
+                if let Some(ent) = guard.get(key) {
+                    if ent.snapshot.fingerprint == content_fp && !ent.snapshot.loaded_from_lkg {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(ent.snapshot.clone());
+                    }
+                }
+            }
+        }
+
+        match loader() {
+            Ok(parsed) => {
+                self.reloads.fetch_add(1, Ordering::Relaxed);
+                let mut guard = self
+                    .entries
+                    .write()
+                    .map_err(|_| MaintError::InvalidConfig("config cache poisoned".to_owned()))?;
+                let cap = self.max_entries.load(Ordering::Relaxed);
+                if !guard.contains_key(key) && guard.len() >= cap {
+                    if let Some(victim) = guard.keys().next().cloned() {
+                        guard.remove(&victim);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let next_gen = guard
+                    .get(key)
+                    .map_or(1, |prev| prev.snapshot.generation.saturating_add(1));
+                let snap = CachedSnapshot {
+                    value: Arc::new(parsed),
+                    generation: next_gen,
+                    fingerprint: content_fp,
+                    loaded_from_lkg: false,
+                    last_error: None,
+                };
+                guard.insert(
+                    key.to_path_buf(),
+                    CachedSnapshotEntry {
+                        stat_sig,
+                        snapshot: snap.clone(),
+                    },
+                );
+                Ok(snap)
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.entries.write() {
+                    if let Some(prev) = guard.get_mut(key) {
+                        prev.stat_sig = stat_sig;
+                        prev.snapshot.loaded_from_lkg = true;
+                        prev.snapshot.last_error = Some(err.to_string());
+                        return Ok(prev.snapshot.clone());
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn invalidate(&self, key: &Path) {
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.remove(key).is_some() {
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> PoolStats {
+        let entries = self.entries.read().map_or(0, |g| g.len());
+        PoolStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.reloads.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            entries,
+        }
+    }
+}
+
+impl<T> Default for ConfigSnapshotCache<T> {
+    fn default() -> Self {
+        Self::new(16)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PolicySnapshot {
     pub policy: Arc<Policy>,
@@ -324,64 +601,16 @@ pub struct PolicySnapshot {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct CachedPolicyEntry {
-    stat_sig: String,
-    snapshot: PolicySnapshot,
-}
-
 /// Versioned, Last-Known-Good safe hot-reload pool for `<main_dir>\config\policy(.local).json`.
 pub struct ConfigSnapshotPool {
-    entries: RwLock<HashMap<PathBuf, CachedPolicyEntry>>,
-    hits: AtomicU64,
-    reloads: AtomicU64,
-}
-
-fn file_stat_sig(p: &Path) -> String {
-    match fs::metadata(p) {
-        Ok(m) => {
-            let ns = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            format!("{}:{ns}", m.len())
-        }
-        Err(_) => "missing".to_owned(),
-    }
-}
-
-fn policy_files_stat_sig(main_dir: &Path) -> String {
-    let base = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
-    let local = local_overlay_path(&base)
-        .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
-    format!("{}|{}", file_stat_sig(&base), file_stat_sig(&local))
-}
-
-fn policy_files_content_sha(main_dir: &Path) -> String {
-    let base = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
-    let local = local_overlay_path(&base)
-        .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
-    let h1 = sha256_hex_file(&base)
-        .map(|(h, _)| h)
-        .unwrap_or_else(|_| "none".to_owned());
-    let h2 = if local.is_file() {
-        sha256_hex_file(&local)
-            .map(|(h, _)| h)
-            .unwrap_or_else(|_| "none".to_owned())
-    } else {
-        "none".to_owned()
-    };
-    format!("{h1}:{h2}")
+    inner: ConfigSnapshotCache<Policy>,
 }
 
 impl ConfigSnapshotPool {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
-            hits: AtomicU64::new(0),
-            reloads: AtomicU64::new(0),
+            inner: ConfigSnapshotCache::new(16),
         }
     }
 
@@ -394,80 +623,27 @@ impl ConfigSnapshotPool {
     }
 
     fn load_impl(&self, main_dir: &Path, bypass_stat: bool) -> Result<PolicySnapshot> {
-        let key = main_dir.to_path_buf();
-        let stat_sig = policy_files_stat_sig(main_dir);
-        if !bypass_stat {
-            if let Ok(guard) = self.entries.read() {
-                if let Some(ent) = guard.get(&key) {
-                    if ent.stat_sig == stat_sig {
-                        self.hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(ent.snapshot.clone());
-                    }
-                }
-            }
-        }
-
-        let content_fp = policy_files_content_sha(main_dir);
-        if let Ok(guard) = self.entries.read() {
-            if let Some(ent) = guard.get(&key) {
-                if !bypass_stat
-                    && ent.snapshot.fingerprint == content_fp
-                    && !ent.snapshot.loaded_from_lkg
-                {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(ent.snapshot.clone());
-                }
-            }
-        }
-
-        match Policy::load_from_main_dir(main_dir) {
-            Ok(parsed) => {
-                self.reloads.fetch_add(1, Ordering::Relaxed);
-                let mut guard = self
-                    .entries
-                    .write()
-                    .map_err(|_| MaintError::InvalidConfig("policy pool poisoned".to_owned()))?;
-                let next_gen = guard
-                    .get(&key)
-                    .map_or(1, |prev| prev.snapshot.generation.saturating_add(1));
-                let snap = PolicySnapshot {
-                    policy: Arc::new(parsed),
-                    generation: next_gen,
-                    fingerprint: content_fp,
-                    loaded_from_lkg: false,
-                    last_error: None,
-                };
-                guard.insert(
-                    key,
-                    CachedPolicyEntry {
-                        stat_sig,
-                        snapshot: snap.clone(),
-                    },
-                );
-                Ok(snap)
-            }
-            Err(err) => {
-                if let Ok(mut guard) = self.entries.write() {
-                    if let Some(prev) = guard.get_mut(&key) {
-                        prev.stat_sig = stat_sig;
-                        prev.snapshot.loaded_from_lkg = true;
-                        prev.snapshot.last_error = Some(err.to_string());
-                        return Ok(prev.snapshot.clone());
-                    }
-                }
-                Err(err)
-            }
-        }
+        let base = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
+        let local = local_overlay_path(&base)
+            .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
+        let snap = self.inner.get_or_load_with(
+            main_dir,
+            &[base.as_path(), local.as_path()],
+            bypass_stat,
+            || Policy::load_from_main_dir(main_dir),
+        )?;
+        Ok(PolicySnapshot {
+            policy: snap.value,
+            generation: snap.generation,
+            fingerprint: snap.fingerprint,
+            loaded_from_lkg: snap.loaded_from_lkg,
+            last_error: snap.last_error,
+        })
     }
 
     #[must_use]
     pub fn stats(&self) -> PoolStats {
-        let entries = self.entries.read().map_or(0, |g| g.len());
-        PoolStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.reloads.load(Ordering::Relaxed),
-            entries,
-        }
+        self.inner.stats()
     }
 }
 
@@ -478,10 +654,87 @@ impl Default for ConfigSnapshotPool {
 }
 
 static GLOBAL_POLICY_POOL: OnceLock<ConfigSnapshotPool> = OnceLock::new();
+static GLOBAL_PORTS_CACHE: OnceLock<ConfigSnapshotCache<PortsConfig>> = OnceLock::new();
+static GLOBAL_DOH_CACHE: OnceLock<ConfigSnapshotCache<DnsDohConfig>> = OnceLock::new();
+static GLOBAL_GOVERNANCE_CACHE: OnceLock<ConfigSnapshotCache<GovernanceMatrix>> = OnceLock::new();
 
 #[must_use]
 pub fn global_policy_pool() -> &'static ConfigSnapshotPool {
     GLOBAL_POLICY_POOL.get_or_init(ConfigSnapshotPool::new)
+}
+
+#[must_use]
+pub fn global_ports_cache() -> &'static ConfigSnapshotCache<PortsConfig> {
+    GLOBAL_PORTS_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+#[must_use]
+pub fn global_doh_cache() -> &'static ConfigSnapshotCache<DnsDohConfig> {
+    GLOBAL_DOH_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+#[must_use]
+pub fn global_governance_cache() -> &'static ConfigSnapshotCache<GovernanceMatrix> {
+    GLOBAL_GOVERNANCE_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+/// Thin non-generic convenience loader for `ports.json` using [`global_ports_cache`].
+#[inline(never)]
+pub fn cached_ports_config(ports_path: &Path) -> Result<Arc<PortsConfig>> {
+    global_ports_cache()
+        .get_or_load_with(ports_path, &[ports_path], false, || {
+            PortsConfig::load(ports_path)
+        })
+        .map(|s| s.value)
+}
+
+/// Thin non-generic convenience loader for `dns-doh-config.json` using [`global_doh_cache`].
+#[inline(never)]
+pub fn cached_doh_config(doh_path: &Path) -> Result<Arc<DnsDohConfig>> {
+    global_doh_cache()
+        .get_or_load_with(doh_path, &[doh_path], false, || {
+            DnsDohConfig::load(doh_path)
+        })
+        .map(|s| s.value)
+}
+
+/// Thin non-generic convenience loader for `governance-matrix.json` using [`global_governance_cache`].
+#[inline(never)]
+pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatrix>> {
+    global_governance_cache()
+        .get_or_load_with(matrix_path, &[matrix_path], false, || {
+            GovernanceMatrix::load(matrix_path)
+        })
+        .map(|s| s.value)
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorePoolsSummary {
+    pub regex: PoolStats,
+    pub path_vec: PoolStats,
+    pub io_buffer: PoolStats,
+    pub aligned_u64: PoolStats,
+    pub u16_scratch: PoolStats,
+    pub policy: PoolStats,
+    pub ports: PoolStats,
+    pub doh: PoolStats,
+    pub governance: PoolStats,
+}
+
+#[must_use]
+pub fn all_core_pool_stats() -> CorePoolsSummary {
+    CorePoolsSummary {
+        regex: global_regex_pool().stats(),
+        path_vec: global_path_vec_pool().stats(),
+        io_buffer: global_io_buffer_pool().stats(),
+        aligned_u64: global_aligned_u64_pool().stats(),
+        u16_scratch: global_u16_scratch_pool().stats(),
+        policy: global_policy_pool().stats(),
+        ports: global_ports_cache().stats(),
+        doh: global_doh_cache().stats(),
+        governance: global_governance_cache().stats(),
+    }
 }
 
 #[cfg(test)]
@@ -543,5 +796,33 @@ mod tests {
             assert_eq!(snap.generation, 1);
             assert_eq!(snap.policy.version, "2.0");
         }
+    }
+
+    #[test]
+    fn generic_ports_cache_and_u64_scratch_pools_work() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let ports_p = td.path().join("ports.json");
+        let cfg = PortsConfig::preset_proxypair();
+        assert!(fs::write(
+            &ports_p,
+            serde_json::to_string_pretty(&cfg).unwrap_or_default()
+        )
+        .is_ok());
+
+        let c1 = cached_ports_config(&ports_p);
+        let c2 = cached_ports_config(&ports_p);
+        assert!(c1.is_ok() && c2.is_ok());
+        assert!(global_ports_cache().stats().hits >= 1);
+
+        {
+            let slab = global_aligned_u64_pool().acquire();
+            assert!(slab.len() >= 8192);
+            let mut u16buf = global_u16_scratch_pool().acquire();
+            u16buf.extend("hello".encode_utf16());
+            assert_eq!(u16buf.len(), 5);
+        }
+        let summary = all_core_pool_stats();
+        assert!(summary.aligned_u64.entries >= 1);
+        assert!(summary.u16_scratch.entries >= 1);
     }
 }
