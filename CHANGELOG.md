@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+### Added
+- **core,win32,analytics,cli**: Stage 16 AutoGC dynamic watermarks and dehardcoded kernel thresholds (`b8a9675`)
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
