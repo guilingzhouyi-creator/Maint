@@ -1,7 +1,7 @@
 use crate::charts::round_n;
 use crate::sessions_antigravity::{
-    collect_antigravity_family, mb_f, stat_file_ntfs, AgentStats, AntigravityCollectCtx,
-    SessionIndexRow,
+    collect_antigravity_family, join_native_rel, mb_f, stat_file_ntfs, AgentStats,
+    AntigravityCollectCtx, SessionIndexRow,
 };
 use crate::sessions_core::WorkspaceNormCfg;
 use crate::sessions_other::{
@@ -349,6 +349,7 @@ pub(super) fn collect_by_adapter_specs(
                     hot_days: args.hot_days,
                     comp_days: args.comp_days,
                     gob_stems: args.gob_stems,
+                    mp_distill_ids: args.mp_distill_ids,
                     distilled_root: args.distilled_root,
                     db_cache: args.db_cache,
                     ledger_sess_map: args.ledger_sess_map,
@@ -366,6 +367,7 @@ pub(super) fn collect_by_adapter_specs(
                     hot_days: args.hot_days,
                     comp_days: args.comp_days,
                     gob_stems: args.gob_stems,
+                    mp_distill_ids: args.mp_distill_ids,
                     distilled_root: args.distilled_root,
                     db_cache: args.db_cache,
                     ledger_sess_map: args.ledger_sess_map,
@@ -385,7 +387,7 @@ pub(super) fn collect_by_adapter_specs(
                 let picked_db = db_cands
                     .iter()
                     .copied()
-                    .find(|rel| base_dir.join(rel).is_file())
+                    .find(|rel| join_native_rel(&base_dir, rel).is_file())
                     .or_else(|| db_cands.first().copied())
                     .unwrap_or("db.sqlite");
                 let extra: Vec<PathBuf> = spec
@@ -393,12 +395,8 @@ pub(super) fn collect_by_adapter_specs(
                     .iter()
                     .map(|p| expand_adapter_path(p, args.home, args.roam_app))
                     .collect();
-                let rollout = (!spec.rollout_rel.trim().is_empty()).then(|| {
-                    spec.rollout_rel
-                        .split(['/', '\\'])
-                        .filter(|p| !p.is_empty())
-                        .fold(base_dir.clone(), |acc, seg| acc.join(seg))
-                });
+                let rollout = (!spec.rollout_rel.trim().is_empty())
+                    .then(|| join_native_rel(&base_dir, &spec.rollout_rel));
                 let mut ctx = SqliteAgentCtx {
                     agent_name: &spec.id,
                     base_dir: &base_dir,
@@ -408,6 +406,8 @@ pub(super) fn collect_by_adapter_specs(
                     mode: args.mode,
                     hot_days: args.hot_days,
                     comp_days: args.comp_days,
+                    gob_stems: args.gob_stems,
+                    mp_distill_ids: args.mp_distill_ids,
                     distilled_root: args.distilled_root,
                     db_cache: args.db_cache,
                     ledger_sess_map: args.ledger_sess_map,
@@ -418,7 +418,8 @@ pub(super) fn collect_by_adapter_specs(
                 agent_stats.push(s);
             }
             _ => {
-                let (r, s) = collect_misc_light_agent(&spec.id, &base_dir, args.comp_days);
+                let (r, s) =
+                    collect_misc_light_agent(&spec.id, &base_dir, args.comp_days, args.gob_stems);
                 all_rows.extend(r);
                 agent_stats.push(s);
             }

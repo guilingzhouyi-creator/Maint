@@ -4,7 +4,7 @@ use super::helpers::{
 };
 use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_antigravity::{
-    dir_stats_full, mb_f, sha256_hex_str, stat_file_ntfs, AgentCandidates, AgentStats,
+    dir_stats_full, magpie_gob_matches_any, mb_f, stat_file_ntfs, AgentCandidates, AgentStats,
     SessionIndexRow,
 };
 use crate::sessions_core::{
@@ -47,6 +47,7 @@ pub struct CodexCollectCtx<'a> {
     pub hot_days: i64,
     pub comp_days: i64,
     pub gob_stems: &'a HashSet<String>,
+    pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
     pub db_cache: &'a mut HashMap<String, Value>,
     pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
@@ -194,9 +195,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     for (sf, l, p_sz, is_c, mt) in sess_files {
         let age_days = ((now_ts - mt) / 86_400.0).max(0.0);
         let is_hot = age_days <= ctx.hot_days as f64;
-        let has_gob = ctx
-            .gob_stems
-            .contains(&sha256_hex_str(&sf.display().to_string()));
+        let path_key = sf.display().to_string();
+        let has_gob = magpie_gob_matches_any(ctx.gob_stems, [path_key.as_str()]);
         if has_gob {
             gob_matched += 1;
         }
@@ -650,6 +650,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         } else {
             it.sm.first_msg.as_str()
         };
+        let has_mp_dist = ctx.mp_distill_ids.contains(&it.sid);
         rows.push(SessionIndexRow {
             agent: ctx.agent_name.to_owned(),
             id: it.sid,
@@ -681,7 +682,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 .and_then(|c| val_str(c, "kindHint"))
                 .unwrap_or_else(|| "note".to_owned()),
             magpie_gob: it.has_gob,
-            magpie_distilled: false,
+            magpie_distilled: has_mp_dist,
             distilled_path: if has_dist {
                 it.distill_gz.display().to_string()
             } else {

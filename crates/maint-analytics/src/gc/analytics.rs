@@ -224,7 +224,7 @@ pub fn get_maint_gc_analytics(
                 }
             }
             for (ck, &cv) in &e.by_category_mb {
-                if ck.contains("NtfsCompact") {
+                if is_lzx_category(ck) {
                     tot_lzx_mb += cv;
                     dm.lzx_mb += cv;
                 }
@@ -631,6 +631,12 @@ pub fn get_maint_gc_analytics(
     })
 }
 
+/// Match canonical `*NtfsCompact` categories as well as legacy `"LZX Compact"` ledger entries.
+#[must_use]
+pub(crate) fn is_lzx_category(cat: &str) -> bool {
+    cat.contains("NtfsCompact") || cat == "LZX Compact"
+}
+
 /// Resolve Dev Drive watermark dynamically from live free space instead of stale `autogc-latest.json`.
 #[must_use]
 pub(crate) fn resolve_live_watermark(
@@ -652,8 +658,16 @@ pub(crate) fn resolve_live_watermark(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_live_watermark;
+    use super::{is_lzx_category, resolve_live_watermark};
     use maint_core::config::AutoGcCfg;
+
+    #[test]
+    fn is_lzx_category_accepts_canonical_and_legacy_names() {
+        assert!(is_lzx_category("AgentNtfsCompact"));
+        assert!(is_lzx_category("GeminiNtfsCompact"));
+        assert!(is_lzx_category("LZX Compact"));
+        assert!(!is_lzx_category("CargoSweep"));
+    }
 
     #[test]
     fn resolve_live_watermark_overrides_stale_cached_value_when_live_probe_present() {

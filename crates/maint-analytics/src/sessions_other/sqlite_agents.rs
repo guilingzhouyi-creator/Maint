@@ -1,7 +1,8 @@
 use super::helpers::{safe_session_filename, sql_val_to_f64};
 use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_antigravity::{
-    dir_stats_full, mb_f, stat_file_ntfs, AgentCandidates, AgentStats, SessionIndexRow,
+    dir_stats_full, join_native_rel, magpie_gob_matches_sqlite_session, mb_f, stat_file_ntfs,
+    AgentCandidates, AgentStats, SessionIndexRow,
 };
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
@@ -25,6 +26,8 @@ pub struct SqliteAgentCtx<'a> {
     pub mode: &'a str,
     pub hot_days: i64,
     pub comp_days: i64,
+    pub gob_stems: &'a HashSet<String>,
+    pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
     pub db_cache: &'a mut HashMap<String, Value>,
     pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
@@ -38,7 +41,7 @@ pub fn collect_sqlite_opencode_or_zcode(
     let now_ts = now_unix_secs();
     let mut rows = Vec::new();
     let mut cands = AgentCandidates::default();
-    let (mut distilled_cnt, mut newly_distilled) = (0usize, 0usize);
+    let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
 
     let mut tot_st = dir_stats_full(ctx.base_dir, false);
     for cd in ctx.extra_cache_dirs {
@@ -78,7 +81,7 @@ pub fn collect_sqlite_opencode_or_zcode(
         }
     }
 
-    let db_path = ctx.base_dir.join(ctx.db_rel);
+    let db_path = join_native_rel(ctx.base_dir, ctx.db_rel);
     if db_path.is_file() {
         let (dl, dphy, dc, dmt) = stat_file_ntfs(&db_path);
         if !dc && dl >= 524_288 && ((now_ts - dmt) / 86_400.0) >= ctx.comp_days as f64 {
@@ -383,6 +386,11 @@ pub fn collect_sqlite_opencode_or_zcode(
                     distilled_cnt += 1;
                 }
                 let cd_now = ctx.db_cache.get(&ck);
+                let has_gob = magpie_gob_matches_sqlite_session(ctx.gob_stems, &db_path, &sid_s);
+                if has_gob {
+                    gob_matched += 1;
+                }
+                let has_mp_dist = ctx.mp_distill_ids.contains(&sid_s);
                 let is_archived = !matches!(t_arch, rusqlite::types::Value::Null);
                 rows.push(SessionIndexRow {
                     agent: ctx.agent_name.to_owned(),
@@ -414,8 +422,8 @@ pub fn collect_sqlite_opencode_or_zcode(
                     kind_hint: cd_now
                         .and_then(|c| val_str(c, "kindHint"))
                         .unwrap_or_else(|| "note".to_owned()),
-                    magpie_gob: false,
-                    magpie_distilled: false,
+                    magpie_gob: has_gob,
+                    magpie_distilled: has_mp_dist,
                     distilled_path: if has_dist {
                         distill_gz.display().to_string()
                     } else {
@@ -459,9 +467,69 @@ pub fn collect_sqlite_opencode_or_zcode(
         subagents,
         distilled: distilled_cnt,
         newly_distilled,
-        magpie_gob_matched: 0,
+        magpie_gob_matched: gob_matched,
         exec_meta_bytes: 0,
         candidates: cands,
     };
     (rows, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions_antigravity::sha256_hex_str;
+
+    #[test]
+    fn sqlite_collector_matches_magpie_calls_v15_composite_key() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let base = td.path().join("zcode");
+        let db_dir = base.join("cli").join("db");
+        assert!(std::fs::create_dir_all(&db_dir).is_ok());
+        let dbp = db_dir.join("db.sqlite");
+        let Ok(con) = Connection::open(&dbp) else {
+            return;
+        };
+        assert!(con
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, parent_id TEXT, time_updated INTEGER, time_archived INTEGER);
+                 INSERT INTO session VALUES ('ses_hit', 'R:/CODE/app', 'matched session', '', 1796000000000, NULL);
+                 INSERT INTO session VALUES ('ses_miss', 'R:/CODE/app', 'unmatched session', '', 1796000000000, NULL);",
+            )
+            .is_ok());
+        drop(con);
+
+        let mut gob_stems = HashSet::new();
+        gob_stems.insert(sha256_hex_str(&format!("{}#ses_hit", dbp.display())));
+        let mut mp_ids = HashSet::new();
+        mp_ids.insert("ses_hit".to_owned());
+
+        let mut db_cache = HashMap::new();
+        let ledger = HashMap::new();
+        let ws_norm = WorkspaceNormCfg::default();
+        let dist = td.path().join("distilled");
+        let mut ctx = SqliteAgentCtx {
+            agent_name: "zcode",
+            base_dir: &base,
+            db_rel: "cli/db/db.sqlite",
+            extra_cache_dirs: &[],
+            rollout_dir: None,
+            mode: "audit",
+            hot_days: 3,
+            comp_days: 3,
+            gob_stems: &gob_stems,
+            mp_distill_ids: &mp_ids,
+            distilled_root: &dist,
+            db_cache: &mut db_cache,
+            ledger_sess_map: &ledger,
+            workspace_norm: &ws_norm,
+        };
+
+        let (rows, stats) = collect_sqlite_opencode_or_zcode(&mut ctx);
+        assert_eq!(stats.sessions, 2);
+        assert_eq!(stats.magpie_gob_matched, 1);
+        let hit_row = rows.iter().find(|r| r.id == "ses_hit");
+        let miss_row = rows.iter().find(|r| r.id == "ses_miss");
+        assert!(hit_row.is_some_and(|r| r.magpie_gob && r.magpie_distilled));
+        assert!(miss_row.is_some_and(|r| !r.magpie_gob && !r.magpie_distilled));
+    }
 }

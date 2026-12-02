@@ -1,6 +1,6 @@
 use super::brain::{agy_brain_walk, parse_agy_summaries, BrainWalkResult};
 use super::protobuf_db::{
-    cached_dir_stats, dir_stats_full, inspect_agy_db, is_uuid_name, mb_f, sha256_hex_str,
+    cached_dir_stats, dir_stats_full, inspect_agy_db, is_uuid_name, magpie_gob_matches_any, mb_f,
     stat_file_ntfs, AgentCandidates, AgentStats, AgyDbMetrics, SessionIndexRow, STATIC_ASSET_DIRS,
 };
 use super::transcript_distill::{distill_antigravity_transcript, TranscriptDistillInput};
@@ -354,10 +354,16 @@ pub fn collect_antigravity_family(
             || sc.wal_l > 0
             || sm.running;
 
-        let has_gob = sc.db_path.as_ref().is_some_and(|dp| {
-            ctx.gob_stems
-                .contains(&sha256_hex_str(&dp.display().to_string()))
-        });
+        // `antigravity` indexes `<base>/conversations/<uuid>.db`; `antigravity-cli` (`agy`) indexes `transcript_full.jsonl`.
+        let db_key = sc.db_path.as_ref().map(|dp| dp.display().to_string());
+        let has_gob = magpie_gob_matches_any(
+            ctx.gob_stems,
+            db_key
+                .as_deref()
+                .into_iter()
+                .chain(sc.b_stat.tr_full.as_ref().map(|t| t.0.as_str()))
+                .chain(sc.b_stat.tr_json.as_ref().map(|t| t.0.as_str())),
+        );
         if has_gob {
             gob_matched += 1;
         }

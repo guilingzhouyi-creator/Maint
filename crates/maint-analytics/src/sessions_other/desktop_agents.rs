@@ -5,8 +5,8 @@ use super::helpers::{
 };
 use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_antigravity::{
-    cached_dir_stats, dir_stats_full, mb_f, sha256_hex_str, stat_file_ntfs, AgentCandidates,
-    AgentStats, SessionIndexRow, STATIC_ASSET_DIRS,
+    cached_dir_stats, dir_stats_full, magpie_gob_matches_any, mb_f, stat_file_ntfs,
+    AgentCandidates, AgentStats, SessionIndexRow, STATIC_ASSET_DIRS,
 };
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
@@ -17,7 +17,7 @@ use crate::usage_ledger::now_unix_secs;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Collector for `workbuddy` (~/.workbuddy) and `dsh` (~/.dsh `.jsonl.zstd`).
@@ -140,9 +140,8 @@ pub fn collect_workbuddy_or_dsh(
     for (sf, l, p_sz, is_c, mt) in file_entries {
         let age_days = ((now_ts - mt) / 86_400.0).max(0.0);
         let is_hot = age_days <= ctx.hot_days as f64;
-        let has_gob = ctx
-            .gob_stems
-            .contains(&sha256_hex_str(&sf.display().to_string()));
+        let path_key = sf.display().to_string();
+        let has_gob = magpie_gob_matches_any(ctx.gob_stems, [path_key.as_str()]);
         if has_gob {
             gob_matched += 1;
         }
@@ -434,6 +433,7 @@ pub fn collect_workbuddy_or_dsh(
             distilled_cnt += 1;
         }
         let cd_now = ctx.db_cache.get(&ck);
+        let has_mp_dist = ctx.mp_distill_ids.contains(&sid);
         rows.push(SessionIndexRow {
             agent: ctx.agent_name.to_owned(),
             id: sid,
@@ -465,7 +465,7 @@ pub fn collect_workbuddy_or_dsh(
                 .and_then(|c| val_str(c, "kindHint"))
                 .unwrap_or_else(|| "note".to_owned()),
             magpie_gob: has_gob,
-            magpie_distilled: false,
+            magpie_distilled: has_mp_dist,
             distilled_path: if has_dist {
                 distill_gz.display().to_string()
             } else {
@@ -501,14 +501,70 @@ pub fn collect_workbuddy_or_dsh(
     )
 }
 
+fn count_misc_magpie_gob_hits(base_dir: &Path, gob_stems: &HashSet<String>) -> usize {
+    if gob_stems.is_empty() || !base_dir.is_dir() {
+        return 0;
+    }
+    let mut hits = 0usize;
+    let is_session_file = |p: &Path| -> bool {
+        let low = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        low.ends_with(".jsonl")
+            || low.ends_with(".jsonl.zst")
+            || low.ends_with(".jsonl.zstd")
+            || low.ends_with(".db")
+            || low.ends_with(".sqlite")
+    };
+    if let Ok(rd) = std::fs::read_dir(base_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() && is_session_file(&p) {
+                let k = p.display().to_string();
+                if magpie_gob_matches_any(gob_stems, [k.as_str()]) {
+                    hits += 1;
+                }
+            }
+        }
+    }
+    for sub in ["projects", "session-state", "sessions"] {
+        let sdir = base_dir.join(sub);
+        if !sdir.is_dir() {
+            continue;
+        }
+        let mut stack = vec![sdir];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() && is_session_file(&p) {
+                    let k = p.display().to_string();
+                    if magpie_gob_matches_any(gob_stems, [k.as_str()]) {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// Lightweight auxiliary store collector (`pi`, `copilot-cli`, `claude`, `cc-switch`).
 pub fn collect_misc_light_agent(
     agent_name: &str,
     base_dir: &Path,
     comp_days: i64,
+    gob_stems: &HashSet<String>,
 ) -> (Vec<SessionIndexRow>, AgentStats) {
     let now_ts = now_unix_secs();
     let tot_st = dir_stats_full(base_dir, false);
+    let gob_matched = count_misc_magpie_gob_hits(base_dir, gob_stems);
     let mut compact_paths = Vec::new();
     let mut compact_logical = 0u64;
     if agent_name == "cc-switch" {
@@ -551,7 +607,7 @@ pub fn collect_misc_light_agent(
             cache_tokens: 0,
             signal_score: 0,
             kind_hint: "note".to_owned(),
-            magpie_gob: false,
+            magpie_gob: gob_matched > 0,
             magpie_distilled: false,
             distilled_path: String::new(),
         });
@@ -570,7 +626,7 @@ pub fn collect_misc_light_agent(
             subagents: 0,
             distilled: 0,
             newly_distilled: 0,
-            magpie_gob_matched: 0,
+            magpie_gob_matched: gob_matched,
             exec_meta_bytes: 0,
             candidates: AgentCandidates {
                 compact_paths,
@@ -579,4 +635,33 @@ pub fn collect_misc_light_agent(
             },
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions_antigravity::sha256_hex_str;
+
+    #[test]
+    fn misc_light_agent_counts_magpie_gob_in_session_subdirs_ignoring_plugins() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let base = td.path().join(".claude");
+        let sess_dir = base.join("projects").join("demo");
+        let plug_dir = base.join("plugins").join("cache");
+        assert!(std::fs::create_dir_all(&sess_dir).is_ok());
+        assert!(std::fs::create_dir_all(&plug_dir).is_ok());
+
+        let sess_file = sess_dir.join("s1.jsonl");
+        let plug_file = plug_dir.join("manifest.jsonl");
+        assert!(std::fs::write(&sess_file, "{}\n").is_ok());
+        assert!(std::fs::write(&plug_file, "{}\n").is_ok());
+
+        let mut stems = HashSet::new();
+        stems.insert(sha256_hex_str(&sess_file.display().to_string()));
+        stems.insert(sha256_hex_str(&plug_file.display().to_string()));
+
+        let (rows, stats) = collect_misc_light_agent("claude", &base, 3, &stems);
+        assert_eq!(stats.magpie_gob_matched, 1);
+        assert!(rows.first().is_some_and(|r| r.magpie_gob));
+    }
 }

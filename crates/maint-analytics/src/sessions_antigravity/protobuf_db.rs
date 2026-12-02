@@ -5,8 +5,8 @@ use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const STATIC_ASSET_DIRS: &[&str] = &[
@@ -51,6 +51,42 @@ pub fn is_uuid_name(s: &str) -> bool {
 #[must_use]
 pub fn sha256_hex_str(s: &str) -> String {
     sha256_hex_bytes(s.as_bytes())
+}
+
+/// Return true when Magpie `calls-v15` contains a `.gob` cache matching any non-empty key.
+#[must_use]
+pub fn magpie_gob_matches_any<'a>(
+    gob_stems: &HashSet<String>,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    if gob_stems.is_empty() {
+        return false;
+    }
+    keys.into_iter()
+        .filter(|k| !k.is_empty())
+        .any(|k| gob_stems.contains(&sha256_hex_str(k)))
+}
+
+/// Return true when Magpie `calls-v15` indexes `<db_path>#<session_id>` for a multi-session SQLite store.
+#[must_use]
+pub fn magpie_gob_matches_sqlite_session(
+    gob_stems: &HashSet<String>,
+    db_path: &Path,
+    session_id: &str,
+) -> bool {
+    if gob_stems.is_empty() || session_id.is_empty() {
+        return false;
+    }
+    let key = format!("{}#{session_id}", db_path.display());
+    gob_stems.contains(&sha256_hex_str(&key))
+}
+
+/// Join a slash/backslash-separated relative subpath using native OS path separators.
+#[must_use]
+pub fn join_native_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -459,4 +495,33 @@ pub(super) fn inspect_agy_db(db_path: &Path, mtime_ns: u64, logical_sz: u64) -> 
         info.exec_meta_bytes = em.max(0) as u64;
     }
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magpie_gob_helpers_match_fallback_paths_and_sqlite_session_keys() {
+        let tf_path = r"C:\Users\demo\.gemini\antigravity-cli\brain\u1\.system_generated\logs\transcript_full.jsonl";
+        let db_path = Path::new(r"C:\Users\demo\.local\share\opencode\opencode.db");
+        let mut stems = HashSet::new();
+        stems.insert(sha256_hex_str(tf_path));
+        stems.insert(sha256_hex_str(&format!("{}#ses_42", db_path.display())));
+
+        assert!(magpie_gob_matches_any(
+            &stems,
+            [
+                r"C:\Users\demo\.gemini\antigravity-cli\conversations\u1.db",
+                tf_path
+            ]
+        ));
+        assert!(!magpie_gob_matches_any(&stems, ["", "missing.db"]));
+        assert!(magpie_gob_matches_sqlite_session(&stems, db_path, "ses_42"));
+        assert!(!magpie_gob_matches_sqlite_session(
+            &stems,
+            db_path,
+            "ses_other"
+        ));
+    }
 }
