@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-02
+
+### Added
+- **win32,analytics,cli,daemons**: Stage 20 monorepo Cargo attribution, BleachBit sub-caches, CompactGUI LZX prefilter, Czkawka edge cache, and NTFS USN cursor (`19d5ba3`)
+
 ## [0.8.0] - 2026-12-02
 
 ### Added
