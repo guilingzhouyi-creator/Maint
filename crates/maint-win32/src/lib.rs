@@ -58,7 +58,7 @@ pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
     export_hklm_subkey_backup, list_installed_display_names, reg_del_if_present,
     reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff, scan_orphan_registry_and_path,
-    OrphanAuditSummary, OrphanSystemEntry,
+    scan_orphan_registry_tasks_and_path, OrphanAuditSummary, OrphanSystemEntry,
 };
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{

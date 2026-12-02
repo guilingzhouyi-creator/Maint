@@ -342,7 +342,8 @@ fn collect_dev_drive_cargo_zone(
         let b2_items: Vec<AuditFinding> = buckets
             .into_par_iter()
             .filter_map(|bkt| {
-                let b = dir_finding_bytes(&bkt, true);
+                // DevDrive (ReFS) cargo-build buckets never carry NTFS LZX compression; traverse children in parallel.
+                let b = dir_finding_bytes_parallel(&bkt, false);
                 if b < 512 * 1024 * 1024 {
                     return None;
                 }
@@ -410,8 +411,10 @@ fn measure_registered_rule(
     rule: &RegisteredRuleSpec,
     p_opt: Option<&PathBuf>,
     sys_drv: &str,
+    full_scan: bool,
 ) -> Option<u64> {
     let std_fs = StdFileSystemPort;
+    let phys = rule.use_phys && full_scan;
     match &rule.matcher {
         RuleMatcherSpec::RecycleBinQuery => {
             let root = format!("{sys_drv}\\");
@@ -433,7 +436,7 @@ fn measure_registered_rule(
             let stale = eval_versioned_subdirs(&std_fs, dir, &rx, *min_count, *numeric_tail);
             let mut total_b: u64 = stale
                 .iter()
-                .map(|e| dir_finding_bytes(&dir.join(&e.name), rule.use_phys))
+                .map(|e| dir_finding_bytes(&dir.join(&e.name), phys))
                 .sum();
             if *clean_obsolete && dir.join(".obsolete").is_file() {
                 total_b = total_b.saturating_add(4096);
@@ -448,7 +451,7 @@ fn measure_registered_rule(
             let old = eval_keep_newest_subdirs(&std_fs, dir, *keep);
             let total_b: u64 = old
                 .iter()
-                .map(|e| dir_finding_bytes(&dir.join(&e.name), rule.use_phys))
+                .map(|e| dir_finding_bytes(&dir.join(&e.name), phys))
                 .sum();
             Some(total_b)
         }
@@ -536,10 +539,10 @@ fn measure_registered_rule(
             }
             let b = if p.is_file() {
                 p.metadata().map(|m| m.len()).unwrap_or(0)
-            } else if rule.use_phys {
+            } else if phys {
                 dir_finding_bytes_parallel(p, true)
             } else {
-                dir_finding_bytes(p, false)
+                dir_finding_bytes_parallel(p, false)
             };
             Some(b)
         }
@@ -585,7 +588,13 @@ pub fn scan_audit_findings_dynamic(
     let env = build_host_path_env(policy);
     let zones = effective_recognition_zones(policy);
     let mut rules = effective_registered_rules(policy);
-    rules.retain(|r| want_zone(&r.zone_id));
+    rules.retain(|r| {
+        want_zone(&r.zone_id)
+            && (full_scan
+                || !(r.zone_id == ZONE_CACHES_BLINDSPOT
+                    && r.id == "A13"
+                    && !r.lock_procs.is_empty()))
+    });
 
     let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
     let mut by_zone: BTreeMap<String, Vec<AuditFinding>> = BTreeMap::new();
@@ -607,7 +616,7 @@ pub fn scan_audit_findings_dynamic(
         .par_iter()
         .filter_map(|r| {
             let p_opt = r.origin.as_ref().and_then(|o| resolve_origin_path(o, &env));
-            let b = measure_registered_rule(r, p_opt.as_ref(), &sys_drv)?;
+            let b = measure_registered_rule(r, p_opt.as_ref(), &sys_drv, full_scan)?;
             if b < r.min_report_bytes {
                 return None;
             }

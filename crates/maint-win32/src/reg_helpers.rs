@@ -200,9 +200,19 @@ fn looks_like_system_relative_exe(exe: &str) -> bool {
     low.starts_with(r"system32\") || low.starts_with(r"\systemroot\") || !exe.contains(['\\', '/'])
 }
 
-/// Read-only A14/C2 audit scanning Uninstall keys, non-SystemRoot Service ImagePaths, and Machine/User `PATH` deadlinks.
+/// Read-only A14 registry/service/startup/`PATH` deadlink audit (fast path for `Quick`/`Full` directory findings without slow Task Scheduler COM).
 #[must_use]
 pub fn scan_orphan_registry_and_path(max_samples: usize) -> OrphanAuditSummary {
+    scan_orphan_registry_inner(max_samples, false)
+}
+
+/// Complete A14/C2 audit including Task Scheduler COM script deadlink verification (`Security`/`Full` security section).
+#[must_use]
+pub fn scan_orphan_registry_tasks_and_path(max_samples: usize) -> OrphanAuditSummary {
+    scan_orphan_registry_inner(max_samples, true)
+}
+
+fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> OrphanAuditSummary {
     let mut sum = OrphanAuditSummary::default();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -376,40 +386,42 @@ pub fn scan_orphan_registry_and_path(max_samples: usize) -> OrphanAuditSummary {
         }
     }
 
-    if let Ok(tasks) = crate::win_tasks::query_all_tasks() {
-        for t in tasks {
-            let uri_low = t.uri.to_ascii_lowercase();
-            if uri_low.starts_with(r"\microsoft\") {
-                continue;
-            }
-            if let Some(ref raw_cmd) = t.exec_command {
-                let expanded_cmd = expand_env_vars(raw_cmd.trim().trim_matches('"'));
-                let p = Path::new(&expanded_cmd);
-                if p.is_absolute() && !p.exists() {
-                    sum.task_script_count += 1;
-                    if sum.samples.len() < max_samples {
-                        sum.samples.push(OrphanSystemEntry {
-                            kind: "task_exec".to_owned(),
-                            name: t.name.clone(),
-                            missing_target: expanded_cmd,
-                            source: t.uri.clone(),
-                        });
-                    }
+    if include_tasks {
+        if let Ok(tasks) = crate::win_tasks::query_all_tasks() {
+            for t in tasks {
+                let uri_low = t.uri.to_ascii_lowercase();
+                if uri_low.starts_with(r"\microsoft\") {
+                    continue;
                 }
-            }
-            if let Some(ref args) = t.exec_arguments {
-                for raw_tok in extract_script_path_tokens(args) {
-                    let expanded = expand_env_vars(&raw_tok);
-                    let p = Path::new(&expanded);
+                if let Some(ref raw_cmd) = t.exec_command {
+                    let expanded_cmd = expand_env_vars(raw_cmd.trim().trim_matches('"'));
+                    let p = Path::new(&expanded_cmd);
                     if p.is_absolute() && !p.exists() {
                         sum.task_script_count += 1;
                         if sum.samples.len() < max_samples {
                             sum.samples.push(OrphanSystemEntry {
-                                kind: "task_script".to_owned(),
+                                kind: "task_exec".to_owned(),
                                 name: t.name.clone(),
-                                missing_target: expanded,
+                                missing_target: expanded_cmd,
                                 source: t.uri.clone(),
                             });
+                        }
+                    }
+                }
+                if let Some(ref args) = t.exec_arguments {
+                    for raw_tok in extract_script_path_tokens(args) {
+                        let expanded = expand_env_vars(&raw_tok);
+                        let p = Path::new(&expanded);
+                        if p.is_absolute() && !p.exists() {
+                            sum.task_script_count += 1;
+                            if sum.samples.len() < max_samples {
+                                sum.samples.push(OrphanSystemEntry {
+                                    kind: "task_script".to_owned(),
+                                    name: t.name.clone(),
+                                    missing_target: expanded,
+                                    source: t.uri.clone(),
+                                });
+                            }
                         }
                     }
                 }

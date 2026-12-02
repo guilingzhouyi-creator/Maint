@@ -402,7 +402,7 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         })
         .count();
 
-    let orphan_audit = maint_win32::reg_helpers::scan_orphan_registry_and_path(12);
+    let orphan_audit = maint_win32::reg_helpers::scan_orphan_registry_tasks_and_path(12);
     let reliability_events = maint_win32::sys_info::query_recent_system_events(168, 12);
     let path_collisions = maint_win32::sys_info::scan_path_executable_collisions(12);
     // C3: metadata-only credential inventory across built-in & registered adapter stores (never read secret values per R6).

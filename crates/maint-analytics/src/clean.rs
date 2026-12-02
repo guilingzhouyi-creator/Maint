@@ -274,22 +274,13 @@ fn clean_a1_temp(ctx: &mut CleanRunCtx<'_>) {
                 }
                 continue;
             }
-            if mt < cut_days {
+            if mt < cut_days
+                || (p.is_dir()
+                    && mt < cut_swap
+                    && fs::read_dir(&p).is_ok_and(|mut it| it.next().is_none()))
+            {
                 ctx.remove_safe("A1", &p, false);
             }
-        }
-    }
-    // Clean aged zero-byte zombie empty directories in %TEMP% safely.
-    let zombie_hours = u32::try_from(ctx.opts.max_temp_days.max(1) * 24).unwrap_or(168);
-    for z in eval_zombie_empty_dirs(
-        &StdFileSystemPort,
-        &SystemClockPort,
-        ctx.temp_dir,
-        zombie_hours,
-        excl_rx.as_ref(),
-    ) {
-        if !z.name.starts_with("proc-macro-srv") {
-            ctx.remove_safe("A1", &ctx.temp_dir.join(&z.name), false);
         }
     }
 }
@@ -614,75 +605,45 @@ fn clean_a10_ipch(ctx: &mut CleanRunCtx<'_>) {
     );
 }
 
-fn clean_crashpad_reports_under(ctx: &mut CleanRunCtx<'_>, root: &Path, depth: usize) {
-    if depth > 3 || !root.is_dir() {
+fn clean_crashpad_reports_dir(ctx: &mut CleanRunCtx<'_>, cp_rep: &Path) {
+    if !cp_rep.is_dir() {
         return;
     }
-    let cp_rep = root.join(r"Crashpad\reports");
-    if cp_rep.is_dir() {
-        if let Ok(files) = fs::read_dir(&cp_rep) {
-            for f in files.flatten() {
-                let fp = f.path();
-                if fp.is_file()
-                    && fp
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("dmp"))
-                    && !is_file_locked(&fp)
-                {
-                    ctx.remove_safe("A12", &fp, false);
-                }
-            }
-        }
-        return;
-    }
-    if depth < 3 {
-        if let Ok(subs) = fs::read_dir(root) {
-            for s in subs.flatten() {
-                let sp = s.path();
-                let nm = sp.file_name().and_then(|x| x.to_str()).unwrap_or("");
-                if sp.is_dir() && !matches!(nm, "Temp" | "Packages" | "WinGet" | "cache") {
-                    clean_crashpad_reports_under(ctx, &sp, depth + 1);
-                }
+    if let Ok(files) = fs::read_dir(cp_rep) {
+        for f in files.flatten() {
+            let fp = f.path();
+            if fp.is_file()
+                && fp
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dmp"))
+                && !is_file_locked(&fp)
+            {
+                ctx.remove_safe("A12", &fp, false);
             }
         }
     }
 }
 
-fn clean_aged_large_logs_under(
+fn clean_aged_large_logs_flat_dir(
     ctx: &mut CleanRunCtx<'_>,
-    root: &Path,
-    depth: usize,
+    dir: &Path,
     cut_utc: chrono::DateTime<Utc>,
     min_bytes: u64,
 ) {
-    if depth > 3 || !root.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for ent in entries.flatten() {
         let p = ent.path();
-        let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let nm_low = nm.to_ascii_lowercase();
-        if p.is_dir() {
-            if depth < 3
-                && !matches!(
-                    nm_low.as_str(),
-                    "temp"
-                        | "packages"
-                        | "winget"
-                        | "pc-maintenance"
-                        | ".minecraft"
-                        | "saved games"
-                )
-                && !nm_low.contains("terraria")
-            {
-                clean_aged_large_logs_under(ctx, &p, depth + 1, cut_utc, min_bytes);
-            }
+        if !p.is_file() {
             continue;
         }
+        let nm_low = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let is_log =
             nm_low.ends_with(".log") || nm_low.ends_with(".log.1") || nm_low.ends_with(".log.old");
         if !is_log {
@@ -715,13 +676,54 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
             }
         }
     }
+    for cp_rel in [
+        r"Microsoft\Edge\User Data\Crashpad\reports",
+        r"Google\Chrome\User Data\Crashpad\reports",
+        r"BraveSoftware\Brave-Browser\User Data\Crashpad\reports",
+    ] {
+        clean_crashpad_reports_dir(ctx, &Path::new(ctx.localapp).join(cp_rel));
+    }
+    for cp_rel in [
+        r"Code\Crashpad\reports",
+        r"Antigravity\Crashpad\reports",
+        r"Cursor\Crashpad\reports",
+        r"Windsurf\Crashpad\reports",
+    ] {
+        clean_crashpad_reports_dir(ctx, &Path::new(ctx.appdata).join(cp_rel));
+    }
+    let cut_7d = Utc::now() - Duration::days(7);
+    let min_log_b = 5 * 1024 * 1024;
     for base in [Path::new(ctx.localapp), Path::new(ctx.appdata)] {
-        clean_crashpad_reports_under(ctx, base, 0);
-        let cut_7d = Utc::now() - Duration::days(7);
-        clean_aged_large_logs_under(ctx, base, 0, cut_7d, 5 * 1024 * 1024);
+        let Ok(vendors) = fs::read_dir(base) else {
+            continue;
+        };
+        for vend in vendors.flatten() {
+            let vp = vend.path();
+            if !vp.is_dir() {
+                continue;
+            }
+            let nm_low = vp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                nm_low.as_str(),
+                "temp" | "packages" | "winget" | "pc-maintenance" | ".minecraft" | "saved games"
+            ) || nm_low.contains("terraria")
+            {
+                continue;
+            }
+            clean_aged_large_logs_flat_dir(ctx, &vp, cut_7d, min_log_b);
+            for sub in ["logs", "Logs"] {
+                let lp = vp.join(sub);
+                if lp.is_dir() {
+                    clean_aged_large_logs_flat_dir(ctx, &lp, cut_7d, min_log_b);
+                }
+            }
+        }
     }
     let thumb_dir = Path::new(ctx.localapp).join(r"Microsoft\Windows\Explorer");
-    let cut_7d = Utc::now() - Duration::days(7);
     if let Ok(entries) = fs::read_dir(&thumb_dir) {
         for ent in entries.flatten() {
             let p = ent.path();

@@ -180,9 +180,9 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let pwr_idle = query_power_and_idle_status();
     let defer_heavy = (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
-    let r_yellow = or_pos_f64(policy.autogc.watermark_yellow_gb, 35.0);
-    let c_healthy = or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
-    let emergency = c_free < c_healthy || (dev_drv_prefix.is_some() && r_free < r_yellow);
+    let r_red = or_pos_f64(policy.autogc.watermark_red_gb, 20.0);
+    let c_full = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
+    let emergency = c_free < c_full || (dev_drv_prefix.is_some() && r_free < r_red);
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
     let zones = effective_recognition_zones(policy);
     let sel = select_dynamic_zones(
