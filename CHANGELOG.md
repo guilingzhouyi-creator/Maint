@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Added
+- **core,analytics,win32,cli**: Stage 14 pure Zone/Rule kernel, manual rules, and MCP v2 (`2ca58b4`)
+
 ## [0.2.7] - 2026-12-02
 
 ### Fixed
