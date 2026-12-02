@@ -620,6 +620,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     refs_clone,
                     dry_run: eff_dry,
                     ignore_hw_guard,
+                    cache_dir: Some(out_dir.join("state")),
                 },
             )?;
             print_value(&rep, g_fmt, g_agent)?;

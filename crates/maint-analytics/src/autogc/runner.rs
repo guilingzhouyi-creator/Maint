@@ -455,6 +455,7 @@ fn run_auto_gc_inner(
         || (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
     let mut zone_store = ScanZoneCacheStore::load(out_dir);
+    let c_usn_head = crate::scan_zones::resolve_c_usn_head(&sys_drv, out_dir);
     let use_interleaved = opts.interleaved
         && opts.only_zones.is_empty()
         && !opts.all_zones
@@ -473,6 +474,7 @@ fn run_auto_gc_inner(
             emergency: watermark != "GREEN",
             defer_heavy,
             has_dev_drive: dev_root_opt.is_some(),
+            c_usn_head,
         },
     );
     let active_zone_set: std::collections::HashSet<ScanZone> = if !opts.only_zones.is_empty() {
@@ -928,6 +930,8 @@ fn run_auto_gc_inner(
                 duration_ms: z_dur_ms,
                 c_free_gb: Some(c_free),
                 r_free_gb: r_free,
+                usn_journal_id: c_usn_head.map(|u| u.journal_id),
+                usn_next: c_usn_head.map(|u| u.next_usn),
                 r_breakdown: if z == ScanZone::DevDrive {
                     r_breakdown.clone()
                 } else {

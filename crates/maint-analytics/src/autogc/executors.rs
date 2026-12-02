@@ -9,7 +9,7 @@ use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::sys_info::find_path_executables;
-use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
+use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx, DEFAULT_LZX_MIN_BYTES};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -179,7 +179,7 @@ fn compact_paths_lzx_detailed(
             let b = get_dir_stats_fast(p, true).physical_bytes;
             let (mut compressed, mut skipped, mut log_line) = (0u64, 0u64, None);
             if p.is_dir() {
-                let sum = compress_path_tree_lzx(p, 4096);
+                let sum = compress_path_tree_lzx(p, DEFAULT_LZX_MIN_BYTES);
                 compressed = sum.files_compressed;
                 skipped = sum.files_skipped;
                 log_line = Some(format!(
@@ -188,7 +188,7 @@ fn compact_paths_lzx_detailed(
                 ));
             } else if p.is_file() {
                 let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                if len >= 4096 {
+                if len >= DEFAULT_LZX_MIN_BYTES {
                     match compress_file_lzx(p) {
                         Ok(true) => compressed = 1,
                         Ok(false) => skipped = 1,

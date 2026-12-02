@@ -36,7 +36,7 @@ fn main() {
                 duration_ms: 420,
                 c_free_gb: Some(120.0),
                 r_free_gb: Some(300.0),
-                findings: Vec::new(),
+                ..Default::default()
             },
         );
     }
@@ -54,6 +54,7 @@ fn main() {
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
+                c_usn_head: None,
             },
         );
         sel.scan_zones.len() + sel.cached_zones.len()
@@ -224,6 +225,7 @@ fn main() {
             refs_clone: false,
             dry_run: true,
             ignore_hw_guard: false,
+            cache_dir: None,
         };
         runner.run("dedup_120_files_binary_sha", 2, 10, || {
             maint_analytics::dedup::run_dedup(&pol, &opts)

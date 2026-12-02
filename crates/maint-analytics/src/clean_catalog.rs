@@ -470,27 +470,50 @@ pub fn build_host_path_env(policy: &Policy) -> HostPathEnv {
 pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
     let mut rules: Vec<RegisteredRuleSpec> = CLEAN_CATALOG
         .iter()
-        .map(|e| RegisteredRuleSpec {
-            id: e.id.to_owned(),
-            zone_id: e.zone.as_str().to_owned(),
-            name: e.name.to_owned(),
-            origin: Some(origin_to_spec(e.path_origin)),
-            matcher: RuleMatcherSpec::DirSize,
-            approval: e.approval.to_owned(),
-            action_tier: e.action_tier.to_owned(),
-            elevate: e.elevate,
-            cleanable: e.cleanable,
-            use_phys: e.use_phys,
-            min_report_bytes: if matches!(e.id, "A1" | "A8") {
-                0
-            } else {
-                1_048_576
-            },
-            trigger_gb: None,
-            lock_procs: e.lock_procs.iter().map(|s| (*s).to_owned()).collect(),
-            requires_capabilities: Vec::new(),
-            note: e.note.to_owned(),
-            enabled: true,
+        .map(|e| {
+            // Demote coarse Electron/Chromium UserData/AppData roots to observation-only (T0_REPORT)
+            // so BleachBit-style surgical child cache rules handle safe cleanup without touching profiles/tokens.
+            let coarse_root = matches!(
+                e.name,
+                "浏览器/CEF缓存: Edge"
+                    | "Electron缓存: Code"
+                    | "Electron缓存: Antigravity"
+                    | "Electron缓存: Cursor"
+            );
+            RegisteredRuleSpec {
+                id: e.id.to_owned(),
+                zone_id: e.zone.as_str().to_owned(),
+                name: e.name.to_owned(),
+                origin: Some(origin_to_spec(e.path_origin)),
+                matcher: RuleMatcherSpec::DirSize,
+                approval: if coarse_root {
+                    "只报告".to_owned()
+                } else {
+                    e.approval.to_owned()
+                },
+                action_tier: if coarse_root {
+                    "T0_REPORT".to_owned()
+                } else {
+                    e.action_tier.to_owned()
+                },
+                elevate: e.elevate,
+                cleanable: if coarse_root { false } else { e.cleanable },
+                use_phys: e.use_phys,
+                min_report_bytes: if matches!(e.id, "A1" | "A8") {
+                    0
+                } else {
+                    1_048_576
+                },
+                trigger_gb: None,
+                lock_procs: e.lock_procs.iter().map(|s| (*s).to_owned()).collect(),
+                requires_capabilities: Vec::new(),
+                note: if coarse_root {
+                    format!("{}（根配置目录仅观察，见精细子缓存规则）", e.note)
+                } else {
+                    e.note.to_owned()
+                },
+                enabled: true,
+            }
         })
         .collect();
 
@@ -637,6 +660,263 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
             note: "仅保留最新 1 个 remote server 版本目录".to_owned(),
             ..Default::default()
         },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Edge 磁盘缓存 (Cache_Data)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\Edge\User Data\Default\Cache\Cache_Data".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["msedge".to_owned(), "msedge.exe".to_owned()],
+            note: "BleachBit 精细规则: 仅 HTTP 磁盘缓存，保留 Cookie/书签/扩展".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Edge Code Cache 编译缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\Edge\User Data\Default\Code Cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["msedge".to_owned(), "msedge.exe".to_owned()],
+            note: "BleachBit 精细规则: 仅 JS/WASM 字节码缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Chrome 磁盘缓存 (Cache_Data)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Google\Chrome\User Data\Default\Cache\Cache_Data".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["chrome".to_owned(), "chrome.exe".to_owned()],
+            note: "BleachBit 精细规则: 仅 Chrome 磁盘缓存，保留配置文件".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Chrome Code Cache 编译缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Google\Chrome\User Data\Default\Code Cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["chrome".to_owned(), "chrome.exe".to_owned()],
+            note: "BleachBit 精细规则: 仅 Chrome JS/WASM 字节码缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "VS Code CachedData 字节码缓存".to_owned(),
+            origin: Some(PathOriginSpec::AppData {
+                rel: r"Code\CachedData".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["code".to_owned(), "code.exe".to_owned()],
+            note: "仅按年龄清理 >7 天 V8/扩展字节码缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "VS Code Crashpad 崩溃转储".to_owned(),
+            origin: Some(PathOriginSpec::AppData {
+                rel: r"Code\Crashpad\reports".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 4 * 1024 * 1024,
+            lock_procs: vec!["code".to_owned(), "code.exe".to_owned()],
+            note: "仅清理 >7 天历史崩溃 minidump".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Discord 磁盘与媒体缓存".to_owned(),
+            origin: Some(PathOriginSpec::AppData {
+                rel: r"Discord\Cache\Cache_Data".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["discord".to_owned(), "discord.exe".to_owned()],
+            note: "BleachBit 精细规则: 仅 Discord Cache_Data".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "DirectX 着色器缓存 (D3DSCache)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: "D3DSCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: ">14 天 DirectX 着色器缓存，可自动重编".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "AMD DxCache 着色器缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"AMD\DxCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: ">14 天 AMD 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Intel ShaderCache 着色器缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Intel\ShaderCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: ">14 天 Intel 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "应用崩溃转储 (LocalAppData\\CrashDumps)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: "CrashDumps".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 16 * 1024 * 1024,
+            note: ">7 天用户态程序崩溃 dump".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "Windows 错误报告归档 (WER\\ReportArchive)".to_owned(),
+            origin: Some(PathOriginSpec::ProgramData {
+                rel: r"Microsoft\Windows\WER\ReportArchive".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            note: ">14 天 Windows 错误报告历史归档，需提权清理".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "Windows 更新 CBS 日志 (Windows\\Logs\\CBS)".to_owned(),
+            origin: Some(PathOriginSpec::WindowsDir {
+                rel: r"Logs\CBS".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedLogsAndBackups {
+                extensions: vec!["log".to_owned(), "cab".to_owned()],
+                min_size_bytes: 1_048_576,
+                min_age_days: 7,
+                exclude_path_regex: String::new(),
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: ">7 天 CBS 安装日志/归档，需提权清理".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "Windows 传递优化缓存 (DeliveryOptimization\\Cache)".to_owned(),
+            origin: Some(PathOriginSpec::WindowsDir {
+                rel: r"SoftwareDistribution\DeliveryOptimization\Cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: ">7 天更新 P2P 缓存，需提权清理".to_owned(),
+            ..Default::default()
+        },
     ]);
     rules
 }
@@ -715,5 +995,18 @@ mod tests {
         assert!(cat_ids.contains("A3"));
         assert!(cat_ids.contains("B2"));
         assert!(cat_ids.contains("B4"));
+
+        let builtin = builtin_registered_rules();
+        let edge_root = builtin.iter().find(|r| r.name == "浏览器/CEF缓存: Edge");
+        assert_eq!(edge_root.map(|r| r.action_tier.as_str()), Some("T0_REPORT"));
+        let edge_cache = builtin
+            .iter()
+            .find(|r| r.name == "Edge 磁盘缓存 (Cache_Data)");
+        assert_eq!(
+            edge_cache.map(|r| r.action_tier.as_str()),
+            Some("T2_CONFIRM")
+        );
+        assert!(builtin.iter().any(|r| r.name.contains("D3DSCache")));
+        assert!(builtin.iter().any(|r| r.name.contains("CrashDumps")));
     }
 }

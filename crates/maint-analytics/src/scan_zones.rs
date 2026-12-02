@@ -9,6 +9,7 @@ use maint_core::rules::{
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 use maint_core::sync::write_atomic_utf8;
+use maint_win32::usn_journal::{query_ntfs_usn_head, UsnJournalHead};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -91,6 +92,8 @@ pub struct ZoneAuditCacheEntry {
     pub duration_ms: u64,
     pub c_free_gb: Option<f64>,
     pub r_free_gb: Option<f64>,
+    pub usn_journal_id: Option<u64>,
+    pub usn_next: Option<i64>,
     pub findings: Vec<AuditFinding>,
 }
 
@@ -101,6 +104,8 @@ pub struct ZoneAutoGcCacheEntry {
     pub duration_ms: u64,
     pub c_free_gb: Option<f64>,
     pub r_free_gb: Option<f64>,
+    pub usn_journal_id: Option<u64>,
+    pub usn_next: Option<i64>,
     pub r_breakdown: BTreeMap<String, f64>,
     pub candidates: Vec<AutoGcCandidate>,
     pub sidecar: BTreeMap<String, Vec<String>>,
@@ -215,12 +220,33 @@ pub struct ZoneProbeInput<'a> {
     pub emergency: bool,
     pub defer_heavy: bool,
     pub has_dev_drive: bool,
+    pub c_usn_head: Option<UsnJournalHead>,
+}
+
+/// Read live NTFS USN journal cursor if elevated, falling back to High-IL `maintd-sys-state.json`.
+#[must_use]
+pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalHead> {
+    if let Some(live) = query_ntfs_usn_head(sys_drive) {
+        return Some(live);
+    }
+    let state_path = out_dir.join("state").join("maintd-sys-state.json");
+    let raw = fs::read_to_string(state_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let journal_id = val.get("cUsnJournalId")?.as_u64()?;
+    let next_usn = val.get("cNextUsn")?.as_i64()?;
+    Some(UsnJournalHead {
+        journal_id,
+        next_usn,
+        lowest_valid_usn: 0,
+    })
 }
 
 pub trait ZoneMetaView {
     fn scanned_utc(&self) -> &str;
     fn prev_c_free(&self) -> Option<f64>;
     fn prev_r_free(&self) -> Option<f64>;
+    fn prev_usn_journal_id(&self) -> Option<u64>;
+    fn prev_usn_next(&self) -> Option<i64>;
 }
 
 impl ZoneMetaView for ZoneAuditCacheEntry {
@@ -233,6 +259,12 @@ impl ZoneMetaView for ZoneAuditCacheEntry {
     fn prev_r_free(&self) -> Option<f64> {
         self.r_free_gb
     }
+    fn prev_usn_journal_id(&self) -> Option<u64> {
+        self.usn_journal_id
+    }
+    fn prev_usn_next(&self) -> Option<i64> {
+        self.usn_next
+    }
 }
 
 impl ZoneMetaView for ZoneAutoGcCacheEntry {
@@ -244,6 +276,12 @@ impl ZoneMetaView for ZoneAutoGcCacheEntry {
     }
     fn prev_r_free(&self) -> Option<f64> {
         self.r_free_gb
+    }
+    fn prev_usn_journal_id(&self) -> Option<u64> {
+        self.usn_journal_id
+    }
+    fn prev_usn_next(&self) -> Option<i64> {
+        self.usn_next
     }
 }
 
@@ -315,7 +353,7 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
         };
         let entry = cache.get(&zone.id);
 
-        let (age_h, vol_changed) = match entry {
+        let (age_h, vol_changed, usn_quiet, usn_churned) = match entry {
             Some(ent) => {
                 let elapsed = DateTime::parse_from_rfc3339(ent.scanned_utc())
                     .map(|dt| {
@@ -336,12 +374,37 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
                     (Some(a), Some(b)) => (a - b).abs() >= delta_thresh,
                     _ => false,
                 };
-                (elapsed, d_vol)
+                let (quiet, churned) = if !zone.uses_dev_drive {
+                    match (
+                        input.c_usn_head,
+                        ent.prev_usn_journal_id(),
+                        ent.prev_usn_next(),
+                    ) {
+                        (Some(cur), Some(pid), Some(pnext))
+                            if cur.journal_id == pid && cur.next_usn >= pnext =>
+                        {
+                            let delta = cur.next_usn.saturating_sub(pnext);
+                            (
+                                delta < 4096,
+                                zone.id == ZONE_OS_TEMP && delta >= 32 * 1024 * 1024,
+                            )
+                        }
+                        _ => (false, false),
+                    }
+                } else {
+                    (false, false)
+                };
+                (elapsed, d_vol, quiet, churned)
             }
-            None => (ttl + 1.0, false),
+            None => (ttl + 1.0, false, false, false),
         };
 
-        let is_due = entry.is_none() || age_h >= ttl || vol_changed;
+        let effective_ttl = if usn_quiet && !vol_changed {
+            ttl * 2.0
+        } else {
+            ttl
+        };
+        let is_due = entry.is_none() || age_h >= effective_ttl || vol_changed || usn_churned;
         if is_due && scan_zone_ids.len() < max_pick {
             if input.defer_heavy && zone.heavy && entry.is_some() && age_h < ttl * 2.0 {
                 deferred_zone_ids.push(zone.id.clone());
@@ -397,7 +460,7 @@ mod tests {
                     duration_ms: 50,
                     c_free_gb: Some(160.0),
                     r_free_gb: Some(40.0),
-                    findings: Vec::new(),
+                    ..Default::default()
                 },
             );
         }
@@ -415,6 +478,7 @@ mod tests {
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
+                c_usn_head: None,
             },
         );
         assert_eq!(p1.scan_zones, vec![ScanZone::OsTemp]);
@@ -437,6 +501,7 @@ mod tests {
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
+                c_usn_head: None,
             },
         );
         assert_eq!(p2.scan_zones, vec![ScanZone::DevDrive]);
@@ -464,6 +529,7 @@ mod tests {
                 emergency: false,
                 defer_heavy: true,
                 has_dev_drive: true,
+                c_usn_head: None,
             },
         );
         assert!(deferred.scan_zones.is_empty());
@@ -483,7 +549,7 @@ mod tests {
                     duration_ms: 50,
                     c_free_gb: Some(160.0),
                     r_free_gb: Some(40.0),
-                    findings: Vec::new(),
+                    ..Default::default()
                 },
             );
         }
@@ -501,6 +567,7 @@ mod tests {
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
+                c_usn_head: None,
             },
         );
         assert_eq!(picked.scan_zones, vec![ScanZone::DevDrive]);
@@ -518,8 +585,81 @@ mod tests {
                 emergency: true,
                 defer_heavy: true,
                 has_dev_drive: true,
+                c_usn_head: None,
             },
         );
         assert_eq!(emerg.scan_zones.len(), 4);
+    }
+
+    #[test]
+    fn usn_journal_cursor_suppresses_idle_reprobe_and_triggers_on_churn() {
+        let now = Utc::now();
+        let cfg = ScanZoneCfg::default();
+        let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
+        for z in ScanZone::all() {
+            let age_h = if z == ScanZone::OsTemp { 8 } else { 13 };
+            cache.insert(
+                z.as_str().to_owned(),
+                ZoneAuditCacheEntry {
+                    scanned_utc: (now - Duration::hours(age_h)).to_rfc3339(),
+                    duration_ms: 40,
+                    c_free_gb: Some(160.0),
+                    r_free_gb: Some(40.0),
+                    usn_journal_id: Some(777),
+                    usn_next: Some(100_000),
+                    findings: Vec::new(),
+                },
+            );
+        }
+        // DevDrive uses R:; C: zones (OsTemp 8h vs 6h TTL, AiAgents 13h vs 12h TTL) stay cached via usn_quiet (< 2x TTL).
+        if let Some(e) = cache.get_mut(ScanZone::DevDrive.as_str()) {
+            e.scanned_utc = now.to_rfc3339();
+        }
+        let mut cursor = 0usize;
+        let quiet = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+                c_usn_head: Some(UsnJournalHead {
+                    journal_id: 777,
+                    next_usn: 100_512,
+                    lowest_valid_usn: 0,
+                }),
+            },
+        );
+        assert!(quiet.scan_zones.is_empty());
+
+        // Large USN churn (>= 32 MiB) forces immediate OsTemp re-probe despite fresh timestamp.
+        if let Some(e) = cache.get_mut(ScanZone::OsTemp.as_str()) {
+            e.scanned_utc = (now - Duration::minutes(5)).to_rfc3339();
+        }
+        let churned = select_interleaved_zones(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+                c_usn_head: Some(UsnJournalHead {
+                    journal_id: 777,
+                    next_usn: 100_000 + 40 * 1024 * 1024,
+                    lowest_valid_usn: 0,
+                }),
+            },
+        );
+        assert_eq!(churned.scan_zones, vec![ScanZone::OsTemp]);
     }
 }

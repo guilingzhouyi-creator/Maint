@@ -124,6 +124,7 @@ struct SysStateSnap<'a> {
     last_wake_utc: Option<&'a str>,
     config_generation: u64,
     hot_reload_lkg: bool,
+    usn_journal: Option<maint_win32::usn_journal::UsnJournalHead>,
 }
 
 fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
@@ -148,6 +149,8 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         "lastWakeUtc": snap.last_wake_utc,
         "configGeneration": snap.config_generation,
         "hotReloadLkg": snap.hot_reload_lkg,
+        "cUsnJournalId": snap.usn_journal.map(|u| u.journal_id),
+        "cNextUsn": snap.usn_journal.map(|u| u.next_usn),
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
@@ -390,6 +393,9 @@ fn main() {
             last_wake_utc: None,
             config_generation: cfg_generation,
             hot_reload_lkg,
+            usn_journal: maint_win32::usn_journal::query_ntfs_usn_head(
+                &policy.resolved_system_drive(),
+            ),
         },
     );
 
@@ -509,6 +515,9 @@ fn main() {
                         last_wake_utc: last_wake_utc.as_deref(),
                         config_generation: cfg_generation,
                         hot_reload_lkg,
+                        usn_journal: maint_win32::usn_journal::query_ntfs_usn_head(
+                            &policy.resolved_system_drive(),
+                        ),
                     },
                 );
                 last_snap = Instant::now();
@@ -723,6 +732,8 @@ fn main() {
         }
 
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
+            let usn_journal =
+                maint_win32::usn_journal::query_ntfs_usn_head(&policy.resolved_system_drive());
             write_sys_state_snapshot(
                 &state_path,
                 &SysStateSnap {
@@ -740,6 +751,7 @@ fn main() {
                     last_wake_utc: last_wake_utc.as_deref(),
                     config_generation: cfg_generation,
                     hot_reload_lkg,
+                    usn_journal,
                 },
             );
             last_snap = Instant::now();
@@ -770,6 +782,8 @@ fn main() {
         .collect();
     stop_all_bridges(&mut child, &final_pids);
     let clean_ts = now_iso_utc();
+    let usn_journal =
+        maint_win32::usn_journal::query_ntfs_usn_head(&policy.resolved_system_drive());
     write_sys_state_snapshot(
         &state_path,
         &SysStateSnap {
@@ -787,6 +801,7 @@ fn main() {
             last_wake_utc: last_wake_utc.as_deref(),
             config_generation: cfg_generation,
             hot_reload_lkg,
+            usn_journal,
         },
     );
     append_svc_log(&svc_log, "INFO", "maintd-sys shutdown complete");

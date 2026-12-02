@@ -244,7 +244,7 @@ fn scan_blind_spot_dirs(
                 if base == home && !nm.starts_with('.') && low != "scoop" {
                     continue;
                 }
-                if known_skip.contains(low.as_str()) {
+                if known_skip.contains(low.as_str()) || policy.is_protected_path(&p) {
                     continue;
                 }
                 targets.push((format!("{prefix}{nm}"), low, p, is_appdata_scope));
@@ -258,8 +258,13 @@ fn scan_blind_spot_dirs(
         max_tracked_file_ids: 200_000,
     };
     let mut list: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
-        crate::compute_guard::evaluate_hardware_guard(&policy.hardware_guard, false, false)
-            .effective_threads,
+        crate::compute_guard::evaluate_hardware_guard_with_mode(
+            &policy.hardware_guard,
+            false,
+            false,
+            crate::compute_guard::HardwareGuardMode::ReadOnlyFast,
+        )
+        .effective_threads,
         policy.hardware_guard.background_io_priority,
         || {
             targets
@@ -624,7 +629,74 @@ pub fn scan_audit_findings_dynamic(
         items.extend(blind);
     }
 
+    if full_scan && want_zone(ZONE_OS_TEMP) && maint_win32::is_current_process_admin() {
+        if let Some(f) = probe_winsxs_dism_reclaimable(&env.sys_root) {
+            by_zone
+                .entry(ZONE_OS_TEMP.to_owned())
+                .or_default()
+                .push(f.clone());
+            items.push(f);
+        }
+    }
+
     (summarize_audit_findings(policy, items), by_zone)
+}
+
+fn parse_dism_component_store_recommendation(stdout: &str) -> (bool, Option<String>) {
+    let mut recommended = false;
+    let mut size_str: Option<String> = None;
+    for line in stdout.lines() {
+        let tr = line.trim();
+        let low = tr.to_ascii_lowercase();
+        if (low.contains("component store cleanup recommended")
+            || tr.contains("建议进行组件存储清理"))
+            && (low.ends_with("yes") || tr.ends_with("是"))
+        {
+            recommended = true;
+        }
+        if low.starts_with("back-up and disabled features")
+            || low.starts_with("reclaimable packages")
+            || tr.starts_with("可回收程序包")
+        {
+            if let Some((_, rhs)) = tr.split_once(':') {
+                let clean = rhs.trim();
+                if !clean.is_empty() {
+                    size_str = Some(clean.to_owned());
+                }
+            }
+        }
+    }
+    (recommended, size_str)
+}
+
+fn probe_winsxs_dism_reclaimable(sys_root: &Path) -> Option<AuditFinding> {
+    let (ok, raw) = maint_win32::run_command_capture_bounded(
+        "dism.exe",
+        &["/Online", "/Cleanup-Image", "/AnalyzeComponentStore"],
+        None,
+        std::time::Duration::from_millis(8_000),
+    )?;
+    if !ok {
+        return None;
+    }
+    let stdout = maint_win32::decode_win_cli_bytes(&raw);
+    let (recommended, pkg_hint) = parse_dism_component_store_recommendation(&stdout);
+    if !recommended {
+        return None;
+    }
+    let detail = pkg_hint.unwrap_or_else(|| "Yes".to_owned());
+    let winsxs = sys_root.join("WinSxS");
+    Some(make_finding(FindingInput {
+        id: "A15",
+        name: "WinSxS 组件存储可回收 (DISM 只读)",
+        path: &winsxs,
+        bytes: 0,
+        approval: "是",
+        elevate: true,
+        cleanable: false,
+        running_lock: false,
+        note: &format!("DISM AnalyzeComponentStore 建议清理 (Reclaimable Packages={detail}); 请人工核对后执行 /StartComponentCleanup"),
+    }))
 }
 
 #[must_use]

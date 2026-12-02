@@ -20,6 +20,68 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const WOF_PROVIDER_FILE: u32 = 2;
 const FILE_PROVIDER_COMPRESSION_LZX: u32 = 1;
+/// CompactGUI-aligned default cluster-worthwhile minimum (32 KiB) for WOF LZX compression.
+pub const DEFAULT_LZX_MIN_BYTES: u64 = 32_768;
+
+const LZX_SKIP_EXTENSIONS: &[&str] = &[
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+    "avif",
+    "mp4",
+    "mkv",
+    "webm",
+    "avi",
+    "mov",
+    "mp3",
+    "aac",
+    "flac",
+    "ogg",
+    "opus",
+    "zip",
+    "7z",
+    "rar",
+    "gz",
+    "zst",
+    "xz",
+    "bz2",
+    "br",
+    "woff2",
+    "pdf",
+    "sqlite-wal",
+    "db-wal",
+    "sqlite-shm",
+    "db-shm",
+];
+
+/// CompactGUI-aligned prefilter: skip `< min_bytes`, compressed/sparse/reparse files, and high-entropy extensions.
+#[must_use]
+pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u64) -> bool {
+    const ATTR_COMPRESSED: u32 = 0x0000_0800;
+    const ATTR_SPARSE: u32 = 0x0000_0200;
+    if len < min_bytes
+        || (file_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | ATTR_COMPRESSED | ATTR_SPARSE)) != 0
+    {
+        return true;
+    }
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if LZX_SKIP_EXTENSIONS
+            .iter()
+            .any(|skip| ext.eq_ignore_ascii_case(skip))
+        {
+            return true;
+        }
+    }
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        let low_suffix_check = fname.ends_with("-wal") || fname.ends_with("-shm");
+        if low_suffix_check {
+            return true;
+        }
+    }
+    false
+}
 
 #[repr(C)]
 struct WofFileProviderInput {
@@ -259,8 +321,17 @@ pub fn compress_file_lzx(path: &Path) -> Result<bool> {
     })
 }
 
-/// Walk `root` iteratively (skipping reparse points/symlinks) and apply LZX compression to files >= `min_bytes`.
+/// Walk `root` iteratively (skipping reparse points/symlinks) and apply LZX compression using CompactGUI prefilters.
 pub fn compress_path_tree_lzx(root: &Path, min_bytes: u64) -> LzxCompressSummary {
+    compress_path_tree_lzx_filtered(root, min_bytes.max(DEFAULT_LZX_MIN_BYTES), true)
+}
+
+/// Walk `root` iteratively and apply LZX compression with configurable size floor and extension/attribute prefilter.
+pub fn compress_path_tree_lzx_filtered(
+    root: &Path,
+    min_bytes: u64,
+    prefilter_incompressible: bool,
+) -> LzxCompressSummary {
     let mut summary = LzxCompressSummary::default();
     if !root.exists() {
         return summary;
@@ -278,18 +349,31 @@ pub fn compress_path_tree_lzx(root: &Path, min_bytes: u64) -> LzxCompressSummary
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    continue;
+            let attrs = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes()
                 }
+                #[cfg(not(windows))]
+                {
+                    0u32
+                }
+            };
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
             }
             if meta.is_dir() {
                 stack.push((p, depth + 1));
                 continue;
             }
-            if !meta.is_file() || meta.len() < min_bytes || meta.permissions().readonly() {
+            if !meta.is_file() || meta.permissions().readonly() {
+                continue;
+            }
+            if (prefilter_incompressible && should_skip_lzx_file(&p, meta.len(), attrs, min_bytes))
+                || meta.len() < min_bytes
+            {
+                summary.files_skipped += 1;
                 continue;
             }
             summary.files_scanned += 1;
@@ -334,6 +418,24 @@ mod tests {
 
         let missing = dir.join("does_not_exist.bin");
         assert!(compress_file_lzx(&missing).is_err());
+        assert!(should_skip_lzx_file(
+            &dir.join("photo.png"),
+            128 * 1024,
+            0,
+            DEFAULT_LZX_MIN_BYTES
+        ));
+        assert!(should_skip_lzx_file(
+            &dir.join("tiny.txt"),
+            16 * 1024,
+            0,
+            DEFAULT_LZX_MIN_BYTES
+        ));
+        assert!(!should_skip_lzx_file(
+            &dir.join("transcript.jsonl"),
+            64 * 1024,
+            0,
+            DEFAULT_LZX_MIN_BYTES
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

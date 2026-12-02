@@ -20,6 +20,7 @@ pub struct DedupOpts {
     pub refs_clone: bool,
     pub dry_run: bool,
     pub ignore_hw_guard: bool,
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +72,90 @@ pub struct DedupReport {
 }
 
 const EDGE_WINDOW: usize = 4096;
+const EDGE_CACHE_FILE: &str = "dedup-edge-cache.json";
+const EDGE_CACHE_MAX_ENTRIES: usize = 30_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EdgeCacheEntry {
+    len: u64,
+    mtime_ns: i64,
+    hash_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct EdgeCacheStore {
+    schema: u32,
+    entries: HashMap<String, EdgeCacheEntry>,
+}
+
+fn meta_mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+fn hex_to_hash32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn hash32_to_hex(h: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn load_edge_cache(dir: Option<&Path>) -> HashMap<String, (u64, i64, [u8; 32])> {
+    let Some(d) = dir else {
+        return HashMap::new();
+    };
+    let p = d.join(EDGE_CACHE_FILE);
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return HashMap::new();
+    };
+    let Ok(store) = serde_json::from_str::<EdgeCacheStore>(&raw) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(store.entries.len());
+    for (k, v) in store.entries {
+        if let Some(digest) = hex_to_hash32(&v.hash_hex) {
+            map.insert(k, (v.len, v.mtime_ns, digest));
+        }
+    }
+    map
+}
+
+fn save_edge_cache(dir: Option<&Path>, map: &HashMap<String, (u64, i64, [u8; 32])>) {
+    let Some(d) = dir else {
+        return;
+    };
+    let mut entries: HashMap<String, EdgeCacheEntry> =
+        HashMap::with_capacity(map.len().min(EDGE_CACHE_MAX_ENTRIES));
+    for (k, (len, mtime_ns, digest)) in map.iter().take(EDGE_CACHE_MAX_ENTRIES) {
+        entries.insert(
+            k.clone(),
+            EdgeCacheEntry {
+                len: *len,
+                mtime_ns: *mtime_ns,
+                hash_hex: hash32_to_hex(digest),
+            },
+        );
+    }
+    let store = EdgeCacheStore { schema: 1, entries };
+    if let Ok(json) = serde_json::to_string(&store) {
+        let _ = maint_core::write_atomic_utf8(&d.join(EDGE_CACHE_FILE), &json);
+    }
+}
 
 fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
     let mut f = File::open(path)?;
@@ -103,7 +188,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     );
     let min_bytes = opts.min_kb.max(1).saturating_mul(1024);
     let is_refs = is_refs_volume_path(&opts.root);
-    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut by_size: HashMap<u64, Vec<(PathBuf, i64)>> = HashMap::new();
     let mut scanned_files = 0usize;
 
     if opts.root.is_dir() {
@@ -140,41 +225,68 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             if len < min_bytes {
                 continue;
             }
+            let mtime_ns = meta_mtime_ns(&meta);
             scanned_files += 1;
-            by_size.entry(len).or_default().push(p.to_path_buf());
+            by_size
+                .entry(len)
+                .or_default()
+                .push((p.to_path_buf(), mtime_ns));
         }
     }
 
-    let size_candidates: Vec<(u64, PathBuf)> = by_size
+    let size_candidates: Vec<(u64, PathBuf, i64)> = by_size
         .into_iter()
         .filter(|(_, paths)| paths.len() >= 2)
-        .flat_map(|(sz, paths)| paths.into_iter().map(move |p| (sz, p)))
+        .flat_map(|(sz, paths)| paths.into_iter().map(move |(p, mt)| (sz, p, mt)))
         .collect();
     let size_buckets = {
         let mut s = std::collections::HashSet::new();
-        for (sz, _) in &size_candidates {
+        for (sz, _, _) in &size_candidates {
             s.insert(*sz);
         }
         s.len()
     };
 
-    // Stage 2: Parallel 4 KiB head + tail partial hash inside hardware-bounded pool
-    let partial_hits: Vec<(u64, [u8; 32], PathBuf)> = crate::compute_guard::run_in_bounded_pool(
+    // Stage 2: Parallel 4 KiB head + tail partial hash with optional persistent edge cache (Czkawka pattern)
+    let mut edge_cache = load_edge_cache(opts.cache_dir.as_deref());
+    let mut cached_hits: Vec<(u64, [u8; 32], PathBuf)> = Vec::new();
+    let mut to_hash: Vec<(u64, PathBuf, i64)> = Vec::new();
+    for (sz, p, mt) in size_candidates {
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if let Some(&(c_len, c_mt, c_hash)) = edge_cache.get(&key) {
+            if c_len == sz && c_mt == mt {
+                cached_hits.push((sz, c_hash, p));
+                continue;
+            }
+        }
+        to_hash.push((sz, p, mt));
+    }
+    let fresh_hits: Vec<(u64, [u8; 32], PathBuf, i64)> = crate::compute_guard::run_in_bounded_pool(
         hw.effective_threads,
         hw.background_io_priority,
         || {
-            size_candidates
+            to_hash
                 .into_par_iter()
-                .filter_map(|(sz, p)| {
+                .filter_map(|(sz, p, mt)| {
                     let ph = partial_hash_file(&p, sz).ok()?;
-                    Some((sz, ph, p))
+                    Some((sz, ph, p, mt))
                 })
                 .collect()
         },
     );
+    let cache_dirty = !fresh_hits.is_empty() && opts.cache_dir.is_some();
+    for (sz, ph, p, mt) in fresh_hits {
+        if opts.cache_dir.is_some() {
+            edge_cache.insert(p.to_string_lossy().to_ascii_lowercase(), (sz, mt, ph));
+        }
+        cached_hits.push((sz, ph, p));
+    }
+    if cache_dirty {
+        save_edge_cache(opts.cache_dir.as_deref(), &edge_cache);
+    }
 
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-    for (sz, ph, p) in partial_hits {
+    for (sz, ph, p) in cached_hits {
         by_partial.entry((sz, ph)).or_default().push(p);
     }
     let partial_candidates: Vec<(u64, PathBuf)> = by_partial
@@ -330,6 +442,7 @@ mod tests {
         assert!(fs::write(&f_git, &payload_a).is_ok());
 
         let pol = Policy::default();
+        let cache_dir = root.join("cache_state");
         let rep = run_dedup(
             &pol,
             &DedupOpts {
@@ -337,6 +450,7 @@ mod tests {
                 min_kb: 64,
                 refs_clone: true,
                 dry_run: true,
+                cache_dir: Some(cache_dir.clone()),
                 ..Default::default()
             },
         );
@@ -349,5 +463,18 @@ mod tests {
             assert_eq!(r.cloned_files, 0);
             assert!(r.dry_run);
         }
+        assert!(cache_dir.join(EDGE_CACHE_FILE).is_file());
+        let rep2 = run_dedup(
+            &pol,
+            &DedupOpts {
+                root: root.to_path_buf(),
+                min_kb: 64,
+                refs_clone: false,
+                dry_run: true,
+                cache_dir: Some(cache_dir),
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep2.map(|r| r.duplicate_files).ok(), Some(1));
     }
 }

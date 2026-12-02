@@ -1424,6 +1424,7 @@ fn dispatch_tool_call(
                     refs_clone: false,
                     dry_run: true,
                     ignore_hw_guard: false,
+                    cache_dir: Some(out_dir.join("state")),
                 },
             )?;
             serde_json::to_value(rep)

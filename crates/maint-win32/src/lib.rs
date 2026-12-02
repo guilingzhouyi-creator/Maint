@@ -12,6 +12,7 @@ pub mod simd_utf16;
 pub mod sync;
 pub mod sys_info;
 pub mod tz_lookup;
+pub mod usn_journal;
 pub mod win_tasks;
 pub mod wmi_storage;
 pub mod wof;
@@ -79,6 +80,7 @@ pub use sys_info::{
     PathShadowAudit, ReliabilityEventSummary,
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
+pub use usn_journal::{query_ntfs_usn_head, UsnJournalHead};
 pub use win_tasks::{
     build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, run_scheduled_task,
     set_scheduled_task_enabled, stop_scheduled_task, MaintTaskSpec, MaintTaskTrigger,
@@ -90,7 +92,8 @@ pub use wmi_storage::{
     VideoAdapterStatus, VolumeDevDriveInfo,
 };
 pub use wof::{
-    compress_file_lzx, compress_path_tree_lzx, query_volume_fs_flags_by_handle, LzxCompressSummary,
+    compress_file_lzx, compress_path_tree_lzx, compress_path_tree_lzx_filtered,
+    query_volume_fs_flags_by_handle, should_skip_lzx_file, LzxCompressSummary,
 };
 
 #[cfg(test)]

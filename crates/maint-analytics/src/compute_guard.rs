@@ -123,16 +123,29 @@ pub fn decide_guard_from_inputs(
     }
 }
 
-/// Evaluate live power, fullscreen, and cached NVMe thermal sensors, updating shared SIMD & pool limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareGuardMode {
+    /// Full thermal + power + fullscreen checks (for heavy daemons, dedup, and Auto-GC).
+    FullThermal,
+    /// Skip cold WMI NVMe temperature queries in short-lived read-only CLI probes (`audit`, `plan`).
+    ReadOnlyFast,
+}
+
+/// Evaluate live power, fullscreen, and optional cached NVMe thermal sensors, updating shared SIMD & pool limits.
 #[must_use]
-pub fn evaluate_hardware_guard(
+pub fn evaluate_hardware_guard_with_mode(
     cfg: &HardwareGuardCfg,
     force_ignore: bool,
     is_emergency_red: bool,
+    mode: HardwareGuardMode,
 ) -> HardwareGuardEval {
     set_global_simd_mode(&cfg.simd_mode);
     let pwr = query_power_and_idle_status();
-    let nvme_max_c = if cfg.enabled && !force_ignore && cfg.nvme_temp_throttle_c > 0 {
+    let nvme_max_c = if cfg.enabled
+        && !force_ignore
+        && cfg.nvme_temp_throttle_c > 0
+        && mode == HardwareGuardMode::FullThermal
+    {
         query_max_nvme_temp_c_cached(cfg.nvme_temp_cache_ttl_sec)
     } else {
         None
@@ -149,6 +162,21 @@ pub fn evaluate_hardware_guard(
     ACTIVE_SCAN_THREADS.store(eval.effective_threads, Ordering::Relaxed);
     ACTIVE_BG_PRIORITY.store(eval.background_io_priority, Ordering::Relaxed);
     eval
+}
+
+/// Evaluate live power, fullscreen, and cached NVMe thermal sensors, updating shared SIMD & pool limits.
+#[must_use]
+pub fn evaluate_hardware_guard(
+    cfg: &HardwareGuardCfg,
+    force_ignore: bool,
+    is_emergency_red: bool,
+) -> HardwareGuardEval {
+    evaluate_hardware_guard_with_mode(
+        cfg,
+        force_ignore,
+        is_emergency_red,
+        HardwareGuardMode::FullThermal,
+    )
 }
 
 type PoolCacheMap = Mutex<HashMap<(usize, bool), Arc<rayon::ThreadPool>>>;

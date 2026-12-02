@@ -201,6 +201,8 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let emergency = c_free < c_full || dev_red;
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
     let zones = effective_recognition_zones(policy);
+    let c_usn_head =
+        crate::scan_zones::resolve_c_usn_head(&policy.resolved_system_drive(), out_dir);
     let sel = select_dynamic_zones(
         &zone_store.audit,
         &mut zone_store.next_audit_cursor,
@@ -215,6 +217,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             emergency,
             defer_heavy,
             has_dev_drive: dev_drv_prefix.is_some(),
+            c_usn_head,
         },
     );
     let active_set = sel.scan_id_set();
@@ -245,6 +248,8 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
                 duration_ms: z_dur_ms,
                 c_free_gb: Some(c_free),
                 r_free_gb: dev_drv_prefix.map(|_| r_free),
+                usn_journal_id: c_usn_head.map(|u| u.journal_id),
+                usn_next: c_usn_head.map(|u| u.next_usn),
                 findings: z_items,
             },
         );

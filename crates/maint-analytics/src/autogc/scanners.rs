@@ -161,13 +161,14 @@ pub struct DiscoveredProject {
     pub is_workspace: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct LiveCargoProject {
     pub pkg_name: String,
     pub root_dir: PathBuf,
     pub norm_root_lower: String,
     pub is_workspace: bool,
     pub member_crates: HashSet<String>,
+    pub member_subpaths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,10 +198,16 @@ fn is_kondo_skip_dir(name: &str) -> bool {
             | ".build"
             | ".idea"
             | ".vs"
+            | ".cargo"
+            | ".rustup"
+            | "site-packages"
+            | "fuzz"
     )
 }
 
 fn dir_has_leaf_project_marker(dir: &Path) -> bool {
+    // Prune compiled/single-ecosystem leaves cleanly while allowing `package.json` / `pyproject.toml`
+    // polyglot monorepos to keep descending for nested Cargo/Go/Gradle subprojects.
     let cargo = dir.join("Cargo.toml");
     if cargo.is_file() {
         let is_ws = fs::read_to_string(&cargo)
@@ -208,10 +215,14 @@ fn dir_has_leaf_project_marker(dir: &Path) -> bool {
             .unwrap_or(false);
         return !is_ws;
     }
-    PROJECT_MARKERS
-        .iter()
-        .skip(1)
-        .any(|m| m.manifest_names.iter().any(|mf| dir.join(mf).is_file()))
+    [
+        "go.mod",
+        "Package.swift",
+        "build.gradle",
+        "build.gradle.kts",
+    ]
+    .iter()
+    .any(|m| dir.join(m).is_file())
 }
 
 fn parse_cargo_pkg_name(mf: &Path, fallback: &str) -> String {
@@ -344,12 +355,39 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                 .collect()
         });
 
+    let mut all_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> = candidate_manifests
+        .into_iter()
+        .chain(parallel_hits)
+        .collect();
+    all_hits.sort_by(|(a, _), (b, _)| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
     let mut seen: HashSet<String> = HashSet::new();
+    let mut non_ws_node_roots: Vec<PathBuf> = Vec::new();
+    let mut py_roots: Vec<PathBuf> = Vec::new();
     let mut projects = Vec::new();
-    for (mf_path, spec) in candidate_manifests.into_iter().chain(parallel_hits) {
+    for (mf_path, spec) in all_hits {
         let Some(parent) = mf_path.parent() else {
             continue;
         };
+        if spec.ecosystem == "node"
+            && non_ws_node_roots
+                .iter()
+                .any(|r| parent != r.as_path() && parent.starts_with(r))
+        {
+            continue;
+        }
+        if spec.ecosystem == "python"
+            && py_roots
+                .iter()
+                .any(|r| parent != r.as_path() && parent.starts_with(r))
+        {
+            continue;
+        }
         let key = format!(
             "{}:{}",
             spec.ecosystem,
@@ -357,6 +395,16 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         );
         if !seen.insert(key) {
             continue;
+        }
+        if spec.ecosystem == "node" {
+            let is_ws = fs::read_to_string(&mf_path)
+                .map(|s| s.contains("\"workspaces\""))
+                .unwrap_or(false);
+            if !is_ws {
+                non_ws_node_roots.push(parent.to_path_buf());
+            }
+        } else if spec.ecosystem == "python" {
+            py_roots.push(parent.to_path_buf());
         }
         let fallback = parent
             .file_name()
@@ -457,10 +505,11 @@ pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<
                 norm_root_lower: norm,
                 is_workspace: p.is_workspace,
                 member_crates: members,
+                member_subpaths: Vec::new(),
             }
         })
         .collect();
-    // Attach child member crate names to enclosing `[workspace]` roots so shared `build-dir`s resolve to workspace names cleanly.
+    // Attach child member crate names and relative subpaths to enclosing `[workspace]` roots so shared/relative `build-dir`s resolve to workspace names cleanly.
     let child_pairs: Vec<(String, String)> = out
         .iter()
         .filter(|p| !p.is_workspace)
@@ -469,9 +518,13 @@ pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<
     for ws in out.iter_mut().filter(|p| p.is_workspace) {
         let pfx = format!("{}\\", ws.norm_root_lower.trim_end_matches('\\'));
         for (child_norm, child_pkg) in &child_pairs {
-            if child_norm.starts_with(&pfx) {
+            if let Some(rel) = child_norm.strip_prefix(&pfx) {
                 ws.member_crates.insert(child_pkg.clone());
                 ws.member_crates.insert(child_pkg.replace('-', "_"));
+                let clean_rel = rel.trim_matches('\\');
+                if !clean_rel.is_empty() {
+                    ws.member_subpaths.push(format!("{clean_rel}\\"));
+                }
             }
         }
     }
@@ -538,37 +591,50 @@ fn match_root_from_dep_files(
     bucket: &Path,
     projects: &[LiveCargoProject],
 ) -> Option<(String, PathBuf)> {
+    let mut visited = 0usize;
     let mut checked = 0usize;
     let mut buf = [0u8; 2048];
+    let mut rel_scores: Vec<usize> = vec![0; projects.len()];
+
     for profile in ["debug", "release"] {
         let deps_dir = bucket.join(profile).join("deps");
         let Ok(rd) = fs::read_dir(&deps_dir) else {
             continue;
         };
         for ent in rd.flatten() {
-            if checked >= 6 {
+            visited += 1;
+            if visited >= 240 || checked >= 24 {
                 break;
             }
             let p = ent.path();
             if p.extension().and_then(|e| e.to_str()) != Some("d") {
                 continue;
             }
-            checked += 1;
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.starts_with("build_script_") {
+                continue;
+            }
             let Ok(mut f) = fs::File::open(&p) else {
                 continue;
             };
             let Ok(n) = f.read(&mut buf) else {
                 continue;
             };
-            let header = String::from_utf8_lossy(&buf[..n])
-                .replace('/', "\\")
-                .to_ascii_lowercase();
-            // Pick the workspace root if present, otherwise deepest matching project root.
+            let raw_header = String::from_utf8_lossy(&buf[..n]);
+            let header = raw_header.replace('/', "\\").to_ascii_lowercase();
+            let body = header
+                .split_once(':')
+                .map_or(header.as_str(), |(_, rhs)| rhs);
+            if body.trim().is_empty() {
+                continue;
+            }
+            checked += 1;
+
             let mut best_ws: Option<(usize, &LiveCargoProject)> = None;
             let mut best_leaf: Option<(usize, &LiveCargoProject)> = None;
-            for proj in projects {
+            for (idx, proj) in projects.iter().enumerate() {
                 let needle = format!("{}\\", proj.norm_root_lower.trim_end_matches('\\'));
-                if header.contains(&needle) {
+                if body.contains(&needle) {
                     let score = proj.norm_root_lower.len();
                     if proj.is_workspace {
                         if best_ws.is_none_or(|(bs, _)| score < bs) {
@@ -577,6 +643,8 @@ fn match_root_from_dep_files(
                     } else if best_leaf.is_none_or(|(bs, _)| score > bs) {
                         best_leaf = Some((score, proj));
                     }
+                } else if proj.member_subpaths.iter().any(|sub| body.contains(sub)) {
+                    rel_scores[idx] += 1;
                 }
             }
             if let Some((_, ws)) = best_ws {
@@ -587,7 +655,24 @@ fn match_root_from_dep_files(
             }
         }
     }
-    None
+
+    rel_scores
+        .iter()
+        .enumerate()
+        .filter(|(_, &cnt)| cnt > 0)
+        .max_by(|(ia, ca), (ib, cb)| {
+            let pa = &projects[*ia];
+            let pb = &projects[*ib];
+            let ra = pa.norm_root_lower.starts_with("r:");
+            let rb = pb.norm_root_lower.starts_with("r:");
+            ca.cmp(cb)
+                .then_with(|| pa.is_workspace.cmp(&pb.is_workspace))
+                .then_with(|| ra.cmp(&rb))
+        })
+        .map(|(idx, _)| {
+            let p = &projects[idx];
+            (p.pkg_name.clone(), p.root_dir.clone())
+        })
 }
 
 pub(super) fn resolve_bucket_workspace_hint(

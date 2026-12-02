@@ -20,7 +20,7 @@ use maint_win32::memory_pdh::round_n;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Host-native Win32 evaluator backed by `get_dir_stats_kernel` (with `FileId` hardlink dedup) and `ProbeEvaluation`.
@@ -515,7 +515,34 @@ fn sanitize_id_slug(raw: &str) -> String {
     out
 }
 
+const SAFE_PROGRAM_CACHE_SUBDIRS: &[&str] = &[
+    r"Cache\Cache_Data",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "CachedData",
+    "cache",
+    "logs",
+    r"Crashpad\reports",
+];
+
+fn find_safe_program_cache_subdir(root: &Path, policy: &Policy) -> Option<(PathBuf, u64)> {
+    let mut best_cache: Option<(PathBuf, u64)> = None;
+    for sub in SAFE_PROGRAM_CACHE_SUBDIRS {
+        let cand = root.join(sub);
+        if cand.is_dir() && !policy.is_protected_path(&cand) {
+            let b = get_dir_stats_kernel(&cand, HostRuleEvaluator::default().kernel_opts())
+                .physical_bytes;
+            if b >= 32 * 1_048_576 && best_cache.as_ref().is_none_or(|(_, bb)| b > *bb) {
+                best_cache = Some((cand, b));
+            }
+        }
+    }
+    best_cache
+}
+
 /// Discover unmanaged dormant tool/cache directories suitable for user registration into `policy.registered_autogc_paths`.
+/// Never recommends `aged_entries` deletion on `%LOCALAPPDATA%\Programs\<App>` binary roots; instead drills into verified cache subdirs or emits `T0_REPORT`.
 #[must_use]
 pub fn discover_autogc_candidate_paths(
     policy: &Policy,
@@ -542,7 +569,17 @@ pub fn discover_autogc_candidate_paths(
         if policy.is_protected_path(&d.path) {
             continue;
         }
-        let low = d.path.to_string_lossy().to_ascii_lowercase();
+        let mut target_path = d.path.clone();
+        let mut target_bytes = d.logical_bytes;
+        let mut is_uninstall_advisory = d.scope == "Programs";
+        if d.scope == "Programs" || d.scope == "AppData" {
+            if let Some((cp, cb)) = find_safe_program_cache_subdir(&d.path, policy) {
+                target_path = cp;
+                target_bytes = cb;
+                is_uninstall_advisory = false;
+            }
+        }
+        let low = target_path.to_string_lossy().to_ascii_lowercase();
         if registered_paths.contains(&low) {
             continue;
         }
@@ -552,7 +589,37 @@ pub fn discover_autogc_candidate_paths(
             .and_then(|s| s.to_str())
             .unwrap_or("cache");
         let origin = PathOriginSpec::Absolute {
-            path: d.path.display().to_string(),
+            path: target_path.display().to_string(),
+        };
+        let (matcher, action_tier, action_kind, title, note, scope_label) = if is_uninstall_advisory
+        {
+            (
+                RuleMatcherSpec::DirSize,
+                "T0_REPORT".to_owned(),
+                "None".to_owned(),
+                format!("闲置应用评估(勿直接删文件): {}", d.label),
+                format!(
+                    "由 discover_autogc_paths 发现的程序安装目录（已闲置 {} 天），仅建议核对后正规卸载，严禁按文件寿命直删",
+                    d.age_days
+                ),
+                "ProgramsAdvisory".to_owned(),
+            )
+        } else {
+            (
+                RuleMatcherSpec::AgedEntries {
+                    min_age_days: 14,
+                    exclude_regex: String::new(),
+                    stale_swap_vhdx_hours: None,
+                },
+                "T2_CONFIRM".to_owned(),
+                "RemovePathsSidecar".to_owned(),
+                format!("自动探测建议: {}", d.label),
+                format!(
+                    "由 discover_autogc_paths 自动发现（已闲置 {} 天），默认需确认后按旧条目清理",
+                    d.age_days
+                ),
+                d.scope.to_owned(),
+            )
         };
         let suggested_rule = AutoGcPathRuleSpec {
             id: sanitize_id_slug(leaf),
@@ -562,31 +629,24 @@ pub fn discover_autogc_candidate_paths(
                 ZONE_CACHES_BLINDSPOT.to_owned()
             },
             category: "CustomAutoGc".to_owned(),
-            title: format!("自动探测建议: {}", d.label),
+            title,
             origin,
-            matcher: RuleMatcherSpec::AgedEntries {
-                min_age_days: 14,
-                exclude_regex: String::new(),
-                stale_swap_vhdx_hours: None,
-            },
-            action_tier: "T2_CONFIRM".to_owned(),
-            action_kind: "RemovePathsSidecar".to_owned(),
+            matcher,
+            action_tier,
+            action_kind,
             safe_auto: false,
             min_reclaim_mb: 32,
             trigger_watermark: "YELLOW".to_owned(),
             lock_procs: Vec::new(),
-            note: format!(
-                "由 discover_autogc_paths 自动发现（已闲置 {} 天），默认需确认后按旧条目清理",
-                d.age_days
-            ),
+            note,
             enabled: true,
         };
         out.push(DiscoveredAutoGcSuggestion {
             label: d.label,
-            scope: d.scope.to_owned(),
-            path: d.path.display().to_string(),
-            bytes: d.logical_bytes,
-            mb: round_n(d.logical_bytes as f64 / 1_048_576.0, 1),
+            scope: scope_label,
+            path: target_path.display().to_string(),
+            bytes: target_bytes,
+            mb: round_n(target_bytes as f64 / 1_048_576.0, 1),
             age_days: d.age_days,
             suggested_rule,
         });
@@ -595,4 +655,34 @@ pub fn discover_autogc_candidate_paths(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_safe_program_cache_subdir, Policy};
+
+    #[test]
+    fn programs_binary_root_helper_emits_only_advisory_or_safe_cache_subdir() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let app_root = td.path().join("DummyApp");
+        let cache_dir = app_root.join(r"Cache\Cache_Data");
+        assert!(std::fs::create_dir_all(&cache_dir).is_ok());
+        assert!(std::fs::write(app_root.join("DummyApp.exe"), vec![0u8; 64 * 1024]).is_ok());
+        let big_cache = cache_dir.join("data_1");
+        assert!(std::fs::write(&big_cache, vec![1u8; 34 * 1024 * 1024]).is_ok());
+
+        let pol = Policy::default();
+        let hit = find_safe_program_cache_subdir(&app_root, &pol);
+        assert!(hit.is_some());
+        if let Some((p, bytes)) = hit {
+            assert!(p.ends_with(r"Cache\Cache_Data"));
+            assert!(bytes >= 32 * 1024 * 1024);
+        }
+
+        let no_cache_root = td.path().join("PureApp");
+        assert!(std::fs::create_dir_all(&no_cache_root).is_ok());
+        assert!(find_safe_program_cache_subdir(&no_cache_root, &pol).is_none());
+    }
 }
