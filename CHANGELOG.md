@@ -5,6 +5,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+### Added
+- **core,win32,analytics,cli**: Stage 15 manual ledger engine, generalized probes, and opt-in WSL clean (`7d47b32`)
+
+### Performance
+- **win32,analytics**: bound A1/A12/A14 hot paths and Quick interleaved emergency threshold (`fee74a9`)
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
