@@ -5,6 +5,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-02
+
 ### Added
 - **win32,daemons,analytics**: Stage 13 shutdown/reboot/sleep lifecycle hardening, boot-quiet AutoGC gating, and generalized WebView2/VHDX/SMART/DevDrive/devMemory probes
   - Spawn hidden top-level Win32 message pump in `maintd-user` / `maintd-sys` to capture `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `WM_POWERBROADCAST` (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`) with `NamedEvent::wait_any` and wall-clock deadline reconciliation
@@ -15,6 +17,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - **analytics,logs**: resolve post-cleanup `rUsedGb` / `watermarkAfter`, `AUDIT_ONLY` classification, `GC-09` LZX lossless permissions & source breakdown, `auto-gc-*.log` backfill-compatible item logging, `boot-snapshots.jsonl` ±60s `bootTimeUtc` deduplication, and `governor_tick` / `spike_alert` separation
+
+### Added
+- **win32,daemons,analytics**: Stage 13 lifecycle hardening, AutoGC precision, and generalized probes (`6083c52`)
+  - Spawn hidden top-level Win32 message pump in maintd-user/maintd-sys for WM_QUERYENDSESSION, WM_ENDSESSION, and WM_POWERBROADCAST (suspend/wake) with NamedEvent::wait_any and wall-clock deadline reconciliation
+  - Persist cleanShutdown, bootTimeUtc, lastCleanShutdownUtc, lastWakeUtc, and uncleanRestartDetected across daemon state files with orphaned autogc-active.json recovery
+  - Add boot_quiet_minutes deferral gate, --ignore-boot-quiet, AutoGc lock-holder diagnostics, only_zones targeted scanning, and parallelized LZX/sidecar/archive loops
+  - Fix post-cleanup rUsedGb/watermarkAfter, AUDIT_ONLY classification, GC-09 lossless AI LZX compression, auto-gc-*.log backfill parity, boot-snapshots +-60s dedup, and governor tick/spike separation
+  - Add governor EWMA burn-rate trigger, m6.heavyWorkerDetails rootHost attribution, m9.vhdxFootprints, DevDrive defenderAsyncFilter, and devMemory unindexed/error probes
 
 ## [0.2.5] - 2026-12-01
 
