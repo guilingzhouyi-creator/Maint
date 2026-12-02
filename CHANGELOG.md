@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
+### Added
+- **core,win32,analytics,cli**: Stage 19 runtime-dispatched AVX2/SSE2 simd_utf16, Aho-Corasick/memchr streams, typed SoA memcache, and ComputeGuard hardware safety (`ee766c6`)
+
 ## [0.7.0] - 2026-12-02
 
 ### Added
