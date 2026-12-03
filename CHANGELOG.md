@@ -5,6 +5,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-03
+
+### Added
+- **core,win32,analytics**: upgrade NT dir traversal, SWAR/SIMD & SSOT rules (`691c5a5`)
+  - Upgrade kernel directory scans to NtQueryDirectoryFileEx(FileIdFullDirectoryInformation) with Cloud Files placeholder guards and SHGetKnownFolderPath fallbacks
+  - Add SystemMemoryListInformation Standby 0..7 telemetry, zero-syscall KUSER_SHARED_DATA clock, 64-bit SWAR stack UTF-16 lowering, and ProcessTableSoA migration across hw_probe, governor, and discovery
+  - Centralize TOOLCHAIN_CACHE_ENV_KEYS and KNOWN_AGENT_STORE_SPECS in maint-core, add AcPatternMatcher USN dirty-zone classification and memchr trend prefilters, and expand Winapp2 and Kondo ecosystems
+
+### Changed
+- **repo,ci**: modernize v0.14.0 storefront, bilingual docs & CI pipelines (`7363733`)
+  - Refresh bilingual READMEs, AGENTS.md, and docs/ guides to Stage 31 (v0.14.0+) and add missing .mcp.json.example
+  - Upgrade ci.yml, bench.yml, release.yml, dependabot.yml, PR/Issue templates, and add security-audit.yml (RustSec + UTF-8/BOM/file-URI/commit-lint hygiene)
+
 ## [0.13.2] - 2026-12-03
 
 ### Fixed
