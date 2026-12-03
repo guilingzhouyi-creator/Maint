@@ -14,6 +14,6 @@ pub use pdh_sampler::{
 pub use processes::{
     compute_proc_perf_deltas, compute_top_io_rates, query_process_command_line,
     query_visible_window_pids, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
-    snapshot_process_names, snapshot_processes, terminate_process_pid, ProcPerfBaseline,
-    ProcPerfRates, WinProcessInfo, WinProcessName,
+    snapshot_process_names, snapshot_processes, snapshot_processes_soa, terminate_process_pid,
+    ProcPerfBaseline, ProcPerfRates, ProcessTableSoA, WinProcessInfo, WinProcessName,
 };

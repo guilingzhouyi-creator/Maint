@@ -1,4 +1,5 @@
 pub use maint_core::math::round_n;
+pub use maint_core::CompactName;
 use std::collections::HashMap;
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
@@ -48,6 +49,135 @@ pub struct WinProcessName {
     pub ppid: u32,
     pub name: String,
     pub name_lower: String,
+}
+
+/// Cache-friendly Structure-of-Arrays (SoA) Windows process table populated in a single
+/// `NtQuerySystemInformation` pass with inline [`CompactName`] (`22 B`) avoiding per-process heap allocations.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessTableSoA {
+    pub pids: Vec<u32>,
+    pub ppids: Vec<u32>,
+    pub names: Vec<CompactName>,
+    pub names_lower: Vec<CompactName>,
+    pub private_kb: Vec<u32>,
+    pub working_set_kb: Vec<u32>,
+    pub peak_ws_kb: Vec<u32>,
+    pub handle_counts: Vec<u32>,
+    pub threads: Vec<u32>,
+    pub page_faults: Vec<u32>,
+    pub create_filetime_100ns: Vec<u64>,
+    pub cpu_total_ms: Vec<f32>,
+}
+
+impl ProcessTableSoA {
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            pids: Vec::with_capacity(cap),
+            ppids: Vec::with_capacity(cap),
+            names: Vec::with_capacity(cap),
+            names_lower: Vec::with_capacity(cap),
+            private_kb: Vec::with_capacity(cap),
+            working_set_kb: Vec::with_capacity(cap),
+            peak_ws_kb: Vec::with_capacity(cap),
+            handle_counts: Vec::with_capacity(cap),
+            threads: Vec::with_capacity(cap),
+            page_faults: Vec::with_capacity(cap),
+            create_filetime_100ns: Vec::with_capacity(cap),
+            cpu_total_ms: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pids.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pids.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.pids.clear();
+        self.ppids.clear();
+        self.names.clear();
+        self.names_lower.clear();
+        self.private_kb.clear();
+        self.working_set_kb.clear();
+        self.peak_ws_kb.clear();
+        self.handle_counts.clear();
+        self.threads.clear();
+        self.page_faults.clear();
+        self.create_filetime_100ns.clear();
+        self.cpu_total_ms.clear();
+    }
+
+    /// Re-populate this SoA table in place without reallocating its 12 column vectors.
+    pub fn refresh_from_kernel(&mut self) {
+        self.clear();
+        for_each_nt_process_record(
+            None,
+            |pid, ppid, name, name_lower, spi, create_ft, cpu_ms| {
+                self.pids.push(pid);
+                self.ppids.push(ppid);
+                self.names.push(name);
+                self.names_lower.push(name_lower);
+                self.private_kb
+                    .push((spi.PrivatePageCount / 1024).min(u32::MAX as usize) as u32);
+                self.working_set_kb
+                    .push((spi.WorkingSetSize / 1024).min(u32::MAX as usize) as u32);
+                self.peak_ws_kb
+                    .push((spi.PeakWorkingSetSize / 1024).min(u32::MAX as usize) as u32);
+                self.handle_counts.push(spi.HandleCount);
+                self.threads.push(spi.NumberOfThreads);
+                self.page_faults.push(spi.Reserved4);
+                self.create_filetime_100ns.push(create_ft);
+                self.cpu_total_ms.push(cpu_ms as f32);
+            },
+        );
+    }
+
+    #[must_use]
+    pub fn total_private_mb(&self) -> f64 {
+        let sum_kb: u64 = self.private_kb.iter().map(|&k| u64::from(k)).sum();
+        round_n(sum_kb as f64 / 1024.0, 1)
+    }
+
+    #[must_use]
+    pub fn total_handles(&self) -> u64 {
+        self.handle_counts.iter().map(|&h| u64::from(h)).sum()
+    }
+
+    /// Materialize AoS [`WinProcessInfo`] records on demand for legacy consumers.
+    #[must_use]
+    pub fn to_win_process_infos(&self) -> Vec<WinProcessInfo> {
+        let mut out = Vec::with_capacity(self.len());
+        for i in 0..self.len() {
+            out.push(WinProcessInfo {
+                pid: self.pids[i],
+                ppid: self.ppids[i],
+                name: self.names[i].as_str().to_owned(),
+                name_lower: self.names_lower[i].as_str().to_owned(),
+                private_mb: round_n(f64::from(self.private_kb[i]) / 1024.0, 1),
+                working_set_mb: round_n(f64::from(self.working_set_kb[i]) / 1024.0, 1),
+                peak_ws_mb: round_n(f64::from(self.peak_ws_kb[i]) / 1024.0, 1),
+                handle_count: self.handle_counts[i],
+                threads: self.threads[i],
+                create_filetime_100ns: self.create_filetime_100ns[i],
+                cpu_total_ms: f64::from(self.cpu_total_ms[i]),
+                io_read_bytes: 0,
+                io_write_bytes: 0,
+                page_faults: self.page_faults[i],
+                gdi_objects: 0,
+                user_objects: 0,
+                exe_path: String::new(),
+            });
+        }
+        out
+    }
 }
 
 /// Lightweight ToolHelp process enumeration returning PID, PPID, and executable name without `NtQuerySystemInformation`.
@@ -237,9 +367,66 @@ fn collect_toolhelp_ppid_map() -> HashMap<u32, (u32, String)> {
     ppid_map
 }
 
-fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<WinProcessInfo> {
+fn decode_spi_names_compact(
+    spi: &SYSTEM_PROCESS_INFORMATION,
+    buf_base: usize,
+    buf_len: usize,
+    pid: u32,
+    fallback: &str,
+) -> (CompactName, CompactName) {
+    if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
+        let bptr = spi.ImageName.Buffer as usize;
+        let wchar_cnt = (spi.ImageName.Length as usize) / 2;
+        if bptr >= buf_base && bptr + wchar_cnt * 2 <= buf_base + buf_len {
+            // SAFETY: `ImageName.Buffer` points inside live `buf` within checked bounds.
+            let slice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
+            if slice.len() <= 64 && slice.iter().all(|&c| c < 0x80) {
+                let mut raw_buf = [0u8; 64];
+                let mut low_buf = [0u8; 64];
+                for (i, &w) in slice.iter().enumerate() {
+                    let b = w as u8;
+                    raw_buf[i] = b;
+                    low_buf[i] = b.to_ascii_lowercase();
+                }
+                let raw_s = std::str::from_utf8(&raw_buf[..slice.len()]).unwrap_or("");
+                let low_s = std::str::from_utf8(&low_buf[..slice.len()]).unwrap_or("");
+                let stem_s = if low_s.ends_with(".exe") {
+                    raw_s.get(..raw_s.len() - 4).unwrap_or(raw_s)
+                } else {
+                    raw_s
+                };
+                return (
+                    CompactName::from_str_slice(stem_s),
+                    CompactName::from_str_slice(low_s),
+                );
+            }
+            let (nm, low) = crate::simd_utf16::utf16_decode_with_lower(slice);
+            let stem = if low.ends_with(".exe") {
+                nm.get(..nm.len() - 4).unwrap_or(&nm)
+            } else {
+                &nm
+            };
+            return (CompactName::from_str_slice(stem), CompactName::from(low));
+        }
+    } else if pid == 0 {
+        return (
+            CompactName::from_str_slice("Idle"),
+            CompactName::from_str_slice("idle"),
+        );
+    }
+    let stem = fallback.strip_suffix(".exe").unwrap_or(fallback);
+    (
+        CompactName::from_str_slice(stem),
+        CompactName::from(fallback.to_ascii_lowercase()),
+    )
+}
+
+fn for_each_nt_process_record(
+    ppid_map: Option<&HashMap<u32, (u32, String)>>,
+    mut on_rec: impl FnMut(u32, u32, CompactName, CompactName, &SYSTEM_PROCESS_INFORMATION, u64, f64),
+) {
     let mut u64_buf = maint_core::global_aligned_u64_pool().acquire();
-    const INIT_U64S: usize = 65_536; // 512 KiB initial slab
+    const INIT_U64S: usize = 65_536;
     if u64_buf.len() < INIT_U64S {
         u64_buf.resize(INIT_U64S, 0);
     }
@@ -264,7 +451,7 @@ fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<Win
             u64_buf.resize(need_u64, 0);
             continue;
         }
-        return Vec::new();
+        return;
     }
 
     let valid_bytes = if (ret_len as usize) > 0 {
@@ -272,41 +459,24 @@ fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<Win
     } else {
         u64_buf.len() * std::mem::size_of::<u64>()
     };
-    // SAFETY: `u64_buf` is initialized for at least `valid_bytes` bytes; read-only view for iteration.
+    // SAFETY: `u64_buf` is initialized for at least `valid_bytes` bytes.
     let buf = unsafe { std::slice::from_raw_parts(u64_buf.as_ptr().cast::<u8>(), valid_bytes) };
-
-    let mut result = Vec::with_capacity(384);
+    let base_ptr = buf.as_ptr() as usize;
     let mut off = 0usize;
     while off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() <= buf.len() {
-        // SAFETY: alignment and bounds verified above; `read_unaligned` prevents unaligned UB on arbitrary offsets.
+        // SAFETY: alignment and bounds verified above.
         let spi = unsafe {
             std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<SYSTEM_PROCESS_INFORMATION>())
         };
         let pid = spi.UniqueProcessId as usize as u32;
         let (ppid, fallback_name) = ppid_map
-            .and_then(|m| m.get(&pid).cloned())
-            .unwrap_or_else(|| (spi.Reserved2 as usize as u32, String::new()));
+            .and_then(|m| m.get(&pid))
+            .map_or((spi.Reserved2 as usize as u32, ""), |(p, n)| {
+                (*p, n.as_str())
+            });
+        let (name, name_lower) =
+            decode_spi_names_compact(&spi, base_ptr, buf.len(), pid, fallback_name);
 
-        let (name, name_lower) = if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
-            let bptr = spi.ImageName.Buffer as usize;
-            let base_ptr = buf.as_ptr() as usize;
-            let wchar_cnt = (spi.ImageName.Length as usize) / 2;
-            if bptr >= base_ptr && bptr + wchar_cnt * 2 <= base_ptr + buf.len() {
-                // SAFETY: `ImageName.Buffer` points inside our live `buf` within checked bounds.
-                let slice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
-                crate::simd_utf16::utf16_decode_with_lower(slice)
-            } else {
-                let low = fallback_name.to_ascii_lowercase();
-                (fallback_name, low)
-            }
-        } else if pid == 0 {
-            ("Idle".to_owned(), "idle".to_owned())
-        } else {
-            let low = fallback_name.to_ascii_lowercase();
-            (fallback_name, low)
-        };
-
-        // NT `SYSTEM_PROCESS_INFORMATION` Reserved1[24..48]: CreateTime(24..32), UserTime(32..40), KernelTime(40..48).
         let create_ft = i64::from_le_bytes([
             spi.Reserved1[24],
             spi.Reserved1[25],
@@ -340,34 +510,50 @@ fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<Win
             spi.Reserved1[47],
         ])
         .max(0);
-
-        let stem = name.strip_suffix(".exe").unwrap_or(&name);
-        result.push(WinProcessInfo {
-            pid,
-            ppid,
-            name_lower,
-            name: stem.to_owned(),
-            private_mb: round_n(spi.PrivatePageCount as f64 / 1_048_576.0, 1),
-            working_set_mb: round_n(spi.WorkingSetSize as f64 / 1_048_576.0, 1),
-            peak_ws_mb: round_n(spi.PeakWorkingSetSize as f64 / 1_048_576.0, 1),
-            handle_count: spi.HandleCount,
-            threads: spi.NumberOfThreads,
-            create_filetime_100ns: create_ft,
-            cpu_total_ms: (user_100 + kern_100) as f64 / 10_000.0,
-            io_read_bytes: 0,
-            io_write_bytes: 0,
-            // NT `SYSTEM_PROCESS_INFORMATION::Reserved4` between `VirtualSize` and `PeakWorkingSetSize` is `PageFaultCount`.
-            page_faults: spi.Reserved4,
-            gdi_objects: 0,
-            user_objects: 0,
-            exe_path: String::new(),
-        });
+        let cpu_ms = (user_100 + kern_100) as f64 / 10_000.0;
+        on_rec(pid, ppid, name, name_lower, &spi, create_ft, cpu_ms);
 
         if spi.NextEntryOffset == 0 {
             break;
         }
         off = off.saturating_add(spi.NextEntryOffset as usize);
     }
+}
+
+/// Single-pass zero-string-alloc kernel process table stored in columnar [`ProcessTableSoA`] layout.
+#[must_use]
+pub fn snapshot_processes_soa() -> ProcessTableSoA {
+    let mut table = ProcessTableSoA::with_capacity(384);
+    table.refresh_from_kernel();
+    table
+}
+
+fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<WinProcessInfo> {
+    let mut result = Vec::with_capacity(384);
+    for_each_nt_process_record(
+        ppid_map,
+        |pid, ppid, name, name_lower, spi, create_ft, cpu_ms| {
+            result.push(WinProcessInfo {
+                pid,
+                ppid,
+                name_lower: name_lower.as_str().to_owned(),
+                name: name.as_str().to_owned(),
+                private_mb: round_n(spi.PrivatePageCount as f64 / 1_048_576.0, 1),
+                working_set_mb: round_n(spi.WorkingSetSize as f64 / 1_048_576.0, 1),
+                peak_ws_mb: round_n(spi.PeakWorkingSetSize as f64 / 1_048_576.0, 1),
+                handle_count: spi.HandleCount,
+                threads: spi.NumberOfThreads,
+                create_filetime_100ns: create_ft,
+                cpu_total_ms: cpu_ms,
+                io_read_bytes: 0,
+                io_write_bytes: 0,
+                page_faults: spi.Reserved4,
+                gdi_objects: 0,
+                user_objects: 0,
+                exe_path: String::new(),
+            });
+        },
+    );
     result
 }
 
@@ -675,5 +861,22 @@ pub fn compute_proc_perf_deltas(
             .map(|(_, gdi, usr, pid, nm)| format!("{nm}#{pid}:G{gdi}+U{usr}"))
             .collect(),
         io_bytes_map,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_table_soa_captures_live_processes_with_inline_names() {
+        let soa = snapshot_processes_soa();
+        assert!(!soa.is_empty());
+        assert_eq!(soa.pids.len(), soa.names.len());
+        assert_eq!(soa.pids.len(), soa.private_kb.len());
+        assert!(soa.pids.contains(&std::process::id()));
+        assert!(soa.total_private_mb() > 0.0);
+        let infos = soa.to_win_process_infos();
+        assert_eq!(infos.len(), soa.len());
     }
 }

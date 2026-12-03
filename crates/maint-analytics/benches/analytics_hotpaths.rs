@@ -219,16 +219,26 @@ fn main() {
             data[35_000] = (i % 40) as u8;
             let _ = std::fs::write(&p, data);
         }
-        let opts = maint_analytics::dedup::DedupOpts {
+        let opts_sha = maint_analytics::dedup::DedupOpts {
             root: td.path().to_path_buf(),
             min_kb: 64,
             refs_clone: false,
             dry_run: true,
             ignore_hw_guard: false,
             cache_dir: None,
+            algo: maint_analytics::dedup::DedupAlgo::Sha256,
         };
         runner.run("dedup_120_files_binary_sha", 2, 10, || {
-            maint_analytics::dedup::run_dedup(&pol, &opts)
+            maint_analytics::dedup::run_dedup(&pol, &opts_sha)
+                .map(|r| r.duplicate_files)
+                .unwrap_or(0)
+        });
+        let opts_blake3 = maint_analytics::dedup::DedupOpts {
+            algo: maint_analytics::dedup::DedupAlgo::Blake3,
+            ..opts_sha.clone()
+        };
+        runner.run("dedup_120_files_blake3", 2, 10, || {
+            maint_analytics::dedup::run_dedup(&pol, &opts_blake3)
                 .map(|r| r.duplicate_files)
                 .unwrap_or(0)
         });

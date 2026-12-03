@@ -1,17 +1,54 @@
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::{sha256_bytes_raw, sha256_file_raw};
-use maint_win32::filesystem_ntfs::{is_file_locked, is_refs_volume_path};
+use maint_core::{
+    group_sorted_collisions, partition_duplicates_by, sha256_bytes_raw, sha256_file_raw,
+    GuardedTarget, PathNodeId, PathTrieArena, SymId,
+};
+use maint_win32::filesystem_ntfs::{
+    is_file_locked, is_refs_volume_path, is_rotational_disk, query_file_first_lcn,
+    walk_files_worksteal,
+};
 use maint_win32::memory_pdh::round_n;
-use maint_win32::metadata_is_reparse_or_symlink;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DedupAlgo {
+    #[default]
+    Blake3,
+    Sha256,
+}
+
+impl DedupAlgo {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blake3 => "blake3",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("blake3").trim().to_ascii_lowercase().as_str() {
+            "sha256" | "sha-256" => Self::Sha256,
+            _ => Self::Blake3,
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Blake3 => 1,
+            Self::Sha256 => 2,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DedupOpts {
@@ -21,12 +58,17 @@ pub struct DedupOpts {
     pub dry_run: bool,
     pub ignore_hw_guard: bool,
     pub cache_dir: Option<PathBuf>,
+    pub algo: DedupAlgo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
-    #[serde(rename = "sha256")]
+    #[serde(rename = "sha256", default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
+    #[serde(rename = "digest", default)]
+    pub digest: String,
+    #[serde(rename = "digestAlgo", default)]
+    pub digest_algo: String,
     #[serde(rename = "fileBytes")]
     pub file_bytes: u64,
     #[serde(rename = "reclaimableBytes")]
@@ -38,6 +80,10 @@ pub struct DedupGroup {
 pub struct DedupReport {
     pub ok: bool,
     pub root: String,
+    #[serde(rename = "digestAlgo", default)]
+    pub digest_algo: String,
+    #[serde(rename = "lbaOrdered", default)]
+    pub lba_ordered: bool,
     #[serde(rename = "isRefsVolume")]
     pub is_refs_volume: bool,
     #[serde(rename = "dryRun")]
@@ -48,6 +94,8 @@ pub struct DedupReport {
     pub min_bytes: u64,
     #[serde(rename = "scannedFiles")]
     pub scanned_files: usize,
+    #[serde(rename = "hardlinksSkipped", default)]
+    pub hardlinks_skipped: usize,
     #[serde(rename = "sizeBuckets")]
     pub size_buckets: usize,
     #[serde(rename = "partialBuckets")]
@@ -72,8 +120,26 @@ pub struct DedupReport {
 }
 
 const EDGE_WINDOW: usize = 4096;
-const EDGE_CACHE_FILE: &str = "dedup-edge-cache.json";
+const EDGE_CACHE_FILE_BLAKE3: &str = "dedup-edge-cache-blake3.bin";
+const EDGE_CACHE_FILE_SHA256: &str = "dedup-edge-cache-sha256.bin";
+const LEGACY_EDGE_CACHE_BIN: &str = "dedup-edge-cache.bin";
+const LEGACY_EDGE_CACHE_JSON: &str = "dedup-edge-cache.json";
+const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED02";
 const EDGE_CACHE_MAX_ENTRIES: usize = 30_000;
+
+fn edge_cache_file_name(algo: DedupAlgo) -> &'static str {
+    match algo {
+        DedupAlgo::Blake3 => EDGE_CACHE_FILE_BLAKE3,
+        DedupAlgo::Sha256 => EDGE_CACHE_FILE_SHA256,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileCandidate {
+    len: u64,
+    write_ft: u64,
+    node: PathNodeId,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EdgeCacheEntry {
@@ -86,13 +152,6 @@ struct EdgeCacheEntry {
 struct EdgeCacheStore {
     schema: u32,
     entries: HashMap<String, EdgeCacheEntry>,
-}
-
-fn meta_mtime_ns(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
 }
 
 fn hex_to_hash32(hex: &str) -> Option<[u8; 32]> {
@@ -115,49 +174,144 @@ fn hash32_to_hex(h: &[u8; 32]) -> String {
     s
 }
 
-fn load_edge_cache(dir: Option<&Path>) -> HashMap<String, (u64, i64, [u8; 32])> {
+#[allow(clippy::type_complexity)]
+fn load_edge_cache(dir: Option<&Path>, algo: DedupAlgo) -> HashMap<String, (u64, i64, [u8; 32])> {
     let Some(d) = dir else {
         return HashMap::new();
     };
-    let p = d.join(EDGE_CACHE_FILE);
-    let Ok(raw) = std::fs::read_to_string(&p) else {
-        return HashMap::new();
-    };
-    let Ok(store) = serde_json::from_str::<EdgeCacheStore>(&raw) else {
-        return HashMap::new();
-    };
-    let mut map = HashMap::with_capacity(store.entries.len());
-    for (k, v) in store.entries {
-        if let Some(digest) = hex_to_hash32(&v.hash_hex) {
-            map.insert(k, (v.len, v.mtime_ns, digest));
+    for fname in [edge_cache_file_name(algo), LEGACY_EDGE_CACHE_BIN] {
+        let bin_p = d.join(fname);
+        if let Ok(raw) = std::fs::read(&bin_p) {
+            if raw.len() >= 11 && &raw[..6] == EDGE_CACHE_MAGIC && raw[6] == algo.tag() {
+                let count = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]) as usize;
+                let mut map = HashMap::with_capacity(count.min(EDGE_CACHE_MAX_ENTRIES));
+                let mut off = 11usize;
+                while off + 52 <= raw.len() && map.len() < EDGE_CACHE_MAX_ENTRIES {
+                    let len = u64::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                        raw[off + 4],
+                        raw[off + 5],
+                        raw[off + 6],
+                        raw[off + 7],
+                    ]);
+                    let mtime_ft = i64::from_le_bytes([
+                        raw[off + 8],
+                        raw[off + 9],
+                        raw[off + 10],
+                        raw[off + 11],
+                        raw[off + 12],
+                        raw[off + 13],
+                        raw[off + 14],
+                        raw[off + 15],
+                    ]);
+                    let mut digest = [0u8; 32];
+                    digest.copy_from_slice(&raw[off + 16..off + 48]);
+                    let plen = u32::from_le_bytes([
+                        raw[off + 48],
+                        raw[off + 49],
+                        raw[off + 50],
+                        raw[off + 51],
+                    ]) as usize;
+                    off += 52;
+                    if off + plen > raw.len() {
+                        break;
+                    }
+                    if let Ok(path_s) = std::str::from_utf8(&raw[off..off + plen]) {
+                        map.insert(path_s.to_owned(), (len, mtime_ft, digest));
+                    }
+                    off += plen;
+                }
+                return map;
+            }
         }
     }
-    map
+
+    if algo == DedupAlgo::Sha256 {
+        let json_p = d.join(LEGACY_EDGE_CACHE_JSON);
+        if let Ok(raw) = std::fs::read_to_string(&json_p) {
+            if let Ok(store) = serde_json::from_str::<EdgeCacheStore>(&raw) {
+                let mut map = HashMap::with_capacity(store.entries.len());
+                for (k, v) in store.entries {
+                    if let Some(digest) = hex_to_hash32(&v.hash_hex) {
+                        map.insert(k, (v.len, v.mtime_ns, digest));
+                    }
+                }
+                return map;
+            }
+        }
+    }
+    HashMap::new()
 }
 
-fn save_edge_cache(dir: Option<&Path>, map: &HashMap<String, (u64, i64, [u8; 32])>) {
+fn save_edge_cache(
+    dir: Option<&Path>,
+    algo: DedupAlgo,
+    map: &HashMap<String, (u64, i64, [u8; 32])>,
+) {
     let Some(d) = dir else {
         return;
     };
-    let mut entries: HashMap<String, EdgeCacheEntry> =
-        HashMap::with_capacity(map.len().min(EDGE_CACHE_MAX_ENTRIES));
-    for (k, (len, mtime_ns, digest)) in map.iter().take(EDGE_CACHE_MAX_ENTRIES) {
-        entries.insert(
-            k.clone(),
-            EdgeCacheEntry {
-                len: *len,
-                mtime_ns: *mtime_ns,
-                hash_hex: hash32_to_hex(digest),
-            },
-        );
+    let take_cnt = map.len().min(EDGE_CACHE_MAX_ENTRIES);
+    let mut raw = Vec::with_capacity(11 + take_cnt * 120);
+    raw.extend_from_slice(EDGE_CACHE_MAGIC);
+    raw.push(algo.tag());
+    raw.extend_from_slice(&(take_cnt as u32).to_le_bytes());
+    for (k, (len, mtime_ft, digest)) in map.iter().take(EDGE_CACHE_MAX_ENTRIES) {
+        let kb = k.as_bytes();
+        let Ok(plen) = u32::try_from(kb.len()) else {
+            continue;
+        };
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&mtime_ft.to_le_bytes());
+        raw.extend_from_slice(digest);
+        raw.extend_from_slice(&plen.to_le_bytes());
+        raw.extend_from_slice(kb);
     }
-    let store = EdgeCacheStore { schema: 1, entries };
-    if let Ok(json) = serde_json::to_string(&store) {
-        let _ = maint_core::write_atomic_utf8(&d.join(EDGE_CACHE_FILE), &json);
+    if std::fs::create_dir_all(d).is_ok() {
+        let target = d.join(edge_cache_file_name(algo));
+        let tmp = d.join(format!(
+            ".{}.{}.tmp",
+            edge_cache_file_name(algo),
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, &raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        }
     }
 }
 
-fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
+fn hash_slice_with(bytes: &[u8], algo: DedupAlgo) -> [u8; 32] {
+    match algo {
+        DedupAlgo::Blake3 => *blake3::hash(bytes).as_bytes(),
+        DedupAlgo::Sha256 => sha256_bytes_raw(bytes),
+    }
+}
+
+fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
+    match algo {
+        DedupAlgo::Sha256 => sha256_file_raw(path)
+            .map(|(d, _)| d)
+            .map_err(|e| std::io::Error::other(e.to_string())),
+        DedupAlgo::Blake3 => {
+            let mut f = File::open(path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = maint_core::global_io_buffer_pool().acquire();
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(*hasher.finalize().as_bytes())
+        }
+    }
+}
+
+fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
     let mut f = File::open(path)?;
     let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
     buf[..8].copy_from_slice(&len.to_le_bytes());
@@ -170,7 +324,7 @@ fn partial_hash_file(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
         let n_tail = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
         pos += n_tail;
     }
-    Ok(sha256_bytes_raw(&buf[..pos]))
+    Ok(hash_slice_with(&buf[..pos], algo))
 }
 
 fn is_excluded_dedup_dir(name: &str) -> bool {
@@ -179,7 +333,9 @@ fn is_excluded_dedup_dir(name: &str) -> bool {
         || name.eq_ignore_ascii_case("system volume information")
 }
 
-/// 3-stage duplicate detection (Size -> 4 KiB Head+Tail Partial Hash -> Full SHA-256) with optional ReFS block cloning.
+/// 3-stage duplicate detection (`Size -> 4 KiB Head+Tail Partial Hash -> Full BLAKE3/SHA-256`)
+/// backed by work-stealing `FileIdBothDirectoryInfo` traversal, `PathTrieArena` prefix compression,
+/// flat collision partitioning, optional HDD LBA ordering, and typestate ReFS block cloning.
 pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let hw = crate::compute_guard::evaluate_hardware_guard(
         &policy.hardware_guard,
@@ -188,148 +344,155 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     );
     let min_bytes = opts.min_kb.max(1).saturating_mul(1024);
     let is_refs = is_refs_volume_path(&opts.root);
-    let mut sized_files: Vec<(u64, i64, PathBuf)> = Vec::new();
-    let mut scanned_files = 0usize;
+    let is_hdd = is_rotational_disk(&opts.root).unwrap_or(false);
 
-    if opts.root.is_dir() {
-        let it = WalkDir::new(&opts.root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                if e.file_type().is_dir() {
-                    let nm = e.file_name().to_string_lossy();
-                    if is_excluded_dedup_dir(&nm) || policy.is_protected_path(e.path()) {
-                        return false;
-                    }
-                }
-                true
-            });
-        for ent in it.flatten() {
-            if !ent.file_type().is_file() {
-                continue;
-            }
-            let p = ent.path();
-            if policy.is_protected_path(p) {
-                continue;
-            }
-            let Ok(meta) = ent.metadata() else {
-                continue;
-            };
-            if metadata_is_reparse_or_symlink(&meta) {
-                continue;
-            }
-            let len = meta.len();
-            if len < min_bytes {
-                continue;
-            }
-            let mtime_ns = meta_mtime_ns(&meta);
-            scanned_files += 1;
-            sized_files.push((len, mtime_ns, p.to_path_buf()));
-        }
-    }
-
-    // Flat sort + contiguous grouping replaces HashMap<u64, Vec<(PathBuf, i64)>> (~203 KiB RawTable bloat).
-    sized_files.sort_unstable_by_key(|item| item.0);
-    let mut size_candidates: Vec<(u64, PathBuf, i64)> = Vec::new();
-    let mut size_buckets = 0usize;
-    for grp in sized_files.chunk_by(|a, b| a.0 == b.0) {
-        if grp.len() >= 2 {
-            size_buckets += 1;
-            for (sz, mt, p) in grp {
-                size_candidates.push((*sz, p.clone(), *mt));
-            }
-        }
-    }
-
-    // Stage 2: Parallel 4 KiB head + tail partial hash with optional persistent edge cache (Czkawka pattern)
-    let mut edge_cache = load_edge_cache(opts.cache_dir.as_deref());
-    let mut cached_hits: Vec<(u64, [u8; 32], PathBuf)> = Vec::new();
-    let mut to_hash: Vec<(u64, PathBuf, i64)> = Vec::new();
-    for (sz, p, mt) in size_candidates {
-        let key = p.to_string_lossy().to_ascii_lowercase();
-        if let Some(&(c_len, c_mt, c_hash)) = edge_cache.get(&key) {
-            if c_len == sz && c_mt == mt {
-                cached_hits.push((sz, c_hash, p));
-                continue;
-            }
-        }
-        to_hash.push((sz, p, mt));
-    }
-    let fresh_hits: Vec<(u64, [u8; 32], PathBuf, i64)> = crate::compute_guard::run_in_bounded_pool(
-        hw.effective_threads,
-        hw.background_io_priority,
-        || {
-            to_hash
-                .into_par_iter()
-                .filter_map(|(sz, p, mt)| {
-                    let ph = partial_hash_file(&p, sz).ok()?;
-                    Some((sz, ph, p, mt))
-                })
-                .collect()
-        },
-    );
-    let cache_dirty = !fresh_hits.is_empty() && opts.cache_dir.is_some();
-    for (sz, ph, p, mt) in fresh_hits {
-        if opts.cache_dir.is_some() {
-            edge_cache.insert(p.to_string_lossy().to_ascii_lowercase(), (sz, mt, ph));
-        }
-        cached_hits.push((sz, ph, p));
-    }
-    if cache_dirty {
-        save_edge_cache(opts.cache_dir.as_deref(), &edge_cache);
-    }
-
-    let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-    for (sz, ph, p) in cached_hits {
-        by_partial.entry((sz, ph)).or_default().push(p);
-    }
-    let partial_candidates: Vec<(u64, PathBuf)> = by_partial
-        .into_iter()
-        .filter(|(_, paths)| paths.len() >= 2)
-        .flat_map(|((sz, _), paths)| paths.into_iter().map(move |p| (sz, p)))
-        .collect();
-    let partial_buckets = {
-        let mut s = std::collections::HashSet::new();
-        for (sz, _) in &partial_candidates {
-            s.insert(*sz);
-        }
-        s.len()
+    // Stage 0: Parallel work-stealing NTFS kernel walk + PathTrieArena prefix compression.
+    let walked = if opts.root.is_dir() {
+        walk_files_worksteal(&opts.root, hw.effective_threads, &|nm, p| {
+            !is_excluded_dedup_dir(nm) && !policy.is_protected_path(p)
+        })
+    } else {
+        Vec::new()
     };
 
-    // Stage 3: Parallel full-file SHA-256 verification inside hardware-bounded pool
-    let full_hits: Vec<(u64, [u8; 32], PathBuf)> = crate::compute_guard::run_in_bounded_pool(
+    let mut arena = PathTrieArena::with_capacity(walked.len().max(16));
+    let mut candidates: Vec<FileCandidate> = Vec::with_capacity(walked.len());
+    let mut seen_file_ids: HashSet<u64> = HashSet::with_capacity(walked.len().min(65_536));
+    let mut scanned_files = 0usize;
+    let mut hardlinks_skipped = 0usize;
+    for f in walked {
+        if f.len < min_bytes || policy.is_protected_path(&f.path) {
+            continue;
+        }
+        if f.file_id != 0 && !seen_file_ids.insert(f.file_id) {
+            hardlinks_skipped += 1;
+            continue;
+        }
+        scanned_files += 1;
+        let node = arena.push_path(None, &f.path);
+        candidates.push(FileCandidate {
+            len: f.len,
+            write_ft: f.write_ft,
+            node,
+        });
+    }
+
+    // Stage 1: Flat-sort duplicate size buckets (`partition_duplicates_by`).
+    let size_groups = partition_duplicates_by(candidates, |c| Some(c.len));
+    let size_buckets = size_groups.len();
+    let mut size_candidates: Vec<(FileCandidate, PathBuf, String)> = Vec::new();
+    let mut path_scratch = String::with_capacity(128);
+    let mut sym_scratch: Vec<SymId> = Vec::with_capacity(16);
+    for (_, grp) in size_groups {
+        for cand in grp {
+            arena.materialize_into(cand.node, &mut path_scratch, &mut sym_scratch);
+            let pb = PathBuf::from(&path_scratch);
+            let key_low = path_scratch.to_ascii_lowercase();
+            size_candidates.push((cand, pb, key_low));
+        }
+    }
+
+    const LCN_UNQUERIED: u64 = u64::MAX - 1;
+    // Stage 2: Parallel 4 KiB head+tail partial hash + per-algo compact binary edge cache.
+    let mut edge_cache = load_edge_cache(opts.cache_dir.as_deref(), opts.algo);
+    let mut cached_hits: Vec<(u64, [u8; 32], PathBuf, u64)> =
+        Vec::with_capacity(size_candidates.len());
+    let mut to_hash: Vec<(u64, PathBuf, i64, String, u64)> = Vec::new();
+    for (cand, pb, key_low) in size_candidates {
+        let mtime_ft = cand.write_ft.min(i64::MAX as u64) as i64;
+        if let Some(&(c_len, c_mt, c_hash)) = edge_cache.get(&key_low) {
+            if c_len == cand.len && c_mt == mtime_ft {
+                cached_hits.push((cand.len, c_hash, pb, LCN_UNQUERIED));
+                continue;
+            }
+        }
+        let lcn = if is_hdd {
+            query_file_first_lcn(&pb).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        to_hash.push((cand.len, pb, mtime_ft, key_low, lcn));
+    }
+    if is_hdd && to_hash.len() > 1 {
+        to_hash.sort_unstable_by_key(|x| x.4);
+    }
+
+    let algo = opts.algo;
+    let fresh_hits: Vec<(u64, [u8; 32], PathBuf, i64, String, u64)> =
+        crate::compute_guard::run_in_bounded_pool(
+            hw.effective_threads,
+            hw.background_io_priority,
+            || {
+                to_hash
+                    .into_par_iter()
+                    .filter_map(|(sz, p, mt, key_low, lcn)| {
+                        let ph = partial_hash_file(&p, sz, algo).ok()?;
+                        Some((sz, ph, p, mt, key_low, lcn))
+                    })
+                    .collect()
+            },
+        );
+    let cache_dirty = !fresh_hits.is_empty() && opts.cache_dir.is_some();
+    for (sz, ph, p, mt, key_low, lcn) in fresh_hits {
+        if opts.cache_dir.is_some() {
+            edge_cache.insert(key_low, (sz, mt, ph));
+        }
+        cached_hits.push((sz, ph, p, lcn));
+    }
+    if cache_dirty {
+        save_edge_cache(opts.cache_dir.as_deref(), algo, &edge_cache);
+    }
+
+    type PartialBucketEntry = ((u64, [u8; 32]), (PathBuf, u64));
+    let partial_keyed: Vec<PartialBucketEntry> = cached_hits
+        .into_iter()
+        .map(|(sz, ph, p, lcn)| ((sz, ph), (p, lcn)))
+        .collect();
+    let partial_groups = group_sorted_collisions(partial_keyed);
+    let partial_buckets = partial_groups.len();
+    let mut partial_candidates: Vec<(u64, PathBuf, u64)> = Vec::new();
+    for ((sz, _), grp) in partial_groups {
+        for (p, known_lcn) in grp {
+            let lcn = if is_hdd {
+                if known_lcn == LCN_UNQUERIED {
+                    query_file_first_lcn(&p).unwrap_or(u64::MAX)
+                } else {
+                    known_lcn
+                }
+            } else {
+                0
+            };
+            partial_candidates.push((sz, p, lcn));
+        }
+    }
+    if is_hdd && partial_candidates.len() > 1 {
+        partial_candidates.sort_unstable_by_key(|x| x.2);
+    }
+
+    // Stage 3: Parallel full-file verification (`BLAKE3` / `SHA-256`) + flat collision grouping.
+    let full_keyed: Vec<((u64, [u8; 32]), PathBuf)> = crate::compute_guard::run_in_bounded_pool(
         hw.effective_threads,
         hw.background_io_priority,
         || {
             partial_candidates
                 .into_par_iter()
-                .filter_map(|(sz, p)| {
-                    let (digest, _) = sha256_file_raw(&p).ok()?;
-                    Some((sz, digest, p))
+                .filter_map(|(sz, p, _)| {
+                    let digest = hash_file_stream_with(&p, algo).ok()?;
+                    Some(((sz, digest), p))
                 })
                 .collect()
         },
     );
+    let full_groups = group_sorted_collisions(full_keyed);
 
-    let mut by_full: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-    for (sz, digest, p) in full_hits {
-        by_full.entry((sz, digest)).or_default().push(p);
-    }
-
-    let mut groups: Vec<DedupGroup> = Vec::new();
+    let mut groups: Vec<DedupGroup> = Vec::with_capacity(full_groups.len());
     let mut duplicate_files = 0usize;
     let mut reclaimable_bytes = 0u64;
     let mut cloned_files = 0usize;
     let mut cloned_bytes = 0u64;
     let mut skipped_reasons: BTreeMap<String, usize> = BTreeMap::new();
 
-    for ((file_bytes, digest_raw), mut paths) in by_full {
-        if paths.len() < 2 {
-            continue;
-        }
+    for ((file_bytes, digest_raw), mut paths) in full_groups {
         paths.sort();
         let dup_cnt = paths.len() - 1;
         duplicate_files += dup_cnt;
@@ -344,35 +507,51 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             } else {
                 let src = &paths[0];
                 for dup in paths.iter().skip(1) {
-                    if is_file_locked(dup) || is_file_locked(src) {
-                        *skipped_reasons.entry("file_locked".to_owned()).or_insert(0) += 1;
-                        continue;
-                    }
-                    match clone_file_extents_refs(src, dup) {
-                        Ok(RefsCloneOutcome::Cloned { logical_bytes, .. }) => {
-                            cloned_files += 1;
-                            cloned_bytes = cloned_bytes.saturating_add(logical_bytes);
-                        }
-                        Ok(RefsCloneOutcome::SkippedUnsupported(reason)) => {
+                    let validated = GuardedTarget::new((src.as_path(), dup.as_path()))
+                        .validate_with(|(s, d)| {
+                            if policy.is_protected_path(s) || policy.is_protected_path(d) {
+                                return Err("protected_path");
+                            }
+                            if is_file_locked(s) || is_file_locked(d) {
+                                return Err("file_locked");
+                            }
+                            Ok(())
+                        });
+                    match validated {
+                        Err(reason) => {
                             *skipped_reasons.entry(reason.to_owned()).or_insert(0) += 1;
                         }
-                        Err(_) => {
-                            *skipped_reasons
-                                .entry("clone_ioctl_failed".to_owned())
-                                .or_insert(0) += 1;
+                        Ok(guarded) => {
+                            let (s, d) = guarded.into_inner();
+                            match clone_file_extents_refs(s, d) {
+                                Ok(RefsCloneOutcome::Cloned { logical_bytes, .. }) => {
+                                    cloned_files += 1;
+                                    cloned_bytes = cloned_bytes.saturating_add(logical_bytes);
+                                }
+                                Ok(RefsCloneOutcome::SkippedUnsupported(reason)) => {
+                                    *skipped_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+                                }
+                                Err(_) => {
+                                    *skipped_reasons
+                                        .entry("clone_ioctl_failed".to_owned())
+                                        .or_insert(0) += 1;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        let mut hex_buf = String::with_capacity(64);
-        for b in digest_raw {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex_buf, "{b:02x}");
-        }
+        let hex_buf = hash32_to_hex(&digest_raw);
         groups.push(DedupGroup {
-            sha256: hex_buf,
+            sha256: if algo == DedupAlgo::Sha256 {
+                hex_buf.clone()
+            } else {
+                String::new()
+            },
+            digest: hex_buf,
+            digest_algo: algo.as_str().to_owned(),
             file_bytes,
             reclaimable_bytes: grp_recl,
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
@@ -386,11 +565,14 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     Ok(DedupReport {
         ok: true,
         root: opts.root.display().to_string(),
+        digest_algo: algo.as_str().to_owned(),
+        lba_ordered: is_hdd,
         is_refs_volume: is_refs,
         dry_run: opts.dry_run,
         refs_clone_requested: opts.refs_clone,
         min_bytes,
         scanned_files,
+        hardlinks_skipped,
         size_buckets,
         partial_buckets,
         duplicate_groups,
@@ -434,6 +616,9 @@ mod tests {
 
         assert!(fs::write(&f1, &payload_a).is_ok());
         assert!(fs::write(&f2, &payload_a).is_ok());
+        // Hardlink of f1 must NOT be double-counted as reclaimable duplicate bytes on NTFS/ReFS.
+        let f_hl = sub.join("a1_hardlink.bin");
+        let hl_created = fs::hard_link(&f1, &f_hl).is_ok();
         assert!(fs::write(&f_mid_diff, &payload_b).is_ok());
         assert!(fs::write(&f_small, b"tiny").is_ok());
         assert!(fs::write(&f_git, &payload_a).is_ok());
@@ -454,13 +639,18 @@ mod tests {
         assert!(rep.is_ok(), "dedup failed: {rep:?}");
         if let Ok(r) = rep {
             assert_eq!(r.scanned_files, 3);
+            if hl_created {
+                assert_eq!(r.hardlinks_skipped, 1);
+            }
             assert_eq!(r.duplicate_groups, 1);
             assert_eq!(r.duplicate_files, 1);
             assert_eq!(r.reclaimable_bytes, 70 * 1024);
             assert_eq!(r.cloned_files, 0);
             assert!(r.dry_run);
+            assert_eq!(r.groups[0].sha256, "");
+            assert_eq!(r.groups[0].digest.len(), 64);
         }
-        assert!(cache_dir.join(EDGE_CACHE_FILE).is_file());
+        assert!(cache_dir.join(EDGE_CACHE_FILE_BLAKE3).is_file());
         let rep2 = run_dedup(
             &pol,
             &DedupOpts {
@@ -468,10 +658,37 @@ mod tests {
                 min_kb: 64,
                 refs_clone: false,
                 dry_run: true,
-                cache_dir: Some(cache_dir),
+                cache_dir: Some(cache_dir.clone()),
+                algo: DedupAlgo::Blake3,
                 ..Default::default()
             },
         );
-        assert_eq!(rep2.map(|r| r.duplicate_files).ok(), Some(1));
+        assert!(rep2.is_ok());
+        if let Ok(r2) = rep2 {
+            assert_eq!(r2.duplicate_files, 1);
+            assert_eq!(r2.digest_algo, "blake3");
+        }
+
+        let rep_sha = run_dedup(
+            &pol,
+            &DedupOpts {
+                root: root.to_path_buf(),
+                min_kb: 64,
+                refs_clone: false,
+                dry_run: true,
+                cache_dir: Some(cache_dir.clone()),
+                algo: DedupAlgo::Sha256,
+                ..Default::default()
+            },
+        );
+        assert!(rep_sha.is_ok());
+        if let Ok(rs) = rep_sha {
+            assert_eq!(rs.duplicate_files, 1);
+            assert_eq!(rs.digest_algo, "sha256");
+            assert_eq!(rs.groups[0].sha256.len(), 64);
+            assert_eq!(rs.groups[0].sha256, rs.groups[0].digest);
+        }
+        assert!(cache_dir.join(EDGE_CACHE_FILE_BLAKE3).is_file());
+        assert!(cache_dir.join(EDGE_CACHE_FILE_SHA256).is_file());
     }
 }

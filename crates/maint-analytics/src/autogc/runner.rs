@@ -10,7 +10,8 @@ use super::scanners::{
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
 use crate::scan_zones::{
-    select_interleaved_zones, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry, ZoneProbeInput,
+    build_usn_dirty_zone_mask, resolve_c_usn_dirty_prefixes, select_interleaved_zones_with_dirty,
+    ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry, ZoneProbeInput,
 };
 use chrono::Utc;
 use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
@@ -460,6 +461,8 @@ fn run_auto_gc_inner(
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
     let mut zone_store = ScanZoneCacheStore::load(out_dir);
     let c_usn_head = crate::scan_zones::resolve_c_usn_head(&sys_drv, out_dir);
+    let dirty_prefixes = resolve_c_usn_dirty_prefixes(out_dir);
+    let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
     let use_interleaved = opts.interleaved
         && opts.only_zones.is_empty()
         && !opts.all_zones
@@ -467,7 +470,7 @@ fn run_auto_gc_inner(
         && data_watermark == "GREEN"
         && !opts.force_cargo_sweep
         && !opts.include_dormant_scan;
-    let zone_sel = select_interleaved_zones(
+    let zone_sel = select_interleaved_zones_with_dirty(
         &zone_store.autogc,
         &mut zone_store.next_autogc_cursor,
         &ZoneProbeInput {
@@ -481,6 +484,7 @@ fn run_auto_gc_inner(
             has_dev_drive: dev_root_opt.is_some(),
             c_usn_head,
         },
+        dirty_zone_mask,
     );
     let active_zone_set: std::collections::HashSet<ScanZone> = if !opts.only_zones.is_empty() {
         opts.only_zones.iter().copied().collect()

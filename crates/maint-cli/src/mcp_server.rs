@@ -1631,6 +1631,7 @@ struct EventLogArgs {
 struct DedupArgs {
     path: Option<String>,
     min_kb: Option<u64>,
+    algo: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1689,6 +1690,7 @@ fn exec_dedup(
             dry_run: true,
             ignore_hw_guard: false,
             cache_dir: Some(out_dir.join("state")),
+            algo: maint_analytics::dedup::DedupAlgo::from_str_opt(a.algo.as_deref()),
         },
     )?)
 }

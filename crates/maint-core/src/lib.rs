@@ -1,3 +1,4 @@
+pub mod arena;
 pub mod capabilities;
 pub mod changelog;
 pub mod config;
@@ -16,6 +17,10 @@ pub mod store;
 pub mod sync;
 pub mod version;
 
+pub use arena::{
+    group_sorted_collisions, partition_duplicates_by, CompactName, GuardedTarget, InlineText,
+    PathNodeId, PathTrieArena, StringInterner, SymId, Unchecked, Validated,
+};
 pub use capabilities::{
     build_capability_registry, init_maint_home, init_maint_home_with_network, CapabilityRegistry,
     InitReport, NetworkInitMode, NetworkManagementDisclosure, ProbeSnapshot,

@@ -1,4 +1,5 @@
 pub mod doh;
+pub mod event_ring;
 pub mod filesystem_ntfs;
 pub mod hw_guard;
 pub mod memory_pdh;
@@ -23,20 +24,23 @@ pub use doh::{
     set_doh_resolver, set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohGuardReport,
     DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
+pub use event_ring::{query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing};
 pub use filesystem_ntfs::{
     get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, get_physical_file_size,
-    is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path, query_drive_free_gb,
-    query_file_sparse_flag, query_fixed_volumes, remove_tree_safe, schedule_delete_on_reboot,
-    stat_file_physical, DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo,
+    is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path, is_rotational_disk,
+    query_drive_free_gb, query_file_first_lcn, query_file_sparse_flag, query_fixed_volumes,
+    remove_tree_safe, schedule_delete_on_reboot, stat_file_physical, walk_files_worksteal,
+    DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
 };
 pub use hw_guard::{query_max_nvme_temp_c_cached, BackgroundThreadPriorityGuard};
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
     query_cpu_hardware_info, query_os_memory_quick, query_power_and_idle_status,
     query_process_command_line, query_visible_window_pids, round_n, snapshot_proc_perf_baseline,
-    snapshot_process_io_bytes, snapshot_process_names, snapshot_processes, terminate_process_pid,
-    CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot,
-    PowerAndIdleStatus, ProcPerfBaseline, ProcPerfRates, WinProcessInfo, WinProcessName,
+    snapshot_process_io_bytes, snapshot_process_names, snapshot_processes, snapshot_processes_soa,
+    terminate_process_pid, CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick, PdhSampler,
+    PerfSnapshot, PowerAndIdleStatus, ProcPerfBaseline, ProcPerfRates, ProcessTableSoA,
+    WinProcessInfo, WinProcessName,
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
@@ -81,7 +85,9 @@ pub use sys_info::{
     PathShadowAudit, ReliabilityEventSummary,
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
-pub use usn_journal::{query_ntfs_usn_head, UsnJournalHead};
+pub use usn_journal::{
+    query_ntfs_usn_head, read_usn_dirty_parents, UsnDirtySummary, UsnJournalHead,
+};
 pub use win_tasks::{
     build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, run_scheduled_task,
     set_scheduled_task_enabled, stop_scheduled_task, MaintTaskSpec, MaintTaskTrigger,

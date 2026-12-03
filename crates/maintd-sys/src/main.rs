@@ -1,5 +1,9 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "mimalloc-alloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod supervisor;
 
 use maint_core::config::{expand_env_vars, Policy, PortsConfig};
@@ -169,7 +173,80 @@ struct SysStateSnap<'a> {
     last_wake_utc: Option<&'a str>,
     config_generation: u64,
     hot_reload_lkg: bool,
+    telemetry: &'a UsnTelemetryBatch,
+}
+
+struct UsnTelemetryBatch {
     usn_journal: Option<maint_win32::usn_journal::UsnJournalHead>,
+    dirty_prefixes: Vec<String>,
+    ring_drained: usize,
+    last_event_kind: Option<&'static str>,
+    last_event_qpc: u64,
+}
+
+struct UsnDirtyTracker {
+    prev_head: Option<maint_win32::usn_journal::UsnJournalHead>,
+    ring: maint_win32::LockFreeRing<maint_win32::KernelEventSample, 64>,
+}
+
+impl UsnDirtyTracker {
+    const fn new() -> Self {
+        Self {
+            prev_head: None,
+            ring: maint_win32::LockFreeRing::new(),
+        }
+    }
+
+    fn record_event(&self, kind: maint_win32::KernelEventKind, count_or_pid: u32) {
+        let _ = self
+            .ring
+            .try_push(maint_win32::KernelEventSample::now(kind, count_or_pid));
+    }
+
+    fn drain_telemetry(&mut self) -> (usize, Option<&'static str>, u64) {
+        let mut drained = Vec::new();
+        let n = self.ring.drain_batch(&mut drained, 64);
+        let last = drained.last().copied();
+        let kind_str = last.map(|ev| match ev.kind {
+            maint_win32::KernelEventKind::UsnDirtyTick => "UsnDirtyTick",
+            maint_win32::KernelEventKind::ProcessSample => "ProcessSample",
+            maint_win32::KernelEventKind::ConfigHotReload => "ConfigHotReload",
+            maint_win32::KernelEventKind::BridgeRestart => "BridgeRestart",
+        });
+        (n, kind_str, last.map_or(0, |ev| ev.qpc_ticks))
+    }
+
+    fn collect(&mut self, sys_drive: &str) -> UsnTelemetryBatch {
+        let cur = maint_win32::usn_journal::query_ntfs_usn_head(sys_drive);
+        let mut dirty_prefixes = Vec::new();
+        if let (Some(prev), Some(now_h)) = (self.prev_head, cur) {
+            if prev.journal_id == now_h.journal_id && now_h.next_usn > prev.next_usn {
+                if let Some(summary) = maint_win32::usn_journal::read_usn_dirty_parents(
+                    sys_drive,
+                    prev.next_usn,
+                    now_h.journal_id,
+                    512,
+                ) {
+                    dirty_prefixes = summary.dirty_paths;
+                    self.record_event(
+                        maint_win32::KernelEventKind::UsnDirtyTick,
+                        summary.records_read.min(u32::MAX as usize) as u32,
+                    );
+                }
+            }
+        }
+        if cur.is_some() {
+            self.prev_head = cur;
+        }
+        let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
+        UsnTelemetryBatch {
+            usn_journal: cur,
+            dirty_prefixes,
+            ring_drained,
+            last_event_kind,
+            last_event_qpc,
+        }
+    }
 }
 
 fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
@@ -194,8 +271,12 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         "lastWakeUtc": snap.last_wake_utc,
         "configGeneration": snap.config_generation,
         "hotReloadLkg": snap.hot_reload_lkg,
-        "cUsnJournalId": snap.usn_journal.map(|u| u.journal_id),
-        "cNextUsn": snap.usn_journal.map(|u| u.next_usn),
+        "cUsnJournalId": snap.telemetry.usn_journal.map(|u| u.journal_id),
+        "cNextUsn": snap.telemetry.usn_journal.map(|u| u.next_usn),
+        "cUsnDirtyPrefixes": &snap.telemetry.dirty_prefixes,
+        "kernelRingDrained": snap.telemetry.ring_drained,
+        "lastKernelEventKind": snap.telemetry.last_event_kind,
+        "lastKernelEventQpc": snap.telemetry.last_event_qpc,
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
@@ -439,6 +520,8 @@ fn main() {
         );
     }
     let mut last_wake_utc: Option<String> = None;
+    let mut usn_tracker = UsnDirtyTracker::new();
+    let init_telem = usn_tracker.collect(&policy.resolved_system_drive());
 
     write_sys_state_snapshot(
         &state_path,
@@ -461,9 +544,7 @@ fn main() {
             last_wake_utc: None,
             config_generation: cfg_generation,
             hot_reload_lkg,
-            usn_journal: maint_win32::usn_journal::query_ntfs_usn_head(
-                &policy.resolved_system_drive(),
-            ),
+            telemetry: &init_telem,
         },
     );
 
@@ -554,6 +635,10 @@ fn main() {
                         stable_hits = 0;
                     }
                     state_changed = true;
+                    usn_tracker.record_event(
+                        maint_win32::KernelEventKind::ConfigHotReload,
+                        cfg_generation.min(u32::MAX as u64) as u32,
+                    );
                     append_svc_log(
                         &svc_log,
                         "INFO",
@@ -571,6 +656,7 @@ fn main() {
         }
         if !bridge_enabled {
             if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
+                let telem = usn_tracker.collect(&policy.resolved_system_drive());
                 write_sys_state_snapshot(
                     &state_path,
                     &SysStateSnap {
@@ -588,9 +674,7 @@ fn main() {
                         last_wake_utc: last_wake_utc.as_deref(),
                         config_generation: cfg_generation,
                         hot_reload_lkg,
-                        usn_journal: maint_win32::usn_journal::query_ntfs_usn_head(
-                            &policy.resolved_system_drive(),
-                        ),
+                        telemetry: &telem,
                     },
                 );
                 last_snap = Instant::now();
@@ -798,6 +882,11 @@ fn main() {
                         if bound {
                             port_down_streak = 0;
                             last_port_ready = Some(true);
+                            let bridge_pid = child.as_ref().map_or(0, std::process::Child::id);
+                            usn_tracker.record_event(
+                                maint_win32::KernelEventKind::BridgeRestart,
+                                bridge_pid,
+                            );
                         } else {
                             rapid_fails = rapid_fails.saturating_add(1);
                             let idx = (rapid_fails.saturating_sub(1) as usize)
@@ -829,8 +918,7 @@ fn main() {
         }
 
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
-            let usn_journal =
-                maint_win32::usn_journal::query_ntfs_usn_head(&policy.resolved_system_drive());
+            let telem = usn_tracker.collect(&policy.resolved_system_drive());
             write_sys_state_snapshot(
                 &state_path,
                 &SysStateSnap {
@@ -848,7 +936,7 @@ fn main() {
                     last_wake_utc: last_wake_utc.as_deref(),
                     config_generation: cfg_generation,
                     hot_reload_lkg,
-                    usn_journal,
+                    telemetry: &telem,
                 },
             );
             last_snap = Instant::now();
@@ -881,8 +969,7 @@ fn main() {
         .collect();
     stop_all_bridges(&mut child, &final_pids);
     let clean_ts = now_iso_utc();
-    let usn_journal =
-        maint_win32::usn_journal::query_ntfs_usn_head(&policy.resolved_system_drive());
+    let telem = usn_tracker.collect(&policy.resolved_system_drive());
     write_sys_state_snapshot(
         &state_path,
         &SysStateSnap {
@@ -900,7 +987,7 @@ fn main() {
             last_wake_utc: last_wake_utc.as_deref(),
             config_generation: cfg_generation,
             hot_reload_lkg,
-            usn_journal,
+            telemetry: &telem,
         },
     );
     append_svc_log(&svc_log, "INFO", "maintd-sys shutdown complete");
@@ -959,5 +1046,20 @@ mod tests {
             assert_ne!(actual, "deadbeef");
             assert!(log.to_string_lossy().contains("service.log"));
         }
+    }
+
+    #[test]
+    fn usn_tracker_ring_records_and_drains_lifecycle_events() {
+        let mut tracker = UsnDirtyTracker::new();
+        tracker.record_event(maint_win32::KernelEventKind::ConfigHotReload, 42);
+        tracker.record_event(maint_win32::KernelEventKind::BridgeRestart, 9001);
+        let (drained, last_kind, last_qpc) = tracker.drain_telemetry();
+        assert_eq!(drained, 2);
+        assert_eq!(last_kind, Some("BridgeRestart"));
+        assert!(last_qpc > 0);
+        let (drained2, last_kind2, last_qpc2) = tracker.drain_telemetry();
+        assert_eq!(drained2, 0);
+        assert_eq!(last_kind2, None);
+        assert_eq!(last_qpc2, 0);
     }
 }

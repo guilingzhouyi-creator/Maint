@@ -241,6 +241,26 @@ pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalH
     })
 }
 
+/// Read recent USN dirty parent directory prefixes published by High-IL `maintd-sys` (`cUsnDirtyPrefixes`).
+#[must_use]
+pub fn resolve_c_usn_dirty_prefixes(out_dir: &Path) -> Vec<String> {
+    let state_path = out_dir.join("state").join("maintd-sys-state.json");
+    let Ok(raw) = fs::read_to_string(state_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    val.get("cUsnDirtyPrefixes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub trait ZoneMetaView {
     fn scanned_utc(&self) -> &str;
     fn prev_c_free(&self) -> Option<f64>;
@@ -285,6 +305,94 @@ impl ZoneMetaView for ZoneAutoGcCacheEntry {
     }
 }
 
+const ZONE_BIT_OS_TEMP: u32 = 1 << 0;
+const ZONE_BIT_DEV_DRIVE: u32 = 1 << 1;
+const ZONE_BIT_AI_AGENTS: u32 = 1 << 2;
+const ZONE_BIT_CACHES_BLINDSPOT: u32 = 1 << 3;
+
+#[inline]
+fn zone_id_dirty_bit(zone_id: &str) -> u32 {
+    match zone_id.trim().to_ascii_lowercase().as_str() {
+        ZONE_OS_TEMP => ZONE_BIT_OS_TEMP,
+        ZONE_DEV_DRIVE => ZONE_BIT_DEV_DRIVE,
+        ZONE_AI_AGENTS => ZONE_BIT_AI_AGENTS,
+        ZONE_CACHES_BLINDSPOT => ZONE_BIT_CACHES_BLINDSPOT,
+        _ => 0,
+    }
+}
+
+/// Map `maintd-sys` USN dirty directory prefixes (`cUsnDirtyPrefixes`) onto recognition zone bitflags.
+#[must_use]
+pub fn build_usn_dirty_zone_mask(
+    dirty_prefixes: &[String],
+    policy: &maint_core::config::Policy,
+) -> u32 {
+    if dirty_prefixes.is_empty() {
+        return 0;
+    }
+    let dev_prefix_low = policy
+        .resolved_dev_drive_prefix()
+        .map(|s| s.replace('/', "\\").to_ascii_lowercase());
+    let mut mask = 0u32;
+    for raw in dirty_prefixes {
+        let p = raw.trim().replace('/', "\\").to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p.contains("\\windows\\temp")
+            || p.contains("\\appdata\\local\\temp")
+            || p.contains("\\crashdumps")
+            || p.contains("\\wer\\")
+            || p.contains("\\logs\\cbs")
+            || p.contains("\\softwaredistribution")
+            || p.contains("$recycle.bin")
+        {
+            mask |= ZONE_BIT_OS_TEMP;
+        }
+        if dev_prefix_low
+            .as_deref()
+            .is_some_and(|dp| !dp.is_empty() && p.starts_with(dp))
+            || p.contains("\\.cargo")
+            || p.contains("\\sccache")
+            || p.contains("\\cargo_target")
+            || p.contains("\\.gradle")
+            || p.contains("\\vcpkg")
+        {
+            mask |= ZONE_BIT_DEV_DRIVE;
+        }
+        if p.contains("\\.gemini")
+            || p.contains("\\.claude")
+            || p.contains("\\.codex")
+            || p.contains("\\.cursor")
+            || p.contains("\\.windsurf")
+            || p.contains("\\opencode")
+        {
+            mask |= ZONE_BIT_AI_AGENTS;
+        }
+        if p.contains("\\nvidia")
+            || p.contains("\\amd\\dxcache")
+            || p.contains("\\intel\\shadercache")
+            || p.contains("\\d3dscache")
+            || p.contains("\\.vscode")
+            || p.contains("\\vscode-server")
+            || p.contains("\\unity\\cache")
+            || p.contains("playwright")
+            || p.contains("\\edge\\user data")
+            || p.contains("\\chrome\\user data")
+            || p.contains("\\code\\cacheddata")
+            || p.contains("\\code\\crashpad")
+            || p.contains("\\discord\\")
+            || p.contains("\\npm-cache")
+            || p.contains("\\pip\\")
+            || p.contains("\\uv\\cache")
+            || p.contains("\\pnpm")
+        {
+            mask |= ZONE_BIT_CACHES_BLINDSPOT;
+        }
+    }
+    mask
+}
+
 /// Select dynamic recognition zones interleaving across runs while enforcing TTL, volume deltas, and capability gates.
 #[must_use]
 pub fn select_dynamic_zones<T: ZoneMetaView>(
@@ -293,6 +401,19 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
     zones: &[RecognitionZoneSpec],
     caps: Option<&CapabilityRegistry>,
     input: &ZoneProbeInput<'_>,
+) -> DynamicZoneSelection {
+    select_dynamic_zones_with_dirty(cache, cursor, zones, caps, input, 0)
+}
+
+/// Select dynamic recognition zones, prioritizing zones touched in `dirty_zone_mask` (from `cUsnDirtyPrefixes`).
+#[must_use]
+pub fn select_dynamic_zones_with_dirty<T: ZoneMetaView>(
+    cache: &BTreeMap<String, T>,
+    cursor: &mut usize,
+    zones: &[RecognitionZoneSpec],
+    caps: Option<&CapabilityRegistry>,
+    input: &ZoneProbeInput<'_>,
+    dirty_zone_mask: u32,
 ) -> DynamicZoneSelection {
     let mut eligible: Vec<&RecognitionZoneSpec> = Vec::with_capacity(zones.len());
     let mut skipped_by_cap: Vec<String> = Vec::new();
@@ -380,7 +501,8 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
                     (Some(a), Some(b)) => (a - b).abs() >= delta_thresh,
                     _ => false,
                 };
-                let (quiet, churned) = if !zone.uses_dev_drive {
+                let zone_dirty_hit = (dirty_zone_mask & zone_id_dirty_bit(&zone.id)) != 0;
+                let (usn_advanced, quiet, usn_byte_churn) = if !zone.uses_dev_drive {
                     match (
                         input.c_usn_head,
                         ent.prev_usn_journal_id(),
@@ -391,16 +513,19 @@ pub fn select_dynamic_zones<T: ZoneMetaView>(
                         {
                             let delta = cur.next_usn.saturating_sub(pnext);
                             (
-                                delta < 4096,
+                                delta > 0,
+                                !zone_dirty_hit && delta < 4096,
                                 zone.id == ZONE_OS_TEMP && delta >= 32 * 1024 * 1024,
                             )
                         }
-                        _ => (false, false),
+                        _ => (true, false, false),
                     }
                 } else {
-                    (false, false)
+                    (true, false, false)
                 };
-                (elapsed, d_vol, quiet, churned)
+                let dirty_wake =
+                    zone_dirty_hit && elapsed >= EMERGENCY_CACHE_FLOOR_H && usn_advanced;
+                (elapsed, d_vol, quiet, usn_byte_churn || dirty_wake)
             }
             None => (ttl + 1.0, false, false, false),
         };
@@ -451,8 +576,19 @@ pub fn select_interleaved_zones<T: ZoneMetaView>(
     cursor: &mut usize,
     input: &ZoneProbeInput<'_>,
 ) -> ZoneSelection {
+    select_interleaved_zones_with_dirty(cache, cursor, input, 0)
+}
+
+#[must_use]
+pub fn select_interleaved_zones_with_dirty<T: ZoneMetaView>(
+    cache: &BTreeMap<String, T>,
+    cursor: &mut usize,
+    input: &ZoneProbeInput<'_>,
+    dirty_zone_mask: u32,
+) -> ZoneSelection {
     let zones = builtin_recognition_zones(input.cfg);
-    select_dynamic_zones(cache, cursor, &zones, None, input).to_builtin_selection()
+    select_dynamic_zones_with_dirty(cache, cursor, &zones, None, input, dirty_zone_mask)
+        .to_builtin_selection()
 }
 
 #[cfg(test)]
@@ -697,5 +833,53 @@ mod tests {
             },
         );
         assert_eq!(churned.scan_zones, vec![ScanZone::OsTemp]);
+    }
+
+    #[test]
+    fn usn_dirty_prefixes_target_touched_zones_and_keep_others_quiet() {
+        let now = Utc::now();
+        let cfg = ScanZoneCfg::default();
+        let policy = maint_core::config::Policy::default();
+        let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
+        for z in ScanZone::all() {
+            cache.insert(
+                z.as_str().to_owned(),
+                ZoneAuditCacheEntry {
+                    scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
+                    duration_ms: 25,
+                    c_free_gb: Some(160.0),
+                    r_free_gb: Some(40.0),
+                    usn_journal_id: Some(888),
+                    usn_next: Some(50_000),
+                    findings: Vec::new(),
+                },
+            );
+        }
+        let dirty = vec![r"C:\Users\tester\.gemini\antigravity\scratch".to_owned()];
+        let mask = build_usn_dirty_zone_mask(&dirty, &policy);
+        let mut cursor = 0usize;
+        let sel = select_interleaved_zones_with_dirty(
+            &cache,
+            &mut cursor,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                c_free_gb: 160.0,
+                r_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+                c_usn_head: Some(UsnJournalHead {
+                    journal_id: 888,
+                    next_usn: 51_024,
+                    lowest_valid_usn: 0,
+                }),
+            },
+            mask,
+        );
+        assert_eq!(sel.scan_zones, vec![ScanZone::AiAgents]);
+        assert!(sel.cached_zones.contains(&ScanZone::OsTemp));
+        assert!(sel.cached_zones.contains(&ScanZone::CachesBlindspot));
     }
 }

@@ -20,6 +20,7 @@ sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:ruzstd"]
 [dependencies]
 maint-core.workspace = true
 maint-win32.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 memchr.workspace = true

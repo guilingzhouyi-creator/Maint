@@ -635,6 +635,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             min_kb,
             refs_clone,
             ignore_hw_guard,
+            algo,
         } => {
             let pol = policy_opt.unwrap_or_default();
             let eff_dry = g_dry || !g_approve || !refs_clone;
@@ -653,6 +654,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     dry_run: eff_dry,
                     ignore_hw_guard,
                     cache_dir: Some(out_dir.join("state")),
+                    algo: maint_analytics::dedup::DedupAlgo::from_str_opt(Some(&algo)),
                 },
             )?;
             print_value(&rep, g_fmt, g_agent)?;

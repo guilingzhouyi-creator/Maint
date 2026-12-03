@@ -7,7 +7,8 @@ use crate::charts::{parse_utc_flex, val_f64, val_str};
 use crate::clean_catalog::effective_recognition_zones;
 use crate::logs::save_maint_boot_snapshot_entry;
 use crate::scan_zones::{
-    select_dynamic_zones, ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
+    build_usn_dirty_zone_mask, resolve_c_usn_dirty_prefixes, select_dynamic_zones_with_dirty,
+    ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
@@ -207,7 +208,9 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let zones = effective_recognition_zones(policy);
     let c_usn_head =
         crate::scan_zones::resolve_c_usn_head(&policy.resolved_system_drive(), out_dir);
-    let sel = select_dynamic_zones(
+    let dirty_prefixes = resolve_c_usn_dirty_prefixes(out_dir);
+    let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
+    let sel = select_dynamic_zones_with_dirty(
         &zone_store.audit,
         &mut zone_store.next_audit_cursor,
         &zones,
@@ -223,6 +226,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             has_dev_drive: dev_drv_prefix.is_some(),
             c_usn_head,
         },
+        dirty_zone_mask,
     );
     let active_set = sel.scan_id_set();
     let zone_sw = Instant::now();

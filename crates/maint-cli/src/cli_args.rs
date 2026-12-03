@@ -407,6 +407,9 @@ pub(crate) enum Cmd {
         /// Bypass battery, fullscreen, and soft NVMe thermal throttling for this foreground run
         #[arg(long)]
         ignore_hw_guard: bool,
+        /// Digest algorithm (`blake3` default SIMD fast hash, or `sha256`)
+        #[arg(long, default_value = "blake3")]
+        algo: String,
     },
     #[cfg(feature = "dev-ops")]
     /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report

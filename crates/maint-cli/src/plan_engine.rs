@@ -251,6 +251,7 @@ pub(crate) fn build_plan_from_scan(
                     dry_run: true,
                     ignore_hw_guard: false,
                     cache_dir: Some(out_dir.join("state")),
+                    ..Default::default()
                 },
             ) {
                 if drep.is_refs_volume {

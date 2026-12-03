@@ -3,9 +3,12 @@
 mod common;
 
 use common::BenchRunner;
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, get_dir_stats_kernel, KernelDirScanOpts};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, KernelDirScanOpts,
+};
 use maint_win32::memory_pdh::{
     query_os_memory_quick, query_power_and_idle_status, snapshot_processes, PdhSampler,
+    ProcessTableSoA,
 };
 
 fn main() {
@@ -24,6 +27,12 @@ fn main() {
 
     runner.run("snapshot_processes_nt", 3, 20, || {
         snapshot_processes(false).len()
+    });
+
+    let mut soa_reuse = ProcessTableSoA::with_capacity(384);
+    runner.run("snapshot_processes_soa", 3, 20, || {
+        soa_reuse.refresh_from_kernel();
+        soa_reuse.len()
     });
 
     if let Ok(sampler) = PdhSampler::open_system_monitor(true) {
@@ -62,6 +71,18 @@ fn main() {
                 },
             )
             .physical_bytes
+        });
+
+        let sub_a = td.path().join("deep_a").join("lvl2");
+        let sub_b = td.path().join("deep_b").join("lvl2");
+        let _ = std::fs::create_dir_all(&sub_a);
+        let _ = std::fs::create_dir_all(&sub_b);
+        for i in 0..40usize {
+            let _ = std::fs::write(sub_a.join(format!("f_{i}.bin")), vec![0x22u8; 1024]);
+            let _ = std::fs::write(sub_b.join(format!("g_{i}.bin")), vec![0x33u8; 1024]);
+        }
+        runner.run("worksteal_dir_stats_deep_tree", 3, 20, || {
+            get_dir_stats_parallel(td.path(), true).physical_bytes
         });
     }
 
