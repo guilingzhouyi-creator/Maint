@@ -326,9 +326,7 @@ fn system_nls_codepages() -> (u32, u32) {
     })
 }
 
-/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, OS OEMCP/ACP, and ACP.
-#[must_use]
-pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
+fn decode_win_cli_bytes_inner(bytes: &[u8], strict_cps: &[u32], fallback_cps: &[u32]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
@@ -347,36 +345,45 @@ pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
     if let Ok(utf8_s) = std::str::from_utf8(clean) {
         return utf8_s.to_owned();
     }
-    let (nls_oem, nls_acp) = system_nls_codepages();
-    for &cp in &[nls_oem, nls_acp] {
+    for &cp in strict_cps {
         if cp != 0 && cp != 65001 {
             if let Some(s) = try_decode_mbcs(clean, cp, MB_ERR_INVALID_CHARS) {
                 return s;
             }
         }
     }
-    // SAFETY: scalar Win32 query.
-    let active_oem = unsafe { GetOEMCP() };
-    // SAFETY: scalar Win32 query.
-    let active_acp = unsafe { GetACP() };
-    if active_oem != 65001 {
-        if let Some(s) = try_decode_mbcs(clean, CP_OEMCP, MB_ERR_INVALID_CHARS) {
-            return s;
-        }
-    }
-    if active_acp != 65001 {
-        if let Some(s) = try_decode_mbcs(clean, CP_ACP, MB_ERR_INVALID_CHARS)
-            .or_else(|| try_decode_mbcs(clean, CP_ACP, 0))
-        {
-            return s;
-        }
-    }
-    if nls_oem != 0 && nls_oem != 65001 {
-        if let Some(s) = try_decode_mbcs(clean, nls_oem, 0) {
-            return s;
+    for &cp in fallback_cps {
+        if cp != 0 && cp != 65001 {
+            if let Some(s) = try_decode_mbcs(clean, cp, 0) {
+                return s;
+            }
         }
     }
     String::from_utf8_lossy(clean).into_owned()
+}
+
+/// Decode child-process stdout/stderr bytes using explicit `(oem_cp, acp_cp)` Win32 code pages
+/// after UTF-16LE and UTF-8 fast-paths.
+#[must_use]
+pub fn decode_win_cli_bytes_with_codepages(bytes: &[u8], oem_cp: u32, acp_cp: u32) -> String {
+    decode_win_cli_bytes_inner(bytes, &[oem_cp, acp_cp], &[oem_cp, acp_cp])
+}
+
+/// Decode child-process stdout/stderr bytes cleanly across UTF-16LE, UTF-8, OS OEMCP/ACP, and ACP.
+#[must_use]
+pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
+    let (nls_oem, nls_acp) = system_nls_codepages();
+    // SAFETY: scalar Win32 queries.
+    let active_oem = unsafe { GetOEMCP() };
+    // SAFETY: scalar Win32 query.
+    let active_acp = unsafe { GetACP() };
+    let cp_oem = if active_oem != 65001 { CP_OEMCP } else { 0 };
+    let cp_acp = if active_acp != 65001 { CP_ACP } else { 0 };
+    decode_win_cli_bytes_inner(
+        bytes,
+        &[nls_oem, nls_acp, cp_oem, cp_acp],
+        &[cp_acp, nls_oem],
+    )
 }
 
 /// Check whether current process token holds builtin Administrators membership (`IsInRole`).
@@ -449,6 +456,17 @@ mod tests {
             !decoded.contains('\u{FFFD}'),
             "got replacement in {decoded}"
         );
+        // Explicit code page decoding works identically on en-US and zh-CN Windows runners
+        assert_eq!(
+            decode_win_cli_bytes_with_codepages(b"caf\xE9", 1252, 1252),
+            "café"
+        );
+        if try_decode_mbcs(&[0xD5, 0xE2], 936, MB_ERR_INVALID_CHARS).is_some() {
+            assert_eq!(
+                decode_win_cli_bytes_with_codepages(&gbk_bytes, 936, 936),
+                "这不是"
+            );
+        }
     }
 
     #[test]

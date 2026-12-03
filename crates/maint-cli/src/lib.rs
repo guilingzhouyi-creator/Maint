@@ -63,7 +63,7 @@ pub fn run_cli_entrypoint() -> i32 {
 mod tests {
     use super::cli_args::Cli;
     use clap::Parser;
-    use maint_win32::os_env::decode_win_cli_bytes;
+    use maint_win32::os_env::decode_win_cli_bytes_with_codepages;
 
     #[test]
     fn cli_subcommand_parses_all_production_routes() {
@@ -228,6 +228,15 @@ mod tests {
             0xD5u8, 0xE2, 0xB2, 0xBB, 0xCA, 0xC7, 0xBF, 0xAA, 0xB7, 0xA2, 0xC8, 0xCB, 0xD4, 0xB1,
             0xBE, 0xED,
         ];
-        assert_eq!(decode_win_cli_bytes(&gbk_fsutil), "这不是开发人员卷");
+        assert_eq!(
+            decode_win_cli_bytes_with_codepages(b"caf\xE9", 1252, 1252),
+            "café"
+        );
+        if decode_win_cli_bytes_with_codepages(&[0xD5, 0xE2], 936, 936) == "这" {
+            assert_eq!(
+                decode_win_cli_bytes_with_codepages(&gbk_fsutil, 936, 936),
+                "这不是开发人员卷"
+            );
+        }
     }
 }

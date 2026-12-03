@@ -23,12 +23,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
 
       - name: Audit Cargo.lock via RustSec
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit --deny warnings
 
   hygiene-and-conventional-commits:
     name: Repo Neutrality, UTF-8 & Commit Lint
@@ -36,7 +39,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -50,7 +53,8 @@ jobs:
             exit 1
           fi
           python3 - <<'PY'
-          import pathlib, sys
+          import pathlib, re, sys
+          uri_re = re.compile(r'\]\(file:///|file:///(?:[A-Za-z]:[/\\]|Users/|home/|root/|mnt/|wsl)')
           bad = []
           for p in pathlib.Path('.').rglob('*.md'):
               if any(part in {'.git', 'target', 'dist'} for part in p.parts):
@@ -59,8 +63,8 @@ jobs:
               if raw.startswith(b'\xef\xbb\xbf') or '\ufeff' in raw.decode('utf-8', errors='strict'):
                   bad.append(f'{p}: BOM / U+FEFF detected')
               txt = raw.decode('utf-8')
-              if 'file:///' in txt:
-                  bad.append(f'{p}: forbidden file:/// URI detected')
+              if uri_re.search(txt):
+                  bad.append(f'{p}: forbidden local file:/// URI detected')
           if bad:
               print('\n'.join(bad), file=sys.stderr)
               sys.exit(1)

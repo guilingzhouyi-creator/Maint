@@ -70,10 +70,11 @@ pub use network_win::{
 };
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
-    decode_win_cli_bytes, enable_utf8_console, hidden_command, is_current_process_admin,
-    metadata_is_reparse_or_symlink, resolve_known_folder_path, run_command_bounded,
-    run_command_capture_bounded, run_command_in_bounded, run_hidden_capture, set_dir_modified,
-    to_wide_nul, write_maint_event, Win32PrivilegePort, WinKnownFolder, CREATE_NO_WINDOW_FLAG,
+    decode_win_cli_bytes, decode_win_cli_bytes_with_codepages, enable_utf8_console, hidden_command,
+    is_current_process_admin, metadata_is_reparse_or_symlink, resolve_known_folder_path,
+    run_command_bounded, run_command_capture_bounded, run_command_in_bounded, run_hidden_capture,
+    set_dir_modified, to_wide_nul, write_maint_event, Win32PrivilegePort, WinKnownFolder,
+    CREATE_NO_WINDOW_FLAG,
 };
 pub use pe_audit::{
     inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,

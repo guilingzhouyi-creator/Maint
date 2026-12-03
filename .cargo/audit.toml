@@ -1,0 +1,4 @@
+[advisories]
+# chrono 0.4 has an ecosystem-wide informational `unmaintained` notice without
+# security vulnerability impact; tracked for eventual migration to `time` / `jiff`.
+ignore = ["RUSTSEC-2026-0543"]
