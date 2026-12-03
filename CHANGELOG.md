@@ -5,6 +5,35 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-03
+
+### Fixed
+- **deploy**: ignore Cargo internal build-script PDB scratch when staging from target/release (`12667ac`)
+  - Skip Cargo profile internal directories (build, deps, incremental, .fingerprint, examples) in check_no_pdbs_in while strictly rejecting top-level or non-Cargo PDB files
+- **pe,release**: disable MSVC PDB emission and validate DebugDirectory entries by type (`545d60f`)
+  - Pass /DEBUG:NONE to MSVC link.exe in release builds and set debug=0 in [profile.release]
+  - Audit PE32+ DebugDirectory entries by type in pe_audit so inert MSVC structural tags pass while CodeView/PDB and symbol entries are strictly rejected
+- **cli**: reduce debug stack frame size and align MSVC stack reserve to 2 MiB (`fbc4625`)
+  - Box Cli/Policy/CapabilityRegistry and outline cmd_init to prevent 0xC00000FD stack overflow in unoptimized debug builds
+  - Pass /STACK:2097152 for MSVC bin targets in winres_embed.rs to match GNU and std::thread 2 MiB stack reserve
+- **win32,analytics**: reject truncated MFT enumerations and scope auto MFT to drive roots (`50e8a64`)
+  - Return None when FSCTL_ENUM_USN_DATA hits rec_cap so MFT scans never return partial drive snapshots
+  - Restrict Auto MFT backend in dedup to drive roots so directory scans use fast work-stealing walk
+  - Capture full stdout/stderr on standalone_init failures and multi-line panic context in CI annotations
+- **ci**: resolve cross-locale test, SQLite RustSec advisory, and action hygiene (`bb64666`)
+  - Add decode_win_cli_bytes_with_codepages helper in maint-win32 and isolate en-US vs zh-CN codepage tests in maint-cli
+  - Bump rusqlite to 0.43.0 (libsqlite3-sys 0.40.0, resolves RUSTSEC-2026-0459) and pin-project-lite to 0.2.19 (yanked fix)
+  - Configure .cargo/audit.toml for informational RUSTSEC-2026-0543 (chrono unmaintained) and use cargo-audit CLI in security-audit.yml
+  - Tighten markdown file:/// URI regex to prevent false positives on CONTRIBUTING documentation
+  - Upgrade checkout@v7, upload-artifact@v7, attest-build-provenance@v4, action-gh-release@v3
+
+### Changed
+- **ci**: emit structured diagnostics for release contract enforcement (`2f814c4`)
+- **ci**: emit structured failure annotations for workspace test suites (`e42103e`)
+- **repo**: wire GitHub repository metadata and workflow badges (`597ac1f`)
+  - Set workspace repository/homepage URL to guilingzhouyi-creator/Maint in Cargo.toml
+  - Add live CI, Security, and GitHub Release status badges to README.md and README.zh-CN.md
+
 ## [0.14.0] - 2026-12-03
 
 ### Added
