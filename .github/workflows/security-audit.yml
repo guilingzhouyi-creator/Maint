@@ -1,0 +1,81 @@
+name: Security & Repo Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sec-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  rustsec-audit:
+    name: Cargo.lock Advisory Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit Cargo.lock via RustSec
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  hygiene-and-conventional-commits:
+    name: Repo Neutrality, UTF-8 & Commit Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify clean UTF-8, no local file URIs & no tracked binaries
+        run: |
+          set -euo pipefail
+          tracked_bins="$(git ls-files '*.exe' '*.pdb' '*.dll' || true)"
+          if [ -n "$tracked_bins" ]; then
+            echo "Forbidden binary artifacts tracked in git:" >&2
+            echo "$tracked_bins" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          for p in pathlib.Path('.').rglob('*.md'):
+              if any(part in {'.git', 'target', 'dist'} for part in p.parts):
+                  continue
+              raw = p.read_bytes()
+              if raw.startswith(b'\xef\xbb\xbf') or '\ufeff' in raw.decode('utf-8', errors='strict'):
+                  bad.append(f'{p}: BOM / U+FEFF detected')
+              txt = raw.decode('utf-8')
+              if 'file:///' in txt:
+                  bad.append(f'{p}: forbidden file:/// URI detected')
+          if bad:
+              print('\n'.join(bad), file=sys.stderr)
+              sys.exit(1)
+          print('Markdown UTF-8 and link hygiene verified.')
+          PY
+
+      - name: Enforce Conventional Commits on Pull Requests
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          for sha in $(git rev-list "${BASE}..${HEAD}"); do
+            msg_file="$(mktemp)"
+            git log -n 1 --format=%B "$sha" > "$msg_file"
+            SKIP_COMMIT_LINT=0 sh .githooks/commit-msg "$msg_file"
+            rm -f "$msg_file"
+          done

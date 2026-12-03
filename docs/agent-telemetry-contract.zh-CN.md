@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 `pc-maintenance-rs`（`v0.13.0+`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 `pc-maintenance-rs`（`v0.14.0+`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-03（`v0.13.0+`）
+> 最后验证：2026-12-03（`v0.14.0+`）
 
 ---
 

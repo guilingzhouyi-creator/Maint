@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-03（`v0.13.0+`）
+> 最后验证：2026-12-03（`v0.14.0+`）
 
 `pc-maintenance-rs` 能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 

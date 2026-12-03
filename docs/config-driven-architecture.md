@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 >
 > `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 

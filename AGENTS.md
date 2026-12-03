@@ -2,7 +2,7 @@
 
 [Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 
 This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
 
@@ -33,7 +33,7 @@ This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how 
 | `maint-dev.exe` | `--features dev-ops` | Developer tooling: `release`, `bench`, `changelog` | **No** (repo build only) |
 | Test builds | `--features "testing,dev-ops"` | Enables `self-test` & `pal::testing` mocks | **No** (`verify-prod` rejects debug/test routes) |
 
-**Never run `maint.exe bench`, `maint.exe release`, or `maint.exe changelog`** — those live exclusively on **`maint-dev.exe`** (`cargo build --release -p maint-cli --bin maint-dev --features dev-ops`).
+- Never run `cargo build --workspace --release --bins` as one unified feature build for production releases — build `maint`, `maintd-user`, and `maintd-sys` per package so `maintd-user.exe` preserves feature isolation (`default-features = false` on `maint-analytics`).
 
 ---
 
@@ -51,7 +51,7 @@ pc-maintenance-rs/
 ├── benches/baseline.json # 32-metric 3-layer regression baseline (Binary / Micro / SandboxCLI / LiveHost)
 ├── docs/
 │   ├── agent-guide.{md,zh-CN.md}               # Agent operating playbook & repository semantics
-│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 27 chronicle & design trade-offs
+│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 31 chronicle & design trade-offs
 │   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, presets, overlays, ProbeIR & pools
 │   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL & SIMD deep dive
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs

@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-03（`v0.13.0+`）
+> 最后验证：2026-12-03（`v0.14.0+`）
 >
 > 项目中全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk 与 x86_64 SIMD 指令集。
 
@@ -24,8 +24,8 @@
 ## 2. NT 内存/进程 SoA 与硬件并发采样（`memory_pdh`、`nvml`、`wmi_storage`）
 
 - **单遍无分配进程快照（`ProcessTableSoA`）**：
-  - `snapshot_processes_soa` / `snapshot_processes` 调用 `NtQuerySystemInformation(SystemProcessInformation)` 并复用 `global_aligned_u64_pool()` 提供的 8 字节对齐缓冲区。
-  - 窄域场景可通过 `snapshot_processes(false)` 按需跳过昂贵的 `GetGuiResources` / PEB 命令行读取，使 `snapshot_processes_nt` 从 `14.20 ms` 降至 **`~4.7–5.6 ms`**。
+  - `snapshot_processes_soa` 调用 `NtQuerySystemInformation(SystemProcessInformation)` 复用 `global_aligned_u64_pool()` 8 字节对齐缓冲区，配合 64-bit SWAR `utf16_ascii_lower_to_stack` 零堆折算文件名，并提供 $O(1)$ `build_pid_index()` 与按需惰性 `query_pid_exe_path` / `query_process_command_line`。
+  - 通过 `query_system_memory_lists`（`NtQuerySystemInformation(80)`）提取 Standby Priority `0..=7` 与 Modified/Zero 页分布，并通过 `KUSER_SHARED_DATA + 0x08` 实现零系统调用 `read_kuser_interrupt_time_ms()`。
 - **用户态系统级指标（`PdhAddEnglishCounterW` & `query_os_memory_quick`）**：
   - 读取系统句柄/进程/线程数、提交峰值、非分页/分页池、写时复制速率、CPU 中断/DPC 占比以及磁盘队列与延时；局部计数器缺失自动安全降级。
 - **`0..15m` 开机峰值包络**：
@@ -42,7 +42,7 @@
 
 ### 目录遍历与硬件级硬链接去重
 1. **单遍顶层快速枚举（`list_top_level_entries_win32`）**：仅用一次 `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` 即一次拿到文件名、目录标记、逻辑体积与 `FILETIME`，零额外逐文件 `stat()` 调用，使包含 2.1 万+ 项的 `%TEMP%` 巡检提速 **18.9 倍（`2005 ms` ➔ `106 ms`）**。
-2. **内核 `FileIdBothDirectoryInfo` 遍历（`get_dir_stats_kernel`）**：通过 `GetFileInformationByHandleEx` 批量填充复用的 64 KiB `[u64; 8192]` 对齐缓冲区，结合 `U64PassBuild` 记录 `FileId`（上限 `250,000`）防止 NTFS/ReFS 硬链接目录体积被重复计算。
+2. **原生 `NtQueryDirectoryFileEx` 遍历（`get_dir_stats_kernel`）**：直连 `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` 与 80 字节精确前缀结构 `FileIdFullDirHeader`，叠加 `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘防误水合守卫与 `FileId`（上限 `250,000`）去重。
 3. **无锁工作窃取树遍历（`walk_kernel_worksteal_inner`）**：基于 `crossbeam_deque::{Injector, Worker}` LIFO 队列与 `spin_loop -> yield_now -> 50 us` 三段退避驱动 `2–8` 工作线程扫描超大目录树。
 
 ### `< 0.1 ms` USN 游标与单遍 MFT FRN 全卷索引
@@ -83,7 +83,7 @@
 | `memory_pdh.rs` | `NtQuerySystemInformation`、`PdhAddEnglishCounterW` | 进程 SoA 快照与内核内存遥测 | 单遍对齐缓冲（`~4.7–5.9 ms`） |
 | `dxgi_gpu.rs` | `CreateDXGIFactory1`、`EnumAdapters1`、`DriverVersion` | 无 WMI 快速 GPU 显存与驱动探测 | `< 2 ms`，精确 64-bit 独立显存 |
 | `hw_guard.rs` | `IOCTL_STORAGE_QUERY_PROPERTY` (`id = 49`)、`ProcessPowerThrottling` | NVMe 温度直读与 EcoQoS 节能 | 亚毫秒 IOCTL 优先于 WMI 回退 |
-| `filesystem_ntfs.rs` | `FindFirstFileExW`、`FileIdBothDirectoryInfo`、`FSCTL_GET_REPARSE_POINT` | 零分配遍历、簇对齐、失效重解析点 | `FILE_FLAG_SEQUENTIAL_SCAN` + 硬链接去重 |
+| `filesystem_ntfs.rs` | `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`、`SHGetKnownFolderPath` | 零分配遍历、云盘离线存根防线、KnownFolder 解析 | `FILE_FLAG_SEQUENTIAL_SCAN` + 硬链接去重 |
 | `usn_journal.rs` | `FSCTL_QUERY_USN_JOURNAL`、`FSCTL_ENUM_USN_DATA` | `< 0.1 ms` 脏区判断与 `$MFT` 索引 | 按卷 TTL 共享 FRN 快照缓存 |
 | `wof.rs` | `FSCTL_SET_EXTERNAL_BACKING`、`WofIsExternalFile` | 无损 NTFS 压缩（`Xpress`/`Lzx`） | 4 KiB 香农熵预跳（`> 7.6 bits/byte`） |
 | `refs_clone.rs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 零拷贝 ReFS 块级 CoW 去重 | 三级哈希校重 + `PathPrefixTrie` 强防线 |

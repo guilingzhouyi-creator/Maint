@@ -1,8 +1,8 @@
-# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 30 / v0.13.0+`)
+# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 31 / v0.14.0+`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 >
 > How `pc-maintenance-rs` evolved from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel powered by native NT/IOCTL primitives, AVX2/SoA telemetry pipelines, and a cold-start MCP 2.0 control plane.
 
@@ -16,7 +16,7 @@ flowchart TB
     P3["Era 2 · Stages 3–13 (v0.2.0 – v0.2.7)<br/>Fixed-Anchor 3s/9s + 4-Zone SSD Protection<br/>Zero-Shim Convergence, 3x Latency Cut & SemVer Release Dossiers"]
     P14["Era 3 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>Pure ProbeIR/PrefixTrie Kernel + FileId Dedup + Shadow UAC<br/>Runtime AVX2/SSE2 SIMD, Aho-Corasick, Typed SoA & ComputeGuard"]
     P20["Era 4 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub Cleaner Synthesis + USN Cursor + Monorepo Cargo Attribution<br/>maint-dev Isolation (-48% PE Diet) + Neutral Config-Driven Network + LockFreeRing"]
-    P26["Era 5 · Stages 26–30 (v0.13.0+)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>DXGI/NVMe IOCTL + Dynamic MCP Extensions + Zero-Alloc Kernel Traversal"]
+    P26["Era 5 · Stages 26–31 (v0.13.0 – v0.14.0+)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Cloud Placeholder Guard + Standby 0..7 + AcPatternMatcher"]
 
     P0 --> P3 --> P14 --> P20 --> P26
 ```
@@ -104,6 +104,10 @@ flowchart TB
    - Stripped all remaining host-specific directories and assistant paths (`opencode`, `workbuddy`, `magpie`, `dev-memory`, `rtk`) from core code and neutral defaults while wiring `maint init --discover` and on-demand `maint_extensions` MCP control (`dryRun: true` + shell-wrapper rejection) to persist optional adapters and `custom_measures` cleanly inside `policy.local.json`.
    - Replaced WMI `Win32_VideoController` with DXGI 1.1 (`< 2 ms`), added primary `IOCTL_STORAGE_QUERY_PROPERTY` NVMe thermal probing, eliminated `pnputil.exe` subprocesses via native INF + `SetupGetInfDriverStoreLocationW` enumeration, expanded Windows dev markers (`.NET`, `CMake`, `Unreal`), added T0 dangling reparse detection, and introduced reusable UTF-16 `\\?\` scratch scanning, `FILE_FLAG_SEQUENTIAL_SCAN` dedup streams, and shared drive-level `$MFT` caching.
 
+4. **Native NT Traversal, Cloud Placeholder Guard & SSOT Generalization (Stage 31 / `v0.14.0`)**:
+   - Upgraded kernel scans (`filesystem_ntfs.rs`) from Win32 wrappers to direct `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with exact 80-byte prefix framing (`FileIdFullDirHeader`), `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` non-hydration safety, and `SHGetKnownFolderPath` directory fallbacks.
+   - Added Standby `0..=7` profiling (`NtQuerySystemInformation(80)`), zero-syscall `KUSER_SHARED_DATA` clock reads, 64-bit SWAR stack UTF-16 lowering (`2.80 us / 1k`), `AcPatternMatcher` USN dirty-zone classification (`7.13 us / 100`), `memchr::memmem` trend prefilters, Winapp2/Kondo expansions (`Maven`/`Zig`/`Godot`/`Bun`/`NuGet`/`WinGet`/`JetBrains`/`Unreal`), and end-to-end `ProcessTableSoA` consumers (`sandbox_plan_clean` `-44.1%`).
+
 ---
 
 ## Milestone Summary Table
@@ -114,7 +118,7 @@ flowchart TB
 | Era 2 | Stages 3–13 | `v0.2.0–0.2.7` | 4-zone scheduler, 3-layer `bench`, COM tasks, windowless trampoline | Zero console flashes; `3x` daemon latency drop |
 | Era 3 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`, `ProbeIR`, `AVX2`, `Aho-Corasick`, Typed SoA | `memcache` `20.41ms -> 6.5ms`; `0` allocations |
 | Era 4 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` split, neutral network preset, USN cursor, `LockFreeRing` | `maintd-user` `-47.8%`; `snapshot_processes` `-66%` |
-| Era 5 | Stages 26–30 | `v0.13.0+` | WOF entropy, Restart Manager, VHDX, DXGI/NVMe IOCTL, MCP extensions | `os_temp` `18.9x`; `live_autogc_dry` `-82.5%` |
+| Era 5 | Stages 26–31 | `v0.13.0–0.14.0+` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, SWAR, AC | `os_temp` `18.9x`; `sandbox_plan_clean` `-44.1%` |
 
 ## Core Design Invariants (Do Not Regress)
 

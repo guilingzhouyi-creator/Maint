@@ -2,7 +2,7 @@
 
 > **Config-driven, zero-panic Pure-Rust Windows maintenance kernel, dual-privilege telemetry daemons, zoned anti-wear disk governor, and agent-native MCP + SQLite memory backend.**
 >
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
@@ -39,7 +39,7 @@ Traditional Windows maintenance workflows (`PowerShell` + ad-hoc WMI scripts) su
 
 ---
 
-## Key Capabilities (`v0.13.0` / Stage 27)
+## Key Capabilities (`v0.14.0` / Stage 31)
 
 - **Dual-Integrity Level (Dual-IL) Separation**:
   - `maintd-user.exe` (Medium IL): windowless (`#![windows_subsystem = "windows"]`) adaptive dual-speed (`3s` active / `9s` idle) guardian + fixed-anchor `RuntimeGovernor` (`60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle) + `0..15m` boot peak spike envelope + `WM_QUERYENDSESSION`/`PBT_APMSUSPEND` lifecycle persistence + `ProcessEcoQosGuard` (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`).
@@ -47,14 +47,14 @@ Traditional Windows maintenance workflows (`PowerShell` + ad-hoc WMI scripts) su
 - **Zoned Anti-Wear Storage Engine**:
   - Partitions audits & AutoGC across 4 built-in orthogonal zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) plus user-registered dynamic zones (`scan-zones-cache.json`).
   - `< 0.1 ms` NTFS USN Change Journal cursor polling (`FSCTL_QUERY_USN_JOURNAL`) + dirty-zone bitmasks skip clean zones automatically; single-pass `FSCTL_ENUM_USN_DATA` MFT FRN scanning (`maint dedup --scan-backend auto|mft|worksteal`) accelerates high-privilege NTFS volumes with automatic ReFS/Medium-IL work-stealing fallback.
-  - Parallel `FindFirstFileExW(LARGE_FETCH)` + `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` with hardlink `FileId` deduplication and `O(depth)` case-insensitive `PathPrefixTrie` exclusion.
+  - Parallel `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` + `FindFirstFileExW(LARGE_FETCH)` traversal with hardlink `FileId` deduplication, `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` hydration safety (skipping cloud placeholders in `dedup` and virtual sizes in `DirStats`), and `O(depth)` case-insensitive `PathPrefixTrie` exclusion.
 - **Authoritative Windows Cleanup & Compression Primitives**:
   - Generalized `WofAlgorithm` (`Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx`) with zero-heap 4 KiB Shannon entropy skip (`> 7.6 bits/byte` skips incompressible blobs like `.zst`/`.pack`/media).
-  - Native `virtdisk.dll` offline VHDX compaction (zero `diskpart` scripts), `rstrtmgr.dll` locking-process attribution (`PID` + executable + type), silent `SHEmptyRecycleBinW`, `FSCTL_SET_ZERO_DATA` sparse hole punching, `kondo`-style workspace stale-artifact detection, and `ScopedServicePauseGuard` around protected Windows caches.
+  - Native `virtdisk.dll` offline VHDX compaction (zero `diskpart` scripts), `rstrtmgr.dll` locking-process attribution (`PID` + executable + type), silent `SHEmptyRecycleBinW`, `FSCTL_SET_ZERO_DATA` sparse hole punching, expanded `kondo` stale-artifact detection (`Rust`, `Node`, `Python`, `Gradle`, `Maven`, `Go`, `Swift`, `.NET`, `CMake`, `Unreal`, `Zig`, `Godot`), Winapp2-aligned rules (`Bun`, `NuGet`, `WinGet`, `JetBrains`, `Unreal DDC`), `SHGetKnownFolderPath` directory resolution, and `ScopedServicePauseGuard`.
   - Read-only `DriverStore` stale-OEM & `msi.dll` orphan installer audits (`A16`/`A17`) plus allowlisted T3 `UacPlan` remediation (`DISM /StartComponentCleanup`, verified unused `oem*.inf`, and reversible `quarantine_orphan_msi`).
   - 3-stage `maint dedup` (`Size -> 4 KiB Edge -> Full blake3|sha256`, dry-run by default) with optional ReFS Copy-on-Write extent cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
 - **Mechanical Sympathy Hot Paths**:
-  - Runtime-dispatched 256-bit `AVX2`/`SSE2` UTF-16 helpers (`simd_utf16`), `Aho-Corasick` / `memchr` log/redaction streams, Struct-of-Arrays (`ProcessTableSoA` & `memcache`), bounded `ConfigSnapshotCache<T>` / `ObjectPool`, and `ComputeGuard` (thermal, battery, and foreground fullscreen throttling).
+  - Runtime-dispatched 256-bit `AVX2`/`SSE2` + 64-bit SWAR UTF-16 helpers (`simd_utf16`, stack-only `utf16_ascii_lower_to_stack`), `Aho-Corasick` USN dirty-zone bitmasking & `memchr::memmem` stream prefilters, zero-syscall `KUSER_SHARED_DATA` clock, `NtQuerySystemInformation(80)` Standby `0..=7` telemetry, unified `ProcessTableSoA` pipelines, bounded `ConfigSnapshotCache<T>` / `ObjectPool`, and `ComputeGuard` (thermal, battery, and foreground fullscreen throttling).
 - **Agent-Native CLI & Cold-Start MCP 2.0**:
   - Deterministic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, schema introspection (`capabilities`, `schema`), 30m-TTL SHA-256 `plan -> apply --approve -> rollback` quarantine (`<out_dir>\quarantine\<planId>\rollback.json`), cold-start `maint mcp-serve` (`Core` / `Standard` / `Full` dynamic profiles), and SQLite WAL multi-agent session distillation (`usage-ledger.sqlite` with automatic unlocked `VACUUM`).
 
@@ -103,15 +103,15 @@ All figures below were measured on Windows 11 x64 (`stable-x86_64-pc-windows-gnu
 
 | Component / Benchmark | Measured (`v0.13.0` + Perf) | Hard SLA Ceiling | Protected Critical Path |
 | :--- | ---: | ---: | :--- |
-| `maint.exe` (stripped PE32+, no `dev-ops`) | **8.38 MiB (`8,788,480 B`)** | 11,000,000 B | Core CLI + analytics + MCP runtime |
-| `maintd-user.exe` (windowless Medium IL) | **3.69 MiB (`3,865,600 B`)** | 9,000,000 B | Down `-47.8%` from `7.06 MiB` after removing heavy dev/SQLite deps |
-| `maintd-sys.exe` (windowless High IL) | **2.23 MiB (`2,343,424 B`)** | 4,000,000 B | Network supervisor + DoH guard |
-| `query_power_and_idle_status` | **1.00 us** | 250 us | AC/battery, `GetLastInputInfo`, fullscreen detection |
-| `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-zone TTL + USN dirty mask scheduler |
-| `redact_text_mixed_4_lines` | **5.04 us** | 80 us | `Aho-Corasick` / regex credential stripping |
-| `query_os_memory_quick` | **36.99 us** | 500 us | Handles, threads, commit peak, system cache |
-| `snapshot_processes_nt` | **5.62 ms** (`4.73–5.62 ms`) | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA (`-66%` vs `v0.2`) |
-| `memcache_3072_report_build` | **9.81 ms** (`5.96–9.81 ms`) | 90 ms | Typed SoA OLS slope & 3,072-row ASCII trend build (`-54%` to `-70%`) |
+| `maint.exe` (stripped PE32+, no `dev-ops`) | **8.79 MiB (`9,212,928 B`)** | 11,000,000 B | Core CLI + analytics + MCP runtime |
+| `maintd-user.exe` (windowless Medium IL) | **3.79 MiB (`3,969,024 B`)** | 9,000,000 B | Down from `7.06 MiB` via feature isolation + SoA convergence |
+| `maintd-sys.exe` (windowless High IL) | **2.30 MiB (`2,416,640 B`)** | 4,000,000 B | Network supervisor + DoH guard |
+| `query_power_and_idle_status` | **3.04 us** (`kuser` read `~0 ns`) | 250 us | AC/battery, `GetLastInputInfo`, fullscreen & `KUSER_SHARED_DATA` |
+| `scan_zone_select_interleaved` | **1.73 us** (`ac_dirty_100` `7.13 us`) | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
+| `simd_utf16_stack_lower_1k` | **2.80 us** | — | Zero-alloc 64-bit SWAR UTF-16 ASCII lowering (`357k ops/sec`) |
+| `query_os_memory_quick` | **27.54 us** (`mem_lists` `122.90 us`) | 500 us | Handles, threads, commit peak, system cache & Standby `0..=7` |
+| `snapshot_processes_soa` | **6.08 ms** (`nt` `6.75 ms`) | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA + PID index |
+| `memcache_3072_report_build` | **6.39 ms** (`dedup_blake3` `4.50 ms`) | 90 ms | `memchr` prefiltered SoA OLS & 3-stage `blake3` edge dedup |
 
 ### Layer 2 & 3 — CLI Cold Start, Scoped Audit & Resident Loops
 
@@ -122,7 +122,8 @@ All figures below were measured on Windows 11 x64 (`stable-x86_64-pc-windows-gnu
 | `maint.exe audit --scope Network --no-wsl` | **216.02 ms** | 600 ms | Focused port contract, DoH & TCP state check |
 | `maint.exe audit --scope Security --no-wsl` | **571.55 ms** | 1,200 ms | Parallel WMI Defender / COM Task Scheduler / Win32 `%TEMP%` audit |
 | `maint.exe governor --once --dry-run` | **915.29 ms** (`832–915 ms`) | 2,600 ms | Overlapped `500 ms` PDH window + Win32 temp hygiene |
-| `maint.exe audit --scope Quick --no-wsl` | **1.10–1.27 s** | 2.5 s | `%TEMP%` (21k items) in `106 ms`, `caches_blindspot` in `330 ms`, parallel WMI |
+| `maint.exe plan --target clean` (sandbox) | **479.91 ms** (`-44.1%` vs `858.53 ms` base) | 2,000 ms | `NtQueryDirectoryFileEx` kernel scan + SSOT rule catalog |
+| `maint.exe audit --scope Quick --no-wsl` (sandbox) | **1,536.23 ms** | 2,500 ms | Live Standby `0..=7`, `ProcessTableSoA` & zoned telemetry |
 
 > See [`docs/benchmarking.md`](docs/benchmarking.md) for the full 32-metric baseline methodology and `SandboxCLI` vs `LiveHost` distinctions.
 
@@ -140,8 +141,10 @@ cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnin
 # Full workspace tests (pure PAL doubles + bidirectional SSOT parity + E2E)
 cargo test --workspace --features "testing,dev-ops"
 
-# Build isolated stripped production binaries + dev-only maint-dev
-cargo build --workspace --release --bins --locked
+# Build isolated stripped production binaries + dev-only maint-dev (build individually to preserve feature isolation)
+cargo build --release --locked -p maint-cli --bin maint
+cargo build --release --locked -p maintd-user --bin maintd-user
+cargo build --release --locked -p maintd-sys --bin maintd-sys
 cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
 # Run 3-layer zero-regression benchmark suite (adds --include-live-host-readonly locally)
@@ -188,7 +191,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 | `crates/maintd-user` | Windowless Medium-IL guardian (`3s`/`9s` backoff, `EcoQoS` governor, lifecycle pump) |
 | `crates/maintd-sys` | Windowless High-IL supervisor (`NotifyIpInterfaceChange` DoH guard, `LockFreeRing` telemetry, UAC batching) |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.md`](docs/agent-guide.md) | **AI Agent Repository Orientation** ([中文版](docs/agent-guide.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Phase 0 → Stage 27** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Phase 0 → Stage 31** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | Neutral Default, Presets, First-Install Disclosure & Generic Pools ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, WOF Entropy, Restart Manager, VHDX & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Dynamic MCP & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |

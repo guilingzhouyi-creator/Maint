@@ -2,7 +2,7 @@
 
 > **配置驱动、零 Panic 的纯 Rust Windows 系统维护内核、双完整性级别守护进程、区域化防伤盘垃圾回收器与 Agent 原生 MCP + SQLite 记忆后端。**
 >
-> 最后验证：2026-12-03（`v0.13.0+`）
+> 最后验证：2026-12-03（`v0.14.0+`）
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 
@@ -39,7 +39,7 @@
 
 ---
 
-## 核心工程能力（`v0.13.0` / Stage 27）
+## 核心工程能力（`v0.14.0` / Stage 31）
 
 - **双完整性级别（Dual-IL）守护分权**：
   - `maintd-user.exe`（Medium IL 普通用户态）：`windows` 子系统无窗口托管，双速自适应退避（活跃 `3s` / 闲置 `9s`）守护加固定时间锚点 `RuntimeGovernor`（开机窗口 `60s–180s`、高压 `120s`、常态 `300s`、电池/全屏闲置 `600s`），完整捕捉 `0..15m` 开机峰值包络、`WM_QUERYENDSESSION`/`PBT_APMSUSPEND` 关机与休眠状态落盘，以及 `ProcessEcoQosGuard` 低功耗节流。
@@ -47,14 +47,14 @@
 - **区域化防伤盘磁盘治理与 MFT FRN 全卷加速**：
   - 内置 4 个正交扫描区（`os_temp`、`dev_drive`、`ai_agents`、`caches_blindspot`）并支持动态注册自定义 Zone，状态持久化于 `scan-zones-cache.json`。
   - 通过 `< 0.1 ms` 的 NTFS USN 变更日志头指针探测（`FSCTL_QUERY_USN_JOURNAL`）与脏区域位掩码跳过未变化分区；支持单遍 `FSCTL_ENUM_USN_DATA` MFT FRN 索引（`maint dedup --scan-backend auto|mft|worksteal`），ReFS 或非管理员环境自动回落多线程 work-stealing 遍历。
-  - 基于 Win32 `FindFirstFileExW(LARGE_FETCH)` + `FileIdBothDirectoryInfo` 实现硬件级 `FileId` 硬链接去重与 $O(\text{depth})$ `PathPrefixTrie` 安全防误删拦截。
+  - 基于原生 `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` + `FindFirstFileExW(LARGE_FETCH)` 实现硬件级 `FileId` 硬链接去重、`FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘离线存根防误水合（统计剔除云端虚拟占空、`dedup` 显式跳过）与 $O(\text{depth})$ `PathPrefixTrie` 安全防误删拦截。
 - **权威 Win32 内核清理与无损压缩原语**：
   - 泛化 `WofAlgorithm`（`Xpress4k`/`Xpress8k`/`Xpress16k`/`Lzx`），配备零堆 4 KiB 采样香农熵预跳（熵率 `> 7.6 bits/byte` 的已压缩包/媒体文件直接跳过，零无效压缩消耗）。
-  - 原生 `virtdisk.dll` 离线 VHDX 紧凑压缩（彻底摆脱 `diskpart` 外部脚本）、`rstrtmgr.dll` 文件锁持有者进程级归因、静默 `SHEmptyRecycleBinW`、`FSCTL_SET_ZERO_DATA` 稀疏文件打孔、`kondo` 风格多生态过期构建产物识别，以及受控 `ScopedServicePauseGuard`。
+  - 原生 `virtdisk.dll` 离线 VHDX 紧凑压缩（彻底摆脱 `diskpart` 外部脚本）、`rstrtmgr.dll` 文件锁持有者进程级归因、静默 `SHEmptyRecycleBinW`、`FSCTL_SET_ZERO_DATA` 稀疏文件打孔、扩展版 `kondo` 工程产物识别（含 `Maven`、`Zig`、`Godot` 等 12 个生态）、Winapp2 对齐缓存规则（`Bun`、`NuGet`、`WinGet`、`JetBrains`、`Unreal DDC`）、`SHGetKnownFolderPath` 原生路径解析，以及受控 `ScopedServicePauseGuard`。
   - 只读 `DriverStore` 冗余驱动包与 `msi.dll` 孤立安装包审计（`A16`/`A17`），配合严格白名单校验与可回滚 `quarantine_orphan_msi` 隔离机制。
   - 三阶段 `maint dedup`（精确体积 -> 首尾 4 KiB -> 全量 `blake3|sha256`）支持 ReFS 块级零拷贝去重（`FSCTL_DUPLICATE_EXTENTS_TO_FILE`）。
 - **机械亲和热路径（Mechanical Sympathy）**：
-  - 256-bit 运行时分发 `AVX2`/`SSE2` `simd_utf16`、`Aho-Corasick` / `memchr` 流式日志蒸馏与凭证脱敏、Struct-of-Arrays（`ProcessTableSoA` 与 `memcache`）、泛型 `ConfigSnapshotCache<T>` 与边界对象池、以及防热/省电/全屏避让器 `ComputeGuard`。
+  - 256-bit 运行时分发 `AVX2`/`SSE2` + 64-bit SWAR UTF-16 原语（零堆栈折算 `utf16_ascii_lower_to_stack`）、`Aho-Corasick` USN 脏区位掩码、`memchr::memmem` 行预过滤、零系统调用 `KUSER_SHARED_DATA` 时钟、`NtQuerySystemInformation(80)` Standby `0..=7` 分级遥测、全链路 `ProcessTableSoA` 与防热/省电/全屏避让器 `ComputeGuard`。
 - **Agent 原生接口与冷启动 MCP 2.0**：
   - 确定性退出码（`0`/`1`/`10`/`20`/`30`）、统一 `MaintErrorEnvelope`、自省指令（`capabilities` / `schema`）、30 分钟 TTL + SHA-256 指纹可逆 `plan -> apply --approve -> rollback` 隔离箱、支持 `Core | Standard | Full` 动态档案的冷启动 stdio `maint mcp-serve`，以及多助手会话蒸馏 + `usage-ledger.sqlite`（自动 `VACUUM` 维护）。
 
@@ -103,15 +103,15 @@ flowchart LR
 
 | 制品 / 基准指标 | `v0.13.0` 优化后实测 | 硬性 SLA 上限 | 保护路径说明 |
 | :--- | ---: | ---: | :--- |
-| `maint.exe`（剥离生产态，不含 `dev-ops`） | **8.38 MiB (`8,788,480 B`)** | 11,000,000 B | 生产 CLI + 分析引擎 + stdio MCP |
-| `maintd-user.exe`（无窗口 Medium IL） | **3.69 MiB (`3,865,600 B`)** | 9,000,000 B | 剥离开发/SQLite 重型依赖，较 `7.06 MiB` 减重 **47.8%** |
-| `maintd-sys.exe`（无窗口 High IL） | **2.23 MiB (`2,343,424 B`)** | 4,000,000 B | 网络端口/DoH 守卫进程 |
-| `query_power_and_idle_status` | **1.00 us** | 250 us | 电源、空闲时间与全屏状态采样 |
-| `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-Zone TTL 与 USN 脏区域掩码调度 |
-| `redact_text_mixed_4_lines` | **5.04 us** | 80 us | `Aho-Corasick` / 正则高敏凭证脱敏 |
-| `query_os_memory_quick` | **36.99 us** | 500 us | 系统句柄、线程、峰值提交、缓存瞬时采样 |
-| `snapshot_processes_nt` | **5.62 ms** (`4.73–5.62 ms`) | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA`（比初版提速约 3 倍） |
-| `memcache_3072_report_build` | **9.81 ms** (`5.96–9.81 ms`) | 90 ms | Typed SoA + AVX2/SSE2 构建 3,072 行 OLS 趋势图（提速超 2 倍） |
+| `maint.exe`（剥离生产态，不含 `dev-ops`） | **8.79 MiB (`9,212,928 B`)** | 11,000,000 B | 生产 CLI + 分析引擎 + stdio MCP |
+| `maintd-user.exe`（无窗口 Medium IL） | **3.79 MiB (`3,969,024 B`)** | 9,000,000 B | 特性隔离减重后保持 SoA 低开销运行 |
+| `maintd-sys.exe`（无窗口 High IL） | **2.30 MiB (`2,416,640 B`)** | 4,000,000 B | 网络端口/DoH 守卫进程 |
+| `query_power_and_idle_status` | **3.04 us**（`kuser` 直读 `~0 ns`） | 250 us | 电源/空闲/全屏状态与 `KUSER_SHARED_DATA` 时钟 |
+| `scan_zone_select_interleaved` | **1.73 us**（`ac_dirty_100` `7.13 us`） | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 脏区掩码 |
+| `simd_utf16_stack_lower_1k` | **2.80 us** | — | 零堆分配 64-bit SWAR UTF-16 大小写折算（`357k ops/s`） |
+| `query_os_memory_quick` | **27.54 us**（`mem_lists` `122.90 us`） | 500 us | 系统句柄、提交峰值、缓存与 Standby `0..=7` 列表 |
+| `snapshot_processes_soa` | **6.08 ms**（`nt` `6.75 ms`） | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA` |
+| `memcache_3072_report_build` | **6.39 ms**（`dedup_blake3` `4.50 ms`） | 90 ms | `memchr` 预过滤 SoA OLS 与三级 `blake3` 边缘去重 |
 
 ### Layer 2 & 3 — CLI 冷启动、窄域巡检与常驻负载延迟
 
@@ -122,7 +122,8 @@ flowchart LR
 | `maint.exe audit --scope Network --no-wsl` | **216.02 ms** | 600 ms | 端口暴露面、WinNAT 与 DoH 健康检查 |
 | `maint.exe audit --scope Security --no-wsl` | **571.55 ms** | 1,200 ms | 并发 Defender WMI / COM 计划任务 / `%TEMP%` 零 `stat` 安全审计 |
 | `maint.exe governor --once --dry-run` | **915.29 ms** (`832–915 ms`) | 2,600 ms | 并发重叠进 500 ms PDH 采样窗口与轻量临时目录清理 |
-| `maint.exe audit --scope Quick --no-wsl` | **1.10–1.27 s** | 2.5 s | `%TEMP%`（2.1 万项）`106 ms`、`caches_blindspot` `330 ms` |
+| `maint.exe plan --target clean`（沙箱） | **479.91 ms**（较 `858.53 ms` 提速 **-44.1%**） | 2,000 ms | `NtQueryDirectoryFileEx` 遍历 + SSOT 清理规则集 |
+| `maint.exe audit --scope Quick --no-wsl`（沙箱） | **1,536.23 ms** | 2,500 ms | Standby `0..=7`、全量 `ProcessTableSoA` 与 Zone 遥测 |
 
 > 完整 32 项基准矩阵与抗抖动说明请参阅 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
 
@@ -140,8 +141,10 @@ cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnin
 # 全量单元测试与隔离集成测试
 cargo test --workspace --features "testing,dev-ops"
 
-# 分别构建剥离生产产物与独立 dev-ops 工具链
-cargo build --workspace --release --bins --locked
+# 按包分别编译剥离生产产物与开发端 maint-dev（防止特性合并污染 maintd-user 体积）
+cargo build --release --locked -p maint-cli --bin maint
+cargo build --release --locked -p maintd-user --bin maintd-user
+cargo build --release --locked -p maintd-sys --bin maintd-sys
 cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
 # 执行三层回归基准验证（本机存在已初始化主目录时可追加 --include-live-host-readonly）
@@ -188,7 +191,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 | `crates/maintd-user` | 无窗口 Medium-IL 守护进程（`3s`/`9s` 自适应看护、`EcoQoS` Governor、生命周期状态机） |
 | `crates/maintd-sys` | 无窗口 High-IL 守护进程（可选代理监管、`NotifyIpInterfaceChange` DoH 守卫、`LockFreeRing` 遥测） |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md) | **AI Agent 专读指南**：用途速览、命令选择、只读/写边界与架构地图（[English](docs/agent-guide.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **Phase 0 → Stage 27 完整演进编年史**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **Phase 0 → Stage 31 完整演进编年史**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
 | [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **配置驱动、泛化中立默认、预设模板与泛型内核原语**（[English](docs/config-driven-architecture.md)） |
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、WOF 熵、Restart Manager、VHDX、SIMD 与并发（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、MCP 动态 Profile、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |

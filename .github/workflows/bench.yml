@@ -5,12 +5,22 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   bench-regression-gate:
+    name: 3-Layer Micro & Sandbox SLA Gate
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,28 +28,29 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+      - name: Cache Cargo registry & benchmark targets
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-bench-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-bench-
+          key: bench-gate
 
-      - name: Build zero-test release binaries and maint-dev
+      - name: Build isolated stripped release binaries and maint-dev
         run: |
-          cargo build --workspace --release --bins --locked
+          cargo build --release --locked -p maint-cli --bin maint
+          cargo build --release --locked -p maintd-user --bin maintd-user
+          cargo build --release --locked -p maintd-sys --bin maintd-sys
           cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
-      - name: Run sandboxed 3-layer benchmark gate
+      - name: Run pure-Rust workspace microbenchmarks
+        run: |
+          cargo bench -p maint-core
+          cargo bench -p maint-win32
+          cargo bench -p maint-analytics
+
+      - name: Run sandboxed binary & CLI SLA gate
         shell: pwsh
         run: |
-          .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe --out-json bench-report.json --out-md bench-report.md
+          $ErrorActionPreference = 'Stop'
+          .\target\release\maint-dev.exe bench --sandbox-only --skip-micro --exe-path .\target\release\maint.exe --iterations 3 --out-json bench-report.json --out-md bench-report.md
 
       - name: Publish benchmark summary
         if: always()

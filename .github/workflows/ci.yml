@@ -7,13 +7,23 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  check-test-release:
+  lint-and-test:
+    name: Format, Multi-Feature Clippy & Tests
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,52 +33,77 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+      - name: Cache Cargo registry & workspace build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          key: lint-test
 
       - name: Check formatting & lockfile consistency
         run: |
           cargo fmt --all -- --check
           cargo check --workspace --locked
 
-      - name: Clippy zero-panic lint gate
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run workspace unit & integration tests
-        run: cargo test --workspace --features maint-core/testing
-
-      - name: Build zero-test release binaries and dev-ops CLI
+      - name: Run 5-matrix zero-panic Clippy gate
         run: |
-          cargo build --workspace --release --bins --locked
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p maint-core --features testing --all-targets -- -D warnings
+          cargo clippy -p maint-cli --features dev-ops,mimalloc-alloc --all-targets -- -D warnings
+          cargo clippy -p maintd-user --features mimalloc-alloc --all-targets -- -D warnings
+          cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
+
+      - name: Run workspace unit & integration tests across feature profiles
+        run: |
+          cargo test --workspace --features maint-core/testing --no-fail-fast
+          cargo test -p maint-analytics --no-default-features --lib
+          cargo test -p maint-cli --features testing
+          cargo test -p maint-cli --features dev-ops
+
+  release-pe-and-contracts:
+    name: Stripped PE32+ Isolation, Docs & Sandbox Deploy
+    needs: lint-and-test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & release artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-contracts
+
+      - name: Build isolated stripped release binaries & maint-dev
+        run: |
+          cargo build --release --locked -p maint-cli --bin maint
+          cargo build --release --locked -p maintd-user --bin maintd-user
+          cargo build --release --locked -p maintd-sys --bin maintd-sys
           cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
-      - name: Compile benchmark targets
+      - name: Compile workspace microbenchmarks
         run: cargo bench --workspace --no-run
 
-      - name: Verify stripped release PE headers & zero self-test surface
+      - name: Enforce changelog, documentation & stripped PE32+ contracts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $rel = Join-Path $PWD 'target\release'
           $maint = Join-Path $rel 'maint.exe'
           $maintDev = Join-Path $rel 'maint-dev.exe'
+          if ((Get-ChildItem $rel -Filter '*.pdb' -ErrorAction SilentlyContinue).Count -gt 0) {
+            throw 'Forbidden .pdb debug artifacts present in release output directory'
+          }
           & $maintDev changelog lint --strict-version --format json
           if ($LASTEXITCODE -ne 0) { throw "Changelog contract lint failed (exit=$LASTEXITCODE)" }
+          & $maint docs-verify --setup-dir . --format json
+          if ($LASTEXITCODE -ne 0) { throw "Repository docs-verify failed (exit=$LASTEXITCODE)" }
           $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
           $sbx = Join-Path $env:TEMP ('ci_maint_' + $id)
           $sbxOut = Join-Path $env:TEMP ('ci_maint_out_' + $id)
           try {
-            & $maint --out-dir $sbxOut deploy --source-bin-dir $rel --target $sbx --cleanup-legacy-shims
+            & $maint --out-dir $sbxOut deploy --source-bin-dir $rel --target $sbx --cleanup-legacy-shims --approve
             if ($LASTEXITCODE -ne 0) { throw "Native maint deploy & verify-prod failed (exit=$LASTEXITCODE)" }
           } finally {
             Remove-Item -LiteralPath $sbx -Recurse -Force -ErrorAction SilentlyContinue

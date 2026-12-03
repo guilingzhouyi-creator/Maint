@@ -2,7 +2,7 @@
 
 [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 >
 > All OS-specific Windows code lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, and x86_64 SIMD intrinsics.
 
@@ -24,8 +24,8 @@
 ## 2. NT Memory, Process SoA & Hardware Telemetry (`memory_pdh`, `nvml`, `wmi_storage`)
 
 - **Zero-Allocation Single-Pass Process Snapshot (`ProcessTableSoA`)**:
-  - `snapshot_processes_soa` / `snapshot_processes` queries `NtQuerySystemInformation(SystemProcessInformation)` reusing shared 8-byte aligned buffers from `global_aligned_u64_pool()`.
-  - Optional `GetGuiResources` (`GR_GDIOBJECTS` / `GR_USEROBJECTS`) + PEB command-line reading use lazy handles (`snapshot_processes(false)` in narrow scopes skips heavy handle probing), cutting `snapshot_processes_nt` from `14.20 ms` to **`~4.7–5.6 ms`**.
+  - `snapshot_processes_soa` queries `NtQuerySystemInformation(SystemProcessInformation)` into shared `global_aligned_u64_pool()` slabs with `utf16_ascii_lower_to_stack` (`64-bit` SWAR ASCII check + zero-heap stack fold), plus O(1) `build_pid_index()` and lazy per-PID `query_pid_exe_path` / `query_process_command_line`.
+  - Standby Priority `0..=7` and Modified/Zero page breakdown via `query_system_memory_lists` (`NtQuerySystemInformation(80)`) alongside zero-syscall `read_kuser_interrupt_time_ms` (`KUSER_SHARED_DATA + 0x08`).
 - **Medium-IL Kernel Counters (`PdhAddEnglishCounterW` & `query_os_memory_quick`)**:
   - Reads `\Memory\Available Bytes`, `\Memory\Committed Bytes`, `\Memory\Standby Cache *`, `Write Copies/sec`, `\Processor(_Total)\% Interrupt Time`, `% DPC Time`, `\PhysicalDisk(*)\Current Disk Queue Length` & `Avg. Disk sec/Transfer`.
   - Localized reads tolerate missing counters without failing the run.
@@ -42,7 +42,7 @@
 
 ### Directory Scanning & Deduplication
 - **Top-Level Fast Enumeration (`list_top_level_entries_win32`)**: `FindFirstFileExW(LARGE_FETCH)` collects names, dirs, sizes, and `FILETIME` in one pass (**18.9x** faster on `%TEMP%`: `2005 ms -> 106 ms`).
-- **Kernel `FileIdBothDirectoryInfo` Traversal (`get_dir_stats_kernel`)**: `GetFileInformationByHandleEx` reads into pooled 64 KiB `[u64; 8192]` slabs with zero-alloc UTF-16 `\\?\` WOF checks and bounded `FileId` dedup.
+- **Kernel `NtQueryDirectoryFileEx` Traversal (`get_dir_stats_kernel`)**: Calls native `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with an exact 80-byte `FileIdFullDirHeader` (preventing trailing short-name truncation), `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` non-hydration safety, and bounded `FileId` dedup across 64 KiB `[u64; 8192]` slabs.
 - **Lock-Free Work-Stealing (`walk_kernel_worksteal_inner`)**: `crossbeam_deque` LIFO queues with adaptive backoff across `2–8` workers for deep trees (`--scan-backend worksteal`).
 
 ### Zero-Read USN Journal & MFT FRN Whole-Volume Index
@@ -83,7 +83,7 @@
 | `memory_pdh.rs` | `NtQuerySystemInformation`, `PdhAddEnglishCounterW` | Process SoA & kernel memory telemetry | Single-pass aligned buffer (`~4.7–5.9 ms`) |
 | `dxgi_gpu.rs` | `CreateDXGIFactory1`, `EnumAdapters1`, Registry `DriverVersion` | Fast GPU enumeration without WMI | `< 2 ms`, accurate 64-bit dedicated VRAM |
 | `hw_guard.rs` | `IOCTL_STORAGE_QUERY_PROPERTY` (`id = 49`), `ProcessPowerThrottling` | NVMe thermal read & EcoQoS | Sub-ms SMART read before WMI fallback |
-| `filesystem_ntfs.rs` | `FindFirstFileExW`, `FileIdBothDirectoryInfo`, `FSCTL_GET_REPARSE_POINT` | Zero-alloc scan, cluster size, dangling reparse | `FILE_FLAG_SEQUENTIAL_SCAN` + hardlink dedup |
+| `filesystem_ntfs.rs` | `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`, `SHGetKnownFolderPath` | Zero-alloc NT scan, cloud placeholder guard, hardlink dedup | `FILE_FLAG_SEQUENTIAL_SCAN` + non-hydration mask |
 | `usn_journal.rs` | `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_ENUM_USN_DATA` | `< 0.1 ms` dirty mask & cached `$MFT` index | TTL-shared per-volume FRN snapshot |
 | `wof.rs` | `FSCTL_SET_EXTERNAL_BACKING`, `WofIsExternalFile` | Lossless NTFS compression (`Xpress`/`Lzx`) | 4 KiB Shannon entropy skip (`> 7.6`) |
 | `refs_clone.rs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | Zero-copy ReFS block CoW deduplication | Size + edge + full hash + `PathPrefixTrie` guard |

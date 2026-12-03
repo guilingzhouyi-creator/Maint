@@ -27,43 +27,53 @@ on:
         default: false
         type: boolean
       run_bench:
-        description: 'Run sandboxed benchmark gate inside maint release'
+        description: 'Run sandboxed benchmark gate inside maint-dev release'
         required: true
         default: true
         type: boolean
 
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   package-windows-x64:
+    name: Build, Verify & Publish Windows x64 Release
     runs-on: windows-latest
-    permissions:
-      contents: write
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry & target
-        uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-release-
+          components: rustfmt, clippy
 
-      - name: Run quality gates and package release bundle
+      - name: Cache Cargo registry & release builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win64
+
+      - name: Run quality gates and package deterministic release bundle
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p maint-cli --bin maint
           cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+          .\target\release\maint.exe docs-verify --setup-dir . --format json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
           Copy-Item -LiteralPath '.\target\release\maint-dev.exe' -Destination $runnerExe -Force
           $bumpArgs = @()
@@ -92,6 +102,11 @@ jobs:
           & $runnerExe release @bumpArgs --format json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/pc-maintenance-v*-win64.zip
+
       - name: Upload release archives
         uses: actions/upload-artifact@v4
         with:
@@ -101,6 +116,7 @@ jobs:
             dist/pc-maintenance-v*-win64.zip.sha256
             dist/SHA256SUMS-v*.txt
             dist/RELEASE-NOTES-v*.md
+            dist/RELEASE-REPORT-v*.md
           if-no-files-found: error
 
       - name: Publish GitHub Release on tag push
@@ -111,5 +127,6 @@ jobs:
             dist/pc-maintenance-v*-win64.zip
             dist/pc-maintenance-v*-win64.zip.sha256
             dist/SHA256SUMS-v*.txt
+            dist/RELEASE-REPORT-v*.md
           body_path: dist/RELEASE-NOTES-${{ github.ref_name }}.md
           generate_release_notes: false

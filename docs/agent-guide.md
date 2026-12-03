@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 >
 > Equip autonomous coding agents and MCP clients with an exact mental model of **`pc-maintenance-rs`**: crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
 
@@ -83,7 +83,7 @@ maint-core  <───  maint-win32  <───  maint-analytics  <───  ma
 
 | Question You Have | Read Next |
 | :--- | :--- |
-| How did the codebase evolve across `Phase 0 → Stage 27`? | [`evolution-and-architecture.md`](evolution-and-architecture.md) |
+| How did the codebase evolve across `Phase 0 → Stage 31`? | [`evolution-and-architecture.md`](evolution-and-architecture.md) |
 | How do neutral defaults, overlays, pools, and `ProbeIR` work? | [`config-driven-architecture.md`](config-driven-architecture.md) |
 | How are NTFS MFT FRN, USN, WOF entropy, VHDX, RM, and SIMD implemented? | [`win32-kernel-internals.md`](win32-kernel-internals.md) |
 | What are exact CLI flags, exit codes, MCP schemas, and `CON-*` IDs? | [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |

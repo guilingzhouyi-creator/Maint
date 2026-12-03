@@ -16,7 +16,8 @@ Describe what changed and why.
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace --features maint-core/testing`
-- [ ] `cargo build --workspace --release --bins`
+- [ ] `cargo build --release --locked -p maint-cli --bin maint && cargo build --release --locked -p maintd-user && cargo build --release --locked -p maintd-sys && cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops`
 - [ ] `cargo bench --workspace`
-- [ ] `.\target\release\maint.exe bench --sandbox-only --skip-micro`
-- [ ] `.\target\release\maint.exe changelog lint --strict-version --format json`
+- [ ] `.\target\release\maint-dev.exe bench --sandbox-only --skip-micro --exe-path .\target\release\maint.exe`
+- [ ] `.\target\release\maint-dev.exe changelog lint --strict-version --format json`
+- [ ] `.\target\release\maint.exe docs-verify --setup-dir . --format json`

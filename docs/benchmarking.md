@@ -2,7 +2,7 @@
 
 [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.13.0+`)
+> Last Verified: 2026-12-03 (`v0.14.0+`)
 >
 > `pc-maintenance-rs` enforces a three-layer benchmark and SLA system to prevent regressions across releases. All benchmark commands run via **`maint-dev.exe`** (`--features dev-ops`) against stripped production `maint.exe`.
 

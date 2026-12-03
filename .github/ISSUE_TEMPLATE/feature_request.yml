@@ -24,4 +24,4 @@ body:
       options:
         - label: Can stay machine-agnostic via runtime discovery or `policy.json`
         - label: Preserves dry-run default / reversible quarantine guarantees
-        - label: Can be benchmarked in `cargo bench` or `Invoke-BenchSuite.ps1`
+        - label: Can be benchmarked in `cargo bench` or `maint-dev.exe bench`

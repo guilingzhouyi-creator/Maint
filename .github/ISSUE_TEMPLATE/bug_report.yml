@@ -35,5 +35,5 @@ body:
     id: output
     attributes:
       label: Error Envelope / Benchmark Diff
-      description: Paste any JSON `MaintErrorEnvelope` or `Invoke-BenchSuite.ps1` output (redacted).
+      description: Paste any JSON `MaintErrorEnvelope` or `maint-dev.exe bench` output (redacted).
       render: json
