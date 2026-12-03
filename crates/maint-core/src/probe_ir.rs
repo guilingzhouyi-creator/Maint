@@ -238,6 +238,22 @@ fn eval_glob_files_pal(ctx: GlobFilesEvalCtx<'_>, out: &mut ProbeEvaluation) {
     }
 }
 
+/// Execution options controlling whether optional expensive rollups are computed.
+#[derive(Debug, Clone, Copy)]
+pub struct RuleEvalOpts {
+    pub compute_total_bytes: bool,
+    pub compute_victim_sizes: bool,
+}
+
+impl Default for RuleEvalOpts {
+    fn default() -> Self {
+        Self {
+            compute_total_bytes: true,
+            compute_victim_sizes: true,
+        }
+    }
+}
+
 /// Evaluate any declarative [`PathOriginSpec`] + [`RuleMatcherSpec`] via PAL without mutating disk state.
 pub fn evaluate_rule_matcher_pure(
     fs: &dyn FileSystemPort,
@@ -246,6 +262,27 @@ pub fn evaluate_rule_matcher_pure(
     matcher: &RuleMatcherSpec,
     env: &HostPathEnv,
     is_protected: &dyn Fn(&Path) -> bool,
+) -> Result<ProbeEvaluation> {
+    evaluate_rule_matcher_pure_with_opts(
+        fs,
+        clock,
+        origin,
+        matcher,
+        env,
+        is_protected,
+        RuleEvalOpts::default(),
+    )
+}
+
+/// Evaluate any declarative [`PathOriginSpec`] + [`RuleMatcherSpec`] via PAL with configurable walk options.
+pub fn evaluate_rule_matcher_pure_with_opts(
+    fs: &dyn FileSystemPort,
+    clock: &dyn ClockPort,
+    origin: Option<&PathOriginSpec>,
+    matcher: &RuleMatcherSpec,
+    env: &HostPathEnv,
+    is_protected: &dyn Fn(&Path) -> bool,
+    opts: RuleEvalOpts,
 ) -> Result<ProbeEvaluation> {
     let sw = Instant::now();
     let mut eval = ProbeEvaluation::default();
@@ -312,7 +349,9 @@ pub fn evaluate_rule_matcher_pure(
                 Some(global_regex_pool().get_or_compile(exclude_regex)?)
             };
             let hits = eval_aged_entries(fs, clock, &resolved, *min_age_days, rx_opt.as_deref());
-            eval.total_bytes = dir_logical_size_pal(fs, &resolved);
+            if opts.compute_total_bytes {
+                eval.total_bytes = dir_logical_size_pal(fs, &resolved);
+            }
             for h in hits {
                 let child = resolved.join(&h.name);
                 if is_protected(&child) {
@@ -320,7 +359,11 @@ pub fn evaluate_rule_matcher_pure(
                     continue;
                 }
                 let sz = if h.is_dir {
-                    dir_logical_size_pal(fs, &child)
+                    if opts.compute_victim_sizes {
+                        dir_logical_size_pal(fs, &child)
+                    } else {
+                        0
+                    }
                 } else {
                     h.size_bytes
                 };
@@ -343,14 +386,20 @@ pub fn evaluate_rule_matcher_pure(
         RuleMatcherSpec::KeepNewestSubdirs { keep } => {
             if eval.is_dir {
                 let stale = eval_keep_newest_subdirs(fs, &resolved, *keep);
-                eval.total_bytes = dir_logical_size_pal(fs, &resolved);
+                if opts.compute_total_bytes {
+                    eval.total_bytes = dir_logical_size_pal(fs, &resolved);
+                }
                 for h in stale {
                     let child = resolved.join(&h.name);
                     if is_protected(&child) {
                         eval.skipped_protected += 1;
                         continue;
                     }
-                    let sz = dir_logical_size_pal(fs, &child);
+                    let sz = if opts.compute_victim_sizes {
+                        dir_logical_size_pal(fs, &child)
+                    } else {
+                        0
+                    };
                     eval.matched_logical_bytes = eval.matched_logical_bytes.saturating_add(sz);
                     eval.matched_physical_bytes = eval.matched_physical_bytes.saturating_add(sz);
                     eval.hit_count += 1;
@@ -378,14 +427,20 @@ pub fn evaluate_rule_matcher_pure(
             if eval.is_dir {
                 let rx = global_regex_pool().get_or_compile(regex)?;
                 let stale = eval_versioned_subdirs(fs, &resolved, &rx, *min_count, *numeric_tail);
-                eval.total_bytes = dir_logical_size_pal(fs, &resolved);
+                if opts.compute_total_bytes {
+                    eval.total_bytes = dir_logical_size_pal(fs, &resolved);
+                }
                 for h in stale {
                     let child = resolved.join(&h.name);
                     if is_protected(&child) {
                         eval.skipped_protected += 1;
                         continue;
                     }
-                    let sz = dir_logical_size_pal(fs, &child);
+                    let sz = if opts.compute_victim_sizes {
+                        dir_logical_size_pal(fs, &child)
+                    } else {
+                        0
+                    };
                     eval.matched_logical_bytes = eval.matched_logical_bytes.saturating_add(sz);
                     eval.matched_physical_bytes = eval.matched_physical_bytes.saturating_add(sz);
                     eval.hit_count += 1;

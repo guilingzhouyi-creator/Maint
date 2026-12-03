@@ -73,8 +73,8 @@ pub use pool::{
     PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
 };
 pub use probe_ir::{
-    evaluate_rule_matcher_pure, project_target, MatchedLeaf, ProbeEvaluation, ProbeProjection,
-    RuleEvaluatorPort,
+    evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, project_target, MatchedLeaf,
+    ProbeEvaluation, ProbeProjection, RuleEvalOpts, RuleEvaluatorPort,
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,

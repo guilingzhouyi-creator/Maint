@@ -12,7 +12,7 @@ use maint_core::rules::{
 use maint_core::ProbeProjection;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, is_file_locked,
-    KernelDirScanOpts,
+    list_top_level_entries_win32, KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::{round_n, WinProcessInfo};
 use rayon::prelude::*;
@@ -97,35 +97,59 @@ fn make_finding(f: FindingInput<'_>) -> AuditFinding {
 }
 
 fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
+    const UNIX_EPOCH_IN_FILETIME_SECS: i64 = 11_644_473_600;
+    let cut = chrono::Utc::now() - chrono::Duration::days(days.max(1));
+    let cut_ft = u64::try_from(cut.timestamp().saturating_add(UNIX_EPOCH_IN_FILETIME_SECS))
+        .unwrap_or(0)
+        .saturating_mul(10_000_000);
+    let entries = list_top_level_entries_win32(temp_dir);
     let mut tot = 0u64;
     let mut old_cnt = 0usize;
     let mut old_b = 0u64;
-    let cut = chrono::Utc::now() - chrono::Duration::days(days.max(1));
-    if let Ok(rd) = fs::read_dir(temp_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let b = if p.is_file() {
-                ent.metadata().map(|m| m.len()).unwrap_or(0)
-            } else if p.is_dir() {
-                get_dir_stats_fast(&p, false).logical_bytes
-            } else {
-                0
-            };
-            tot = tot.saturating_add(b);
-            if is_proc_macro_temp_dir(nm, p.is_dir()) {
-                continue;
-            }
-            let mt = ent
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .unwrap_or_else(chrono::Utc::now);
-            if mt < cut {
+    let mut subdirs: Vec<(PathBuf, bool, bool)> = Vec::new();
+    for ent in entries {
+        let is_old = ent.write_ft < cut_ft;
+        let skip_age = is_proc_macro_temp_dir(&ent.name, ent.is_dir);
+        if ent.is_dir {
+            subdirs.push((temp_dir.join(&ent.name), skip_age, is_old));
+        } else {
+            tot = tot.saturating_add(ent.logical_bytes);
+            if !skip_age && is_old {
                 old_cnt += 1;
-                old_b = old_b.saturating_add(b);
+                old_b = old_b.saturating_add(ent.logical_bytes);
             }
+        }
+    }
+    let dir_sizes: Vec<(u64, bool, bool)> = if subdirs.len() >= 4 {
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            subdirs
+                .into_par_iter()
+                .map(|(p, skip_age, is_old)| {
+                    (
+                        get_dir_stats_fast(&p, false).logical_bytes,
+                        skip_age,
+                        is_old,
+                    )
+                })
+                .collect()
+        })
+    } else {
+        subdirs
+            .into_iter()
+            .map(|(p, skip_age, is_old)| {
+                (
+                    get_dir_stats_fast(&p, false).logical_bytes,
+                    skip_age,
+                    is_old,
+                )
+            })
+            .collect()
+    };
+    for (b, skip_age, is_old) in dir_sizes {
+        tot = tot.saturating_add(b);
+        if !skip_age && is_old {
+            old_cnt += 1;
+            old_b = old_b.saturating_add(b);
         }
     }
     (tot, old_cnt, old_b)

@@ -109,32 +109,78 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         AuditScope::Security | AuditScope::Network | AuditScope::Context
     );
 
-    let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy)?;
-    let pt = summarize_process_telemetry(&hw.procs, hw.boot_utc, &policy);
-    let volumes = if is_focused_domain {
-        Vec::new()
-    } else {
-        query_fixed_volumes()
-    };
     let sys_drv = policy.resolved_system_drive();
     let dev_drv_path = policy.resolved_dev_drive();
     let dev_drv_prefix = extract_drive_prefix(dev_drv_path.as_deref());
+
+    // Overlap independent volume, WMI DevDrive, VHDX, log-analytics, and inference probes with the 500ms/2000ms PDH sample window.
+    let (hw_res, volumes, m2_info, vhdx_footprints, devdrive_volumes, inf_health, log_an_res) =
+        std::thread::scope(|scope| {
+            let h_vol = scope.spawn(|| {
+                if is_focused_domain {
+                    Vec::new()
+                } else {
+                    query_fixed_volumes()
+                }
+            });
+            let h_m2 = scope.spawn(|| {
+                (!is_focused_domain)
+                    .then(|| find_largest_wsl_vhdx(&localapp))
+                    .flatten()
+            });
+            let h_vhdx = scope.spawn(|| {
+                if is_focused_domain {
+                    Vec::new()
+                } else {
+                    discover_host_vhdx_footprints(&localapp)
+                }
+            });
+            let h_ddv = scope.spawn(|| {
+                if is_focused_domain {
+                    Vec::new()
+                } else {
+                    maint_win32::wmi_storage::query_volumes_devdrive_info()
+                }
+            });
+            let h_inf = scope.spawn(|| {
+                if is_focused_domain {
+                    None
+                } else {
+                    resolve_inference_base_url(&policy.inference_governance.endpoint)
+                        .and_then(|base| probe_inference_health(&base, 800).ok())
+                }
+            });
+            let h_log = scope.spawn(|| {
+                get_maint_log_analytics(
+                    Some(&out_dir),
+                    opts.main_dir,
+                    &LogFilterOpts {
+                        hours: 24,
+                        include_external: !is_focused_domain,
+                        ..Default::default()
+                    },
+                )
+            });
+            let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy);
+            (
+                hw,
+                h_vol.join().unwrap_or_default(),
+                h_m2.join().unwrap_or(None),
+                h_vhdx.join().unwrap_or_default(),
+                h_ddv.join().unwrap_or_default(),
+                h_inf.join().unwrap_or(None),
+                h_log.join().unwrap_or_else(|_| {
+                    Err(maint_core::error::MaintError::Io(std::io::Error::other(
+                        "get_maint_log_analytics worker thread panicked",
+                    )))
+                }),
+            )
+        });
+    let hw = hw_res?;
+    let log_an = log_an_res?;
+    let pt = summarize_process_telemetry(&hw.procs, hw.boot_utc, &policy);
     let (c_free, c_used, r_free, r_used) =
         compute_drive_space(&volumes, &sys_drv, dev_drv_prefix.as_deref());
-
-    let m2_info = (!is_focused_domain)
-        .then(|| find_largest_wsl_vhdx(&localapp))
-        .flatten();
-    let vhdx_footprints = if is_focused_domain {
-        Vec::new()
-    } else {
-        discover_host_vhdx_footprints(&localapp)
-    };
-    let devdrive_volumes = if is_focused_domain {
-        Vec::new()
-    } else {
-        maint_win32::wmi_storage::query_volumes_devdrive_info()
-    };
     let wsl_snap = (!opts.no_wsl && opts.scope == AuditScope::Full && pt.vmmem_running)
         .then(|| crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro))
         .flatten()
@@ -180,22 +226,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         })
         .unwrap_or(0.0);
 
-    let inf_health = if is_focused_domain {
-        None
-    } else {
-        resolve_inference_base_url(&policy.inference_governance.endpoint)
-            .and_then(|base| probe_inference_health(&base, 800).ok())
-    };
     let cache_db_mb = measure_inference_cache_mb(&policy, dev_drv_path.as_deref());
-    let log_an = get_maint_log_analytics(
-        Some(&out_dir),
-        opts.main_dir,
-        &LogFilterOpts {
-            hours: 24,
-            include_external: !is_focused_domain,
-            ..Default::default()
-        },
-    )?;
     let (gc_built, mc_built) = if is_focused_domain {
         (None, None)
     } else {

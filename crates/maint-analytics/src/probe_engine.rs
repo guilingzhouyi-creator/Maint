@@ -9,9 +9,10 @@ use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::rules::resolve_origin_path;
 use maint_core::{
-    evaluate_rule_matcher_pure, AutoGcPathRuleSpec, HostPathEnv, MatchedLeaf, PathOriginSpec,
-    ProbeEvaluation, ProbeProjection, RegisteredRuleSpec, RuleEvaluatorPort, RuleMatcherSpec,
-    StdFileSystemPort, SystemClockPort, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE,
+    evaluate_rule_matcher_pure_with_opts, AutoGcPathRuleSpec, HostPathEnv, MatchedLeaf,
+    PathOriginSpec, ProbeEvaluation, ProbeProjection, RegisteredRuleSpec, RuleEvalOpts,
+    RuleEvaluatorPort, RuleMatcherSpec, StdFileSystemPort, SystemClockPort, ZONE_CACHES_BLINDSPOT,
+    ZONE_DEV_DRIVE,
 };
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel, query_recycle_bin_bytes, KernelDirScanOpts,
@@ -30,6 +31,7 @@ pub struct HostRuleEvaluator {
     pub compute_physical: bool,
     pub probe_wof_physical: bool,
     pub dedup_hardlinks: bool,
+    pub include_total_bytes: bool,
 }
 
 impl Default for HostRuleEvaluator {
@@ -39,6 +41,7 @@ impl Default for HostRuleEvaluator {
             compute_physical: true,
             probe_wof_physical: false,
             dedup_hardlinks: true,
+            include_total_bytes: true,
         }
     }
 }
@@ -252,14 +255,19 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                 Ok(ev)
             }
             _ => {
-                let mut ev = evaluate_rule_matcher_pure(
+                let mut ev = evaluate_rule_matcher_pure_with_opts(
                     &StdFileSystemPort,
                     &SystemClockPort,
                     Some(ori),
                     matcher,
                     env,
                     is_protected,
+                    RuleEvalOpts {
+                        compute_total_bytes: false,
+                        compute_victim_sizes: false,
+                    },
                 )?;
+                let kopts = self.kernel_opts();
                 // Upgrade directory leaf physical sizes using Win32 kernel FileId dedup stats when victims are directories.
                 if ev.is_dir
                     && !ev.victim_paths.is_empty()
@@ -273,7 +281,6 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                     let mut phys_sum = 0u64;
                     let mut log_sum = 0u64;
                     let mut dedup_saved = 0u64;
-                    let kopts = self.kernel_opts();
                     for (idx, vp) in ev.victim_paths.iter().enumerate() {
                         let st = get_dir_stats_kernel(Path::new(vp), kopts);
                         log_sum = log_sum.saturating_add(st.logical_bytes);
@@ -287,6 +294,9 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                     ev.matched_logical_bytes = log_sum;
                     ev.matched_physical_bytes = phys_sum;
                     ev.hardlink_dedup_saved_bytes = dedup_saved;
+                }
+                if self.include_total_bytes && ev.is_dir && ev.total_bytes == 0 {
+                    ev.total_bytes = get_dir_stats_kernel(&resolved, kopts).logical_bytes;
                 }
                 ev.eval_ms = sw.elapsed().as_millis() as u64;
                 Ok(ev)
@@ -436,6 +446,7 @@ pub fn evaluate_registered_rule_host(
         compute_physical: true,
         probe_wof_physical: rule.use_phys && full_scan,
         dedup_hardlinks: true,
+        include_total_bytes: false,
     };
     eval.evaluate_rule(rule.origin.as_ref(), &rule.matcher, env, &|p| {
         policy.is_protected_path(p)

@@ -166,6 +166,70 @@ pub fn stat_file_physical(path: &Path) -> PhysicalFileStat {
     }
 }
 
+/// Direct child metadata returned from a single Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` pass.
+#[derive(Debug, Clone)]
+pub struct Win32TopLevelEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub logical_bytes: u64,
+    pub write_ft: u64,
+}
+
+/// Enumerate direct non-reparse children of `dir` without issuing per-file `stat` syscalls.
+#[must_use]
+pub fn list_top_level_entries_win32(dir: &Path) -> Vec<Win32TopLevelEntry> {
+    let mut out = Vec::new();
+    let pat = to_win32_search_pattern(dir);
+    let mut fd = WIN32_FIND_DATAW::default();
+    // SAFETY: `pat` is NUL-terminated UTF-16 and `fd` is a stack struct; handle is closed before return.
+    let h = unsafe {
+        FindFirstFileExW(
+            pat.as_ptr(),
+            FindExInfoBasic,
+            (&mut fd as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return out;
+    }
+    loop {
+        let name_len = fd
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(MAX_PATH as usize);
+        let nm_slice = &fd.cFileName[..name_len];
+        let is_dot = (name_len == 1 && nm_slice[0] == 0x2e)
+            || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
+        if !is_dot && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let logical_bytes = if is_dir {
+                0
+            } else {
+                ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64)
+            };
+            out.push(Win32TopLevelEntry {
+                name: String::from_utf16_lossy(nm_slice),
+                is_dir,
+                logical_bytes,
+                write_ft: ft_to_u64(fd.ftLastWriteTime),
+            });
+        }
+        // SAFETY: continues enumeration on valid `FindFirstFileExW` handle.
+        if unsafe { FindNextFileW(h, &mut fd) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: `h` valid non-null handle returned by `FindFirstFileExW`.
+    unsafe {
+        let _ = FindClose(h);
+    }
+    out
+}
+
 /// Fast iterative Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` tree traversal.
 /// Skips reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid symlink/junction loops,
 /// and prunes `GetCompressedFileSizeW` syscalls on uncompressed small files / ReFS volumes.
@@ -305,7 +369,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                         || (u16_count == 2 && u16_slice[0] == 0x2e && u16_slice[1] == 0x2e);
                     if !is_dot && (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
                         if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(u16_slice);
+                            let nm = String::from_utf16_lossy(u16_slice);
                             stack.push(cur.join(nm));
                         } else {
                             let sz = u64::try_from(entry.EndOfFile).unwrap_or(0);
@@ -475,7 +539,7 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
                 || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
             if !is_dot && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                    let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
+                    let nm = String::from_utf16_lossy(nm_slice);
                     stack.push(cur.join(nm));
                 } else {
                     let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
