@@ -103,10 +103,10 @@ pub use rules::{
 };
 pub use store::RollingStore;
 pub use sync::{
-    find_repo_root_near, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
-    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_reader_raw,
-    strip_utf8_bom, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8,
-    TempSandboxDir,
+    contains_local_file_uri, find_repo_root_near, named_mutex_key, path_mutex_name,
+    read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes,
+    sha256_hex_file, sha256_reader_raw, strip_utf8_bom, sweep_stale_sync_artifacts,
+    sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
 };
 pub use version::SemVer3;
 #[cfg(feature = "dev-ops")]

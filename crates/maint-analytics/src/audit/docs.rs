@@ -210,7 +210,7 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
             },
         });
         let text = String::from_utf8_lossy(&bytes);
-        let has_file_uri = text.contains("file:///");
+        let has_file_uri = maint_core::contains_local_file_uri(&text);
         checks.push(DocCheckItem {
             file: rel.clone(),
             check: "no_file_uri".to_owned(),

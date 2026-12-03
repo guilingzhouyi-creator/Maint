@@ -6,6 +6,38 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// Return `true` when `text` embeds a concrete local `file:///` URI target (`file:///C:/...`,
+/// `file:///Users/...`, or Markdown link `](file:///...)`), ignoring bare prose references to the `file:///` scheme.
+#[must_use]
+pub fn contains_local_file_uri(text: &str) -> bool {
+    const ROOT_PREFIXES: &[&[u8]] = &[b"users/", b"home/", b"root/", b"mnt/", b"wsl/"];
+    let bytes = text.as_bytes();
+    for idx in memchr::memmem::find_iter(bytes, b"file:///") {
+        if idx >= 2 && &bytes[idx - 2..idx] == b"](" {
+            return true;
+        }
+        let rest = &bytes[idx + 8..];
+        if rest.first().is_some_and(u8::is_ascii_alphabetic) {
+            let tail = &rest[1..];
+            if tail.starts_with(b":/")
+                || tail.starts_with(b":\\")
+                || tail
+                    .get(..3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"%3a"))
+            {
+                return true;
+            }
+        }
+        if ROOT_PREFIXES.iter().any(|p| {
+            rest.get(..p.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(p))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Strip optional UTF-8 BOM (`U+FEFF`) cleanly from text loaded across Windows tools/PowerShell.
 #[inline]
 #[must_use]
@@ -301,5 +333,17 @@ mod tests {
         assert!(prod_file.is_file());
         assert!(old_dir.is_dir());
         assert!(tmp_dir.is_dir());
+    }
+
+    #[test]
+    fn contains_local_file_uri_flags_concrete_uris_and_allows_scheme_prose() {
+        assert!(contains_local_file_uri("open file:///C:/secret/a.md now"));
+        assert!(contains_local_file_uri("vscode file:///c%3A/repo/x.rs"));
+        assert!(contains_local_file_uri("bad [doc](file:///Users/me/a.md)"));
+        assert!(contains_local_file_uri("unix file:///home/dev/x"));
+        assert!(!contains_local_file_uri(
+            "Tighten markdown file:/// URI regex"
+        ));
+        assert!(!contains_local_file_uri("free of `file:///` URIs"));
     }
 }

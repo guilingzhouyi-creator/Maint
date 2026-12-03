@@ -434,7 +434,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 if rel_doc.is_file() {
                     let raw = fs::read_to_string(&rel_doc).unwrap_or_default();
                     check(
-                        !contains_dev_leak(&raw) && !raw.contains("file:///"),
+                        !contains_dev_leak(&raw) && !maint_core::contains_local_file_uri(&raw),
                         format!(
                             "Deployed release doc {} leaked dev paths or file:/// URIs",
                             rel_doc.display()
