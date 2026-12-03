@@ -158,14 +158,25 @@ pub(crate) fn build_manifest_value(
     })
 }
 
-fn check_no_pdbs_in(dir: &Path) -> anyhow::Result<()> {
+fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Ok(());
     };
+    let is_cargo_profile =
+        allow_cargo_scratch && (dir.join("deps").is_dir() || dir.join(".cargo-lock").is_file());
     for ent in rd.flatten() {
         let p = ent.path();
         if ent.file_type().is_ok_and(|t| t.is_dir()) {
-            check_no_pdbs_in(&p)?;
+            let name_low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if is_cargo_profile
+                && matches!(
+                    name_low.as_str(),
+                    "build" | "deps" | "incremental" | ".fingerprint" | "examples"
+                )
+            {
+                continue;
+            }
+            check_no_pdbs_in(&p, false)?;
         } else if p
             .extension()
             .and_then(|s| s.to_str())
@@ -487,7 +498,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         opts.cleanup_legacy_shims || pol_cfg.deploy_pipeline.cleanup_legacy_shims_default;
 
     let bins = catalog::CORE_BINARIES;
-    check_no_pdbs_in(&source_bin_dir)?;
+    check_no_pdbs_in(&source_bin_dir, true)?;
 
     let src_maint = source_bin_dir.join("maint.exe");
     let help_out = hidden_command(&src_maint).arg("--help").output()?;
@@ -1289,6 +1300,28 @@ mod tests {
                 .join("policy.json")
                 .display()
                 .to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn check_no_pdbs_ignores_cargo_build_scratch_and_blocks_stage_pdbs() -> anyhow::Result<()> {
+        let td = TempSandboxDir::create("deploy_pdb_guard")?;
+        let cargo_rel = td.path().join("target_release");
+        fs::create_dir_all(cargo_rel.join("deps"))?;
+        fs::create_dir_all(cargo_rel.join(r"build\anyhow\out"))?;
+        write_atomic_utf8(
+            &cargo_rel.join(r"build\anyhow\out\build_script_build.pdb"),
+            "ok",
+        )?;
+        check_no_pdbs_in(&cargo_rel, true)?;
+
+        write_atomic_utf8(&cargo_rel.join("maint.pdb"), "bad")?;
+        anyhow::ensure!(check_no_pdbs_in(&cargo_rel, true).is_err());
+
+        let dist_bin = td.path().join("dist_bin");
+        fs::create_dir_all(dist_bin.join("build"))?;
+        write_atomic_utf8(&dist_bin.join(r"build\leak.pdb"), "bad")?;
+        anyhow::ensure!(check_no_pdbs_in(&dist_bin, true).is_err());
         Ok(())
     }
 }
