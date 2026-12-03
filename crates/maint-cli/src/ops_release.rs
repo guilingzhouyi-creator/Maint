@@ -753,9 +753,15 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     }
     let contract_doc = rp.contract_doc();
     if contract_doc.is_file() {
-        fs::copy(
-            &contract_doc,
-            bundle_docs.join(maint_core::config::catalog::FILE_CONTRACT_DOC),
+        let raw_doc = read_utf8_no_bom(&contract_doc)?;
+        let sanitized_doc = maint_core::rewrite_unresolvable_doc_links_for_doc(
+            &raw_doc,
+            &[&bundle_docs, &bundle_dir],
+            &[maint_core::config::catalog::FILE_CONTRACT_DOC],
+        );
+        write_atomic_utf8(
+            &bundle_docs.join(maint_core::config::catalog::FILE_CONTRACT_DOC),
+            &sanitized_doc,
         )?;
     }
 

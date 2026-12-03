@@ -34,8 +34,8 @@ pub use changelog::{
     GitCommitInput, ParsedCommit, RecommendedBump,
 };
 pub use changelog::{
-    extract_version_section, lint_changelog_text, rewrite_unresolvable_doc_links_for_prod,
-    ChangelogLintReport,
+    extract_version_section, lint_changelog_text, rewrite_unresolvable_doc_links_for_doc,
+    rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
 pub use config::{
     catalog, expand_env_vars, normalize_win_path, AgentAdapterSpec, CleanBehaviorCfg,

@@ -14,8 +14,8 @@ use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
     append_deployment_ledger_jsonl, extract_version_section, find_repo_root_near,
     parse_deployment_ledger, render_deployments_index_markdown,
-    rewrite_unresolvable_doc_links_for_prod, sha256_hex_file, DeploymentLedgerEntry, SemVer3,
-    TempSandboxDir,
+    rewrite_unresolvable_doc_links_for_doc, rewrite_unresolvable_doc_links_for_prod,
+    sha256_hex_file, DeploymentLedgerEntry, SemVer3, TempSandboxDir,
 };
 use maint_win32::hidden_command;
 use maint_win32::memory_pdh::snapshot_processes;
@@ -664,7 +664,14 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         let doc_src = root.join(r"docs\agent-telemetry-contract.md");
         if doc_src.is_file() {
             let doc_stage = stage_doc.join("agent-telemetry-contract.md");
-            fs::copy(&doc_src, &doc_stage)?;
+            let raw_doc = read_utf8_no_bom(&doc_src)?;
+            let target_doc_dir = opts.target_home.join(catalog::DIR_DOCS);
+            let sanitized_doc = rewrite_unresolvable_doc_links_for_doc(
+                &raw_doc,
+                &[&stage_doc, stage_dir, &target_doc_dir, &opts.target_home],
+                &[catalog::FILE_CONTRACT_DOC],
+            );
+            write_atomic_utf8(&doc_stage, &sanitized_doc)?;
             sync_pairs.push(SyncPair {
                 src: doc_stage.display().to_string(),
                 dst: opts

@@ -295,7 +295,7 @@ pub(super) fn ensure_start_resident_daemons(
     sup_task: Option<&str>,
 ) {
     let dp = &policy.deploy_pipeline;
-    let retries = dp.resolved_daemon_start_retries();
+    let retries = dp.resolved_daemon_start_retries().max(5);
     let probe_attempts = dp.resolved_daemon_start_probe_attempts();
     let probe_ms = dp.resolved_daemon_start_probe_ms();
 
@@ -312,7 +312,10 @@ pub(super) fn ensure_start_resident_daemons(
     for (tn, stem) in tasks {
         let mut alive = false;
         for try_idx in 0..retries {
-            let _ = run_scheduled_task(tn);
+            if let Err(_e) = run_scheduled_task(tn) {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let _ = run_scheduled_task(tn);
+            }
             for _ in 0..probe_attempts {
                 std::thread::sleep(std::time::Duration::from_millis(probe_ms));
                 if snapshot_process_names()
@@ -327,7 +330,7 @@ pub(super) fn ensure_start_resident_daemons(
                 break;
             }
             if try_idx + 1 < retries {
-                std::thread::sleep(std::time::Duration::from_millis(400));
+                std::thread::sleep(std::time::Duration::from_millis(600));
             }
         }
         executed.push(format!("RestartDaemon:{tn}={alive}"));

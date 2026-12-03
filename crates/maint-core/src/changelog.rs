@@ -784,9 +784,20 @@ pub fn lint_changelog_text(
     }
 }
 
-/// Strip/inline-format relative markdown links whose targets do not exist inside `deployed_root` (so `docs-verify` passes cleanly in minimal production homes).
+/// Strip/inline-format relative markdown links whose targets do not exist under `deployed_root`.
 #[must_use]
 pub fn rewrite_unresolvable_doc_links_for_prod(markdown: &str, deployed_root: &Path) -> String {
+    rewrite_unresolvable_doc_links_for_doc(markdown, &[deployed_root], &[])
+}
+
+/// Strip/inline-format relative markdown links whose targets do not exist under any root in `search_roots`
+/// (nor in `preserved_rel_targets`), so `docs-verify` passes cleanly in minimal production homes.
+#[must_use]
+pub fn rewrite_unresolvable_doc_links_for_doc(
+    markdown: &str,
+    search_roots: &[&Path],
+    preserved_rel_targets: &[&str],
+) -> String {
     let mut out_lines: Vec<String> = Vec::with_capacity(markdown.lines().count() + 1);
     let mut in_fence = false;
     for line in markdown.lines() {
@@ -799,7 +810,11 @@ pub fn rewrite_unresolvable_doc_links_for_prod(markdown: &str, deployed_root: &P
             out_lines.push(line.to_owned());
             continue;
         }
-        out_lines.push(rewrite_line_links(line, deployed_root));
+        out_lines.push(rewrite_line_links(
+            line,
+            search_roots,
+            preserved_rel_targets,
+        ));
     }
     let mut joined = out_lines.join("\n");
     if markdown.ends_with('\n') {
@@ -808,7 +823,11 @@ pub fn rewrite_unresolvable_doc_links_for_prod(markdown: &str, deployed_root: &P
     joined
 }
 
-fn rewrite_line_links(line: &str, deployed_root: &Path) -> String {
+fn rewrite_line_links(
+    line: &str,
+    search_roots: &[&Path],
+    preserved_rel_targets: &[&str],
+) -> String {
     let mut res = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(open_b) = rest.find('[') {
@@ -833,8 +852,14 @@ fn rewrite_line_links(line: &str, deployed_root: &Path) -> String {
             || target.starts_with("https://")
             || target.starts_with("mailto:");
         let path_part = target.split('#').next().unwrap_or("").trim();
-        let keep = is_external_or_anchor
-            || (!path_part.is_empty() && deployed_root.join(path_part).exists());
+        let exists_anywhere = !path_part.is_empty()
+            && (preserved_rel_targets
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(path_part))
+                || search_roots
+                    .iter()
+                    .any(|root| root.join(path_part).exists()));
+        let keep = is_external_or_anchor || exists_anywhere;
         if keep {
             let _ = write!(res, "[{label}]({target})");
         } else if label.trim_matches('`') == path_part {
