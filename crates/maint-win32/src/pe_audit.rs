@@ -87,7 +87,96 @@ pub fn inspect_pe_bytes(bytes: &[u8], label: &str) -> Result<PeAuditInfo> {
     })
 }
 
-/// Read an executable from disk and enforce stripped PE32+ (`DebugDirectory == 0` and zero COFF symbols).
+/// Benign MSVC linker structural debug directory types that carry zero symbol/PDB paths
+/// (`VC_FEATURE = 12`, `POGO = 13`, `REPRO = 16`, `EX_DLLCHARACTERISTICS = 20`).
+const ALLOWED_STRUCTURAL_DEBUG_TYPES: [u32; 4] = [12, 13, 16, 20];
+
+fn rva_to_file_offset(bytes: &[u8], pe: usize, rva: u32) -> Option<usize> {
+    if rva == 0 {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes([bytes[pe + 6], bytes[pe + 7]]) as usize;
+    let opt_hdr_size = u16::from_le_bytes([bytes[pe + 20], bytes[pe + 21]]) as usize;
+    let sec_base = pe.checked_add(24)?.checked_add(opt_hdr_size)?;
+    for idx in 0..num_sections {
+        let off = sec_base.checked_add(idx * 40)?;
+        if off + 40 > bytes.len() {
+            break;
+        }
+        let vsize = u32::from_le_bytes([
+            bytes[off + 8],
+            bytes[off + 9],
+            bytes[off + 10],
+            bytes[off + 11],
+        ]);
+        let va = u32::from_le_bytes([
+            bytes[off + 12],
+            bytes[off + 13],
+            bytes[off + 14],
+            bytes[off + 15],
+        ]);
+        let raw_sz = u32::from_le_bytes([
+            bytes[off + 16],
+            bytes[off + 17],
+            bytes[off + 18],
+            bytes[off + 19],
+        ]);
+        let raw_ptr = u32::from_le_bytes([
+            bytes[off + 20],
+            bytes[off + 21],
+            bytes[off + 22],
+            bytes[off + 23],
+        ]);
+        let span = raw_sz.max(vsize);
+        if rva >= va && rva - va < span && rva - va < raw_sz {
+            return (raw_ptr as usize).checked_add((rva - va) as usize);
+        }
+    }
+    None
+}
+
+fn verify_debug_directory_clean(bytes: &[u8], info: PeAuditInfo, label: &str) -> Result<()> {
+    const ENTRY_LEN: usize = 28;
+    if info.debug_rva == 0 && info.debug_size == 0 {
+        return Ok(());
+    }
+    let dbg_sz = info.debug_size as usize;
+    if info.debug_rva == 0 || dbg_sz == 0 || !dbg_sz.is_multiple_of(ENTRY_LEN) {
+        return Err(MaintError::InvalidConfig(format!(
+            "Unexpected PE DebugDirectory in {label}: rva={} size={}",
+            info.debug_rva, info.debug_size
+        )));
+    }
+    let pe = i32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let Some(file_off) = rva_to_file_offset(bytes, pe, info.debug_rva) else {
+        return Err(MaintError::InvalidConfig(format!(
+            "Unmappable PE DebugDirectory in {label}: rva={} size={}",
+            info.debug_rva, info.debug_size
+        )));
+    };
+    if file_off.saturating_add(dbg_sz) > bytes.len() {
+        return Err(MaintError::InvalidConfig(format!(
+            "Truncated PE DebugDirectory in {label}: rva={} size={}",
+            info.debug_rva, info.debug_size
+        )));
+    }
+    for entry_off in (file_off..file_off + dbg_sz).step_by(ENTRY_LEN) {
+        let dbg_type = u32::from_le_bytes([
+            bytes[entry_off + 12],
+            bytes[entry_off + 13],
+            bytes[entry_off + 14],
+            bytes[entry_off + 15],
+        ]);
+        if !ALLOWED_STRUCTURAL_DEBUG_TYPES.contains(&dbg_type) {
+            return Err(MaintError::InvalidConfig(format!(
+                "Forbidden PE DebugDirectory entry type {dbg_type} in {label} (CodeView/PDB or debug symbols not allowed)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read an executable from disk and enforce stripped PE32+ (zero COFF symbols and zero PDB/CodeView debug info).
 pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     let bytes = fs::read(path).map_err(|source| MaintError::IoPath {
         path: path.to_path_buf(),
@@ -106,12 +195,7 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
             info.pointer_to_symbol_table, info.number_of_symbols
         )));
     }
-    if info.debug_rva != 0 || info.debug_size != 0 {
-        return Err(MaintError::InvalidConfig(format!(
-            "Unexpected PE DebugDirectory in {label}: rva={} size={}",
-            info.debug_rva, info.debug_size
-        )));
-    }
+    verify_debug_directory_clean(&bytes, info, &label)?;
     Ok(info)
 }
 
@@ -218,6 +302,31 @@ mod tests {
         let sym_info = inspect_pe_bytes(&with_sym, "sym.exe");
         assert!(sym_info.is_ok());
         assert!(!sym_info.map_or(true, |v| v.is_clean_stripped()));
+
+        // Structural MSVC DebugDirectory tags (REPRO=16, EX_DLLCHARACTERISTICS=20) are allowed,
+        // whereas CodeView (2) must always be rejected.
+        let mut pe_sec = synthetic_clean_pe32_plus();
+        pe_sec.resize(1024, 0);
+        pe_sec[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        pe_sec[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        let sec = pe + 24 + 240;
+        pe_sec[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+        pe_sec[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe_sec[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        pe_sec[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        pe_sec[pe + 24 + 160..pe + 24 + 164].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_sec[pe + 24 + 164..pe + 24 + 168].copy_from_slice(&56u32.to_le_bytes());
+        pe_sec[0x200 + 12..0x200 + 16].copy_from_slice(&16u32.to_le_bytes()); // REPRO
+        pe_sec[0x200 + 28 + 12..0x200 + 28 + 16].copy_from_slice(&20u32.to_le_bytes()); // EX_DLLCHARACTERISTICS
+        let sec_info = inspect_pe_bytes(&pe_sec, "msvc.exe");
+        assert!(sec_info
+            .and_then(|v| verify_debug_directory_clean(&pe_sec, v, "msvc.exe"))
+            .is_ok());
+        pe_sec[0x200 + 28 + 12..0x200 + 28 + 16].copy_from_slice(&2u32.to_le_bytes()); // CODEVIEW
+        let cv_info = inspect_pe_bytes(&pe_sec, "cv.exe");
+        assert!(cv_info
+            .and_then(|v| verify_debug_directory_clean(&pe_sec, v, "cv.exe"))
+            .is_err());
     }
 
     #[test]

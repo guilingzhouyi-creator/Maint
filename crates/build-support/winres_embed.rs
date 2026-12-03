@@ -187,6 +187,10 @@ pub fn emit(original_filename: &str, file_description: &str, require_admin_in_re
         // Align MSVC default bin stack reserve (1 MiB) with MinGW/std::thread (2 MiB) so
         // unoptimized debug test runs of CLI binaries never overflow on config structs.
         println!("cargo:rustc-link-arg-bins=/STACK:2097152");
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            // Suppress external .pdb emission and CodeView RSDS paths on MSVC release binaries.
+            println!("cargo:rustc-link-arg-bins=/DEBUG:NONE");
+        }
     }
     let compiled = match env_name.as_str() {
         "gnu" => try_compile_gnu(&out_dir),
