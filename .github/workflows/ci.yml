@@ -52,11 +52,42 @@ jobs:
           cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests across feature profiles
+        shell: pwsh
         run: |
-          cargo test --workspace --features maint-core/testing --no-fail-fast
-          cargo test -p maint-analytics --no-default-features --lib
-          cargo test -p maint-cli --features testing
-          cargo test -p maint-cli --features dev-ops
+          $ErrorActionPreference = 'Stop'
+          function Invoke-CargoTest([string]$Label, [string[]]$CargoArgs) {
+            Write-Host "::group::$Label"
+            $tmp = Join-Path $env:RUNNER_TEMP ('test-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & cargo @CargoArgs 2>&1 | Tee-Object -FilePath $tmp
+            $rc = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            Write-Host "::endgroup::"
+            if ($rc -ne 0) {
+              $lines = Get-Content -LiteralPath $tmp -ErrorAction SilentlyContinue
+              $hits = $lines | Where-Object {
+                $_ -match '(^test .+ FAILED$|panicked at|assertion .+ failed|error\[|error: |LINK :|fatal error|unexpected audit exit)'
+              } | Select-Object -First 25
+              if (-not $hits) {
+                $hits = $lines | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -Last 20
+              }
+              Write-Output "::error::[$Label] cargo $($CargoArgs -join ' ') failed (exit=$rc)"
+              foreach ($h in $hits) {
+                $clean = ([regex]::Replace($h, '\x1b\[[0-9;]*m', '') -replace "`r|`n", ' ').Trim()
+                if ($clean.Length -gt 0) {
+                  Write-Output "::error::$clean"
+                }
+              }
+              Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+              exit $rc
+            }
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+          }
+          Invoke-CargoTest 'workspace (testing)' @('test', '--workspace', '--features', 'maint-core/testing', '--no-fail-fast')
+          Invoke-CargoTest 'maint-analytics (no-default-features)' @('test', '-p', 'maint-analytics', '--no-default-features', '--lib')
+          Invoke-CargoTest 'maint-cli (testing)' @('test', '-p', 'maint-cli', '--features', 'testing')
+          Invoke-CargoTest 'maint-cli (dev-ops)' @('test', '-p', 'maint-cli', '--features', 'dev-ops')
 
   release-pe-and-contracts:
     name: Stripped PE32+ Isolation, Docs & Sandbox Deploy
