@@ -1,30 +1,34 @@
 use crate::constants::{
-    EXT_PATH_WIDE_CAP, KERNEL_DIR_INFO_SLAB_U64, MAX_HARDLINK_TRACK_IDS, NT_EXTENDED_PREFIX,
-    WOF_PROBE_MIN_BYTES,
+    EXT_PATH_WIDE_CAP, FILE_ATTR_CLOUD_PLACEHOLDER_MASK, FILE_ATTR_REPARSE_POINT_U32,
+    FILE_ATTR_SPARSE_U32, KERNEL_DIR_INFO_SLAB_U64, MAX_HARDLINK_TRACK_IDS, NT_EXTENDED_PREFIX,
+    NT_STATUS_BUFFER_OVERFLOW, NT_STATUS_NO_MORE_FILES, NT_STATUS_SUCCESS, WOF_PROBE_MIN_BYTES,
 };
 use crate::os_env::to_wide_nul;
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use std::path::{Path, PathBuf};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileIdFullDirectoryInformation, NtQueryDirectoryFileEx, FILE_ID_FULL_DIR_INFORMATION,
+};
+use windows_sys::Wdk::System::SystemServices::SL_RESTART_SCAN;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, GetLastError, FILETIME, INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetLogicalDriveStringsW, GetVolumeInformationW, MoveFileExW,
-    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_BOTH_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
+    GetLogicalDriveStringsW, GetVolumeInformationW, MoveFileExW, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING,
+    SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_ALLOCATED_RANGE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_EXTERNAL_BACKING,
     FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
     FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY, WOF_EXTERNAL_INFO,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
 
 const DRIVE_FIXED_U32: u32 = 3;
@@ -166,25 +170,116 @@ pub struct PhysicalFileStat {
     pub mtime_secs: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileIdFullDirHeader {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    _pad: u32,
+    file_id: i64,
+}
+
+const FILE_ID_FULL_HEADER_BYTES: usize =
+    std::mem::offset_of!(FILE_ID_FULL_DIR_INFORMATION, FileName);
+const _: () = assert!(std::mem::size_of::<FileIdFullDirHeader>() == FILE_ID_FULL_HEADER_BYTES);
+
+#[inline]
+fn nt_query_dir_full_batch(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    raw_buf: &mut [u64],
+    first_scan: bool,
+) -> (bool, usize, bool) {
+    let buf_bytes_len = std::mem::size_of_val(raw_buf);
+    let query_flags = if first_scan { SL_RESTART_SCAN } else { 0 };
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` opened with `FILE_LIST_DIRECTORY | SYNCHRONIZE` (synchronous);
+    // `raw_buf` is 8-byte aligned writable buffer of `buf_bytes_len` bytes.
+    let status = unsafe {
+        NtQueryDirectoryFileEx(
+            handle,
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null(),
+            &mut iosb,
+            raw_buf.as_mut_ptr().cast(),
+            buf_bytes_len as u32,
+            FileIdFullDirectoryInformation,
+            query_flags,
+            std::ptr::null(),
+        )
+    };
+    let ok = status == NT_STATUS_SUCCESS
+        || (status == NT_STATUS_BUFFER_OVERFLOW && iosb.Information > 0);
+    if !ok {
+        let unsupported = status != NT_STATUS_NO_MORE_FILES && first_scan;
+        return (false, 0, unsupported);
+    }
+    let valid_bytes = iosb.Information.min(buf_bytes_len);
+    (valid_bytes > 0, valid_bytes, false)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn resolve_kernel_entry_sizes(
+    attrs: u32,
+    logical_eof: u64,
+    alloc_size: u64,
+    compute_physical: bool,
+    probe_wof: bool,
+    is_refs: bool,
+    dir_wide: &[u16],
+    name_u16: &[u16],
+    child_wide: &mut Vec<u16>,
+) -> (u64, u64) {
+    let local_alloc = alloc_size.min(logical_eof);
+    if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+        // Never hydrate offline cloud placeholders (OneDrive/iCloud/ProjFS); report only local allocated footprint.
+        return (local_alloc, local_alloc);
+    }
+    if !compute_physical {
+        return (logical_eof, logical_eof);
+    }
+    let phys = if (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0 {
+        local_alloc
+    } else if probe_wof && !is_refs && logical_eof >= WOF_PROBE_MIN_BYTES {
+        append_child_extended_wide(dir_wide, name_u16, child_wide);
+        get_physical_file_size_wide(child_wide).unwrap_or(logical_eof)
+    } else {
+        logical_eof
+    };
+    (logical_eof, phys)
+}
+
 /// Read logical/physical size, compression status, and UNIX epoch seconds for `path` without leaking Win32 traits.
 #[must_use]
 pub fn stat_file_physical(path: &Path) -> PhysicalFileStat {
+    use crate::constants::FILE_ATTR_COMPRESSED_U32;
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTR_SPARSE: u32 = 0x0200;
-    const FILE_ATTR_COMPRESSED_LOCAL: u32 = 0x0800;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return PhysicalFileStat::default();
     };
     let logical = meta.len();
     let attrs = meta.file_attributes();
-    let physical =
-        if (attrs & (FILE_ATTR_COMPRESSED_LOCAL | FILE_ATTR_SPARSE)) != 0 || logical >= 8192 {
-            get_physical_file_size(path).unwrap_or(logical)
-        } else {
-            logical
-        };
-    let is_compressed = ((attrs & FILE_ATTR_COMPRESSED_LOCAL) != 0)
-        || (logical >= 8192 && physical.saturating_add(4096) < logical);
+    let is_cloud = (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0;
+    let physical = if is_cloud {
+        0
+    } else if (attrs & (FILE_ATTR_COMPRESSED_U32 | FILE_ATTR_SPARSE_U32)) != 0 || logical >= 8192 {
+        get_physical_file_size(path).unwrap_or(logical)
+    } else {
+        logical
+    };
+    let is_compressed = !is_cloud
+        && (((attrs & FILE_ATTR_COMPRESSED_U32) != 0)
+            || (logical >= 8192 && physical.saturating_add(4096) < logical));
     let mtime_secs = meta
         .modified()
         .ok()
@@ -271,14 +366,12 @@ pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
     get_dir_stats_fast_with_fs(root, compute_physical, is_refs)
 }
 
-/// Kernel directory scanner using `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` with optional hardlink `FileId` deduplication and automatic fallback to `FindFirstFileExW`.
+/// Kernel directory scanner using `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with optional hardlink `FileId` deduplication and automatic fallback to `FindFirstFileExW`.
 #[must_use]
 pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     use std::collections::HashSet;
-    use std::mem::{offset_of, size_of};
     use std::os::windows::fs::MetadataExt;
 
-    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
     let is_refs = (opts.compute_physical || opts.probe_wof_physical) && is_refs_volume_path(root);
     let mut stats = DirStats::default();
 
@@ -289,11 +382,17 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
         return stats;
     }
     if meta.is_file() {
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+            stats.file_count = 1;
+            return stats;
+        }
         stats.logical_bytes = meta.len();
         stats.physical_bytes = if opts.compute_physical {
-            let attrs = meta.file_attributes();
-            let need_wof = (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0
-                || (opts.probe_wof_physical && !is_refs && stats.logical_bytes >= 8192);
+            let need_wof = (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
+                || (opts.probe_wof_physical
+                    && !is_refs
+                    && stats.logical_bytes >= WOF_PROBE_MIN_BYTES);
             if need_wof {
                 get_physical_file_size(root).unwrap_or(meta.len())
             } else {
@@ -314,7 +413,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     } else {
         HashSet::new()
     };
-    const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64; // 64 KiB strictly 8-byte aligned for `FILE_ID_BOTH_DIR_INFO`
+    const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64; // 64 KiB strictly 8-byte aligned for `FILE_ID_FULL_DIR_INFORMATION`
     let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
     if raw_buf.len() < SCAN_U64S {
         raw_buf.resize(SCAN_U64S, 0);
@@ -331,11 +430,11 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
         let handle = unsafe {
             CreateFileW(
                 dir_wide.as_ptr(),
-                FILE_LIST_DIRECTORY,
+                FILE_LIST_DIRECTORY | SYNCHRONIZE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN,
                 std::ptr::null_mut(),
             )
         };
@@ -348,49 +447,36 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
             continue;
         }
 
-        let buf_bytes_len = SCAN_U64S * size_of::<u64>();
-        let mut info_class = FileIdBothDirectoryRestartInfo;
+        let mut first_scan = true;
         let mut failed_unsupported = false;
 
         loop {
-            // SAFETY: `handle` is open directory handle and `raw_buf` is 8-byte aligned 64 KiB buffer.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    handle,
-                    info_class,
-                    raw_buf.as_mut_ptr().cast(),
-                    buf_bytes_len as u32,
-                )
-            };
-            if ok == 0 {
-                // SAFETY: immediate GetLastError read for Win32 directory query.
-                let err = unsafe { GetLastError() };
-                if err != ERROR_NO_MORE_FILES && info_class == FileIdBothDirectoryRestartInfo {
-                    failed_unsupported = true;
-                }
+            let (has_entries, filled_len, unsupported) =
+                nt_query_dir_full_batch(handle, &mut raw_buf[..SCAN_U64S], first_scan);
+            if unsupported {
+                failed_unsupported = true;
+            }
+            if !has_entries {
                 break;
             }
-            info_class = FileIdBothDirectoryInfo;
+            first_scan = false;
 
             let byte_view =
-                // SAFETY: `raw_buf` is initialized `[u64; 8192]` of length `buf_bytes_len`.
-                unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), buf_bytes_len) };
+                // SAFETY: `raw_buf` is initialized `[u64; 8192]` with `filled_len <= SCAN_U64S * 8`.
+                unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), filled_len) };
             let mut offset = 0usize;
             loop {
-                if offset + size_of::<FILE_ID_BOTH_DIR_INFO>() > buf_bytes_len {
+                if offset + FILE_ID_FULL_HEADER_BYTES > filled_len {
                     break;
                 }
-                // SAFETY: offset is aligned within `byte_view` and bounds-checked above.
-                let entry = unsafe {
-                    &*(byte_view
-                        .as_ptr()
-                        .add(offset)
-                        .cast::<FILE_ID_BOTH_DIR_INFO>())
-                };
-                let name_bytes = entry.FileNameLength as usize;
-                let name_start = offset + offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                // SAFETY: `offset + FILE_ID_FULL_HEADER_BYTES <= filled_len`; `FileIdFullDirHeader`
+                // has exact layout prefix of `FILE_ID_FULL_DIR_INFORMATION` without `[u16; 1]` tail padding.
+                let entry =
+                    unsafe { &*(byte_view.as_ptr().add(offset).cast::<FileIdFullDirHeader>()) };
+                let name_bytes = entry.file_name_length as usize;
+                let name_start = offset + FILE_ID_FULL_HEADER_BYTES;
                 let u16_count = name_bytes / 2;
-                if name_start + name_bytes <= buf_bytes_len && u16_count > 0 {
+                if name_start + name_bytes <= filled_len && u16_count > 0 {
                     // SAFETY: bounded inside `byte_view` aligned on u16 (FileName offset is even).
                     let u16_slice = unsafe {
                         std::slice::from_raw_parts(
@@ -400,18 +486,29 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                     };
                     let is_dot = (u16_count == 1 && u16_slice[0] == 0x2e)
                         || (u16_count == 2 && u16_slice[0] == 0x2e && u16_slice[1] == 0x2e);
-                    if !is_dot && (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                        if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            let nm = String::from_utf16_lossy(u16_slice);
+                    if !is_dot && (entry.file_attributes & FILE_ATTR_REPARSE_POINT_U32) == 0 {
+                        if (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(u16_slice);
                             stack.push(cur.join(nm));
                         } else {
-                            let sz = u64::try_from(entry.EndOfFile).unwrap_or(0);
-                            let alloc = u64::try_from(entry.AllocationSize).unwrap_or(sz);
-                            let write_ft = u64::try_from(entry.LastWriteTime).unwrap_or(0);
+                            let sz = u64::try_from(entry.end_of_file).unwrap_or(0);
+                            let alloc = u64::try_from(entry.allocation_size).unwrap_or(sz);
+                            let write_ft = u64::try_from(entry.last_write_time).unwrap_or(0);
                             if write_ft > stats.max_write_ft {
                                 stats.max_write_ft = write_ft;
                             }
-                            let fid = u64::try_from(entry.FileId).unwrap_or(0);
+                            let (eff_logical, eff_phys) = resolve_kernel_entry_sizes(
+                                entry.file_attributes,
+                                sz,
+                                alloc,
+                                opts.compute_physical,
+                                opts.probe_wof_physical,
+                                is_refs,
+                                &dir_wide,
+                                u16_slice,
+                                &mut child_wide,
+                            );
+                            let fid = u64::try_from(entry.file_id).unwrap_or(0);
                             let is_dup_hardlink = opts.dedup_hardlinks
                                 && fid != 0
                                 && fid != u64::MAX
@@ -421,40 +518,23 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                             if is_dup_hardlink {
                                 stats.hardlink_dedup_skipped += 1;
                                 stats.hardlink_saved_bytes =
-                                    stats.hardlink_saved_bytes.saturating_add(sz);
+                                    stats.hardlink_saved_bytes.saturating_add(eff_logical);
                             } else {
-                                stats.logical_bytes = stats.logical_bytes.saturating_add(sz);
+                                stats.logical_bytes =
+                                    stats.logical_bytes.saturating_add(eff_logical);
                                 if opts.compute_physical {
-                                    let phys = if (entry.FileAttributes
-                                        & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
-                                        != 0
-                                    {
-                                        alloc.min(sz)
-                                    } else if opts.probe_wof_physical
-                                        && !is_refs
-                                        && sz >= WOF_PROBE_MIN_BYTES
-                                    {
-                                        append_child_extended_wide(
-                                            &dir_wide,
-                                            u16_slice,
-                                            &mut child_wide,
-                                        );
-                                        get_physical_file_size_wide(&child_wide).unwrap_or(sz)
-                                    } else {
-                                        sz
-                                    };
                                     stats.physical_bytes =
-                                        stats.physical_bytes.saturating_add(phys);
+                                        stats.physical_bytes.saturating_add(eff_phys);
                                 }
                             }
                         }
                     }
                 }
-                if entry.NextEntryOffset == 0 {
+                if entry.next_entry_offset == 0 {
                     break;
                 }
-                let next = offset.saturating_add(entry.NextEntryOffset as usize);
-                if next <= offset || next >= buf_bytes_len {
+                let next = offset.saturating_add(entry.next_entry_offset as usize);
+                if next <= offset || next >= filled_len {
                     break;
                 }
                 offset = next;
@@ -513,22 +593,25 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
 }
 
 fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool) -> DirStats {
-    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
     let mut stats = DirStats::default();
     if let Ok(meta) = std::fs::symlink_metadata(root) {
         if meta.file_type().is_symlink() {
             return stats;
         }
         if meta.is_file() {
+            use std::os::windows::fs::MetadataExt;
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+                stats.file_count = 1;
+                return stats;
+            }
             stats.logical_bytes = meta.len();
             stats.physical_bytes = if compute_physical {
-                use std::os::windows::fs::MetadataExt;
-                let attrs = meta.file_attributes();
                 let need_phys = if is_refs {
-                    (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0
+                    (attrs & FILE_ATTR_SPARSE_U32) != 0
                 } else {
-                    (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0
-                        || stats.logical_bytes >= 8192
+                    (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
+                        || stats.logical_bytes >= WOF_PROBE_MIN_BYTES
                 };
                 if need_phys {
                     get_physical_file_size(root).unwrap_or(meta.len())
@@ -584,28 +667,31 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
                 } else {
                     let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
                     let ft = ft_to_u64(fd.ftLastWriteTime);
-                    stats.logical_bytes = stats.logical_bytes.saturating_add(sz);
+                    let is_cloud = (fd.dwFileAttributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0;
                     if ft > stats.max_write_ft {
                         stats.max_write_ft = ft;
                     }
                     stats.file_count += 1;
-                    if compute_physical {
-                        let need_phys = if is_refs {
-                            (fd.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0
-                        } else {
-                            (fd.dwFileAttributes
-                                & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
-                                != 0
-                                || sz >= 8192
-                        };
-                        let phys = if need_phys {
-                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
-                            let fpath = cur.join(nm);
-                            get_physical_file_size(&fpath).unwrap_or(sz)
-                        } else {
-                            sz
-                        };
-                        stats.physical_bytes = stats.physical_bytes.saturating_add(phys);
+                    if !is_cloud {
+                        stats.logical_bytes = stats.logical_bytes.saturating_add(sz);
+                        if compute_physical {
+                            let need_phys = if is_refs {
+                                (fd.dwFileAttributes & FILE_ATTR_SPARSE_U32) != 0
+                            } else {
+                                (fd.dwFileAttributes
+                                    & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32))
+                                    != 0
+                                    || sz >= WOF_PROBE_MIN_BYTES
+                            };
+                            let phys = if need_phys {
+                                let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
+                                let fpath = cur.join(nm);
+                                get_physical_file_size(&fpath).unwrap_or(sz)
+                            } else {
+                                sz
+                            };
+                            stats.physical_bytes = stats.physical_bytes.saturating_add(phys);
+                        }
                     }
                 }
             }
@@ -635,6 +721,15 @@ pub struct WalkFileMeta {
     pub attributes: u32,
 }
 
+impl WalkFileMeta {
+    /// True when Cloud Files / NTFS attributes mark this entry as an offline / non-resident placeholder.
+    #[must_use]
+    #[inline]
+    pub const fn is_cloud_placeholder(&self) -> bool {
+        (self.attributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0
+    }
+}
+
 /// Directory filter predicate invoked during work-stealing traversal (`(dir_name, dir_path) -> descend`).
 pub type DirFilterPredicate<'a> = &'a (dyn Fn(&str, &Path) -> bool + Sync);
 
@@ -651,7 +746,6 @@ fn enumerate_single_dir_findfirst_fallback(
     pend: &std::sync::atomic::AtomicUsize,
 ) {
     use std::sync::atomic::Ordering;
-    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
     let mut fd = WIN32_FIND_DATAW::default();
     let pat = to_win32_search_pattern(cur);
     // SAFETY: `pat` NUL-terminated UTF-16; `fd` stack struct. Handle closed below.
@@ -688,30 +782,33 @@ fn enumerate_single_dir_findfirst_fallback(
             } else {
                 let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
                 let ft = ft_to_u64(fd.ftLastWriteTime);
-                acc.logical_bytes = acc.logical_bytes.saturating_add(sz);
+                let is_cloud = (fd.dwFileAttributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0;
                 if ft > acc.max_write_ft {
                     acc.max_write_ft = ft;
                 }
                 acc.file_count = acc.file_count.saturating_add(1);
                 let mut decoded_nm: Option<String> = None;
-                if opts.compute_physical {
-                    let need_phys = if is_refs {
-                        (fd.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0
-                    } else {
-                        (fd.dwFileAttributes
-                            & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE))
-                            != 0
-                            || sz >= 8192
-                    };
-                    let phys = if need_phys {
-                        let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
-                        let p = cur.join(&nm);
-                        decoded_nm = Some(nm);
-                        get_physical_file_size(&p).unwrap_or(sz)
-                    } else {
-                        sz
-                    };
-                    acc.physical_bytes = acc.physical_bytes.saturating_add(phys);
+                if !is_cloud {
+                    acc.logical_bytes = acc.logical_bytes.saturating_add(sz);
+                    if opts.compute_physical {
+                        let need_phys = if is_refs {
+                            (fd.dwFileAttributes & FILE_ATTR_SPARSE_U32) != 0
+                        } else {
+                            (fd.dwFileAttributes
+                                & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32))
+                                != 0
+                                || sz >= WOF_PROBE_MIN_BYTES
+                        };
+                        let phys = if need_phys {
+                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
+                            let p = cur.join(&nm);
+                            decoded_nm = Some(nm);
+                            get_physical_file_size(&p).unwrap_or(sz)
+                        } else {
+                            sz
+                        };
+                        acc.physical_bytes = acc.physical_bytes.saturating_add(phys);
+                    }
                 }
                 if collect_files {
                     let nm = decoded_nm
@@ -808,7 +905,6 @@ fn walk_kernel_worksteal_inner(
                     }
                     let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
                     let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
-                    let buf_bytes_len = SCAN_U64S * size_of::<u64>();
                     let mut empty_spins = 0u32;
 
                     loop {
@@ -848,11 +944,11 @@ fn walk_kernel_worksteal_inner(
                         let handle = unsafe {
                             CreateFileW(
                                 dir_wide.as_ptr(),
-                                FILE_LIST_DIRECTORY,
+                                FILE_LIST_DIRECTORY | SYNCHRONIZE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 std::ptr::null(),
                                 OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN,
                                 std::ptr::null_mut(),
                             )
                         };
@@ -872,54 +968,43 @@ fn walk_kernel_worksteal_inner(
                             continue;
                         }
 
-                        let mut info_class = FileIdBothDirectoryRestartInfo;
+                        let mut first_scan = true;
                         let mut failed_unsupported = false;
                         loop {
-                            // SAFETY: `handle` is open directory handle; `raw_buf` is 8-byte aligned 64 KiB buffer.
-                            let ok = unsafe {
-                                GetFileInformationByHandleEx(
-                                    handle,
-                                    info_class,
-                                    raw_buf.as_mut_ptr().cast(),
-                                    buf_bytes_len as u32,
-                                )
-                            };
-                            if ok == 0 {
-                                // SAFETY: immediate Win32 GetLastError read.
-                                let err = unsafe { GetLastError() };
-                                if err != ERROR_NO_MORE_FILES
-                                    && info_class == FileIdBothDirectoryRestartInfo
-                                {
-                                    failed_unsupported = true;
-                                }
+                            let (has_entries, filled_len, unsupported) = nt_query_dir_full_batch(
+                                handle,
+                                &mut raw_buf[..SCAN_U64S],
+                                first_scan,
+                            );
+                            if unsupported {
+                                failed_unsupported = true;
+                            }
+                            if !has_entries {
                                 break;
                             }
-                            info_class = FileIdBothDirectoryInfo;
+                            first_scan = false;
 
-                            // SAFETY: `raw_buf` initialized `[u64; 8192]` of length `buf_bytes_len`.
+                            // SAFETY: `raw_buf` initialized `[u64; 8192]` with `filled_len <= SCAN_U64S * 8`.
                             let byte_view = unsafe {
                                 std::slice::from_raw_parts(
                                     raw_buf.as_ptr().cast::<u8>(),
-                                    buf_bytes_len,
+                                    filled_len,
                                 )
                             };
                             let mut offset = 0usize;
                             loop {
-                                if offset + size_of::<FILE_ID_BOTH_DIR_INFO>() > buf_bytes_len {
+                                if offset + FILE_ID_FULL_HEADER_BYTES > filled_len {
                                     break;
                                 }
-                                // SAFETY: offset aligned within `byte_view` and bounds-checked above.
+                                // SAFETY: `offset + FILE_ID_FULL_HEADER_BYTES <= filled_len`; `FileIdFullDirHeader`
+                                // matches fixed prefix of `FILE_ID_FULL_DIR_INFORMATION` without tail padding.
                                 let entry = unsafe {
-                                    &*(byte_view
-                                        .as_ptr()
-                                        .add(offset)
-                                        .cast::<FILE_ID_BOTH_DIR_INFO>())
+                                    &*(byte_view.as_ptr().add(offset).cast::<FileIdFullDirHeader>())
                                 };
-                                let name_bytes = entry.FileNameLength as usize;
-                                let name_start =
-                                    offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                                let name_bytes = entry.file_name_length as usize;
+                                let name_start = offset + FILE_ID_FULL_HEADER_BYTES;
                                 let u16_count = name_bytes / 2;
-                                if name_start + name_bytes <= buf_bytes_len && u16_count > 0 {
+                                if name_start + name_bytes <= filled_len && u16_count > 0 {
                                     // SAFETY: bounded inside `byte_view`, FileName offset is even.
                                     let u16_slice = unsafe {
                                         std::slice::from_raw_parts(
@@ -932,10 +1017,10 @@ fn walk_kernel_worksteal_inner(
                                             && u16_slice[0] == 0x2e
                                             && u16_slice[1] == 0x2e);
                                     if !is_dot
-                                        && (entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                                        && (entry.file_attributes & FILE_ATTR_REPARSE_POINT_U32)
                                             == 0
                                     {
-                                        if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                                        if (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                                             let (nm, _) =
                                                 crate::simd_utf16::utf16_decode_with_lower(
                                                     u16_slice,
@@ -947,63 +1032,55 @@ fn walk_kernel_worksteal_inner(
                                                 local.push(child_p);
                                             }
                                         } else {
-                                            let sz = u64::try_from(entry.EndOfFile).unwrap_or(0);
+                                            let sz = u64::try_from(entry.end_of_file).unwrap_or(0);
                                             let alloc =
-                                                u64::try_from(entry.AllocationSize).unwrap_or(sz);
+                                                u64::try_from(entry.allocation_size).unwrap_or(sz);
                                             let write_ft =
-                                                u64::try_from(entry.LastWriteTime).unwrap_or(0);
+                                                u64::try_from(entry.last_write_time).unwrap_or(0);
                                             if write_ft > acc.max_write_ft {
                                                 acc.max_write_ft = write_ft;
                                             }
+                                            let (eff_logical, eff_phys) =
+                                                resolve_kernel_entry_sizes(
+                                                    entry.file_attributes,
+                                                    sz,
+                                                    alloc,
+                                                    opts.compute_physical,
+                                                    opts.probe_wof_physical,
+                                                    is_refs,
+                                                    &dir_wide,
+                                                    u16_slice,
+                                                    &mut child_wide,
+                                                );
                                             acc.file_count = acc.file_count.saturating_add(1);
                                             acc.logical_bytes =
-                                                acc.logical_bytes.saturating_add(sz);
+                                                acc.logical_bytes.saturating_add(eff_logical);
                                             if opts.compute_physical {
-                                                const SPARSE_FLAG: u32 = 0x0200;
-                                                let phys = if (entry.FileAttributes
-                                                    & (FILE_ATTRIBUTE_COMPRESSED | SPARSE_FLAG))
-                                                    != 0
-                                                {
-                                                    alloc.min(sz)
-                                                } else if opts.probe_wof_physical
-                                                    && !is_refs
-                                                    && sz >= WOF_PROBE_MIN_BYTES
-                                                {
-                                                    append_child_extended_wide(
-                                                        &dir_wide,
-                                                        u16_slice,
-                                                        &mut child_wide,
-                                                    );
-                                                    get_physical_file_size_wide(&child_wide)
-                                                        .unwrap_or(sz)
-                                                } else {
-                                                    sz
-                                                };
                                                 acc.physical_bytes =
-                                                    acc.physical_bytes.saturating_add(phys);
+                                                    acc.physical_bytes.saturating_add(eff_phys);
                                             }
                                             if collect_files {
                                                 let (nm, _) =
                                                     crate::simd_utf16::utf16_decode_with_lower(
                                                         u16_slice,
                                                     );
-                                                let fid = u64::try_from(entry.FileId).unwrap_or(0);
+                                                let fid = u64::try_from(entry.file_id).unwrap_or(0);
                                                 out_files.push(WalkFileMeta {
                                                     path: cur.join(nm),
                                                     len: sz,
                                                     write_ft,
                                                     file_id: fid,
-                                                    attributes: entry.FileAttributes,
+                                                    attributes: entry.file_attributes,
                                                 });
                                             }
                                         }
                                     }
                                 }
-                                if entry.NextEntryOffset == 0 {
+                                if entry.next_entry_offset == 0 {
                                     break;
                                 }
-                                let next = offset.saturating_add(entry.NextEntryOffset as usize);
-                                if next <= offset || next >= buf_bytes_len {
+                                let next = offset.saturating_add(entry.next_entry_offset as usize);
+                                if next <= offset || next >= filled_len {
                                     break;
                                 }
                                 offset = next;
@@ -1933,10 +2010,9 @@ pub fn join_nonempty_children(dir: &Path) -> Vec<PathBuf> {
 #[must_use]
 pub fn query_file_sparse_flag(path: &Path) -> Option<bool> {
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTR_SPARSE_FILE: u32 = 0x0200;
     std::fs::symlink_metadata(path)
         .ok()
-        .map(|m| (m.file_attributes() & FILE_ATTR_SPARSE_FILE) != 0)
+        .map(|m| (m.file_attributes() & FILE_ATTR_SPARSE_U32) != 0)
 }
 
 #[cfg(test)]
@@ -2049,6 +2125,57 @@ mod tests {
         if std::fs::write(&sparse_f, &zdata).is_ok() {
             let reclaimed = punch_zero_ranges_sparse(&sparse_f, 128 * 1024).unwrap_or(0);
             let _ = reclaimed;
+        }
+    }
+
+    #[test]
+    fn cloud_placeholder_mask_is_detected_on_walk_file_meta() {
+        let local = WalkFileMeta {
+            path: PathBuf::from("local.bin"),
+            len: 4096,
+            write_ft: 1,
+            file_id: 1,
+            attributes: 0x20,
+        };
+        assert!(!local.is_cloud_placeholder());
+
+        let recall_open = WalkFileMeta {
+            attributes: crate::constants::FILE_ATTR_RECALL_ON_OPEN_U32,
+            ..local.clone()
+        };
+        assert!(recall_open.is_cloud_placeholder());
+
+        let recall_data = WalkFileMeta {
+            attributes: crate::constants::FILE_ATTR_RECALL_ON_DATA_ACCESS_U32,
+            ..local.clone()
+        };
+        assert!(recall_data.is_cloud_placeholder());
+
+        let offline = WalkFileMeta {
+            attributes: crate::constants::FILE_ATTR_OFFLINE_U32,
+            ..local
+        };
+        assert!(offline.is_cloud_placeholder());
+
+        if let Ok(td) = tempfile::tempdir() {
+            let sub = td.path().join("z");
+            if std::fs::create_dir_all(&sub).is_ok() {
+                let _ = std::fs::write(td.path().join("a"), b"123");
+                let _ = std::fs::write(sub.join("x"), b"4567");
+                let st = get_dir_stats_kernel(
+                    td.path(),
+                    KernelDirScanOpts {
+                        compute_physical: false,
+                        probe_wof_physical: false,
+                        dedup_hardlinks: true,
+                        max_tracked_file_ids: 64,
+                    },
+                );
+                assert_eq!(st.file_count, 2);
+                assert_eq!(st.logical_bytes, 7);
+                let w = walk_files_worksteal(td.path(), 2, &|_, _| true);
+                assert_eq!(w.len(), 2);
+            }
         }
     }
 }

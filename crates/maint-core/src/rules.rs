@@ -327,6 +327,64 @@ pub struct HostPathEnv {
     pub tool_cache_paths: BTreeMap<String, String>,
 }
 
+impl HostPathEnv {
+    /// Populate `env_vars` and `tool_cache_paths` from canonical [`crate::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS`].
+    pub fn populate_tool_cache_from_env(&mut self) {
+        for spec in crate::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS {
+            if let Ok(val) = std::env::var(spec.env_var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    self.env_vars
+                        .insert(spec.env_var.to_owned(), trimmed.to_owned());
+                    self.tool_cache_paths
+                        .insert(spec.cache_key.to_owned(), trimmed.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Reusable single-pass SIMD/DFA case-insensitive ASCII multi-pattern matcher backed by `aho-corasick`.
+pub struct AcPatternMatcher<T: Copy> {
+    ac: aho_corasick::AhoCorasick,
+    tags: Vec<T>,
+}
+
+impl<T: Copy> AcPatternMatcher<T> {
+    /// Build an ASCII case-insensitive automaton pairing each needle with its metadata tag.
+    pub fn build_ascii_ci<'a>(items: impl IntoIterator<Item = (&'a str, T)>) -> Option<Self> {
+        let mut patterns = Vec::new();
+        let mut tags = Vec::new();
+        for (pat, tag) in items {
+            if !pat.is_empty() {
+                patterns.push(pat);
+                tags.push(tag);
+            }
+        }
+        let ac = aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(patterns)
+            .ok()?;
+        Some(Self { ac, tags })
+    }
+
+    /// Fold all overlapping pattern tags matched in a single zero-allocation scan over `haystack`.
+    #[inline]
+    pub fn fold_overlapping<A>(
+        &self,
+        haystack: &[u8],
+        mut init: A,
+        mut f: impl FnMut(A, T) -> A,
+    ) -> A {
+        for mat in self.ac.find_overlapping_iter(haystack) {
+            if let Some(&tag) = self.tags.get(mat.pattern().as_usize()) {
+                init = f(init, tag);
+            }
+        }
+        init
+    }
+}
+
 fn join_rel_segments(base: &Path, rel: &str) -> PathBuf {
     rel.split(['/', '\\'])
         .filter(|seg| !seg.trim().is_empty())

@@ -135,3 +135,48 @@ fn fake_pal_doubles_simulate_isolated_ci_probes_without_os_side_effects() {
     let clk = FixedClockPort::new(Utc::now());
     assert!(clk.now_utc().timestamp() > 0);
 }
+
+#[test]
+fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
+    use maint_analytics::scan_zones::build_usn_dirty_zone_mask;
+    use maint_core::config::catalog::{
+        KNOWN_AGENT_STORE_SPECS, SYSTEM_VOLUME_RESERVED_DIRS, TOOLCHAIN_CACHE_ENV_KEYS,
+    };
+    use maint_core::config::Policy;
+
+    let mut env_names = BTreeSet::new();
+    let mut cache_keys = BTreeSet::new();
+    for spec in TOOLCHAIN_CACHE_ENV_KEYS {
+        assert!(!spec.cache_key.is_empty());
+        assert!(!spec.env_var.is_empty());
+        assert!(cache_keys.insert(spec.cache_key));
+        assert!(env_names.insert(spec.env_var));
+    }
+    assert!(env_names.contains("BUN_INSTALL_CACHE_DIR"));
+    assert!(env_names.contains("NUGET_HTTP_CACHE_PATH"));
+
+    let mut agent_ids = BTreeSet::new();
+    for ad in KNOWN_AGENT_STORE_SPECS {
+        assert!(!ad.id.is_empty());
+        assert!(!ad.store_paths.is_empty());
+        assert!(agent_ids.insert(ad.id));
+    }
+    assert!(agent_ids.contains("antigravity"));
+    assert!(agent_ids.contains("magpie"));
+
+    assert!(SYSTEM_VOLUME_RESERVED_DIRS.contains(&"$recycle.bin"));
+    assert!(SYSTEM_VOLUME_RESERVED_DIRS.contains(&"system volume information"));
+
+    let pol = Policy::default();
+    let os_mask = build_usn_dirty_zone_mask(&[r"C:\Windows\Temp\foo".to_owned()], &pol);
+    let dev_mask = build_usn_dirty_zone_mask(&[r"R:\.bun\install\cache\foo".to_owned()], &pol);
+    let ag_mask = build_usn_dirty_zone_mask(&[r"C:\Users\u\.codex\tmp".to_owned()], &pol);
+    let blind_mask = build_usn_dirty_zone_mask(
+        &["c:/users/u/appdata/local/jetbrains/clion".to_owned()],
+        &pol,
+    );
+    assert_eq!(os_mask, 1);
+    assert_eq!(dev_mask, 2);
+    assert_eq!(ag_mask, 4);
+    assert_eq!(blind_mask, 8);
+}

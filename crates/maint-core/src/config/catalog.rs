@@ -158,6 +158,257 @@ pub const DEFAULT_ELEVATED_NVIDIA_PATHS: &[&str] = &[
     r"%APPDATA%\NVIDIA\ComputeCache",
 ];
 
+/// Declarative environment-variable cache override mapping shared by discovery, catalog, and clean runners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolchainEnvVarSpec {
+    pub cache_key: &'static str,
+    pub env_var: &'static str,
+}
+
+/// Canonical SSOT list of toolchain cache directory environment variables.
+pub const TOOLCHAIN_CACHE_ENV_KEYS: &[ToolchainEnvVarSpec] = &[
+    ToolchainEnvVarSpec {
+        cache_key: "npm_cache",
+        env_var: "npm_config_cache",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "uv_cache",
+        env_var: "UV_CACHE_DIR",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "go_cache",
+        env_var: "GOCACHE",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "go_mod_cache",
+        env_var: "GOMODCACHE",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "playwright_browsers",
+        env_var: "PLAYWRIGHT_BROWSERS_PATH",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "cargo_target_dir",
+        env_var: "CARGO_TARGET_DIR",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "cargo_home",
+        env_var: "CARGO_HOME",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "rustup_home",
+        env_var: "RUSTUP_HOME",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "pip_cache_dir",
+        env_var: "PIP_CACHE_DIR",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "bun_install_cache",
+        env_var: "BUN_INSTALL_CACHE_DIR",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "nuget_packages",
+        env_var: "NUGET_PACKAGES",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "nuget_http_cache",
+        env_var: "NUGET_HTTP_CACHE_PATH",
+    },
+];
+
+/// Reserved Windows volume directories excluded from arbitrary project/dormant scans (lowercase).
+pub const SYSTEM_VOLUME_RESERVED_DIRS: &[&str] =
+    &["$recycle.bin", "system volume information", "$extend"];
+
+/// Known surgical Electron/Chromium sub-cache directories safe to probe independently of auth/state profiles.
+pub const CHROMIUM_SURGICAL_CACHE_SUBDIRS: &[&str] = &[
+    r"Cache\Cache_Data",
+    "Code Cache",
+    "GPUCache",
+    r"Crashpad\reports",
+];
+
+/// Declarative built-in AI/IDE agent store metadata (SSOT for capability discovery, telemetry, and cleanup).
+#[derive(Debug, Clone, Copy)]
+pub struct KnownAgentStoreSpec {
+    pub id: &'static str,
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub store_paths: &'static [&'static str],
+    pub bin_paths: &'static [&'static str],
+    pub extra_cache_dirs: &'static [&'static str],
+    pub worktree_dirs: &'static [&'static str],
+    pub archive_dirs: &'static [&'static str],
+    pub log_dirs: &'static [&'static str],
+    pub auth_rel_paths: &'static [&'static str],
+    pub vendor_safelist_names: &'static [&'static str],
+    pub db_rel: &'static str,
+    pub rollout_rel: &'static str,
+    pub db_warn_mb: f64,
+    pub log_prune_days: u32,
+    pub archive_compact_days: u32,
+    pub archive_prune_days: u32,
+    pub lzx_compress_enabled: bool,
+}
+
+impl KnownAgentStoreSpec {
+    const fn light(
+        id: &'static str,
+        label: &'static str,
+        store_paths: &'static [&'static str],
+    ) -> Self {
+        Self {
+            id,
+            kind: "light",
+            label,
+            store_paths,
+            bin_paths: &[],
+            extra_cache_dirs: &[],
+            worktree_dirs: &[],
+            archive_dirs: &[],
+            log_dirs: &[],
+            auth_rel_paths: &[],
+            vendor_safelist_names: &[],
+            db_rel: "",
+            rollout_rel: "",
+            db_warn_mb: 0.0,
+            log_prune_days: 0,
+            archive_compact_days: 0,
+            archive_prune_days: 0,
+            lzx_compress_enabled: false,
+        }
+    }
+}
+
+/// Canonical built-in agent adapter descriptors shared by capability probe and adapter suggestion discovery.
+pub const KNOWN_AGENT_STORE_SPECS: &[KnownAgentStoreSpec] = &[
+    KnownAgentStoreSpec {
+        id: "antigravity",
+        kind: "antigravity",
+        label: "Antigravity",
+        store_paths: &["~/.gemini/antigravity"],
+        bin_paths: &["~/.gemini/bin"],
+        extra_cache_dirs: &[r"%APPDATA%\Antigravity"],
+        worktree_dirs: &["~/.gemini/antigravity/worktrees"],
+        vendor_safelist_names: &["antigravity"],
+        lzx_compress_enabled: true,
+        ..KnownAgentStoreSpec::light("antigravity", "Antigravity", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "antigravity-ide",
+        kind: "antigravity",
+        label: "Antigravity IDE",
+        store_paths: &["~/.gemini/antigravity-ide"],
+        vendor_safelist_names: &["antigravity"],
+        lzx_compress_enabled: true,
+        ..KnownAgentStoreSpec::light("antigravity-ide", "Antigravity IDE", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "antigravity-cli",
+        kind: "antigravity",
+        label: "Antigravity CLI",
+        store_paths: &["~/.gemini/antigravity-cli"],
+        vendor_safelist_names: &["antigravity"],
+        lzx_compress_enabled: true,
+        ..KnownAgentStoreSpec::light("antigravity-cli", "Antigravity CLI", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "codex",
+        kind: "codex",
+        label: "Codex",
+        store_paths: &["~/.codex"],
+        auth_rel_paths: &["auth.json"],
+        ..KnownAgentStoreSpec::light("codex", "Codex", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "codex-vscode",
+        kind: "codex",
+        label: "Codex VS Code",
+        store_paths: &["~/.codex-vscode"],
+        ..KnownAgentStoreSpec::light("codex-vscode", "Codex VS Code", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "opencode",
+        kind: "sqlite",
+        label: "OpenCode",
+        store_paths: &["~/.local/share/opencode"],
+        db_rel: "opencode.db",
+        db_warn_mb: 256.0,
+        auth_rel_paths: &["auth.json"],
+        lzx_compress_enabled: true,
+        ..KnownAgentStoreSpec::light("opencode", "OpenCode", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "zcode",
+        kind: "sqlite",
+        label: "ZCode",
+        store_paths: &["~/.zcode"],
+        db_rel: "cli/db/db.sqlite|v2/db/db.sqlite",
+        extra_cache_dirs: &[r"%APPDATA%\ZCode"],
+        rollout_rel: "cli/rollout",
+        ..KnownAgentStoreSpec::light("zcode", "ZCode", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "workbuddy",
+        kind: "workbuddy",
+        label: "WorkBuddy",
+        store_paths: &["~/.workbuddy"],
+        log_dirs: &["~/.workbuddy/logs"],
+        log_prune_days: 14,
+        lzx_compress_enabled: true,
+        ..KnownAgentStoreSpec::light("workbuddy", "WorkBuddy", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "dsh",
+        kind: "workbuddy",
+        label: "DSH",
+        store_paths: &["~/.dsh"],
+        ..KnownAgentStoreSpec::light("dsh", "DSH", &[])
+    },
+    KnownAgentStoreSpec::light("pi", "Pi", &["~/.pi"]),
+    KnownAgentStoreSpec::light("copilot-cli", "GitHub Copilot CLI", &["~/.copilot"]),
+    KnownAgentStoreSpec {
+        id: "claude",
+        kind: "light",
+        label: "Claude Code",
+        store_paths: &["~/.claude"],
+        auth_rel_paths: &["settings.json"],
+        ..KnownAgentStoreSpec::light("claude", "Claude Code", &[])
+    },
+    KnownAgentStoreSpec::light("cc-switch", "CC Switch", &["~/.cc-switch"]),
+    KnownAgentStoreSpec {
+        id: "magpie",
+        kind: "light",
+        label: "Magpie",
+        store_paths: &["~/.config/magpie"],
+        extra_cache_dirs: &["~/.cache/magpie"],
+        archive_dirs: &["~/.config/magpie/request-archive"],
+        archive_compact_days: 3,
+        archive_prune_days: 30,
+        auth_rel_paths: &["logins.json"],
+        vendor_safelist_names: &["magpie"],
+        lzx_compress_enabled: true,
+        ..KnownAgentStoreSpec::light("magpie", "Magpie", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "cursor",
+        kind: "light",
+        label: "Cursor",
+        store_paths: &["~/.cursor"],
+        extra_cache_dirs: &[r"%APPDATA%\Cursor"],
+        ..KnownAgentStoreSpec::light("cursor", "Cursor", &[])
+    },
+    KnownAgentStoreSpec {
+        id: "windsurf",
+        kind: "light",
+        label: "Windsurf",
+        store_paths: &["~/.windsurf"],
+        extra_cache_dirs: &[r"%APPDATA%\Windsurf"],
+        ..KnownAgentStoreSpec::light("windsurf", "Windsurf", &[])
+    },
+];
+
 /// Zero-allocation canonical path resolver rooted at `<MAINT_HOME>`.
 #[derive(Debug, Clone, Copy)]
 pub struct HomePaths<'a> {

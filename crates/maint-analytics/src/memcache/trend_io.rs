@@ -115,7 +115,7 @@ fn parse_iso_utc_z_fast(raw: &str) -> Option<(DateTime<Utc>, bool)> {
     parse_utc_flex(raw).map(|dt| (dt, false))
 }
 
-/// Stream-read and parse `runtime-trend.jsonl` directly into typed `TrendPt` rows without building `Value` DOM trees.
+/// Stream-read and parse `runtime-trend.jsonl` directly into typed `TrendPt` rows, prefiltering non-trend lines with SIMD `memchr::memmem`.
 #[must_use]
 pub(super) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendPt> {
     let Ok(f) = File::open(path) else {
@@ -125,10 +125,7 @@ pub(super) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendP
         .metadata()
         .map_or(256, |m| (m.len() / 220).clamp(16, 4096) as usize);
     let mut out = Vec::with_capacity(cap_hint);
-    let _ = maint_core::for_each_line_memchr(f, |_, raw| {
-        if raw.is_empty() || raw.iter().all(u8::is_ascii_whitespace) {
-            return;
-        }
+    let _ = maint_core::for_each_matching_line_memchr(f, b"\"usedGb\"", |_, raw| {
         if let Ok(parsed) = serde_json::from_slice::<RawTrendLine<'_>>(raw) {
             if let Some(pt) = build_trend_pt_from_raw(parsed, cfg) {
                 out.push(pt);

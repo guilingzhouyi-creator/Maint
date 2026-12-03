@@ -47,12 +47,13 @@ pub use lock_probe::{query_locking_processes, LockingProcessInfo};
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
     purge_low_priority_standby_list, query_cpu_hardware_info, query_os_memory_quick,
-    query_power_and_idle_status, query_process_command_line, query_visible_window_pids, round_n,
+    query_pid_exe_path, query_power_and_idle_status, query_process_command_line,
+    query_system_memory_lists, query_visible_window_pids, read_kuser_interrupt_time_ms, round_n,
     snapshot_proc_perf_baseline, snapshot_process_io_bytes, snapshot_process_names,
     snapshot_processes, snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
     CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot,
-    PowerAndIdleStatus, ProcPerfBaseline, ProcPerfRates, ProcessTableSoA, WinProcessInfo,
-    WinProcessName,
+    PowerAndIdleStatus, ProcPerfBaseline, ProcPerfRates, ProcessTableSoA, SystemMemoryListStats,
+    WinProcessInfo, WinProcessName,
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
@@ -70,9 +71,9 @@ pub use network_win::{
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
     decode_win_cli_bytes, enable_utf8_console, hidden_command, is_current_process_admin,
-    metadata_is_reparse_or_symlink, run_command_bounded, run_command_capture_bounded,
-    run_command_in_bounded, run_hidden_capture, set_dir_modified, to_wide_nul, write_maint_event,
-    Win32PrivilegePort, CREATE_NO_WINDOW_FLAG,
+    metadata_is_reparse_or_symlink, resolve_known_folder_path, run_command_bounded,
+    run_command_capture_bounded, run_command_in_bounded, run_hidden_capture, set_dir_modified,
+    to_wide_nul, write_maint_event, Win32PrivilegePort, WinKnownFolder, CREATE_NO_WINDOW_FLAG,
 };
 pub use pe_audit::{
     inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,
@@ -85,9 +86,9 @@ pub use reg_helpers::{
     OrphanSystemEntry,
 };
 pub use simd_utf16::{
-    active_simd_isa, current_simd_mode, set_global_simd_mode, utf16_decode_with_lower,
-    utf16_ends_with_ascii_lower, utf16_eq_ignore_ascii_case, utf16_is_ascii,
-    utf16_push_lower_lossy, SimdDispatchMode,
+    active_simd_isa, current_simd_mode, set_global_simd_mode, utf16_ascii_lower_to_stack,
+    utf16_decode_with_lower, utf16_ends_with_ascii_lower, utf16_eq_ignore_ascii_case,
+    utf16_is_ascii, utf16_push_lower_lossy, SimdDispatchMode,
 };
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
 pub use sys_info::{

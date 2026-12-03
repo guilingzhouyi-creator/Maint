@@ -12,12 +12,12 @@ use maint_core::math::{percent_decode, round_n};
 use maint_core::pal::{StdFileSystemPort, SystemClockPort};
 use maint_core::rules::{
     eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, eval_zombie_empty_dirs,
-    resolve_origin_path, RuleMatcherSpec,
+    resolve_origin_path, HostPathEnv, RegisteredRuleSpec, RuleMatcherSpec,
 };
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::filesystem_ntfs::{
-    empty_recycle_bin_safe, get_dir_stats_fast, is_file_locked, query_drive_free_gb,
-    query_recycle_bin_bytes, remove_tree_safe,
+    empty_recycle_bin_safe, get_dir_stats_kernel, is_file_locked, query_drive_free_gb,
+    query_recycle_bin_bytes, remove_tree_safe, KernelDirScanOpts,
 };
 use maint_win32::os_env::{run_command_bounded, write_maint_event};
 use maint_win32::{query_locking_processes, snapshot_process_names};
@@ -131,11 +131,16 @@ fn is_ascii_guid(s: &str) -> bool {
 }
 
 fn dir_or_file_bytes(p: &Path) -> u64 {
-    match fs::metadata(p) {
-        Ok(m) if m.is_file() => m.len(),
-        Ok(m) if m.is_dir() => get_dir_stats_fast(p, false).logical_bytes,
-        _ => 0,
-    }
+    get_dir_stats_kernel(
+        p,
+        KernelDirScanOpts {
+            compute_physical: false,
+            probe_wof_physical: false,
+            dedup_hardlinks: true,
+            ..Default::default()
+        },
+    )
+    .logical_bytes
 }
 
 fn is_dir_locked(dir: &Path) -> bool {
@@ -718,11 +723,146 @@ fn clean_a8_updaters(ctx: &mut CleanRunCtx<'_>) {
     }
 }
 
+fn clean_declarative_rules_for_id(
+    ctx: &mut CleanRunCtx<'_>,
+    env: &HostPathEnv,
+    reg_rules: &[RegisteredRuleSpec],
+    running_lower: &HashSet<String>,
+    sys_drv: &str,
+    dry_run: bool,
+    cat: &str,
+) {
+    let policy = ctx.policy;
+    for rule in reg_rules.iter().filter(|r| {
+        r.cleanable
+            && r.action_tier == "T1_USER_AUTO_SAFE"
+            && (r.id.eq_ignore_ascii_case(cat) || r.zone_id.eq_ignore_ascii_case(cat))
+    }) {
+        if !maint_core::should_activate_rule_detect(rule, env, &|p| p.exists()) {
+            continue;
+        }
+        let locked = rule.lock_procs.iter().any(|lp| {
+            running_lower.contains(lp.trim_end_matches(".exe").to_ascii_lowercase().as_str())
+        });
+        if locked {
+            ctx.log_line(&format!("SKIP_LOCKED_RULE: {}", rule.id));
+            continue;
+        }
+        let Some(ref origin) = rule.origin else {
+            continue;
+        };
+        let Some(target) = resolve_origin_path(origin, env) else {
+            continue;
+        };
+        if !target.exists() {
+            continue;
+        }
+        match &rule.matcher {
+            RuleMatcherSpec::KeepNewestSubdirs { keep } => {
+                for old in eval_keep_newest_subdirs(&StdFileSystemPort, &target, *keep) {
+                    ctx.remove_safe(&rule.id, &target.join(&old.name), false);
+                }
+            }
+            RuleMatcherSpec::AgedEntries {
+                min_age_days,
+                exclude_regex,
+                ..
+            } => {
+                let rx = compile_cached_regex(exclude_regex);
+                for ent in eval_aged_entries(
+                    &StdFileSystemPort,
+                    &SystemClockPort,
+                    &target,
+                    *min_age_days,
+                    rx.as_deref(),
+                ) {
+                    ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
+                }
+            }
+            RuleMatcherSpec::VersionedSubdirs {
+                regex,
+                min_count,
+                numeric_tail,
+                ..
+            } => {
+                if let Some(rx) = compile_cached_regex(regex) {
+                    for ent in eval_versioned_subdirs(
+                        &StdFileSystemPort,
+                        &target,
+                        &rx,
+                        *min_count,
+                        *numeric_tail,
+                    ) {
+                        ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
+                    }
+                }
+            }
+            RuleMatcherSpec::DirSize => {
+                ctx.remove_safe(&rule.id, &target, true);
+            }
+            RuleMatcherSpec::ZombieEmptyDirs { min_age_hours } => {
+                for z in eval_zombie_empty_dirs(
+                    &StdFileSystemPort,
+                    &SystemClockPort,
+                    &target,
+                    *min_age_hours,
+                    None,
+                ) {
+                    ctx.remove_safe(&rule.id, &target.join(&z.name), false);
+                }
+            }
+            RuleMatcherSpec::SqliteHealth {
+                table: Some(tbl), ..
+            } if tbl == "event" && target.is_file() => {
+                if let Ok((cnt, before_b, after_b, ok)) = prune_sqlite_event_table(&target, dry_run)
+                {
+                    if cnt > 0 && !dry_run && ok && before_b > after_b {
+                        self_record_external_clean(
+                            ctx,
+                            &rule.id,
+                            &target.display().to_string(),
+                            sys_drv,
+                            round_n((before_b - after_b) as f64 / 1_048_576.0, 2),
+                        );
+                    }
+                }
+            }
+            RuleMatcherSpec::AgedLogsAndBackups { .. } | RuleMatcherSpec::GlobFiles { .. } => {
+                if let Ok(ev) = maint_core::evaluate_rule_matcher_pure(
+                    &StdFileSystemPort,
+                    &SystemClockPort,
+                    Some(origin),
+                    &rule.matcher,
+                    env,
+                    &|p| policy.is_protected_path(p),
+                ) {
+                    for vp in ev.victim_paths {
+                        ctx.remove_safe(&rule.id, Path::new(&vp), false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn clean_a10_ipch(ctx: &mut CleanRunCtx<'_>) {
-    ctx.remove_safe(
+    let env = build_host_path_env(ctx.policy);
+    let reg_rules = effective_registered_rules(ctx.policy);
+    let procs = snapshot_process_names();
+    let running_lower: HashSet<String> = procs
+        .iter()
+        .map(|p| p.name_lower.trim_end_matches(".exe").to_owned())
+        .collect();
+    let sys_drv = ctx.policy.resolved_system_drive();
+    clean_declarative_rules_for_id(
+        ctx,
+        &env,
+        &reg_rules,
+        &running_lower,
+        &sys_drv,
+        ctx.dry_run,
         "A10",
-        &Path::new(ctx.localapp).join(r"Microsoft\vscode-cpptools\ipch"),
-        true,
     );
 }
 
@@ -926,9 +1066,23 @@ fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
 }
 
 fn clean_b4_codex(ctx: &mut CleanRunCtx<'_>) {
-    for sub in [".tmp", "cache"] {
-        ctx.remove_safe("B4", &Path::new(ctx.home).join(".codex").join(sub), true);
-    }
+    let env = build_host_path_env(ctx.policy);
+    let reg_rules = effective_registered_rules(ctx.policy);
+    let procs = snapshot_process_names();
+    let running_lower: HashSet<String> = procs
+        .iter()
+        .map(|p| p.name_lower.trim_end_matches(".exe").to_owned())
+        .collect();
+    let sys_drv = ctx.policy.resolved_system_drive();
+    clean_declarative_rules_for_id(
+        ctx,
+        &env,
+        &reg_rules,
+        &running_lower,
+        &sys_drv,
+        ctx.dry_run,
+        "B4",
+    );
 }
 
 fn clean_a15_scoped_dirs(ctx: &mut CleanRunCtx<'_>) {
@@ -1111,118 +1265,15 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
             continue;
         }
         // Execute any T1_USER_AUTO_SAFE declarative registered rule matching id or zone_id.
-        for rule in reg_rules.iter().filter(|r| {
-            r.cleanable
-                && r.action_tier == "T1_USER_AUTO_SAFE"
-                && (r.id.eq_ignore_ascii_case(cat) || r.zone_id.eq_ignore_ascii_case(cat))
-        }) {
-            if !maint_core::should_activate_rule_detect(rule, &env, &|p| p.exists()) {
-                continue;
-            }
-            let locked = rule.lock_procs.iter().any(|lp| {
-                running_lower.contains(lp.trim_end_matches(".exe").to_ascii_lowercase().as_str())
-            });
-            if locked {
-                ctx.log_line(&format!("SKIP_LOCKED_RULE: {}", rule.id));
-                continue;
-            }
-            let Some(ref origin) = rule.origin else {
-                continue;
-            };
-            let Some(target) = resolve_origin_path(origin, &env) else {
-                continue;
-            };
-            if !target.exists() {
-                continue;
-            }
-            match &rule.matcher {
-                RuleMatcherSpec::KeepNewestSubdirs { keep } => {
-                    for old in eval_keep_newest_subdirs(&StdFileSystemPort, &target, *keep) {
-                        ctx.remove_safe(&rule.id, &target.join(&old.name), false);
-                    }
-                }
-                RuleMatcherSpec::AgedEntries {
-                    min_age_days,
-                    exclude_regex,
-                    ..
-                } => {
-                    let rx = compile_cached_regex(exclude_regex);
-                    for ent in eval_aged_entries(
-                        &StdFileSystemPort,
-                        &SystemClockPort,
-                        &target,
-                        *min_age_days,
-                        rx.as_deref(),
-                    ) {
-                        ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
-                    }
-                }
-                RuleMatcherSpec::VersionedSubdirs {
-                    regex,
-                    min_count,
-                    numeric_tail,
-                    ..
-                } => {
-                    if let Some(rx) = compile_cached_regex(regex) {
-                        for ent in eval_versioned_subdirs(
-                            &StdFileSystemPort,
-                            &target,
-                            &rx,
-                            *min_count,
-                            *numeric_tail,
-                        ) {
-                            ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
-                        }
-                    }
-                }
-                RuleMatcherSpec::DirSize => {
-                    ctx.remove_safe(&rule.id, &target, true);
-                }
-                RuleMatcherSpec::ZombieEmptyDirs { min_age_hours } => {
-                    for z in eval_zombie_empty_dirs(
-                        &StdFileSystemPort,
-                        &SystemClockPort,
-                        &target,
-                        *min_age_hours,
-                        None,
-                    ) {
-                        ctx.remove_safe(&rule.id, &target.join(&z.name), false);
-                    }
-                }
-                RuleMatcherSpec::SqliteHealth {
-                    table: Some(tbl), ..
-                } if tbl == "event" && target.is_file() => {
-                    if let Ok((cnt, before_b, after_b, ok)) =
-                        prune_sqlite_event_table(&target, dry_run)
-                    {
-                        if cnt > 0 && !dry_run && ok && before_b > after_b {
-                            self_record_external_clean(
-                                &mut ctx,
-                                &rule.id,
-                                &target.display().to_string(),
-                                &sys_drv,
-                                round_n((before_b - after_b) as f64 / 1_048_576.0, 2),
-                            );
-                        }
-                    }
-                }
-                RuleMatcherSpec::AgedLogsAndBackups { .. } | RuleMatcherSpec::GlobFiles { .. } => {
-                    if let Ok(ev) = maint_core::evaluate_rule_matcher_pure(
-                        &StdFileSystemPort,
-                        &SystemClockPort,
-                        Some(origin),
-                        &rule.matcher,
-                        &env,
-                        &|p| policy.is_protected_path(p),
-                    ) {
-                        for vp in ev.victim_paths {
-                            ctx.remove_safe(&rule.id, Path::new(&vp), false);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        clean_declarative_rules_for_id(
+            &mut ctx,
+            &env,
+            &reg_rules,
+            &running_lower,
+            &sys_drv,
+            dry_run,
+            cat,
+        );
     }
 
     if opts.include_wsl || policy.wsl_clean.include_in_clean {

@@ -321,7 +321,64 @@ fn zone_id_dirty_bit(zone_id: &str) -> u32 {
     }
 }
 
-/// Map `maintd-sys` USN dirty directory prefixes (`cUsnDirtyPrefixes`) onto recognition zone bitflags.
+const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
+    // OS / Temp zone
+    (r"\windows\temp", ZONE_BIT_OS_TEMP),
+    (r"\appdata\local\temp", ZONE_BIT_OS_TEMP),
+    (r"\crashdumps", ZONE_BIT_OS_TEMP),
+    (r"\wer\", ZONE_BIT_OS_TEMP),
+    (r"\logs\cbs", ZONE_BIT_OS_TEMP),
+    (r"\softwaredistribution", ZONE_BIT_OS_TEMP),
+    ("$recycle.bin", ZONE_BIT_OS_TEMP),
+    // Dev Drive / Toolchain zone
+    (r"\.cargo", ZONE_BIT_DEV_DRIVE),
+    (r"\sccache", ZONE_BIT_DEV_DRIVE),
+    (r"\cargo_target", ZONE_BIT_DEV_DRIVE),
+    (r"\.gradle", ZONE_BIT_DEV_DRIVE),
+    (r"\vcpkg", ZONE_BIT_DEV_DRIVE),
+    (r"\.nuget", ZONE_BIT_DEV_DRIVE),
+    (r"\.bun", ZONE_BIT_DEV_DRIVE),
+    // AI Agents zone
+    (r"\.gemini", ZONE_BIT_AI_AGENTS),
+    (r"\.claude", ZONE_BIT_AI_AGENTS),
+    (r"\.codex", ZONE_BIT_AI_AGENTS),
+    (r"\.cursor", ZONE_BIT_AI_AGENTS),
+    (r"\.windsurf", ZONE_BIT_AI_AGENTS),
+    (r"\opencode", ZONE_BIT_AI_AGENTS),
+    // Caches & Blindspots zone
+    (r"\nvidia", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\amd\dxcache", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\intel\shadercache", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\d3dscache", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\.vscode", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\vscode-server", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\unity\cache", ZONE_BIT_CACHES_BLINDSPOT),
+    ("playwright", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\edge\user data", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\chrome\user data", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\code\cacheddata", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\code\crashpad", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\discord\", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\npm-cache", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\pip\", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\uv\cache", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\pnpm", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\jetbrains", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\deriveddatacache", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\winget", ZONE_BIT_CACHES_BLINDSPOT),
+];
+
+fn usn_dirty_zone_matcher() -> Option<&'static maint_core::AcPatternMatcher<u32>> {
+    static MATCHER: std::sync::OnceLock<Option<maint_core::AcPatternMatcher<u32>>> =
+        std::sync::OnceLock::new();
+    MATCHER
+        .get_or_init(|| {
+            maint_core::AcPatternMatcher::build_ascii_ci(USN_DIRTY_NEEDLE_RULES.iter().copied())
+        })
+        .as_ref()
+}
+
+/// Map `maintd-sys` USN dirty directory prefixes (`cUsnDirtyPrefixes`) onto recognition zone bitflags using a cached Aho-Corasick automaton.
 #[must_use]
 pub fn build_usn_dirty_zone_mask(
     dirty_prefixes: &[String],
@@ -333,61 +390,29 @@ pub fn build_usn_dirty_zone_mask(
     let dev_prefix_low = policy
         .resolved_dev_drive_prefix()
         .map(|s| s.replace('/', "\\").to_ascii_lowercase());
+    let matcher = usn_dirty_zone_matcher();
     let mut mask = 0u32;
     for raw in dirty_prefixes {
-        let p = raw.trim().replace('/', "\\").to_ascii_lowercase();
-        if p.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if p.contains("\\windows\\temp")
-            || p.contains("\\appdata\\local\\temp")
-            || p.contains("\\crashdumps")
-            || p.contains("\\wer\\")
-            || p.contains("\\logs\\cbs")
-            || p.contains("\\softwaredistribution")
-            || p.contains("$recycle.bin")
-        {
-            mask |= ZONE_BIT_OS_TEMP;
+        let p_norm: std::borrow::Cow<'_, str> = if trimmed.contains('/') {
+            std::borrow::Cow::Owned(trimmed.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        if let Some(dp) = dev_prefix_low.as_deref() {
+            if !dp.is_empty()
+                && p_norm
+                    .get(..dp.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(dp))
+            {
+                mask |= ZONE_BIT_DEV_DRIVE;
+            }
         }
-        if dev_prefix_low
-            .as_deref()
-            .is_some_and(|dp| !dp.is_empty() && p.starts_with(dp))
-            || p.contains("\\.cargo")
-            || p.contains("\\sccache")
-            || p.contains("\\cargo_target")
-            || p.contains("\\.gradle")
-            || p.contains("\\vcpkg")
-        {
-            mask |= ZONE_BIT_DEV_DRIVE;
-        }
-        if p.contains("\\.gemini")
-            || p.contains("\\.claude")
-            || p.contains("\\.codex")
-            || p.contains("\\.cursor")
-            || p.contains("\\.windsurf")
-            || p.contains("\\opencode")
-        {
-            mask |= ZONE_BIT_AI_AGENTS;
-        }
-        if p.contains("\\nvidia")
-            || p.contains("\\amd\\dxcache")
-            || p.contains("\\intel\\shadercache")
-            || p.contains("\\d3dscache")
-            || p.contains("\\.vscode")
-            || p.contains("\\vscode-server")
-            || p.contains("\\unity\\cache")
-            || p.contains("playwright")
-            || p.contains("\\edge\\user data")
-            || p.contains("\\chrome\\user data")
-            || p.contains("\\code\\cacheddata")
-            || p.contains("\\code\\crashpad")
-            || p.contains("\\discord\\")
-            || p.contains("\\npm-cache")
-            || p.contains("\\pip\\")
-            || p.contains("\\uv\\cache")
-            || p.contains("\\pnpm")
-        {
-            mask |= ZONE_BIT_CACHES_BLINDSPOT;
+        if let Some(ac) = matcher {
+            mask = ac.fold_overlapping(p_norm.as_bytes(), mask, |acc, bit| acc | bit);
         }
     }
     mask

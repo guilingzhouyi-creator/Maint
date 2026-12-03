@@ -10,7 +10,7 @@ use maint_core::config::{
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
-use maint_win32::memory_pdh::snapshot_processes;
+use maint_win32::memory_pdh::snapshot_processes_soa;
 use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
@@ -25,21 +25,11 @@ use std::path::{Path, PathBuf};
 #[must_use]
 pub fn probe_tool_cache_paths() -> BTreeMap<String, String> {
     let mut tool_cache_paths: BTreeMap<String, String> = BTreeMap::new();
-    for (cache_key, env_name) in [
-        ("npm_cache", "npm_config_cache"),
-        ("uv_cache", "UV_CACHE_DIR"),
-        ("go_cache", "GOCACHE"),
-        ("go_mod_cache", "GOMODCACHE"),
-        ("playwright_browsers", "PLAYWRIGHT_BROWSERS_PATH"),
-        ("cargo_target_dir", "CARGO_TARGET_DIR"),
-        ("cargo_home", "CARGO_HOME"),
-        ("rustup_home", "RUSTUP_HOME"),
-        ("pip_cache_dir", "PIP_CACHE_DIR"),
-    ] {
-        if let Ok(val) = std::env::var(env_name) {
+    for spec in maint_core::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS {
+        if let Ok(val) = std::env::var(spec.env_var) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                tool_cache_paths.insert(cache_key.to_owned(), trimmed.to_owned());
+                tool_cache_paths.insert(spec.cache_key.to_owned(), trimmed.to_owned());
             }
         }
     }
@@ -142,7 +132,7 @@ pub fn probe_capabilities(
         nvml_available: nv.is_some(),
     };
 
-    let procs = snapshot_processes(false);
+    let procs_soa = snapshot_processes_soa();
     let setup_dir_opt = policy
         .as_ref()
         .filter(|p| {
@@ -174,11 +164,12 @@ pub fn probe_capabilities(
     });
     let clash_detected = policy.as_ref().is_some_and(|pol| {
         !pol.network_profile.upstream_process_names.is_empty()
-            && procs.iter().any(|p| {
+            && procs_soa.names_lower.iter().any(|n| {
+                let nl = n.as_str();
                 pol.network_profile
                     .upstream_process_names
                     .iter()
-                    .any(|u| p.name_lower.contains(&u.trim().to_ascii_lowercase()))
+                    .any(|u| nl.contains(&u.trim().to_ascii_lowercase()))
             })
     });
     let proxy_enabled = policy.as_ref().is_some_and(|p| p.network_profile.enabled);
@@ -190,8 +181,12 @@ pub fn probe_capabilities(
     };
 
     let (tcp_rows, _) = query_tcp_table();
-    let proc_by_pid: std::collections::HashMap<u32, &str> =
-        procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    let proc_by_pid: std::collections::HashMap<u32, &str> = procs_soa
+        .pids
+        .iter()
+        .zip(procs_soa.names.iter())
+        .map(|(&pid, nm)| (pid, nm.as_str()))
+        .collect();
     let mut seen_listen: std::collections::BTreeSet<(u16, String)> =
         std::collections::BTreeSet::new();
     let mut discovered_listeners: Vec<(u16, String, String)> = Vec::new();
@@ -321,9 +316,10 @@ pub fn probe_capabilities(
     toolchains.sort();
 
     let defender = query_defender_telemetry();
-    let mem_comp_running = procs
+    let mem_comp_running = procs_soa
+        .names_lower
         .iter()
-        .any(|p| p.name_lower.starts_with("memory compression"));
+        .any(|n| n.as_str().starts_with("memory compression"));
     let wslconfig_path = home_dir.join(".wslconfig");
     let wsl_config_present = wslconfig_path.is_file();
     let (wsl_auto_memory_reclaim, wsl_sparse_vhd_configured) = if wsl_config_present {
@@ -380,166 +376,34 @@ pub struct ExtensionDiscoveryReport {
 }
 
 fn known_discoverable_adapters() -> Vec<AgentAdapterSpec> {
-    vec![
-        AgentAdapterSpec {
-            id: "antigravity".to_owned(),
-            kind: "antigravity".to_owned(),
-            label: "Antigravity".to_owned(),
-            store_paths: vec!["~/.gemini/antigravity".to_owned()],
-            bin_paths: vec!["~/.gemini/bin".to_owned()],
-            extra_cache_dirs: vec![r"%APPDATA%\Antigravity".to_owned()],
-            worktree_dirs: vec!["~/.gemini/antigravity/worktrees".to_owned()],
-            vendor_safelist_names: vec!["antigravity".to_owned()],
-            lzx_compress_enabled: true,
+    maint_core::config::catalog::KNOWN_AGENT_STORE_SPECS
+        .iter()
+        .map(|s| AgentAdapterSpec {
+            id: s.id.to_owned(),
+            kind: s.kind.to_owned(),
+            label: s.label.to_owned(),
+            store_paths: s.store_paths.iter().map(|p| (*p).to_owned()).collect(),
+            bin_paths: s.bin_paths.iter().map(|p| (*p).to_owned()).collect(),
+            extra_cache_dirs: s.extra_cache_dirs.iter().map(|p| (*p).to_owned()).collect(),
+            worktree_dirs: s.worktree_dirs.iter().map(|p| (*p).to_owned()).collect(),
+            archive_dirs: s.archive_dirs.iter().map(|p| (*p).to_owned()).collect(),
+            log_dirs: s.log_dirs.iter().map(|p| (*p).to_owned()).collect(),
+            auth_rel_paths: s.auth_rel_paths.iter().map(|p| (*p).to_owned()).collect(),
+            vendor_safelist_names: s
+                .vendor_safelist_names
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect(),
+            db_rel: s.db_rel.to_owned(),
+            rollout_rel: s.rollout_rel.to_owned(),
+            db_warn_mb: s.db_warn_mb,
+            log_prune_days: s.log_prune_days,
+            archive_compact_days: s.archive_compact_days,
+            archive_prune_days: s.archive_prune_days,
+            lzx_compress_enabled: s.lzx_compress_enabled,
             enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "antigravity-ide".to_owned(),
-            kind: "antigravity".to_owned(),
-            label: "Antigravity IDE".to_owned(),
-            store_paths: vec!["~/.gemini/antigravity-ide".to_owned()],
-            vendor_safelist_names: vec!["antigravity".to_owned()],
-            lzx_compress_enabled: true,
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "antigravity-cli".to_owned(),
-            kind: "antigravity".to_owned(),
-            label: "Antigravity CLI".to_owned(),
-            store_paths: vec!["~/.gemini/antigravity-cli".to_owned()],
-            vendor_safelist_names: vec!["antigravity".to_owned()],
-            lzx_compress_enabled: true,
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "codex".to_owned(),
-            kind: "codex".to_owned(),
-            label: "Codex".to_owned(),
-            store_paths: vec!["~/.codex".to_owned()],
-            auth_rel_paths: vec!["auth.json".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "codex-vscode".to_owned(),
-            kind: "codex".to_owned(),
-            label: "Codex VS Code".to_owned(),
-            store_paths: vec!["~/.codex-vscode".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "opencode".to_owned(),
-            kind: "sqlite".to_owned(),
-            label: "OpenCode".to_owned(),
-            store_paths: vec!["~/.local/share/opencode".to_owned()],
-            db_rel: "opencode.db".to_owned(),
-            db_warn_mb: 256.0,
-            auth_rel_paths: vec!["auth.json".to_owned()],
-            lzx_compress_enabled: true,
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "zcode".to_owned(),
-            kind: "sqlite".to_owned(),
-            label: "ZCode".to_owned(),
-            store_paths: vec!["~/.zcode".to_owned()],
-            db_rel: "cli/db/db.sqlite|v2/db/db.sqlite".to_owned(),
-            extra_cache_dirs: vec![r"%APPDATA%\ZCode".to_owned()],
-            rollout_rel: "cli/rollout".to_owned(),
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "workbuddy".to_owned(),
-            kind: "workbuddy".to_owned(),
-            label: "WorkBuddy".to_owned(),
-            store_paths: vec!["~/.workbuddy".to_owned()],
-            log_dirs: vec!["~/.workbuddy/logs".to_owned()],
-            log_prune_days: 14,
-            lzx_compress_enabled: true,
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "dsh".to_owned(),
-            kind: "workbuddy".to_owned(),
-            label: "DSH".to_owned(),
-            store_paths: vec!["~/.dsh".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "pi".to_owned(),
-            kind: "light".to_owned(),
-            label: "Pi".to_owned(),
-            store_paths: vec!["~/.pi".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "copilot-cli".to_owned(),
-            kind: "light".to_owned(),
-            label: "GitHub Copilot CLI".to_owned(),
-            store_paths: vec!["~/.copilot".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "claude".to_owned(),
-            kind: "light".to_owned(),
-            label: "Claude Code".to_owned(),
-            store_paths: vec!["~/.claude".to_owned()],
-            auth_rel_paths: vec!["settings.json".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "cc-switch".to_owned(),
-            kind: "light".to_owned(),
-            label: "CC Switch".to_owned(),
-            store_paths: vec!["~/.cc-switch".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "magpie".to_owned(),
-            kind: "light".to_owned(),
-            label: "Magpie".to_owned(),
-            store_paths: vec!["~/.config/magpie".to_owned()],
-            extra_cache_dirs: vec!["~/.cache/magpie".to_owned()],
-            archive_dirs: vec!["~/.config/magpie/request-archive".to_owned()],
-            archive_compact_days: 3,
-            archive_prune_days: 30,
-            auth_rel_paths: vec!["logins.json".to_owned()],
-            vendor_safelist_names: vec!["magpie".to_owned()],
-            lzx_compress_enabled: true,
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "cursor".to_owned(),
-            kind: "light".to_owned(),
-            label: "Cursor".to_owned(),
-            store_paths: vec!["~/.cursor".to_owned()],
-            extra_cache_dirs: vec![r"%APPDATA%\Cursor".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-        AgentAdapterSpec {
-            id: "windsurf".to_owned(),
-            kind: "light".to_owned(),
-            label: "Windsurf".to_owned(),
-            store_paths: vec!["~/.windsurf".to_owned()],
-            extra_cache_dirs: vec![r"%APPDATA%\Windsurf".to_owned()],
-            enabled: true,
-            ..Default::default()
-        },
-    ]
+        })
+        .collect()
 }
 
 fn expand_home_rel_probe(raw: &str, home: &Path) -> PathBuf {

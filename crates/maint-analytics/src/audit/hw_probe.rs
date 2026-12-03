@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_win32::memory_pdh::{
-    compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick, snapshot_processes,
-    CpuHwInfo, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot, WinProcessInfo,
+    compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
+    query_system_memory_lists, snapshot_processes_soa, CpuHwInfo, MemCacheDelta, OsMemoryQuick,
+    PdhSampler, PerfSnapshot, ProcessTableSoA, SystemMemoryListStats, WinProcessInfo,
 };
 use maint_win32::nvml::{query_nvidia_nvml, NvidiaTelemetry};
 use maint_win32::query_video_adapters_fast;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 /// Raw + sampled hardware and PDH counter snapshot collected concurrently.
 pub(super) struct HardwareSample {
+    pub procs_soa: ProcessTableSoA,
     pub procs: Vec<WinProcessInfo>,
     pub cpu_hw: CpuHwInfo,
     pub adapters_v: Vec<VideoAdapterStatus>,
@@ -28,6 +30,7 @@ pub(super) struct HardwareSample {
     pub nv: Option<NvidiaTelemetry>,
     pub metrics: CpuDiskMetrics,
     pub os_mem: OsMemoryQuick,
+    pub mem_lists: Option<SystemMemoryListStats>,
     pub boot_utc: DateTime<Utc>,
     pub up_hr: f64,
     pub pf_used_mb: u64,
@@ -76,11 +79,12 @@ pub(super) struct ProcessTelemetrySummary {
 struct RawProbeBundle {
     t0: Option<PerfSnapshot>,
     t1: Option<PerfSnapshot>,
-    procs: Vec<WinProcessInfo>,
+    procs_soa: ProcessTableSoA,
     cpu_hw: CpuHwInfo,
     adapters_v: Vec<VideoAdapterStatus>,
     phys_disks: Vec<PhysicalDiskHealth>,
     nv: Option<NvidiaTelemetry>,
+    mem_lists: Option<SystemMemoryListStats>,
 }
 
 pub(super) fn collect_hardware_telemetry(
@@ -90,18 +94,19 @@ pub(super) fn collect_hardware_telemetry(
 ) -> maint_core::error::Result<HardwareSample> {
     let probe = if is_focused_domain {
         let p = if scope == AuditScope::Network {
-            snapshot_processes(false)
+            snapshot_processes_soa()
         } else {
-            Vec::new()
+            ProcessTableSoA::default()
         };
         RawProbeBundle {
             t0: None,
             t1: None,
-            procs: p,
+            procs_soa: p,
             cpu_hw: CpuHwInfo::default(),
             adapters_v: Vec::new(),
             phys_disks: Vec::new(),
             nv: None,
+            mem_lists: None,
         }
     } else {
         sample_full_or_quick_parallel(scope == AuditScope::Full)
@@ -139,14 +144,17 @@ pub(super) fn collect_hardware_telemetry(
     };
     let metrics = compute_cpu_disk_metrics(probe.t0.as_ref(), probe.t1.as_ref(), &probe.cpu_hw);
 
+    let procs = probe.procs_soa.to_win_process_infos();
     Ok(HardwareSample {
-        procs: probe.procs,
+        procs_soa: probe.procs_soa,
+        procs,
         cpu_hw: probe.cpu_hw,
         adapters_v: probe.adapters_v,
         phys_disks: probe.phys_disks,
         nv: probe.nv,
         metrics,
         os_mem,
+        mem_lists: probe.mem_lists,
         boot_utc,
         up_hr,
         pf_used_mb,
@@ -163,19 +171,21 @@ fn sample_full_or_quick_parallel(is_full: bool) -> RawProbeBundle {
     let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
     let window_start = Instant::now();
 
-    // Overlap process enumeration + WMI/NVML probes with the PDH delta sleep window.
-    let (procs, cpu_hw, adapters_v, phys_disks, nv) = std::thread::scope(|scope| {
-        let h_procs = scope.spawn(move || snapshot_processes(is_full));
+    // Overlap SoA process enumeration + Standby list + WMI/NVML probes with the PDH delta sleep window.
+    let (procs_soa, cpu_hw, adapters_v, phys_disks, nv, mem_lists) = std::thread::scope(|scope| {
+        let h_procs = scope.spawn(snapshot_processes_soa);
         let h_cpu = scope.spawn(query_cpu_hardware_info);
         let h_vid = scope.spawn(query_video_adapters_fast);
         let h_disk = scope.spawn(query_physical_disks_health);
         let h_nv = scope.spawn(query_nvidia_nvml);
+        let h_lists = scope.spawn(query_system_memory_lists);
         (
             h_procs.join().unwrap_or_default(),
             h_cpu.join().unwrap_or_default(),
             h_vid.join().unwrap_or_default(),
             h_disk.join().unwrap_or_default(),
             h_nv.join().unwrap_or(None),
+            h_lists.join().unwrap_or(None),
         )
     });
 
@@ -190,11 +200,12 @@ fn sample_full_or_quick_parallel(is_full: bool) -> RawProbeBundle {
     RawProbeBundle {
         t0,
         t1,
-        procs,
+        procs_soa,
         cpu_hw,
         adapters_v,
         phys_disks,
         nv,
+        mem_lists,
     }
 }
 
@@ -308,9 +319,9 @@ fn compute_cpu_disk_metrics(
     }
 }
 
-/// Attribute live processes to boot phases, ghost commits, handle leaks, and runtime families.
+/// Attribute live processes to boot phases, ghost commits, handle leaks, and runtime families directly over SoA columns.
 pub(super) fn summarize_process_telemetry(
-    procs: &[WinProcessInfo],
+    soa: &ProcessTableSoA,
     boot_utc: DateTime<Utc>,
     policy: &Policy,
 ) -> ProcessTelemetrySummary {
@@ -326,42 +337,44 @@ pub(super) fn summarize_process_telemetry(
     let mut ghost_commits: Vec<Value> = Vec::new();
     let mut handle_leaks: Vec<Value> = Vec::new();
     let mut fam_priv: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
-    let proc_parent_map: HashMap<u32, (u32, &str)> = procs
-        .iter()
-        .map(|p| (p.pid, (p.ppid, p.name.trim_end_matches(".exe"))))
-        .collect();
-    let summarize_proc_attr =
-        |p: &WinProcessInfo| -> (Option<String>, Option<String>, Option<String>) {
-            let cur_stem = p.name.trim_end_matches(".exe");
-            let parent_name = proc_parent_map.get(&p.ppid).map(|(_, nm)| (*nm).to_owned());
-            let mut anc_pid = p.ppid;
-            let mut root_host: Option<String> = None;
-            for _ in 0..5 {
-                let Some(&(next_ppid, nm)) = proc_parent_map.get(&anc_pid) else {
-                    break;
-                };
-                if !nm.eq_ignore_ascii_case(cur_stem) {
-                    root_host = Some(format!("{nm}#{anc_pid}"));
-                    break;
-                }
-                if next_ppid == 0 || next_ppid == anc_pid {
-                    break;
-                }
-                anc_pid = next_ppid;
+    let pid_index = soa.build_pid_index();
+    let summarize_proc_attr = |idx: usize| -> (Option<String>, Option<String>, Option<String>) {
+        let pid = soa.pids[idx];
+        let ppid = soa.ppids[idx];
+        let cur_stem = soa.names[idx].as_str().trim_end_matches(".exe");
+        let parent_name = pid_index
+            .get(&ppid)
+            .map(|&pi| soa.names[pi].as_str().trim_end_matches(".exe").to_owned());
+        let mut anc_pid = ppid;
+        let mut root_host: Option<String> = None;
+        for _ in 0..5 {
+            let Some(&pi) = pid_index.get(&anc_pid) else {
+                break;
+            };
+            let nm = soa.names[pi].as_str().trim_end_matches(".exe");
+            if !nm.eq_ignore_ascii_case(cur_stem) {
+                root_host = Some(format!("{nm}#{anc_pid}"));
+                break;
             }
-            let cmd_sum = maint_win32::memory_pdh::query_process_command_line(p.pid).map(|raw| {
-                let red = maint_core::redaction::redact_text(&raw);
-                if red.chars().count() > 220 {
-                    let mut s: String = red.chars().take(217).collect();
-                    s.push_str("...");
-                    s
-                } else {
-                    red
-                }
-            });
-            (parent_name, root_host, cmd_sum)
-        };
-    let mut heavy_worker_cands: Vec<&WinProcessInfo> = Vec::new();
+            let next_ppid = soa.ppids[pi];
+            if next_ppid == 0 || next_ppid == anc_pid {
+                break;
+            }
+            anc_pid = next_ppid;
+        }
+        let cmd_sum = maint_win32::memory_pdh::query_process_command_line(pid).map(|raw| {
+            let red = maint_core::redaction::redact_text(&raw);
+            if red.chars().count() > 220 {
+                let mut s: String = red.chars().take(217).collect();
+                s.push_str("...");
+                s
+            } else {
+                red
+            }
+        });
+        (parent_name, root_host, cmd_sum)
+    };
+    let mut heavy_worker_cands: Vec<(usize, f64)> = Vec::new();
     let mut vmmem_priv_mb = 0.0_f64;
     let mut vmmem_running = false;
     let mut mcp_cnt = 0usize;
@@ -379,88 +392,97 @@ pub(super) fn summarize_process_telemetry(
         })
         .collect();
 
-    for p in procs {
-        proc_priv_sum += p.private_mb;
-        proc_ws_sum += p.working_set_mb;
-        if p.name_lower.starts_with("memory compression") {
-            comp_mb = round_n(p.working_set_mb, 1);
+    for i in 0..soa.len() {
+        let pid = soa.pids[i];
+        let ppid = soa.ppids[i];
+        let name = soa.names[i].as_str();
+        let name_lower = soa.names_lower[i].as_str();
+        let private_mb = f64::from(soa.private_kb[i]) / 1024.0;
+        let working_set_mb = f64::from(soa.working_set_kb[i]) / 1024.0;
+        let peak_ws_mb = f64::from(soa.peak_ws_kb[i]) / 1024.0;
+        let handle_count = soa.handle_counts[i];
+        let create_ft = soa.create_filetime_100ns[i];
+
+        proc_priv_sum += private_mb;
+        proc_ws_sum += working_set_mb;
+        if name_lower.starts_with("memory compression") {
+            comp_mb = round_n(working_set_mb, 1);
         }
-        let f_name = crate::shared::classify_process_family_with(&p.name, &policy.process_families)
-            .to_owned();
+        let f_name =
+            crate::shared::classify_process_family_with(name, &policy.process_families).to_owned();
         let ent = fam_priv.entry(f_name).or_insert((0, 0.0, 0.0, 0.0, 0));
         ent.0 += 1;
-        ent.1 += p.private_mb;
-        ent.2 += p.working_set_mb;
-        ent.3 += p.peak_ws_mb;
-        ent.4 = ent.4.saturating_add(p.handle_count);
+        ent.1 += private_mb;
+        ent.2 += working_set_mb;
+        ent.3 += peak_ws_mb;
+        ent.4 = ent.4.saturating_add(handle_count);
 
-        if p.create_filetime_100ns > 0 {
-            let dt = crate::charts::filetime_to_utc(p.create_filetime_100ns);
+        if create_ft > 0 {
+            let dt = crate::charts::filetime_to_utc(create_ft);
             let off_min = (dt - boot_utc).num_seconds() as f64 / 60.0;
             if (-1.0..=boot_win).contains(&off_min) {
                 boot_cnt += 1;
-                boot_ws += p.working_set_mb;
+                boot_ws += working_set_mb;
                 if off_min <= core_win {
-                    core_priv += p.private_mb;
+                    core_priv += private_mb;
                 } else {
-                    early_priv += p.private_mb;
+                    early_priv += private_mb;
                 }
             }
         }
-        let ratio = if p.peak_ws_mb > 1.0 {
-            p.private_mb / p.peak_ws_mb
+        let ratio = if peak_ws_mb > 1.0 {
+            private_mb / peak_ws_mb
         } else {
             1.0
         };
-        let base_lower = p.name_lower.trim_end_matches(".exe");
+        let base_lower = name_lower.trim_end_matches(".exe");
         let is_static = static_names.contains(base_lower)
-            || static_names.contains(&p.name_lower)
+            || static_names.contains(name_lower)
             || base_lower.contains("pf-serve")
             || base_lower.contains("dwm");
         if !is_static
-            && p.private_mb >= policy.thresholds.m6_ghost_commit_min_mb.max(300.0)
+            && private_mb >= policy.thresholds.m6_ghost_commit_min_mb.max(300.0)
             && ratio >= policy.thresholds.m6_ghost_commit_ratio.max(3.2)
         {
-            let (parent_name, root_host, cmd_sum) = summarize_proc_attr(p);
+            let (parent_name, root_host, cmd_sum) = summarize_proc_attr(i);
             ghost_commits.push(json!({
-                "pid": p.pid,
-                "ppid": p.ppid,
+                "pid": pid,
+                "ppid": ppid,
                 "parentName": parent_name,
                 "rootHost": root_host,
-                "name": p.name,
-                "privMb": round_n(p.private_mb, 1),
+                "name": name,
+                "privMb": round_n(private_mb, 1),
                 "ratio": round_n(ratio, 2),
                 "cmdSummary": cmd_sum,
             }));
         }
-        if p.private_mb >= 200.0
-            && (p.name_lower.contains("msedgewebview2")
-                || p.name_lower.contains("webviewhost")
+        if private_mb >= 200.0
+            && (name_lower.contains("msedgewebview2")
+                || name_lower.contains("webviewhost")
                 || matches!(
                     base_lower,
                     "node" | "cargo" | "rustc" | "conhost" | "python"
                 ))
         {
-            heavy_worker_cands.push(p);
+            heavy_worker_cands.push((i, private_mb));
         }
-        let is_sys =
-            p.name_lower == "system" || p.name_lower == "svchost" || p.name_lower == "explorer";
+        let is_sys = name_lower == "system" || name_lower == "svchost" || name_lower == "explorer";
         let h_lim = if is_sys {
             policy.thresholds.m6_handle_warn_sys.max(15000)
         } else {
             policy.thresholds.m6_handle_warn_user.max(8000)
         };
-        if p.handle_count >= h_lim {
-            handle_leaks.push(json!({ "pid": p.pid, "name": p.name, "handles": p.handle_count }));
+        if handle_count >= h_lim {
+            handle_leaks.push(json!({ "pid": pid, "name": name, "handles": handle_count }));
         }
-        if p.name_lower.contains("vmmem") {
+        if name_lower.contains("vmmem") {
             vmmem_running = true;
-            vmmem_priv_mb += p.private_mb;
+            vmmem_priv_mb += private_mb;
         }
-        if p.name_lower == "python" || p.name_lower == "python.exe" {
+        if name_lower == "python" || name_lower == "python.exe" {
             mcp_cnt += 1;
         }
-        if p.name_lower.contains("ollama") || p.name_lower.contains("llama-server") {
+        if name_lower.contains("ollama") || name_lower.contains("llama-server") {
             llm_cnt += 1;
         }
     }
@@ -501,18 +523,19 @@ pub(super) fn summarize_process_telemetry(
         .collect();
     heavy_worker_families.truncate(8);
     rt_families.truncate(8);
-    maint_core::sort_by_f64_key(&mut heavy_worker_cands, true, |p| p.private_mb);
+    maint_core::sort_by_f64_key(&mut heavy_worker_cands, true, |c| c.1);
     let heavy_worker_details: Vec<Value> = heavy_worker_cands
         .into_iter()
         .take(12)
-        .map(|p| {
-            let (parent_name, root_host, cmd_sum) = summarize_proc_attr(p);
+        .map(|(idx, priv_mb)| {
+            let (parent_name, root_host, cmd_sum) = summarize_proc_attr(idx);
+            let ws_mb = f64::from(soa.working_set_kb[idx]) / 1024.0;
             json!({
-                "pid": p.pid,
-                "name": p.name,
-                "privMb": round_n(p.private_mb, 1),
-                "wsMb": round_n(p.working_set_mb, 1),
-                "ppid": p.ppid,
+                "pid": soa.pids[idx],
+                "name": soa.names[idx].as_str(),
+                "privMb": round_n(priv_mb, 1),
+                "wsMb": round_n(ws_mb, 1),
+                "ppid": soa.ppids[idx],
                 "parentName": parent_name,
                 "rootHost": root_host,
                 "cmdSummary": cmd_sum,
@@ -604,6 +627,20 @@ pub(super) fn build_m6_value(
         if let Value::Object(obj) = part {
             m6_map.extend(obj);
         }
+    }
+    if let Some(ref ml) = hw.mem_lists {
+        m6_map.insert(
+            "standbyPriorityMb".to_owned(),
+            json!(ml.standby_priority_mb),
+        );
+        m6_map.insert(
+            "lowPriorityStandbyGb".to_owned(),
+            json!(ml.low_priority_standby_gb),
+        );
+        m6_map.insert(
+            "highPriorityStandbyGb".to_owned(),
+            json!(ml.high_priority_standby_gb),
+        );
     }
     Value::Object(m6_map)
 }

@@ -4,10 +4,35 @@ pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 pub const NT_EXTENDED_PREFIX: &str = r"\\?\";
 pub const NT_DEVICE_PREFIX: &str = r"\??\";
 
-pub const FILE_ATTR_SPARSE_U32: u32 = 0x0200;
+/// NT Native status codes consolidated from `phnt` / WDK headers.
+pub const NT_STATUS_SUCCESS: i32 = 0;
+pub const NT_STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
+pub const NT_STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
+pub const NT_STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+pub const NT_STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+pub const NT_STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061_u32 as i32;
+
+/// Win32 file attributes including NTFS/ReFS compression, sparse, and cloud-file hydration guards.
+pub const FILE_ATTR_SPARSE_U32: u32 = 0x0000_0200;
+pub const FILE_ATTR_REPARSE_POINT_U32: u32 = 0x0000_0400;
+pub const FILE_ATTR_COMPRESSED_U32: u32 = 0x0000_0800;
+pub const FILE_ATTR_OFFLINE_U32: u32 = 0x0000_1000;
+pub const FILE_ATTR_RECALL_ON_OPEN_U32: u32 = 0x0004_0000;
+pub const FILE_ATTR_RECALL_ON_DATA_ACCESS_U32: u32 = 0x0040_0000;
+/// Mask identifying OneDrive/iCloud/ProjFS cloud placeholders that must not be hydrated on stats/dedup.
+pub const FILE_ATTR_CLOUD_PLACEHOLDER_MASK: u32 =
+    FILE_ATTR_OFFLINE_U32 | FILE_ATTR_RECALL_ON_OPEN_U32 | FILE_ATTR_RECALL_ON_DATA_ACCESS_U32;
+
+/// `NtQuerySystemInformation` / `NtSetSystemInformation` class & command constants (`System Informer / phnt`).
+pub const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: i32 = 80;
+pub const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: i32 = 5;
+/// Architecture-fixed user-mode read-only mapping address of `KUSER_SHARED_DATA` on x86/x64 Windows.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const KUSER_SHARED_DATA_VA: usize = 0x7FFE_0000;
+
 /// Minimum file size (bytes) above which uncompressed files are probed for WOF external backing.
 pub const WOF_PROBE_MIN_BYTES: u64 = 8192;
-/// 64 KiB aligned buffer size (`8192 * 8` bytes) for `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`.
+/// 64 KiB aligned buffer size (`8192 * 8` bytes) for `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`.
 pub const KERNEL_DIR_INFO_SLAB_U64: usize = 8192;
 /// Maximum tracked NTFS/ReFS `FileId` entries per single recursive traversal before disabling dedup tracking.
 pub const MAX_HARDLINK_TRACK_IDS: usize = 250_000;

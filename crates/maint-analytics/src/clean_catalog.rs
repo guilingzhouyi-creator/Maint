@@ -1,10 +1,11 @@
-use crate::discovery::probe_tool_cache_paths;
 use crate::scan_zones::ScanZone;
 use maint_core::config::Policy;
 use maint_core::rules::{
     merge_rule_specs, merge_zone_specs, resolve_origin_path, HostPathEnv, PathOriginSpec,
-    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_CACHES_BLINDSPOT, ZONE_OS_TEMP,
+    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
+    ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
+use maint_win32::{resolve_known_folder_path, WinKnownFolder};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -399,43 +400,46 @@ fn origin_to_spec(origin: CatalogPathOrigin) -> PathOriginSpec {
     }
 }
 
-/// Build [`HostPathEnv`] once per scan/clean pass using live env dirs and toolchain cache overrides.
+/// Build [`HostPathEnv`] once per scan/clean pass using live env dirs, `SHGetKnownFolderPath` fallbacks, and SSOT toolchain cache overrides.
 #[must_use]
 pub fn build_host_path_env(policy: &Policy) -> HostPathEnv {
-    let mut env_vars = BTreeMap::new();
-    for k in [
-        "npm_config_cache",
-        "UV_CACHE_DIR",
-        "GOCACHE",
-        "GOMODCACHE",
-        "PLAYWRIGHT_BROWSERS_PATH",
-        "CARGO_TARGET_DIR",
-        "PIP_CACHE_DIR",
-    ] {
-        if let Ok(v) = std::env::var(k) {
-            if !v.trim().is_empty() {
-                env_vars.insert(k.to_owned(), v);
-            }
-        }
-    }
+    let resolve_env_or_known = |env_key: &str, kf: WinKnownFolder| -> PathBuf {
+        std::env::var(env_key)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| resolve_known_folder_path(kf))
+            .unwrap_or_default()
+    };
     let sys_drv = policy.resolved_system_drive();
     let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!(r"{sys_drv}\Windows")));
+        .or_else(|| resolve_known_folder_path(WinKnownFolder::Windows))
+        .unwrap_or_else(|| PathBuf::from(format!(r"{sys_drv}\Windows")));
     let prog_data = std::env::var("ProgramData")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!(r"{sys_drv}\ProgramData")));
-    HostPathEnv {
-        home: PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()),
-        local_app: PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()),
-        app_data: PathBuf::from(std::env::var("APPDATA").unwrap_or_default()),
+        .or_else(|| resolve_known_folder_path(WinKnownFolder::ProgramData))
+        .unwrap_or_else(|| PathBuf::from(format!(r"{sys_drv}\ProgramData")));
+    let mut env = HostPathEnv {
+        home: resolve_env_or_known("USERPROFILE", WinKnownFolder::Profile),
+        local_app: resolve_env_or_known("LOCALAPPDATA", WinKnownFolder::LocalAppData),
+        app_data: resolve_env_or_known("APPDATA", WinKnownFolder::RoamingAppData),
         program_data: prog_data,
         sys_root,
         sys_drive: sys_drv,
         dev_root: policy.resolved_dev_drive(),
-        env_vars,
-        tool_cache_paths: probe_tool_cache_paths(),
-    }
+        env_vars: BTreeMap::new(),
+        tool_cache_paths: BTreeMap::new(),
+    };
+    env.populate_tool_cache_from_env();
+    env
 }
 
 /// Unified built-in declarative rule specs covering `CLEAN_CATALOG` plus internalized C: manual rules.
@@ -874,6 +878,169 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
             note: ">7 天更新 P2P 缓存，需提权清理".to_owned(),
             ..Default::default()
         },
+        RegisteredRuleSpec {
+            id: "A10".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "VS Code C++ IntelliSense PCH (vscode-cpptools\\ipch)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\vscode-cpptools\ipch".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 0,
+            lock_procs: vec!["cpptools.exe".to_owned(), "cpptools-srv.exe".to_owned()],
+            note: "VS Code C/C++ IntelliSense 预编译头缓存目录".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "B4".to_owned(),
+            zone_id: ZONE_AI_AGENTS.to_owned(),
+            name: "Codex 临时工作区 (~\\.codex\\.tmp)".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".codex\.tmp".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 0,
+            note: "Codex CLI 临时暂存目录（保留会话与配置）".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "B4".to_owned(),
+            zone_id: ZONE_AI_AGENTS.to_owned(),
+            name: "Codex 可清理缓存 (~\\.codex\\cache)".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".codex\cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 0,
+            note: "Codex CLI 本地可重建缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "Bun 离线包缓存 (.bun\\install\\cache)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "bun_install_cache".to_owned(),
+                sub: String::new(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r".bun\install\cache".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["bun.exe".to_owned()],
+            note: "Winapp2 规则: >30 天 Bun 全局包安装缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "NuGet HTTP/v3 缓存 (NuGet\\v3-cache)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "nuget_http_cache".to_owned(),
+                sub: String::new(),
+                fallback: Some(Box::new(PathOriginSpec::LocalAppData {
+                    rel: r"NuGet\v3-cache".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            lock_procs: vec!["dotnet.exe".to_owned(), "msbuild.exe".to_owned()],
+            note: "Winapp2 规则: >30 天 NuGet v3 HTTP 下载缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "WinGet 安装包临时缓存 (Temp\\WinGet)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Temp\WinGet".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["winget.exe".to_owned()],
+            note: "Winapp2 规则: >7 天 WinGet 遗留安装包暂存目录".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A10".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "JetBrains IDE 缓存与日志 (LocalAppData\\JetBrains)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: "JetBrains".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 128 * 1024 * 1024,
+            lock_procs: vec![
+                "idea64.exe".to_owned(),
+                "clion64.exe".to_owned(),
+                "rustrover64.exe".to_owned(),
+                "pycharm64.exe".to_owned(),
+                "webstorm64.exe".to_owned(),
+            ],
+            note: "Winapp2 规则: >30 天 JetBrains 系列 IDE 索引与日志缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A10".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Unreal Engine DerivedDataCache".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"UnrealEngine\Common\DerivedDataCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 256 * 1024 * 1024,
+            lock_procs: vec![
+                "unrealeditor.exe".to_owned(),
+                "unrealbuildtool.exe".to_owned(),
+            ],
+            note: "Winapp2 规则: >30 天 Unreal Engine 着色器/DDC 派生缓存".to_owned(),
+            ..Default::default()
+        },
     ]);
     rules
 }
@@ -971,5 +1138,7 @@ mod tests {
         );
         assert!(builtin.iter().any(|r| r.name.contains("D3DSCache")));
         assert!(builtin.iter().any(|r| r.name.contains("CrashDumps")));
+        assert!(builtin.iter().any(|r| r.name.contains("Bun")));
+        assert!(builtin.iter().any(|r| r.name.contains("NuGet")));
     }
 }

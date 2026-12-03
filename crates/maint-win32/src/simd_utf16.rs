@@ -50,8 +50,32 @@ pub fn active_simd_isa() -> &'static str {
 }
 
 #[inline]
+fn utf16_is_ascii_swar(units: &[u16]) -> bool {
+    let mut i = 0usize;
+    let len = units.len();
+    // 64-bit SWAR: check 4 UTF-16LE code units simultaneously for any bit >= 0x0080.
+    while i + 4 <= len {
+        let packed = u64::from(units[i])
+            | (u64::from(units[i + 1]) << 16)
+            | (u64::from(units[i + 2]) << 32)
+            | (u64::from(units[i + 3]) << 48);
+        if (packed & 0xFF80_FF80_FF80_FF80) != 0 {
+            return false;
+        }
+        i += 4;
+    }
+    while i < len {
+        if units[i] >= 0x0080 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
 fn utf16_is_ascii_scalar(units: &[u16]) -> bool {
-    units.iter().all(|&c| c < 0x0080)
+    utf16_is_ascii_swar(units)
 }
 
 #[inline]
@@ -275,7 +299,7 @@ mod x86 {
 pub fn utf16_is_ascii(units: &[u16]) -> bool {
     let mode = current_simd_mode();
     if mode == SimdDispatchMode::Scalar || units.len() < 8 {
-        return utf16_is_ascii_scalar(units);
+        return utf16_is_ascii_swar(units);
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -291,7 +315,28 @@ pub fn utf16_is_ascii(units: &[u16]) -> bool {
             return unsafe { x86::utf16_is_ascii_sse2(units) };
         }
     }
-    utf16_is_ascii_scalar(units)
+    utf16_is_ascii_swar(units)
+}
+
+/// Decode pure-ASCII `units` directly into fixed stack buffers `(raw_out, lower_out)` without heap allocation.
+/// Returns `Some(len)` when `units.len() <= raw_out.len().min(lower_out.len())` and all code units `< 0x0080`.
+#[inline]
+#[must_use]
+pub fn utf16_ascii_lower_to_stack(
+    units: &[u16],
+    raw_out: &mut [u8],
+    lower_out: &mut [u8],
+) -> Option<usize> {
+    let n = units.len();
+    if n > raw_out.len() || n > lower_out.len() || !utf16_is_ascii_swar(units) {
+        return None;
+    }
+    for i in 0..n {
+        let b = units[i] as u8;
+        raw_out[i] = b;
+        lower_out[i] = b.to_ascii_lowercase();
+    }
+    Some(n)
 }
 
 /// Convert `units` into UTF-8 (preserving case cleanly when `lowercase == false`) or push lowercased ASCII/UTF-8 into `dst`.
@@ -475,5 +520,21 @@ mod tests {
         assert!(!utf16_ends_with_ascii_lower(&exe_upper, b".dll"));
         let non_ascii_exe: Vec<u16> = "测试应用.ExE".encode_utf16().collect();
         assert!(utf16_ends_with_ascii_lower(&non_ascii_exe, b".exe"));
+
+        let short_ok: Vec<u16> = "Cargo".encode_utf16().collect();
+        let mut r = [0u8; 16];
+        let mut l = [0u8; 16];
+        assert_eq!(
+            utf16_ascii_lower_to_stack(&short_ok, &mut r, &mut l),
+            Some(5)
+        );
+        assert_eq!(&r[..5], b"Cargo");
+        assert_eq!(&l[..5], b"cargo");
+
+        let short_non_ascii = [b'a' as u16, 0x4E2D, b'b' as u16];
+        assert_eq!(
+            utf16_ascii_lower_to_stack(&short_non_ascii, &mut r, &mut l),
+            None
+        );
     }
 }

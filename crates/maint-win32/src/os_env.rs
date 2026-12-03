@@ -1,5 +1,6 @@
 use crate::constants::{
-    CREATE_NO_WINDOW_FLAG as WIN_CREATE_NO_WINDOW_FLAG, REG_NLS_CODEPAGE_SUBKEY,
+    CREATE_NO_WINDOW_FLAG as WIN_CREATE_NO_WINDOW_FLAG, FILE_ATTR_REPARSE_POINT_U32,
+    REG_NLS_CODEPAGE_SUBKEY,
 };
 use crate::sync::Win32LockPort;
 use maint_core::error::Result;
@@ -8,12 +9,62 @@ use maint_core::pal::PrivilegePort;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub const CREATE_NO_WINDOW_FLAG: u32 = WIN_CREATE_NO_WINDOW_FLAG;
+
+/// Canonical Windows Known Folder identifiers usable without relying on process env vars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinKnownFolder {
+    Profile,
+    LocalAppData,
+    RoamingAppData,
+    ProgramData,
+    Windows,
+}
+
+/// Resolve a Windows Known Folder natively via `SHGetKnownFolderPath` + `CoTaskMemFree` fallback-safe cleanup.
+#[must_use]
+pub fn resolve_known_folder_path(folder: WinKnownFolder) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
+        FOLDERID_Windows, SHGetKnownFolderPath,
+    };
+    const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000;
+    let rfid = match folder {
+        WinKnownFolder::Profile => &FOLDERID_Profile,
+        WinKnownFolder::LocalAppData => &FOLDERID_LocalAppData,
+        WinKnownFolder::RoamingAppData => &FOLDERID_RoamingAppData,
+        WinKnownFolder::ProgramData => &FOLDERID_ProgramData,
+        WinKnownFolder::Windows => &FOLDERID_Windows,
+    };
+    let mut ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `rfid` points to static GUID, `ptr` receives CoTaskMem-allocated UTF-16 string freed below.
+    let hr =
+        unsafe { SHGetKnownFolderPath(rfid, KF_FLAG_DONT_VERIFY, std::ptr::null_mut(), &mut ptr) };
+    if hr != 0 || ptr.is_null() {
+        if !ptr.is_null() {
+            // SAFETY: free allocated buffer even on non-zero HRESULT.
+            unsafe { CoTaskMemFree(ptr.cast()) };
+        }
+        return None;
+    }
+    let mut len = 0usize;
+    // SAFETY: `SHGetKnownFolderPath` returns NUL-terminated UTF-16LE pointer.
+    unsafe {
+        while *ptr.add(len) != 0 && len < 32_768 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let out = PathBuf::from(String::from_utf16_lossy(slice));
+        CoTaskMemFree(ptr.cast());
+        Some(out)
+    }
+}
 
 /// Encode any OS string as NUL-terminated UTF-16LE for Win32 `*W` APIs.
 #[must_use]
@@ -47,8 +98,7 @@ pub fn run_hidden_capture(
 #[must_use]
 pub fn metadata_is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || meta.file_type().is_symlink()
+    (meta.file_attributes() & FILE_ATTR_REPARSE_POINT_U32) != 0 || meta.file_type().is_symlink()
 }
 
 /// Update directory last-modified timestamp on Windows using backup semantics.
@@ -399,5 +449,13 @@ mod tests {
             !decoded.contains('\u{FFFD}'),
             "got replacement in {decoded}"
         );
+    }
+
+    #[test]
+    fn known_folder_resolver_returns_valid_windows_and_profile_dirs() {
+        let win = resolve_known_folder_path(WinKnownFolder::Windows);
+        assert!(win.is_some_and(|p| p.is_dir()));
+        let prof = resolve_known_folder_path(WinKnownFolder::Profile);
+        assert!(prof.is_some_and(|p| p.is_dir()));
     }
 }

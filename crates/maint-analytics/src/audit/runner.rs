@@ -178,7 +178,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         });
     let hw = hw_res?;
     let log_an = log_an_res?;
-    let pt = summarize_process_telemetry(&hw.procs, hw.boot_utc, &policy);
+    let pt = summarize_process_telemetry(&hw.procs_soa, hw.boot_utc, &policy);
     let (c_free, c_used, r_free, r_used) =
         compute_drive_space(&volumes, &sys_drv, dev_drv_prefix.as_deref());
     let wsl_snap = (!opts.no_wsl && opts.scope == AuditScope::Full && pt.vmmem_running)
@@ -354,7 +354,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         inc_cnt,
         triage_trigger_mb,
     );
-    let m6_val = build_m6_value(&hw, &pt, hw.procs.len());
+    let m6_val = build_m6_value(&hw, &pt, hw.procs_soa.len());
     let _ = (opts.quiet, opts.agent_summary);
 
     super::report::finalize_and_write_audit_report(super::report::AuditReportInput {

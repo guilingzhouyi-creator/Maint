@@ -151,6 +151,16 @@ impl ProcessTableSoA {
         self.handle_counts.iter().map(|&h| u64::from(h)).sum()
     }
 
+    /// Index rows by PID for O(1) lookup without copying the table into AoS records.
+    #[must_use]
+    pub fn build_pid_index(&self) -> HashMap<u32, usize> {
+        let mut idx = HashMap::with_capacity(self.pids.len());
+        for (i, &pid) in self.pids.iter().enumerate() {
+            idx.insert(pid, i);
+        }
+        idx
+    }
+
     /// Materialize AoS [`WinProcessInfo`] records on demand for legacy consumers.
     #[must_use]
     pub fn to_win_process_infos(&self) -> Vec<WinProcessInfo> {
@@ -178,6 +188,37 @@ impl ProcessTableSoA {
         }
         out
     }
+}
+
+#[inline]
+fn query_exe_path_from_handle(h: HANDLE, path_buf: &mut [u16]) -> Option<String> {
+    let mut plen = path_buf.len() as u32;
+    // SAFETY: `h` valid process handle, `path_buf` mutable slice of `plen` elements.
+    if unsafe { QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut plen) } != 0 {
+        Some(String::from_utf16_lossy(&path_buf[..plen as usize]))
+    } else {
+        None
+    }
+}
+
+/// Lazily query the full executable image path for a single `pid` via `QueryFullProcessImageNameW`.
+#[must_use]
+pub fn query_pid_exe_path(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` works without VM read rights on Win8.1+.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let mut path_buf = [0u16; 1024];
+    let res = query_exe_path_from_handle(h, &mut path_buf);
+    // SAFETY: handle opened above is always closed before return.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    res
 }
 
 /// Lightweight ToolHelp process enumeration returning PID, PPID, and executable name without `NtQuerySystemInformation`.
@@ -267,10 +308,8 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
                 p.io_read_bytes = io.ReadTransferCount;
                 p.io_write_bytes = io.WriteTransferCount;
             }
-            let mut plen = path_buf.len() as u32;
-            // SAFETY: `h` valid, `path_buf` mutable slice of `plen` elements.
-            if unsafe { QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut plen) } != 0 {
-                p.exe_path = String::from_utf16_lossy(&path_buf[..plen as usize]);
+            if let Some(exe) = query_exe_path_from_handle(h, &mut path_buf) {
+                p.exe_path = exe;
             }
             // Fill CPU/memory if NtQuery fell back.
             if p.cpu_total_ms <= 0.0 {
@@ -380,16 +419,13 @@ fn decode_spi_names_compact(
         if bptr >= buf_base && bptr + wchar_cnt * 2 <= buf_base + buf_len {
             // SAFETY: `ImageName.Buffer` points inside live `buf` within checked bounds.
             let slice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
-            if slice.len() <= 64 && slice.iter().all(|&c| c < 0x80) {
-                let mut raw_buf = [0u8; 64];
-                let mut low_buf = [0u8; 64];
-                for (i, &w) in slice.iter().enumerate() {
-                    let b = w as u8;
-                    raw_buf[i] = b;
-                    low_buf[i] = b.to_ascii_lowercase();
-                }
-                let raw_s = std::str::from_utf8(&raw_buf[..slice.len()]).unwrap_or("");
-                let low_s = std::str::from_utf8(&low_buf[..slice.len()]).unwrap_or("");
+            let mut raw_buf = [0u8; 64];
+            let mut low_buf = [0u8; 64];
+            if let Some(n) =
+                crate::simd_utf16::utf16_ascii_lower_to_stack(slice, &mut raw_buf, &mut low_buf)
+            {
+                let raw_s = std::str::from_utf8(&raw_buf[..n]).unwrap_or("");
+                let low_s = std::str::from_utf8(&low_buf[..n]).unwrap_or("");
                 let stem_s = if low_s.ends_with(".exe") {
                     raw_s.get(..raw_s.len() - 4).unwrap_or(raw_s)
                 } else {
@@ -442,11 +478,12 @@ fn for_each_nt_process_record(
                 &mut ret_len,
             )
         };
-        if status == 0 {
+        if status == crate::constants::NT_STATUS_SUCCESS {
             break;
         }
-        // STATUS_INFO_LENGTH_MISMATCH = 0xC0000004 (i32 = -1073741820)
-        if status == -1_073_741_820i32 && (ret_len as usize) > cap_bytes {
+        if status == crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH
+            && (ret_len as usize) > cap_bytes
+        {
             let need_u64 = ((ret_len as usize) + 65_536).div_ceil(std::mem::size_of::<u64>());
             u64_buf.resize(need_u64, 0);
             continue;
@@ -878,5 +915,9 @@ mod tests {
         assert!(soa.total_private_mb() > 0.0);
         let infos = soa.to_win_process_infos();
         assert_eq!(infos.len(), soa.len());
+        let idx = soa.build_pid_index();
+        assert!(idx.contains_key(&std::process::id()));
+        let exe = query_pid_exe_path(std::process::id());
+        assert!(exe.is_some());
     }
 }

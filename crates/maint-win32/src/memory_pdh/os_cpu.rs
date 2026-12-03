@@ -1,5 +1,6 @@
 use maint_core::error::{MaintError, Result};
 pub use maint_core::math::round_n;
+use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID, RECT};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -365,8 +366,10 @@ fn enable_profile_single_process_privilege() -> bool {
 /// Purge only the **Low-Priority** Standby page list (`MemoryPurgeLowPriorityStandbyList = 5`) via `NtSetSystemInformation`.
 /// Requires `SeProfileSingleProcessPrivilege` (typically Administrator/SYSTEM); returns `Ok(false)` on insufficient privilege.
 pub fn purge_low_priority_standby_list() -> Result<bool> {
-    const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
-    const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: i32 = 5;
+    use crate::constants::{
+        MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST, NT_STATUS_ACCESS_DENIED,
+        NT_STATUS_PRIVILEGE_NOT_HELD, NT_STATUS_SUCCESS, SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
+    };
     if !enable_profile_single_process_privilege() {
         return Ok(false);
     }
@@ -389,15 +392,14 @@ pub fn purge_low_priority_standby_list() -> Result<bool> {
     // SAFETY: valid initialized stack `i32` command of length 4 bytes.
     let status = unsafe {
         func(
-            SYSTEM_MEMORY_LIST_INFORMATION,
+            SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
             &raw const cmd,
             std::mem::size_of::<i32>() as u32,
         )
     };
-    if status == 0 {
+    if status == NT_STATUS_SUCCESS {
         Ok(true)
-    } else if status == -1073741727_i32 || status == -1073741790_i32 {
-        // STATUS_PRIVILEGE_NOT_HELD / STATUS_ACCESS_DENIED
+    } else if status == NT_STATUS_PRIVILEGE_NOT_HELD || status == NT_STATUS_ACCESS_DENIED {
         Ok(false)
     } else {
         Err(MaintError::Win32 {
@@ -408,6 +410,158 @@ pub fn purge_low_priority_standby_list() -> Result<bool> {
     }
 }
 
+/// Kernel physical memory page-list breakdown across Standby Priorities `0..=7` (`NtQuerySystemInformation(80)`).
+#[derive(Debug, Clone, Default)]
+pub struct SystemMemoryListStats {
+    pub zero_page_count: u64,
+    pub free_page_count: u64,
+    pub modified_page_count: u64,
+    pub modified_no_write_page_count: u64,
+    pub bad_page_count: u64,
+    pub standby_priority_pages: [u64; 8],
+    pub repurposed_priority_pages: [u64; 8],
+    pub standby_priority_mb: [f64; 8],
+    pub low_priority_standby_gb: f64,
+    pub high_priority_standby_gb: f64,
+    pub standby_total_gb: f64,
+    pub modified_gb: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawSystemMemoryListInfoV1 {
+    zero_page_count: usize,
+    free_page_count: usize,
+    modified_page_count: usize,
+    modified_no_write_page_count: usize,
+    bad_page_count: usize,
+    page_count_by_priority: [usize; 8],
+    repurposed_pages_by_priority: [usize; 8],
+}
+
+/// Query live Standby Priority 0..7, Modified, Zero, and Free page counts via `NtQuerySystemInformation(SystemMemoryListInformation = 80)`.
+/// Returns `None` gracefully when `SeProfileSingleProcessPrivilege` is unavailable (non-elevated token).
+#[must_use]
+pub fn query_system_memory_lists() -> Option<SystemMemoryListStats> {
+    use crate::constants::{
+        NT_STATUS_INFO_LENGTH_MISMATCH, NT_STATUS_SUCCESS, SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
+    };
+    let _ = enable_profile_single_process_privilege();
+    let mut raw_u64 = [0u64; 24]; // 192 bytes >= both 168B (Win10) and 176B (Win11) structs
+    let mut ret_len = 0u32;
+    let try_sizes = [
+        std::mem::size_of::<RawSystemMemoryListInfoV1>() + std::mem::size_of::<usize>(),
+        std::mem::size_of::<RawSystemMemoryListInfoV1>(),
+    ];
+    let mut succeeded = false;
+    for sz in try_sizes {
+        let mut try_len = sz as u32;
+        // SAFETY: `raw_u64` holds >= `try_len` writable bytes for `SYSTEM_MEMORY_LIST_INFORMATION`.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
+                raw_u64.as_mut_ptr().cast(),
+                try_len,
+                &mut ret_len,
+            )
+        };
+        if status == NT_STATUS_SUCCESS {
+            succeeded = true;
+            break;
+        }
+        if status == NT_STATUS_INFO_LENGTH_MISMATCH
+            && (ret_len as usize) >= std::mem::size_of::<RawSystemMemoryListInfoV1>()
+            && (ret_len as usize) <= raw_u64.len() * std::mem::size_of::<u64>()
+        {
+            try_len = ret_len;
+            // SAFETY: `ret_len` fits inside `raw_u64` bounds validated above.
+            let retry_status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
+                    raw_u64.as_mut_ptr().cast(),
+                    try_len,
+                    &mut ret_len,
+                )
+            };
+            if retry_status == NT_STATUS_SUCCESS {
+                succeeded = true;
+                break;
+            }
+        }
+    }
+    if !succeeded {
+        return None;
+    }
+    // SAFETY: first `size_of::<RawSystemMemoryListInfoV1>()` bytes populated by `NtQuerySystemInformation`.
+    let raw =
+        unsafe { std::ptr::read_unaligned(raw_u64.as_ptr().cast::<RawSystemMemoryListInfoV1>()) };
+    const PAGE_BYTES: f64 = 4096.0;
+    const TO_MB: f64 = PAGE_BYTES / 1_048_576.0;
+    const TO_GB: f64 = PAGE_BYTES / 1_073_741_824.0;
+    let mut standby_pages = [0u64; 8];
+    let mut repurposed_pages = [0u64; 8];
+    let mut standby_mb = [0.0f64; 8];
+    let mut low_pages = 0u64;
+    let mut high_pages = 0u64;
+    for i in 0..8 {
+        let sp = raw.page_count_by_priority[i] as u64;
+        standby_pages[i] = sp;
+        repurposed_pages[i] = raw.repurposed_pages_by_priority[i] as u64;
+        standby_mb[i] = round_n(sp as f64 * TO_MB, 1);
+        if i <= 4 {
+            low_pages = low_pages.saturating_add(sp);
+        } else {
+            high_pages = high_pages.saturating_add(sp);
+        }
+    }
+    let total_standby_pages = low_pages.saturating_add(high_pages);
+    Some(SystemMemoryListStats {
+        zero_page_count: raw.zero_page_count as u64,
+        free_page_count: raw.free_page_count as u64,
+        modified_page_count: raw.modified_page_count as u64,
+        modified_no_write_page_count: raw.modified_no_write_page_count as u64,
+        bad_page_count: raw.bad_page_count as u64,
+        standby_priority_pages: standby_pages,
+        repurposed_priority_pages: repurposed_pages,
+        standby_priority_mb: standby_mb,
+        low_priority_standby_gb: round_n(low_pages as f64 * TO_GB, 3),
+        high_priority_standby_gb: round_n(high_pages as f64 * TO_GB, 3),
+        standby_total_gb: round_n(total_standby_pages as f64 * TO_GB, 3),
+        modified_gb: round_n(raw.modified_page_count as f64 * TO_GB, 3),
+    })
+}
+
+/// Zero-syscall kernel interrupt time in milliseconds read atomically via `KUSER_SHARED_DATA` (`0x7FFE0000 + 0x08`).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[must_use]
+#[inline]
+pub fn read_kuser_interrupt_time_ms() -> u64 {
+    let base = crate::constants::KUSER_SHARED_DATA_VA as *const u8;
+    loop {
+        // SAFETY: `KUSER_SHARED_DATA` is mapped read-only at `0x7FFE_0000` in every x86/x64 Windows process.
+        // Retrying when `High1Time != High2Time` guarantees a torn-read-free 64-bit `KSYSTEM_TIME`.
+        let (hi1, lo, hi2) = unsafe {
+            let h1 = std::ptr::read_volatile(base.add(0x0C).cast::<i32>());
+            let l = std::ptr::read_volatile(base.add(0x08).cast::<u32>());
+            let h2 = std::ptr::read_volatile(base.add(0x10).cast::<i32>());
+            (h1, l, h2)
+        };
+        if hi1 == hi2 {
+            let ticks_100ns = ((hi1 as u32 as u64) << 32) | u64::from(lo);
+            return ticks_100ns / 10_000;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[must_use]
+#[inline]
+pub fn read_kuser_interrupt_time_ms() -> u64 {
+    // SAFETY: Win32 monotonic millisecond tick count fallback on non-x86 architectures.
+    unsafe { GetTickCount64() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +570,16 @@ mod tests {
     fn trim_working_set_guards_system_pids() {
         assert!(!trim_process_working_set(0));
         assert!(!trim_process_working_set(4));
+    }
+
+    #[test]
+    fn kuser_interrupt_time_is_monotonic_and_nonzero() {
+        let t1 = read_kuser_interrupt_time_ms();
+        let t2 = read_kuser_interrupt_time_ms();
+        assert!(t1 > 0);
+        assert!(t2 >= t1);
+        if let Some(lists) = query_system_memory_lists() {
+            assert!(lists.standby_total_gb >= 0.0);
+        }
     }
 }

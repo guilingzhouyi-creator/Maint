@@ -17,7 +17,7 @@ use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, query_os_memory_quick,
-    query_power_and_idle_status, round_n, snapshot_proc_perf_baseline, snapshot_processes,
+    query_power_and_idle_status, round_n, snapshot_proc_perf_baseline, snapshot_processes_soa,
     PdhSampler, WinProcessInfo,
 };
 use maint_win32::os_env::write_maint_event;
@@ -53,14 +53,14 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let mut state = load_state(&state_path);
 
         if opts.wsl_only || opts.inference_only {
-            let procs = snapshot_processes(false);
+            let procs_soa = snapshot_processes_soa();
             let os_mem = query_os_memory_quick()?;
             let now_iso = maint_core::now_iso_utc();
             let inf_action = if opts.inference_only {
                 govern_inference_daemon(
                     &policy,
                     os_mem.commit_pct,
-                    &procs,
+                    &procs_soa,
                     &mut state,
                     opts.dry_run,
                 )
@@ -74,7 +74,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                         or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
                     state.wsl_last_active_utc = None;
                 }
-                govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
+                govern_wsl_idle(&policy, &procs_soa, &mut state, &now_iso, opts.dry_run)
             } else {
                 "skipped".to_owned()
             };
@@ -119,7 +119,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         // Overlap process table, memory, boot, pagefile, and power transition probes with the 500ms PDH delta window.
         let (
             perf_pre,
-            procs,
+            procs_soa,
             os_mem_res,
             pwr_idle,
             (boot_utc, up_min, up_hr),
@@ -127,7 +127,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             post_wake,
         ) = std::thread::scope(|s| {
             let h_perf = s.spawn(snapshot_proc_perf_baseline);
-            let h_procs = s.spawn(|| snapshot_processes(true));
+            let h_procs = s.spawn(snapshot_processes_soa);
             let h_mem = s.spawn(query_os_memory_quick);
             let h_pwr = s.spawn(query_power_and_idle_status);
             let h_boot = s.spawn(query_os_boot_and_uptime);
@@ -186,12 +186,17 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         };
 
         let now_iso = maint_core::now_iso_utc();
-        let (inf_action, vram_recl_mb, inf_vram_res_mb) =
-            govern_inference_daemon(&policy, os_mem.commit_pct, &procs, &mut state, opts.dry_run);
+        let (inf_action, vram_recl_mb, inf_vram_res_mb) = govern_inference_daemon(
+            &policy,
+            os_mem.commit_pct,
+            &procs_soa,
+            &mut state,
+            opts.dry_run,
+        );
         let (orphans_pruned, mem_recl_mb) =
-            prune_orphans_and_idle_daemons(&policy, &procs, opts.dry_run);
-        let temp_hyg_mb = run_temp_micro_hygiene(&policy, &procs, &mut state, opts.dry_run);
-        let leak_alerts = update_pid_trackers(&policy, &procs, &mut state, &now_iso);
+            prune_orphans_and_idle_daemons(&policy, &procs_soa, opts.dry_run);
+        let temp_hyg_mb = run_temp_micro_hygiene(&policy, &procs_soa, &mut state, opts.dry_run);
+        let leak_alerts = update_pid_trackers(&policy, &procs_soa, &mut state, &now_iso);
         let wsl_action = if opts.skip_wsl {
             "skipped".to_owned()
         } else {
@@ -202,8 +207,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 ));
                 state.wsl_last_active_utc = None;
             }
-            govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
+            govern_wsl_idle(&policy, &procs_soa, &mut state, &now_iso, opts.dry_run)
         };
+        let procs = procs_soa.to_win_process_infos();
 
         let mut spike_triggers: Vec<String> = Vec::new();
         let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);

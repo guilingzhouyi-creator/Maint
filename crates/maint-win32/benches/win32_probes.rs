@@ -7,8 +7,8 @@ use maint_win32::filesystem_ntfs::{
     get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::{
-    query_os_memory_quick, query_power_and_idle_status, snapshot_processes, PdhSampler,
-    ProcessTableSoA,
+    query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
+    read_kuser_interrupt_time_ms, snapshot_processes, PdhSampler, ProcessTableSoA,
 };
 
 fn main() {
@@ -100,5 +100,25 @@ fn main() {
             tot += orig.len() + low.len();
         }
         tot
+    });
+
+    runner.run("simd_utf16_stack_lower_1k", 10, 40, || {
+        let mut raw = [0u8; 64];
+        let mut low = [0u8; 64];
+        let mut tot = 0usize;
+        for w in &wide_names {
+            if let Some(n) = maint_win32::utf16_ascii_lower_to_stack(w, &mut raw, &mut low) {
+                tot += n;
+            }
+        }
+        tot
+    });
+
+    runner.run_batched("kuser_interrupt_time_read_1k", 10, 40, 1000, || {
+        read_kuser_interrupt_time_ms()
+    });
+
+    runner.run("query_system_memory_lists", 3, 20, || {
+        query_system_memory_lists().map_or(0, |s| (s.standby_total_gb * 1000.0) as u64)
     });
 }

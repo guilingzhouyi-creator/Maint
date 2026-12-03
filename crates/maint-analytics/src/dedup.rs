@@ -99,6 +99,8 @@ pub struct DedupReport {
     pub scanned_files: usize,
     #[serde(rename = "hardlinksSkipped", default)]
     pub hardlinks_skipped: usize,
+    #[serde(rename = "cloudPlaceholdersSkipped", default)]
+    pub cloud_placeholders_skipped: usize,
     #[serde(rename = "sizeBuckets")]
     pub size_buckets: usize,
     #[serde(rename = "partialBuckets")]
@@ -411,7 +413,12 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let mut seen_file_ids: HashSet<u64> = HashSet::with_capacity(walked.len().min(65_536));
     let mut scanned_files = 0usize;
     let mut hardlinks_skipped = 0usize;
+    let mut cloud_placeholders_skipped = 0usize;
     for f in walked {
+        if f.is_cloud_placeholder() {
+            cloud_placeholders_skipped += 1;
+            continue;
+        }
         if f.len < min_bytes || policy.is_protected_path(&f.path) {
             continue;
         }
@@ -628,6 +635,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         min_bytes,
         scanned_files,
         hardlinks_skipped,
+        cloud_placeholders_skipped,
         size_buckets,
         partial_buckets,
         duplicate_groups,

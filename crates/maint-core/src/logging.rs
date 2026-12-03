@@ -341,6 +341,22 @@ where
     Ok(())
 }
 
+/// Stream lines pre-filtered with `memchr::memmem::Finder` so non-matching lines bypass downstream decoding.
+pub fn for_each_matching_line_memchr<R: Read, F>(reader: R, needle: &[u8], mut cb: F) -> Result<()>
+where
+    F: FnMut(usize, &[u8]),
+{
+    if needle.is_empty() {
+        return for_each_line_memchr(reader, cb);
+    }
+    let finder = memchr::memmem::Finder::new(needle);
+    for_each_line_memchr(reader, |idx, line| {
+        if finder.find(line).is_some() {
+            cb(idx, line);
+        }
+    })
+}
+
 /// Read lines transparently from plain UTF-8 or `.gz` file, stripping optional UTF-8 BOM on line 1.
 pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
     if !path.is_file() {

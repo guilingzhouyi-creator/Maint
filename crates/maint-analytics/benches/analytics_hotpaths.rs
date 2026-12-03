@@ -7,7 +7,8 @@ use common::BenchRunner;
 use maint_analytics::logs::save_maint_boot_snapshot_entry;
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::scan_zones::{
-    select_interleaved_zones, ScanZone, ZoneAuditCacheEntry, ZoneProbeInput,
+    build_usn_dirty_zone_mask, select_interleaved_zones, ScanZone, ZoneAuditCacheEntry,
+    ZoneProbeInput,
 };
 use maint_analytics::sessions_core::{
     extract_engineering_artifacts, redact_secret_text, strip_boilerplate, ExtractArtifactsInput,
@@ -244,4 +245,19 @@ fn main() {
                 .unwrap_or(0)
         });
     }
+
+    let sample_dirty: Vec<String> = (0..100usize)
+        .map(|i| match i % 6 {
+            0 => format!(r"C:\Users\dev\AppData\Local\Temp\pkg_{i}"),
+            1 => format!(r"R:\.cargo\registry\src\crate_{i}"),
+            2 => format!(r"C:\Users\dev\.codex\sessions\s_{i}"),
+            3 => format!(r"C:\Users\dev\AppData\Local\NuGet\v3-cache\n_{i}"),
+            4 => format!(r"C:\Users\dev\AppData\Local\JetBrains\CLion_{i}"),
+            _ => format!(r"C:\Users\dev\.bun\install\cache\b_{i}"),
+        })
+        .collect();
+    let dirty_pol = maint_core::config::Policy::default();
+    runner.run_batched("usn_dirty_zone_mask_ac_100", 10, 40, 200, || {
+        build_usn_dirty_zone_mask(&sample_dirty, &dirty_pol)
+    });
 }

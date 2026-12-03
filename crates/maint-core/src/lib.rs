@@ -51,9 +51,9 @@ pub use discovery::{
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
-    append_raw, compress_file_to_gz, for_each_line_memchr, get_line_utc, new_op_id,
-    parse_utc_datetime, read_any_log_lines, rotate_log_file, write_maint_event_with, LogLevel,
-    MaintEvent,
+    append_raw, compress_file_to_gz, for_each_line_memchr, for_each_matching_line_memchr,
+    get_line_utc, new_op_id, parse_utc_datetime, read_any_log_lines, rotate_log_file,
+    write_maint_event_with, LogLevel, MaintEvent,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -97,8 +97,8 @@ pub use rules::{
     eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, is_valid_registry_id,
     merge_autogc_path_rules, merge_rule_specs, merge_zone_specs, resolve_origin_path,
     should_activate_rule_detect, validate_matcher_spec, validate_zones_and_rules,
-    validate_zones_rules_and_autogc, AutoGcPathRuleSpec, HostPathEnv, PathOriginSpec,
-    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
+    validate_zones_rules_and_autogc, AcPatternMatcher, AutoGcPathRuleSpec, HostPathEnv,
+    PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::RollingStore;

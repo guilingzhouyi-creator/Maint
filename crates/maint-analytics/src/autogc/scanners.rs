@@ -213,6 +213,24 @@ pub const PROJECT_MARKERS: &[ProjectMarkerSpec] = &[
         manifest_exts: &["uproject"],
         artifact_dirs: &["Intermediate", "Binaries", "Saved", "DerivedDataCache"],
     },
+    ProjectMarkerSpec {
+        ecosystem: "maven",
+        manifest_names: &["pom.xml"],
+        manifest_exts: &[],
+        artifact_dirs: &["target"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "zig",
+        manifest_names: &["build.zig"],
+        manifest_exts: &[],
+        artifact_dirs: &[".zig-cache", "zig-out"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "godot",
+        manifest_names: &["project.godot"],
+        manifest_exts: &[],
+        artifact_dirs: &[".godot"],
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -245,32 +263,21 @@ pub struct DormantArtifactHit {
 }
 
 fn is_kondo_skip_dir(name: &str) -> bool {
+    if PROJECT_MARKERS
+        .iter()
+        .any(|spec| spec.artifact_dirs.contains(&name))
+    {
+        return true;
+    }
+    if maint_core::config::catalog::SYSTEM_VOLUME_RESERVED_DIRS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
     matches!(
         name,
-        "target"
-            | "node_modules"
-            | ".git"
-            | ".venv"
-            | "venv"
-            | ".gradle"
-            | "build"
-            | "dist"
-            | ".next"
-            | ".nuxt"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".build"
-            | ".idea"
-            | ".vs"
-            | "obj"
-            | "Intermediate"
-            | "DerivedDataCache"
-            | "cmake-build-debug"
-            | "cmake-build-release"
-            | ".cargo"
-            | ".rustup"
-            | "site-packages"
-            | "fuzz"
+        ".git" | ".idea" | ".vs" | ".cargo" | ".rustup" | "site-packages" | "fuzz"
     )
 }
 
@@ -301,7 +308,7 @@ fn is_kondo_monorepo_frontend_src(dir: &Path) -> bool {
 
 fn dir_has_leaf_project_marker(dir: &Path) -> bool {
     // Prune compiled/single-ecosystem leaves cleanly while allowing `package.json` / `pyproject.toml`
-    // polyglot monorepos to keep descending for nested Cargo/Go/Gradle subprojects.
+    // polyglot monorepos to keep descending for nested Cargo/Go/Gradle/Zig subprojects.
     let cargo = dir.join("Cargo.toml");
     if cargo.is_file() {
         let is_ws = fs::read_to_string(&cargo)
@@ -309,14 +316,10 @@ fn dir_has_leaf_project_marker(dir: &Path) -> bool {
             .unwrap_or(false);
         return !is_ws;
     }
-    [
-        "go.mod",
-        "Package.swift",
-        "build.gradle",
-        "build.gradle.kts",
-    ]
-    .iter()
-    .any(|m| dir.join(m).is_file())
+    PROJECT_MARKERS
+        .iter()
+        .filter(|spec| !matches!(spec.ecosystem, "rust" | "node" | "python"))
+        .any(|spec| spec.manifest_names.iter().any(|m| dir.join(m).is_file()))
 }
 
 fn parse_cargo_pkg_name(mf: &Path, fallback: &str) -> String {
@@ -1186,10 +1189,13 @@ pub(crate) fn scan_dormant_tools(
         "npm-cache",
         "pnpm-store",
         "gradle",
-        "$recycle.bin",
-        "system volume information",
     ]
     .into_iter()
+    .chain(
+        maint_core::config::catalog::SYSTEM_VOLUME_RESERVED_DIRS
+            .iter()
+            .copied(),
+    )
     .map(str::to_owned)
     .collect();
     if let Some(leaf) = PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root))
@@ -1288,7 +1294,15 @@ pub(crate) fn scan_dormant_tools(
         check_dirs
             .into_par_iter()
             .filter_map(|(label, p, scope)| {
-                let stats = get_dir_stats_fast(&p, false);
+                let stats = get_dir_stats_kernel(
+                    &p,
+                    KernelDirScanOpts {
+                        compute_physical: false,
+                        probe_wof_physical: false,
+                        dedup_hardlinks: true,
+                        ..Default::default()
+                    },
+                );
                 if stats.logical_bytes < min_bytes {
                     return None;
                 }

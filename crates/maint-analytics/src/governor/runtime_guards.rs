@@ -6,8 +6,8 @@ use maint_win32::filesystem_ntfs::{
     is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
 use maint_win32::memory_pdh::{
-    query_process_command_line, round_n, terminate_process_pid, MemCacheDelta, OsMemoryQuick,
-    WinProcessInfo,
+    query_pid_exe_path, query_process_command_line, round_n, terminate_process_pid, MemCacheDelta,
+    OsMemoryQuick, ProcessTableSoA, WinProcessInfo,
 };
 use maint_win32::network_win::winhttp_request;
 use maint_win32::os_env::decode_win_cli_bytes;
@@ -151,7 +151,7 @@ pub(super) fn process_age_minutes(create_ft: u64) -> f64 {
 pub(super) fn govern_inference_daemon(
     policy: &Policy,
     commit_pct: f64,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     state: &mut GovernorState,
     dry_run: bool,
 ) -> (String, f64, f64) {
@@ -174,7 +174,7 @@ pub(super) fn govern_inference_daemon(
                     let alive_pid = fs::read_to_string(pf)
                         .ok()
                         .and_then(|s| s.trim().parse::<u32>().ok())
-                        .is_some_and(|pid| procs.iter().any(|p| p.pid == pid));
+                        .is_some_and(|pid| procs.pids.contains(&pid));
                     if !alive_pid && !dry_run {
                         let _ = fs::remove_file(pf);
                     }
@@ -255,22 +255,25 @@ pub(super) fn govern_inference_daemon(
             .filter(|pf| pf.is_file())
             .and_then(|pf| fs::read_to_string(pf).ok())
             .and_then(|s| s.trim().parse::<u32>().ok());
-        let srv_proc = procs.iter().find(|p| {
-            if p.private_mb < ig.unloaded_bloat_exit_priv_mb {
+        let srv_proc = (0..procs.len()).find(|&i| {
+            let priv_mb = f64::from(procs.private_kb[i]) / 1024.0;
+            if priv_mb < ig.unloaded_bloat_exit_priv_mb {
                 return false;
             }
+            let pid = procs.pids[i];
             if let Some(rpid) = recorded_pid {
-                return p.pid == rpid;
+                return pid == rpid;
             }
-            if p.name_lower.contains("llama")
-                || p.name_lower.contains("devmem")
-                || p.name_lower.contains("embedding")
-                || p.name_lower.contains("pf-serve")
+            let name_lower = procs.names_lower[i].as_str();
+            if name_lower.contains("llama")
+                || name_lower.contains("devmem")
+                || name_lower.contains("embedding")
+                || name_lower.contains("pf-serve")
             {
                 return true;
             }
-            if p.name_lower == "python" || p.name_lower == "python.exe" {
-                return query_process_command_line(p.pid).is_some_and(|cmd| {
+            if name_lower == "python" || name_lower == "python.exe" {
+                return query_process_command_line(pid).is_some_and(|cmd| {
                     let cl = cmd.to_ascii_lowercase();
                     cl.contains("inference")
                         || cl.contains("devmem")
@@ -313,10 +316,10 @@ fn is_mcp_worker_python(pid: u32) -> bool {
 
 pub(super) fn prune_orphans_and_idle_daemons(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     dry_run: bool,
 ) -> (usize, f64) {
-    let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    let live_pids: HashSet<u32> = procs.pids.iter().copied().collect();
     let max_mcp_priv = if policy.inference_governance.max_python_mcp_priv_mb > 0.0 {
         policy.inference_governance.max_python_mcp_priv_mb
     } else {
@@ -336,32 +339,37 @@ pub(super) fn prune_orphans_and_idle_daemons(
     let mut pruned = 0usize;
     let mut freed_mb = 0.0_f64;
 
-    for p in procs {
-        let orphan_parent = p.ppid != 0 && !live_pids.contains(&p.ppid);
-        let age = process_age_minutes(p.create_filetime_100ns);
-        let is_py = p.name_lower == "python" || p.name_lower == "python.exe";
+    for i in 0..procs.len() {
+        let pid = procs.pids[i];
+        let ppid = procs.ppids[i];
+        let name_lower = procs.names_lower[i].as_str();
+        let private_mb = f64::from(procs.private_kb[i]) / 1024.0;
+        let orphan_parent = ppid != 0 && !live_pids.contains(&ppid);
+        let age = process_age_minutes(procs.create_filetime_100ns[i]);
+        let is_py = name_lower == "python" || name_lower == "python.exe";
         if is_py
             && orphan_parent
-            && p.private_mb > max_mcp_priv
+            && private_mb > max_mcp_priv
             && age > min_age_m
-            && is_mcp_worker_python(p.pid)
+            && is_mcp_worker_python(pid)
         {
-            if !dry_run && terminate_process_pid(p.pid) {
+            if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;
-                freed_mb += p.private_mb;
+                freed_mb += private_mb;
             } else if dry_run {
                 pruned += 1;
             }
             continue;
         }
-        let is_gradle_daemon = (p.name_lower == "java" || p.name_lower == "java.exe")
-            && p.private_mb >= 350.0
+        let is_gradle_daemon = (name_lower == "java" || name_lower == "java.exe")
+            && private_mb >= 350.0
             && age >= gradle_age_m
-            && p.exe_path.to_ascii_lowercase().contains("gradle");
+            && query_pid_exe_path(pid)
+                .is_some_and(|exe| exe.to_ascii_lowercase().contains("gradle"));
         if is_gradle_daemon {
-            if !dry_run && terminate_process_pid(p.pid) {
+            if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;
-                freed_mb += p.private_mb;
+                freed_mb += private_mb;
             } else if dry_run {
                 pruned += 1;
             }
@@ -372,7 +380,7 @@ pub(super) fn prune_orphans_and_idle_daemons(
 
 pub(super) fn run_temp_micro_hygiene(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     state: &mut GovernorState,
     dry_run: bool,
 ) -> f64 {
@@ -387,7 +395,10 @@ pub(super) fn run_temp_micro_hygiene(
     if hours_since(state.last_temp_hygiene_utc.as_deref()).is_some_and(|h| h < interval_h) {
         return 0.0;
     }
-    let ra_busy = procs.iter().any(|p| p.name_lower.contains("rust-analyzer"));
+    let ra_busy = procs
+        .names_lower
+        .iter()
+        .any(|n| n.as_str().contains("rust-analyzer"));
     let min_age_m = if policy.runtime_monitoring.proc_macro_temp_min_age_minutes > 0.0 {
         policy.runtime_monitoring.proc_macro_temp_min_age_minutes
     } else {
@@ -514,7 +525,7 @@ pub fn evaluate_pid_leak_growth(
 
 pub(super) fn update_pid_trackers(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     state: &mut GovernorState,
     now_iso: &str,
 ) -> Vec<String> {
@@ -531,18 +542,21 @@ pub(super) fn update_pid_trackers(
     };
     let mut alive_keys: HashSet<String> = HashSet::new();
     let mut alerts = Vec::new();
-    for p in procs {
-        if p.private_mb < min_priv {
+    for i in 0..procs.len() {
+        let private_mb = f64::from(procs.private_kb[i]) / 1024.0;
+        if private_mb < min_priv {
             continue;
         }
-        let key = format!("{}|{}", p.pid, p.name);
+        let ws_mb = f64::from(procs.working_set_kb[i]) / 1024.0;
+        let peak_ws_mb = f64::from(procs.peak_ws_kb[i]) / 1024.0;
+        let key = format!("{}|{}", procs.pids[i], procs.names[i].as_str());
         alive_keys.insert(key.clone());
         let arr = state.pid_trackers.entry(key.clone()).or_default();
         arr.push(json!({
             "ts": now_iso,
-            "priv": round_n(p.private_mb, 1),
-            "ws": round_n(p.working_set_mb, 1),
-            "peak": round_n(p.peak_ws_mb, 1),
+            "priv": round_n(private_mb, 1),
+            "ws": round_n(ws_mb, 1),
+            "peak": round_n(peak_ws_mb, 1),
         }));
         if arr.len() > 12 {
             let drain_n = arr.len() - 12;
@@ -558,16 +572,20 @@ pub(super) fn update_pid_trackers(
 
 pub(super) fn govern_wsl_idle(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     state: &mut GovernorState,
     now_iso: &str,
     dry_run: bool,
 ) -> String {
-    let vmmem = procs.iter().find(|p| p.name_lower.contains("vmmem"));
-    let Some(vp) = vmmem else {
+    let vmmem_idx = procs
+        .names_lower
+        .iter()
+        .position(|n| n.as_str().contains("vmmem"));
+    let Some(v_idx) = vmmem_idx else {
         state.wsl_idle_streak = 0;
         return "stopped".to_owned();
     };
+    let vmmem_priv_mb = f64::from(procs.private_kb[v_idx]) / 1024.0;
     let Some(distro) = crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro) else {
         state.wsl_idle_streak = 0;
         return "skipped".to_owned();
@@ -620,7 +638,7 @@ pub(super) fn govern_wsl_idle(
         state.last_wsl_shutdown_utc = Some(now_iso.to_owned());
         state.last_wsl_reason = Some("scheduled_idle".to_owned());
         state.wsl_idle_streak = 0;
-        return format!("shutdown(vmmem={}MB)", round_n(vp.private_mb, 0));
+        return format!("shutdown(vmmem={}MB)", round_n(vmmem_priv_mb, 0));
     }
     format!("idle_probe(streak={})", state.wsl_idle_streak)
 }
