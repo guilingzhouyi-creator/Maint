@@ -28,7 +28,9 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
     };
     assert!(
         init_res.status.success(),
-        "maint init failed: {}",
+        "maint init failed (code={:?}): stdout={} stderr={}",
+        init_res.status.code(),
+        String::from_utf8_lossy(&init_res.stdout),
         String::from_utf8_lossy(&init_res.stderr)
     );
     let init_json: Result<Value, _> = serde_json::from_slice(&init_res.stdout);

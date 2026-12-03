@@ -66,11 +66,18 @@ jobs:
             Write-Host "::endgroup::"
             if ($rc -ne 0) {
               $lines = Get-Content -LiteralPath $tmp -ErrorAction SilentlyContinue
-              $hits = $lines | Where-Object {
-                $_ -match '(^test .+ FAILED$|panicked at|assertion .+ failed|error\[|error: |LINK :|fatal error|unexpected audit exit)'
-              } | Select-Object -First 25
-              if (-not $hits) {
-                $hits = $lines | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -Last 20
+              $hits = New-Object 'System.Collections.Generic.List[string]'
+              for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match '(^test .+ FAILED$|panicked at|assertion .+ failed|error\[|error: |LINK :|fatal error|unexpected audit exit)') {
+                  $end = [Math]::Min($lines.Count - 1, $i + 2)
+                  for ($j = $i; $j -le $end; $j++) {
+                    if ($hits.Count -lt 40) { [void]$hits.Add($lines[$j]) }
+                  }
+                }
+              }
+              if ($hits.Count -eq 0) {
+                $tail = $lines | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -Last 20
+                foreach ($t in $tail) { [void]$hits.Add($t) }
               }
               Write-Output "::error::[$Label] cargo $($CargoArgs -join ' ') failed (exit=$rc)"
               foreach ($h in $hits) {

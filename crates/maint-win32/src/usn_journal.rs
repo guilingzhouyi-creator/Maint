@@ -348,6 +348,7 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
     let mut raw_files: Vec<(u64, maint_core::CompactName, u64, u32)> = Vec::with_capacity(32_768);
     let rec_cap = max_records.clamp(1024, 1_500_000);
     let mut seen_records = 0usize;
+    let mut hit_rec_cap = false;
 
     loop {
         let mut ret = 0u32;
@@ -422,11 +423,12 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
             }
             seen_records += 1;
             if seen_records >= rec_cap {
+                hit_rec_cap = true;
                 break;
             }
             off += rlen;
         }
-        if seen_records >= rec_cap || next_start <= med.StartFileReferenceNumber {
+        if hit_rec_cap || next_start <= med.StartFileReferenceNumber {
             break;
         }
         med.StartFileReferenceNumber = next_start;
@@ -435,6 +437,10 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
     // SAFETY: closes valid volume handle.
     unsafe {
         let _ = CloseHandle(h);
+    }
+
+    if hit_rec_cap {
+        return None;
     }
 
     let mut out = Vec::with_capacity(raw_files.len().min(16_384));

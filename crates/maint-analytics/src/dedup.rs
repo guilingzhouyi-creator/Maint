@@ -349,15 +349,23 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let is_refs = is_refs_volume_path(&opts.root);
     let is_hdd = is_rotational_disk(&opts.root).unwrap_or(false);
 
-    // Stage 0: Elevated NTFS fast path via MFT FRN (`FSCTL_ENUM_USN_DATA`), else parallel work-stealing walk.
+    // Stage 0: Elevated NTFS fast path via MFT FRN (`FSCTL_ENUM_USN_DATA`) for drive-root scans
+    // (or explicit `VolumeScanBackend::MftUsnEnum`), else parallel work-stealing directory walk.
+    let is_drive_root = {
+        let raw = opts.root.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .trim_end_matches(['\\', '/']);
+        clean.len() == 2 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':'
+    };
     let try_mft = opts.root.is_dir()
         && !is_refs
-        && matches!(
-            opts.scan_backend,
-            VolumeScanBackend::MftUsnEnum
-                | VolumeScanBackend::Auto if opts.scan_backend == VolumeScanBackend::MftUsnEnum
-                    || is_current_process_admin()
-        );
+        && match opts.scan_backend {
+            VolumeScanBackend::MftUsnEnum => true,
+            VolumeScanBackend::Auto => is_drive_root && is_current_process_admin(),
+            VolumeScanBackend::WorkstealDirWalk => false,
+        };
     let mut scan_backend_used = "worksteal_dir_walk";
     let walked: Vec<WalkFileMeta> = if try_mft {
         if let Some(mft_entries) = enum_ntfs_mft_frn_index_cached(&opts.root, 600_000, 60.0) {
