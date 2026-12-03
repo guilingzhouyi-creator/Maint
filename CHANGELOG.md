@@ -5,6 +5,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-03
+
+### Fixed
+- **cli,core**: sanitize deployed doc links and stabilize daemon restart retries (`ae1f5d3`)
+  - Add rewrite_unresolvable_doc_links_for_doc checking both doc parent and deployed root so docs/agent-telemetry-contract.md passes prod docs-verify
+  - Retry Task Scheduler daemon restart with settle backoff in uac_worker::fs_ops
+
 ## [0.13.1] - 2026-12-03
 
 ### Added
