@@ -32,7 +32,7 @@ pub fn run_cli_entrypoint() -> i32 {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let raw_args: Vec<String> = std::env::args().collect();
     let pre_wants_json = args_want_json(&raw_args);
-    let cli = match Cli::try_parse_from(&raw_args) {
+    let cli = Box::new(match Cli::try_parse_from(&raw_args) {
         Ok(c) => c,
         Err(err) => {
             if !err.use_stderr() {
@@ -46,7 +46,7 @@ pub fn run_cli_entrypoint() -> i32 {
                 err.exit_code()
             };
         }
-    };
+    });
     let wants_json = pre_wants_json
         || cli.agent_summary
         || matches!(

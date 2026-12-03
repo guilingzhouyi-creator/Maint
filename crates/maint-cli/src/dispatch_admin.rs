@@ -44,7 +44,7 @@ pub(crate) struct AdminDispatchCtx<'a> {
     pub out_dir: PathBuf,
     pub out_dir_override: Option<PathBuf>,
     pub home_res: &'a MaintHomeResolution,
-    pub policy_opt: Option<Policy>,
+    pub policy_opt: Option<Box<Policy>>,
     pub g_fmt: Option<CliOutputFormat>,
     pub g_agent: bool,
     pub g_dry: bool,
@@ -173,20 +173,20 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             Ok(if out.status.success() { 0 } else { 1 })
         }
         Cmd::NetVerify { setup_dir } => {
-            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
             let rep = verify_ports_contract(&sdir)?;
             print_value(&rep, g_fmt, g_agent)?;
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
         Cmd::DocsVerify { setup_dir } => {
-            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
             let rep = verify_docs_contract(&sdir, Some(main_dir))?;
             print_value(&rep, g_fmt, g_agent)?;
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
         Cmd::Doh { action } => match action {
             DohCmd::Check { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let net_cfg = policy_opt
                     .as_ref()
@@ -197,7 +197,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
             DohCmd::Ensure { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let net_cfg = policy_opt
                     .as_ref()
@@ -215,7 +215,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 template,
                 setup_dir,
             } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let net_cfg = policy_opt
                     .as_ref()
@@ -237,7 +237,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(rc)
             }
             DohCmd::Restore { full, setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let net_cfg = policy_opt
                     .as_ref()
@@ -264,7 +264,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 let signaled = NamedEvent::signal_existing(net_cfg.resolved_sys_wake_event());
                 let mut fallback_ran = false;
                 if !signaled && admin {
-                    let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+                    let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                     let arch = sdir.join("archive");
                     fallback_ran =
                         ensure_doh_tick_with(&sdir, &arch, &net_cfg, g_quiet, false).is_ok();
@@ -279,7 +279,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
             DohCmd::Status { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_ref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let health_p = sdir.join(r"archive\dns-health.json");
                 let st: Value = fs::read_to_string(&health_p)
                     .ok()

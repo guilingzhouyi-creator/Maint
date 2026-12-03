@@ -183,6 +183,11 @@ pub fn emit(original_filename: &str, file_description: &str, require_admin_in_re
     }
 
     let env_name = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if env_name == "msvc" {
+        // Align MSVC default bin stack reserve (1 MiB) with MinGW/std::thread (2 MiB) so
+        // unoptimized debug test runs of CLI binaries never overflow on config structs.
+        println!("cargo:rustc-link-arg-bins=/STACK:2097152");
+    }
     let compiled = match env_name.as_str() {
         "gnu" => try_compile_gnu(&out_dir),
         "msvc" => try_compile_msvc(&out_dir),

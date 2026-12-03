@@ -26,11 +26,72 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 
-pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cmd_init(
+    main_dir: &std::path::Path,
+    out_dir: &std::path::Path,
+    home: &std::path::Path,
+    home_source: &'static str,
+    discover: bool,
+    force: bool,
+    network_mode: CliNetworkInitMode,
+    network_preset: Option<String>,
+    g_fmt: Option<CliOutputFormat>,
+    g_agent: bool,
+) -> anyhow::Result<i32> {
+    fs::create_dir_all(out_dir.join("logs"))?;
+    fs::create_dir_all(out_dir.join("reports"))?;
+    fs::create_dir_all(out_dir.join("analytics"))?;
+    let mut registry = Box::new(probe_capabilities(Some(main_dir), Some(out_dir)));
+    registry.home_source = home_source.to_owned();
+    let resolved_net_mode = match network_mode {
+        CliNetworkInitMode::Managed => NetworkInitMode::Managed,
+        CliNetworkInitMode::Skip => NetworkInitMode::Skip,
+        CliNetworkInitMode::Preset => {
+            NetworkInitMode::Preset(network_preset.unwrap_or_else(|| "local_ports".to_owned()))
+        }
+        CliNetworkInitMode::Ask => {
+            if let Some(p) = network_preset {
+                NetworkInitMode::Preset(p)
+            } else {
+                NetworkInitMode::Ask
+            }
+        }
+    };
+    let init_rep = init_maint_home_with_network(main_dir, &registry, force, resolved_net_mode)?;
+    let ext_rep = if discover {
+        let rep = maint_analytics::discovery::discover_suggested_extensions(
+            home,
+            main_dir,
+            registry.dev_drive_root.as_deref().map(std::path::Path::new),
+        );
+        let _ = maint_analytics::discovery::apply_discovered_extensions_to_local_overlay(
+            main_dir, &rep, force,
+        )?;
+        let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+        Some(rep)
+    } else {
+        None
+    };
+    let payload = json!({
+        "ok": true,
+        "maintHome": main_dir.display().to_string(),
+        "homeSource": home_source,
+        "outDir": out_dir.display().to_string(),
+        "initialized": init_rep,
+        "capabilities": registry,
+        "discoveredExtensions": ext_rep,
+    });
+    print_value(&payload, g_fmt, g_agent)?;
+    Ok(0)
+}
+
+pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
     let exe_p = std::env::current_exe().ok();
     let home_res = resolve_maint_home(cli.main_dir.as_deref(), exe_p.as_deref());
     let main_dir = &home_res.main_dir;
-    let policy_opt = Policy::load_from_main_dir(main_dir).ok();
+    let policy_opt = Policy::load_from_main_dir(main_dir).ok().map(Box::new);
     let out_dir = resolve_out_dir_from_home(main_dir, cli.out_dir.as_deref());
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
     let g_fmt = cli.format;
@@ -45,54 +106,18 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             force,
             network_mode,
             network_preset,
-        } => {
-            fs::create_dir_all(out_dir.join("logs"))?;
-            fs::create_dir_all(out_dir.join("reports"))?;
-            fs::create_dir_all(out_dir.join("analytics"))?;
-            let mut registry = probe_capabilities(Some(main_dir), Some(&out_dir));
-            registry.home_source = home_res.source.to_owned();
-            let resolved_net_mode = match network_mode {
-                CliNetworkInitMode::Managed => NetworkInitMode::Managed,
-                CliNetworkInitMode::Skip => NetworkInitMode::Skip,
-                CliNetworkInitMode::Preset => NetworkInitMode::Preset(
-                    network_preset.unwrap_or_else(|| "local_ports".to_owned()),
-                ),
-                CliNetworkInitMode::Ask => {
-                    if let Some(p) = network_preset {
-                        NetworkInitMode::Preset(p)
-                    } else {
-                        NetworkInitMode::Ask
-                    }
-                }
-            };
-            let init_rep =
-                init_maint_home_with_network(main_dir, &registry, force, resolved_net_mode)?;
-            let ext_rep = if discover {
-                let rep = maint_analytics::discovery::discover_suggested_extensions(
-                    &home,
-                    main_dir,
-                    registry.dev_drive_root.as_deref().map(std::path::Path::new),
-                );
-                let _ = maint_analytics::discovery::apply_discovered_extensions_to_local_overlay(
-                    main_dir, &rep, force,
-                )?;
-                let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
-                Some(rep)
-            } else {
-                None
-            };
-            let payload = json!({
-                "ok": true,
-                "maintHome": main_dir.display().to_string(),
-                "homeSource": home_res.source,
-                "outDir": out_dir.display().to_string(),
-                "initialized": init_rep,
-                "capabilities": registry,
-                "discoveredExtensions": ext_rep,
-            });
-            print_value(&payload, g_fmt, g_agent)?;
-            Ok(0)
-        }
+        } => cmd_init(
+            main_dir,
+            &out_dir,
+            &home,
+            home_res.source,
+            discover,
+            force,
+            network_mode,
+            network_preset,
+            g_fmt,
+            g_agent,
+        ),
         Cmd::Capabilities => cmd_capabilities(&home_res, &out_dir, g_fmt, g_agent),
         Cmd::Schema { command } => cmd_schema(command.as_deref(), g_fmt, g_agent),
         Cmd::Plan {

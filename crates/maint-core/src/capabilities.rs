@@ -309,7 +309,7 @@ pub fn init_maint_home_with_network(
     let mut skipped = Vec::new();
 
     // Keep core policy.json machine-agnostic; host-specific Dev Drive roots go into policy.local.json.
-    let mut policy = Policy {
+    let mut policy = Box::new(Policy {
         version: "2.0".to_owned(),
         output_dir: registry.out_dir.clone(),
         system_drive: registry.system_drive.clone(),
@@ -347,7 +347,7 @@ pub fn init_maint_home_with_network(
             ..Default::default()
         },
         ..Default::default()
-    };
+    });
     policy.wsl_governor.distro = registry
         .wsl_distros
         .first()
