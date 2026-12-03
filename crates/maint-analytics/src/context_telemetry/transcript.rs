@@ -1,6 +1,7 @@
-use super::probes::ctx_rxs;
+use super::probes::{ctx_rxs, expand_home_path};
 use crate::charts::{val_i64, val_str};
 use crate::usage_ledger::now_unix_secs;
+use maint_core::config::Policy;
 use maint_core::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -216,13 +217,28 @@ pub(super) struct TranscriptAgg {
 
 pub(super) fn collect_transcript_telemetry(
     home: &Path,
+    policy: &Policy,
     cache_path: &Path,
     rolling_days: i64,
     recent_days: i64,
 ) -> (TranscriptAgg, usize) {
-    let brain_dir = home.join(".gemini").join("antigravity").join("brain");
-    let cache: HashMap<String, TranscriptCacheEntry> =
-        maint_core::sync::read_json_no_bom(cache_path).unwrap_or_default();
+    let mut brain_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for ad in &policy.agent_adapters {
+        if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
+            continue;
+        }
+        for raw_sp in &ad.store_paths {
+            let b = expand_home_path(raw_sp.trim(), home).join("brain");
+            if b.is_dir() && !brain_dirs.contains(&b) {
+                brain_dirs.push(b);
+            }
+        }
+    }
+    let cache: HashMap<String, TranscriptCacheEntry> = if brain_dirs.is_empty() {
+        HashMap::new()
+    } else {
+        maint_core::sync::read_json_no_bom(cache_path).unwrap_or_default()
+    };
 
     let now = now_unix_secs();
     let mut new_cache: BTreeMap<String, TranscriptCacheEntry> = BTreeMap::new();
@@ -245,36 +261,41 @@ pub(super) fn collect_transcript_telemetry(
         mcp_all: HashMap::new(),
         mcp_30d: HashMap::new(),
     };
+    if brain_dirs.is_empty() {
+        return (agg, 0);
+    }
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cache_exists = cache_path.is_file();
     let mut entries: Vec<(String, std::path::PathBuf, u64, f64)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&brain_dir) {
-        for ent in rd.flatten() {
-            let conv_dir = ent.path();
-            let tpath = conv_dir
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            let Ok(meta) = std::fs::metadata(&tpath) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
+    for brain_dir in brain_dirs {
+        if let Ok(rd) = std::fs::read_dir(&brain_dir) {
+            for ent in rd.flatten() {
+                let conv_dir = ent.path();
+                let tpath = conv_dir
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                let Ok(meta) = std::fs::metadata(&tpath) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let sz = meta.len();
+                let mt = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let cid = conv_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                entries.push((cid, tpath, sz, mt));
             }
-            let sz = meta.len();
-            let mt = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            let cid = conv_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
-            entries.push((cid, tpath, sz, mt));
         }
     }
 

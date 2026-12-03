@@ -1,0 +1,86 @@
+# 配置驱动架构与泛化中立设计（Config-Driven Architecture）
+
+[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
+
+> 最后验证：2026-12-03（`v0.13.0+`）
+
+`pc-maintenance-rs` 能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
+
+---
+
+## 1. 分层 SSOT 配置与局部覆盖体系
+
+每个 `<MAINT_HOME>\config\` 目录严格把 **跨主机通用基线** 与 **本机特有覆盖层** 物理隔离：
+
+| 配置文件 | 作用域 | 通用性归属 | 加载机制 |
+| :--- | :--- | :--- | :--- |
+| `policy.json` | 健康阈值、调度周期、AutoGC、`network_profile`、助手适配器 | 跨主机通用 SSOT 基线 | `global_policy_pool().snapshot_for(home)` |
+| `policy.local.json` | Dev Drive 盘符（`dev_drive_root`）、附加保护前缀、自定义 Zone/Rule/AutoGC 路径、预设覆盖 | **本机私有**（升级永不覆盖） | 对 `policy.json` 执行深合并 |
+| `logging-policy.json` (+ `.local.json`) | 日志轮转、保留天数、脱敏策略 | 通用 + 本机局部覆盖 | 随策略协同加载 |
+| `governance-matrix.json` | 全部 `22` 条 `CON-*` 规则元数据 | 通用 SSOT（`ssot_drift` 测试保障） | `cached_governance_matrix` |
+| `elevation-registry.json` | 基于本机能力动态派生的受控管理员任务表 | 由宿主能力推导 | `ElevationRegistry::load` |
+| `ports.json` (+ `dns-doh-config.json`) | 可选规范化端口段、客户端绑定与 DoH 模板 | **仅显式启用后生成** | `cached_ports_config`、`cached_doh_config` |
+
+### 关键泛化约定
+- **核心默认绝对中立（`Policy::default()`）**：出厂不含特定盘符（`dev_drive_root: ""`）、不含个人说明路径（`manual_path: ""`），且默认 `network_profile.enabled = false`。
+- **升级覆盖安全**：`maint deploy` 更新版本时自动跳过已存在的 `policy.json`、`policy.local.json` 与 `logging-policy.local.json`。
+- **闭环路径防线（`PathPrefixTrie`）**：任何破坏性或块克隆动作要求 `protected_prefixes` 非空，并在 `crates/maint-core/src/config/prefix_trie.rs` 中完成时间复杂度 $O(\text{depth})$ 的组件级大小写无关前缀拦截。
+
+---
+
+## 2. 中立网络默认值与首次安装监听端口公示
+
+早期脚本与特定代理工具（如本地桥接器及固定 DoH 节点）存在强绑定。自 Stage 22–23 起，网络治理已全面抽象为纯配置驱动：
+
+```mermaid
+flowchart LR
+    Init["maint init --discover"] --> Probe["探测活跃监听端口 (iphlpapi)<br/>+ 宿主硬件与工具链"]
+    Probe --> Disclose["生成 NetworkManagementDisclosure<br/>（列出监听端口并保持中立默认）"]
+    Disclose -->|"默认 / --network-mode ask"| Neutral["neutral 预设<br/>network_profile.enabled = false"]
+    Disclose -->|"--network-mode skip"| Neutral
+    Disclose -->|"--network-mode managed / local_ports"| LocalPorts["local_ports 预设<br/>通用环回端口 + DoH 守卫"]
+    Disclose -->|"--network-preset proxypair_doh"| ProxyPair["proxypair_doh 预设<br/>桥接进程 + 上游核心 + WinDivert + DoH"]
+    Neutral -.->|"运行时动态切换"| McpNet["MCP maint_net_config<br/>(list_presets / apply_preset / set_config)"]
+```
+
+- **首次安装透明公示**：`init --discover` 扫描当前活跃 TCP 监听端口并输出 `NetworkManagementDisclosure`（同时体现在 `capabilities` 响应中），明确询问用户或 Agent 是否需要接管本机端口契约与 DoH，或继续保持默认中立不干涉态。
+- **专有默认值下沉预设**：任何具体的桥接文件名、DoH 提供商模板与客户端路径均仅出现在命名预设构造器（`preset_local_ports()`、`preset_proxypair()`）及运行时 `ports.json` 中，核心默认值保持干净。
+- **表驱动契约校验**：借助 `ClientPortBinding`（`JsonField` / `YamlKey` / `CliFlag` / `EnvVar` / `RegValue`）与 `DohGuardPolicyCfg`，`net-verify`、`maintd-sys` 与 `maintd-user` 通过配置表检查各类代理栈而不依赖写死的分支。
+
+---
+
+## 3. `maint-core` 中的泛型核心原语
+
+为在不引入运行时沉重框架的前提下兼顾零拷贝读取、并发安全与跨平台纯单元测试，`maint-core` 抽出了四套基础设施原语：
+
+### 泛型配置快照缓存（`ConfigSnapshotCache<T>`）
+- 位于 `crates/maint-core/src/pool.rs`，以主目录路径为索引、通过文件 `mtime`/大小校准变更并托管只读 `Arc<T>` 快照。
+- `Policy`、`PortsConfig`、`DnsDohConfig` 与 `GovernanceMatrix` 共享同一实现；`maint_net_config`、`maint_zones` 或 `maint_extensions` 落盘后即时触发 `.invalidate(...)`。
+
+### 共享对象池与正则池（`ObjectPool<T>`）
+避免 Win32 系统调用与规则迭代触发高频堆分配：
+- `AlignedU64Pool`：为 `FileIdBothDirectoryInfo` 与 `NtQuerySystemInformation` 提供严格 8 字节对齐的 `[u64]` 缓冲。
+- `U16ScratchPool`：复用 Win32 UTF-16 `\\?\` 长路径临时缓冲（`to_extended_wide_into`）。
+- `ByteBufferPool`：复用 WinHTTP 与流式日志读取缓冲。
+- `RegexPool`：统一去重编译清理规则与脱敏规则中的正则表达式。
+
+### 类型状态防呆与紧凑驻留（`arena.rs`）
+- **Typestate 包装（`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`）**：在类型层面强制未校验外部输入必须穿过 `PathPrefixTrie` 检查才能转换为可执行目标。
+- **栈上短字符串（`InlineText<N>`）与零 SipHash 散列器（`U64PassBuild`）**：大幅削减高频路径符号表与 `FileId` 集合内存抖动。
+
+### 声明式探测中间表示与泛型投影（`probe_ir.rs`）
+全部目录发现、审计规则与自定义 AutoGC 共享统一无状态 IR：
+
+- **`PathOriginSpec`**：支持 `WindowsDir`、`LocalAppData`、`AppData`、`UserHome`、`ProgramData`、`DevRoot`、`ToolCache`、`Absolute`（配合 `detectPaths` 实现类似 `winapp2` 的多锚点存在性门控）。
+- **`RuleMatcherSpec`**：`DirSize`、`AgedEntries`、`KeepNewestSubdirs`、`VersionedSubdirs`、`ZombieEmptyDirs`、`AgedLogsAndBackups`、`GlobFiles`（零堆 `glob_match_ci`）、`RecycleBinQuery`、`SqliteTablePrune`、`SqliteHealth`。
+- **`RuleEvalOpts` 与 `ProbeProjection<Ctx>`**：纯算法可通过 `evaluate_rule_matcher_pure_with_opts` 注入 `pal::testing` 离线验证，而宿主机由 `HostRuleEvaluator`（接入 Win32 内核遍历与 `FileId` 去重）产出 `ProbeEvaluation` 并通过泛型 trait 投影为 `AuditFinding` 或 `AutoGcCandidate`。
+
+---
+
+## 4. 无需重编译的运行时规则扩展
+
+用户或 Agent 均可直接在运行期把新区域、缓存规则、Agent 适配器与自定义探测/清理措施安全落盘至 `policy.local.json`：
+- **CLI**：`maint init --discover`（自动探测本机可选工具/助手存储并迁移至 `policy.local.json`）、`maint zones list`、`maint zones probe --path <DIR>`、`maint zones discover-autogc`、`maint zones register-autogc --json-file <SPEC>`、`maint zones unregister-autogc --id <ID>`。
+- **MCP（`maint_zones` + 按需暴露的 `maint_extensions`）**：
+  - `maint_zones` 提供 `validate`、`probe_candidate`、`discover_autogc_paths`、`register_zone`、`register_rule`、`register_autogc_path` 与 `set_wsl_policy` / `set_autogc_policy`。
+  - `maint_extensions` 在已启用扩展、`mcp.extensions_exposure="always"` 或 `Full` 模式下动态露出（且默认提供只读 `maint_inspect(target="extensions")`），支持 `discover_optional`、`apply_discovered`、`upsert_adapter`/`toggle_adapter`、`upsert_custom_measure`（严格拒绝 `cmd`/`powershell`/`pwsh` 与 Shell 元字符）及 `set_component_policy`——全部默认 `dryRun: true`，受 `Policy::validate()` 与 `PathPrefixTrie` 双重保护。

@@ -98,10 +98,11 @@ fn run_cmd_with_stdin(
 /// Native Rust replacement for `Test-ProdDeployment.ps1`: validates stripped PE32+ headers, zero tests/PDBs/shims, SSOT purity, and sandbox E2E health.
 pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport> {
     let home = &opts.main_dir;
-    let bin_dir = home.join("bin");
-    let maint_exe = bin_dir.join("maint.exe");
-    let user_exe = bin_dir.join("maintd-user.exe");
-    let sys_exe = bin_dir.join("maintd-sys.exe");
+    let hp = maint_core::HomePaths::new(home);
+    let bin_dir = hp.bin_dir();
+    let maint_exe = hp.maint_exe();
+    let user_exe = hp.user_daemon_exe();
+    let sys_exe = hp.sys_daemon_exe();
 
     let mut asserts = 0usize;
     let mut errors = Vec::new();

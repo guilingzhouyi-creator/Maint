@@ -1,36 +1,105 @@
-# Agent Telemetry, Error Envelope & Protocol Contract
+# Agent Telemetry, CLI, MCP & Protocol Contract
 
-Reference specification for [`../README.md`](../README.md) (`pc-maintenance-rs` workspace).
+[English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-## 1. Exit Codes, Error Envelope & Global CLI Flags
+Canonical protocol specification for `pc-maintenance-rs` (`v0.13.0+`).
 
-- **Semantic Exit Codes**:
-  - `0`: Healthy / succeeded cleanly (`M1` healthy and `cleanableBytes <= 500 MB`).
-  - `10`: Constraint failure (`verdict != HEALTHY`), port/doc verification failure, or `cleanableBytes > 500 MB`.
-  - `20`: Missing Administrator privilege (`E_REQUIRES_ADMIN`) or `protected_prefixes` refusal (`E_PROTECTED_PATH`).
-  - `30`: Invalid arguments (`E_INVALID_ARGS`), config error (`E_INVALID_CONFIG`), or expired/tampered remediation plan.
-  - `1`: Unhandled runtime, Win32, SQLite, or external command failure (`E_RUNTIME` / `E_*`).
-- **`MaintErrorEnvelope`**: Emitted on stderr/stdout when JSON mode (`--format json|jsonl`, `--agent-summary`, `--json-only`) hits an error: `{ "ok": false, "exitCode": i32, "errorCode": string, "message": string, "retryable": bool, "hint": string }`.
-- **Global Flags**: `--home <DIR>` (alias `--main-dir`), `--out-dir <DIR>`, `--format <json|jsonl|md|human>`, `--agent-summary`, `--dry-run`, `--approve`, `--quiet`.
+> Last Verified: 2026-12-03 (`v0.13.0+`)
 
-## 2. Agent-Native Surfaces & MCP (`maint-cli`)
+---
 
-- **`maint init --discover`**: Bootstraps standalone home config and probes live volumes/DevDrive, WSL distros, NVML GPU, proxy stack, toolchains (`PATH`), Windows optimization capabilities (`windowsOptimization`), and AI agent stores (`cursor`, `windsurf`, `vscode`, etc.) into `CapabilityRegistry`.
-- **`maint capabilities`**: Emits live `CapabilityRegistry` (including `toolchains` and `windowsOptimization`), embedded `version` (`CARGO_PKG_VERSION`), and rule counts (`CONSTRAINT_SPECS`, `CLEANUP_RULES`, `AUTOGC_RULES`, `AgentAdapterSpec`).
-- **`maint schema [COMMAND]`**: Emits exit codes, global flags, error envelope schema, and subcommand contracts.
-- **`maint plan` / `maint apply --plan` / `maint rollback --plan`**: Generates SHA-256 fingerprinted 30m-TTL plans (`clean | autogc | dedup | all`), executes allowlisted reversible quarantine/LZX/ReFS-clone steps when `--approve` (and not `--dry-run`) is set, and restores from `<out_dir>\quarantine\<planId>\rollback.json`.
-- **`maint daemon status`**: Reads live mutex liveness (`Global\AntigravityProxyPairSupervisor`, `Local\PCMaintUserDaemon`) and `<out_dir>\state\daemon-{sys,user}-state.json` (each schema includes daemon `version`).
-- **`maint tasks <status|install|uninstall>`**: Manages windowless Task Scheduler entries via native COM (`maintd-user.exe --bg-exec ...` / `maintd-sys.exe --bg-doh-nudge` with `<Hidden>true</Hidden>`), reporting both Limited and Highest-tier visibility (`adminRequired`, `canModify`).
-- **`maint changelog <preview|sync|lint|lint-commit|notes|report>`**: Synthesizes Keep-a-Changelog Markdown from Conventional Commits (including non-trailer commit body bullet details, `--since <TAG>` / `--to <REF>`), computes commit-derived `recommendedBump` (`patch|minor|major`), updates `CHANGELOG.md` `[Unreleased]`, validates commit headers/changelog structure (`--strict-version`, rejecting placeholder markers), extracts version release notes, and renders/writes objective per-version change & optimization dossiers (`docs/releases/vX.Y.Z.md` + `release-manifest-vX.Y.Z.json`).
-- **`maint releases <list|show>`**: Read-only inspection of production deployment rollout history (`<home>\releases\deployments.jsonl` + `deploy-audit.jsonl`) and per-release change/optimization reports (`releases\vX.Y.Z.md` or workspace `docs/releases/vX.Y.Z.md`).
-- **`maint release`**: Strict unbounded 3-part SemVer (`MAJOR.MINOR.PATCH`) packager—auto-increments `PATCH` by default (plus commit-derived `recommendedBump` advisory, or `--follow-commits` opt-in where `MAJOR` still requires `--confirm-major`), requires explicit `--bump-minor`/`--set-minor` for `MINOR` and `--bump-major --confirm-major`/`--set-major --confirm-major` (exit `30` if unconfirmed) for `MAJOR`, stamps `CHANGELOG.md`, captures objective `fmt`/`clippy`/`test` gate counts, binary byte deltas, and `bench` highlights into `docs/releases/vX.Y.Z.md` & `release-manifest-vX.Y.Z.json` (marking omitted steps explicitly as `NOT_RUN`), writes `dist/pc-maintenance-vX.Y.Z-win64.zip` + `SHA256SUMS-vX.Y.Z.txt` + `dist/RELEASE-NOTES-vX.Y.Z.md` + `dist/RELEASE-REPORT-vX.Y.Z.md`, and rolls back uncommitted version/changelog/dossier mutations on failure (`ReleaseFileGuard`).
-- **`maint verify-prod` / `maint deploy` / `maint bench`**: Native Rust PE32+ zero-debug verification (`DebugDirectory == 0`, zero `.pdb`, zero legacy shims, 3-binary + `maint-build-manifest.json` v3 `version` parity + `CHANGELOG.md` contract lint + `releases\deployments.jsonl` latest entry SHA-256/gitCommit/dossier parity), single-UAC atomic deployment (syncing `CHANGELOG.md`, `releases\vX.Y.Z.md`, `vX.Y.Z.manifest.json`, append-only `releases\deployments.jsonl`, human-readable `releases\README.md`, and `chore(prod): deploy vX.Y.Z` commit, while logging verify results to `<out_dir>\logs\deploy-audit.jsonl`), and 3-layer baseline SLA verification.
-- **`maint dedup`**: 3-stage duplicate file finder (`size -> 4 KiB head+tail partial hash -> full SHA-256`, strictly T0 read-only dry-run by default; with `--refs-clone --approve` on ReFS Dev Drives, deduplicates physical extents via `FSCTL_DUPLICATE_EXTENTS_TO_FILE` while skipping `.git/`, protected prefixes, reparse points, and locked files).
-- **`maint uac-batch`**: Executes allowlisted elevated actions via `--plan <FILE>` or direct action flags (`--sys-temp`, `--win-update`, `--nvidia-cache`, `--vss-check`, `--vhdx-path`, `--optimize-dev-drive-defender`, `--tune-memory-agent`, `--system-hygiene`, `--proxy-hardening`, `--git-commit-msg`).
-- **`maint mcp-serve`**: Synchronous cold-start stdio JSON-RPC 2.0 MCP server exposing `14` tools (`maint_capabilities`, `maint_audit`, `maint_plan`, `maint_apply_plan`, `maint_rollback_plan`, `maint_daemon_status`, `maint_reports`, `maint_dedup`, `maint_changelog_preview`, `maint_context`, `maint_net_verify`, `maint_tasks_status`, `maint_verify_prod`, `maint_releases`).
+## 1. Exit Codes, Error Envelope & Global Flags
 
-## 3. Native Win32 / COM / WMI & Analytics Stores
+### Semantic Exit Codes
+- `0`: Healthy or clean execution (`M1` healthy and `cleanableBytes <= 500 MB`, or requested operation succeeded cleanly).
+- `10`: Constraint violation (`verdict != HEALTHY`), `cleanableBytes > 500 MB`, or contract audit mismatch (`net-verify` / `docs-verify` / `verify-prod`).
+- `20`: Missing Administrator privilege (`E_REQUIRES_ADMIN`) or `protected_prefixes` fail-closed refusal (`E_PROTECTED_PATH`).
+- `30`: Invalid arguments/configuration (`E_INVALID_ARGS`, `E_INVALID_CONFIG`), unconfirmed `--confirm-major` upgrade, or expired/tampered remediation plan.
+- `1`: Unhandled runtime, Win32, SQLite, or external tool failure (`E_RUNTIME` / `E_*`).
 
-- **Win32/COM/WMI (`maint-win32`)**: `PdhAddEnglishCounterW`, `NtQuerySystemInformation`, `nvml.dll`, Task Scheduler 2.0 COM (`win_tasks` query + XML register), PE32+ header audit (`pe_audit`), `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` WOF LZX compression (`wof`), `DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE)` ReFS CoW extent cloning (`refs_clone`), `MSFT_Volume` + `GetVolumeInformationByHandleW`, `MSFT_MpPreference`, `PS_MMAgent::Get`, `SetInterfaceDnsSettings`, `DohWellKnownServers` + `DnsFlushResolverCache`, `SetDynamicTimeZoneInformation`, `ChangeServiceConfigW`, `GetSystemPowerStatus`, `GetLastInputInfo`, `GetGuiResources`.
-- **Stores (`RollingStore<T>`) & Maintenance**: `history-metrics.jsonl`, `runtime-trend.jsonl` (`3072` rows), `boot-snapshots.jsonl` (`0..15m` peak envelope merged), `gc-ledger.jsonl` (`5000` rows, live post-cleanup Dev Drive `watermark` in `autogc-latest.json` and `gc-trend-latest.json`), `scan-zones-cache.json` (`4` interleaved `ScanZone`s), `usage-ledger.sqlite` (with unlocked `wal_checkpoint(TRUNCATE); VACUUM;` when freelist >= `20%`), `audit-latest.{json,md}` (`m6.heavyWorkerFamilies`, populated `triage.nextActions`).
-- **Governance Constraints (`22` `CON-*` IDs) & Declarative Clean Catalog**: Verified bidirectionally between `CONSTRAINT_SPECS` and `governance-matrix.json`, alongside `clean_catalog::CLEAN_CATALOG` (`24` `CleanerML`-style metadata rules + fail-closed `Policy::require_mutation_safelist()` enforcement before mutating runs).
+### `MaintErrorEnvelope`
+Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounters an error:
+```json
+{
+  "ok": false,
+  "exitCode": 20,
+  "errorCode": "E_PROTECTED_PATH",
+  "message": "...",
+  "retryable": false,
+  "hint": "..."
+}
+```
+
+### Global Flags (`maint.exe` & `maint-dev.exe`)
+`--home <DIR>` (alias `--main-dir`), `--out-dir <DIR>`, `--format <json|jsonl|md|human>`, `--agent-summary`, `--dry-run`, `--approve`, `--quiet`.
+
+---
+
+## 2. CLI Domain Split & Command Matrix
+
+### Production CLI (`maint.exe`)
+
+| Group | Subcommands & Key Flags | Role |
+| :--- | :--- | :--- |
+| **Discovery & Schema** | `init [--discover] [--force] [--network-mode ask\|managed\|skip\|preset] [--network-preset <NAME>]`, `capabilities`, `schema [cmd]` | Neutral bootstrap, first-install port/stack disclosure, live hardware/toolchain/store registry |
+| **Audit & Reports** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`, `report <memcache\|gc\|logs>`, `context` | Sub-second scoped telemetry, zoned findings, `A16`/`A17` DriverStore & MSI orphan audits (`Full` elevated) |
+| **Plan & Safe Cleanup** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`, `apply --plan <FILE> [--approve]`, `rollback --plan <FILE>` | 30m-TTL SHA-256 reversible quarantine execution (`<out_dir>\quarantine\<planId>\rollback.json`) |
+| **Maintenance & Dedup** | `clean [--categories ...] [--max-temp-days N] [--wsl]`, `autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`, `dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`, `governor [--once] [--wsl-only] [--inference-only]` | Zoned AutoGC, WOF entropy compression, single-pass MFT FRN / work-stealing `dedup`, runtime governor |
+| **Extensibility & Daemons** | `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`, `daemon <status\|reload>`, `tasks <status\|install\|uninstall>` | Dynamic custom zones/rules into `policy.local.json`, daemon hot-reload, windowless COM tasks |
+| **Network, Ops & MCP** | `net-verify`, `docs-verify`, `doh <check\|ensure\|apply\|restore\|nudge\|status>`, `harden`, `uac-batch <--plan <FILE> \| flags>`, `deploy`, `verify-prod`, `releases <list\|show>`, `distill`, `token-ledger`, `manual <log\|snapshot\|archive>`, `sync-devmem`, `mcp-serve [--profile core\|standard\|full]` | Optional network/DoH enforcement, allowlisted T3 elevation, atomic prod rollout ledger, stdio MCP 2.0 |
+
+### Developer & Release CLI (`maint-dev.exe`, requires `--features dev-ops`)
+- `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
+- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]` (defaults conservatively to **`PATCH`** `0.x.Y -> 0.x.Y+1`; outputs `bumpClassification` distinguishing `small` / `medium` / `large` file-impact tiers)
+- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`
+
+### Conservative SemVer Impact Matrix (`release` & `changelog preview`)
+
+| Impact Tier | Triggered By Modified Files & Commits | Default `maint-dev release` Bump | Opt-in Bump |
+| :--- | :--- | :--- | :--- |
+| **`small` (`PATCH`)** | Docs, CI, `benches/`, tests, bugfix/perf/refactor, or single-crate `feat` | `0.x.Y -> 0.x.(Y+1)` | `--bump-patch` (default) |
+| **`medium` (`MINOR`)** | Cross-crate `feat` (`>= 3` runtime crates, or public CLI/MCP/`policy.rs`/`rules.rs` contract + `>= 250` LOC) | `0.x.Y -> 0.x.(Y+1)` (advisory only) | `--follow-commits` or `--bump-minor` |
+| **`large` (`MAJOR`)** | Explicit `!` / `BREAKING CHANGE` or incompatible schema/CLI removal | Blocked without guard | `--bump-major --confirm-major` |
+
+---
+
+## 3. Dynamic MCP 2.0 Server (`maint mcp-serve`)
+
+`maint mcp-serve` exposes tools dynamically according to `--profile core|standard|full` (`policy.mcp.profile`, default `standard`), `policy.mcp.expose_mutation_tools`, and live host capabilities:
+
+### Tools by Exposure Profile
+- **Core Read-Only (`Core`, always registered)**:
+  - `maint_audit`: Run scoped telemetry & zoned health check (`Quick|Full|Security|Network|Context`).
+  - `maint_reports`: Paginated inspection of `logs`, `memcache`, `gc`, or `sessions`.
+  - `maint_plan`: Generate fingerprinted 30m-TTL dry-run remediation plans (`summaryOnly` supported).
+- **Mutating & Policy Extensions (when `expose_mutation_tools = true`; default `dryRun = true`, require explicit `approve = true` to mutate)**:
+  - `maint_maintain`: Unified action router (`autogc`, `clean`, `governor`, `distill`).
+  - `maint_zones`: Manage custom zones, audit rules, AutoGC path rules, `wsl_clean`, and watermarks (`discover_autogc_paths`, `probe_candidate`, `register_*`).
+  - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
+  - `maint_apply_plan` & `maint_rollback_plan` (`Standard`/`Full`).
+  - `maint_net_config` (`Standard`/`Full`): `get`, `list_presets` (`neutral`, `local_ports`, `proxypair_doh`), `apply_preset`, and `set_config` with LKG validation + daemon hot-reload.
+- **Standard Dynamic Consolidated Inspector (`Standard` + `Full`)**:
+  - `maint_inspect`: Single capability-scoped router (`capabilities`, `daemons`, `tasks`, `context`, `dedup`, `path_collisions`, `eventlog`, `extensions`, plus `net` if opted in, `verify_prod`/`releases` if deployed, and `changelog` on `dev-ops` builds).
+- **Full Granular Compatibility (`Full`)**:
+  - `maint_capabilities`, `maint_daemon_status`, `maint_dedup`, `maint_context`, `maint_tasks_status`, and (when active) `maint_net_verify`, `maint_verify_prod`, `maint_releases`, `maint_changelog_preview`.
+
+### MCP Resources & Prompts
+- **Resources**: `maint://config/{capabilities,zones,rules,extensions,schema}`, `maint://reports/{audit-latest,autogc-latest}`, `maint://analytics/sessions`, plus optional `maint://releases/deployments` and host manual anchor when configured.
+- **Prompts**: `maint_routine_checkup`, `maint_disk_triage`.
+
+---
+
+## 4. `22` Governance Constraints (`CON-*`) & Persistence Stores
+
+Bidirectional SSOT parity is enforced between `CONSTRAINT_SPECS` (`crates/maint-analytics/src/audit/rules.rs`) and `governance-matrix.json`:
+
+| Domain | Rule IDs & Default Tier |
+| :--- | :--- |
+| **Disk & Storage (`3`)** | `CON-DISK-01` (`T2`), `CON-DISK-02` (`T2_USER_APPROVAL_GATED`), `CON-DISK-03` (`T3_ELEVATED_BATCH`) |
+| **Compute & GPU (`2`)** | `CON-CPU-01` (`T0_READONLY`), `CON-GPU-01` (`T0_READONLY`) |
+| **Memory & Pools (`4`)** | `CON-MEM-01` (`T3_ELEVATED_BATCH`), `CON-MEM-02` (`T1_USER_AUTO_SAFE`), `CON-MEM-03` (`T0_READONLY`), `CON-MEM-04` (`T1_USER_AUTO_SAFE`) |
+| **Network & Ports (`4`, skipped if neutral)** | `CON-PORT-01` (`T0_READONLY`), `CON-PORT-02` (`T3_ELEVATED_BATCH`), `CON-PORT-03` (`T3_ELEVATED_BATCH`), `CON-PORT-04` (`T3_ELEVATED_BATCH`) |
+| **Security & Elevation (`2`)** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`), `CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
+| **Logs, Agents, Inference, WSL & Context (`7`)** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-02` (`T0_READONLY`), `CON-INF-01` (`T1_USER_AUTO_SAFE`), `CON-WSL-01` (`T1_USER_AUTO_SAFE`), `CON-CTX-01` (`T0_READONLY`), `CON-CTX-02` (`T0_READONLY`) |
+
+- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`history-metrics.jsonl`, `runtime-trend.jsonl`, `boot-snapshots.jsonl`, `gc-ledger.jsonl`, `deploy-audit.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, and `usage-ledger.sqlite` (WAL mode with automatic unlocked `VACUUM` at `>= 20%` freelist).

@@ -5,6 +5,17 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **core,analytics,cli**: Stage 28 neutral core generalization, single-overlay `init --discover` migration, and on-demand `maint_extensions` MCP control (`dryRun=true` + shell-wrapper guard) with dynamic 9->10 tool exposure.
+- **win32,analytics**: Stage 29 DXGI 1.1 GPU probing (`dxgi_gpu.rs`, `<2 ms` primary path before WMI), primary `IOCTL_STORAGE_QUERY_PROPERTY` (`id=49`) NVMe thermal reads, native `%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` DriverStore enumeration (eliminating `pnputil.exe` subprocesses), multi-source `list_installed_app_footprints`, `.NET`/`CMake`/`Unreal`/`custom_project_markers`, and T0 `find_dangling_reparse_points`.
+- **core,win32,analytics,cli**: Canonical path library (`HomePaths`, `OutPaths`, `RepoPaths`) + `maint-win32::constants` SSOT consolidation, plus conservative file-impact SemVer classification (`ChangeImpactTier::{Small, Medium, Large}`, `classify_bump_from_commits_and_diff`) across `changelog preview` and `release`.
+
+### Performance
+- **win32,analytics**: Parallelized `build_security_section` and overlapped `run_runtime_governor` probes inside the 500 ms PDH window (`live_audit_security` `1031 ms -> ~502 ms`, `live_governor_dry` `1668 ms -> ~847 ms`), added zero-alloc UTF-16 `\\?\` WOF probing & search pattern builders (`to_win32_search_pattern_into`), `FILE_FLAG_SEQUENTIAL_SCAN` + volume/HDD-capped `dedup` streams, shared TTL `$MFT` FRN snapshots (`enum_ntfs_mft_frn_index_cached`), and Win32 `FindFirstFileExW` replacements for `%WINDIR%\Installer` and dev-drive directory walks.
+
+### Documentation & CI
+- **docs,ci**: Rebuilt bilingual (`EN` / `zh-CN`) architecture chronicle, config-driven guide, Win32 internals, agent guide (`AGENTS.md`, `docs/agent-guide*.md`), telemetry contract, contributor/security policies, updated `.github/workflows/{ci,bench,release}.yml` for `maint-dev.exe`, and extended `docs-verify` to validate bilingual verification dates across 34 repo files.
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

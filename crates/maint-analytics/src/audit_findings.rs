@@ -177,7 +177,6 @@ fn is_orphan_app_candidate(
         "anthropic",
         "openai",
         "cursor",
-        "antigravity",
         "code",
         "clash",
         "git",
@@ -206,6 +205,23 @@ fn is_orphan_app_candidate(
         "cache",
     ];
     if VENDOR_SAFELIST.iter().any(|s| leaf_lower.contains(s)) {
+        return false;
+    }
+    if policy
+        .blindspot_vendor_safelist_extra
+        .iter()
+        .chain(
+            policy
+                .agent_adapters
+                .iter()
+                .filter(|a| a.enabled)
+                .flat_map(|a| a.vendor_safelist_names.iter()),
+        )
+        .any(|s| {
+            let low = s.trim().to_ascii_lowercase();
+            !low.is_empty() && leaf_lower.contains(&low)
+        })
+    {
         return false;
     }
     if installed_lower
@@ -243,7 +259,7 @@ fn scan_blind_spot_dirs(
     let installed_cell: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let get_installed = || {
         installed_cell.get_or_init(|| {
-            maint_win32::list_installed_display_names()
+            maint_win32::list_installed_app_footprints()
                 .into_iter()
                 .map(|s| s.to_ascii_lowercase())
                 .filter(|s| s.len() >= 3)
@@ -257,22 +273,19 @@ fn scan_blind_spot_dirs(
         (PathBuf::from(appdata), "Roaming大目录: ", true),
         (home.join(".config"), "~/.config大目录: ", false),
     ] {
-        if let Ok(rd) = fs::read_dir(&base) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let nm = ent.file_name().to_string_lossy().into_owned();
-                let low = nm.to_ascii_lowercase();
-                if base == home && !nm.starts_with('.') && low != "scoop" {
-                    continue;
-                }
-                if known_skip.contains(low.as_str()) || policy.is_protected_path(&p) {
-                    continue;
-                }
-                targets.push((format!("{prefix}{nm}"), low, p, is_appdata_scope));
+        for ent in list_top_level_entries_win32(&base) {
+            if !ent.is_dir {
+                continue;
             }
+            let p = base.join(&ent.name);
+            let low = ent.name.to_ascii_lowercase();
+            if base == home && !ent.name.starts_with('.') && low != "scoop" {
+                continue;
+            }
+            if known_skip.contains(low.as_str()) || policy.is_protected_path(&p) {
+                continue;
+            }
+            targets.push((format!("{prefix}{}", ent.name), low, p, is_appdata_scope));
         }
     }
     let kopts = KernelDirScanOpts {
@@ -373,15 +386,12 @@ fn collect_dev_drive_cargo_zone(
         .filter(|cb| cb.is_dir());
     if let Some(ref cb) = dev_cargo_dir {
         let mut buckets: Vec<PathBuf> = Vec::new();
-        if let Ok(l1) = fs::read_dir(cb) {
-            for e1 in l1.flatten() {
-                if e1.path().is_dir() {
-                    if let Ok(l2) = fs::read_dir(e1.path()) {
-                        for e2 in l2.flatten() {
-                            if e2.path().is_dir() {
-                                buckets.push(e2.path());
-                            }
-                        }
+        for e1 in list_top_level_entries_win32(cb) {
+            if e1.is_dir {
+                let p1 = cb.join(&e1.name);
+                for e2 in list_top_level_entries_win32(&p1) {
+                    if e2.is_dir {
+                        buckets.push(p1.join(&e2.name));
                     }
                 }
             }
@@ -631,25 +641,47 @@ pub fn scan_audit_findings_dynamic(
     }
 
     if want_zone(ZONE_AI_AGENTS) {
-        let ocdb = env.home.join(r".local\share\opencode\opencode.db");
-        if ocdb.is_file() {
-            let b = ocdb.metadata().map(|m| m.len()).unwrap_or(0);
-            let f = make_finding(FindingInput {
-                id: "A5",
-                name: "Win opencode.db",
-                path: &ocdb,
-                bytes: b,
-                approval: "只报告",
-                elevate: false,
-                cleanable: false,
-                running_lock: false,
-                note: "受保护聊天记录 (A5 仅清理 event 表)",
-            });
-            by_zone
-                .entry(ZONE_AI_AGENTS.to_owned())
-                .or_default()
-                .push(f.clone());
-            items.push(f);
+        for ad in &policy.agent_adapters {
+            if !ad.enabled || ad.db_rel.trim().is_empty() {
+                continue;
+            }
+            for raw_sp in &ad.store_paths {
+                let exp = maint_core::config::expand_env_vars(raw_sp.trim());
+                let base = if let Some(rest) =
+                    exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\"))
+                {
+                    env.home.join(rest.replace('/', r"\"))
+                } else {
+                    PathBuf::from(exp)
+                };
+                for rel in ad.db_rel.split('|') {
+                    let r = rel.trim();
+                    if r.is_empty() {
+                        continue;
+                    }
+                    let db_p = base.join(r);
+                    if db_p.is_file() {
+                        let b = db_p.metadata().map(|m| m.len()).unwrap_or(0);
+                        let label = format!("Win {} ({})", ad.id, r);
+                        let f = make_finding(FindingInput {
+                            id: "A5",
+                            name: &label,
+                            path: &db_p,
+                            bytes: b,
+                            approval: "只报告",
+                            elevate: false,
+                            cleanable: false,
+                            running_lock: false,
+                            note: "受保护聊天记录 (A5 仅清理 event 表)",
+                        });
+                        by_zone
+                            .entry(ZONE_AI_AGENTS.to_owned())
+                            .or_default()
+                            .push(f.clone());
+                        items.push(f);
+                    }
+                }
+            }
         }
     }
 
@@ -668,6 +700,43 @@ pub fn scan_audit_findings_dynamic(
             .or_default()
             .extend(blind.clone());
         items.extend(blind);
+
+        let mut dangling_hits = Vec::new();
+        for probe_dir in [env.home.join("Desktop"), env.local_app.join("Programs")] {
+            for hit in maint_win32::find_dangling_reparse_points(&probe_dir, 2, 16) {
+                if !policy.is_protected_path(&hit) {
+                    dangling_hits.push(hit);
+                }
+            }
+        }
+        if !dangling_hits.is_empty() {
+            let preview: Vec<String> = dangling_hits
+                .iter()
+                .take(4)
+                .map(|p| p.display().to_string())
+                .collect();
+            let note = format!(
+                "检测到 {} 个失效 NTFS 符号链接/联接点(T0 只读): {}",
+                dangling_hits.len(),
+                preview.join("; ")
+            );
+            let f = make_finding(FindingInput {
+                id: "DanglingReparse",
+                name: "失效符号链接/联接点",
+                path: &dangling_hits[0],
+                bytes: 0,
+                approval: "只报告",
+                elevate: false,
+                cleanable: false,
+                running_lock: false,
+                note: &note,
+            });
+            by_zone
+                .entry(ZONE_CACHES_BLINDSPOT.to_owned())
+                .or_default()
+                .push(f.clone());
+            items.push(f);
+        }
     }
 
     if full_scan && want_zone(ZONE_OS_TEMP) && maint_win32::is_current_process_admin() {
@@ -692,6 +761,37 @@ pub fn scan_audit_findings_dynamic(
                 .push(f.clone());
             items.push(f);
         }
+    }
+
+    for cm in crate::shared::execute_custom_measures_for_phase(policy, "probe", true, false) {
+        let name = if cm.label.is_empty() {
+            format!("CustomProbe: {}", cm.id)
+        } else {
+            format!("CustomProbe: {} ({})", cm.label, cm.id)
+        };
+        let note = if cm.output_excerpt.is_empty() {
+            cm.status.clone()
+        } else {
+            format!("{}: {}", cm.status, cm.output_excerpt)
+        };
+        let f = make_finding(FindingInput {
+            id: "CUSTOM",
+            name: &name,
+            path: &env.home,
+            bytes: 0,
+            approval: "只报告",
+            elevate: false,
+            cleanable: false,
+            running_lock: false,
+            note: &note,
+        });
+        let zkey = if cm.zone_id.is_empty() {
+            ZONE_CACHES_BLINDSPOT.to_owned()
+        } else {
+            cm.zone_id
+        };
+        by_zone.entry(zkey).or_default().push(f.clone());
+        items.push(f);
     }
 
     (summarize_audit_findings(policy, items), by_zone)
@@ -837,20 +937,10 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
         if excl_rx.as_ref().is_some_and(|r| r.is_match(&low)) {
             return;
         }
-        let Ok(children) = fs::read_dir(app_dir) else {
-            return;
-        };
-        let mut vers: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        for ch in children.flatten() {
-            let p = ch.path();
-            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if p.is_dir() && ver_rx.is_match(nm) {
-                let mt = ch
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                vers.push((mt, p));
+        let mut vers: Vec<(u64, PathBuf)> = Vec::new();
+        for ch in list_top_level_entries_win32(app_dir) {
+            if ch.is_dir && ver_rx.is_match(&ch.name) {
+                vers.push((ch.write_ft, app_dir.join(&ch.name)));
             }
         }
         if vers.len() >= 2 {
@@ -889,18 +979,14 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
             continue;
         }
         inspect_dir(&root);
-        if let Ok(l1) = fs::read_dir(&root) {
-            for e1 in l1.flatten() {
-                let p1 = e1.path();
-                if p1.is_dir() {
-                    inspect_dir(&p1);
-                    if max_d >= 2 {
-                        if let Ok(l2) = fs::read_dir(&p1) {
-                            for e2 in l2.flatten() {
-                                if e2.path().is_dir() {
-                                    inspect_dir(&e2.path());
-                                }
-                            }
+        for e1 in list_top_level_entries_win32(&root) {
+            if e1.is_dir {
+                let p1 = root.join(&e1.name);
+                inspect_dir(&p1);
+                if max_d >= 2 {
+                    for e2 in list_top_level_entries_win32(&p1) {
+                        if e2.is_dir {
+                            inspect_dir(&p1.join(&e2.name));
                         }
                     }
                 }
@@ -918,14 +1004,11 @@ fn collect_dev_stale_venvs(policy: &Policy) -> Vec<AuditFinding> {
         if !root.is_dir() {
             continue;
         }
-        let Ok(l1) = fs::read_dir(&root) else {
-            continue;
-        };
-        for proj in l1.flatten() {
-            let pp = proj.path();
-            if !pp.is_dir() {
+        for proj in list_top_level_entries_win32(&root) {
+            if !proj.is_dir {
                 continue;
             }
+            let pp = root.join(&proj.name);
             let venv = pp.join(".venv");
             let cfg = venv.join("pyvenv.cfg");
             if !cfg.is_file() {

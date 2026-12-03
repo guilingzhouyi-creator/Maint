@@ -41,7 +41,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
 
     match cli.cmd {
         Cmd::Init {
-            discover: _,
+            discover,
             force,
             network_mode,
             network_preset,
@@ -67,6 +67,20 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
             };
             let init_rep =
                 init_maint_home_with_network(main_dir, &registry, force, resolved_net_mode)?;
+            let ext_rep = if discover {
+                let rep = maint_analytics::discovery::discover_suggested_extensions(
+                    &home,
+                    main_dir,
+                    registry.dev_drive_root.as_deref().map(std::path::Path::new),
+                );
+                let _ = maint_analytics::discovery::apply_discovered_extensions_to_local_overlay(
+                    main_dir, &rep, force,
+                )?;
+                let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+                Some(rep)
+            } else {
+                None
+            };
             let payload = json!({
                 "ok": true,
                 "maintHome": main_dir.display().to_string(),
@@ -74,6 +88,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<i32> {
                 "outDir": out_dir.display().to_string(),
                 "initialized": init_rep,
                 "capabilities": registry,
+                "discoveredExtensions": ext_rep,
             });
             print_value(&payload, g_fmt, g_agent)?;
             Ok(0)

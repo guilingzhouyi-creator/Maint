@@ -3,7 +3,9 @@
 
 use crate::os_env::to_wide_nul;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFinalPathNameByHandleW, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS,
@@ -175,7 +177,7 @@ pub fn read_usn_dirty_parents(
         UsnJournalID: journal_id,
     };
     let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
-    const SLAB_U64S: usize = 8192; // 64 KiB aligned buffer
+    const SLAB_U64S: usize = crate::constants::KERNEL_DIR_INFO_SLAB_U64; // 64 KiB aligned buffer
     if raw_buf.len() < SLAB_U64S {
         raw_buf.resize(SLAB_U64S, 0);
     }
@@ -314,31 +316,17 @@ impl std::hash::Hasher for FrnIdHasher {
     }
 }
 
-/// Reconstruct file paths under `root` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`)
-/// without recursive directory `CreateFileW` opens. Gracefully returns `None` on ReFS, unprivileged
-/// Medium-IL handles, or non-root / malformed paths so callers fall back to `walk_files_worksteal`.
-#[must_use]
-pub fn enum_ntfs_mft_frn_index(
-    root: &std::path::Path,
-    max_records: usize,
-) -> Option<Vec<MftFrnFileEntry>> {
-    use std::collections::HashMap;
+/// Reconstruct file paths on NTFS drive `drv_letter` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`).
+fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<MftFrnFileEntry>> {
     use std::hash::BuildHasherDefault;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
-    let abs = std::path::absolute(root).ok()?;
-    let abs_s = abs.to_string_lossy();
-    let clean = abs_s.strip_prefix(r"\\?\").unwrap_or(&abs_s);
-    let bytes = clean.as_bytes();
-    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-        return None;
-    }
-    let drv_letter = (bytes[0] as char).to_ascii_uppercase();
-    let drv_colon = format!("{drv_letter}:");
-    let drv_root = format!("{drv_letter}:\\");
-    if crate::filesystem_ntfs::is_refs_volume_path(&abs) {
+    let drv_upper = drv_letter.to_ascii_uppercase();
+    let drv_colon = format!("{drv_upper}:");
+    let drv_root = format!("{drv_upper}:\\");
+    if crate::filesystem_ntfs::is_refs_volume_path(std::path::Path::new(&drv_root)) {
         return None;
     }
 
@@ -349,7 +337,7 @@ pub fn enum_ntfs_mft_frn_index(
         HighUsn: i64::MAX,
     };
     let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
-    const SLAB_U64S: usize = 8192;
+    const SLAB_U64S: usize = crate::constants::KERNEL_DIR_INFO_SLAB_U64;
     if raw_buf.len() < SLAB_U64S {
         raw_buf.resize(SLAB_U64S, 0);
     }
@@ -449,8 +437,6 @@ pub fn enum_ntfs_mft_frn_index(
         let _ = CloseHandle(h);
     }
 
-    let root_norm_low = clean.trim_end_matches('\\').to_ascii_lowercase();
-    let is_drive_root = root_norm_low.len() == 2;
     let mut out = Vec::with_capacity(raw_files.len().min(16_384));
     let mut seg_stack: Vec<&str> = Vec::with_capacity(24);
     let mut path_str = String::with_capacity(192);
@@ -483,15 +469,6 @@ pub fn enum_ntfs_mft_frn_index(
             path_str.push('\\');
         }
         path_str.push_str(fname.as_str());
-        if !is_drive_root {
-            let low = path_str.to_ascii_lowercase();
-            let prefix_len = root_norm_low.len();
-            if !low.starts_with(&root_norm_low)
-                || low.as_bytes().get(prefix_len).copied() != Some(b'\\')
-            {
-                continue;
-            }
-        }
         out.push(MftFrnFileEntry {
             path: std::path::PathBuf::from(&path_str),
             frn,
@@ -500,6 +477,101 @@ pub fn enum_ntfs_mft_frn_index(
         });
     }
     Some(out)
+}
+
+type MftSnapshotCache = RwLock<HashMap<(char, usize), (Instant, Arc<Vec<MftFrnFileEntry>>)>>;
+static MFT_SNAPSHOT_CACHE: OnceLock<MftSnapshotCache> = OnceLock::new();
+
+fn filter_mft_entries_for_root(
+    all: &[MftFrnFileEntry],
+    root_norm_low: &str,
+) -> Vec<MftFrnFileEntry> {
+    if root_norm_low.len() == 2 {
+        return all.to_vec();
+    }
+    let prefix_len = root_norm_low.len();
+    all.iter()
+        .filter(|e| {
+            let low = e.path.to_string_lossy().to_ascii_lowercase();
+            low.starts_with(root_norm_low) && low.as_bytes().get(prefix_len).copied() == Some(b'\\')
+        })
+        .cloned()
+        .collect()
+}
+
+fn parse_drive_and_root_norm(root: &std::path::Path) -> Option<(char, String)> {
+    let abs = std::path::absolute(root).ok()?;
+    let abs_s = abs.to_string_lossy();
+    let clean = abs_s.strip_prefix(r"\\?\").unwrap_or(&abs_s);
+    let bytes = clean.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let drv = (bytes[0] as char).to_ascii_uppercase();
+    let norm_low = clean.trim_end_matches('\\').to_ascii_lowercase();
+    Some((drv, norm_low))
+}
+
+/// Drop all cached drive-level NTFS `$MFT` snapshots.
+pub fn invalidate_ntfs_mft_cache() {
+    if let Some(lock) = MFT_SNAPSHOT_CACHE.get() {
+        if let Ok(mut guard) = lock.write() {
+            guard.clear();
+        }
+    }
+}
+
+/// Read an already-cached drive-level `$MFT` snapshot filtered to `root` without issuing new kernel IOCTLs.
+#[must_use]
+pub fn peek_cached_ntfs_mft_for_root(
+    root: &std::path::Path,
+    max_records: usize,
+    ttl_sec: f64,
+) -> Option<Vec<MftFrnFileEntry>> {
+    let (drv, root_norm_low) = parse_drive_and_root_norm(root)?;
+    let ttl = Duration::from_secs_f64(ttl_sec.clamp(0.0, 300.0));
+    let cache = MFT_SNAPSHOT_CACHE.get()?;
+    let guard = cache.read().ok()?;
+    let (ts, arc) = guard.get(&(drv, max_records))?;
+    (ts.elapsed() <= ttl).then(|| filter_mft_entries_for_root(arc, &root_norm_low))
+}
+
+/// TTL-cached NTFS `$MFT` enumeration (`FSCTL_ENUM_USN_DATA`) sharing one drive snapshot across `audit` / `kondo` / `dedup`.
+#[must_use]
+pub fn enum_ntfs_mft_frn_index_cached(
+    root: &std::path::Path,
+    max_records: usize,
+    ttl_sec: f64,
+) -> Option<Vec<MftFrnFileEntry>> {
+    if ttl_sec > 0.0 {
+        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, max_records, ttl_sec) {
+            return Some(hit);
+        }
+    }
+    let (drv, root_norm_low) = parse_drive_and_root_norm(root)?;
+    let entries = enum_ntfs_mft_drive_raw(drv, max_records)?;
+    let arc = Arc::new(entries);
+    if ttl_sec > 0.0 {
+        let cache = MFT_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() >= 2 {
+                guard.clear();
+            }
+            guard.insert((drv, max_records), (Instant::now(), Arc::clone(&arc)));
+        }
+    }
+    Some(filter_mft_entries_for_root(&arc, &root_norm_low))
+}
+
+/// Reconstruct file paths under `root` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`)
+/// without recursive directory `CreateFileW` opens. Gracefully returns `None` on ReFS, unprivileged
+/// Medium-IL handles, or non-root / malformed paths so callers fall back to `walk_files_worksteal`.
+#[must_use]
+pub fn enum_ntfs_mft_frn_index(
+    root: &std::path::Path,
+    max_records: usize,
+) -> Option<Vec<MftFrnFileEntry>> {
+    enum_ntfs_mft_frn_index_cached(root, max_records, 0.0)
 }
 
 #[cfg(test)]

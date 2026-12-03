@@ -27,21 +27,24 @@ pub use capabilities::{
 };
 #[cfg(feature = "dev-ops")]
 pub use changelog::{
-    compose_release_body, extract_commit_details, extract_unreleased_body,
-    parse_commits_for_changelog, parse_conventional_commit, parse_git_log_records,
-    recommend_bump_from_commits, render_commits_markdown, sync_unreleased_section,
-    validate_commit_message, GitCommitInput, ParsedCommit, RecommendedBump,
+    classify_bump_from_commits_and_diff, compose_release_body, extract_commit_details,
+    extract_unreleased_body, parse_commits_for_changelog, parse_conventional_commit,
+    parse_git_log_records, recommend_bump_from_commits, render_commits_markdown,
+    sync_unreleased_section, validate_commit_message, BumpClassificationReport, ChangeImpactTier,
+    GitCommitInput, ParsedCommit, RecommendedBump,
 };
 pub use changelog::{
     extract_version_section, lint_changelog_text, rewrite_unresolvable_doc_links_for_prod,
     ChangelogLintReport,
 };
 pub use config::{
-    catalog, expand_env_vars, normalize_win_path, CleanBehaviorCfg, DeployPipelineCfg,
-    DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry, GovernanceMatrix,
-    HardwareGuardCfg, HotReloadCfg, LocaleTriplet, LoggingPolicy, PathPrefixTrie, Policy,
-    PortsConfig, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg, DEFAULT_OUT_DIR,
-    DEFAULT_PROXYPAIR_DIR,
+    catalog, expand_env_vars, normalize_win_path, AgentAdapterSpec, CleanBehaviorCfg,
+    ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
+    DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry,
+    GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg, InferenceGovCfg, LocaleTriplet,
+    LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec, OutPaths, PathPrefixTrie, Policy,
+    PortsConfig, RepoPaths, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
+    DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -101,8 +104,9 @@ pub use rules::{
 pub use store::RollingStore;
 pub use sync::{
     find_repo_root_near, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
-    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, strip_utf8_bom,
-    sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
+    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_reader_raw,
+    strip_utf8_bom, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in, write_atomic_utf8,
+    TempSandboxDir,
 };
 pub use version::SemVer3;
 #[cfg(feature = "dev-ops")]

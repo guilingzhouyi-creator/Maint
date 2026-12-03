@@ -1,0 +1,86 @@
+# Config-Driven Architecture & Machine-Agnostic Generalization
+
+[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
+
+> Last Verified: 2026-12-03 (`v0.13.0+`)
+>
+> `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
+
+---
+
+## 1. Layered SSOT Configuration & Overlay Model
+
+Every `<MAINT_HOME>\config\` directory separates **portable baseline defaults** from **host-specific overlays**:
+
+| File | Scope | Shared or Host-Local? | Loaded Via |
+| :--- | :--- | :--- | :--- |
+| `policy.json` | Thresholds, schedules, AutoGC, `network_profile`, adapters | Portable SSOT baseline | `global_policy_pool().snapshot_for(home)` |
+| `policy.local.json` | Dev Drive root (`dev_drive_root`), extra protected paths, custom zones/rules/AutoGC paths, preset overrides | **Host-local** (preserved on upgrades) | Deep JSON merge over `policy.json` |
+| `logging-policy.json` (+ `.local.json`) | Log rotation, retention, sensitive redaction | Portable + host overlay | Merged alongside policy |
+| `governance-matrix.json` | Canonical metadata for all `22` `CON-*` rules | Portable SSOT (`ssot_drift` tested) | `cached_governance_matrix` |
+| `elevation-registry.json` | Capability-derived registered elevated tasks | Host capability derived | `ElevationRegistry::load` |
+| `ports.json` (+ `dns-doh-config.json`) | Optional normalized port roles, bindings, DoH templates | **Created only when opted in** | `cached_ports_config`, `cached_doh_config` |
+
+### Key Generalization Rules
+- **Machine-Agnostic Core (`Policy::default()`)**: Ships with empty host-specific paths (`dev_drive_root: ""`, `manual_path: ""`) and `network_profile.enabled = false`.
+- **Upgrades Preserve User State**: `maint deploy` never overwrites existing `config\policy.json`, `config\policy.local.json`, or `config\logging-policy.local.json`.
+- **Fail-Closed Path Guard (`PathPrefixTrie`)**: Mutations require `protected_prefixes` to be non-empty; every target resolves and checks `O(depth)` component-wise case-insensitive prefix matching inside `PathPrefixTrie` (`crates/maint-core/src/config/prefix_trie.rs`) before any deletion or extent clone.
+
+---
+
+## 2. Neutral Network Defaults & First-Install Disclosure
+
+Earlier scripts coupled host maintenance directly to a specific local proxy/DoH stack. Stages 22–23 refactored networking into a purely config-driven subsystem:
+
+```mermaid
+flowchart LR
+    Init["maint init --discover"] --> Probe["Probe Listening Ports (iphlpapi)<br/>+ Capabilities"]
+    Probe --> Disclose["Emit NetworkManagementDisclosure<br/>(active listeners + neutral default)"]
+    Disclose -->|"Default / --network-mode ask"| Neutral["neutral preset<br/>network_profile.enabled = false"]
+    Disclose -->|"--network-mode skip"| Neutral
+    Disclose -->|"--network-mode managed / local_ports"| LocalPorts["local_ports preset<br/>Generic loopbacks + DoH policy"]
+    Disclose -->|"--network-preset proxypair_doh"| ProxyPair["proxypair_doh preset<br/>Bridge + Upstream + WinDivert + DoH"]
+    Neutral -.->|"Runtime Reconfigure"| McpNet["MCP maint_net_config<br/>(list_presets / apply_preset / set_config)"]
+```
+
+- **First-Install Transparency**: `init --discover` inventories listening TCP sockets (emitting `NetworkManagementDisclosure` in both `InitReport` and `capabilities`) and asks whether the user/agent wants normalized port & DNS/DoH governance or wants `pc-maintenance-rs` to leave host networking untouched.
+- **Preset Convergence vs. Core Neutrality**: Site-specific client names, DoH provider URLs, and port assignments live inside named builders (`preset_local_ports()`, `preset_proxypair()`) or user-supplied JSON via `maint_net_config`—never inside `Policy::default()`.
+- **Table-Driven Validation**: `ClientPortBinding` (`JsonField`, `YamlKey`, `CliFlag`, `EnvVar`, `RegValue`) and `DohGuardPolicyCfg` let `net-verify`, `maintd-sys::supervisor`, and `maintd-user::cascade` enforce heterogeneous network stacks through data rather than hardcoded process names.
+
+---
+
+## 3. Generic Kernel Primitives (`maint-core`)
+
+To guarantee zero-copy hot reads, thread safety, and testability across platforms, `maint-core` exposes reusable typed abstractions:
+
+### Bounded Config Caching (`ConfigSnapshotCache<T>`)
+- `crates/maint-core/src/pool.rs` provides a generic `Arc<T>` snapshot cache indexed by home path and guarded by mtime/size/content checks (`PoolStats` tracks hits, misses, and bounded evictions).
+- `Policy`, `PortsConfig`, `DnsDohConfig`, and `GovernanceMatrix` share this primitive, calling `.invalidate(...)` whenever `maint_net_config`, `maint_zones`, or `maint_extensions` commits an atomic config update.
+
+### Lock-Safe Typed Buffer & Regex Pools (`ObjectPool<T>`)
+Hot paths reuse pre-allocated heap buffers instead of reallocating per syscall or rule:
+- `AlignedU64Pool`: 8-byte aligned `Vec<u64>` slabs for Win32 `FileIdBothDirectoryInfo` and `NtQuerySystemInformation`.
+- `U16ScratchPool`: wide UTF-16 path scratch buffers (`to_extended_wide_into`).
+- `ByteBufferPool`: WinHTTP & log streaming chunks.
+- `RegexPool`: compiled regex deduplication across catalog rules and redaction rules.
+
+### Typed Guarded Paths & Compact Interning (`arena.rs`)
+- **Typestate Wrappers (`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`)**: Enforces compile-time separation between unverified user/config paths and paths cleared by `PathPrefixTrie`.
+- **Stack Strings (`InlineText<N>`) & Zero-SipHash Tables (`U64PassBuild`)**: Avoid heap churn during high-frequency process/path lookups.
+
+### Declarative Probe IR & Projections (`probe_ir.rs`)
+All filesystem discovery and cleanup rules share a pure intermediate representation decoupled from Win32 I/O:
+
+- **`PathOriginSpec`**: `WindowsDir`, `LocalAppData`, `AppData`, `UserHome`, `ProgramData`, `DevRoot`, `ToolCache`, `Absolute` (`detectPaths` supports multi-anchor `winapp2`-style existence checks).
+- **`RuleMatcherSpec`**: `DirSize`, `AgedEntries`, `KeepNewestSubdirs`, `VersionedSubdirs`, `ZombieEmptyDirs`, `AgedLogsAndBackups`, `GlobFiles` (zero-heap `glob_match_ci`), `RecycleBinQuery`, `SqliteTablePrune`, `SqliteHealth`.
+- **`RuleEvalOpts` & `ProbeProjection<Ctx>`**: `evaluate_rule_matcher_pure_with_opts` executes purely against `FileSystemPort` + `ClockPort` in unit tests (`pal::testing`), while production injects `HostRuleEvaluator` (backed by Win32 `get_dir_stats_kernel` + `FileId` dedup) and projects a single `ProbeEvaluation` generically into either `AuditFinding` or `AutoGcCandidate`.
+
+---
+
+## 4. Runtime Extensibility Without Recompiling
+
+Users and coding agents can extend zones, audit rules, AutoGC paths, agent adapters, and custom diagnostic/cleanup measures at runtime strictly inside `policy.local.json`:
+- **CLI**: `maint init --discover` (discovers installed agents/optional plugins into `policy.local.json`), `maint zones list`, `maint zones probe --path <DIR>`, `maint zones discover-autogc`, `maint zones register-autogc --json-file <SPEC>`, `maint zones unregister-autogc --id <ID>`.
+- **MCP (`maint_zones` + on-demand `maint_extensions`)**:
+  - `maint_zones` supports `validate`, `probe_candidate`, `discover_autogc_paths`, `register_zone`, `register_rule`, `register_autogc_path`, and `set_wsl_policy` / `set_autogc_policy`.
+  - `maint_extensions` dynamically activates in `Standard` when extensions are configured (or via `extensions_exposure = "always"`), supporting `discover_optional`, `apply_discovered`, `upsert_adapter`/`toggle_adapter`, `upsert_custom_measure` (blocking `cmd`/`powershell`/`pwsh`/shell metacharacters), and `set_component_policy`—every write defaulting to `dryRun: true` + `approve: true` with `PathPrefixTrie` & `validate()` protection.

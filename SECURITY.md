@@ -1,28 +1,36 @@
 # Security Policy
 
+[English](SECURITY.md) · [简体中文](SECURITY.zh-CN.md)
+
 ## Architectural Trust Boundaries
 
-`pc-maintenance-rs` enforces explicit privilege separation and fail-closed mutation safety:
+`pc-maintenance-rs` enforces explicit privilege separation, fail-closed path guards, and reversible remediation semantics:
 
 1. **Dual-IL Privilege Split**:
-   - `maintd-user.exe` runs at **Medium Integrity Level** (standard user privilege) for OS/process/PDH telemetry, timezone/proxy cascades, and log/session distillation.
-   - `maintd-sys.exe` and `maint.exe uac-batch` operate at **High Integrity Level** solely for whitelisted administrative tasks (network proxy/DoH rules, volume LZX compression, Defender Dev Drive exclusions, and atomic binary synchronization).
-2. **Default Read-Only & Reversible Execution**:
-   - `clean`, `apply`, and `autogc` default to non-mutating `--dry-run` behavior (`--dry-run` always overrides `--approve`).
-   - `plan` / `apply` generates SHA-256 fingerprinted plans with a 30-minute TTL and moves cleaned targets into `<out_dir>\quarantine\<planId>\` with a `rollback.json` manifest before irreversible removal.
-   - `protected_prefixes` in `policy.json` (plus refusal to operate on empty, root, or traversal paths) blocks destructive access to protected paths (`exit 20` / `E_PROTECTED_PATH`).
-3. **Credential Redaction & Zero-Debug Binaries**:
-   - Session distillation and log redaction (`maint_core::redaction`) strip bearer tokens, API keys, URL passwords, and base64 payloads before writing reports or SQLite analytics.
-   - Release builds strip symbols and exclude test/debug routes (`zeroTest`, `DebugDirectory == 0`, verified natively by `maint.exe verify-prod`).
+   - `maintd-user.exe` executes strictly at **Medium Integrity Level** (standard user privilege) for OS/PDH telemetry, EcoQoS process governance, log/session distillation, and AutoGC candidate preparation.
+   - `maintd-sys.exe` and elevated `maint.exe uac-batch` operate at **High Integrity Level** solely for whitelisted administrative actions (opt-in network/DoH guard rules, DISM `/StartComponentCleanup`, verified unused OEM driver cleanup, reversible MSI quarantine, Defender Dev Drive tuning, and atomic binary replacement).
+   - No arbitrary IPC bridge allows unprivileged commands to inject shell scripts or unvalidated paths into `maintd-sys.exe`.
+2. **Dry-Run Default & Reversible Quarantine**:
+   - `clean`, `apply`, `autogc`, and `dedup` default to non-mutating dry-run inspection (`--dry-run` always takes precedence over `--approve`).
+   - `plan` / `apply` creates 30-minute TTL SHA-256 fingerprinted plans and moves file/directory cleanup targets into `<out_dir>\quarantine\<planId>\` with a machine-readable `rollback.json` receipt.
+   - Elevated `UacPlan` operations enforce strict static validators (`dism_component_cleanup` forbids `/ResetBase`; `remove_stale_drivers` accepts strictly `oem\d+\.inf` verified unused by active devices; `quarantine_orphan_msi` moves orphaned installers cleanly into `quarantine\<opId>\msi` with a rollback receipt rather than hard-deleting).
+3. **`PathPrefixTrie` Safelist & Neutral Network Defaults**:
+   - Any disk/extent mutation invokes `Policy::require_mutation_safelist()`, failing closed (exit code `20` / `E_PROTECTED_PATH`) if `protected_prefixes` is empty or if a target hits OS system roots, protected folders, reparse points, or active `.git/` metadata.
+   - `network_profile` ships neutral (`enabled: false`) by default; `maint_net_config` validates config changes cleanly with atomic last-known-good (`LKG`) backups before signaling daemon hot-reload.
+4. **Credential Redaction & Stripped Production Artifacts**:
+   - Log distillation, telemetry traces, and multi-agent SQLite analytics strip bearer tokens, API keys, URL credentials, and high-entropy secret patterns via `maint_core::redaction` before persisting reports.
+   - Production release binaries omit `dev-ops` tooling, strip symbols (`DebugDirectory == 0`), and exclude `testing` / `self-test` routes, verified natively via `maint.exe verify-prod`.
+
+---
 
 ## Reporting a Vulnerability
 
 Please **do not** disclose security vulnerabilities in public GitHub issues.
 
-Report privilege-escalation paths, path-traversal bypasses, command-injection risks, or secret-redaction gaps privately via **GitHub Security Advisories** (or open an issue requesting a private channel without posting exploit details). Include:
+Report privilege-escalation paths, path-traversal / `PathPrefixTrie` bypasses, `UacPlan` allowlist flaws, secret-redaction gaps, or unsafe Win32 memory handling privately via **GitHub Security Advisories** (or request a private contact channel in an issue without posting exploit details). Please include:
 
-- Affected crate/command and commit hash
-- OS version and integrity level (`Medium` vs `High`)
-- Minimal reproduction steps and expected vs. observed exit code/behavior
+- Affected crate/command and commit hash or `vX.Y.Z` tag
+- Windows version and integrity level (`Medium` vs `High`)
+- Minimal reproduction steps plus expected vs. observed exit code or behavior
 
-Confirmed reports affecting trust boundaries or destructive-action guards are prioritized immediately.
+Confirmed issues impacting trust boundaries or destructive-action guards are prioritized immediately.

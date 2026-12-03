@@ -1,0 +1,53 @@
+# 参与贡献（`pc-maintenance-rs`）
+
+[English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [Agent 导读](AGENTS.md)
+
+感谢关注并参与 `pc-maintenance-rs`。由于本项目作为 Windows 双完整性级别系统维护内核、存储调优器与 Agent 遥测后端运行，所有改动均须遵循以下工程红线与零退化门禁。
+
+---
+
+## 核心工程红线
+
+1. **工作区零 Panic 静态门禁**：
+   工作区统一在 `[workspace.lints]` 中将 `unwrap_used`、`expect_used`、`panic`、`panic_in_result_fn`、`todo`、`unimplemented` 与 `unsafe_op_in_unsafe_fn` 设为 **`deny`**。任何错误须通过 `maint_core::MaintError` 或显式安全回退传播；每处 `unsafe` 块须附精确的 `// SAFETY:` 不变式说明。
+2. **双向 SSOT 契约一致性**：
+   `crates/maint-analytics/src/audit/rules.rs` 中的 `CONSTRAINT_SPECS`（22 条 `CON-*`）必须与 `GovernanceMatrix::default_baseline()` / `governance-matrix.json` 保持严格双向同步，由 `ssot_drift` 测试强制把关。
+3. **中立默认核心与边缘覆盖隔离**：
+   严禁将个人目录、本机特定盘符、第三方站点进程或强制网络劫持写入核心源码默认值（`Policy::default()` / `policy.json`）。本机差异应通过 `maint init --discover`、`*.local.json`、`ports.json` 或 `NetworkPreset` 注入。
+4. **OS 无关层与 Win32 FFI 隔离**：
+   保持 `crates/maint-core` 纯 OS 无关（依赖 `pal::testing` 替身做单测）；所有 `windows` / `windows-sys` / `winreg` 与 `CREATE_NO_WINDOW` 原语集中在 `crates/maint-win32`；禁止在热路径拉起交互式 `powershell.exe` / `cmd.exe`。
+5. **生产域与开发域隔离及保守 SemVer 规范**：
+   - 生产 `maint.exe` 绝不携带 `dev-ops` 或 `testing` 路由；`release`、`bench`、`changelog` 独占于 **`maint-dev.exe`**（`--features dev-ops`），测试辅助逻辑锁定在 `#[cfg(feature = "testing")]`（保证 `DebugDirectory == 0` 且零 `.pdb`）。
+   - `0.x` 阶段严格保持保守版本号演进（默认 `PATCH` 递进 `0.13.Y -> 0.13.(Y+1)`）：文档、CI、局部优化与重构判为 `small` (`PATCH`)；跨 `>= 3` 个运行时 Crate 或涉及 `cli_args`/`mcp_server`/`policy`/`rules` 公共契约且 `>= 250` 行的 `feat` 才判为 `medium`（仅显式 `--follow-commits`/`--bump-minor` 升 `MINOR`）；破坏性移除（`!` / `BREAKING CHANGE`）判为 `large`（须显式 `--confirm-major`）。
+6. **文档卫生与双语同步**：
+   全部 Markdown 须保持无 BOM UTF-8、零占位词（禁止 `TODO`/`TBD`/`FIXME`/`待补`）、禁止硬编码 `file:///` URI；改动 CLI/MCP/规则契约时请同步更新对应 `*.md` 与 `*.zh-CN.md`。
+
+---
+
+## 提交 PR 前自检清单
+
+在仓库根目录执行以下命令（Windows 10/11 `pwsh`）：
+
+```powershell
+# 0. 克隆后首次启用 Conventional Commits 校验钩子
+git config core.hooksPath .githooks
+
+# 1. 代码格式化、零 Panic Clippy 与全量单元/集成测试
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
+cargo test --workspace --features "testing,dev-ops"
+
+# 2. 分别编译无调试生产二进制与开发版 maint-dev
+cargo build --workspace --release --bins --locked
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+
+# 3. 校验 CHANGELOG 契约与三层防退化基准门禁
+.\target\release\maint-dev.exe changelog lint --strict-version --format json
+.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
+
+# 4. 文档契约校验与生产部署校验（将 <MAINT_HOME> 替换为初始化主目录）
+.\target\release\maint.exe --home <MAINT_HOME> docs-verify --setup-dir .
+.\target\release\maint.exe --home <MAINT_HOME> verify-prod --expect-daemons
+```
+
+若改动涉及多个模块或性能优化，请在 Git Commit 正文中列出简洁真实的要点列表，以便 `maint-dev changelog` 与 `docs/releases/vX.Y.Z.md` 自动生成可溯源的发布档案。

@@ -1,12 +1,14 @@
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, Policy};
+use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, WinProcessInfo};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
+use maint_win32::os_env::run_command_capture_in_cwd_bounded;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 static EMPTY_CUSTOM_FAMILIES: BTreeMap<String, String> = BTreeMap::new();
 
@@ -32,12 +34,10 @@ pub fn classify_process_family_with<'a>(
         }
     }
     match base.to_ascii_lowercase().as_str() {
-        "antigravity" | "language_server" => "Antigravity",
         "code" => "Code",
         "cursor" => "Cursor",
         "windsurf" => "Windsurf",
         "claude" => "Claude",
-        "pf-serve-vulkan" | "magpie-bun" | "magpie" => "magpie",
         "vmmem" | "vmmemwsl" => "WSL2",
         "docker" | "dockerd" | "com.docker.backend" | "com.docker.build" => "Docker",
         "podman" | "podman-machine" => "Podman",
@@ -310,6 +310,111 @@ pub fn probe_inference_health(
     serde_json::from_slice::<Value>(&resp.body).map_err(|_| InferenceProbeError::InvalidJson)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMeasureExecOutcome {
+    pub id: String,
+    pub label: String,
+    pub zone_id: String,
+    pub phase: String,
+    pub status: String,
+    pub exit_ok: bool,
+    pub output_excerpt: String,
+}
+
+/// Safely execute enabled `policy.custom_measures` for `phase` (`probe`, `clean`, or `autogc`)
+/// directly via `Command` (no shell wrapper), honoring dry-run & approval gates.
+#[must_use]
+pub fn execute_custom_measures_for_phase(
+    policy: &Policy,
+    phase: &str,
+    dry_run: bool,
+    approve: bool,
+) -> Vec<CustomMeasureExecOutcome> {
+    let mut out = Vec::new();
+    for spec in &policy.custom_measures {
+        if !spec.enabled || !spec.phase.trim().eq_ignore_ascii_case(phase) {
+            continue;
+        }
+        if !dry_run && phase != "probe" && spec.requires_approve && !approve {
+            out.push(CustomMeasureExecOutcome {
+                id: spec.id.clone(),
+                label: spec.label.clone(),
+                zone_id: spec.zone_id.clone(),
+                phase: phase.to_owned(),
+                status: "SKIPPED_NEEDS_APPROVE".to_owned(),
+                exit_ok: false,
+                output_excerpt: "requires explicit --approve / approve=true".to_owned(),
+            });
+            continue;
+        }
+        let raw_args: Vec<String> = if dry_run && !spec.dry_run_args.is_empty() {
+            spec.dry_run_args
+                .iter()
+                .map(|a| expand_env_vars(a))
+                .collect()
+        } else if dry_run && phase != "probe" {
+            out.push(CustomMeasureExecOutcome {
+                id: spec.id.clone(),
+                label: spec.label.clone(),
+                zone_id: spec.zone_id.clone(),
+                phase: phase.to_owned(),
+                status: "DRYRUN".to_owned(),
+                exit_ok: true,
+                output_excerpt: format!("would run `{}`", spec.executable),
+            });
+            continue;
+        } else {
+            spec.args.iter().map(|a| expand_env_vars(a)).collect()
+        };
+        let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+        let exe_expanded = expand_env_vars(spec.executable.trim());
+        let cwd_buf = (!spec.working_dir.trim().is_empty())
+            .then(|| PathBuf::from(expand_env_vars(spec.working_dir.trim())))
+            .filter(|p| p.is_dir());
+        let timeout = std::time::Duration::from_secs(spec.timeout_sec.clamp(1, 120));
+        match run_command_capture_in_cwd_bounded(
+            &exe_expanded,
+            &arg_refs,
+            cwd_buf.as_deref(),
+            None,
+            timeout,
+        ) {
+            Some((ok, bytes)) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let excerpt: String = text.trim().chars().take(240).collect();
+                out.push(CustomMeasureExecOutcome {
+                    id: spec.id.clone(),
+                    label: spec.label.clone(),
+                    zone_id: spec.zone_id.clone(),
+                    phase: phase.to_owned(),
+                    status: if dry_run {
+                        "DRYRUN_OK".to_owned()
+                    } else if ok {
+                        "EXECUTED".to_owned()
+                    } else {
+                        "FAILED".to_owned()
+                    },
+                    exit_ok: ok,
+                    output_excerpt: excerpt,
+                });
+            }
+            None => {
+                out.push(CustomMeasureExecOutcome {
+                    id: spec.id.clone(),
+                    label: spec.label.clone(),
+                    zone_id: spec.zone_id.clone(),
+                    phase: phase.to_owned(),
+                    status: "SKIPPED_NOT_FOUND_OR_TIMEOUT".to_owned(),
+                    exit_ok: false,
+                    output_excerpt: format!("executable `{exe_expanded}` unavailable or timed out"),
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{classify_process_family, classify_process_family_with};
@@ -317,7 +422,7 @@ mod tests {
 
     #[test]
     fn classify_process_family_normalizes_general_dev_runtimes() {
-        assert_eq!(classify_process_family("Antigravity.exe"), "Antigravity");
+        assert_eq!(classify_process_family("Code.exe"), "Code");
         assert_eq!(classify_process_family("vmmemWSL"), "WSL2");
         assert_eq!(classify_process_family("com.docker.backend.exe"), "Docker");
         assert_eq!(classify_process_family("Cursor.exe"), "Cursor");

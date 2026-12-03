@@ -60,45 +60,69 @@ pub(super) fn compute_drive_space(
     (c_free, c_used, r_free, r_used)
 }
 
-pub(super) fn measure_opencode_db_mb(home: &Path, is_focused_domain: bool) -> f64 {
+fn expand_adapter_store_path(raw: &str, home: &Path) -> PathBuf {
+    let exp = maint_core::config::expand_env_vars(raw.trim());
+    if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
+        return rest
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .fold(home.to_path_buf(), |acc, seg| acc.join(seg));
+    }
+    PathBuf::from(exp)
+}
+
+pub(super) fn measure_agent_sqlite_db_mb(
+    policy: &Policy,
+    home: &Path,
+    is_focused_domain: bool,
+) -> f64 {
     if is_focused_domain {
         return 0.0;
     }
-    round_n(
-        home.join(r".local\share\opencode\opencode.db")
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0) as f64
-            / 1_048_576.0,
-        1,
-    )
+    let mut total_bytes = 0u64;
+    for ad in &policy.agent_adapters {
+        if !ad.enabled || ad.db_rel.trim().is_empty() {
+            continue;
+        }
+        for raw_sp in &ad.store_paths {
+            let store = expand_adapter_store_path(raw_sp, home);
+            for rel in ad.db_rel.split('|') {
+                let r = rel.trim();
+                if r.is_empty() {
+                    continue;
+                }
+                let p = store.join(r);
+                if p.is_file() {
+                    total_bytes =
+                        total_bytes.saturating_add(p.metadata().map(|m| m.len()).unwrap_or(0));
+                }
+            }
+        }
+    }
+    round_n(total_bytes as f64 / 1_048_576.0, 1)
 }
 
-pub(super) fn measure_inference_cache_mb(policy: &Policy, dev_drv_path: Option<&Path>) -> f64 {
-    let inf_pid_opt = (!policy.inference_governance.pid_file.trim().is_empty()).then(|| {
-        PathBuf::from(maint_core::config::expand_env_vars(
-            &policy.inference_governance.pid_file,
-        ))
-    });
-    let cache_db_cand = inf_pid_opt
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.join("inference_cache.db")))
+pub(super) fn measure_inference_cache_mb(policy: &Policy, _dev_drv_path: Option<&Path>) -> f64 {
+    let ig = &policy.inference_governance;
+    let inf_pid_opt = (!ig.pid_file.trim().is_empty())
+        .then(|| PathBuf::from(maint_core::config::expand_env_vars(&ig.pid_file)));
+    let cache_db_cand = (!ig.cache_db_path.trim().is_empty())
+        .then(|| PathBuf::from(maint_core::config::expand_env_vars(&ig.cache_db_path)))
         .filter(|p| p.is_file())
         .or_else(|| {
-            if !policy.memory_bridge_active() {
-                return None;
-            }
-            dev_drv_path
-                .map(|r| r.join(r"dev-memory\runtime\inference_cache.db"))
+            inf_pid_opt
+                .as_ref()
+                .and_then(|p| {
+                    p.parent()
+                        .map(|d| d.join(maint_core::config::catalog::FILE_INFERENCE_CACHE_DB))
+                })
                 .filter(|p| p.is_file())
         })
         .or_else(|| {
-            if !policy.memory_bridge_active() {
-                return None;
-            }
-            dev_drv_path
-                .map(|r| r.join(r"dev-memory\cache.db"))
-                .filter(|p| p.is_file())
+            ig.cache_db_fallback_paths
+                .iter()
+                .map(|raw| PathBuf::from(maint_core::config::expand_env_vars(raw.trim())))
+                .find(|p| p.is_file())
         });
     round_n(
         cache_db_cand
@@ -121,7 +145,7 @@ pub(super) fn load_or_refresh_sessions(
     if is_focused_domain {
         return None;
     }
-    let sess_json_p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
+    let sess_json_p = maint_core::OutPaths::new(out_dir).sessions_analytics_latest();
     #[cfg(feature = "sqlite-sessions")]
     if opts.scope == AuditScope::Full {
         let _ = run_unified_pipeline(&UnifiedPipelineOpts {
@@ -408,7 +432,7 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
                 boot_win_max_min: policy.daemon_schedule.boot_spike_window_min as f64,
             });
         let _ = save_maint_boot_snapshot_entry(
-            &log_dir.join("boot-snapshots.jsonl"),
+            &log_dir.join(maint_core::config::catalog::FILE_BOOT_SNAPSHOTS_JSONL),
             Some(&boot_payload),
             120,
             90,

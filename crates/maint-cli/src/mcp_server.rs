@@ -13,7 +13,9 @@ use maint_analytics::clean_catalog::{
     build_host_path_env, effective_recognition_zones, effective_registered_rules,
 };
 use maint_analytics::context_telemetry::invoke_context_audit;
-use maint_analytics::discovery::probe_capabilities;
+use maint_analytics::discovery::{
+    apply_discovered_extensions_to_local_overlay, discover_suggested_extensions, probe_capabilities,
+};
 use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
@@ -21,8 +23,9 @@ use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::config::{
-    expand_env_vars, local_overlay_path, AutoGcCfg, DnsDohConfig, NetworkProfileCfg, Policy,
-    PortsConfig, WslCleanCfg,
+    expand_env_vars, local_overlay_path, AgentAdapterSpec, AutoGcCfg, ContextGovCfg,
+    CustomCommandMeasureSpec, CustomProjectMarkerSpec, DevMemorySyncCfg, DnsDohConfig,
+    InferenceGovCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy, PortsConfig, WslCleanCfg,
 };
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::rules::{
@@ -71,6 +74,24 @@ struct McpExposureContext {
     #[cfg(feature = "dev-ops")]
     repo_present: bool,
     manual_present: bool,
+    extensions_configured: bool,
+    extensions_exposure: String,
+}
+
+impl McpExposureContext {
+    fn should_expose_extensions(&self) -> bool {
+        match self.extensions_exposure.as_str() {
+            "off" => false,
+            "always" => self.profile != McpExposureProfile::Core && self.expose_mutations,
+            "full_only" => self.profile == McpExposureProfile::Full,
+            _ => {
+                self.profile == McpExposureProfile::Full
+                    || (self.profile == McpExposureProfile::Standard
+                        && self.expose_mutations
+                        && self.extensions_configured)
+            }
+        }
+    }
 }
 
 fn cached_policy_or_default(main_dir: &Path) -> std::sync::Arc<Policy> {
@@ -99,6 +120,23 @@ fn compute_exposure_context(
     let manual_raw = pol.manual_path.trim();
     let manual_present =
         !manual_raw.is_empty() && Path::new(&expand_env_vars(manual_raw)).is_file();
+    let extensions_configured = !pol.agent_adapters.is_empty()
+        || !pol.custom_measures.is_empty()
+        || !pol.custom_project_markers.is_empty()
+        || !pol.blindspot_vendor_safelist_extra.is_empty()
+        || !pol.dev_drive_skip_dirs_extra.is_empty()
+        || pol.memory_bridge_active()
+        || pol.context_governance.enabled == Some(true)
+        || pol.inference_governance.enabled == Some(true)
+        || pol.dev_memory_sync.enabled;
+    let extensions_exposure = {
+        let s = pol.mcp.extensions_exposure.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            "auto".to_owned()
+        } else {
+            s
+        }
+    };
     McpExposureContext {
         profile,
         expose_mutations: pol.mcp.expose_mutation_tools,
@@ -109,6 +147,8 @@ fn compute_exposure_context(
         #[cfg(feature = "dev-ops")]
         repo_present,
         manual_present,
+        extensions_configured,
+        extensions_exposure,
     }
 }
 
@@ -198,6 +238,7 @@ fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static str> {
         "dedup",
         "path_collisions",
         "eventlog",
+        "extensions",
     ];
     if ctx.proxy_configured {
         targets.push("net");
@@ -393,6 +434,52 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                 "required": ["target"]
             }
         }));
+        if ctx.should_expose_extensions() {
+            tools.push(json!({
+                "name": "maint_extensions",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync), and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "annotations": annotations_mut(false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "list",
+                                "discover_optional",
+                                "apply_discovered",
+                                "upsert_adapter",
+                                "toggle_adapter",
+                                "remove_adapter",
+                                "upsert_custom_measure",
+                                "toggle_custom_measure",
+                                "remove_custom_measure",
+                                "set_component_policy"
+                            ],
+                            "default": "list"
+                        },
+                        "id": { "type": "string" },
+                        "enabled": { "type": "boolean" },
+                        "force": { "type": "boolean", "default": false },
+                        "adapter": { "type": "object" },
+                        "measure": { "type": "object" },
+                        "component": {
+                            "type": "string",
+                            "enum": [
+                                "memory_bridge",
+                                "context_governance",
+                                "inference_governance",
+                                "dev_memory_sync",
+                                "extras"
+                            ]
+                        },
+                        "config": { "type": "object" },
+                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
+                        "approve": { "type": "boolean", "default": false }
+                    }
+                }
+            }));
+        }
     }
 
     if ctx.profile == McpExposureProfile::Full {
@@ -481,6 +568,7 @@ fn resource_defs(ctx: &McpExposureContext) -> Value {
         json!({ "uri": "maint://config/capabilities", "name": "Host Capabilities & Tool Cache Paths", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/zones", "name": "Effective Recognition Zones Registry", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/rules", "name": "Effective Probe & Cleanup Rules Registry", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/extensions", "name": "Agent Adapters, Optional Components & Custom Measures", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/schema", "name": "CLI & MCP Schema Contract", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/audit-latest", "name": "Latest Host Audit Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/autogc-latest", "name": "Latest Auto-GC Report", "mimeType": "application/json" }),
@@ -547,6 +635,26 @@ fn read_mcp_resource(
             "application/json".to_owned(),
             serde_json::to_string_pretty(&build_cli_schema(None)).unwrap_or_default(),
         )),
+        "maint://config/extensions" => {
+            let payload = json!({
+                "ok": true,
+                "agentAdapters": pol.agent_adapters,
+                "customMeasures": pol.custom_measures,
+                "customProjectMarkers": pol.custom_project_markers,
+                "blindspotVendorSafelistExtra": pol.blindspot_vendor_safelist_extra,
+                "devDriveSkipDirsExtra": pol.dev_drive_skip_dirs_extra,
+                "components": {
+                    "memoryBridge": pol.memory_bridge,
+                    "contextGovernance": pol.context_governance,
+                    "inferenceGovernance": pol.inference_governance,
+                    "devMemorySync": pol.dev_memory_sync,
+                }
+            });
+            Ok((
+                "application/json".to_owned(),
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            ))
+        }
         "maint://reports/audit-latest" => {
             let p = out_dir.join(r"reports\audit-latest.json");
             let txt = std::fs::read_to_string(&p).map_err(|e| {
@@ -1055,6 +1163,378 @@ fn handle_maint_zones(
         _ => Err(DispatchErr::Protocol(
             -32602,
             format!("unknown maint_zones action `{action}`"),
+        )),
+    }
+}
+
+fn handle_maint_extensions(
+    args: &Value,
+    main_dir: &Path,
+    default_dry_run: bool,
+) -> std::result::Result<Value, DispatchErr> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    let pol_path = main_dir.join("config").join("policy.json");
+    let local_path = local_overlay_path(&pol_path)
+        .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
+    let current_pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+
+    match action {
+        "list" | "show" => Ok(json!({
+            "ok": true,
+            "extensionsExposure": current_pol.mcp.extensions_exposure,
+            "agentAdapters": current_pol.agent_adapters,
+            "customMeasures": current_pol.custom_measures,
+            "customProjectMarkers": current_pol.custom_project_markers,
+            "blindspotVendorSafelistExtra": current_pol.blindspot_vendor_safelist_extra,
+            "devDriveSkipDirsExtra": current_pol.dev_drive_skip_dirs_extra,
+            "components": {
+                "memoryBridge": current_pol.memory_bridge,
+                "contextGovernance": current_pol.context_governance,
+                "inferenceGovernance": current_pol.inference_governance,
+                "devMemorySync": current_pol.dev_memory_sync,
+            }
+        })),
+        "discover_optional" => {
+            let discovered = discover_suggested_extensions(
+                &home,
+                main_dir,
+                current_pol.resolved_dev_drive().as_deref(),
+            );
+            Ok(json!({
+                "ok": true,
+                "discovered": discovered,
+                "configuredAdapterCount": current_pol.agent_adapters.len(),
+                "configuredMeasureCount": current_pol.custom_measures.len(),
+            }))
+        }
+        "apply_discovered" => {
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let discovered = discover_suggested_extensions(
+                &home,
+                main_dir,
+                current_pol.resolved_dev_drive().as_deref(),
+            );
+            let mutated = !dry_run && approve;
+            let persisted = if mutated {
+                let changed =
+                    apply_discovered_extensions_to_local_overlay(main_dir, &discovered, force)?;
+                let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+                changed
+            } else {
+                false
+            };
+            let hot_reload = if mutated {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "dryRun": !mutated,
+                "persisted": persisted,
+                "policyLocalPath": local_path.display().to_string(),
+                "discovered": discovered,
+                "hotReloadSignaled": hot_reload,
+            }))
+        }
+        "upsert_adapter"
+        | "toggle_adapter"
+        | "remove_adapter"
+        | "upsert_custom_measure"
+        | "toggle_custom_measure"
+        | "remove_custom_measure"
+        | "set_component_policy" => {
+            let dry_run = args
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_dry_run);
+            let approve = args
+                .get("approve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut local_val: Value = if local_path.is_file() {
+                read_json_no_bom(&local_path)?
+            } else {
+                json!({})
+            };
+            let mut simulated = (*current_pol).clone();
+            let mut overlay_patches: Vec<(&str, Value)> = Vec::new();
+
+            match action {
+                "upsert_adapter" => {
+                    let av = args.get("adapter").ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `adapter` object".to_owned())
+                    })?;
+                    let spec: AgentAdapterSpec =
+                        serde_json::from_value(av.clone()).map_err(MaintError::from)?;
+                    simulated
+                        .agent_adapters
+                        .retain(|a| !a.id.eq_ignore_ascii_case(&spec.id));
+                    simulated.agent_adapters.push(spec);
+                    overlay_patches.push((
+                        "agent_adapters",
+                        serde_json::to_value(&simulated.agent_adapters)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "toggle_adapter" => {
+                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MaintError::InvalidConfig("missing adapter `id`".to_owned())
+                    })?;
+                    let enabled =
+                        args.get("enabled")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                MaintError::InvalidConfig("missing `enabled` boolean".to_owned())
+                            })?;
+                    let mut found = false;
+                    for a in &mut simulated.agent_adapters {
+                        if a.id.eq_ignore_ascii_case(id) {
+                            a.enabled = enabled;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(MaintError::InvalidConfig(format!(
+                            "unknown agent_adapters[].id `{id}`"
+                        ))
+                        .into());
+                    }
+                    overlay_patches.push((
+                        "agent_adapters",
+                        serde_json::to_value(&simulated.agent_adapters)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "remove_adapter" => {
+                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MaintError::InvalidConfig("missing adapter `id`".to_owned())
+                    })?;
+                    simulated
+                        .agent_adapters
+                        .retain(|a| !a.id.eq_ignore_ascii_case(id));
+                    overlay_patches.push((
+                        "agent_adapters",
+                        serde_json::to_value(&simulated.agent_adapters)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "upsert_custom_measure" => {
+                    let mv = args.get("measure").ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `measure` object".to_owned())
+                    })?;
+                    let spec: CustomCommandMeasureSpec =
+                        serde_json::from_value(mv.clone()).map_err(MaintError::from)?;
+                    simulated
+                        .custom_measures
+                        .retain(|m| !m.id.eq_ignore_ascii_case(&spec.id));
+                    simulated.custom_measures.push(spec);
+                    overlay_patches.push((
+                        "custom_measures",
+                        serde_json::to_value(&simulated.custom_measures)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "toggle_custom_measure" => {
+                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MaintError::InvalidConfig("missing measure `id`".to_owned())
+                    })?;
+                    let enabled =
+                        args.get("enabled")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                MaintError::InvalidConfig("missing `enabled` boolean".to_owned())
+                            })?;
+                    let mut found = false;
+                    for m in &mut simulated.custom_measures {
+                        if m.id.eq_ignore_ascii_case(id) {
+                            m.enabled = enabled;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(MaintError::InvalidConfig(format!(
+                            "unknown custom_measures[].id `{id}`"
+                        ))
+                        .into());
+                    }
+                    overlay_patches.push((
+                        "custom_measures",
+                        serde_json::to_value(&simulated.custom_measures)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "remove_custom_measure" => {
+                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        MaintError::InvalidConfig("missing measure `id`".to_owned())
+                    })?;
+                    simulated
+                        .custom_measures
+                        .retain(|m| !m.id.eq_ignore_ascii_case(id));
+                    overlay_patches.push((
+                        "custom_measures",
+                        serde_json::to_value(&simulated.custom_measures)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "set_component_policy" => {
+                    let comp = args
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            MaintError::InvalidConfig("missing `component`".to_owned())
+                        })?;
+                    let cfg_val = args.get("config").ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `config` object".to_owned())
+                    })?;
+                    match comp {
+                        "memory_bridge" => {
+                            let parsed: MemoryBridgeCfg = serde_json::from_value(cfg_val.clone())
+                                .map_err(MaintError::from)?;
+                            simulated.memory_bridge = parsed;
+                            overlay_patches.push((
+                                "memory_bridge",
+                                serde_json::to_value(&simulated.memory_bridge)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
+                        "context_governance" => {
+                            let parsed: ContextGovCfg = serde_json::from_value(cfg_val.clone())
+                                .map_err(MaintError::from)?;
+                            simulated.context_governance = parsed;
+                            overlay_patches.push((
+                                "context_governance",
+                                serde_json::to_value(&simulated.context_governance)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
+                        "inference_governance" => {
+                            let parsed: InferenceGovCfg = serde_json::from_value(cfg_val.clone())
+                                .map_err(MaintError::from)?;
+                            simulated.inference_governance = parsed;
+                            overlay_patches.push((
+                                "inference_governance",
+                                serde_json::to_value(&simulated.inference_governance)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
+                        "dev_memory_sync" => {
+                            let parsed: DevMemorySyncCfg = serde_json::from_value(cfg_val.clone())
+                                .map_err(MaintError::from)?;
+                            simulated.dev_memory_sync = parsed;
+                            overlay_patches.push((
+                                "dev_memory_sync",
+                                serde_json::to_value(&simulated.dev_memory_sync)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
+                        "extras" => {
+                            if let Some(m) = cfg_val.get("customProjectMarkers") {
+                                let markers: Vec<CustomProjectMarkerSpec> =
+                                    serde_json::from_value(m.clone()).map_err(MaintError::from)?;
+                                simulated.custom_project_markers = markers;
+                                overlay_patches.push((
+                                    "custom_project_markers",
+                                    serde_json::to_value(&simulated.custom_project_markers)
+                                        .map_err(MaintError::from)?,
+                                ));
+                            }
+                            if let Some(v) = cfg_val.get("blindspotVendorSafelistExtra") {
+                                let items: Vec<String> =
+                                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                                simulated.blindspot_vendor_safelist_extra = items;
+                                overlay_patches.push((
+                                    "blindspot_vendor_safelist_extra",
+                                    serde_json::to_value(
+                                        &simulated.blindspot_vendor_safelist_extra,
+                                    )
+                                    .map_err(MaintError::from)?,
+                                ));
+                            }
+                            if let Some(d) = cfg_val.get("devDriveSkipDirsExtra") {
+                                let items: Vec<String> =
+                                    serde_json::from_value(d.clone()).map_err(MaintError::from)?;
+                                simulated.dev_drive_skip_dirs_extra = items;
+                                overlay_patches.push((
+                                    "dev_drive_skip_dirs_extra",
+                                    serde_json::to_value(&simulated.dev_drive_skip_dirs_extra)
+                                        .map_err(MaintError::from)?,
+                                ));
+                            }
+                            if let Some(e) =
+                                cfg_val.get("extensionsExposure").and_then(Value::as_str)
+                            {
+                                simulated.mcp.extensions_exposure = e.to_owned();
+                                overlay_patches.push((
+                                    "mcp",
+                                    serde_json::to_value(&simulated.mcp)
+                                        .map_err(MaintError::from)?,
+                                ));
+                            }
+                        }
+                        other => {
+                            return Err(MaintError::InvalidConfig(format!(
+                                "unknown component `{other}`"
+                            ))
+                            .into())
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            simulated.validate()?;
+            let mutated = !dry_run && approve;
+            if mutated {
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
+                        path: parent.to_path_buf(),
+                        source: e,
+                    })?;
+                }
+                if let Some(obj) = local_val.as_object_mut() {
+                    for (k, v) in overlay_patches {
+                        obj.insert(k.to_owned(), v);
+                    }
+                }
+                let mut rendered =
+                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+                rendered.push('\n');
+                write_atomic_utf8(&local_path, &rendered)?;
+                let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+            }
+
+            let hot_reload = if mutated {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "dryRun": !mutated,
+                "persisted": mutated,
+                "policyLocalPath": local_path.display().to_string(),
+                "agentAdapters": simulated.agent_adapters,
+                "customMeasures": simulated.custom_measures,
+                "hotReloadSignaled": hot_reload,
+            }))
+        }
+        _ => Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown maint_extensions action `{action}`"),
         )),
     }
 }
@@ -1870,12 +2350,21 @@ fn dispatch_tool_call(
         "maint_reports" => handle_maint_reports(args, main_dir, out_dir),
         "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
+        "maint_extensions" => handle_maint_extensions(args, main_dir, ctx.default_dry_run),
         "maint_net_config" => handle_maint_net_config(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_inspect" => {
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
+            if target == "extensions" {
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .filter(|s| *s == "discover_optional" || *s == "list")
+                    .unwrap_or("list");
+                return handle_maint_extensions(&json!({ "action": act }), main_dir, true);
+            }
             let mapped = match target {
                 "capabilities" => "maint_capabilities",
                 "daemons" => "maint_daemon_status",
@@ -2528,5 +3017,86 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(-32601)
         );
+
+        // Dynamic maint_extensions: reject shell wrappers, persist safe adapter & measure, then expose dynamically.
+        let bad_measure = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_extensions",
+                    "arguments": {
+                        "action": "upsert_custom_measure",
+                        "dryRun": false,
+                        "approve": true,
+                        "measure": {
+                            "id": "bad_cmd",
+                            "phase": "probe",
+                            "executable": "cmd.exe",
+                            "args": ["/c", "dir"],
+                            "timeoutSec": 10,
+                            "enabled": true
+                        }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            bad_measure
+                .as_ref()
+                .and_then(|v| v.pointer("/result/isError"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let reg_ad = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_extensions",
+                    "arguments": {
+                        "action": "upsert_adapter",
+                        "dryRun": false,
+                        "approve": true,
+                        "adapter": {
+                            "id": "custom-cli",
+                            "kind": "light",
+                            "store_paths": ["~/.custom-cli"],
+                            "enabled": true
+                        }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            reg_ad
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Once extensions are configured, Standard profile dynamically exposes maint_extensions (9 -> 10 tools).
+        let list_dyn = handle_jsonrpc_value(
+            &json!({"jsonrpc":"2.0","id":32,"method":"tools/list"}),
+            &home,
+            &out_dir,
+        );
+        let tools_dyn = list_dyn
+            .as_ref()
+            .and_then(|v| v.pointer("/result/tools"))
+            .and_then(Value::as_array);
+        assert_eq!(tools_dyn.map_or(0, Vec::len), 10);
+        assert!(tools_dyn.is_some_and(|arr| {
+            arr.iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
+        }));
     }
 }

@@ -350,8 +350,8 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     let _hw_threads = hw_eval.effective_threads;
 
     let lock_sw = Instant::now();
-    let mtx = named_mutex_key("AutoGc");
-    let active_lock_path = log_dir.join("autogc-active.json");
+    let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_AUTOGC);
+    let active_lock_path = maint_core::OutPaths::new(&out_dir).autogc_active_lock();
     let _mtx_guard = if let Some(g) = NamedMutex::acquire(&mtx, 2_500)? {
         g
     } else {
@@ -762,25 +762,50 @@ fn run_auto_gc_inner(
 
     let ai_split_idx = candidates.len();
     if want_zone(ScanZone::AiAgents) {
-        let wb_logs = home.join(r".workbuddy\logs");
-        if wb_logs.is_dir() {
-            let (age, dt) = latest_write_age_days(&wb_logs, 2);
-            let b = get_dir_stats_fast(&wb_logs, false).logical_bytes;
-            if age >= 14.0 && b > 5 * 1024 * 1024 {
-                let id = alloc_id();
-                candidates.push(build_candidate(CandidateSpec {
-                    id,
-                    category: "ToolLogs",
-                    title: ".workbuddy 陈旧日志 (>14d)".to_owned(),
-                    path: &wb_logs,
-                    total_bytes_for_display: b,
-                    reclaimable_bytes: b,
-                    safe_auto: true,
-                    locked: false,
-                    reason: format!("已停用工具日志(最近写入: {})", dt.format("%Y-%m-%dZ")),
-                    action_kind: "RemoveDir",
-                    action_meta: json!({ "targetDir": wb_logs.display().to_string() }),
-                }));
+        for ad in &policy.agent_adapters {
+            if !ad.enabled || ad.log_dirs.is_empty() {
+                continue;
+            }
+            let min_days = f64::from(if ad.log_prune_days > 0 {
+                ad.log_prune_days
+            } else {
+                14
+            });
+            for raw_dir in &ad.log_dirs {
+                let exp = maint_core::config::expand_env_vars(raw_dir.trim());
+                let log_dir = if let Some(rest) =
+                    exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\"))
+                {
+                    home.join(rest.replace('/', r"\"))
+                } else {
+                    PathBuf::from(exp)
+                };
+                if !log_dir.is_dir() {
+                    continue;
+                }
+                let (age, dt) = latest_write_age_days(&log_dir, 2);
+                let b = get_dir_stats_fast(&log_dir, false).logical_bytes;
+                if age >= min_days && b > 5 * 1024 * 1024 {
+                    let id = alloc_id();
+                    let label = if ad.label.trim().is_empty() {
+                        ad.id.as_str()
+                    } else {
+                        ad.label.as_str()
+                    };
+                    candidates.push(build_candidate(CandidateSpec {
+                        id,
+                        category: "ToolLogs",
+                        title: format!("{label} 陈旧日志 (>{}d)", min_days as u32),
+                        path: &log_dir,
+                        total_bytes_for_display: b,
+                        reclaimable_bytes: b,
+                        safe_auto: true,
+                        locked: false,
+                        reason: format!("已停用工具日志(最近写入: {})", dt.format("%Y-%m-%dZ")),
+                        action_kind: "RemoveDir",
+                        action_meta: json!({ "targetDir": log_dir.display().to_string() }),
+                    }));
+                }
             }
         }
     }
@@ -792,7 +817,7 @@ fn run_auto_gc_inner(
             &localapp,
             &std::env::var("APPDATA").unwrap_or_default(),
             dev_root_opt.as_deref(),
-            eff_autogc,
+            policy,
         ) {
             let id = alloc_id();
             candidates.push(build_candidate(CandidateSpec {
@@ -1056,6 +1081,50 @@ fn run_auto_gc_inner(
                     }
                 }
             }
+        }
+    }
+
+    for cm in crate::shared::execute_custom_measures_for_phase(
+        policy,
+        "autogc",
+        opts.dry_run,
+        opts.approve,
+    ) {
+        let cid = alloc_id();
+        let did_exec = !opts.dry_run && cm.status == "EXECUTED" && cm.exit_ok;
+        candidates.push(AutoGcCandidate {
+            id: cid.clone(),
+            category: format!("Custom:{}", cm.id),
+            title: if cm.label.is_empty() {
+                cm.id.clone()
+            } else {
+                cm.label.clone()
+            },
+            path: cm.zone_id.clone(),
+            total_bytes: None,
+            total_gb: 0.0,
+            total_mb: 0.0,
+            reclaimable_bytes: 0,
+            reclaimable_gb: 0.0,
+            reclaimable_mb: 0.0,
+            safe_auto: !opts.dry_run,
+            locked: false,
+            soft_locked: false,
+            reason: if cm.output_excerpt.is_empty() {
+                cm.status.clone()
+            } else {
+                format!("{}: {}", cm.status, cm.output_excerpt)
+            },
+            action_kind: "CustomMeasure".to_owned(),
+            action_meta: json!({ "measureId": cm.id, "phase": cm.phase }),
+            executed: did_exec,
+        });
+        if did_exec {
+            executed.push(AutoGcExecutedEntry {
+                id: cid,
+                status: "EXECUTED".to_owned(),
+                reclaimed_mb: 0.0,
+            });
         }
     }
 

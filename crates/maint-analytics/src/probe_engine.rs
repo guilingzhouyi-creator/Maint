@@ -600,7 +600,7 @@ pub fn discover_autogc_candidate_paths(
         &localapp,
         &appdata,
         env.dev_root.as_deref(),
-        &policy.autogc,
+        policy,
     );
     let mut out = Vec::new();
     for d in dormant {

@@ -38,32 +38,53 @@ pub struct MagpieRequestArchiveCands {
     pub prune_files: Vec<String>,
 }
 
-pub(super) fn scan_magpie_request_archive(
+/// Scan configured agent archive directories for cold compression (`LZX`) and stale file pruning.
+pub(super) fn scan_agent_archive_dirs(
+    adapters: &[AgentAdapterSpec],
     home: &Path,
-    comp_days: f64,
-    prune_days: f64,
+    roam_app: &Path,
+    default_comp_days: f64,
+    default_prune_days: f64,
     now_ts: f64,
 ) -> MagpieRequestArchiveCands {
-    let ra_dir = home.join(".config").join("magpie").join("request-archive");
-    let mut candidate_files: Vec<PathBuf> = Vec::new();
-    if ra_dir.is_dir() {
-        let mut stack = vec![ra_dir];
-        while let Some(cur) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&cur) else {
+    let mut candidate_files: Vec<(PathBuf, f64, f64)> = Vec::new();
+    for ad in adapters {
+        if !ad.enabled || ad.archive_dirs.is_empty() {
+            continue;
+        }
+        let comp_days = if ad.archive_compact_days > 0 {
+            ad.archive_compact_days as f64
+        } else {
+            default_comp_days
+        };
+        let prune_days = if ad.archive_prune_days > 0 {
+            ad.archive_prune_days as f64
+        } else {
+            default_prune_days
+        };
+        for raw_dir in &ad.archive_dirs {
+            let ra_dir = expand_adapter_path(raw_dir, home, roam_app);
+            if !ra_dir.is_dir() {
                 continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            }
+            let mut stack = vec![ra_dir];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&cur) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
-                    stack.push(p);
-                } else if meta.is_file() {
-                    candidate_files.push(p);
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        stack.push(p);
+                    } else if meta.is_file() {
+                        candidate_files.push((p, comp_days, prune_days));
+                    }
                 }
             }
         }
@@ -76,7 +97,7 @@ pub(super) fn scan_magpie_request_archive(
     let total_files = candidate_files.len();
     let per_file: Vec<(u64, RaFileClass)> = candidate_files
         .into_par_iter()
-        .map(|p| {
+        .map(|(p, comp_days, prune_days)| {
             let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
             let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
             if age_d >= prune_days {
@@ -122,26 +143,41 @@ pub(super) fn scan_magpie_request_archive(
     }
 }
 
-pub(super) fn load_magpie_tracking(home: &Path) -> (HashSet<String>, HashSet<String>) {
+pub(super) fn load_magpie_tracking(
+    adapters: &[AgentAdapterSpec],
+    home: &Path,
+    roam_app: &Path,
+) -> (HashSet<String>, HashSet<String>) {
     let mut distill_ids = HashSet::new();
-    let dp = home.join(".config").join("magpie").join("distill.json");
-    if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
-        if let Some(done) = obj.get("done").and_then(Value::as_object) {
-            for k in done.keys() {
-                if let Some((_, tail)) = k.split_once('/') {
-                    distill_ids.insert(tail.to_owned());
+    let mut gob_stems = HashSet::new();
+    let Some(mp) = adapters
+        .iter()
+        .find(|a| a.enabled && a.id.eq_ignore_ascii_case("magpie"))
+    else {
+        return (distill_ids, gob_stems);
+    };
+    for raw in &mp.store_paths {
+        let base = expand_adapter_path(raw, home, roam_app);
+        let dp = base.join("distill.json");
+        if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
+            if let Some(done) = obj.get("done").and_then(Value::as_object) {
+                for k in done.keys() {
+                    if let Some((_, tail)) = k.split_once('/') {
+                        distill_ids.insert(tail.to_owned());
+                    }
                 }
             }
         }
     }
-    let mut gob_stems = HashSet::new();
-    let c15 = home.join(".cache").join("magpie").join("calls-v15");
-    if let Ok(rd) = std::fs::read_dir(&c15) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("gob") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    gob_stems.insert(stem.to_owned());
+    for raw in &mp.extra_cache_dirs {
+        let c15 = expand_adapter_path(raw, home, roam_app).join("calls-v15");
+        if let Ok(rd) = std::fs::read_dir(&c15) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("gob") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        gob_stems.insert(stem.to_owned());
+                    }
                 }
             }
         }
@@ -149,6 +185,7 @@ pub(super) fn load_magpie_tracking(home: &Path) -> (HashSet<String>, HashSet<Str
     (distill_ids, gob_stems)
 }
 
+#[cfg(test)]
 fn spec(
     id: &str,
     kind: &str,
@@ -167,95 +204,26 @@ fn spec(
         extra_cache_dirs: extra.iter().map(|s| (*s).to_owned()).collect(),
         rollout_rel: rollout.to_owned(),
         enabled: true,
+        ..Default::default()
     }
 }
 
-/// Built-in declarative adapter table used when `policy.agent_adapters` is empty.
+/// Neutral baseline returns empty adapters; host-specific adapters are populated via `policy.agent_adapters` or `init --discover`.
 #[must_use]
 pub fn default_agent_adapters() -> Vec<AgentAdapterSpec> {
-    vec![
-        spec(
-            "antigravity",
-            "antigravity",
-            &["~/.gemini/antigravity"],
-            &["~/.gemini/bin"],
-            "",
-            &[],
-            "",
-        ),
-        spec(
-            "antigravity-ide",
-            "antigravity",
-            &["~/.gemini/antigravity-ide"],
-            &[],
-            "",
-            &[],
-            "",
-        ),
-        spec(
-            "antigravity-cli",
-            "antigravity",
-            &["~/.gemini/antigravity-cli"],
-            &[],
-            "",
-            &[],
-            "",
-        ),
-        spec("codex", "codex", &["~/.codex"], &[], "", &[], ""),
-        spec(
-            "codex-vscode",
-            "codex",
-            &["~/.codex-vscode"],
-            &[],
-            "",
-            &[],
-            "",
-        ),
-        spec(
-            "opencode",
-            "sqlite",
-            &["~/.local/share/opencode"],
-            &[],
-            "opencode.db",
-            &[],
-            "",
-        ),
-        spec(
-            "zcode",
-            "sqlite",
-            &["~/.zcode"],
-            &[],
-            "cli/db/db.sqlite|v2/db/db.sqlite",
-            &["%APPDATA%\\ZCode"],
-            "cli/rollout",
-        ),
-        spec(
-            "workbuddy",
-            "workbuddy",
-            &["~/.workbuddy"],
-            &[],
-            "",
-            &[],
-            "",
-        ),
-        spec("dsh", "workbuddy", &["~/.dsh"], &[], "", &[], ""),
-        spec("pi", "light", &["~/.pi"], &[], "", &[], ""),
-        spec("copilot-cli", "light", &["~/.copilot"], &[], "", &[], ""),
-        spec("claude", "light", &["~/.claude"], &[], "", &[], ""),
-        spec("cc-switch", "light", &["~/.cc-switch"], &[], "", &[], ""),
-    ]
+    Vec::new()
 }
 
-/// Resolve active agent adapters from policy (falling back to built-in defaults when unconfigured).
+/// Resolve active agent adapters strictly from `policy.agent_adapters`.
 #[must_use]
 pub fn resolve_effective_adapters(policy: Option<&Policy>) -> Vec<AgentAdapterSpec> {
-    let configured = policy.map(|p| p.agent_adapters.as_slice()).unwrap_or(&[]);
-    let list = if configured.is_empty() {
-        default_agent_adapters()
-    } else {
-        configured.to_vec()
-    };
-    list.into_iter().filter(|a| a.enabled).collect()
+    policy
+        .map(|p| p.agent_adapters.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|a| a.enabled)
+        .cloned()
+        .collect()
 }
 
 pub(super) fn expand_adapter_path(raw: &str, home: &Path, roam_app: &Path) -> PathBuf {

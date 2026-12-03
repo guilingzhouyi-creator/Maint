@@ -1,0 +1,82 @@
+# AI Agent Repository Guide (`AGENTS.md`)
+
+[Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
+
+> Last Verified: 2026-12-03 (`v0.13.0+`)
+
+This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
+
+---
+
+## 1. What This Repository Is
+
+`pc-maintenance-rs` is a **Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, and local governance system** paired with an **AI coding-agent CLI and cold-start stdio MCP 2.0 interface**.
+
+### What It Does
+1. **System & Storage Health Auditing (`audit`, `capabilities`)**: Samples Windows kernel memory/handle/CPU/DPC/GPU/disk telemetry via `NtQuerySystemInformation` & PDH without requiring Administrator privileges, probes 4 orthogonal filesystem zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) + custom user zones, and checks 22 `CON-*` governance constraints.
+2. **Safe Reversible Cleanup & Deduplication (`plan`, `apply`, `rollback`, `clean`, `autogc`, `dedup`)**: Identifies aged temp artifacts, compiler/package-manager caches, stale virtual environments, WOF-compressible cold trees (with Shannon entropy skipping), duplicate files (`blake3`/`sha256` + ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` block cloning), and read-only `DriverStore`/`MSI` orphans—moving cleanable targets to a 30m-TTL SHA-256 quarantine rather than blind deletion.
+3. **Dual-IL Background Governance (`maintd-user.exe`, `maintd-sys.exe`)**:
+   - `maintd-user.exe` (Medium IL): windowless guardian running fixed-anchor `RuntimeGovernor` (`EcoQoS` throttled) and session/boot-spike telemetry.
+   - `maintd-sys.exe` (High IL, optional): manages normalized network port/proxy/DoH policies only when the user opts into a managed preset.
+4. **AI Session & Token Analytics (`context`, `distill`, `report`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex) and records usage metrics in `%LOCALAPPDATA%\PC-Maintenance\usage-ledger.sqlite`.
+5. **Machine-Agnostic Generalization**: Core defaults (`policy.json`) are **strictly neutral** (`network_profile.enabled = false`, empty host-specific paths). Host customizations belong in `<MAINT_HOME>\config\policy.local.json` and `ports.json`, discovered via `maint init --discover` with explicit **first-install network port disclosure**.
+
+---
+
+## 2. Binary & Feature Separation (Critical for Commands & CI)
+
+| Artifact | Feature Profile | Role | Production Deployed? |
+| :--- | :--- | :--- | :--- |
+| `maint.exe` | Default (`sqlite-sessions` only) | User & agent CLI, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`, `tasks` | **Yes** (`<MAINT_HOME>\bin\maint.exe`) |
+| `maintd-user.exe` | Minimal (`default-features = false` on `maint-analytics`) | Windowless Medium-IL daemon + `--bg-exec` trampoline | **Yes** |
+| `maintd-sys.exe` | Minimal Win32/Core only | Windowless High-IL supervisor + `--bg-doh-nudge` | **Yes** |
+| `maint-dev.exe` | `--features dev-ops` | Developer tooling: `release`, `bench`, `changelog` | **No** (repo build only) |
+| Test builds | `--features "testing,dev-ops"` | Enables `self-test` & `pal::testing` mocks | **No** (`verify-prod` rejects debug/test routes) |
+
+**Never run `maint.exe bench`, `maint.exe release`, or `maint.exe changelog`** — those live exclusively on **`maint-dev.exe`** (`cargo build --release -p maint-cli --bin maint-dev --features dev-ops`).
+
+---
+
+## 3. Repository & Documentation Map
+
+```text
+pc-maintenance-rs/
+├── crates/
+│   ├── maint-core/       # OS-agnostic SSOT Policy/Overlays, ConfigSnapshotCache<T>, ObjectPool, PathPrefixTrie, ProbeIR, RollingStore, PAL
+│   ├── maint-win32/      # Native Win32/NT/MFT FRN/USN/PDH/COM/WMI/WOF/RestartManager/VHDX/NVML/SIMD UTF-16 wrappers
+│   ├── maint-analytics/  # Scoped Audit, 4-Zone AutoGC, Governor, blake3/ReFS Dedup, Sessions SQLite, Memcache SoA/OLS
+│   ├── maint-cli/        # maint.exe CLI, plan engine, MCP 2.0 server, deploy/verify-prod/uac-batch, plus maint-dev.exe
+│   ├── maintd-user/      # Windowless Medium-IL guardian daemon
+│   └── maintd-sys/       # Windowless High-IL supervisor daemon
+├── benches/baseline.json # 32-metric 3-layer regression baseline (Binary / Micro / SandboxCLI / LiveHost)
+├── docs/
+│   ├── agent-guide.{md,zh-CN.md}               # Agent operating playbook & repository semantics
+│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 27 chronicle & design trade-offs
+│   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, presets, overlays, ProbeIR & pools
+│   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL & SIMD deep dive
+│   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs
+│   ├── benchmarking.{md,zh-CN.md}              # 3-layer benchmark & anti-flake rules
+│   └── releases/                               # Immutable SemVer release dossiers (v0.2.0..vX.Y.Z)
+└── .github/workflows/    # ci.yml, bench.yml, release.yml
+```
+
+---
+
+## 4. Non-Negotiable Engineering Invariants
+
+1. **Zero-Panic Workspace**: Workspace `[workspace.lints]` enforces `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `todo`, `unimplemented`, and `unsafe_op_in_unsafe_fn` as **`deny`**. Always propagate typed errors (`maint_core::MaintError`) or safe fallbacks.
+2. **Strict OS & Boundary Separation**: Keep `crates/maint-core` 100% OS-agnostic (`pal::testing` mocks). Keep raw `windows` / `windows-sys` / `winreg` FFI and `CREATE_NO_WINDOW` wrappers isolated inside `crates/maint-win32`. Never shell out to `powershell.exe` or `cmd.exe` from Rust hot paths.
+3. **Zero Hardcoded Host State**: Never commit personal paths, machine-specific drive letters, or site-specific proxy/tool names as unconfigured global defaults. Express host differences via `init --discover`, `*.local.json`, or `NetworkPreset`.
+4. **Mutating Safety & Dry-Run First**:
+   - Inspect live state strictly via T0 commands (`capabilities`, `audit --scope Quick`, `plan --target clean`, `dedup` without `--refs-clone --approve`, or read-only MCP tools `maint_audit` / `maint_reports` / `maint_inspect` / `maint_plan`).
+   - Any disk/system/config mutation requires explicit `--approve` (CLI) or `dryRun: false, approve: true` (MCP), passes `Policy::require_mutation_safelist()` (`PathPrefixTrie`), and prefers reversible `plan -> apply -> rollback` quarantine over irreversible deletes.
+   - Elevated actions go strictly through allowlisted `maint uac-batch` flags or `UacPlan` fields (no arbitrary elevated shell execution).
+5. **Bidirectional SSOT Parity & Verification Gates**:
+   - `CONSTRAINT_SPECS` (`crates/maint-analytics/src/audit/rules.rs`) must match `governance-matrix.json` (`ssot_drift` tests enforce 1:1 parity across all `22` `CON-*` IDs).
+   - Every code/doc change should pass:
+     ```powershell
+     cargo fmt --all -- --check
+     cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
+     cargo test --workspace --features "testing,dev-ops"
+     ```
+   - Never relax `maxUs` / `maxMs` / `maxBytes` in `benches/baseline.json` to mask slowdowns, and keep docs compatible with `maint docs-verify` (UTF-8 without BOM, zero local file-scheme URIs, zero placeholder markers).

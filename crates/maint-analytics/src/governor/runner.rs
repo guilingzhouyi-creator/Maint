@@ -40,15 +40,16 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         .out_dir_override
         .map(PathBuf::from)
         .unwrap_or_else(|| policy.resolved_output_dir());
-    let log_dir = out_dir.join("logs");
-    let rep_dir = out_dir.join("reports");
+    let outp = maint_core::OutPaths::new(&out_dir);
+    let log_dir = outp.logs_dir();
+    let rep_dir = outp.reports_dir();
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
 
-    let mtx = named_mutex_key("RuntimeGovernor");
+    let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_RUNTIME_GOVERNOR);
     with_named_mutex(&mtx, 15_000, || {
         let op_id = new_op_id("gov");
-        let state_path = log_dir.join("runtime-governor-state.json");
+        let state_path = outp.runtime_governor_state();
         let mut state = load_state(&state_path);
 
         if opts.wsl_only || opts.inference_only {
@@ -112,21 +113,56 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         }
 
         let sampler = PdhSampler::open_system_monitor(false).ok();
-        let perf_pre = snapshot_proc_perf_baseline();
         let io_t0 = Instant::now();
         let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
+        let win_start = Instant::now();
+        // Overlap process table, memory, boot, pagefile, and power transition probes with the 500ms PDH delta window.
+        let (
+            perf_pre,
+            procs,
+            os_mem_res,
+            pwr_idle,
+            (boot_utc, up_min, up_hr),
+            (pf_used_mb, pf_peak_mb),
+            post_wake,
+        ) = std::thread::scope(|s| {
+            let h_perf = s.spawn(snapshot_proc_perf_baseline);
+            let h_procs = s.spawn(|| snapshot_processes(true));
+            let h_mem = s.spawn(query_os_memory_quick);
+            let h_pwr = s.spawn(query_power_and_idle_status);
+            let h_boot = s.spawn(query_os_boot_and_uptime);
+            let h_pf = s.spawn(query_pagefile_usage);
+            let h_wake = s.spawn(|| {
+                maint_win32::sys_info::query_power_transition()
+                    .since_wake_sec
+                    .is_some_and(|sec| sec < 90.0)
+            });
+            (
+                h_perf.join().unwrap_or_default(),
+                h_procs.join().unwrap_or_default(),
+                h_mem.join().unwrap_or_else(|_| {
+                    Err(maint_core::error::MaintError::Io(std::io::Error::other(
+                        "query_os_memory_quick thread panicked",
+                    )))
+                }),
+                h_pwr.join().unwrap_or_default(),
+                h_boot.join().unwrap_or_else(|_| (Utc::now(), 0.0, 0.0)),
+                h_pf.join().unwrap_or((0, 0)),
+                h_wake.join().unwrap_or(false),
+            )
+        });
+        let os_mem = os_mem_res?;
         if t0.is_some() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let target = std::time::Duration::from_millis(500);
+            let elapsed = win_start.elapsed();
+            if elapsed < target {
+                std::thread::sleep(target - elapsed);
+            }
         }
-        let procs = snapshot_processes(true);
         let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
-        let os_mem = query_os_memory_quick()?;
-        let pwr_idle = query_power_and_idle_status();
         let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
-        let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
-        let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
         let t1 = sampler.as_ref().and_then(|s| s.collect().ok());
 
         let delta = match (&t0, &t1) {
@@ -169,9 +205,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             govern_wsl_idle(&policy, &procs, &mut state, &now_iso, opts.dry_run)
         };
 
-        let post_wake = maint_win32::sys_info::query_power_transition()
-            .since_wake_sec
-            .is_some_and(|s| s < 90.0);
         let mut spike_triggers: Vec<String> = Vec::new();
         let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);
         if os_mem.commit_pct >= commit_warn {
@@ -290,7 +323,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     boot_win_max_min: boot_win_max,
                 });
             let _ = save_maint_boot_snapshot_entry(
-                &log_dir.join("boot-snapshots.jsonl"),
+                &outp.boot_snapshots(),
                 Some(&boot_payload),
                 120,
                 90,
@@ -382,14 +415,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             } else {
                 240.0
             };
-            save_maint_runtime_trend_entry(
-                &rep_dir.join("runtime-trend.jsonl"),
-                &trend_entry,
-                max_r,
-                min_iv,
-            )
-            .map(|r| r.rows)
-            .unwrap_or(0)
+            save_maint_runtime_trend_entry(&outp.runtime_trend(), &trend_entry, max_r, min_iv)
+                .map(|r| r.rows)
+                .unwrap_or(0)
         } else {
             0
         };
@@ -418,7 +446,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 if let Ok(mut f) = OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(log_dir.join("resource-spikes.jsonl"))
+                    .open(outp.resource_spikes())
                 {
                     let _ = writeln!(
                         f,
@@ -478,7 +506,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         }
 
         // Periodic MemCache trend rebuild (15m) & Log distill (6h)
-        let mc_path = rep_dir.join("mem-cache-trend-latest.json");
+        let mc_path = outp.memcache_trend_latest();
         let mc_iv_m = if policy.runtime_monitoring.memcache_report_interval_minutes > 0.0 {
             policy.runtime_monitoring.memcache_report_interval_minutes
         } else {
@@ -497,7 +525,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             false
         };
 
-        let inc_idx = out_dir.join(r"incidents\incidents-index.json");
+        let inc_idx = outp.incidents_index();
         let ld_iv_h = if policy.runtime_monitoring.log_distill_interval_hours > 0.0 {
             policy.runtime_monitoring.log_distill_interval_hours
         } else {

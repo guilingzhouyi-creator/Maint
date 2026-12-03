@@ -5,7 +5,8 @@ use crate::config::{
 };
 use crate::error::{MaintError, Result};
 use crate::rules::{
-    validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec,
+    is_valid_registry_id, validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec,
+    RegisteredRuleSpec,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -128,12 +129,56 @@ pub struct GeminiGovCfg {
     pub healthy_uncompressed_cold_mb: f64,
 }
 
+/// Config-driven monitored plugin telemetry & context-budget specification (`context_governance.monitored_plugins`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitoredPluginSpec {
+    pub id: String,
+    pub kind: String,
+    pub dir: String,
+    #[serde(alias = "mcpConfigRel")]
+    pub mcp_config_rel: String,
+    #[serde(alias = "serverKey")]
+    pub server_key: String,
+    #[serde(alias = "rulesRel")]
+    pub rules_rel: String,
+    #[serde(alias = "maxRuleBytes")]
+    pub max_rule_bytes: u64,
+    #[serde(alias = "forbiddenEagerTools")]
+    pub forbidden_eager_tools: Vec<String>,
+    pub enabled: bool,
+}
+
+impl Default for MonitoredPluginSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: "mcp_plugin".to_owned(),
+            dir: String::new(),
+            mcp_config_rel: "mcp_config.json".to_owned(),
+            server_key: String::new(),
+            rules_rel: r"rules\AGENTS.md".to_owned(),
+            max_rule_bytes: 0,
+            forbidden_eager_tools: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ContextGovCfg {
+    pub enabled: Option<bool>,
     pub rolling_days: u32,
     pub recent_days: u32,
     pub primary_workspace: String,
+    pub config_dir: String,
+    pub mcp_registry_dir: String,
+    pub expected_mcp_servers: Vec<String>,
+    pub monitored_plugins: Vec<MonitoredPluginSpec>,
+    pub rtk_audit_enabled: bool,
+    pub rtk_config_dir: String,
+    pub auth_credential_files: Vec<String>,
     pub max_global_gemini_kb: f64,
     pub max_total_rules_kb: f64,
     pub max_skills_frontmatter_chars: usize,
@@ -157,8 +202,13 @@ pub struct DevMemorySyncCfg {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct InferenceGovCfg {
+    pub enabled: Option<bool>,
     pub endpoint: String,
     pub pid_file: String,
+    #[serde(alias = "cacheDbPath")]
+    pub cache_db_path: String,
+    #[serde(alias = "cacheDbFallbackPaths")]
+    pub cache_db_fallback_paths: Vec<String>,
     pub max_idle_unload_sec: f64,
     pub auto_unload_on_idle_sec: f64,
     pub unloaded_bloat_exit_priv_mb: f64,
@@ -1477,7 +1527,7 @@ impl Default for MemoryBridgeCfg {
     fn default() -> Self {
         Self {
             enabled: None,
-            script_path: r"lib\devmem_bridge.py".to_owned(),
+            script_path: String::new(),
             python_bin: "python".to_owned(),
             timeout_sec: 30,
         }
@@ -1489,12 +1539,74 @@ impl Default for MemoryBridgeCfg {
 pub struct AgentAdapterSpec {
     pub id: String,
     pub kind: String,
+    pub label: String,
     pub store_paths: Vec<String>,
     pub bin_paths: Vec<String>,
     pub db_rel: String,
+    pub db_warn_mb: f64,
     pub extra_cache_dirs: Vec<String>,
+    pub log_dirs: Vec<String>,
+    pub log_prune_days: u32,
+    pub worktree_dirs: Vec<String>,
+    pub archive_dirs: Vec<String>,
+    pub archive_compact_days: u32,
+    pub archive_prune_days: u32,
+    pub auth_rel_paths: Vec<String>,
+    pub vendor_safelist_names: Vec<String>,
+    pub lzx_compress_enabled: bool,
     pub rollout_rel: String,
     pub enabled: bool,
+}
+
+/// Config-driven external diagnostic probe or user-authorized cleanup measure (`policy.custom_measures`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomCommandMeasureSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(alias = "zoneId")]
+    pub zone_id: String,
+    pub phase: String,
+    pub executable: String,
+    pub args: Vec<String>,
+    #[serde(alias = "dryRunArgs")]
+    pub dry_run_args: Vec<String>,
+    #[serde(alias = "workingDir")]
+    pub working_dir: String,
+    #[serde(alias = "timeoutSec")]
+    pub timeout_sec: u64,
+    #[serde(alias = "requiresApprove")]
+    pub requires_approve: bool,
+    pub enabled: bool,
+}
+
+impl Default for CustomCommandMeasureSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            zone_id: "caches_blindspot".to_owned(),
+            phase: "probe".to_owned(),
+            executable: String::new(),
+            args: Vec::new(),
+            dry_run_args: Vec::new(),
+            working_dir: String::new(),
+            timeout_sec: 15,
+            requires_approve: true,
+            enabled: false,
+        }
+    }
+}
+
+/// Additional project marker / artifact directory tuple for dormant dev project sweeps.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CustomProjectMarkerSpec {
+    #[serde(alias = "markerFile")]
+    pub marker_file: String,
+    #[serde(alias = "artifactDir")]
+    pub artifact_dir: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1504,6 +1616,7 @@ pub struct McpProfileCfg {
     pub expose_mutation_tools: bool,
     pub default_dry_run: bool,
     pub summary_only_plans: bool,
+    pub extensions_exposure: String,
 }
 
 impl Default for McpProfileCfg {
@@ -1513,6 +1626,7 @@ impl Default for McpProfileCfg {
             expose_mutation_tools: true,
             default_dry_run: true,
             summary_only_plans: true,
+            extensions_exposure: "auto".to_owned(),
         }
     }
 }
@@ -1531,7 +1645,7 @@ pub struct WslCleanCfg {
     pub keep_vsc_versions: usize,
     #[serde(rename = "keepNvmVersions")]
     pub keep_nvm_versions: usize,
-    #[serde(rename = "cleanOpencodeEvents")]
+    #[serde(rename = "cleanOpencodeEvents", alias = "clean_agent_events")]
     pub clean_opencode_events: bool,
     #[serde(rename = "protectedPrefixes")]
     pub protected_prefixes: Vec<String>,
@@ -1545,13 +1659,8 @@ impl Default for WslCleanCfg {
             clean_merged_worktrees: false,
             keep_vsc_versions: 2,
             keep_nvm_versions: 2,
-            clean_opencode_events: true,
-            protected_prefixes: vec![
-                ".codex/sessions".to_owned(),
-                ".codex/packages".to_owned(),
-                ".local/share/uv/python".to_owned(),
-                ".gemini/antigravity".to_owned(),
-            ],
+            clean_opencode_events: false,
+            protected_prefixes: vec![".ssh".to_owned(), ".gnupg".to_owned()],
         }
     }
 }
@@ -1976,6 +2085,10 @@ pub struct Policy {
     pub hardware_guard: HardwareGuardCfg,
     pub memory_bridge: MemoryBridgeCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
+    pub custom_measures: Vec<CustomCommandMeasureSpec>,
+    pub custom_project_markers: Vec<CustomProjectMarkerSpec>,
+    pub blindspot_vendor_safelist_extra: Vec<String>,
+    pub dev_drive_skip_dirs_extra: Vec<String>,
     pub registered_zones: Vec<RecognitionZoneSpec>,
     pub registered_rules: Vec<RegisteredRuleSpec>,
     pub registered_autogc_paths: Vec<AutoGcPathRuleSpec>,
@@ -2094,6 +2207,46 @@ impl Policy {
             None,
             |p| self.is_protected_path(p),
         )?;
+        validate_custom_measures(&self.custom_measures, |p| self.is_protected_path(p))?;
+        let mut seen_adapters = BTreeSet::new();
+        for ad in &self.agent_adapters {
+            if !is_valid_registry_id(&ad.id) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid agent_adapters[].id `{}` (allowed: [A-Za-z0-9_-])",
+                    ad.id
+                )));
+            }
+            if !seen_adapters.insert(ad.id.to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate agent_adapters[].id `{}`",
+                    ad.id
+                )));
+            }
+        }
+        let mut seen_plugins = BTreeSet::new();
+        for pl in &self.context_governance.monitored_plugins {
+            if !is_valid_registry_id(&pl.id) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid context_governance.monitored_plugins[].id `{}`",
+                    pl.id
+                )));
+            }
+            if !seen_plugins.insert(pl.id.to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate context_governance.monitored_plugins[].id `{}`",
+                    pl.id
+                )));
+            }
+        }
+        let ext_exp = self.mcp.extensions_exposure.trim().to_ascii_lowercase();
+        if !ext_exp.is_empty()
+            && !matches!(ext_exp.as_str(), "auto" | "always" | "full_only" | "off")
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "mcp.extensions_exposure must be 'auto', 'always', 'full_only', or 'off' (got '{}')",
+                self.mcp.extensions_exposure
+            )));
+        }
         Ok(())
     }
 
@@ -2230,17 +2383,17 @@ impl Policy {
             .unwrap_or(self.dev_memory_sync.enabled)
     }
 
-    /// Resolve path to optional memory bridge script if enabled and present on disk.
+    /// Resolve path to optional memory bridge script if enabled, configured, and present on disk.
     #[must_use]
     pub fn resolved_memory_bridge_script(&self, main_dir: &Path) -> Option<PathBuf> {
         if !self.memory_bridge_active() {
             return None;
         }
-        let p = self.resolve_cfg_path(
-            &self.memory_bridge.script_path,
-            main_dir,
-            r"lib\devmem_bridge.py",
-        );
+        let raw = self.memory_bridge.script_path.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let p = self.resolve_cfg_path(raw, main_dir, raw);
         p.is_file().then_some(p)
     }
 
@@ -2319,5 +2472,151 @@ impl Policy {
             ));
         }
         Ok(())
+    }
+}
+
+fn validate_custom_measures<F>(specs: &[CustomCommandMeasureSpec], is_protected: F) -> Result<()>
+where
+    F: Fn(&Path) -> bool,
+{
+    const SHELL_METACHARS: &[char] = &[';', '&', '|', '>', '<', '`', '$', '\r', '\n', '\0', '"'];
+    const DISALLOWED_SHELLS: &[&str] = &[
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "wscript",
+        "wscript.exe",
+        "cscript",
+        "cscript.exe",
+        "mshta",
+        "mshta.exe",
+        "bash",
+        "bash.exe",
+        "sh",
+        "sh.exe",
+    ];
+    let mut seen = BTreeSet::new();
+    for m in specs {
+        if !is_valid_registry_id(&m.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid custom_measures[].id `{}` (allowed: [A-Za-z0-9_-])",
+                m.id
+            )));
+        }
+        if !seen.insert(m.id.to_ascii_lowercase()) {
+            return Err(MaintError::InvalidConfig(format!(
+                "duplicate custom_measures[].id `{}`",
+                m.id
+            )));
+        }
+        let phase = m.phase.trim().to_ascii_lowercase();
+        if !matches!(phase.as_str(), "probe" | "clean" | "autogc") {
+            return Err(MaintError::InvalidConfig(format!(
+                "custom_measures[{}].phase must be 'probe', 'clean', or 'autogc' (got '{}')",
+                m.id, m.phase
+            )));
+        }
+        if !m.zone_id.trim().is_empty() && !is_valid_registry_id(&m.zone_id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "custom_measures[{}].zone_id `{}` invalid",
+                m.id, m.zone_id
+            )));
+        }
+        if m.timeout_sec == 0 || m.timeout_sec > 120 {
+            return Err(MaintError::InvalidConfig(format!(
+                "custom_measures[{}].timeout_sec must be in 1..=120 (got {})",
+                m.id, m.timeout_sec
+            )));
+        }
+        let exe_trimmed = m.executable.trim();
+        if exe_trimmed.is_empty() {
+            return Err(MaintError::InvalidConfig(format!(
+                "custom_measures[{}].executable cannot be empty",
+                m.id
+            )));
+        }
+        if exe_trimmed.chars().any(|c| SHELL_METACHARS.contains(&c)) || exe_trimmed.contains("..") {
+            return Err(MaintError::InvalidConfig(format!(
+                "custom_measures[{}].executable contains forbidden shell characters or '..'",
+                m.id
+            )));
+        }
+        let base_exe = Path::new(exe_trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(exe_trimmed)
+            .to_ascii_lowercase();
+        if DISALLOWED_SHELLS.contains(&base_exe.as_str()) {
+            return Err(MaintError::InvalidConfig(format!(
+                "custom_measures[{}].executable `{}` is a blocked shell wrapper; specify the target binary directly",
+                m.id, exe_trimmed
+            )));
+        }
+        for arg in m.args.iter().chain(m.dry_run_args.iter()) {
+            if arg.contains(['\r', '\n', '\0']) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "custom_measures[{}] argument contains control characters",
+                    m.id
+                )));
+            }
+        }
+        let wd = m.working_dir.trim();
+        if !wd.is_empty() {
+            if wd.contains("..") {
+                return Err(MaintError::InvalidConfig(format!(
+                    "custom_measures[{}].working_dir cannot contain '..'",
+                    m.id
+                )));
+            }
+            let wd_p = PathBuf::from(expand_env_vars(wd));
+            if is_protected(&wd_p) {
+                return Err(MaintError::ProtectedPath {
+                    path: wd_p.display().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_has_neutral_extension_defaults() {
+        let pol = Policy::default();
+        assert!(pol.validate().is_ok());
+        assert!(pol.agent_adapters.is_empty());
+        assert!(pol.custom_measures.is_empty());
+        assert!(pol.memory_bridge.script_path.is_empty());
+        assert_eq!(pol.memory_bridge.enabled, None);
+        assert!(!pol.wsl_clean.clean_opencode_events);
+        assert!(pol.context_governance.monitored_plugins.is_empty());
+        assert!(!pol.context_governance.rtk_audit_enabled);
+        assert_eq!(pol.mcp.extensions_exposure, "auto");
+    }
+
+    #[test]
+    fn custom_measure_rejects_shell_wrappers_and_metacharacters() {
+        let mut pol = Policy::default();
+        pol.custom_measures.push(CustomCommandMeasureSpec {
+            id: "bad_shell".to_owned(),
+            executable: "powershell.exe".to_owned(),
+            phase: "probe".to_owned(),
+            timeout_sec: 10,
+            ..Default::default()
+        });
+        assert!(pol.validate().is_err());
+
+        pol.custom_measures[0].executable = "tool.exe & whoami".to_owned();
+        assert!(pol.validate().is_err());
+
+        pol.custom_measures[0].executable = "cargo-cache.exe".to_owned();
+        pol.custom_measures[0].args = vec!["--list".to_owned()];
+        assert!(pol.validate().is_ok());
     }
 }

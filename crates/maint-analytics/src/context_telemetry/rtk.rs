@@ -1,6 +1,6 @@
 use crate::charts::{round_n, val_f64, val_i64};
 use chrono::{Duration, Utc};
-use maint_core::config::expand_env_vars;
+use maint_core::config::{expand_env_vars, ContextGovCfg};
 use maint_core::sha256_hex_bytes;
 use maint_win32::run_command_capture_bounded;
 use rusqlite::{Connection, OpenFlags};
@@ -71,17 +71,49 @@ pub(super) fn run_rtk_gain_json() -> Option<Value> {
 
 #[must_use]
 pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
+    audit_rtk_leaks_with_cfg(rolling_days, &ContextGovCfg::default())
+}
+
+#[must_use]
+pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLeaksAudit {
+    if !cg.rtk_audit_enabled {
+        return RtkLeaksAudit {
+            exists: false,
+            config_exists: false,
+            active_filters: 0,
+            filters_trusted: true,
+            trusted_filters_count: 0,
+            commands_30d: 0,
+            output_tokens_30d: 0,
+            saved_pct_30d: 0.0,
+            saved_pct_7d: None,
+            all_time_commands: 0,
+            all_time_saved_tokens: 0,
+            all_time_saved_pct: 0.0,
+            oversized_excluded: 0,
+            parse_failures_30d: 0,
+            recall_elisions: 0,
+            recall_count: 0,
+            recall_rate_pct: 0.0,
+            leaks: Vec::new(),
+        };
+    }
     let local_app = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(expand_env_vars(r"%USERPROFILE%\AppData\Local")));
-    let roam_app = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(expand_env_vars(r"%USERPROFILE%\AppData\Roaming")));
+    let roam_dir = if !cg.rtk_config_dir.trim().is_empty() {
+        PathBuf::from(expand_env_vars(cg.rtk_config_dir.trim()))
+    } else {
+        std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(expand_env_vars(r"%USERPROFILE%\AppData\Roaming")))
+            .join("rtk")
+    };
 
     let db_path = local_app.join("rtk").join("history.db");
     let recall_path = local_app.join("rtk").join("recall.db");
-    let cfg_exists = roam_app.join("rtk").join("config.toml").is_file();
-    let flt_path = roam_app.join("rtk").join("filters.toml");
+    let cfg_exists = roam_dir.join("config.toml").is_file();
+    let flt_path = roam_dir.join("filters.toml");
     let active_filters = std::fs::read_to_string(&flt_path)
         .map(|s| {
             s.lines()

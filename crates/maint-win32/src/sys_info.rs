@@ -1,3 +1,7 @@
+use crate::constants::{
+    REG_DEFENDER_EXCL_PATHS_SUBKEY, REG_DEFENDER_EXCL_PROCS_SUBKEY, REG_DEFENDER_RTP_SUBKEY,
+    REG_DEFENDER_SCAN_SUBKEY, REG_SESSION_POWER_SUBKEY, REG_SYSMAIN_SERVICE_SUBKEY,
+};
 use crate::memory_pdh::round_n;
 use crate::network_win::{query_service_state, WinServiceState};
 use crate::sync::NamedEvent;
@@ -304,9 +308,7 @@ pub fn query_pagefile_usage() -> (u64, u64) {
 #[must_use]
 pub fn query_hiberboot_enabled() -> Option<u32> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let k = hklm
-        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power")
-        .ok()?;
+    let k = hklm.open_subkey(REG_SESSION_POWER_SUBKEY).ok()?;
     k.get_value::<u32, _>("HiberbootEnabled").ok()
 }
 
@@ -319,7 +321,7 @@ pub fn query_sysmain_state() -> String {
         _ => svc.as_str(),
     };
     let start = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\SysMain")
+        .open_subkey(REG_SYSMAIN_SERVICE_SUBKEY)
         .ok()
         .and_then(|k| k.get_value::<u32, _>("Start").ok())
         .map(|s| match s {
@@ -434,7 +436,7 @@ pub struct DefenderTelemetry {
 pub fn query_defender_telemetry() -> DefenderTelemetry {
     let mut out = DefenderTelemetry::default();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(rtp) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection") {
+    if let Ok(rtp) = hklm.open_subkey(REG_DEFENDER_RTP_SUBKEY) {
         let dis = rtp
             .get_value::<u32, _>("DisableRealtimeMonitoring")
             .unwrap_or(0);
@@ -443,15 +445,15 @@ pub fn query_defender_telemetry() -> DefenderTelemetry {
             out.dev_drive_protection = Some(dd != 0);
         }
     }
-    if let Ok(sc) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Scan") {
+    if let Ok(sc) = hklm.open_subkey(REG_DEFENDER_SCAN_SUBKEY) {
         if let Ok(v) = sc.get_value::<u32, _>("AvgCPULoadFactor") {
             out.scan_avg_cpu_factor = Some(v);
         }
     }
-    if let Ok(ex) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths") {
+    if let Ok(ex) = hklm.open_subkey(REG_DEFENDER_EXCL_PATHS_SUBKEY) {
         out.exclusion_paths_count = ex.enum_values().count();
     }
-    if let Ok(ep) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes") {
+    if let Ok(ep) = hklm.open_subkey(REG_DEFENDER_EXCL_PROCS_SUBKEY) {
         out.exclusion_procs_count = ep.enum_values().count();
     }
     out

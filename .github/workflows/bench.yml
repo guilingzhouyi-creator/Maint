@@ -31,13 +31,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-bench-
 
-      - name: Build zero-test release binaries
-        run: cargo build --workspace --release --bins
+      - name: Build zero-test release binaries and maint-dev
+        run: |
+          cargo build --workspace --release --bins --locked
+          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
       - name: Run sandboxed 3-layer benchmark gate
         shell: pwsh
         run: |
-          .\target\release\maint.exe bench --sandbox-only --out-json bench-report.json --out-md bench-report.md
+          .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe --out-json bench-report.json --out-md bench-report.md
 
       - name: Publish benchmark summary
         if: always()

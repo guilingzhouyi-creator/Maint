@@ -1,0 +1,133 @@
+# 架构与工程演进编年史（`Phase 0 → Stage 30 / v0.13.0+`）
+
+> [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
+>
+> 最后验证：2026-12-03（`v0.13.0+`）
+>
+> 讲述 `pc-maintenance-rs` 如何从早期散落的 PowerShell 维护脚本，经由五个大型演进时代，一步步重构为零外部 Shim、双完整性级别隔离、可跨机器通用部署、直接驱动 NT/IOCTL 与 SIMD/SoA 原语的 Rust 系统内核与 Agent 遥测底座。
+
+---
+
+## 全局演进时间线
+
+```mermaid
+flowchart TB
+    P0["第一纪元 · Phase 0 → Phase 2 (v0.1.0)<br/>碎片化 PowerShell/WMI 脚本 ➔ 6-Crate 纯 Rust 内核<br/>Dual-IL 权限隔离 + SQLite WAL + 30 分钟 SHA-256 隔离箱"]
+    P3["第二纪元 · Stages 3–13 (v0.2.0 – v0.2.7)<br/>固定锚点 3s/9s 退避 + 4-Zone 防伤盘<br/>零 Shim 融合、3 倍延迟压降与可溯源 SemVer 发版台账"]
+    P14["第三纪元 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>纯 ProbeIR 泛型/PrefixTrie + FileId 去重 + Shadow UAC<br/>运行时 AVX2/SSE2、Aho-Corasick、Typed SoA 与 ComputeGuard"]
+    P20["第四纪元 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub 清理算法融汇 + USN 游标 + Monorepo Cargo 归因<br/>maint-dev 隔离（-48% 瘦身）+ 中立网络栈公示 + LockFreeRing"]
+    P26["第五纪元 · Stages 26–30 (v0.13.0+)<br/>WOF 香农熵预跳 + Restart Manager + 原生 VHDX + MFT FRN + EcoQoS<br/>DXGI/NVMe IOCTL + 动态 MCP 扩展 + 零分配内核遍历"]
+
+    P0 --> P3 --> P14 --> P20 --> P26
+```
+
+### 六大 Workspace Crate 边界分层
+
+| Crate | 职责分层 | 依赖方向 |
+| :--- | :--- | :--- |
+| `maint-core` | 跨平台 SSOT 配置模型、`Policy`、`PathPrefixTrie`、`ObjectPool`、SQLite 台账 | 纯 Rust std |
+| `maint-win32` | 原生 Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI 底层引擎 | `maint-core` |
+| `maint-analytics` | 规则引擎、`22` 条 `CON-*`、AutoGC、`dedup`、`discovery`、`docs-verify` | `maint-core`、`maint-win32` |
+| `maint-cli` | 生产 `maint.exe` 与 MCP 服务端（`--features dev-ops` 编译 `maint-dev.exe`） | `maint-analytics` |
+| `maintd-user` / `maintd-sys` | 无窗口 Medium-IL / High-IL 常驻守护进程与计划任务跳板 | `maint-core` .. `maint-analytics` |
+
+---
+
+## 分阶段演进历程与设计动机
+
+### 第一纪元 · Phase 0 → Phase 2（`v0.1.0`）：终结脚本碎片化与混合提权风险
+
+- **起点与问题（Phase 0）**：系统早期通过多组独立 `PowerShell` 脚本驱动 WMI 查询、计划任务、临时目录清理、DoH 加固与文本日志。
+- **核心结构性痛点**：
+  1. **CLR 冷启动过高**：每次调度或巡检仅启动 PowerShell + WMI 管道就要耗去 `1–2s`。
+  2. **高/低权限混杂**：管理员修改与用户级清理复用同一脚本链路，缺少隔离区与事务回滚。
+  3. **无界扫描伤盘**：频繁全盘遍历开发目录与用户缓存，造成 SSD 写入/读放大磨损。
+  4. **Agent 难以稳定协作**：自然语言日志迫使本地 Coding Agent 用脆弱文本匹配推断状态。
+- **架构回应（Phase 1–2）**：
+  - 按稳定依赖边界拆分为 6 个纯 Rust Workspace Crate（`maint-core` ➔ `maint-win32` ➔ `maint-analytics` ➔ `maint-cli` + `maintd-user` + `maintd-sys`）。
+  - 全工作区启用零 Panic Lint（`unwrap_used`/`expect_used`/`panic` 皆设为 `deny`），将测试辅助桩锁定在 `#[cfg(feature = "testing")]`，建立有界原子 `RollingStore<T>` + 幂等 SQLite WAL 双存储架构与 30 分钟 TTL `plan -> apply --approve -> rollback` 机制。
+
+---
+
+### 第二纪元 · Stages 3–13（`v0.2.0 – v0.2.7`）：零 Shim 融合、无窗口托管与发版溯源
+
+1. **自适应定频与 4-Zone 防伤盘（Stage 3）**：
+   - 将漂移休眠改为固定时间锚点调度（守护进程 `3s` 活跃 / `9s` 稳态轮询退避；`RuntimeGovernor` 按 `60s–180s` 开机窗口 / `120s` 高压 / `300s` 常态 / `600s` 电池或全屏闲置自适应调频），引入 `0..15 分钟` 开机峰值包络归并（`boot-snapshots.jsonl`）。
+   - 将审计与 AutoGC 划分至 `os_temp`、`dev_drive`、`ai_agents`、`caches_blindspot` 四个正交区域，常规 `Quick` 每轮仅扫 1 个到期 Zone（AutoGC 干跑从 `~20.1s` 降至 `~3.4s`）。
+2. **三层防退化基准门禁（Stage 4 / `v0.2.0`）**：
+   - 在无第三方框架依赖下建立 `[[bench]] harness = false` 微基准、Release 二进制体量门禁与沙箱 CLI SLA，并引入 `minDeltaUs` / `minDeltaMs` 统计抗抖动下限（[`benches/baseline.json`](../benches/baseline.json)）。
+3. **零外挂脚本收敛与彻底消除开机闪窗（Stage 5）**：
+   - 把 `deploy`、`verify-prod`（内置 PE32+ 解析器）、`bench`、原生 COM 计划任务管理（`maint tasks`）全部收入 Rust 单一产物，清理外围 `.ps1` 封装脚本。
+   - 通过 `#![windows_subsystem = "windows"]` 守护跳板（`maintd-user --bg-exec`、`maintd-sys --bg-doh-nudge`）配合 `CREATE_NO_WINDOW`，根治登录和开机时命令行窗口闪烁。
+4. **回环停顿定位与并发重叠（Stage 6）**：
+   - 发现 Windows 对未监听本地端口发起 WinHTTP 探测会触发约 `2,000ms` TCP SYN 重试阻塞，遂加入 `<0.5ms` 非阻塞端口预检，并将 WMI/NVML/进程快照重叠进 `500ms` PDH 采样窗口（`~3.1s` ➔ `~1.0s`）。
+5. **自动化 SemVer 档案与电源生命周期硬化（Stages 7–13）**：
+   - 打通单一版本真源 `[workspace.package].version`、原生 Win32 `VS_VERSION_INFO` 资源嵌入、确定性 Deflate ZIP、`docs/releases/vX.Y.Z.md` 与现网 `deployments.jsonl` 溯源。
+   - 在常驻守护进程内嵌隐藏顶层窗口消息泵拦截 `WM_QUERYENDSESSION`、`WM_ENDSESSION` 与 `PBT_APMSUSPEND`/`PBT_APMRESUMEAUTOMATIC`，优雅落盘并支持开机静默期（`boot_quiet_minutes`）与异常重启孤儿锁自愈。
+
+---
+
+### 第三纪元 · Stages 14–19（`v0.3.0 – v0.8.0`）：纯泛型内核与机械亲和性能优化
+
+1. **OS 无关规则引擎与路径防御树（Stages 14–18）**：
+   - 在 `maint-core` 中抽出纯粹的 `RecognitionZoneSpec`、`RegisteredRuleSpec`、`AutoGcPathRuleSpec` 与泛型 `ProbeIR` / `ProbeProjection<Ctx>`（配合 `pal::testing` 离线替身测试）。
+   - 用组件级大小写无关前缀树 `PathPrefixTrie`（$O(\text{depth})$）替代线性后缀/前缀扫描（$O(N)$），上线 NTFS/ReFS `FileId` 硬链接去重与 Shadow UAC 影子热备自动回滚。
+2. **机械亲和热点全面加速（Stage 19 / `v0.8.0`）**：
+   - **UTF-16 解码**：基于运行时 ISA 探测在 `simd_utf16.rs` 分发 `AVX2`（锁定 256-bit 上限防止 AVX-512 降频）/ `SSE2` / 标量路径。
+   - **流式日志处理**：使用 `Aho-Corasick` 与 `memchr` 替代逐行正则是扫描。
+   - **Typed SoA 与 `ComputeGuard`**：将 `memcache` 趋势数据改为紧凑结构体数组（SoA，使 3,072 行 OLS 构建从 `20.41 ms` 降至 `~6–9 ms`），并引入热/电/全屏与有界线程池防抖守卫 `ComputeGuard`。
+
+---
+
+### 第四纪元 · Stages 20–25（`v0.9.0 – v0.12.0`）：开源生态融汇、二进制瘦身与通用化网络栈
+
+1. **借鉴并融合 Windows 权威清理工具核心算法（Stage 20 / `v0.9.0`）**：
+   - 结合 `< 0.1 ms` 的 `FSCTL_QUERY_USN_JOURNAL` 卷变动探测、`kondo` 工程过期特征剪枝、Monorepo Cargo 构建桶精准归因、`BleachBit` 级精细子缓存路径（护航配置文件/Cookie）、`CompactGUI` WOF 预筛选与 `Czkawka` 分级去重思想。
+2. **二进制大瘦身与 `dev-ops` 域隔离（Stage 21 / `v0.10.0`）**：
+   - 将 `release` / `bench` / `changelog` 剥离至独立二进制 **`maint-dev.exe`**（`--features dev-ops`），从 `maintd-user.exe`/`maintd-sys.exe` 卸载 `sqlite-sessions` 与正则冗余特性，抽出非内联通用浮点排序器 `sort_f64_by_total` 消除 DriftSort 泛型膨胀——使 **`maintd-user.exe` 体积直降 47.8%**（`7.06 MiB` ➔ `3.69 MiB`），**`maintd-sys.exe` 下降 18.8%**。
+3. **配置驱动中立网络栈与首次安装公示（Stages 22–23 / `v0.11.0`）**：
+   - 彻底清零 `Policy::default()` 中的特定主机代理与进程名默认值，建立 `neutral` 默认态 + 可选预设（`local_ports` / `proxypair_doh`），并在首次安装时通过 `NetworkManagementDisclosure` 向用户/Agent **公示本机监听端口治理选项**，同时提供 MCP `maint_net_config` 动态配置与 LKG 回滚。
+   - 实现泛型配置快照池 `ConfigSnapshotCache<T>`、共享内核缓冲区池（`AlignedU64Pool` / `U16ScratchPool`）与零拷贝 `NtQuerySystemInformation`（`snapshot_processes_nt` 提速 **66%**）。
+4. **无锁事件环与 SoA 原地复用（Stages 24–25 / `v0.12.0`）**：
+   - 引入 `InlineText<N>`、零 SipHash 的 `U64PassBuild` 驻留表、`ProcessTableSoA::refresh_from_kernel` 原地复用、由 `maintd-sys` 排空的 `LockFreeRing` 无锁内核事件环、USN 脏区域掩码以及 `blake3` SIMD 块去重与硬链接跳过。
+
+---
+
+### 第五纪元 · Stages 26–27+（`v0.13.0`）：Win32 系统内核闭环与 Quick/LiveHost 热点根除
+
+1. **权威原生原语与 T3 系统存储审计（Stages 26–27）**：
+   - 全量引入多算法 `WofAlgorithm` + 零堆 4 KiB 采样香农熵预跳（`> 7.6 bits/byte`）、`rstrtmgr.dll` 锁源进程归因、原生 `virtdisk.dll` 离线 VHDX 压缩（告别 `diskpart`）、单遍 `FSCTL_ENUM_USN_DATA` MFT FRN 全卷索引（`dedup --scan-backend auto|mft|worksteal`）、`ProcessEcoQosGuard` 节能节流、策略门控备用内存释放、`ScopedServicePauseGuard` 以及 `DriverStore` / `msi.dll` 只读审计（`A16`/`A17`）与可回滚 `quarantine_orphan_msi`。
+2. **多区扫描与 LiveHost 热点消除（`0ba6579` 与发布后并发调优）**：
+   - 在大规模真机实测中捕获到 `%TEMP%`（2.1 万文件逐项 4 次 `stat`）耗时 `2005 ms` 与 `.vscode\extensions`（4.7 万文件）冗余全树 `total_bytes` 遍历耗时 `3343 ms`。通过单次 `FindFirstFileExW(LARGE_FETCH)` + 并行子目录统计和 `RuleEvalOpts`，实现 **`os_temp` 提速 18.9 倍（`106 ms`）**、**`caches_blindspot` 提速 10.1 倍（`330 ms`）**。
+   - 对 `build_security_section` 实施多线程并发探测、`run_runtime_governor` 并入 `500 ms` PDH 采样窗口并发与 Win32 `%TEMP%` 零 `stat` 微清理，使 **`live_audit_security` 降至 `~548 ms`**、**`live_governor_dry` 降至 `~916 ms`**，32 项三层基准全绿零警告通关。
+3. **彻底去硬编码泛化、按需 MCP 扩展与原生内核再进化（Stages 28–30）**：
+   - 从通用默认态和源码逻辑中全面剔除站点/助手硬编码路径（`opencode`、`workbuddy`、`magpie`、`dev-memory`、`rtk`），在 `maint init --discover` 中启用首次平滑探测迁移至单一 `policy.local.json`，并上线按需暴露的 `maint_extensions` MCP 控制面板（支持安全 `custom_measures`、适配器与可选组件启停，默认 `dryRun=true` 且禁用 Shell 包装器）。
+   - 使用 DXGI 1.1 替代 WMI `Win32_VideoController`、新增 `IOCTL_STORAGE_QUERY_PROPERTY` NVMe 温度优先探测、以原生 INF + `SetupGetInfDriverStoreLocationW` 替代 `pnputil.exe` 子进程、扩展 `.NET`/`CMake`/`Unreal` 工程特征与 T0 失效符号链接探测，并在底层引入零分配 UTF-16 前缀探测、`FILE_FLAG_SEQUENTIAL_SCAN` 顺序去重流及跨调用共享 `$MFT` 快照缓存。
+
+---
+
+## 演进里程碑总览表
+
+| 演进纪元 | 阶段范围 | 版本区间 | 核心架构跨越 | 实测收益与变化 |
+| :--- | :--- | :--- | :--- | :--- |
+| 第一纪元 | Phases 0–2 | `v0.1.0` | 6-Crate 纯 Rust 拆分、Dual-IL 隔离、SHA-256 隔离箱 | 消除 `1–2s` CLR 冷启动 |
+| 第二纪元 | Stages 3–13 | `v0.2.0–0.2.7` | 4-Zone 调度、三层 `bench` 门禁、COM 任务、无窗口跳板 | 根治开机闪窗，守护延迟降 `3x` |
+| 第三纪元 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`、`ProbeIR`、`AVX2`、`Aho-Corasick`、Typed SoA | `memcache` `20.41ms -> 6.5ms` |
+| 第四纪元 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` 剥离、中立网络栈公示、USN 游标、`LockFreeRing` | `maintd-user` `-47.8%`；进程快照 `-66%` |
+| 第五纪元 | Stages 26–30 | `v0.13.0+` | WOF 熵跳、Restart Manager、VHDX、DXGI/IOCTL、动态 MCP 扩展 | `os_temp` `18.9x`；`live_autogc_dry` `-82.5%` |
+
+## 不可退化的五大核心架构不变式
+
+| 核心不变式 | 工程强制约束 | 自动化门禁 |
+| :--- | :--- | :--- |
+| 零 Panic 红线 | 全工作区 `#![deny(clippy::unwrap_used, expect_used, panic)]` | `cargo clippy --all-targets -- -D warnings` |
+| 内核中立、覆盖在边 | `Policy::default()` 零私有路径，本机配置沉淀于 `policy.local.json` | 沙箱 `init --discover` 隔离验证 |
+| 双权限与无窗口原则 | Medium-IL `maintd-user` + High-IL `maintd-sys` / `uac-batch` | `verify-prod` 与守护状态审计 |
+| 先干跑后可逆 | 默认 Dry-Run，写入强制 `--approve`、`PathPrefixTrie` 与 30m 隔离区 | `plan -> apply --approve -> rollback` 回归 |
+| 生产制品绝对纯净 | 剥离态产物（`DebugDirectory == 0`），无 `.pdb` / `.ps1` / `maint-dev` | `verify-prod --strict-bins` |
+
+1. **零 Panic 红线**：全工作区 `unwrap_used`、`expect_used`、`panic`、`panic_in_result_fn`、`todo`、`unimplemented`、`unsafe_op_in_unsafe_fn` 持续处于 `deny`。
+2. **内核中立、覆盖在边**：个人盘符、专属路径、自定义区域与受管代理栈永不硬编码进核心源码默认值。
+3. **双权限与无窗口原则**：用户态守护始终维持 Medium IL；管理员动作唯一流经 `maintd-sys` 或白名单化单次 UAC `uac-batch`，全链路禁绝命令行弹窗。
+4. **先干跑后可逆**：一切有副作用操作默认只读且需显式 `--approve` 与 `PathPrefixTrie` 放行，文件清理优先迁入隔离箱保留回滚收据。
+5. **生产制品绝对纯净**：现网运行目录零 `dev-ops` 工具、零测试/调试符号（`DebugDirectory == 0`）、零 `.pdb`、零遗留 `.ps1` 封装脚本。

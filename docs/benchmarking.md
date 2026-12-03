@@ -1,38 +1,59 @@
-# Benchmarking & Regression Gate Guide
+# Benchmarking & 3-Layer Regression Gate Guide
 
-`pc-maintenance-rs` enforces a three-layer benchmark architecture to prevent silent performance or binary footprint regressions across changes:
+[English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-1. **Layer 1 — Zero-Dependency Rust Microbenchmarks (`cargo bench --workspace`)**
-   - `crates/maint-core/benches/core_hotpaths.rs`: regex credential redaction, 1,000-line log signature deduplication, 3,072-row `RollingStore` capped append, `policy(.local).json` deep overlay merge.
-   - `crates/maint-win32/benches/win32_probes.rs`: live Win32 `OsMemoryQuick`, `PowerAndIdleStatus`, `NtQuerySystemInformation` process snapshot, and `PdhSampler` counter collection.
-   - `crates/maint-analytics/benches/analytics_hotpaths.rs`: `ScanZone` interleaved scheduling, session boilerplate stripping + artifact extraction, 3,072-row `memcache` OLS/trend analytics, `boot-snapshots.jsonl` peak envelope merge, and 1,000-call SQLite WAL ledger ingestion/query.
-2. **Layer 2 — Release Binary & Sandboxed CLI SLA Suite (`maint.exe bench`)**
-   - Native PE32+ zero-debug verification (`maint_win32::pe_audit`, `DebugDirectory == 0`) and stripped binary size budget checks against `benches/baseline.json`.
-   - Benchmarks release `maint.exe` startup/protocol latency (`--help`, `capabilities`, `schema audit`, `mcp-serve`) and isolated synthetic workloads (`init --discover`, `audit --scope Quick --no-wsl`, `plan`, 3,072-row `report memcache`) in a temporary sandbox.
-   - Optionally runs read-only host benchmarks (`--include-live-host-readonly`) outputting strictly to `$env:TEMP` without writing into production `C:\Maintenance` or `%LOCALAPPDATA%\PC-Maintenance`.
-3. **Layer 3 — Statistical Anti-Flake Baseline Gate (`benches/baseline.json`)**
-   - Every metric has both a **Hard SLA Ceiling** (`max_ms` / `max_us` / `max_bytes`) and a **Baseline Median + Relative Tolerance + Noise Floor** (`max_regression_pct` + `min_delta_ms` / `min_delta_us`) to prevent false positives on sub-millisecond jitter.
-   - Default runs execute 1 warmup iteration + measured iterations and compare `p50` (for CLI/binary commands) or `p95` / `p50` (for microbenchmarks).
+> Last Verified: 2026-12-03 (`v0.13.0+`)
+>
+> `pc-maintenance-rs` enforces a three-layer benchmark and SLA system to prevent regressions across releases. All benchmark commands run via **`maint-dev.exe`** (`--features dev-ops`) against stripped production `maint.exe`.
 
-## Running Benchmarks Locally
+---
+
+## 1. The Three Benchmark Layers
+
+1. **Layer 1 — Zero-Dependency Rust & Win32 Microbenchmarks (`cargo bench --workspace`)**
+   - `crates/maint-core/benches/core_hotpaths.rs`: regex/Aho-Corasick credential redaction, 1,000-line log anomaly deduplication, 3,072-row `RollingStore<T>` capped append, and `policy(.local).json` overlay merge.
+   - `crates/maint-win32/benches/win32_probes.rs`: live Win32 `query_os_memory_quick`, `query_power_and_idle_status`, single-pass `NtQuerySystemInformation` `ProcessTableSoA` snapshot, and `PdhSampler` counter collection.
+   - `crates/maint-analytics/benches/analytics_hotpaths.rs`: 4-zone interleaved selection, session boilerplate strip + artifact extraction, 3,072-row typed SoA `memcache` OLS report build, `boot-snapshots.jsonl` envelope merge, and 1,000-call SQLite WAL ledger ingestion/query.
+2. **Layer 2 — Stripped Release PE Budgets & Sandboxed CLI SLA Suite (`maint-dev.exe bench --sandbox-only`)**
+   - Native PE32+ verification (`maint_win32::pe_audit`: `DebugDirectory == 0`) and stripped binary byte caps for `maint.exe`, `maintd-sys.exe`, and `maintd-user.exe`.
+   - Benchmarks cold-start protocol latency (`--help`, `capabilities`, `schema audit`, `mcp-serve`) and isolated sandbox runs (`init --discover`, `audit --scope Quick --no-wsl`, `plan --target clean`, `report memcache`) outputting strictly to a fresh temp sandbox.
+3. **Layer 3 — Statistical Anti-Flake Gate & Optional LiveHost Read-Only Probes (`benches/baseline.json`)**
+   - Every metric enforces both a **Hard SLA Ceiling** (`maxUs` / `maxMs` / `maxBytes`) and a **Baseline Median + Relative Tolerance + Sub-ms Noise Floor** (`microRegressionPct=50% / minDeltaUs=150`, `cliRegressionPct=45% / minDeltaMs=40`) so benign OS timer jitter does not trigger false failures while genuine regressions fail fast.
+   - Executes 1 warmup iteration + measured iterations (default `3`, configurable via `--iterations`) and compares median (`p50`).
+   - Passing `--include-live-host-readonly` additionally runs non-mutating probes (`live_audit_{quick_interleaved,network,security,context}`, `live_autogc_interleaved_dry`, `live_context_summary`, `live_governor_dry`) against `--home <MAINT_HOME>` while directing all outputs to `$env:TEMP`.
+
+---
+
+## 2. Current `v0.13.0+` Baseline Summary (`benches/baseline.json`)
+
+Measured cleanly after Stage 27 + Quick/LiveHost concurrency optimizations (`5` iterations, `failCount=0`, `warnCount=0`):
+
+- **Production Stripped Binaries**: `maint.exe` = `8,788,480 B` (max `11 MB`), `maintd-sys.exe` = `2,343,424 B` (max `4 MB`), `maintd-user.exe` = `3,865,600 B` (max `9 MB`).
+- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `1.00 us`, `scan_zone_select_interleaved` = `1.69 us`, `redact_text_mixed_4_lines` = `5.04 us`, `query_os_memory_quick` = `36.99 us`, `snapshot_processes_nt` = `4.73–5.62 ms`, `memcache_3072_report_build` = `9.46–9.81 ms`.
+- **Key CLI & LiveHost SLAs**: `cli_help` = `37.85 ms`, `mcp_serve_init_list` = `40.04 ms`, `sandbox_audit_quick` = `1,101.85 ms` (`<= 2500 ms`), `live_audit_security` = `571.55 ms` (`<= 1200 ms`), `live_governor_dry` = `915.29 ms` (`<= 2600 ms`), `live_audit_quick_interleaved` = `1,270.32 ms` (`<= 2500 ms`).
+
+---
+
+## 3. Running & Updating Benchmarks Locally
 
 ```powershell
-# 1. Run pure-Rust microbenchmarks (table output)
+# 1. Run pure-Rust microbenchmarks (human table or JSONL)
 cargo bench --workspace
-
-# 2. Emit machine-readable JSONL microbenchmark metrics
 cargo bench --workspace -- --json
 
-# 3. Build release binaries & verify all 3 layers natively via maint.exe bench
-cargo build --workspace --release --bins
-.\target\release\maint.exe bench --sandbox-only
+# 2. Build isolated stripped production EXEs + maint-dev
+cargo build --workspace --release --bins --locked
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
-# 4. Also benchmark read-only narrow/zoned commands on local Windows host
-.\target\release\maint.exe --home C:\Maintenance bench --include-live-host-readonly
+# 3. Run CI-safe sandbox benchmark gate against stripped maint.exe
+.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
-# 5. Update reference medians cleanly when intentionally improving baselines
-.\target\release\maint.exe --home C:\Maintenance bench --record --include-live-host-readonly
+# 4. Run full local suite including read-only LiveHost checks
+.\target\release\maint-dev.exe --home <MAINT_HOME> bench --include-live-host-readonly --exe-path .\target\release\maint.exe
+
+# 5. Refresh recorded medians (NEVER relax maxUs/maxMs/maxBytes to mask regressions)
+.\target\release\maint-dev.exe --home <MAINT_HOME> bench --record --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
 ```
 
 > [!NOTE]
-> Use `maint.exe bench --sandbox-only` in clean CI runners (`windows-latest`) where host-specific Dev Drives or resident daemons are absent. Use `--include-live-host-readonly` locally to guard real `Security` / `Network` / `Context` / `Quick` interleaved / `autogc --interleaved` SLAs.
+> CI runners (`windows-latest`) always execute `--sandbox-only` because host-specific Dev Drives and resident daemons are absent. Use `--include-live-host-readonly` locally on quiet systems to guard real workstation SLAs.

@@ -1,3 +1,7 @@
+use crate::constants::{
+    EXT_PATH_WIDE_CAP, KERNEL_DIR_INFO_SLAB_U64, MAX_HARDLINK_TRACK_IDS, NT_EXTENDED_PREFIX,
+    WOF_PROBE_MIN_BYTES,
+};
 use crate::os_env::to_wide_nul;
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
@@ -8,12 +12,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FindClose,
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetLogicalDriveStringsW, GetVolumeInformationW, MoveFileExW, FILE_ATTRIBUTE_COMPRESSED,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING,
-    WIN32_FIND_DATAW,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetLogicalDriveStringsW, GetVolumeInformationW, MoveFileExW,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_BOTH_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_ALLOCATED_RANGE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_EXTERNAL_BACKING,
@@ -42,34 +46,62 @@ struct WofBackingQueryOut {
 
 #[inline]
 fn to_win32_search_pattern(dir: &Path) -> Vec<u16> {
-    let raw = dir.to_string_lossy().replace('/', "\\");
-    let trimmed = if raw.len() > 3 {
-        raw.trim_end_matches('\\')
+    let mut wide = Vec::with_capacity(EXT_PATH_WIDE_CAP);
+    to_win32_search_pattern_into(dir, &mut wide);
+    wide
+}
+
+/// Write NUL-terminated Win32 `FindFirstFileExW` wildcard (`\\?\<dir>\*`) into caller scratch buffer.
+#[inline]
+pub fn to_win32_search_pattern_into(dir: &Path, out: &mut Vec<u16>) {
+    to_extended_wide_into(dir, out);
+    // Remove NUL terminator, trim trailing backslashes (preserve `X:\` or `\\?\X:\`), append `\*` + NUL.
+    if out.last() == Some(&0) {
+        out.pop();
+    }
+    let min_keep = if out.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+        7 // `\\?\X:\`
+    } else if out.len() >= 3 && out[1] == b':' as u16 {
+        3 // `X:\`
     } else {
-        &raw
+        1
     };
-    let pat = if trimmed.starts_with(r"\\?\") {
-        format!(r"{trimmed}\*")
-    } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-        format!(r"\\?\{trimmed}\*")
+    while out.len() > min_keep && out.last() == Some(&(b'\\' as u16)) {
+        out.pop();
+    }
+    if out.last() != Some(&(b'\\' as u16)) {
+        out.push(b'\\' as u16);
+    }
+    out.push(b'*' as u16);
+    out.push(0);
+}
+
+#[inline]
+fn append_child_extended_wide(dir_wide: &[u16], child_u16: &[u16], out: &mut Vec<u16>) {
+    let prefix_len = if dir_wide.last() == Some(&0) {
+        dir_wide.len().saturating_sub(1)
     } else {
-        format!(r"{trimmed}\*")
+        dir_wide.len()
     };
-    let mut v: Vec<u16> = pat.encode_utf16().collect();
-    v.push(0);
-    v
+    out.clear();
+    out.extend_from_slice(&dir_wide[..prefix_len]);
+    if !out.ends_with(&[b'\\' as u16]) {
+        out.push(b'\\' as u16);
+    }
+    out.extend_from_slice(child_u16);
+    out.push(0);
 }
 
 #[inline]
 pub fn to_extended_wide_into(p: &Path, out: &mut Vec<u16>) {
     out.clear();
     let s = p.to_string_lossy();
-    let needs_prefix = !s.starts_with(r"\\?\")
+    let needs_prefix = !s.starts_with(NT_EXTENDED_PREFIX)
         && !s.starts_with("//?/")
         && s.len() >= 2
         && s.as_bytes()[1] == b':';
     if needs_prefix {
-        out.extend(r"\\?\".encode_utf16());
+        out.extend(NT_EXTENDED_PREFIX.encode_utf16());
     }
     if s.contains('/') {
         for ch in s.chars() {
@@ -120,7 +152,7 @@ impl Default for KernelDirScanOpts {
             compute_physical: false,
             probe_wof_physical: false,
             dedup_hardlinks: true,
-            max_tracked_file_ids: 250_000,
+            max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
         }
     }
 }
@@ -282,7 +314,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     } else {
         HashSet::new()
     };
-    const SCAN_U64S: usize = 8192; // 64 KiB strictly 8-byte aligned for `FILE_ID_BOTH_DIR_INFO`
+    const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64; // 64 KiB strictly 8-byte aligned for `FILE_ID_BOTH_DIR_INFO`
     let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
     if raw_buf.len() < SCAN_U64S {
         raw_buf.resize(SCAN_U64S, 0);
@@ -291,6 +323,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     stack.clear();
     stack.push(root.to_path_buf());
     let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
+    let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
 
     while let Some(cur) = stack.pop() {
         to_extended_wide_into(&cur, &mut dir_wide);
@@ -397,10 +430,16 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                                         != 0
                                     {
                                         alloc.min(sz)
-                                    } else if opts.probe_wof_physical && !is_refs && sz >= 8192 {
-                                        let (nm, _) =
-                                            crate::simd_utf16::utf16_decode_with_lower(u16_slice);
-                                        get_physical_file_size(&cur.join(nm)).unwrap_or(sz)
+                                    } else if opts.probe_wof_physical
+                                        && !is_refs
+                                        && sz >= WOF_PROBE_MIN_BYTES
+                                    {
+                                        append_child_extended_wide(
+                                            &dir_wide,
+                                            u16_slice,
+                                            &mut child_wide,
+                                        );
+                                        get_physical_file_size_wide(&child_wide).unwrap_or(sz)
                                     } else {
                                         sz
                                     };
@@ -510,13 +549,14 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
     }
 
     let mut stack = vec![root.to_path_buf()];
+    let mut pat_wide = maint_core::global_u16_scratch_pool().acquire();
     let mut fd = WIN32_FIND_DATAW::default();
     while let Some(cur) = stack.pop() {
-        let pat = to_win32_search_pattern(&cur);
-        // SAFETY: `pat` NUL-terminated UTF-16; `fd` stack struct. Handle closed on drop/loop exit.
+        to_win32_search_pattern_into(&cur, &mut pat_wide);
+        // SAFETY: `pat_wide` NUL-terminated UTF-16; `fd` stack struct. Handle closed on drop/loop exit.
         let h = unsafe {
             FindFirstFileExW(
-                pat.as_ptr(),
+                pat_wide.as_ptr(),
                 FindExInfoBasic,
                 (&mut fd as *mut WIN32_FIND_DATAW).cast(),
                 FindExSearchNameMatch,
@@ -759,7 +799,7 @@ fn walk_kernel_worksteal_inner(
                 let all_stealers = &stealers;
                 let pend = &pending;
                 scope.spawn(move || {
-                    const SCAN_U64S: usize = 8192;
+                    const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
                     let mut acc = DirStats::default();
                     let mut out_files = Vec::new();
                     let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
@@ -767,6 +807,7 @@ fn walk_kernel_worksteal_inner(
                         raw_buf.resize(SCAN_U64S, 0);
                     }
                     let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
+                    let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
                     let buf_bytes_len = SCAN_U64S * size_of::<u64>();
                     let mut empty_spins = 0u32;
 
@@ -926,13 +967,14 @@ fn walk_kernel_worksteal_inner(
                                                     alloc.min(sz)
                                                 } else if opts.probe_wof_physical
                                                     && !is_refs
-                                                    && sz >= 8192
+                                                    && sz >= WOF_PROBE_MIN_BYTES
                                                 {
-                                                    let (nm, _) =
-                                                        crate::simd_utf16::utf16_decode_with_lower(
-                                                            u16_slice,
-                                                        );
-                                                    get_physical_file_size(&cur.join(nm))
+                                                    append_child_extended_wide(
+                                                        &dir_wide,
+                                                        u16_slice,
+                                                        &mut child_wide,
+                                                    );
+                                                    get_physical_file_size_wide(&child_wide)
                                                         .unwrap_or(sz)
                                                 } else {
                                                     sz
@@ -1050,6 +1092,88 @@ pub fn get_dir_stats_parallel(root: &Path, compute_physical: bool) -> DirStats {
         None,
     );
     stats
+}
+
+/// Bounded read-only scan for dangling NTFS symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) whose target does not exist (`czkawka` parity).
+#[must_use]
+pub fn find_dangling_reparse_points(
+    root: &Path,
+    max_depth: usize,
+    max_hits: usize,
+) -> Vec<PathBuf> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    let mut hits = Vec::new();
+    if !root.is_dir() || max_hits == 0 {
+        return hits;
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let pat = to_win32_search_pattern(&dir);
+        let mut fd: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `pat` is NUL-terminated UTF-16 pattern, `fd` is zero-initialized `WIN32_FIND_DATAW`.
+        let h = unsafe {
+            FindFirstFileExW(
+                pat.as_ptr(),
+                FindExInfoBasic,
+                (&raw mut fd).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            continue;
+        }
+        loop {
+            let len = fd
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(MAX_PATH as usize);
+            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
+            if name != "." && name != ".." {
+                let child = dir.join(&name);
+                let is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if is_reparse
+                    && matches!(
+                        fd.dwReserved0,
+                        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                    )
+                {
+                    if let Ok(target) = std::fs::read_link(&child) {
+                        let resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            dir.join(target)
+                        };
+                        if !resolved.exists() {
+                            hits.push(child);
+                            if hits.len() >= max_hits {
+                                break;
+                            }
+                        }
+                    }
+                } else if is_dir && !is_reparse && depth < max_depth {
+                    stack.push((child, depth + 1));
+                }
+            }
+            // SAFETY: valid FindFirst handle and initialized `fd`.
+            if unsafe { FindNextFileW(h, &raw mut fd) } == 0 {
+                break;
+            }
+        }
+        // SAFETY: closes handle opened by `FindFirstFileExW`.
+        unsafe {
+            let _ = FindClose(h);
+        }
+    }
+    hits
 }
 
 /// Probe whether the underlying physical drive for `path` reports a seek penalty (rotational HDD = `true`, SSD/NVMe = `false`).
@@ -1190,13 +1314,61 @@ pub fn query_file_first_lcn(path: &Path) -> Option<u64> {
     (out.extent_count > 0 && out.lcn >= 0).then_some(out.lcn as u64)
 }
 
-/// Query compressed on-disk NTFS size via `GetCompressedFileSizeW`.
+/// Query volume cluster size (bytes per allocation unit) via `GetDiskFreeSpaceW`, defaulting to `4096`.
 #[must_use]
-pub fn get_physical_file_size(path: &Path) -> Option<u64> {
-    let w = to_extended_wide(path);
+pub fn query_volume_cluster_bytes(path: &Path) -> u64 {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let b = clean.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return 4096;
+    }
+    let drv_root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+    let wide = to_wide_nul(&drv_root);
+    let mut spc = 0u32;
+    let mut bps = 0u32;
+    let mut free_c = 0u32;
+    let mut tot_c = 0u32;
+    // SAFETY: NUL-terminated UTF-16 drive root and initialized integer pointers.
+    let ok =
+        unsafe { GetDiskFreeSpaceW(wide.as_ptr(), &mut spc, &mut bps, &mut free_c, &mut tot_c) };
+    if ok != 0 && spc > 0 && bps > 0 {
+        u64::from(spc) * u64::from(bps)
+    } else {
+        4096
+    }
+}
+
+/// Round `bytes` up to the nearest `cluster_bytes` allocation unit cleanly.
+#[inline]
+#[must_use]
+pub const fn align_up_cluster(bytes: u64, cluster_bytes: u64) -> u64 {
+    if bytes == 0 || cluster_bytes <= 1 {
+        return bytes;
+    }
+    let rem = bytes % cluster_bytes;
+    if rem == 0 {
+        bytes
+    } else {
+        bytes.saturating_add(cluster_bytes - rem)
+    }
+}
+
+/// Open a read-only `File` with `FILE_FLAG_SEQUENTIAL_SCAN` so the Windows cache manager performs sequential read-ahead.
+pub fn open_file_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
+}
+
+#[inline]
+fn get_physical_file_size_wide(wide_nul: &[u16]) -> Option<u64> {
     let mut high = 0u32;
-    // SAFETY: `w` is NUL-terminated UTF-16 path; `high` receives upper 32 bits.
-    let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
+    // SAFETY: `wide_nul` is NUL-terminated UTF-16 path; `high` receives upper 32 bits.
+    let low = unsafe { GetCompressedFileSizeW(wide_nul.as_ptr(), &mut high) };
     if low == u32::MAX {
         // SAFETY: immediate error check disambiguates 0xFFFFFFFF size vs INVALID_FILE_SIZE error.
         if unsafe { GetLastError() } != 0 {
@@ -1204,6 +1376,14 @@ pub fn get_physical_file_size(path: &Path) -> Option<u64> {
         }
     }
     Some(((high as u64) << 32) | (low as u64))
+}
+
+/// Query compressed on-disk NTFS size via `GetCompressedFileSizeW`.
+#[must_use]
+pub fn get_physical_file_size(path: &Path) -> Option<u64> {
+    let mut w = maint_core::global_u16_scratch_pool().acquire();
+    to_extended_wide_into(path, &mut w);
+    get_physical_file_size_wide(&w)
 }
 
 /// Detect whether file uses NTFS compression or WOF (`LZX` / compact.exe `/exe:*`) backing.

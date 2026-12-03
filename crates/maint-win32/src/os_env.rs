@@ -1,3 +1,6 @@
+use crate::constants::{
+    CREATE_NO_WINDOW_FLAG as WIN_CREATE_NO_WINDOW_FLAG, REG_NLS_CODEPAGE_SUBKEY,
+};
 use crate::sync::Win32LockPort;
 use maint_core::error::Result;
 use maint_core::logging::{write_maint_event_with, MaintEvent};
@@ -10,7 +13,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW_FLAG: u32 = WIN_CREATE_NO_WINDOW_FLAG;
 
 /// Encode any OS string as NUL-terminated UTF-16LE for Win32 `*W` APIs.
 #[must_use]
@@ -81,12 +84,13 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
-/// Run a non-windowed external command with optional stdin bytes and bounded wall-clock timeout,
+/// Run a non-windowed external command with optional `cwd`, stdin bytes, and bounded wall-clock timeout,
 /// capturing stdout cleanly without deadlocks or orphaned child processes.
 #[must_use]
-pub fn run_command_capture_bounded(
+pub fn run_command_capture_in_cwd_bounded(
     program: impl AsRef<OsStr>,
     args: &[&str],
+    cwd: Option<&Path>,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<(bool, Vec<u8>)> {
@@ -100,6 +104,9 @@ pub fn run_command_capture_bounded(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     let mut child = cmd.spawn().ok()?;
     if let Some(bytes) = stdin_bytes {
         if let Some(mut sin) = child.stdin.take() {
@@ -117,6 +124,18 @@ pub fn run_command_capture_bounded(
     let ok = wait_child_bounded(&mut child, timeout);
     let buf = reader.join().unwrap_or_default();
     Some((ok, buf))
+}
+
+/// Run a non-windowed external command with optional stdin bytes and bounded wall-clock timeout,
+/// capturing stdout cleanly without deadlocks or orphaned child processes.
+#[must_use]
+pub fn run_command_capture_bounded(
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<(bool, Vec<u8>)> {
+    run_command_capture_in_cwd_bounded(program, args, None, stdin_bytes, timeout)
 }
 
 /// Spawn a non-windowed external command with bounded wall-clock timeout (kills runaway/stalled child processes).
@@ -232,9 +251,7 @@ fn system_nls_codepages() -> (u32, u32) {
     *NLS.get_or_init(|| {
         let mut oem = 0u32;
         let mut acp = 0u32;
-        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage")
-        {
+        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(REG_NLS_CODEPAGE_SUBKEY) {
             oem = k
                 .get_value::<String, _>("OEMCP")
                 .ok()

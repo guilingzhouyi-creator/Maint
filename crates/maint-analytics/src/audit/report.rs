@@ -215,6 +215,7 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             "devMemoryWarnErrors24h": log_an
                 .by_domain
                 .get("dev-memory")
+                .or_else(|| log_an.by_domain.get("memory-bridge"))
                 .map(|d| d.warn_error)
                 .unwrap_or(0),
             "devMemory": sess_v.and_then(|v| v.get("devMemory")).cloned(),
@@ -232,8 +233,8 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         "memCacheTrend": mc_built.as_ref().map(|b| &b.analytics.summary),
     });
 
-    let rep_json_path = rep_dir.join("audit-latest.json");
-    let rep_md_path = rep_dir.join("audit-latest.md");
+    let rep_json_path = rep_dir.join(maint_core::config::catalog::FILE_AUDIT_LATEST_JSON);
+    let rep_md_path = rep_dir.join(maint_core::config::catalog::FILE_AUDIT_LATEST_MD);
     let snap_md_path = rep_dir.join(format!("audit-{}.md", now_utc.format("%Y%m%d-%H%M%S")));
     write_atomic_utf8(&rep_json_path, &serde_json::to_string(&report_val)?)?;
 
@@ -268,7 +269,7 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
     if let Ok(mut lf) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_dir.join("audit.log"))
+        .open(log_dir.join(maint_core::config::catalog::FILE_AUDIT_LOG))
     {
         let _ = writeln!(
             lf,
@@ -334,9 +335,9 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             "json": rep_json_path.display().to_string(),
             "md": rep_md_path.display().to_string(),
             "history": hist_path.display().to_string(),
-            "trend": rep_dir.join("runtime-trend.jsonl").display().to_string(),
-            "gcTrendJson": rep_dir.join("gc-trend-latest.json").display().to_string(),
-            "gcTrendMd": rep_dir.join("gc-trend-latest.md").display().to_string(),
+            "trend": rep_dir.join(maint_core::config::catalog::FILE_RUNTIME_TREND_JSONL).display().to_string(),
+            "gcTrendJson": rep_dir.join(maint_core::config::catalog::FILE_GC_TREND_LATEST_JSON).display().to_string(),
+            "gcTrendMd": rep_dir.join(maint_core::config::catalog::FILE_GC_TREND_LATEST_MD).display().to_string(),
         },
         "reportJson": rep_json_path.display().to_string(),
         "reportMd": rep_md_path.display().to_string(),

@@ -1,4 +1,6 @@
+pub mod constants;
 pub mod doh;
+pub mod dxgi_gpu;
 pub mod event_ring;
 pub mod filesystem_ntfs;
 pub mod hw_guard;
@@ -27,12 +29,14 @@ pub use doh::{
     set_doh_resolver, set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohGuardReport,
     DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
+pub use dxgi_gpu::query_video_adapters_fast;
 pub use event_ring::{query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing};
 pub use filesystem_ntfs::{
-    empty_recycle_bin_safe, get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel,
-    get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path,
-    is_rotational_disk, punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn,
-    query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes, remove_tree_safe,
+    align_up_cluster, empty_recycle_bin_safe, find_dangling_reparse_points, get_dir_stats_fast,
+    get_dir_stats_kernel, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
+    is_ntfs_or_wof_compressed, is_refs_volume_path, is_rotational_disk, open_file_sequential_read,
+    punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn, query_file_sparse_flag,
+    query_fixed_volumes, query_recycle_bin_bytes, query_volume_cluster_bytes, remove_tree_safe,
     schedule_delete_on_reboot, stat_file_physical, walk_files_worksteal, DirFilterPredicate,
     DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
 };
@@ -75,9 +79,10 @@ pub use pe_audit::{
 };
 pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
-    export_hklm_subkey_backup, list_installed_display_names, reg_del_if_present,
-    reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff, scan_orphan_registry_and_path,
-    scan_orphan_registry_tasks_and_path, OrphanAuditSummary, OrphanSystemEntry,
+    export_hklm_subkey_backup, list_installed_app_footprints, list_installed_display_names,
+    reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
+    scan_orphan_registry_and_path, scan_orphan_registry_tasks_and_path, OrphanAuditSummary,
+    OrphanSystemEntry,
 };
 pub use simd_utf16::{
     active_simd_isa, current_simd_mode, set_global_simd_mode, utf16_decode_with_lower,
@@ -101,7 +106,8 @@ pub use sys_store_audit::{
 };
 pub use tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 pub use usn_journal::{
-    enum_ntfs_mft_frn_index, query_ntfs_usn_head, read_usn_dirty_parents, MftFrnFileEntry,
+    enum_ntfs_mft_frn_index, enum_ntfs_mft_frn_index_cached, invalidate_ntfs_mft_cache,
+    peek_cached_ntfs_mft_for_root, query_ntfs_usn_head, read_usn_dirty_parents, MftFrnFileEntry,
     UsnDirtySummary, UsnJournalHead, VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};

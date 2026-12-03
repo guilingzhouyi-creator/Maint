@@ -1,0 +1,105 @@
+# Agent 遥测、CLI、MCP 与治理契约文档
+
+[English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
+
+本契约定义 `pc-maintenance-rs`（`v0.13.0+`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+
+> 最后验证：2026-12-03（`v0.13.0+`）
+
+---
+
+## 1. 语义退出码、错误信封与全局标志
+
+### 语义退出码
+- `0`：系统健康或操作成功（`M1` 达标且 `cleanableBytes <= 500 MB`）。
+- `10`：治理约束失败（`verdict != HEALTHY`）、`cleanableBytes > 500 MB` 或契约检查未通过（`net-verify` / `docs-verify` / `verify-prod`）。
+- `20`：缺少管理员权限（`E_REQUIRES_ADMIN`）或命中 `protected_prefixes` 安全拦截（`E_PROTECTED_PATH`）。
+- `30`：参数或配置无效（`E_INVALID_ARGS` / `E_INVALID_CONFIG`）、未显式确认 `--confirm-major` 升级，或执行计划过期/摘要被篡改。
+- `1`：未捕获运行时、Win32、SQLite 或外部命令异常（`E_RUNTIME` / `E_*`）。
+
+### `MaintErrorEnvelope`
+当开启 `--format json|jsonl`、`--agent-summary` 或 `--json-only` 且失败时输出标准 JSON 错误信封：
+```json
+{
+  "ok": false,
+  "exitCode": 20,
+  "errorCode": "E_PROTECTED_PATH",
+  "message": "...",
+  "retryable": false,
+  "hint": "..."
+}
+```
+
+### 全局标志（`maint.exe` 与 `maint-dev.exe`）
+`--home <DIR>`（别名 `--main-dir`）、`--out-dir <DIR>`、`--format <json|jsonl|md|human>`、`--agent-summary`、`--dry-run`、`--approve`、`--quiet`。
+
+---
+
+## 2. 二进制分域与子命令总表
+
+### 生产域 CLI（`maint.exe`）
+
+| 能力域 | 核心命令与关键参数 | 职责说明 |
+| :--- | :--- | :--- |
+| **自发现与自省** | `init [--discover] [--force] [--network-mode ask\|managed\|skip\|preset] [--network-preset <NAME>]`、`capabilities`、`schema [cmd]` | 中立默认初始化、首次安装端口/网络栈公示、实时硬件/工具链/商店能力感知 |
+| **巡检与报告** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`、`report <memcache\|gc\|logs>`、`context` | 亚秒级窄域与区域化体检；高权限 `Full` 覆盖 `A16`/`A17` DriverStore 与 MSI 审计 |
+| **计划与隔离回滚** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`、`apply --plan <FILE> [--approve]`、`rollback --plan <FILE>` | 30 分钟 TTL SHA-256 指纹可逆隔离（`<out_dir>\quarantine\<planId>\rollback.json`） |
+| **清理、压缩与去重** | `clean`、`autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理、WOF 香农熵压缩、单遍 MFT FRN / work-stealing 去重与运行时调速 |
+| **可扩展性与守护** | `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`、`daemon <status\|reload>`、`tasks <status\|install\|uninstall>` | 无需重编译动态注册 Zone/规则至 `policy.local.json`、配置热更新、无窗口计划任务托管 |
+| **网络、运维与 MCP** | `net-verify`、`docs-verify`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 可选网络/DoH 守卫、白名单提权批处理、现网原子部署台账、同步 stdio MCP 2.0 |
+
+### 开发与发版域 CLI（`maint-dev.exe`，需 `--features dev-ops`）
+- `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
+- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]`（默认保守递进 **`PATCH`** `0.x.Y -> 0.x.Y+1`；基于 Diff 文件集输出 `bumpClassification` 区分 `small` / `medium` / `large` 改动层级）
+- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`
+
+### 保守 SemVer 大小改分级判定矩阵（`release` 与 `changelog preview`）
+
+| 改动级别 | 触发条件（基于改动文件范围 + Conventional Commit） | `maint-dev release` 默认递增 | 显式升级参数 |
+| :--- | :--- | :--- | :--- |
+| **`small`（小改 `PATCH`）** | 文档、CI、基准、单模块修复/性能优化/重构，或局限性 `feat` | `0.x.Y -> 0.x.(Y+1)` | `--bump-patch`（默认） |
+| **`medium`（中大改 `MINOR`）** | `feat` 跨越 `>= 3` 个运行时 Crate，或改及 `cli_args`/`mcp_server`/`policy`/`rules` 公共契约且 `>= 250` 行 | `0.x.Y -> 0.x.(Y+1)`（仅输出建议） | `--follow-commits` 或 `--bump-minor` |
+| **`large`（重大破坏 `MAJOR`）** | 含 `!` / `BREAKING CHANGE` 或不兼容契约移除 | 默认拒绝自动跳升 | `--bump-major --confirm-major` |
+
+---
+
+## 3. 动态裁剪 MCP 2.0 服务端（`maint mcp-serve`）
+
+`maint mcp-serve` 根据 `--profile core|standard|full`（或 `policy.mcp.profile`，默认 `standard`）、`policy.mcp.expose_mutation_tools` 及宿主当前已启用的能力动态注册工具面：
+
+### 各 Profile 暴露工具列表
+- **核心只读集（`Core`，始终暴露）**：
+  - `maint_audit`：执行指定 scope 体检并输出结论与 `triage.nextActions`。
+  - `maint_reports`：分页查阅 `logs`、`memcache`、`gc`、`sessions` 结构化报告。
+  - `maint_plan`：只读生成 30m TTL SHA-256 计划（支持 `summaryOnly` 防上下文膨胀）。
+- **变更与配置扩展（受 `expose_mutation_tools` 控制；默认 `dryRun=true`，写入须显式 `approve=true`）**：
+  - `maint_maintain`：统一驱动 `autogc` / `clean` / `governor` / `distill`。
+  - `maint_zones`：动态查询、校验、试探并增删自定义 Zone、规则、AutoGC 路径、`wsl_clean` 与水位政策。
+  - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync`）及禁用 Shell 包装器的 `custom_measures`。
+  - `maint_apply_plan` 与 `maint_rollback_plan`（`Standard`/`Full`）。
+  - `maint_net_config`（`Standard`/`Full`）：支持 `get`、`list_presets`（`neutral`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config`，内置 LKG 备份与热更新通知。
+- **Standard 聚合巡检器（`Standard` + `Full`）**：
+  - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`；启用网络时附加 `net`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
+- **Full 细粒度兼容集（`Full`）**：
+  - 额外独立注册 `maint_capabilities`、`maint_daemon_status`、`maint_dedup`、`maint_context`、`maint_tasks_status`，并按宿主环境条件附加 `maint_net_verify`、`maint_verify_prod`、`maint_releases`、`maint_changelog_preview`。
+
+### MCP Resources 与 Prompts
+- **Resources**：`maint://config/{capabilities,zones,rules,extensions,schema}`、`maint://reports/{audit-latest,autogc-latest}`、`maint://analytics/sessions`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点。
+- **Prompts**：`maint_routine_checkup`、`maint_disk_triage`。
+
+---
+
+## 4. `22` 条 `CON-*` 治理规则与状态存储清单
+
+`CONSTRAINT_SPECS`（`crates/maint-analytics/src/audit/rules.rs`）与 `governance-matrix.json` 通过 `ssot_drift` 测试强制保持 1:1 双向同步：
+
+| 域分类 | 规则编号与默认行动层级 |
+| :--- | :--- |
+| **磁盘与存储（`3`）** | `CON-DISK-01` (`T2`)、`CON-DISK-02` (`T2_USER_APPROVAL_GATED`)、`CON-DISK-03` (`T3_ELEVATED_BATCH`) |
+| **计算与显卡（`2`）** | `CON-CPU-01` (`T0_READONLY`)、`CON-GPU-01` (`T0_READONLY`) |
+| **内存与内核池（`4`）** | `CON-MEM-01` (`T3_ELEVATED_BATCH`)、`CON-MEM-02` (`T1_USER_AUTO_SAFE`)、`CON-MEM-03` (`T0_READONLY`)、`CON-MEM-04` (`T1_USER_AUTO_SAFE`) |
+| **网络与端口（`4`，中立态跳过）** | `CON-PORT-01` (`T0_READONLY`)、`CON-PORT-02` (`T3_ELEVATED_BATCH`)、`CON-PORT-03` (`T3_ELEVATED_BATCH`)、`CON-PORT-04` (`T3_ELEVATED_BATCH`) |
+| **安全与提权卫生（`2`）** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`)、`CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
+| **日志、助手、推理、WSL 与上下文（`7`）** | `CON-LOG-01` (`T1`)、`CON-AGENT-01` (`T1`)、`CON-AGENT-02` (`T0`)、`CON-INF-01` (`T1`)、`CON-WSL-01` (`T1`)、`CON-CTX-01` (`T0`)、`CON-CTX-02` (`T0`) |
+
+- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`history-metrics.jsonl`、`runtime-trend.jsonl`、`boot-snapshots.jsonl`、`gc-ledger.jsonl`、`deploy-audit.jsonl`）、`state/scan-zones-cache.json`、`state/daemon-{sys,user}-state.json`、`quarantine/<planId>/rollback.json` 以及 `usage-ledger.sqlite`（WAL 模式，空闲页率 `>= 20%` 自动无锁整理）。

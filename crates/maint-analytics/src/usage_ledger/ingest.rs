@@ -63,25 +63,24 @@ CREATE TABLE IF NOT EXISTS ledger_meta (
 /// atomically moving an older split DB from `out_dir/analytics/usage-ledger.sqlite` on first access if absent.
 #[must_use]
 pub fn usage_ledger_db_path(out_dir: &Path) -> PathBuf {
-    let canonical = out_dir
-        .join("analytics")
-        .join("sessions")
-        .join("usage-ledger.sqlite");
+    let outp = maint_core::OutPaths::new(out_dir);
+    let canonical = outp.usage_ledger_sqlite();
     if !canonical.is_file() {
-        let legacy = out_dir.join("analytics").join("usage-ledger.sqlite");
+        let legacy = outp.legacy_usage_ledger_sqlite();
         if legacy.is_file() && legacy.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
             if let Some(parent) = canonical.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             if std::fs::rename(&legacy, &canonical).is_ok() {
-                for ext in ["-wal", "-shm"] {
-                    let leg_side = out_dir
-                        .join("analytics")
-                        .join(format!("usage-ledger.sqlite{ext}"));
-                    let can_side = out_dir
-                        .join("analytics")
-                        .join("sessions")
-                        .join(format!("usage-ledger.sqlite{ext}"));
+                for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
+                    let leg_side = outp.analytics_dir().join(format!(
+                        "{}{ext}",
+                        maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
+                    ));
+                    let can_side = outp.analytics_sessions_dir().join(format!(
+                        "{}{ext}",
+                        maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
+                    ));
                     if leg_side.is_file() {
                         let _ = std::fs::rename(leg_side, can_side);
                     }
@@ -90,10 +89,11 @@ pub fn usage_ledger_db_path(out_dir: &Path) -> PathBuf {
                 && canonical.metadata().map(|m| m.len()).unwrap_or(0) > 0
             {
                 let _ = std::fs::remove_file(&legacy);
-                for ext in ["-wal", "-shm"] {
-                    let leg_side = out_dir
-                        .join("analytics")
-                        .join(format!("usage-ledger.sqlite{ext}"));
+                for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
+                    let leg_side = outp.analytics_dir().join(format!(
+                        "{}{ext}",
+                        maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
+                    ));
                     let _ = std::fs::remove_file(leg_side);
                 }
             }
@@ -105,11 +105,9 @@ pub fn usage_ledger_db_path(out_dir: &Path) -> PathBuf {
 /// Detect an orphaned legacy `out_dir/analytics/usage-ledger.sqlite` once canonical DB is non-empty and newer/populated.
 #[must_use]
 pub fn superseded_legacy_ledger_bytes(out_dir: &Path) -> Option<(PathBuf, u64)> {
-    let canonical = out_dir
-        .join("analytics")
-        .join("sessions")
-        .join("usage-ledger.sqlite");
-    let legacy = out_dir.join("analytics").join("usage-ledger.sqlite");
+    let outp = maint_core::OutPaths::new(out_dir);
+    let canonical = outp.usage_ledger_sqlite();
+    let legacy = outp.legacy_usage_ledger_sqlite();
     let canon_meta = canonical.metadata().ok()?;
     let leg_meta = legacy.metadata().ok()?;
     if !canonical.is_file() || !legacy.is_file() || canon_meta.len() == 0 {

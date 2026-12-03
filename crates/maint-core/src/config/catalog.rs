@@ -1,29 +1,108 @@
-//! Canonical production filesystem layout, binary catalog, and deployment defaults (Single Source of Truth).
+//! Canonical production filesystem layout, binary catalog, IPC names, and path resolvers (Single Source of Truth).
+
+use std::path::{Path, PathBuf};
+
+use crate::version::SemVer3;
+
+pub const BIN_MAINT_EXE: &str = "maint.exe";
+pub const BIN_MAINT_DEV_EXE: &str = "maint-dev.exe";
+pub const BIN_MAINTD_USER_EXE: &str = "maintd-user.exe";
+pub const BIN_MAINTD_SYS_EXE: &str = "maintd-sys.exe";
 
 /// Production executables bundled in `<main_dir>\bin` and release archives.
-pub const CORE_BINARIES: &[&str] = &["maint.exe", "maintd-user.exe", "maintd-sys.exe"];
+pub const CORE_BINARIES: &[&str] = &[BIN_MAINT_EXE, BIN_MAINTD_USER_EXE, BIN_MAINTD_SYS_EXE];
+
+pub const DIR_BIN: &str = "bin";
+pub const DIR_CONFIG: &str = "config";
+pub const DIR_DOCS: &str = "docs";
+pub const DIR_LIB: &str = "lib";
+pub const DIR_RELEASES: &str = "releases";
+pub const DIR_LOGS: &str = "logs";
+pub const DIR_STATE: &str = "state";
+pub const DIR_REPORTS: &str = "reports";
+pub const DIR_ANALYTICS: &str = "analytics";
+pub const DIR_SESSIONS: &str = "sessions";
+pub const DIR_QUARANTINE: &str = "quarantine";
+pub const DIR_PLANS: &str = "plans";
+pub const DIR_INCIDENTS: &str = "incidents";
+pub const DIR_ARCHIVE: &str = "archive";
+pub const DIR_BACKUP: &str = ".deploy-backup";
+pub const DIR_BENCHES: &str = "benches";
+pub const DIR_DIST: &str = "dist";
+
+pub const FILE_POLICY_JSON: &str = "policy.json";
+pub const FILE_POLICY_LOCAL_JSON: &str = "policy.local.json";
+pub const FILE_LOGGING_POLICY_JSON: &str = "logging-policy.json";
+pub const FILE_LOGGING_POLICY_LOCAL_JSON: &str = "logging-policy.local.json";
+pub const FILE_GOVERNANCE_MATRIX_JSON: &str = "governance-matrix.json";
+pub const FILE_ELEVATION_REGISTRY_JSON: &str = "elevation-registry.json";
+pub const FILE_PORTS_JSON: &str = "ports.json";
+pub const FILE_DNS_DOH_CONFIG_JSON: &str = "dns-doh-config.json";
+pub const FILE_DNS_HEALTH_JSON: &str = "dns-health.json";
+pub const FILE_DOCS_CONTRACT_JSON: &str = "docs-contract.json";
+pub const FILE_DOCS_CONTRACT_DOT_JSON: &str = ".docs-contract.json";
+pub const FILE_BUILD_MANIFEST_JSON: &str = "maint-build-manifest.json";
+
+pub const FILE_AUDIT_LATEST_JSON: &str = "audit-latest.json";
+pub const FILE_AUDIT_LATEST_MD: &str = "audit-latest.md";
+pub const FILE_AUDIT_LOG: &str = "audit.log";
+pub const FILE_BOOT_SNAPSHOTS_JSONL: &str = "boot-snapshots.jsonl";
+pub const FILE_RESOURCE_SPIKES_JSONL: &str = "resource-spikes.jsonl";
+pub const FILE_RUNTIME_TREND_JSONL: &str = "runtime-trend.jsonl";
+pub const FILE_HISTORY_METRICS_JSONL: &str = "history-metrics.jsonl";
+pub const FILE_ELEVATED_SNAPSHOT_JSON: &str = "elevated-system-snapshot.json";
+pub const FILE_MEMCACHE_TREND_LATEST_JSON: &str = "mem-cache-trend-latest.json";
+pub const FILE_GC_TREND_LATEST_JSON: &str = "gc-trend-latest.json";
+pub const FILE_GC_TREND_LATEST_MD: &str = "gc-trend-latest.md";
+pub const FILE_INCIDENTS_INDEX_JSON: &str = "incidents-index.json";
+pub const FILE_MAINT_EVENTS_JSONL: &str = "maintenance.jsonl";
+pub const FILE_RUNTIME_GOVERNOR_STATE_JSON: &str = "runtime-governor-state.json";
+pub const FILE_AUTOGC_ACTIVE_JSON: &str = "autogc-active.json";
+pub const FILE_SCAN_ZONES_CACHE_JSON: &str = "scan-zones-cache.json";
+pub const FILE_DAEMON_USER_STATE_JSON: &str = "daemon-user-state.json";
+pub const FILE_DAEMON_SYS_STATE_JSON: &str = "daemon-sys-state.json";
+pub const FILE_USAGE_LEDGER_SQLITE: &str = "usage-ledger.sqlite";
+pub const FILE_SESSIONS_ANALYTICS_LATEST_JSON: &str = "sessions-analytics-latest.json";
+pub const FILE_ROLLBACK_JSON: &str = "rollback.json";
+pub const FILE_INFERENCE_CACHE_DB: &str = "inference_cache.db";
+pub const FILE_DEPLOY_AUDIT_JSONL: &str = "deploy-audit.jsonl";
+pub const FILE_DEPLOYMENTS_JSONL: &str = "deployments.jsonl";
+pub const FILE_DEPLOYMENTS_README: &str = "README.md";
+
+pub const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm"];
+
+pub const FILE_CARGO_TOML: &str = "Cargo.toml";
+pub const FILE_CARGO_LOCK: &str = "Cargo.lock";
+pub const FILE_CHANGELOG_MD: &str = "CHANGELOG.md";
+pub const FILE_BASELINE_JSON: &str = "baseline.json";
+pub const FILE_AGENTS_MD: &str = "AGENTS.md";
+pub const FILE_README_MD: &str = "README.md";
+pub const FILE_README_ZH_MD: &str = "README.zh-CN.md";
+pub const FILE_CONTRACT_DOC: &str = "agent-telemetry-contract.md";
+pub const DEFAULT_HISTORY_DOC_REL: &str = "docs/08-history.md";
+pub const DIR_RELEASES_DOCS_UNIX: &str = "docs/releases/";
 
 /// Machine-agnostic core configuration manifests under `<main_dir>\config`.
 pub const CORE_CONFIG_FILES: &[&str] = &[
-    "policy.json",
-    "logging-policy.json",
-    "governance-matrix.json",
-    "elevation-registry.json",
+    FILE_POLICY_JSON,
+    FILE_LOGGING_POLICY_JSON,
+    FILE_GOVERNANCE_MATRIX_JSON,
+    FILE_ELEVATION_REGISTRY_JSON,
 ];
 
 /// Site-specific overlay files permitted during `--site-overlay-dir` merges.
 pub const SITE_OVERLAY_FILES: &[&str] = &[
-    "policy.local.json",
-    "logging-policy.local.json",
-    "README.md",
-    "AGENTS.md",
-    "elevation-registry.json",
-    "policy.json",
-    "logging-policy.json",
+    FILE_POLICY_LOCAL_JSON,
+    FILE_LOGGING_POLICY_LOCAL_JSON,
+    FILE_README_MD,
+    FILE_AGENTS_MD,
+    FILE_ELEVATION_REGISTRY_JSON,
+    FILE_POLICY_JSON,
+    FILE_LOGGING_POLICY_JSON,
 ];
 
 /// Root-level documentation files copied alongside release bundles.
-pub const RELEASE_ROOT_DOCS: &[&str] = &["README.md", "README.zh-CN.md", "CHANGELOG.md"];
+pub const RELEASE_ROOT_DOCS: &[&str] = &[FILE_README_MD, FILE_README_ZH_MD, FILE_CHANGELOG_MD];
 
 /// Legacy PowerShell shim files in `<main_dir>` cleaned when `--cleanup-legacy-shims` is active.
 pub const LEGACY_HOME_SHIMS: &[&str] = &["Invoke-Audit.ps1"];
@@ -34,12 +113,12 @@ pub const LEGACY_HOME_DIRS: &[&str] = &["actions"];
 /// Legacy shim files in `<out_dir>` cleaned when `--cleanup-legacy-shims` is active.
 pub const LEGACY_OUT_SHIMS: &[&str] = &["Invoke-AutoGc.ps1"];
 
-pub const REL_BIN_DIR: &str = "bin";
-pub const REL_CONFIG_DIR: &str = "config";
-pub const REL_DOCS_DIR: &str = "docs";
-pub const REL_LIB_DIR: &str = "lib";
-pub const REL_RELEASES_DIR: &str = "releases";
-pub const REL_BACKUP_ROOT: &str = ".deploy-backup";
+pub const REL_BIN_DIR: &str = DIR_BIN;
+pub const REL_CONFIG_DIR: &str = DIR_CONFIG;
+pub const REL_DOCS_DIR: &str = DIR_DOCS;
+pub const REL_LIB_DIR: &str = DIR_LIB;
+pub const REL_RELEASES_DIR: &str = DIR_RELEASES;
+pub const REL_BACKUP_ROOT: &str = DIR_BACKUP;
 pub const REL_LAST_GOOD_BACKUP: &str = r".deploy-backup\last-good";
 
 pub const REL_BUILD_MANIFEST: &str = r"bin\maint-build-manifest.json";
@@ -49,8 +128,8 @@ pub const REL_LOGGING_POLICY_JSON: &str = r"config\logging-policy.json";
 pub const REL_GOVERNANCE_MATRIX_JSON: &str = r"config\governance-matrix.json";
 pub const REL_ELEVATION_REGISTRY_JSON: &str = r"config\elevation-registry.json";
 pub const REL_CONTRACT_DOC: &str = r"docs\agent-telemetry-contract.md";
-pub const REL_DEVMEM_BRIDGE: &str = r"lib\devmem_bridge.py";
-pub const REL_OPTIONAL_DEVMEM_BRIDGE: &str = r"scripts\optional\devmem_bridge.py";
+pub const REL_MEMORY_BRIDGE: &str = r"lib\memory_bridge.py";
+pub const REL_OPTIONAL_MEMORY_BRIDGE: &str = r"scripts\optional\memory_bridge.py";
 pub const REL_DEPLOYMENT_LEDGER: &str = r"releases\deployments.jsonl";
 pub const REL_DEPLOYMENTS_README: &str = r"releases\README.md";
 
@@ -62,9 +141,446 @@ pub const REL_DAEMON_USER_STATE: &str = r"state\daemon-user-state.json";
 pub const TEMP_STAGE_PREFIX: &str = "maint_prod_stage";
 pub const TEMP_UAC_SHADOW_PREFIX: &str = "maint_uac_shadow";
 
+pub const IPC_MUTEX_PREFIX: &str = r"Local\PCMaint_";
+pub const IPC_MUTEX_AUTOGC: &str = "AutoGc";
+pub const IPC_MUTEX_RUNTIME_GOVERNOR: &str = "RuntimeGovernor";
+pub const EVENT_USER_STOP_FALLBACK: &str = r"Local\PCMaintStopFallback";
+pub const EVENT_USER_WAKE_FALLBACK: &str = r"Local\PCMaintWakeFallback";
+pub const EVENT_USER_RELOAD_FALLBACK: &str = r"Local\PCMaintReloadFallback";
+pub const EVENT_SYS_STOP_FALLBACK: &str = r"Local\MaintSysStopFallback";
+pub const EVENT_SYS_DOH_FALLBACK: &str = r"Local\MaintSysDohFallback";
+pub const EVENT_SYS_RELOAD_FALLBACK: &str = r"Local\MaintSysReloadFallback";
+
 pub const DEFAULT_ELEVATED_TEMP_PATHS: &[&str] = &[r"%SystemRoot%\Temp"];
 pub const DEFAULT_ELEVATED_UPDATE_PATHS: &[&str] = &[r"%SystemRoot%\SoftwareDistribution\Download"];
 pub const DEFAULT_ELEVATED_NVIDIA_PATHS: &[&str] = &[
     r"%LOCALAPPDATA%\NVIDIA\DXCache",
     r"%APPDATA%\NVIDIA\ComputeCache",
 ];
+
+/// Zero-allocation canonical path resolver rooted at `<MAINT_HOME>`.
+#[derive(Debug, Clone, Copy)]
+pub struct HomePaths<'a> {
+    root: &'a Path,
+}
+
+impl<'a> HomePaths<'a> {
+    #[must_use]
+    pub const fn new(root: &'a Path) -> Self {
+        Self { root }
+    }
+
+    #[must_use]
+    pub const fn root(self) -> &'a Path {
+        self.root
+    }
+
+    #[must_use]
+    pub fn bin_dir(self) -> PathBuf {
+        self.root.join(DIR_BIN)
+    }
+
+    #[must_use]
+    pub fn bin(self, exe_name: &str) -> PathBuf {
+        self.bin_dir().join(exe_name)
+    }
+
+    #[must_use]
+    pub fn maint_exe(self) -> PathBuf {
+        self.bin(BIN_MAINT_EXE)
+    }
+
+    #[must_use]
+    pub fn user_daemon_exe(self) -> PathBuf {
+        self.bin(BIN_MAINTD_USER_EXE)
+    }
+
+    #[must_use]
+    pub fn sys_daemon_exe(self) -> PathBuf {
+        self.bin(BIN_MAINTD_SYS_EXE)
+    }
+
+    #[must_use]
+    pub fn build_manifest(self) -> PathBuf {
+        self.bin_dir().join(FILE_BUILD_MANIFEST_JSON)
+    }
+
+    #[must_use]
+    pub fn config_dir(self) -> PathBuf {
+        self.root.join(DIR_CONFIG)
+    }
+
+    #[must_use]
+    pub fn policy(self) -> PathBuf {
+        self.config_dir().join(FILE_POLICY_JSON)
+    }
+
+    #[must_use]
+    pub fn policy_local(self) -> PathBuf {
+        self.config_dir().join(FILE_POLICY_LOCAL_JSON)
+    }
+
+    #[must_use]
+    pub fn logging_policy(self) -> PathBuf {
+        self.config_dir().join(FILE_LOGGING_POLICY_JSON)
+    }
+
+    #[must_use]
+    pub fn logging_policy_local(self) -> PathBuf {
+        self.config_dir().join(FILE_LOGGING_POLICY_LOCAL_JSON)
+    }
+
+    #[must_use]
+    pub fn governance_matrix(self) -> PathBuf {
+        self.config_dir().join(FILE_GOVERNANCE_MATRIX_JSON)
+    }
+
+    #[must_use]
+    pub fn elevation_registry(self) -> PathBuf {
+        self.config_dir().join(FILE_ELEVATION_REGISTRY_JSON)
+    }
+
+    #[must_use]
+    pub fn ports_config(self) -> PathBuf {
+        self.config_dir().join(FILE_PORTS_JSON)
+    }
+
+    #[must_use]
+    pub fn dns_doh_config(self) -> PathBuf {
+        self.config_dir().join(FILE_DNS_DOH_CONFIG_JSON)
+    }
+
+    #[must_use]
+    pub fn docs_contract(self) -> PathBuf {
+        self.config_dir().join(FILE_DOCS_CONTRACT_JSON)
+    }
+
+    #[must_use]
+    pub fn docs_dir(self) -> PathBuf {
+        self.root.join(DIR_DOCS)
+    }
+
+    #[must_use]
+    pub fn contract_doc(self) -> PathBuf {
+        self.docs_dir().join(FILE_CONTRACT_DOC)
+    }
+
+    #[must_use]
+    pub fn releases_dir(self) -> PathBuf {
+        self.root.join(DIR_RELEASES)
+    }
+
+    #[must_use]
+    pub fn deployments_ledger(self) -> PathBuf {
+        self.releases_dir().join(FILE_DEPLOYMENTS_JSONL)
+    }
+
+    #[must_use]
+    pub fn deployments_readme(self) -> PathBuf {
+        self.releases_dir().join(FILE_DEPLOYMENTS_README)
+    }
+
+    #[must_use]
+    pub fn logs_dir(self) -> PathBuf {
+        self.root.join(DIR_LOGS)
+    }
+
+    #[must_use]
+    pub fn deploy_audit_log(self) -> PathBuf {
+        self.logs_dir().join(FILE_DEPLOY_AUDIT_JSONL)
+    }
+
+    #[must_use]
+    pub fn state_dir(self) -> PathBuf {
+        self.root.join(DIR_STATE)
+    }
+
+    #[must_use]
+    pub fn last_good_backup(self) -> PathBuf {
+        self.root.join(DIR_BACKUP).join("last-good")
+    }
+}
+
+/// Zero-allocation canonical path resolver rooted at `<out_dir>`.
+#[derive(Debug, Clone, Copy)]
+pub struct OutPaths<'a> {
+    root: &'a Path,
+}
+
+impl<'a> OutPaths<'a> {
+    #[must_use]
+    pub const fn new(root: &'a Path) -> Self {
+        Self { root }
+    }
+
+    #[must_use]
+    pub const fn root(self) -> &'a Path {
+        self.root
+    }
+
+    #[must_use]
+    pub fn logs_dir(self) -> PathBuf {
+        self.root.join(DIR_LOGS)
+    }
+
+    #[must_use]
+    pub fn reports_dir(self) -> PathBuf {
+        self.root.join(DIR_REPORTS)
+    }
+
+    #[must_use]
+    pub fn state_dir(self) -> PathBuf {
+        self.root.join(DIR_STATE)
+    }
+
+    #[must_use]
+    pub fn quarantine_dir(self) -> PathBuf {
+        self.root.join(DIR_QUARANTINE)
+    }
+
+    #[must_use]
+    pub fn plans_dir(self) -> PathBuf {
+        self.root.join(DIR_PLANS)
+    }
+
+    #[must_use]
+    pub fn incidents_dir(self) -> PathBuf {
+        self.root.join(DIR_INCIDENTS)
+    }
+
+    #[must_use]
+    pub fn analytics_dir(self) -> PathBuf {
+        self.root.join(DIR_ANALYTICS)
+    }
+
+    #[must_use]
+    pub fn analytics_sessions_dir(self) -> PathBuf {
+        self.analytics_dir().join(DIR_SESSIONS)
+    }
+
+    #[must_use]
+    pub fn usage_ledger_sqlite(self) -> PathBuf {
+        self.analytics_sessions_dir().join(FILE_USAGE_LEDGER_SQLITE)
+    }
+
+    #[must_use]
+    pub fn legacy_usage_ledger_sqlite(self) -> PathBuf {
+        self.analytics_dir().join(FILE_USAGE_LEDGER_SQLITE)
+    }
+
+    #[must_use]
+    pub fn sessions_analytics_latest(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_SESSIONS_ANALYTICS_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn boot_snapshots(self) -> PathBuf {
+        self.logs_dir().join(FILE_BOOT_SNAPSHOTS_JSONL)
+    }
+
+    #[must_use]
+    pub fn resource_spikes(self) -> PathBuf {
+        self.logs_dir().join(FILE_RESOURCE_SPIKES_JSONL)
+    }
+
+    #[must_use]
+    pub fn autogc_active_lock(self) -> PathBuf {
+        self.logs_dir().join(FILE_AUTOGC_ACTIVE_JSON)
+    }
+
+    #[must_use]
+    pub fn runtime_governor_state(self) -> PathBuf {
+        self.logs_dir().join(FILE_RUNTIME_GOVERNOR_STATE_JSON)
+    }
+
+    #[must_use]
+    pub fn audit_log(self) -> PathBuf {
+        self.logs_dir().join(FILE_AUDIT_LOG)
+    }
+
+    #[must_use]
+    pub fn runtime_trend(self) -> PathBuf {
+        self.reports_dir().join(FILE_RUNTIME_TREND_JSONL)
+    }
+
+    #[must_use]
+    pub fn history_metrics(self) -> PathBuf {
+        self.reports_dir().join(FILE_HISTORY_METRICS_JSONL)
+    }
+
+    #[must_use]
+    pub fn elevated_snapshot(self) -> PathBuf {
+        self.reports_dir().join(FILE_ELEVATED_SNAPSHOT_JSON)
+    }
+
+    #[must_use]
+    pub fn audit_latest_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_AUDIT_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn audit_latest_md(self) -> PathBuf {
+        self.reports_dir().join(FILE_AUDIT_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn memcache_trend_latest(self) -> PathBuf {
+        self.reports_dir().join(FILE_MEMCACHE_TREND_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn gc_trend_latest_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_GC_TREND_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn gc_trend_latest_md(self) -> PathBuf {
+        self.reports_dir().join(FILE_GC_TREND_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn incidents_index(self) -> PathBuf {
+        self.incidents_dir().join(FILE_INCIDENTS_INDEX_JSON)
+    }
+
+    #[must_use]
+    pub fn scan_zones_cache(self) -> PathBuf {
+        self.state_dir().join(FILE_SCAN_ZONES_CACHE_JSON)
+    }
+
+    #[must_use]
+    pub fn daemon_user_state(self) -> PathBuf {
+        self.state_dir().join(FILE_DAEMON_USER_STATE_JSON)
+    }
+
+    #[must_use]
+    pub fn daemon_sys_state(self) -> PathBuf {
+        self.state_dir().join(FILE_DAEMON_SYS_STATE_JSON)
+    }
+}
+
+/// Zero-allocation canonical path resolver rooted at a repository checkout (`<repo_root>`).
+#[derive(Debug, Clone, Copy)]
+pub struct RepoPaths<'a> {
+    root: &'a Path,
+}
+
+impl<'a> RepoPaths<'a> {
+    #[must_use]
+    pub const fn new(root: &'a Path) -> Self {
+        Self { root }
+    }
+
+    #[must_use]
+    pub const fn root(self) -> &'a Path {
+        self.root
+    }
+
+    #[must_use]
+    pub fn cargo_toml(self) -> PathBuf {
+        self.root.join(FILE_CARGO_TOML)
+    }
+
+    #[must_use]
+    pub fn cargo_lock(self) -> PathBuf {
+        self.root.join(FILE_CARGO_LOCK)
+    }
+
+    #[must_use]
+    pub fn changelog(self) -> PathBuf {
+        self.root.join(FILE_CHANGELOG_MD)
+    }
+
+    #[must_use]
+    pub fn benches_dir(self) -> PathBuf {
+        self.root.join(DIR_BENCHES)
+    }
+
+    #[must_use]
+    pub fn baseline_json(self) -> PathBuf {
+        self.benches_dir().join(FILE_BASELINE_JSON)
+    }
+
+    #[must_use]
+    pub fn dist_dir(self) -> PathBuf {
+        self.root.join(DIR_DIST)
+    }
+
+    #[must_use]
+    pub fn dist_bundle_dir(self, ver: SemVer3) -> PathBuf {
+        self.dist_dir().join(format!("pc-maintenance-v{ver}-win64"))
+    }
+
+    #[must_use]
+    pub fn docs_dir(self) -> PathBuf {
+        self.root.join(DIR_DOCS)
+    }
+
+    #[must_use]
+    pub fn releases_docs_dir(self) -> PathBuf {
+        self.docs_dir().join(DIR_RELEASES)
+    }
+
+    #[must_use]
+    pub fn release_dossier_md(self, ver: SemVer3) -> PathBuf {
+        self.releases_docs_dir().join(format!("v{ver}.md"))
+    }
+
+    #[must_use]
+    pub fn release_dossier_manifest(self, ver: SemVer3) -> PathBuf {
+        self.releases_docs_dir()
+            .join(format!("release-manifest-v{ver}.json"))
+    }
+
+    #[must_use]
+    pub fn contract_doc(self) -> PathBuf {
+        self.docs_dir().join(FILE_CONTRACT_DOC)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_library_resolvers_build_expected_canonical_paths() {
+        let home = Path::new(r"C:\Maintenance");
+        let hp = HomePaths::new(home);
+        assert_eq!(hp.policy(), home.join("config").join("policy.json"));
+        assert_eq!(
+            hp.policy_local(),
+            home.join("config").join("policy.local.json")
+        );
+        assert_eq!(hp.maint_exe(), home.join("bin").join("maint.exe"));
+        assert_eq!(
+            hp.deployments_ledger(),
+            home.join("releases").join("deployments.jsonl")
+        );
+
+        let out = Path::new(r"C:\Out");
+        let op = OutPaths::new(out);
+        assert_eq!(
+            op.usage_ledger_sqlite(),
+            out.join("analytics")
+                .join("sessions")
+                .join("usage-ledger.sqlite")
+        );
+        assert_eq!(
+            op.scan_zones_cache(),
+            out.join("state").join("scan-zones-cache.json")
+        );
+
+        let repo = Path::new(r"R:\CODE\pc-maintenance-rs");
+        let rp = RepoPaths::new(repo);
+        let v = SemVer3::new(0, 13, 1);
+        assert_eq!(
+            rp.baseline_json(),
+            repo.join("benches").join("baseline.json")
+        );
+        assert_eq!(
+            rp.release_dossier_md(v),
+            repo.join("docs").join("releases").join("v0.13.1.md")
+        );
+    }
+}

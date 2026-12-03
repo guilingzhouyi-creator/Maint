@@ -53,6 +53,8 @@ pub struct AreaChangeStat {
     pub deletions: usize,
     #[serde(rename = "samplePaths", default, skip_serializing_if = "Vec::is_empty")]
     pub sample_paths: Vec<String>,
+    #[serde(rename = "allPaths", default, skip_serializing_if = "Vec::is_empty")]
+    pub all_paths: Vec<String>,
 }
 
 #[cfg(feature = "dev-ops")]
@@ -255,12 +257,17 @@ pub fn parse_git_numstat(
 
     let mut areas: Vec<AreaChangeStat> = by_area
         .into_iter()
-        .map(|(area, (files, add, del, paths))| AreaChangeStat {
-            area: area.to_owned(),
-            files,
-            insertions: add,
-            deletions: del,
-            sample_paths: paths.into_iter().take(6).collect(),
+        .map(|(area, (files, add, del, paths))| {
+            let all_paths: Vec<String> = paths.iter().cloned().collect();
+            let sample_paths: Vec<String> = all_paths.iter().take(6).cloned().collect();
+            AreaChangeStat {
+                area: area.to_owned(),
+                files,
+                insertions: add,
+                deletions: del,
+                sample_paths,
+                all_paths,
+            }
         })
         .collect();
     areas.sort_by(|a, b| {

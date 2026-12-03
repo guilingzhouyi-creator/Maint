@@ -1,5 +1,5 @@
 use crate::charts::{round_n, val_f64, val_i64, val_str};
-use maint_core::config::expand_env_vars;
+use maint_core::config::{expand_env_vars, AgentAdapterSpec, ContextGovCfg};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -68,28 +68,7 @@ pub(super) fn extract_frontmatter_desc_len(skill_md: &Path) -> usize {
 }
 
 pub(super) fn dir_files_size(root: &Path) -> u64 {
-    let mut tot = 0u64;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(p);
-            } else if meta.is_file() {
-                tot = tot.saturating_add(meta.len());
-            }
-        }
-    }
-    tot
+    maint_win32::filesystem_ntfs::get_dir_stats_fast(root, false).logical_bytes
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,7 +118,7 @@ pub struct GlobalContextAudit {
     pub agy_fast_drift: AgyFastDrift,
 }
 
-pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
+pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> AgyFastDrift {
     let read_eager = |mcp_path: &Path, server_key: &str| -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(val) = maint_core::sync::read_json_no_bom::<Value>(mcp_path) {
@@ -165,49 +144,75 @@ pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
         out
     };
 
-    let pdir = cfg_dir.join("plugins").join("agy-fast");
-    let eager_tools = read_eager(&pdir.join("mcp_config.json"), "fast");
-    let rule_bytes = std::fs::metadata(pdir.join("rules").join("AGENTS.md"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let version = maint_core::sync::read_json_no_bom::<Value>(&pdir.join("plugin.json"))
-        .ok()
-        .and_then(|v| val_str(&v, "version"));
+    let mut version = None;
+    let mut auto_update = None;
+    let mut spills_count = 0usize;
+    let mut spills_bytes = 0u64;
+    let mut eager_tools = Vec::new();
+    let mut rule_bytes = 0u64;
+    let mut devmem_eager_tools = Vec::new();
+    let mut devmem_rule_bytes = 0u64;
+    let mut drifted = false;
 
-    let cache_dir = cfg_dir
-        .parent()
-        .map(|g| g.join("cache").join("agy-fast"))
-        .unwrap_or_default();
-    let auto_update = maint_core::sync::read_json_no_bom::<Value>(&cache_dir.join("config.json"))
-        .ok()
-        .and_then(|v| val_str(&v, "autoUpdate"));
-    let (mut spills_count, mut spills_bytes) = (0usize, 0u64);
-    if let Ok(rd) = std::fs::read_dir(cache_dir.join("spills")) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_file() {
-                spills_count += 1;
-                spills_bytes =
-                    spills_bytes.saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
+    for (idx, pl) in cg.monitored_plugins.iter().enumerate() {
+        if !pl.enabled || pl.dir.trim().is_empty() {
+            continue;
+        }
+        let pdir = expand_home_path(&pl.dir, home);
+        let eager = if !pl.server_key.trim().is_empty() {
+            read_eager(&pdir.join(pl.mcp_config_rel.trim()), pl.server_key.trim())
+        } else {
+            Vec::new()
+        };
+        let rb = if pl.rules_rel.trim().is_empty() {
+            0
+        } else {
+            std::fs::metadata(pdir.join(pl.rules_rel.trim()))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        if pl.max_rule_bytes > 0 && rb > pl.max_rule_bytes {
+            drifted = true;
+        }
+        if !pl.forbidden_eager_tools.is_empty()
+            && eager
+                .iter()
+                .any(|t| pl.forbidden_eager_tools.iter().any(|f| f == t))
+        {
+            drifted = true;
+        }
+        if idx == 0 {
+            version = maint_core::sync::read_json_no_bom::<Value>(&pdir.join("plugin.json"))
+                .ok()
+                .and_then(|v| val_str(&v, "version"));
+            if let Some(cache_root) = pdir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .map(|root| root.join("cache").join(pl.id.trim()))
+            {
+                auto_update =
+                    maint_core::sync::read_json_no_bom::<Value>(&cache_root.join("config.json"))
+                        .ok()
+                        .and_then(|v| val_str(&v, "autoUpdate"));
+                if let Ok(rd) = std::fs::read_dir(cache_root.join("spills")) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_file() {
+                            spills_count += 1;
+                            spills_bytes = spills_bytes
+                                .saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
+                        }
+                    }
+                }
             }
+            eager_tools = eager;
+            rule_bytes = rb;
+        } else if idx == 1 {
+            devmem_eager_tools = eager;
+            devmem_rule_bytes = rb;
         }
     }
-
-    let dm_dir = cfg_dir.join("plugins").join("dev-memory");
-    let devmem_eager_tools = read_eager(&dm_dir.join("mcp_config.json"), "devmem");
-    let devmem_rule_bytes = std::fs::metadata(dm_dir.join("rules").join("AGENTS.md"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-
-    let has_core_eager = ["batch_search", "apply_edits", "run_checks"]
-        .iter()
-        .all(|req| eager_tools.iter().any(|t| t == req));
-    let drifted = !has_core_eager
-        || rule_bytes > 6500
-        || devmem_eager_tools
-            .iter()
-            .any(|t| t == "devmem_supersede" || t == "devmem_stats")
-        || devmem_rule_bytes > 1600;
 
     AgyFastDrift {
         version,
@@ -225,14 +230,15 @@ pub(super) fn check_agy_fast_drift(cfg_dir: &Path) -> AgyFastDrift {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maint_core::config::MonitoredPluginSpec;
 
     #[test]
-    fn check_agy_fast_drift_accepts_v033_five_eager_tools_and_slim_rules() {
+    fn check_monitored_plugins_drift_honors_config_budgets() {
         let Ok(td) = tempfile::tempdir() else { return };
         let cfg = td.path();
-        let af = cfg.join("plugins").join("agy-fast");
+        let af = cfg.join("plugins").join("fast-plugin");
         let af_rules = af.join("rules");
-        let dm = cfg.join("plugins").join("dev-memory");
+        let dm = cfg.join("plugins").join("mem-plugin");
         let dm_rules = dm.join("rules");
         assert!(std::fs::create_dir_all(&af_rules).is_ok());
         assert!(std::fs::create_dir_all(&dm_rules).is_ok());
@@ -243,8 +249,6 @@ mod tests {
                     "tools": {
                         "batch_search": { "eager": true },
                         "apply_edits": { "eager": true },
-                        "read_slices": { "eager": true },
-                        "quick_outline": { "eager": true },
                         "run_checks": { "eager": true }
                     }
                 }
@@ -256,12 +260,10 @@ mod tests {
 
         let dm_mcp = serde_json::json!({
             "mcpServers": {
-                "devmem": {
+                "mem": {
                     "tools": {
-                        "devmem_preflight": { "eager": true },
-                        "devmem_recall": { "eager": true },
-                        "devmem_record": { "eager": true },
-                        "devmem_supersede": { "eager": false }
+                        "mem_recall": { "eager": true },
+                        "mem_stats": { "eager": false }
                     }
                 }
             }
@@ -269,7 +271,29 @@ mod tests {
         assert!(std::fs::write(dm.join("mcp_config.json"), dm_mcp.to_string()).is_ok());
         assert!(std::fs::write(dm_rules.join("AGENTS.md"), "y".repeat(1237)).is_ok());
 
-        let res = check_agy_fast_drift(cfg);
+        let cg = ContextGovCfg {
+            enabled: Some(true),
+            config_dir: cfg.display().to_string(),
+            monitored_plugins: vec![
+                MonitoredPluginSpec {
+                    id: "fast-plugin".to_owned(),
+                    dir: af.display().to_string(),
+                    server_key: "fast".to_owned(),
+                    max_rule_bytes: 6500,
+                    ..Default::default()
+                },
+                MonitoredPluginSpec {
+                    id: "mem-plugin".to_owned(),
+                    dir: dm.display().to_string(),
+                    server_key: "mem".to_owned(),
+                    max_rule_bytes: 1600,
+                    forbidden_eager_tools: vec!["mem_stats".to_owned()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let res = check_monitored_plugins_drift(cfg, &cg);
         assert!(!res.drifted);
         assert_eq!(res.version.as_deref(), Some("0.3.3"));
         assert_eq!(res.rule_bytes, 6236);
@@ -278,7 +302,27 @@ mod tests {
 
 #[must_use]
 pub fn audit_global_context(home: &Path) -> GlobalContextAudit {
-    let cfg_dir = home.join(".gemini").join("config");
+    audit_global_context_with_cfg(home, &ContextGovCfg::default())
+}
+
+#[must_use]
+pub fn audit_global_context_with_cfg(home: &Path, cg: &ContextGovCfg) -> GlobalContextAudit {
+    let active = cg
+        .enabled
+        .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.monitored_plugins.is_empty());
+    if !active || cg.config_dir.trim().is_empty() {
+        return GlobalContextAudit {
+            gemini_md_bytes: 0,
+            gemini_md_kb: 0.0,
+            plugin_rules: Vec::new(),
+            total_global_rule_bytes: 0,
+            total_global_rule_kb: 0.0,
+            disabled_plugins: Vec::new(),
+            superpowers_enabled: false,
+            agy_fast_drift: check_monitored_plugins_drift(home, cg),
+        };
+    }
+    let cfg_dir = expand_home_path(cg.config_dir.trim(), home);
     let gemini_md = cfg_dir.join("GEMINI.md");
     let gemini_bytes = std::fs::metadata(&gemini_md).map(|m| m.len()).unwrap_or(0);
 
@@ -343,7 +387,7 @@ pub fn audit_global_context(home: &Path) -> GlobalContextAudit {
         total_global_rule_kb: round_n(total_bytes as f64 / 1024.0, 2),
         disabled_plugins: disabled_set.into_iter().collect(),
         superpowers_enabled,
-        agy_fast_drift: check_agy_fast_drift(&cfg_dir),
+        agy_fast_drift: check_monitored_plugins_drift(home, cg),
     }
 }
 
@@ -373,43 +417,66 @@ pub struct MagpieMcpAudit {
 
 #[must_use]
 pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
-    let bili_p = home.join(".config").join("magpie").join("bili-saved.json");
+    audit_magpie_and_mcp_with_cfg(home, &ContextGovCfg::default(), &[])
+}
+
+#[must_use]
+pub fn audit_magpie_and_mcp_with_cfg(
+    home: &Path,
+    cg: &ContextGovCfg,
+    adapters: &[AgentAdapterSpec],
+) -> MagpieMcpAudit {
     let mut bili_saved = BiliSavedStats::default();
-    if let Ok(b) = maint_core::sync::read_json_no_bom::<Value>(&bili_p) {
-        let gross = val_i64(&b, "gross").unwrap_or(0);
-        let net = val_i64(&b, "net").unwrap_or(0);
-        bili_saved = BiliSavedStats {
-            folds: Some(val_i64(&b, "folds").unwrap_or(0)),
-            requests: Some(val_i64(&b, "requests").unwrap_or(0)),
-            saved_chars: Some((gross - net).max(0)),
-            usd: Some(val_f64(&b, "usd").unwrap_or(0.0)),
+    if !cg.mcp_registry_dir.trim().is_empty() {
+        let bili_p = expand_home_path(cg.mcp_registry_dir.trim(), home).join("bili-saved.json");
+        if let Ok(b) = maint_core::sync::read_json_no_bom::<Value>(&bili_p) {
+            let gross = val_i64(&b, "gross").unwrap_or(0);
+            let net = val_i64(&b, "net").unwrap_or(0);
+            bili_saved = BiliSavedStats {
+                folds: Some(val_i64(&b, "folds").unwrap_or(0)),
+                requests: Some(val_i64(&b, "requests").unwrap_or(0)),
+                saved_chars: Some((gross - net).max(0)),
+                usd: Some(val_f64(&b, "usd").unwrap_or(0.0)),
+            };
+        }
+    }
+
+    let active_cfg = cg
+        .enabled
+        .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.expected_mcp_servers.is_empty());
+    if !active_cfg {
+        return MagpieMcpAudit {
+            bili_saved,
+            mcp_schema_dir_count: 0,
+            mcp_schema_bytes: 0,
+            stale_mcp_dirs: Vec::new(),
         };
     }
 
-    let mut active_mcp: BTreeSet<String> = [
-        "agy-fast_fast",
-        "dev-memory_devmem",
-        "magpie",
-        "pc-maintenance",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    let cfg_dir = home.join(".gemini").join("config");
+    let mut active_mcp: BTreeSet<String> = cg
+        .expected_mcp_servers
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cfg_dir =
+        (!cg.config_dir.trim().is_empty()).then(|| expand_home_path(cg.config_dir.trim(), home));
     let mut disabled_plugins: BTreeSet<String> = BTreeSet::new();
-    if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cfg_dir.join("config.json")) {
-        if let Some(pls) = v.get("plugins").and_then(Value::as_object) {
-            for (pname, meta) in pls {
-                if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
-                    disabled_plugins.insert(pname.clone());
+    if let Some(ref cdir) = cfg_dir {
+        if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cdir.join("config.json")) {
+            if let Some(pls) = v.get("plugins").and_then(Value::as_object) {
+                for (pname, meta) in pls {
+                    if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        disabled_plugins.insert(pname.clone());
+                    }
                 }
             }
         }
-    }
-    if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cfg_dir.join("mcp_config.json")) {
-        if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
-            for k in srvs.keys() {
-                active_mcp.insert(k.clone());
+        if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cdir.join("mcp_config.json")) {
+            if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+                for k in srvs.keys() {
+                    active_mcp.insert(k.clone());
+                }
             }
         }
     }
@@ -425,49 +492,58 @@ pub fn audit_magpie_and_mcp(home: &Path) -> MagpieMcpAudit {
             active_mcp.insert(bundled.to_owned());
         }
     }
-    if let Ok(rd) = std::fs::read_dir(cfg_dir.join("plugins")) {
-        for ent in rd.flatten() {
-            let pdir = ent.path();
-            if !pdir.is_dir() {
-                continue;
-            }
-            let pname = ent.file_name().to_string_lossy().into_owned();
-            if disabled_plugins.contains(&pname) {
-                continue;
-            }
-            if let Ok(v) =
-                maint_core::sync::read_json_no_bom::<Value>(&pdir.join("mcp_config.json"))
-            {
-                if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
-                    for sk in srvs.keys() {
-                        active_mcp.insert(format!("{pname}_{sk}"));
+    if let Some(ref cdir) = cfg_dir {
+        if let Ok(rd) = std::fs::read_dir(cdir.join("plugins")) {
+            for ent in rd.flatten() {
+                let pdir = ent.path();
+                if !pdir.is_dir() {
+                    continue;
+                }
+                let pname = ent.file_name().to_string_lossy().into_owned();
+                if disabled_plugins.contains(&pname) {
+                    continue;
+                }
+                if let Ok(v) =
+                    maint_core::sync::read_json_no_bom::<Value>(&pdir.join("mcp_config.json"))
+                {
+                    if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+                        for sk in srvs.keys() {
+                            active_mcp.insert(format!("{pname}_{sk}"));
+                        }
                     }
                 }
             }
         }
     }
 
-    let mcp_dir = home.join(".gemini").join("antigravity").join("mcp");
     let mut stale_dirs = Vec::new();
     let mut total_mcp_bytes = 0u64;
     let mut dir_cnt = 0usize;
-    if let Ok(rd) = std::fs::read_dir(&mcp_dir) {
-        let mut dirs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        dir_cnt = dirs.len();
-        for d in dirs {
-            total_mcp_bytes = total_mcp_bytes.saturating_add(dir_files_size(&d));
-            let name = d
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
-            if !active_mcp.contains(&name) {
-                stale_dirs.push(name);
+    for ad in adapters {
+        if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
+            continue;
+        }
+        for raw_sp in &ad.store_paths {
+            let mcp_dir = expand_home_path(raw_sp.trim(), home).join("mcp");
+            if let Ok(rd) = std::fs::read_dir(&mcp_dir) {
+                let mut dirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                dir_cnt += dirs.len();
+                for d in dirs {
+                    total_mcp_bytes = total_mcp_bytes.saturating_add(dir_files_size(&d));
+                    let name = d
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    if !active_mcp.contains(&name) {
+                        stale_dirs.push(name);
+                    }
+                }
             }
         }
     }
@@ -737,11 +813,11 @@ mod mcp_audit_tests {
     use super::*;
 
     #[test]
-    fn audit_magpie_and_mcp_allows_bundled_magpie_namespaces_but_flags_stale_dirs() {
+    fn audit_magpie_and_mcp_allows_bundled_namespaces_and_flags_stale_dirs() {
         let Ok(td) = tempfile::tempdir() else { return };
         let home = td.path();
-        let mcp_root = home.join(".gemini").join("antigravity").join("mcp");
-        let cfg_dir = home.join(".gemini").join("config");
+        let mcp_root = home.join(".my-agy").join("mcp");
+        let cfg_dir = home.join(".my-cfg");
         assert!(std::fs::create_dir_all(cfg_dir.join("plugins")).is_ok());
         assert!(std::fs::write(
             cfg_dir.join("mcp_config.json"),
@@ -758,7 +834,20 @@ mod mcp_audit_tests {
         ] {
             assert!(std::fs::create_dir_all(mcp_root.join(d)).is_ok());
         }
-        let res = audit_magpie_and_mcp(home);
+        let cg = ContextGovCfg {
+            enabled: Some(true),
+            config_dir: cfg_dir.display().to_string(),
+            expected_mcp_servers: vec!["magpie".to_owned()],
+            ..Default::default()
+        };
+        let adapters = vec![AgentAdapterSpec {
+            id: "my-agy".to_owned(),
+            kind: "antigravity".to_owned(),
+            store_paths: vec![home.join(".my-agy").display().to_string()],
+            enabled: true,
+            ..Default::default()
+        }];
+        let res = audit_magpie_and_mcp_with_cfg(home, &cg, &adapters);
         assert_eq!(res.mcp_schema_dir_count, 6);
         assert_eq!(res.stale_mcp_dirs, vec!["reverse-kit_rev".to_owned()]);
     }

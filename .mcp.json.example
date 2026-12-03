@@ -3,16 +3,20 @@
     "pc-maintenance": {
       "command": "C:\\ProgramData\\PC-Maintenance\\bin\\maint.exe",
       "args": [
-        "mcp-serve"
+        "mcp-serve",
+        "--profile",
+        "standard"
       ],
       "tools": {
-        "maint_capabilities": { "eager": false },
         "maint_audit": { "eager": false },
+        "maint_reports": { "eager": false },
         "maint_plan": { "eager": false },
+        "maint_maintain": { "eager": false },
+        "maint_zones": { "eager": false },
+        "maint_net_config": { "eager": false },
         "maint_apply_plan": { "eager": false },
         "maint_rollback_plan": { "eager": false },
-        "maint_daemon_status": { "eager": false },
-        "maint_reports": { "eager": false }
+        "maint_inspect": { "eager": false }
       }
     }
   }

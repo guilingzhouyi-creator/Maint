@@ -136,7 +136,7 @@ impl Default for ScanZoneCacheStore {
 impl ScanZoneCacheStore {
     #[must_use]
     pub fn cache_path(out_dir: &Path) -> PathBuf {
-        out_dir.join("state").join("scan-zones-cache.json")
+        maint_core::OutPaths::new(out_dir).scan_zones_cache()
     }
 
     #[must_use]

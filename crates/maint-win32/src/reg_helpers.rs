@@ -1,3 +1,6 @@
+use crate::constants::{
+    REG_APP_PATHS_SUBKEY, REG_SERVICES_SUBKEY, REG_UNINSTALL_SUBKEY, REG_UNINSTALL_WOW64_SUBKEY,
+};
 use maint_core::config::expand_env_vars;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -45,18 +48,9 @@ pub fn list_installed_display_names() -> Vec<String> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let paths: [(&RegKey, &str); 3] = [
-        (
-            &hklm,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        ),
-        (
-            &hklm,
-            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        ),
-        (
-            &hkcu,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        ),
+        (&hklm, REG_UNINSTALL_SUBKEY),
+        (&hklm, REG_UNINSTALL_WOW64_SUBKEY),
+        (&hkcu, REG_UNINSTALL_SUBKEY),
     ];
     for (root, sub_path) in paths {
         let Ok(uninst) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
@@ -74,6 +68,82 @@ pub fn list_installed_display_names() -> Vec<String> {
             }
         }
     }
+    out
+}
+
+/// Enumerate multi-source application footprints (`Uninstall DisplayName/Publisher/InstallLocation`,
+/// `App Paths` EXE stems, and Windows Service display/image leaves) to reduce false-positive orphan detections.
+#[must_use]
+pub fn list_installed_app_footprints() -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_tok = |raw: &str| {
+        let clean = raw.trim().trim_matches('"');
+        if clean.len() >= 3 && seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean.to_owned());
+        }
+    };
+    for name in list_installed_display_names() {
+        push_tok(&name);
+    }
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    for (root, sub_path) in [
+        (&hklm, REG_UNINSTALL_SUBKEY),
+        (&hklm, REG_UNINSTALL_WOW64_SUBKEY),
+        (&hkcu, REG_UNINSTALL_SUBKEY),
+    ] {
+        let Ok(uninst) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
+            continue;
+        };
+        for name in uninst.enum_keys().flatten() {
+            let Ok(app_key) = uninst.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            if let Ok(pub_name) = app_key.get_value::<String, _>("Publisher") {
+                push_tok(&pub_name);
+            }
+            if let Ok(inst_loc) = app_key.get_value::<String, _>("InstallLocation") {
+                if let Some(leaf) = Path::new(inst_loc.trim().trim_matches('"'))
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                {
+                    push_tok(leaf);
+                }
+            }
+        }
+    }
+
+    if let Ok(ap_key) = hklm.open_subkey_with_flags(REG_APP_PATHS_SUBKEY, KEY_READ) {
+        for exe_name in ap_key.enum_keys().flatten() {
+            let stem = exe_name.trim_end_matches(".exe").trim_end_matches(".EXE");
+            push_tok(stem);
+        }
+    }
+
+    if let Ok(svc_root) = hklm.open_subkey_with_flags(REG_SERVICES_SUBKEY, KEY_READ) {
+        for svc_name in svc_root.enum_keys().flatten() {
+            push_tok(&svc_name);
+            let Ok(sk) = svc_root.open_subkey_with_flags(&svc_name, KEY_READ) else {
+                continue;
+            };
+            if let Ok(disp) = sk.get_value::<String, _>("DisplayName") {
+                if !disp.starts_with('@') {
+                    push_tok(&disp);
+                }
+            }
+            if let Ok(img) = sk.get_value::<String, _>("ImagePath") {
+                let first = img.trim().trim_matches('"');
+                if !first.is_empty() && !first.to_ascii_lowercase().contains(r"\windows\") {
+                    if let Some(stem) = Path::new(first).file_stem().and_then(|s| s.to_str()) {
+                        push_tok(stem);
+                    }
+                }
+            }
+        }
+    }
+
     out
 }
 

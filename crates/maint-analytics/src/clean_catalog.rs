@@ -3,8 +3,7 @@ use crate::scan_zones::ScanZone;
 use maint_core::config::Policy;
 use maint_core::rules::{
     merge_rule_specs, merge_zone_specs, resolve_origin_path, HostPathEnv, PathOriginSpec,
-    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
-    ZONE_CACHES_BLINDSPOT, ZONE_OS_TEMP,
+    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_CACHES_BLINDSPOT, ZONE_OS_TEMP,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -132,19 +131,6 @@ pub const CLEAN_CATALOG: &[CleanRuleEntry] = &[
     },
     CleanRuleEntry {
         id: "A4",
-        zone: ScanZone::AiAgents,
-        name: "~/.cache/magpie",
-        path_origin: CatalogPathOrigin::UserHome(r".cache\magpie"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
         zone: ScanZone::CachesBlindspot,
         name: "cargo registry bin",
         path_origin: CatalogPathOrigin::UserHome(r".cargo\registry\cache"),
@@ -220,19 +206,6 @@ pub const CLEAN_CATALOG: &[CleanRuleEntry] = &[
         use_phys: false,
         note: "应用运行中，跳过",
         lock_procs: &["code", "code.exe"],
-    },
-    CleanRuleEntry {
-        id: "A13",
-        zone: ScanZone::AiAgents,
-        name: "Electron缓存: Antigravity",
-        path_origin: CatalogPathOrigin::AppData("Antigravity"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "应用运行中，跳过",
-        lock_procs: &["antigravity", "antigravity.exe"],
     },
     CleanRuleEntry {
         id: "B4",
@@ -631,24 +604,6 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
             ..Default::default()
         },
         RegisteredRuleSpec {
-            id: "A5".to_owned(),
-            zone_id: ZONE_AI_AGENTS.to_owned(),
-            name: "Win opencode.db event 审计表可回收".to_owned(),
-            origin: Some(PathOriginSpec::UserHome {
-                rel: r".local\share\opencode\opencode.db".to_owned(),
-            }),
-            matcher: RuleMatcherSpec::SqliteTablePrune {
-                table: "event".to_owned(),
-                check_integrity: true,
-            },
-            approval: "否".to_owned(),
-            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
-            cleanable: true,
-            lock_procs: vec!["opencode".to_owned(), "opencode.exe".to_owned()],
-            note: "仅清空 event 表并 VACUUM，严禁触碰 session/message/part (R6)".to_owned(),
-            ..Default::default()
-        },
-        RegisteredRuleSpec {
             id: "A10".to_owned(),
             zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
             name: "VS Code Remote Server 历史版本 (~\\.vscode-server)".to_owned(),
@@ -985,7 +940,7 @@ mod tests {
 
     #[test]
     fn clean_catalog_entries_are_well_formed_and_consistent() {
-        assert_eq!(CLEAN_CATALOG.len(), 24);
+        assert_eq!(CLEAN_CATALOG.len(), 22);
         for e in CLEAN_CATALOG {
             assert!(!e.id.is_empty());
             assert!(!e.name.is_empty());

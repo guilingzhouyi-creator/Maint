@@ -3,6 +3,7 @@ use super::common::{
     ensure_doh_template, find_primary_adapter, test_dns_resolve_udp_or_os, DnsAppliedState,
     DnsBaseline,
 };
+use crate::constants::{REG_TCPIP6_INTERFACES_PREFIX, REG_TCPIP_INTERFACES_PREFIX};
 use crate::network_win::{
     adapter_dns_by_family, broadcast_setting_change, flush_dns_resolver_cache,
     notify_wininet_proxy_changed, query_active_adapters, reset_winhttp_default_proxy,
@@ -103,16 +104,12 @@ pub fn set_doh_resolver_with(
             format!("{{{}}}", adapter.guid)
         };
         let static4 = hklm
-            .open_subkey(format!(
-                r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid_braced}"
-            ))
+            .open_subkey(format!("{REG_TCPIP_INTERFACES_PREFIX}{guid_braced}"))
             .ok()
             .and_then(|k| k.get_value::<String, _>("NameServer").ok())
             .unwrap_or_default();
         let static6 = hklm
-            .open_subkey(format!(
-                r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{guid_braced}"
-            ))
+            .open_subkey(format!("{REG_TCPIP6_INTERFACES_PREFIX}{guid_braced}"))
             .ok()
             .and_then(|k| k.get_value::<String, _>("NameServer").ok())
             .unwrap_or_default();

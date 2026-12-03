@@ -1,3 +1,6 @@
+use crate::constants::{
+    REG_LFSVC_SERVICE_SUBKEY, REG_LOCATION_CONSENT_SUBKEY, REG_TCPIP6_PARAMS_SUBKEY,
+};
 use crate::network_win::{
     delete_firewall_rule, probe_dns_udp_server, query_active_adapters,
     query_best_ipv4_interface_index, set_firewall_rule_remote_addresses, NetworkAdapterInfo,
@@ -253,25 +256,18 @@ pub fn apply_proxy_hardening_with(net_cfg: &NetworkProfileCfg) -> Result<Vec<Str
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     if !net_cfg.doh_policy.browser_registry_keys.is_empty() {
-        if let Ok(cap) = hklm.open_subkey_with_flags(
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
-            KEY_WRITE,
-        ) {
+        if let Ok(cap) = hklm.open_subkey_with_flags(REG_LOCATION_CONSENT_SUBKEY, KEY_WRITE) {
             let _ = cap.set_value("Value", &"Allow");
             notes.push("Location Consent set to Allow".to_owned());
         }
         let _ = crate::network_win::set_service_demand_start("lfsvc");
-        if let Ok(lf) =
-            hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services\lfsvc", KEY_WRITE)
-        {
+        if let Ok(lf) = hklm.open_subkey_with_flags(REG_LFSVC_SERVICE_SUBKEY, KEY_WRITE) {
             let _ = lf.set_value("Start", &3u32);
         }
         let _ = crate::network_win::start_service_by_name("lfsvc");
     }
     if let Some(disabled_components) = net_cfg.supervisor_policy.tcpip6_disabled_components {
-        if let Ok((t6, _)) =
-            hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
-        {
+        if let Ok((t6, _)) = hklm.create_subkey(REG_TCPIP6_PARAMS_SUBKEY) {
             let _ = t6.set_value("DisabledComponents", &disabled_components);
             notes.push(format!(
                 "Tcpip6 DisabledComponents=0x{disabled_components:x} ({disabled_components})"

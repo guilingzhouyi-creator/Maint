@@ -8,11 +8,12 @@ use maint_win32::memory_pdh::{
     CpuHwInfo, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot, WinProcessInfo,
 };
 use maint_win32::nvml::{query_nvidia_nvml, NvidiaTelemetry};
+use maint_win32::query_video_adapters_fast;
 use maint_win32::sys_info::{
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
 };
 use maint_win32::wmi_storage::{
-    query_physical_disks_health, query_video_controllers, PhysicalDiskHealth, VideoAdapterStatus,
+    query_physical_disks_health, PhysicalDiskHealth, VideoAdapterStatus,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -166,7 +167,7 @@ fn sample_full_or_quick_parallel(is_full: bool) -> RawProbeBundle {
     let (procs, cpu_hw, adapters_v, phys_disks, nv) = std::thread::scope(|scope| {
         let h_procs = scope.spawn(move || snapshot_processes(is_full));
         let h_cpu = scope.spawn(query_cpu_hardware_info);
-        let h_vid = scope.spawn(query_video_controllers);
+        let h_vid = scope.spawn(query_video_adapters_fast);
         let h_disk = scope.spawn(query_physical_disks_health);
         let h_nv = scope.spawn(query_nvidia_nvml);
         (

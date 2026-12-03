@@ -1,78 +1,133 @@
-# Architecture & Evolution Chronicle (`pc-maintenance-rs`)
+# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 30 / v0.13.0+`)
 
-> From fragmented PowerShell scripts to a zero-shim, dual-privilege Pure-Rust Windows maintenance kernel and agent-native telemetry backend.
+> [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
+>
+> Last Verified: 2026-12-03 (`v0.13.0+`)
+>
+> How `pc-maintenance-rs` evolved from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel powered by native NT/IOCTL primitives, AVX2/SoA telemetry pipelines, and a cold-start MCP 2.0 control plane.
 
 ---
 
-## Executive Timeline
+## Executive Evolution Timeline
 
 ```mermaid
-flowchart LR
-    P0["Phase 0: PowerShell + WMI<br/>1–2s CLR cold start<br/>Full-disk scans & mixed UAC"] --> P1["Phase 1–2: 6-Crate Pure Rust<br/>Native Win32/NT/PDH/COM PAL<br/>Dual-IL Daemons + Thin PS Shims"]
-    P1 --> P3["Phase 3: Adaptive & Zoned<br/>Fixed-anchor 3s/9s + 4-Zone cache<br/>0..15m boot spike + full user-mode"]
-    P3 --> P4["Phase 4: Zero-Regression & OSS<br/>3-layer benchmark SLA gate<br/>Bilingual GitHub storefront"]
-    P4 --> P5["Phase 5: Zero-Shim Single Bundle<br/>deploy / verify-prod / bench / tasks in Rust<br/>Windowless daemons & clean Win10/11 UX"]
-    P5 --> P6["Phase 6: 3x Hot-Path Speedup & Generalization<br/>Loopback pre-check + parallel HW probes<br/>Zero hardcoded paths & clean modular crates"]
-    P6 --> P7["Phase 7: SemVer Release Engineering & Zero Debt<br/>Unbounded X.Y.Z auto-patch + VS_VERSION_INFO<br/>maint release Deflate ZIP + zero Clippy allows"]
-    P7 --> P8["Phase 8: Kernel Purity & OSS Algorithm Absorption<br/>OS/Win32 isolation + split modules + CLEAN_CATALOG<br/>kondo markers + 3-stage dedup/ReFS CoW + SQLite VACUUM"]
+flowchart TB
+    P0["Era 1 · Phase 0 → Phase 2 (v0.1.0)<br/>Legacy PowerShell/WMI Scripts ➔ 6-Crate Pure-Rust Kernel<br/>Dual-IL Split + SQLite WAL + 30m SHA-256 Quarantine"]
+    P3["Era 2 · Stages 3–13 (v0.2.0 – v0.2.7)<br/>Fixed-Anchor 3s/9s + 4-Zone SSD Protection<br/>Zero-Shim Convergence, 3x Latency Cut & SemVer Release Dossiers"]
+    P14["Era 3 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>Pure ProbeIR/PrefixTrie Kernel + FileId Dedup + Shadow UAC<br/>Runtime AVX2/SSE2 SIMD, Aho-Corasick, Typed SoA & ComputeGuard"]
+    P20["Era 4 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub Cleaner Synthesis + USN Cursor + Monorepo Cargo Attribution<br/>maint-dev Isolation (-48% PE Diet) + Neutral Config-Driven Network + LockFreeRing"]
+    P26["Era 5 · Stages 26–30 (v0.13.0+)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>DXGI/NVMe IOCTL + Dynamic MCP Extensions + Zero-Alloc Kernel Traversal"]
+
+    P0 --> P3 --> P14 --> P20 --> P26
 ```
 
----
+### 6-Crate Workspace Boundary
 
-## Phase-by-Phase Evolution & Engineering Rationale
-
-### Phase 0 — Fragmented PowerShell & Scheduled Script Era
-- **Initial State**: Independent `PowerShell` scripts orchestrated WMI queries, `schtasks`, directory cleanups, DoH enforcement, and ad-hoc JSON logs across `C:\Maintenance` and `%LOCALAPPDATA%\PC-Maintenance`.
-- **Structural Pain Points**:
-  1. **CLR Cold-Start Latency**: Starting PowerShell + WMI pipelines cost `1–2s` before performing useful work.
-  2. **Mixed Privilege Boundaries**: Administrative cleanup and user-level cache hygiene shared scripts without a strict quarantine/rollback contract.
-  3. **SSD Wear & Unbounded Loops**: Repeated full-tree filesystem scans and polling daemons generated redundant disk I/O and log drift.
-  4. **Agent Unfriendly**: Prose console output and ad-hoc exit codes forced AI coding agents to scrape logs instead of parsing typed contracts.
-
-### Phase 1–2 — 6-Crate Pure-Rust Kernel & Dual-IL Split
-- **Core Refactor**: Split the architecture across clean dependency boundaries (`maint-core` OS-agnostic SSOT + `pal::testing` -> `maint-win32` native Win32/NT/COM/WMI/PDH/WOF/NVML -> `maint-analytics` -> `maint-cli` + `maintd-user` + `maintd-sys`).
-- **Dual-Profile Safety**: Gated test helpers and `self-test` routes strictly behind `#[cfg(feature = "testing")]`, stripped symbols and `DebugDirectory == 0` in release binaries, enforced `unwrap_used/expect_used/panic = deny` workspace-wide, and kept `%LOCALAPPDATA%\PC-Maintenance\` as the single state/log/SQLite location.
-- **SQLite + JSONL Two-Faced Store**: Paired bounded atomic `RollingStore<T>` files (`runtime-trend.jsonl`, `boot-snapshots.jsonl`, `gc-ledger.jsonl`) with idempotent WAL SQLite (`usage-ledger.sqlite`) for multi-agent session distillation and token analytics.
-- **Reversible Mutations**: Added 30m-TTL SHA-256 `plan` -> `apply --approve` -> `rollback` quarantine flows and `--dry-run` default semantics.
-
-### Phase 3 — Adaptive Sampling, Zoned Anti-Wear Scanning & Full User-Mode Perception
-- **Fixed-Anchor & Dual-Speed Scheduling**: Eliminated sampling drift with anchored `next_gov_at`, dual-speed polling (`3s` active -> `9s` steady idle), `300s` steady snapshot writes, and context-aware Governor cadences (`60s`–`180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle). Extended `trend_max_rows` to `3,072` (~10.6 days at 5m intervals).
-- **4-Zone Interleaved SSD Protection**: Partitioned filesystem and AutoGC probes into `os_temp`, `dev_drive`, `ai_agents`, and `caches_blindspot` backed by atomic `scan-zones-cache.json`. Regular `Quick` / `--interleaved` passes scan at most 1 due zone per cycle (~`3.1s–3.6s` vs `~20.1s` full sweeps), while focused `Security|Network|Context` scopes execute in `< 500 ms`.
-- **Full Medium-IL Telemetry & Boot Spike Envelope**: Captured unprivileged OS handles/threads/commit peak/pools/write-copies/GPU dedicated+shared VRAM, per-process `cpu%`/`page_faults/s`/`GDI+USER`, AC/battery & `GetLastInputInfo` idle metrics, plus `0..15m` multi-frame boot peak envelope merging (`boot-snapshots.jsonl` + `McBootBaseline`).
-
-### Phase 4 — Three-Layer Regression Gate & Bilingual OSS Storefront
-- **Anti-Regression System**: Built zero-dependency `[[bench]] harness = false` Rust microbenchmarks (`maint-core`, `maint-win32`, `maint-analytics`), release PE/footprint budgets, and sandboxed CLI latency gates verified against `benches/baseline.json` (with statistical `min_delta` noise floors).
-- **Open-Source Readiness**: Delivered bilingual [`README.md`](../README.md) & [`README.zh-CN.md`](../README.zh-CN.md), peer comparison against `winutil`, `Win11Debloat`, `windows_exporter`, and `bottom`, `MIT` license, `SECURITY.md`, `CONTRIBUTING.md`, GitHub Actions (`ci.yml`, `bench.yml`), and sanitized `.mcp.json.example`.
-
-### Phase 5 — Zero-Shim Convergence, Windowless Scheduled Tasks & Windows Generalization
-- **Single-Bundle Internalization**: Retired peripheral PowerShell shims (`Invoke-Audit.ps1`, `actions/*.ps1`, `%LOCALAPPDATA%\PC-Maintenance\Invoke-AutoGc.ps1`, `deploy-prod.ps1`, `Test-ProdDeployment.ps1`, `Invoke-BenchSuite.ps1`) by embedding `maint deploy`, `maint verify-prod` (with native PE32+ parser `maint_win32::pe_audit`), `maint bench`, `maint tasks <status|install|uninstall>` (via native COM `ITaskFolder::RegisterTask`), and direct CLI flags on `maint uac-batch`.
-- **Root-Cause Elimination of Boot Console Flashing**: Replaced console-subsystem `maint.exe` Scheduled Task targets and missing `CREATE_NO_WINDOW` flags with windowless `#![windows_subsystem = "windows"]` trampolines (`maintd-user.exe --bg-exec ...` & `maintd-sys.exe --bg-doh-nudge`) and hidden task registrations.
-- **Machine-Agnostic Windows Generalization**: Auto-generated full 22-rule `GovernanceMatrix::default_baseline()` and capability-conditioned `ElevationRegistry::default_for_capabilities(...)` (zero `.ps1` stubs, zero third-party OEM task placeholders), dynamic `user_daemon_task_name` lookup in `uac_worker`, and graceful `SKIPPED` behavior for optional components (`ProxyBridge`, `Dev Drive`, `WSL`, `magpie`, `rtk`, `devmem_bridge.py`).
-
-### Phase 6 — Loopback Stall Elimination, Parallel Hardware Telemetry & Strict Path Generalization
-- **~3x Latency Reduction (`~3.1s -> ~1.0s`)**: Added `< 0.5 ms` `is_loopback_http_reachable` pre-check before local WinHTTP inference probes (eliminating Windows ~2,000 ms closed-port TCP SYN retry stalls and fixing `/health/health` normalization) and overlapped `snapshot_processes` / WMI / NVML queries inside `std::thread::scope` during the `500 ms`–`2000 ms` PDH sample window in [`audit/hw_probe.rs`](../crates/maint-analytics/src/audit/hw_probe.rs).
-- **Bounded Subprocesses & Modular Decomposition**: Replaced unbounded `npm` / `uv` / `cargo-cache` / `pnpm` subprocess `.output()` calls with timeout-enforced `run_command_bounded`, centralized UTF-8 BOM stripping/JSON parsing in `maint-core`, split oversized `uac_worker.rs` and `audit/runner.rs` cleanly with zero `too_many_lines` suppressions on both orchestrators, and extracted boot-boundary unit tests.
-- **Zero-Leak Portability & Sandbox Isolation**: Removed hardcoded fallback `127.0.0.1:3435` probes, `C:\Maintenance` CLI deploy default, `C:\Windows\...` paths, and `OWNER/REPO` placeholders; routed host-specific `dev_drive_root` into `policy.local.json` overlay instead of core `policy.json`; and threaded `--out-dir` isolation cleanly through `deploy` and `verify-prod`.
-
-### Phase 7 — Automated SemVer Packaging, Win32 PE `VERSIONINFO` & Zero Technical Debt
-- **Workspace SSOT Three-Part SemVer (`maint_core::version`)**: Root `Cargo.toml` `[workspace.package].version` (`X.Y.Z`, unbounded `u64` per component) drives `maint.exe`, `maintd-user.exe`, `maintd-sys.exe`, CLI `--version`, `capabilities`, daemon snapshots, and `maint-build-manifest.json` (`schema: 3`). Automated `maint release` auto-increments `PATCH` by default while requiring explicit flags (`--bump-minor`/`--set-minor`) for `MINOR` and explicit `--confirm-major` confirmation (exit `30` guard) for `MAJOR`.
-- **Zero-Dependency Win32 `VERSIONINFO` & Cross-Toolchain Packaging**: Unified shared [`crates/build-support/winres_embed.rs`](../crates/build-support/winres_embed.rs) preserving UTF-8/`longPathAware`/`requireAdministrator` manifests alongside Win32 `VERSIONINFO` (matching full `"X.Y.Z"` strings and `sat_u16` fixed header) across both GNU `windres` and MSVC `rc.exe`/`llvm-rc`. Added deterministic pure-Rust Deflate ZIP + `SHA256SUMS` bundling (`maint release`) and GitHub Actions [`.github/workflows/release.yml`](../.github/workflows/release.yml).
-- **Zero Remaining Technical Debt**: Consolidated all remaining production BOM reads onto `maint_core::{strip_utf8_bom, read_json_no_bom}`, read PE `FileVersion` directly in Medium IL via `GetFileVersionInfoW`/`VerQueryValueW`, and eliminated every remaining `clippy::too_many_lines` / `clippy::too_many_arguments` suppression across all production crates.
-
-### Phase 8 — Kernel Purity, Strict OS Boundary Isolation & Authoritative OSS Algorithms
-- **Kernel Purity & Crate Hygiene**: Extracted cross-platform timestamps (`format_utc_iso`/`now_iso_utc`), hashing (`sha256_hex_bytes`/`sha256_hex_file`), `TempSandboxDir`, `find_repo_root_near`, and fail-closed `Policy::require_mutation_safelist()` into `maint-core`; centralized `CREATE_NO_WINDOW_FLAG`, `to_wide_nul`, `hidden_command`, `stat_file_physical`, `is_refs_volume_path`, and `refs_clone` inside `maint-win32`; removed all direct `std::os::windows` / `CommandExt` leaks from `maint-analytics` and `maint-cli`; cached `docs.rs` regexes via `OnceLock`; and decomposed oversized `uac_worker`, `cli_dispatch`, `maintd-user`, and `maintd-sys` modules cleanly.
-- **OSS Cleaner Algorithm Synthesis**:
-  - *CleanerML & tw93/Mole*: Unified `CLEAN_CATALOG` metadata for audit probes alongside strict fail-closed `protected_prefixes` verification before mutating runs (`clean`, `autogc`, `apply`, `dedup --refs-clone`).
-  - *tbillington/kondo*: Declarative `PROJECT_MARKERS` + `WalkDir::filter_entry` prune-on-match supporting Rust, Node, Python, Gradle, Go, and Swift with manifest-mtime staleness triage.
-  - *czkawka / fclones + Windows ReFS CoW*: 3-stage `maint dedup` (`size -> 4 KiB edge -> full SHA-256`) with strictly dry-run default and opt-in `FSCTL_DUPLICATE_EXTENTS_TO_FILE` extent cloning on ReFS Dev Drives.
-  - *OnyX + Pearcleaner*: Unlocked WAL checkpoint + `VACUUM` triggered automatically at `>= 20%` freelist fragmentation, plus conservative installed-app registry cross-referencing (`T0` read-only orphan cache detection).
+| Crate | Layer Role | Dependencies |
+| :--- | :--- | :--- |
+| `maint-core` | OS-agnostic SSOT schemas, `Policy`, `PathPrefixTrie`, `ObjectPool`, SQLite ledger | Pure Rust std |
+| `maint-win32` | Native Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI primitives | `maint-core` |
+| `maint-analytics` | Rule engines, `22` `CON-*`, AutoGC, `dedup`, `discovery`, `docs-verify` | `maint-core`, `maint-win32` |
+| `maint-cli` | Production `maint.exe` + MCP server (`--features dev-ops` builds `maint-dev.exe`) | `maint-analytics` |
+| `maintd-user` / `maintd-sys` | Windowless Medium-IL & High-IL background daemons + Task trampolines | `maint-core` .. `maint-analytics` |
 
 ---
+
+## Era-by-Era Evolution & Engineering Rationale
+
+### Era 1 · Phase 0 → Phase 2 (`v0.1.0`): Replacing Fragile Scripts with a Typed Kernel
+
+- **Starting Point (Phase 0)**: Independent `PowerShell` scripts orchestrated WMI probes, `schtasks`, directory cleanup, local proxy/DoH enforcement, and ad-hoc log files.
+- **Root Pain Points**:
+  1. `1–2s` CLR + WMI cold start before every audit or scheduled tick.
+  2. Elevated and unprivileged logic mixed without fail-closed path guards or reversible quarantine.
+  3. Unbounded full-disk sweeps accelerating SSD wear on multi-terabyte development workstations.
+  4. Prose console output forcing AI coding assistants to scrape logs unreliably.
+- **Architectural Response (Phases 1–2)**:
+  - Partitioned the codebase into 6 focused workspace crates (`maint-core` ➔ `maint-win32` ➔ `maint-analytics` ➔ `maint-cli` + `maintd-user` + `maintd-sys`).
+  - Enforced workspace-wide zero-panic lints (`unwrap_used`/`expect_used`/`panic` = `deny`), isolated test stubs behind `#[cfg(feature = "testing")]`, introduced bounded atomic JSONL `RollingStore<T>` stores alongside idempotent SQLite WAL (`usage-ledger.sqlite`), and built SHA-256 `plan -> apply --approve -> rollback` quarantine flows.
+
+---
+
+### Era 2 · Stages 3–13 (`v0.2.0 – v0.2.7`): Zero-Shim Convergence, Windowless Daemons & Release Provenance
+
+1. **Adaptive Cadence & 4-Zone SSD Protection (Stage 3)**:
+   - Replaced drifting sleep loops with fixed-anchor scheduling (`3s` active / `9s` idle daemon backoff; `60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle) and `0..15m` multi-frame boot peak envelope merging (`boot-snapshots.jsonl`).
+   - Divided AutoGC/audit discovery into 4 orthogonal zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`), probing at most 1 due zone per routine `Quick` pass (`~20.1s` ➔ `~3.4s`).
+2. **Three-Layer Anti-Regression Gates (Stage 4 / `v0.2.0`)**:
+   - Built zero-dependency `[[bench]] harness = false` Rust microbenchmarks, release PE/size budgets, and sandboxed CLI SLAs anchored in [`benches/baseline.json`](../benches/baseline.json) with statistical jitter floors (`minDeltaUs` / `minDeltaMs`).
+3. **Zero-Shim & Windowless Background Execution (Stage 5)**:
+   - Retired peripheral `.ps1` deployment/verification wrappers by internalizing `deploy`, `verify-prod` (native PE32+ parser), `bench`, and COM Task Scheduler management (`maint tasks <status|install|uninstall>`) directly into Rust.
+   - Eliminated login console window flashes permanently by routing background Scheduled Tasks through `#![windows_subsystem = "windows"]` daemon trampolines (`maintd-user --bg-exec`, `maintd-sys --bg-doh-nudge`) and enforcing `CREATE_NO_WINDOW`.
+4. **Loopback Stall Elimination & Telemetry Overlap (Stage 6)**:
+   - Diagnosed Windows' `~2,000ms` TCP SYN retry stall against closed local inference ports; added `<0.5ms` non-blocking loopback pre-checks (`is_loopback_http_reachable`) and overlapped WMI/NVML/process queries inside `std::thread::scope` during the `500ms` PDH sample window (`~3.1s` ➔ `~1.0s`).
+5. **Traceable SemVer Dossiers & Lifecycle Resilience (Stages 7–13)**:
+   - Replaced static `.ps1`/manual version tracking with single-source `[workspace.package].version`, custom Win32 `VERSIONINFO` embedding, deterministic Deflate ZIP packaging, automated release dossiers (`docs/releases/vX.Y.Z.md`), and `releases\deployments.jsonl` provenance ledgers.
+   - Added a hidden Win32 window pump in resident daemons capturing `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `PBT_APMSUSPEND`/`PBT_APMRESUMEAUTOMATIC` so sleep/reboot cycles persist cleanly, auto-recover orphan `autogc-active.json` locks, and enforce `boot_quiet_minutes` protection.
+
+---
+
+### Era 3 · Stages 14–19 (`v0.3.0 – v0.8.0`): Generics, Purity & Mechanical Sympathy
+
+1. **Pure Rule Kernel & Declarative Extensibility (Stages 14–18)**:
+   - Extracted OS-agnostic `RecognitionZoneSpec`, `RegisteredRuleSpec`, `AutoGcPathRuleSpec`, `RuleMatcherSpec`, and `ProbeProjection<Ctx>` into `maint-core` with `pal::testing` mocks.
+   - Replaced linear substring prefix scans (`O(N)`) with case-insensitive component-wise `PathPrefixTrie` (`O(depth)`), and added NTFS/ReFS `FileId` hardlink deduplication alongside Shadow UAC staging with automatic deployment rollback and hot-reload.
+2. **Mechanical Sympathy Pipeline Optimization (Stage 19 / `v0.8.0`)**:
+   - **UTF-16 Win32 Parsing**: Added runtime-dispatched 256-bit `AVX2` / `SSE2` / scalar helpers in `simd_utf16.rs` (deliberately capped at `AVX2` to avoid Intel AVX-512 clock throttling).
+   - **Stream Log & Secret Processing**: Replaced line-by-line regex storms with `Aho-Corasick` / `memchr` stream filters.
+   - **Typed Struct-of-Arrays (`memcache`) & `ComputeGuard`**: Converted memory-cache trend parsing and OLS calculations to packed SoA column arrays (cutting `memcache_3072_report_build` from `20.41 ms` down to `~6–9 ms`) and added `ComputeGuard` (AC/battery, foreground fullscreen, NVMe thermal TTL probe, and bounded Rayon pool concurrency).
+
+---
+
+### Era 4 · Stages 20–25 (`v0.9.0 – v0.12.0`): Authoritative Win32 Algorithms, Binary Diet & Network Neutrality
+
+1. **Cross-Ecosystem Windows Cleaner Synthesis (Stage 20 / `v0.9.0`)**:
+   - Absorbed battle-tested algorithms adapted strictly to native Windows: `< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` volume churn cursors, `kondo` manifest staleness + `WalkDir::filter_entry` tree pruning, monorepo `cargo-build` bucket attribution, `BleachBit`-precision application sub-cache targets (preserving profiles/cookies), `CompactGUI` WOF pre-screening, and `Czkawka` 3-stage partial/full dedup with ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` block cloning.
+2. **Binary Footprint Diet & `dev-ops` Domain Isolation (Stage 21 / `v0.10.0`)**:
+   - Isolated `release`, `bench`, and `changelog` out of production `maint.exe` into **`maint-dev.exe`** (`--features dev-ops`), detached `sqlite-sessions` from `maintd-user.exe`/`maintd-sys.exe`, replaced polymorphic DriftSort float closures with shared non-inlined helpers (`sort_f64_by_total`), and paired workspace `opt-level = "s"` with `opt-level = 3` on compute crates—shrinking `maintd-user.exe` by **`-47.8%`** (`7.06 MiB` ➔ `3.69 MiB`) and `maintd-sys.exe` by **`-18.8%`**.
+3. **Config-Driven Neutral Network Stack & Generic Pooling (Stages 22–23 / `v0.11.0`)**:
+   - Eliminated residual site-coupled proxy/DoH/process defaults from `Policy::default()`, introducing `neutral` defaults paired with opt-in presets (`local_ports`, `proxypair_doh`), **First-Install Port/Stack Disclosure** (`init --network-mode ask|managed|skip|preset`), and live MCP configuration (`maint_net_config`).
+   - Added generic `ConfigSnapshotCache<T>` with mtime/atomic-reload tracking, shared kernel buffer pools (`AlignedU64Pool`, `U16ScratchPool`, `ByteBufferPool`), and zero-allocation single-pass `NtQuerySystemInformation` (`snapshot_processes_nt` down `-66%`).
+4. **Lock-Free Kernel Rings & SoA Reuse (Stages 24–25 / `v0.12.0`)**:
+   - Introduced `InlineText<N>`, zero-SipHash `U64PassBuild` interner/trie hashers, in-place `ProcessTableSoA::refresh_from_kernel`, `LockFreeRing` event counters drained by `maintd-sys`, USN dirty-zone masks (`cUsnDirtyPrefixes`), and `blake3` SIMD deduplication with hardlink `FileId` skipping.
+
+---
+
+### Era 5 · Stages 26–27+ (`v0.13.0`): Kernel-Native Remediation & Quick/LiveHost Hotspot Elimination
+
+1. **Authoritative Win32 Primitives & T3 Store Audits (Stages 26–27)**:
+   - Generalized WOF (`Xpress4k`/`8k`/`16k`/`Lzx`) with zero-heap 4 KiB Shannon entropy skip (`> 7.6 bits/byte`), `rstrtmgr.dll` file-lock process attribution, native `virtdisk.dll` offline VHDX compaction (eliminating `diskpart`), single-pass `FSCTL_ENUM_USN_DATA` MFT FRN scanning (`--scan-backend auto|mft|worksteal`), `ProcessEcoQosGuard` throttling, policy-gated standby list rescue, `ScopedServicePauseGuard`, and read-only `DriverStore`/`msi.dll` audits (`A16`/`A17`) backed by reversible `quarantine_orphan_msi` + DISM `/StartComponentCleanup`.
+2. **Multi-Zone & LiveHost Bottleneck Elimination (`0ba6579` + Post-Release Tuning)**:
+   - When real workstation tests exposed `os_temp = 2005 ms` (21k+ `%TEMP%` files doing 4 serial `stat()` calls per item) and `caches_blindspot = 3343 ms` (redundant full-tree `total_bytes` walks across 47k+ `.vscode\extensions` files), replacing top-level scans with single-pass Win32 `FindFirstFileExW(LARGE_FETCH)` + bounded Rayon fan-out and `RuleEvalOpts` cut **`os_temp` by 18.9x (`106 ms`)** and **`caches_blindspot` by 10.1x (`330 ms`)**.
+   - Parallelizing Defender WMI / Task Scheduler COM / Registry / EventLog / `%TEMP%` inside `build_security_section` and overlapping `run_runtime_governor` probes inside its `500 ms` PDH window cut **`live_audit_security` from `1031 ms` to `~548 ms`** and **`live_governor_dry` from `1668 ms` to `~916 ms`**, clearing every regression warning across all 32 baseline metrics.
+3. **Complete Generalization, On-Demand MCP Extensions & Native Kernel Upgrades (Stages 28–30)**:
+   - Stripped all remaining host-specific directories and assistant paths (`opencode`, `workbuddy`, `magpie`, `dev-memory`, `rtk`) from core code and neutral defaults while wiring `maint init --discover` and on-demand `maint_extensions` MCP control (`dryRun: true` + shell-wrapper rejection) to persist optional adapters and `custom_measures` cleanly inside `policy.local.json`.
+   - Replaced WMI `Win32_VideoController` with DXGI 1.1 (`< 2 ms`), added primary `IOCTL_STORAGE_QUERY_PROPERTY` NVMe thermal probing, eliminated `pnputil.exe` subprocesses via native INF + `SetupGetInfDriverStoreLocationW` enumeration, expanded Windows dev markers (`.NET`, `CMake`, `Unreal`), added T0 dangling reparse detection, and introduced reusable UTF-16 `\\?\` scratch scanning, `FILE_FLAG_SEQUENTIAL_SCAN` dedup streams, and shared drive-level `$MFT` caching.
+
+---
+
+## Milestone Summary Table
+
+| Era | Stages | Version | Key Architectural Leap | Measured Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| Era 1 | Phases 0–2 | `v0.1.0` | 6-crate Pure-Rust split, Dual-IL daemons, SHA-256 quarantine | Eliminated `1–2s` CLR cold start |
+| Era 2 | Stages 3–13 | `v0.2.0–0.2.7` | 4-zone scheduler, 3-layer `bench`, COM tasks, windowless trampoline | Zero console flashes; `3x` daemon latency drop |
+| Era 3 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`, `ProbeIR`, `AVX2`, `Aho-Corasick`, Typed SoA | `memcache` `20.41ms -> 6.5ms`; `0` allocations |
+| Era 4 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` split, neutral network preset, USN cursor, `LockFreeRing` | `maintd-user` `-47.8%`; `snapshot_processes` `-66%` |
+| Era 5 | Stages 26–30 | `v0.13.0+` | WOF entropy, Restart Manager, VHDX, DXGI/NVMe IOCTL, MCP extensions | `os_temp` `18.9x`; `live_autogc_dry` `-82.5%` |
 
 ## Core Design Invariants (Do Not Regress)
 
-1. **Zero-Panic Workspace**: `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `todo`, `unimplemented`, and `unsafe_op_in_unsafe_fn` stay `deny`.
-2. **Dual-IL Separation**: User daemons never elevate; High-IL actions go strictly through `maintd-sys` (no arbitrary user IPC) or allowlisted single-UAC `uac-batch`.
-3. **Windowless Background Execution**: Every Scheduled Task and daemon child process runs via a `windows`-subsystem host or `CREATE_NO_WINDOW` (`0x0800_0000`).
-4. **Zero-Test Production Artifacts**: Production directories contain zero `tests/`, zero `*.pdb`, `DebugDirectory == 0`, zero legacy `.ps1` shims, and machine-agnostic base configs (`policy.json` + optional `*.local.json` overlay).
-5. **Single State Root**: All logs, rolling JSONL stores, quarantine manifests, and SQLite analytics stay cleanly isolated in `%LOCALAPPDATA%\PC-Maintenance\`.
+| Invariant | Enforcement Mechanism | Verification Gate |
+| :--- | :--- | :--- |
+| Zero-Panic Workspace | `#![deny(clippy::unwrap_used, expect_used, panic)]` | `cargo clippy --all-targets -- -D warnings` |
+| Neutral Core, Edge Overlays | Clean `Policy::default()`, host overrides in `policy.local.json` | Neutral `init --discover` + sandbox CLI bench |
+| Dual-IL & Windowless Isolation | Medium-IL `maintd-user` + High-IL `maintd-sys` / `uac-batch`, `CREATE_NO_WINDOW` | `verify-prod` + daemon state audit |
+| Dry-Run & Reversible First | Explicit `--approve`, `PathPrefixTrie`, 30m SHA-256 quarantine | `plan -> apply --approve -> rollback` E2E |
+| Production Binary Purity | Stripped binaries (`DebugDirectory == 0`), zero `.pdb` / `.ps1` / `maint-dev` | `verify-prod --strict-bins` |
+
+1. **Zero-Panic Workspace**: `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `todo`, `unimplemented`, and `unsafe_op_in_unsafe_fn` remain `deny` workspace-wide.
+2. **Neutral Core, Overlays at the Edge**: Host-specific paths, Dev Drives, custom zones/rules, and managed proxy stacks never live in hardcoded defaults.
+3. **Dual-IL & Windowless Isolation**: User daemons stay at Medium IL; privileged mutations pass solely through `maintd-sys` or allowlisted single-UAC `uac-batch`, always with `CREATE_NO_WINDOW`.
+4. **Dry-Run & Reversible First**: Destructive mutations require explicit `--approve` (CLI) / `approve: true` (MCP), `PathPrefixTrie` safelist verification, and prefer quarantine manifests before deletion.
+5. **Production Binary Purity**: Shipped directories contain zero `dev-ops` tools (`maint-dev.exe`), zero `testing` routes, zero `.pdb` files, `DebugDirectory == 0`, and zero legacy `.ps1` shims.

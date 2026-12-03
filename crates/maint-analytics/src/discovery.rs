@@ -3,8 +3,12 @@ use maint_core::capabilities::{
     DiscoveredVolume, GpuCapability, NetworkManagementDisclosure, ProbeSnapshot, ProxyCapability,
     WindowsOptimizationCapability,
 };
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::{
+    expand_env_vars, AgentAdapterSpec, ContextGovCfg, InferenceGovCfg, MemoryBridgeCfg,
+    MonitoredPluginSpec, Policy,
+};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use maint_win32::memory_pdh::snapshot_processes;
 use maint_win32::network_win::query_tcp_table;
@@ -12,7 +16,9 @@ use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
 use maint_win32::sys_info::{find_path_executables, query_defender_telemetry};
 use maint_win32::wmi_storage::query_video_controllers;
-use std::collections::BTreeMap;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Probe dynamic toolchain cache environment overrides without spawning subprocesses.
@@ -353,4 +359,463 @@ pub fn probe_capabilities(
         tool_cache_paths: probe_tool_cache_paths(),
         network_disclosure,
     })
+}
+
+/// Host discovery output for optional AI agents, context telemetry plugins, RTK, and memory bridges.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionDiscoveryReport {
+    pub discovered_adapters: Vec<AgentAdapterSpec>,
+    pub discovered_monitored_plugins: Vec<MonitoredPluginSpec>,
+    pub context_config_dir: Option<String>,
+    pub mcp_registry_dir: Option<String>,
+    pub expected_mcp_servers: Vec<String>,
+    pub rtk_detected: bool,
+    pub rtk_config_dir: Option<String>,
+    pub memory_bridge_script: Option<String>,
+    pub dev_memory_projects_dir: Option<String>,
+    pub inference_cache_db: Option<String>,
+    pub process_families: BTreeMap<String, String>,
+    pub notes: Vec<String>,
+}
+
+fn known_discoverable_adapters() -> Vec<AgentAdapterSpec> {
+    vec![
+        AgentAdapterSpec {
+            id: "antigravity".to_owned(),
+            kind: "antigravity".to_owned(),
+            label: "Antigravity".to_owned(),
+            store_paths: vec!["~/.gemini/antigravity".to_owned()],
+            bin_paths: vec!["~/.gemini/bin".to_owned()],
+            extra_cache_dirs: vec![r"%APPDATA%\Antigravity".to_owned()],
+            worktree_dirs: vec!["~/.gemini/antigravity/worktrees".to_owned()],
+            vendor_safelist_names: vec!["antigravity".to_owned()],
+            lzx_compress_enabled: true,
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "antigravity-ide".to_owned(),
+            kind: "antigravity".to_owned(),
+            label: "Antigravity IDE".to_owned(),
+            store_paths: vec!["~/.gemini/antigravity-ide".to_owned()],
+            vendor_safelist_names: vec!["antigravity".to_owned()],
+            lzx_compress_enabled: true,
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "antigravity-cli".to_owned(),
+            kind: "antigravity".to_owned(),
+            label: "Antigravity CLI".to_owned(),
+            store_paths: vec!["~/.gemini/antigravity-cli".to_owned()],
+            vendor_safelist_names: vec!["antigravity".to_owned()],
+            lzx_compress_enabled: true,
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "codex".to_owned(),
+            kind: "codex".to_owned(),
+            label: "Codex".to_owned(),
+            store_paths: vec!["~/.codex".to_owned()],
+            auth_rel_paths: vec!["auth.json".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "codex-vscode".to_owned(),
+            kind: "codex".to_owned(),
+            label: "Codex VS Code".to_owned(),
+            store_paths: vec!["~/.codex-vscode".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "opencode".to_owned(),
+            kind: "sqlite".to_owned(),
+            label: "OpenCode".to_owned(),
+            store_paths: vec!["~/.local/share/opencode".to_owned()],
+            db_rel: "opencode.db".to_owned(),
+            db_warn_mb: 256.0,
+            auth_rel_paths: vec!["auth.json".to_owned()],
+            lzx_compress_enabled: true,
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "zcode".to_owned(),
+            kind: "sqlite".to_owned(),
+            label: "ZCode".to_owned(),
+            store_paths: vec!["~/.zcode".to_owned()],
+            db_rel: "cli/db/db.sqlite|v2/db/db.sqlite".to_owned(),
+            extra_cache_dirs: vec![r"%APPDATA%\ZCode".to_owned()],
+            rollout_rel: "cli/rollout".to_owned(),
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "workbuddy".to_owned(),
+            kind: "workbuddy".to_owned(),
+            label: "WorkBuddy".to_owned(),
+            store_paths: vec!["~/.workbuddy".to_owned()],
+            log_dirs: vec!["~/.workbuddy/logs".to_owned()],
+            log_prune_days: 14,
+            lzx_compress_enabled: true,
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "dsh".to_owned(),
+            kind: "workbuddy".to_owned(),
+            label: "DSH".to_owned(),
+            store_paths: vec!["~/.dsh".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "pi".to_owned(),
+            kind: "light".to_owned(),
+            label: "Pi".to_owned(),
+            store_paths: vec!["~/.pi".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "copilot-cli".to_owned(),
+            kind: "light".to_owned(),
+            label: "GitHub Copilot CLI".to_owned(),
+            store_paths: vec!["~/.copilot".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "claude".to_owned(),
+            kind: "light".to_owned(),
+            label: "Claude Code".to_owned(),
+            store_paths: vec!["~/.claude".to_owned()],
+            auth_rel_paths: vec!["settings.json".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "cc-switch".to_owned(),
+            kind: "light".to_owned(),
+            label: "CC Switch".to_owned(),
+            store_paths: vec!["~/.cc-switch".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "magpie".to_owned(),
+            kind: "light".to_owned(),
+            label: "Magpie".to_owned(),
+            store_paths: vec!["~/.config/magpie".to_owned()],
+            extra_cache_dirs: vec!["~/.cache/magpie".to_owned()],
+            archive_dirs: vec!["~/.config/magpie/request-archive".to_owned()],
+            archive_compact_days: 3,
+            archive_prune_days: 30,
+            auth_rel_paths: vec!["logins.json".to_owned()],
+            vendor_safelist_names: vec!["magpie".to_owned()],
+            lzx_compress_enabled: true,
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "cursor".to_owned(),
+            kind: "light".to_owned(),
+            label: "Cursor".to_owned(),
+            store_paths: vec!["~/.cursor".to_owned()],
+            extra_cache_dirs: vec![r"%APPDATA%\Cursor".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+        AgentAdapterSpec {
+            id: "windsurf".to_owned(),
+            kind: "light".to_owned(),
+            label: "Windsurf".to_owned(),
+            store_paths: vec!["~/.windsurf".to_owned()],
+            extra_cache_dirs: vec![r"%APPDATA%\Windsurf".to_owned()],
+            enabled: true,
+            ..Default::default()
+        },
+    ]
+}
+
+fn expand_home_rel_probe(raw: &str, home: &Path) -> PathBuf {
+    let expanded = expand_env_vars(raw.trim());
+    if let Some(rest) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix(r"~\"))
+    {
+        return rest
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .fold(home.to_path_buf(), |acc, seg| acc.join(seg));
+    }
+    PathBuf::from(expanded)
+}
+
+/// Probe locally installed optional agent stores, context plugins, RTK, and memory bridges without modifying files.
+#[must_use]
+pub fn discover_suggested_extensions(
+    home: &Path,
+    main_dir: &Path,
+    dev_drive_root: Option<&Path>,
+) -> ExtensionDiscoveryReport {
+    let mut rep = ExtensionDiscoveryReport::default();
+    let localapp = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(r"AppData\Local"));
+    let roamapp = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(r"AppData\Roaming"));
+
+    for ad in known_discoverable_adapters() {
+        let present = ad
+            .store_paths
+            .iter()
+            .chain(ad.archive_dirs.iter())
+            .any(|raw| expand_home_rel_probe(raw, home).exists());
+        if present {
+            if ad.id == "antigravity" {
+                rep.process_families
+                    .insert("antigravity".to_owned(), "Antigravity".to_owned());
+                rep.process_families
+                    .insert("language_server".to_owned(), "Antigravity".to_owned());
+            } else if ad.id == "magpie" {
+                rep.process_families
+                    .insert("magpie".to_owned(), "magpie".to_owned());
+                rep.process_families
+                    .insert("magpie-bun".to_owned(), "magpie".to_owned());
+                rep.process_families
+                    .insert("pf-serve-vulkan".to_owned(), "magpie".to_owned());
+            }
+            rep.discovered_adapters.push(ad);
+        }
+    }
+
+    let gemini_cfg = home.join(r".gemini\config");
+    if gemini_cfg.is_dir() {
+        rep.context_config_dir = Some(r"%USERPROFILE%\.gemini\config".to_owned());
+        let af_dir = gemini_cfg.join(r"plugins\agy-fast");
+        if af_dir.is_dir() {
+            rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
+                id: "agy-fast".to_owned(),
+                kind: "mcp_plugin".to_owned(),
+                dir: r"%USERPROFILE%\.gemini\config\plugins\agy-fast".to_owned(),
+                mcp_config_rel: "mcp_config.json".to_owned(),
+                server_key: "fast".to_owned(),
+                rules_rel: r"rules\AGENTS.md".to_owned(),
+                max_rule_bytes: 6500,
+                forbidden_eager_tools: Vec::new(),
+                enabled: true,
+            });
+            rep.expected_mcp_servers.push("agy-fast_fast".to_owned());
+        }
+        let dm_dir = gemini_cfg.join(r"plugins\dev-memory");
+        if dm_dir.is_dir() {
+            rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
+                id: "dev-memory".to_owned(),
+                kind: "mcp_plugin".to_owned(),
+                dir: r"%USERPROFILE%\.gemini\config\plugins\dev-memory".to_owned(),
+                mcp_config_rel: "mcp_config.json".to_owned(),
+                server_key: "devmem".to_owned(),
+                rules_rel: r"rules\AGENTS.md".to_owned(),
+                max_rule_bytes: 1600,
+                forbidden_eager_tools: vec![
+                    "devmem_supersede".to_owned(),
+                    "devmem_stats".to_owned(),
+                ],
+                enabled: true,
+            });
+            rep.expected_mcp_servers
+                .push("dev-memory_devmem".to_owned());
+        }
+    }
+    let magpie_cfg = home.join(r".config\magpie");
+    if magpie_cfg.is_dir() {
+        rep.mcp_registry_dir = Some(r"%USERPROFILE%\.config\magpie".to_owned());
+        rep.expected_mcp_servers.push("magpie".to_owned());
+    }
+    rep.expected_mcp_servers.push("pc-maintenance".to_owned());
+
+    let rtk_roam = roamapp.join("rtk");
+    let rtk_local = localapp.join("rtk");
+    if rtk_roam.join("config.toml").is_file() || rtk_local.join("history.db").is_file() {
+        rep.rtk_detected = true;
+        rep.rtk_config_dir = Some(r"%APPDATA%\rtk".to_owned());
+    }
+
+    for rel in [r"lib\memory_bridge.py", r"lib\devmem_bridge.py"] {
+        if main_dir.join(rel).is_file() {
+            rep.memory_bridge_script = Some(rel.to_owned());
+            break;
+        }
+    }
+    if let Some(drv) = dev_drive_root {
+        let proj = drv.join(r"dev-memory\projects");
+        if proj.is_dir() {
+            rep.dev_memory_projects_dir = Some(proj.display().to_string());
+        }
+        for rel in [
+            r"dev-memory\runtime\inference_cache.db",
+            r"dev-memory\cache.db",
+        ] {
+            let dbp = drv.join(rel);
+            if dbp.is_file() {
+                rep.inference_cache_db = Some(dbp.display().to_string());
+                break;
+            }
+        }
+    }
+    rep.notes.push(format!(
+        "discovered {} agent adapter(s), {} monitored plugin(s), rtk={}, memory_bridge={}",
+        rep.discovered_adapters.len(),
+        rep.discovered_monitored_plugins.len(),
+        rep.rtk_detected,
+        rep.memory_bridge_script.is_some()
+    ));
+    rep
+}
+
+/// Merge newly discovered extensions into `config\policy.local.json` cleanly (idempotent unless `force=true`).
+pub fn apply_discovered_extensions_to_local_overlay(
+    main_dir: &Path,
+    rep: &ExtensionDiscoveryReport,
+    force: bool,
+) -> maint_core::error::Result<bool> {
+    let hp = maint_core::HomePaths::new(main_dir);
+    let local_p = hp.policy_local();
+    let current_pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let mut overlay: Value = if local_p.is_file() {
+        read_json_no_bom(&local_p).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    let Some(root_obj) = overlay.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+
+    if !rep.discovered_adapters.is_empty() && (force || current_pol.agent_adapters.is_empty()) {
+        let mut merged = if force {
+            Vec::new()
+        } else {
+            current_pol.agent_adapters.clone()
+        };
+        let mut seen: BTreeSet<String> = merged.iter().map(|a| a.id.to_ascii_lowercase()).collect();
+        for cand in &rep.discovered_adapters {
+            if seen.insert(cand.id.to_ascii_lowercase()) {
+                merged.push(cand.clone());
+            }
+        }
+        root_obj.insert("agent_adapters".to_owned(), serde_json::to_value(merged)?);
+        changed = true;
+    }
+
+    if !rep.process_families.is_empty() {
+        let mut fams = current_pol.process_families.clone();
+        let before = fams.len();
+        for (k, v) in &rep.process_families {
+            fams.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if force || fams.len() > before {
+            root_obj.insert("process_families".to_owned(), serde_json::to_value(fams)?);
+            changed = true;
+        }
+    }
+
+    if rep.context_config_dir.is_some()
+        || rep.mcp_registry_dir.is_some()
+        || !rep.discovered_monitored_plugins.is_empty()
+        || rep.rtk_detected
+    {
+        let mut cg: ContextGovCfg = root_obj
+            .get("context_governance")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| current_pol.context_governance.clone());
+        let mut cg_changed = false;
+        if cg.enabled.is_none() {
+            cg.enabled = Some(true);
+            cg_changed = true;
+        }
+        if cg.config_dir.trim().is_empty() {
+            if let Some(ref d) = rep.context_config_dir {
+                cg.config_dir = d.clone();
+                cg_changed = true;
+            }
+        }
+        if cg.mcp_registry_dir.trim().is_empty() {
+            if let Some(ref d) = rep.mcp_registry_dir {
+                cg.mcp_registry_dir = d.clone();
+                cg_changed = true;
+            }
+        }
+        if cg.expected_mcp_servers.is_empty() && !rep.expected_mcp_servers.is_empty() {
+            cg.expected_mcp_servers = rep.expected_mcp_servers.clone();
+            cg_changed = true;
+        }
+        if (force || cg.monitored_plugins.is_empty())
+            && !rep.discovered_monitored_plugins.is_empty()
+        {
+            cg.monitored_plugins = rep.discovered_monitored_plugins.clone();
+            cg_changed = true;
+        }
+        if rep.rtk_detected && !cg.rtk_audit_enabled {
+            cg.rtk_audit_enabled = true;
+            if cg.rtk_config_dir.trim().is_empty() {
+                if let Some(ref d) = rep.rtk_config_dir {
+                    cg.rtk_config_dir = d.clone();
+                }
+            }
+            cg_changed = true;
+        }
+        if cg_changed {
+            root_obj.insert("context_governance".to_owned(), serde_json::to_value(cg)?);
+            changed = true;
+        }
+    }
+
+    if let Some(ref script) = rep.memory_bridge_script {
+        let mut mb: MemoryBridgeCfg = root_obj
+            .get("memory_bridge")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| current_pol.memory_bridge.clone());
+        if force || mb.script_path.trim().is_empty() || mb.enabled.is_none() {
+            mb.enabled = Some(true);
+            mb.script_path = script.clone();
+            root_obj.insert("memory_bridge".to_owned(), serde_json::to_value(mb)?);
+            changed = true;
+        }
+    }
+
+    if let Some(ref pdir) = rep.dev_memory_projects_dir {
+        let mut dms = current_pol.dev_memory_sync.clone();
+        if force || dms.projects_dir.trim().is_empty() {
+            dms.projects_dir = pdir.clone();
+            root_obj.insert("dev_memory_sync".to_owned(), serde_json::to_value(dms)?);
+            changed = true;
+        }
+    }
+
+    if let Some(ref cdb) = rep.inference_cache_db {
+        let mut ig: InferenceGovCfg = root_obj
+            .get("inference_governance")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| current_pol.inference_governance.clone());
+        if force || ig.cache_db_path.trim().is_empty() {
+            ig.cache_db_path = cdb.clone();
+            root_obj.insert("inference_governance".to_owned(), serde_json::to_value(ig)?);
+            changed = true;
+        }
+    }
+
+    if changed {
+        write_atomic_utf8(
+            &local_p,
+            &format!("{}\n", serde_json::to_string_pretty(&overlay)?),
+        )?;
+    }
+    Ok(changed)
 }

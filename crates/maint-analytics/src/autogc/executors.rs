@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
@@ -50,7 +50,6 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
         r":\windows\",
         r":\programdata\package cache",
         r":\program files",
-        r"\antigravityproxypair\setup",
         r"\appdata\local\packages\",
         r"\node_modules\",
         r"\.git\",
@@ -59,6 +58,16 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
     ];
     if blocked_sys.iter().any(|b| norm.contains(b)) {
         return true;
+    }
+    if policy.network_profile.enabled {
+        let proxy_setup =
+            maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir())
+                .to_ascii_lowercase();
+        if !proxy_setup.is_empty()
+            && (norm == proxy_setup || norm.starts_with(&format!("{proxy_setup}\\")))
+        {
+            return true;
+        }
     }
     if policy
         .autogc
@@ -78,13 +87,21 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
         return true;
     }
     let in_adapter_store = policy.agent_adapters.iter().any(|ad| {
-        ad.store_paths.iter().any(|raw_sp| {
-            let sp = maint_core::config::normalize_win_path(Path::new(
-                &maint_core::config::expand_env_vars(raw_sp),
-            ))
-            .to_ascii_lowercase();
-            !sp.is_empty() && (norm == sp || norm.starts_with(&format!("{sp}\\")))
-        })
+        ad.store_paths
+            .iter()
+            .chain(ad.archive_dirs.iter())
+            .any(|raw_sp| {
+                let exp = maint_core::config::expand_env_vars(raw_sp.trim());
+                let resolved = if let Some(rest) =
+                    exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\"))
+                {
+                    home.join(rest.replace('/', r"\"))
+                } else {
+                    PathBuf::from(exp)
+                };
+                let sp = maint_core::config::normalize_win_path(&resolved).to_ascii_lowercase();
+                !sp.is_empty() && (norm == sp || norm.starts_with(&format!("{sp}\\")))
+            })
     });
     let in_agent_session_store = in_adapter_store
         || [
@@ -93,9 +110,6 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
             r"\.claude\",
             r"\.cursor\",
             r"\.windsurf\",
-            r"\.opencode\",
-            r"\.workbuddy\",
-            r"\.config\magpie\request-archive",
         ]
         .iter()
         .any(|seg| norm.contains(seg));
@@ -120,17 +134,36 @@ struct LzxCompactStats {
 
 pub(super) fn classify_lzx_source(raw: &str) -> &'static str {
     let low = raw.to_ascii_lowercase();
-    if low.contains(r"\.gemini\antigravity") {
-        "antigravity"
-    } else if low.contains(r"\request-archive") {
-        "magpieRequestArchive"
-    } else if low.contains(r"\.codex") {
+    if low.contains(r"\.codex") {
         "codex"
     } else if low.contains(r"\.claude") {
         "claude"
     } else {
         "otherAgents"
     }
+}
+
+pub(super) fn classify_lzx_source_with_policy(policy: &Policy, home: &Path, raw: &str) -> String {
+    let norm = maint_core::config::normalize_win_path(Path::new(raw)).to_ascii_lowercase();
+    for ad in &policy.agent_adapters {
+        if !ad.enabled {
+            continue;
+        }
+        for sp_raw in ad.archive_dirs.iter().chain(ad.store_paths.iter()) {
+            let exp = maint_core::config::expand_env_vars(sp_raw.trim());
+            let resolved =
+                if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
+                    home.join(rest.replace('/', r"\"))
+                } else {
+                    PathBuf::from(exp)
+                };
+            let sp = maint_core::config::normalize_win_path(&resolved).to_ascii_lowercase();
+            if !sp.is_empty() && (norm == sp || norm.starts_with(&format!("{sp}\\"))) {
+                return ad.id.clone();
+            }
+        }
+    }
+    classify_lzx_source(raw).to_owned()
 }
 
 fn compact_paths_lzx_detailed(
@@ -146,7 +179,7 @@ fn compact_paths_lzx_detailed(
     for raw in paths {
         *stats
             .by_source
-            .entry(classify_lzx_source(raw).to_owned())
+            .entry(classify_lzx_source_with_policy(policy, home, raw))
             .or_insert(0) += 1;
     }
     struct PerPathOut {
@@ -547,7 +580,7 @@ pub(super) fn execute_candidates_and_lzx(
                 for p_raw in &paths {
                     *lzx_stats
                         .by_source
-                        .entry(classify_lzx_source(p_raw).to_owned())
+                        .entry(classify_lzx_source_with_policy(policy, home, p_raw))
                         .or_insert(0) += 1;
                 }
                 if allow_session_exec {
@@ -583,12 +616,10 @@ pub(super) fn execute_candidates_and_lzx(
                         });
                     }
                 }
-                let agy_cnt = lzx_stats.by_source.get("antigravity").copied().unwrap_or(0);
-                let dominant_path = if agy_cnt > paths.len() / 2 {
-                    home.join(r".gemini\antigravity")
-                } else {
-                    home.join(r".config\magpie\request-archive")
-                };
+                let dominant_path = paths
+                    .first()
+                    .and_then(|first| Path::new(first).parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| home.to_path_buf());
                 let show_mb = if ex {
                     round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1).max(saved_mb)
                 } else {

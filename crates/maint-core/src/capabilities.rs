@@ -241,7 +241,7 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
     if !snap.memory_bridge_available {
         skipped.push(SkippedCapability {
             id: "memory_bridge".to_owned(),
-            reason: "no optional devmem_bridge hook configured/present".to_owned(),
+            reason: "no optional memory_bridge hook configured/present".to_owned(),
         });
     }
 
@@ -297,7 +297,7 @@ pub fn init_maint_home_with_network(
     force: bool,
     net_mode: NetworkInitMode,
 ) -> Result<InitReport> {
-    let cfg_dir = main_dir.join("config");
+    let cfg_dir = crate::HomePaths::new(main_dir).config_dir();
     fs::create_dir_all(&cfg_dir)?;
     let home_ref = if registry.maint_home.trim().is_empty() {
         main_dir
@@ -454,7 +454,7 @@ pub fn init_maint_home_with_network(
     if let Some(ref dev_root) = registry.dev_drive_root {
         let trimmed = dev_root.trim();
         if !trimmed.is_empty() {
-            let local_p = cfg_dir.join("policy.local.json");
+            let local_p = crate::HomePaths::new(main_dir).policy_local();
             if !local_p.exists() || force {
                 let local_body = format!(
                     "{}\n",

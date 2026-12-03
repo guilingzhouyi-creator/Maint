@@ -1,20 +1,19 @@
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::{
-    group_sorted_collisions, partition_duplicates_by, sha256_bytes_raw, sha256_file_raw,
+    group_sorted_collisions, partition_duplicates_by, sha256_bytes_raw, sha256_reader_raw,
     GuardedTarget, PathNodeId, PathTrieArena, SymId,
 };
 use maint_win32::filesystem_ntfs::{
-    is_file_locked, is_refs_volume_path, is_rotational_disk, query_file_first_lcn,
-    walk_files_worksteal, WalkFileMeta,
+    is_file_locked, is_refs_volume_path, is_rotational_disk, open_file_sequential_read,
+    query_file_first_lcn, walk_files_worksteal, WalkFileMeta,
 };
 use maint_win32::memory_pdh::round_n;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
-use maint_win32::{enum_ntfs_mft_frn_index, is_current_process_admin, VolumeScanBackend};
+use maint_win32::{enum_ntfs_mft_frn_index_cached, is_current_process_admin, VolumeScanBackend};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -295,12 +294,10 @@ fn hash_slice_with(bytes: &[u8], algo: DedupAlgo) -> [u8; 32] {
 }
 
 fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
+    let mut f = open_file_sequential_read(path)?;
     match algo {
-        DedupAlgo::Sha256 => sha256_file_raw(path)
-            .map(|(d, _)| d)
-            .map_err(|e| std::io::Error::other(e.to_string())),
+        DedupAlgo::Sha256 => sha256_reader_raw(f).map(|(d, _)| d),
         DedupAlgo::Blake3 => {
-            let mut f = File::open(path)?;
             let mut hasher = blake3::Hasher::new();
             let mut buf = maint_core::global_io_buffer_pool().acquire();
             loop {
@@ -316,7 +313,7 @@ fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 3
 }
 
 fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
-    let mut f = File::open(path)?;
+    let mut f = open_file_sequential_read(path)?;
     let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
     buf[..8].copy_from_slice(&len.to_le_bytes());
     let mut pos = 8usize;
@@ -361,7 +358,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         );
     let mut scan_backend_used = "worksteal_dir_walk";
     let walked: Vec<WalkFileMeta> = if try_mft {
-        if let Some(mft_entries) = enum_ntfs_mft_frn_index(&opts.root, 600_000) {
+        if let Some(mft_entries) = enum_ntfs_mft_frn_index_cached(&opts.root, 600_000, 60.0) {
             scan_backend_used = "mft_usn_enum";
             mft_entries
                 .into_par_iter()
@@ -468,24 +465,28 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         to_hash.push((cand.len, pb, mtime_ft, key_low, lcn));
     }
     if is_hdd && to_hash.len() > 1 {
-        to_hash.sort_unstable_by_key(|x| x.4);
+        to_hash.sort_unstable_by(|a, b| a.4.cmp(&b.4).then_with(|| a.3.cmp(&b.3)));
+    } else if to_hash.len() > 1 {
+        // Group SSD I/O by physical volume/prefix order for page-cache locality.
+        to_hash.sort_unstable_by(|a, b| a.3.cmp(&b.3));
     }
 
+    let io_threads = if is_hdd {
+        hw.effective_threads.min(2)
+    } else {
+        hw.effective_threads
+    };
     let algo = opts.algo;
     let fresh_hits: Vec<(u64, [u8; 32], PathBuf, i64, String, u64)> =
-        crate::compute_guard::run_in_bounded_pool(
-            hw.effective_threads,
-            hw.background_io_priority,
-            || {
-                to_hash
-                    .into_par_iter()
-                    .filter_map(|(sz, p, mt, key_low, lcn)| {
-                        let ph = partial_hash_file(&p, sz, algo).ok()?;
-                        Some((sz, ph, p, mt, key_low, lcn))
-                    })
-                    .collect()
-            },
-        );
+        crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
+            to_hash
+                .into_par_iter()
+                .filter_map(|(sz, p, mt, key_low, lcn)| {
+                    let ph = partial_hash_file(&p, sz, algo).ok()?;
+                    Some((sz, ph, p, mt, key_low, lcn))
+                })
+                .collect()
+        });
     let cache_dirty = !fresh_hits.is_empty() && opts.cache_dir.is_some();
     for (sz, ph, p, mt, key_low, lcn) in fresh_hits {
         if opts.cache_dir.is_some() {
@@ -521,13 +522,13 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     }
     if is_hdd && partial_candidates.len() > 1 {
         partial_candidates.sort_unstable_by_key(|x| x.2);
+    } else if partial_candidates.len() > 1 {
+        partial_candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     }
 
     // Stage 3: Parallel full-file verification (`BLAKE3` / `SHA-256`) + flat collision grouping.
-    let full_keyed: Vec<((u64, [u8; 32]), PathBuf)> = crate::compute_guard::run_in_bounded_pool(
-        hw.effective_threads,
-        hw.background_io_priority,
-        || {
+    let full_keyed: Vec<((u64, [u8; 32]), PathBuf)> =
+        crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             partial_candidates
                 .into_par_iter()
                 .filter_map(|(sz, p, _)| {
@@ -535,8 +536,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                     Some(((sz, digest), p))
                 })
                 .collect()
-        },
-    );
+        });
     let full_groups = group_sorted_collisions(full_keyed);
 
     let mut groups: Vec<DedupGroup> = Vec::with_capacity(full_groups.len());

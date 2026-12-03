@@ -388,7 +388,9 @@ fn main() {
     enable_ctrl_c_handler();
     let stop_ev = Arc::new(
         NamedEvent::create_auto_reset(stop_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset("Local\\MaintSysStopFallback") {
+            match NamedEvent::create_auto_reset(
+                maint_core::config::catalog::EVENT_SYS_STOP_FALLBACK,
+            ) {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
@@ -397,7 +399,8 @@ fn main() {
 
     let wake_ev = Arc::new(
         NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset("Local\\MaintSysDohFallback") {
+            match NamedEvent::create_auto_reset(maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK)
+            {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
@@ -406,7 +409,9 @@ fn main() {
     let reload_ev_name = policy.hot_reload.resolved_sys_reload_event().to_owned();
     let reload_ev = Arc::new(
         NamedEvent::create_auto_reset(&reload_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset("Local\\MaintSysReloadFallback") {
+            match NamedEvent::create_auto_reset(
+                maint_core::config::catalog::EVENT_SYS_RELOAD_FALLBACK,
+            ) {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }

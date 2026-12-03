@@ -1,7 +1,10 @@
 //! Read-only system storage auditors for Windows Installer (`%WINDIR%\Installer`)
 //! and Windows DriverStore (`DriverStore\FileRepository` redundant OEM INFs).
 
-use crate::filesystem_ntfs::get_dir_stats_fast;
+use crate::constants::{
+    DEFAULT_SYSTEM_ROOT, REG_PNP_CLASSES_SUBKEY, WIN_REL_INF_DIR, WIN_REL_INSTALLER_DIR,
+};
+use crate::filesystem_ntfs::{get_dir_stats_fast, list_top_level_entries_win32};
 use crate::os_env::{decode_win_cli_bytes, run_command_capture_bounded, to_wide_nul};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -207,7 +210,7 @@ pub fn diff_orphaned_msi_files(
 /// Read-only audit of `%WINDIR%\Installer` orphaned `.msi`/`.msp` files (`PatchCleaner`-aligned).
 #[must_use]
 pub fn scan_orphaned_msi_packages(win_dir: &Path) -> MsiAuditReport {
-    let installer_dir = win_dir.join("Installer");
+    let installer_dir = win_dir.join(WIN_REL_INSTALLER_DIR);
     let mut rep = MsiAuditReport {
         installer_dir: installer_dir.clone(),
         ..Default::default()
@@ -221,16 +224,10 @@ pub fn scan_orphaned_msi_packages(win_dir: &Path) -> MsiAuditReport {
         return rep;
     }
     let mut disk_files = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&installer_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                if meta.is_file() {
-                    let sz = meta.len();
-                    rep.total_installer_bytes = rep.total_installer_bytes.saturating_add(sz);
-                    disk_files.push((p, sz));
-                }
-            }
+    for ent in list_top_level_entries_win32(&installer_dir) {
+        if !ent.is_dir {
+            rep.total_installer_bytes = rep.total_installer_bytes.saturating_add(ent.logical_bytes);
+            disk_files.push((installer_dir.join(ent.name), ent.logical_bytes));
         }
     }
     rep.orphans = diff_orphaned_msi_files(&disk_files, &registered);
@@ -243,7 +240,7 @@ pub fn scan_orphaned_msi_packages(win_dir: &Path) -> MsiAuditReport {
 pub fn collect_active_class_inf_names() -> HashSet<String> {
     let mut active = HashSet::with_capacity(128);
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(classes) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Control\Class") else {
+    let Ok(classes) = hklm.open_subkey(REG_PNP_CLASSES_SUBKEY) else {
         return active;
     };
     for cls_name in classes.enum_keys().flatten() {
@@ -359,6 +356,13 @@ pub fn parse_pnputil_enum_drivers_and_find_stale(
     flush_cur(&mut cur, &mut all);
 
     let total = all.len();
+    (total, find_stale_from_parsed_drivers(all, active_infs_low))
+}
+
+fn find_stale_from_parsed_drivers(
+    all: Vec<ParsedPnpDriver>,
+    active_infs_low: &HashSet<String>,
+) -> Vec<StaleDriverPkg> {
     let mut groups: BTreeMap<(String, String), Vec<ParsedPnpDriver>> = BTreeMap::new();
     for drv in all {
         groups
@@ -401,15 +405,76 @@ pub fn parse_pnputil_enum_drivers_and_find_stale(
             });
         }
     }
-    (total, stale)
+    stale
 }
 
-/// Resolve `%WINDIR%\System32\DriverStore\FileRepository\<pkg>` folder via `SetupGetInfDriverStoreLocationW` and measure bytes.
-#[must_use]
-pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBuf, u64)> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let inf_path = Path::new(&sys_root).join("INF").join(published_inf_name);
-    let wide_inf = to_wide_nul(&inf_path);
+fn decode_inf_bytes(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        decode_win_cli_bytes(raw)
+    }
+}
+
+fn parse_oem_inf_metadata(text: &str) -> (String, String) {
+    let mut section = String::new();
+    let mut provider_raw = String::new();
+    let mut driver_ver = String::new();
+    let mut strings: BTreeMap<String, String> = BTreeMap::new();
+
+    for raw_line in text.lines() {
+        let no_comment = raw_line.split(';').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        if no_comment.starts_with('[') && no_comment.ends_with(']') {
+            section = no_comment[1..no_comment.len() - 1]
+                .trim()
+                .to_ascii_lowercase();
+            continue;
+        }
+        let Some((lhs, rhs)) = no_comment.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().to_ascii_lowercase();
+        let val = rhs.trim().trim_matches('"').trim().to_owned();
+        if section == "version" {
+            if key == "provider" && provider_raw.is_empty() {
+                provider_raw = val;
+            } else if key == "driverver" && driver_ver.is_empty() {
+                driver_ver = val.replace(',', " ");
+            }
+        } else if section == "strings" || section.starts_with("strings.") {
+            strings.entry(key).or_insert(val);
+        }
+    }
+
+    let provider =
+        if provider_raw.starts_with('%') && provider_raw.ends_with('%') && provider_raw.len() > 2 {
+            let token = provider_raw[1..provider_raw.len() - 1].to_ascii_lowercase();
+            strings.get(&token).cloned().unwrap_or(provider_raw)
+        } else {
+            provider_raw
+        };
+    (provider, driver_ver)
+}
+
+fn query_inf_store_location_only(inf_path: &Path) -> Option<PathBuf> {
+    let wide_inf = to_wide_nul(inf_path);
     let mut buf = [0u16; 520];
     let mut req = 0u32;
     // SAFETY: NUL-terminated INF path, initialized mutable UTF-16 output buffer.
@@ -427,7 +492,82 @@ pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBu
         return None;
     }
     let inf_store = wide_z_to_string(&buf);
-    let pkg_dir = Path::new(&inf_store).parent()?.to_path_buf();
+    (!inf_store.is_empty()).then(|| PathBuf::from(inf_store))
+}
+
+fn scan_oem_infs_native(sys_root: &Path) -> Vec<(ParsedPnpDriver, Option<PathBuf>)> {
+    let inf_dir = sys_root.join("INF");
+    let Ok(rd) = std::fs::read_dir(&inf_dir) else {
+        return Vec::new();
+    };
+    let mut oem_files: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if parse_oem_num(&name) > 0 {
+                let p = ent.path();
+                if p.is_file() {
+                    return Some((name, p));
+                }
+            }
+            None
+        })
+        .collect();
+    if oem_files.is_empty() {
+        return Vec::new();
+    }
+    let worker_n = 4usize.min(oem_files.len()).max(1);
+    let chunk_sz = oem_files.len().div_ceil(worker_n);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_n);
+        for chunk in oem_files.chunks_mut(chunk_sz) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (pub_name, inf_path) in chunk.iter() {
+                    let Some(store_inf) = query_inf_store_location_only(inf_path) else {
+                        continue;
+                    };
+                    let orig = store_inf
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    if orig.is_empty() {
+                        continue;
+                    }
+                    let (provider, version_str) = std::fs::read(inf_path)
+                        .map(|raw| parse_oem_inf_metadata(&decode_inf_bytes(&raw)))
+                        .unwrap_or_default();
+                    let pkg_dir = store_inf.parent().map(Path::to_path_buf);
+                    local.push((
+                        ParsedPnpDriver {
+                            published_name: pub_name.clone(),
+                            original_name: orig,
+                            provider,
+                            version_str,
+                        },
+                        pkg_dir,
+                    ));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+/// Resolve `%WINDIR%\System32\DriverStore\FileRepository\<pkg>` folder via `SetupGetInfDriverStoreLocationW` and measure bytes.
+#[must_use]
+pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBuf, u64)> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| DEFAULT_SYSTEM_ROOT.to_owned());
+    let inf_path = Path::new(&sys_root)
+        .join(WIN_REL_INF_DIR)
+        .join(published_inf_name);
+    let inf_store = query_inf_store_location_only(&inf_path)?;
+    let pkg_dir = inf_store.parent()?.to_path_buf();
     if !pkg_dir.is_dir() {
         return None;
     }
@@ -435,7 +575,8 @@ pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBu
     Some((pkg_dir, sz))
 }
 
-/// Read-only audit of redundant old third-party DriverStore packages (`oem*.inf`).
+/// Read-only audit of redundant old third-party DriverStore packages (`oem*.inf`),
+/// using native SetupAPI + INF parsing directly (no `pnputil.exe` subprocess overhead on modern Windows).
 #[must_use]
 pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
     let active = collect_active_class_inf_names();
@@ -443,6 +584,44 @@ pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
         active_inf_count: active.len(),
         ..Default::default()
     };
+    let sys_root = PathBuf::from(
+        std::env::var("SystemRoot").unwrap_or_else(|_| DEFAULT_SYSTEM_ROOT.to_owned()),
+    );
+    let native_rows = scan_oem_infs_native(&sys_root);
+    if !native_rows.is_empty() {
+        rep.enumerated_drivers = native_rows.len();
+        let mut dir_by_pub: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut parsed = Vec::with_capacity(native_rows.len());
+        for (drv, dir_opt) in native_rows {
+            if let Some(d) = dir_opt {
+                dir_by_pub.insert(drv.published_name.to_ascii_lowercase(), d);
+            }
+            parsed.push(drv);
+        }
+        let mut stale = find_stale_from_parsed_drivers(parsed, &active);
+        let worker_n = 4usize.min(stale.len().max(1));
+        let chunk_sz = stale.len().div_ceil(worker_n).max(1);
+        std::thread::scope(|scope| {
+            for chunk in stale.chunks_mut(chunk_sz) {
+                let dir_ref = &dir_by_pub;
+                scope.spawn(move || {
+                    for item in chunk {
+                        if let Some(dir) = dir_ref.get(&item.published_name.to_ascii_lowercase()) {
+                            if dir.is_dir() {
+                                item.estimated_bytes = get_dir_stats_fast(dir, false).logical_bytes;
+                                item.driver_store_dir = Some(dir.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        rep.total_stale_bytes = stale.iter().map(|s| s.estimated_bytes).sum();
+        stale.sort_by_key(|s| std::cmp::Reverse(s.estimated_bytes));
+        rep.stale_packages = stale;
+        return rep;
+    }
+
     let Some((ok, raw)) = run_command_capture_bounded(
         "pnputil.exe",
         &["/enum-drivers"],

@@ -315,29 +315,38 @@ mod tests {
     fn lzx_lossless_allows_cold_agent_sessions_and_blocks_system_paths() {
         let pol = maint_core::config::Policy {
             protected_prefixes: vec![
-                r"%USERPROFILE%\.gemini\antigravity\brain".to_owned(),
+                r"%USERPROFILE%\.my-agent\sessions".to_owned(),
                 r"C:\ProgramData\Package Cache".to_owned(),
             ],
+            agent_adapters: vec![maint_core::config::AgentAdapterSpec {
+                id: "my-agent".to_owned(),
+                kind: "light".to_owned(),
+                store_paths: vec!["~/.my-agent".to_owned()],
+                archive_dirs: vec!["~/.my-agent/archive".to_owned()],
+                lzx_compress_enabled: true,
+                enabled: true,
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let home = std::path::Path::new(r"C:\Users\tester");
-        let agy_brain = home.join(r".gemini\antigravity\brain\abc\session.pb");
-        let magpie_ra = home.join(r".config\magpie\request-archive\2026-11.json");
+        let agent_sess = home.join(r".my-agent\sessions\abc\session.pb");
+        let agent_arch = home.join(r".my-agent\archive\2026-11.json");
         let sys_win = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
         assert!(!executors::is_system_blocked_for_lzx(
-            &pol, home, &agy_brain
+            &pol,
+            home,
+            &agent_sess
         ));
         assert!(!executors::is_system_blocked_for_lzx(
-            &pol, home, &magpie_ra
+            &pol,
+            home,
+            &agent_arch
         ));
         assert!(executors::is_system_blocked_for_lzx(&pol, home, sys_win));
         assert_eq!(
-            executors::classify_lzx_source(&agy_brain.to_string_lossy()),
-            "antigravity"
-        );
-        assert_eq!(
-            executors::classify_lzx_source(&magpie_ra.to_string_lossy()),
-            "magpieRequestArchive"
+            executors::classify_lzx_source_with_policy(&pol, home, &agent_sess.to_string_lossy()),
+            "my-agent"
         );
     }
 

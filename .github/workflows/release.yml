@@ -63,9 +63,9 @@ jobs:
       - name: Run quality gates and package release bundle
         shell: pwsh
         run: |
-          cargo build --release --locked -p maint-cli --bin maint
-          $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-releaser.exe'
-          Copy-Item -LiteralPath '.\target\release\maint.exe' -Destination $runnerExe -Force
+          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+          $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
+          Copy-Item -LiteralPath '.\target\release\maint-dev.exe' -Destination $runnerExe -Force
           $bumpArgs = @()
           if ('${{ github.event_name }}' -eq 'push') {
             $bumpArgs += '--keep-version'

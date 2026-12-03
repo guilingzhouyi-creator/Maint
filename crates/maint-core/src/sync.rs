@@ -34,20 +34,13 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(sha256_bytes_raw(bytes))
 }
 
-/// Stream-hash a file directly into the pooled I/O buffer (avoiding extra `BufReader` copy), returning `(raw_32B_sha256, byte_len)`.
-pub fn sha256_file_raw(path: &Path) -> Result<([u8; 32], u64)> {
-    let mut f = File::open(path).map_err(|source| MaintError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
+/// Stream-hash an arbitrary reader directly into the pooled I/O buffer, returning `(raw_32B_sha256, byte_len)`.
+pub fn sha256_reader_raw<R: Read>(mut reader: R) -> std::io::Result<([u8; 32], u64)> {
     let mut hasher = Sha256::new();
     let mut buf = crate::pool::global_io_buffer_pool().acquire();
     let mut total = 0u64;
     loop {
-        let n = f.read(&mut buf).map_err(|source| MaintError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -55,6 +48,18 @@ pub fn sha256_file_raw(path: &Path) -> Result<([u8; 32], u64)> {
         total = total.saturating_add(n as u64);
     }
     Ok((hasher.finalize().into(), total))
+}
+
+/// Stream-hash a file directly into the pooled I/O buffer (avoiding extra `BufReader` copy), returning `(raw_32B_sha256, byte_len)`.
+pub fn sha256_file_raw(path: &Path) -> Result<([u8; 32], u64)> {
+    let f = File::open(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    sha256_reader_raw(f).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Stream-hash a file using the shared `ByteBufferPool`, returning `(lowercase_hex_sha256, byte_len)`.
@@ -116,14 +121,18 @@ pub fn path_mutex_name(key: &str) -> String {
     hasher.update(key.to_ascii_lowercase().as_bytes());
     let digest = hasher.finalize();
     let hex_full = hex::encode_upper(digest);
-    format!("Local\\PCMaint_{}", &hex_full[..16])
+    format!(
+        "{}{}",
+        crate::config::catalog::IPC_MUTEX_PREFIX,
+        &hex_full[..16]
+    )
 }
 
 /// Derive PowerShell-compatible `Local\PCMaint_<safeKey>` mutex name (`Invoke-MaintMutex`).
 #[must_use]
 pub fn named_mutex_key(key: &str) -> String {
-    let mut out = String::with_capacity(10 + key.len());
-    out.push_str("Local\\PCMaint_");
+    let mut out = String::with_capacity(crate::config::catalog::IPC_MUTEX_PREFIX.len() + key.len());
+    out.push_str(crate::config::catalog::IPC_MUTEX_PREFIX);
     for ch in key.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
             out.push(ch);

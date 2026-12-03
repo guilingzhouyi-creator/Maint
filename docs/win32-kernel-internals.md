@@ -1,0 +1,94 @@
+# Win32 / NT Kernel Internals & High-Performance Systems Design
+
+[English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
+
+> Last Verified: 2026-12-03 (`v0.13.0+`)
+>
+> All OS-specific Windows code lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, and x86_64 SIMD intrinsics.
+
+---
+
+## 1. Dual-IL Trust & Windowless Execution Architecture
+
+| Component | Integrity Level | Entry / Subsystem | Responsibility & Boundary |
+| :--- | :--- | :--- | :--- |
+| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | Always-on user guardian (`3s/9s` backoff, `RuntimeGovernor`, boot spike envelope, `--bg-exec` Scheduled Task host) |
+| `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | Opt-in network supervisor, event-driven DoH guard (`NotifyIpInterfaceChange`), `LockFreeRing` drainer, `--bg-doh-nudge` |
+| `maint.exe uac-batch` | **High IL** (single UAC) | Console invoked elevated | Allowlisted `UacPlan` executor (`sys_ops.rs`, `fs_ops.rs`) writing into shadow staging with backup |
+
+- **Zero Console Flashes**: Every background child process runs via `maint_win32::os_env::hidden_command()` (`CREATE_NO_WINDOW = 0x0800_0000`) and COM Scheduled Task XML specifies `<Hidden>true</Hidden>`.
+- **Power & Session Lifecycle**: `maintd-user` & `maintd-sys` run a hidden message-only Win32 window loop intercepting `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `PBT_APMSUSPEND`/`PBT_APMRESUMEAUTOMATIC` alongside `NamedEvent::wait_any` so sleep/reboot persists clean shutdown markers (`daemon-{user,sys}-state.json`) and clears orphaned locks.
+
+---
+
+## 2. NT Memory, Process SoA & Hardware Telemetry (`memory_pdh`, `nvml`, `wmi_storage`)
+
+- **Zero-Allocation Single-Pass Process Snapshot (`ProcessTableSoA`)**:
+  - `snapshot_processes_soa` / `snapshot_processes` queries `NtQuerySystemInformation(SystemProcessInformation)` reusing shared 8-byte aligned buffers from `global_aligned_u64_pool()`.
+  - Optional `GetGuiResources` (`GR_GDIOBJECTS` / `GR_USEROBJECTS`) + PEB command-line reading use lazy handles (`snapshot_processes(false)` in narrow scopes skips heavy handle probing), cutting `snapshot_processes_nt` from `14.20 ms` to **`~4.7–5.6 ms`**.
+- **Medium-IL Kernel Counters (`PdhAddEnglishCounterW` & `query_os_memory_quick`)**:
+  - Reads `\Memory\Available Bytes`, `\Memory\Committed Bytes`, `\Memory\Standby Cache *`, `Write Copies/sec`, `\Processor(_Total)\% Interrupt Time`, `% DPC Time`, `\PhysicalDisk(*)\Current Disk Queue Length` & `Avg. Disk sec/Transfer`.
+  - Localized reads tolerate missing counters without failing the run.
+- **0..15m Boot Peak Envelope**:
+  - Captures multi-frame peak RSS/commit snapshots (`boot-snapshots.jsonl`) synchronized across wakes/boots (`±60s` `bootTimeUtc` deduplication) so transient boot memory spikes remain visible even after services settle.
+- **NVML, DXGI & WMI Overlap (`dxgi_gpu.rs`, `audit/hw_probe.rs`, `governor/runner.rs`, `audit/net_sec.rs`)**:
+  - `query_video_adapters_fast()` enumerates DXGI 1.1 hardware adapters paired with display-class Registry driver versions (`< 2 ms` with accurate 64-bit VRAM), falling back to WMI `Win32_VideoController` only when DXGI returns zero adapters.
+  - `query_nvidia_nvml()` binds dynamically via `libloading` to `nvml.dll` for dedicated/shared VRAM & GPU utilization (skipping cleanly on non-NVIDIA hosts).
+  - Independent `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty = 49` NVMe thermals with WMI fallback), `MSFT_PhysicalDisk` / `MSFT_Volume`, Task Scheduler COM, EventLog, and Defender queries run inside `std::thread::scope` concurrently with the `500 ms` PDH delta sleep window.
+
+---
+
+## 3. High-Throughput NTFS & ReFS Storage Primitives (`filesystem_ntfs`, `usn_journal`, `wof`, `refs_clone`, `vhd_compact`)
+
+### Directory Scanning & Deduplication
+- **Top-Level Fast Enumeration (`list_top_level_entries_win32`)**: `FindFirstFileExW(LARGE_FETCH)` collects names, dirs, sizes, and `FILETIME` in one pass (**18.9x** faster on `%TEMP%`: `2005 ms -> 106 ms`).
+- **Kernel `FileIdBothDirectoryInfo` Traversal (`get_dir_stats_kernel`)**: `GetFileInformationByHandleEx` reads into pooled 64 KiB `[u64; 8192]` slabs with zero-alloc UTF-16 `\\?\` WOF checks and bounded `FileId` dedup.
+- **Lock-Free Work-Stealing (`walk_kernel_worksteal_inner`)**: `crossbeam_deque` LIFO queues with adaptive backoff across `2–8` workers for deep trees (`--scan-backend worksteal`).
+
+### Zero-Read USN Journal & MFT FRN Whole-Volume Index
+- **`< 0.1 ms` Dirty Zone Mask (`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`)**: Checks `(volume_serial, journal_id, next_usn)` per drive and tracks `cUsnDirtyPrefixes` so unmutated audit/AutoGC zones skip disk I/O completely.
+- **Single-Pass MFT FRN Volume Index & Shared Cache (`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`)**: Enumerates `MFT_ENUM_DATA_V0` records directly on elevated NTFS volumes, caching drive-level snapshots across `audit` / `dedup` while transparently degrading to `walk_files_worksteal` on ReFS or unprivileged Medium-IL handles.
+- **Sequential Read-Ahead & Cluster Sizing (`open_file_sequential_read`, `query_volume_cluster_bytes`)**: `maint dedup` opens partial/full hash streams with `FILE_FLAG_SEQUENTIAL_SCAN`, caps rotational HDD hashing concurrency with LCN sorting, and exposes `GetDiskFreeSpaceW` cluster alignment (`align_up_cluster`).
+
+### Compression, Sparse Hole Punching, Dedup & VHDX
+- **Generalized WOF (`wof.rs`)**: Invokes `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` supporting `WofAlgorithm::{Xpress4k, Xpress8k, Xpress16k, Lzx}` + read-only `query_compact_os_status`. Before writing, `should_skip_wof_file_with_entropy` computes zero-heap 4 KiB Shannon entropy ($H = -\sum p_i \log_2 p_i$); files exceeding `wof_entropy_skip_threshold` (default `7.6 bits/byte`, e.g., `.zip`, `.zst`, `.pack`, media) are skipped immediately.
+- **Sparse Zero-Range Punching (`punch_zero_ranges_sparse`)**: Uses `FSCTL_SET_SPARSE`, `FSCTL_QUERY_ALLOCATED_RANGES`, and `FSCTL_SET_ZERO_DATA` to reclaim trailing/interior 64 KiB zero runs cleanly.
+- **ReFS Block-Level CoW Deduplication (`refs_clone.rs`)**: `maint dedup` stages candidates (`exact size -> 4 KiB head+tail edge -> full blake3|sha256`, skipping `.git/`, protected prefixes, reparse points, and hardlinked `FileId`s). With `--refs-clone --approve` on ReFS volumes, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` shares physical extents without duplicating data on disk.
+- **Native VHDX Compaction (`vhd_compact.rs`)**: Binds directly to `virtdisk.dll` (`OpenVirtualDisk` + `CompactVirtualDisk(COMPACT_VIRTUAL_DISK_FLAG_NONE)`), freeing trailing WSL2 / Docker virtual disk slack without invoking brittle `diskpart.exe` scripts.
+
+---
+
+## 4. Safe Lock Attribution, Service Coordination & System Store Audits
+
+- **Restart Manager Lock Attribution (`lock_probe.rs`)**: `rstrtmgr.dll` (`RmStartSession`, `RmRegisterResources`, `RmGetList`, `RmEndSession`) resolves exact locking PIDs, application names, and `RM_APP_TYPE` instead of blind delete retries (`clean.rs` logs exact blockers when `query_lock_owners = true`).
+- **RAII Service Pause Guard (`ScopedServicePauseGuard`)**: Temporarily pauses allowlisted Windows update/delivery services (`wuauserv`, `DoSvc`, `bits`) during T3 elevated cleanup and guarantees restoration on `Drop`.
+- **EcoQoS & Standby Rescue (`hw_guard.rs`, `os_cpu.rs`)**: `ProcessEcoQosGuard` applies `SetProcessInformation(ProcessPowerThrottling)` to keep background daemon ticks energy-efficient; emergency commit thresholds (`>= standby_rescue_commit_pct`, default `90%`) can trigger `NtSetSystemInformation(SystemMemoryListInformation)` low-priority standby purge when explicitly enabled.
+- **DriverStore & MSI Orphan Audits (`sys_store_audit.rs`)**: Compares `msi.dll` (`MsiEnumProductsExW` / `MsiEnumPatchesExW`) against `%WINDIR%\Installer\*.{msi,msp}` and parses `%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` against active registry `InfPath` bindings without spawning `pnputil.exe` (falling back to `pnputil` only if INF enumeration yields empty), feeding read-only `A16`/`A17` findings and allowlisted reversible T3 actions (`quarantine_orphan_msi`, verified unused `oem*.inf`, `DISM /StartComponentCleanup`).
+- **Multi-Source Orphan App & Dangling Reparse Probes (`reg_helpers.rs`, `filesystem_ntfs.rs`)**: Correlates `Uninstall` (`DisplayName`/`Publisher`/`InstallLocation`), `App Paths`, and `Services` registry footprints before flagging dormant AppData caches (`is_orphan_app_candidate`), and detects broken NTFS symlinks/junctions (`find_dangling_reparse_points`) during T0 full audits.
+
+---
+
+## 5. SIMD Dispatch, `LockFreeRing` & `ComputeGuard`
+
+- **Portable Capped SIMD (`simd_utf16.rs`)**: Runtime CPU feature checks select `AVX2` (256-bit `ymm` lanes, deliberately avoiding `AVX-512` to prevent all-core turbo throttling) or `SSE2` (`xmm`) for fast ASCII detection and Win32 UTF-16 case-folding (`SimdDispatchMode::{Auto, Sse2, Scalar}`).
+- **Bounded SPSC/MPSC Telemetry (`event_ring.rs`)**: `LockFreeRing` captures high-frequency lifecycle/USN telemetry events with QPC timestamps (`query_qpc_ticks`) cleanly drained by `maintd-sys`.
+- **Hardware-Aware Concurrency (`compute_guard.rs`)**: `ComputeGuard` reads AC/battery power, foreground fullscreen state, and TTL-cached NVMe SMART temperatures (`query_max_nvme_temp_c_cached`) before sizing Rayon pools (`HardwareGuardMode::ReadOnlyFast` vs `HeavyMutation`).
+
+---
+
+## 6. Kernel Primitives & IOCTL Reference Matrix
+
+| Module | Primary Win32 / NT / IOCTL APIs | Purpose | Safety / Performance Guarantee |
+| :--- | :--- | :--- | :--- |
+| `memory_pdh.rs` | `NtQuerySystemInformation`, `PdhAddEnglishCounterW` | Process SoA & kernel memory telemetry | Single-pass aligned buffer (`~4.7–5.9 ms`) |
+| `dxgi_gpu.rs` | `CreateDXGIFactory1`, `EnumAdapters1`, Registry `DriverVersion` | Fast GPU enumeration without WMI | `< 2 ms`, accurate 64-bit dedicated VRAM |
+| `hw_guard.rs` | `IOCTL_STORAGE_QUERY_PROPERTY` (`id = 49`), `ProcessPowerThrottling` | NVMe thermal read & EcoQoS | Sub-ms SMART read before WMI fallback |
+| `filesystem_ntfs.rs` | `FindFirstFileExW`, `FileIdBothDirectoryInfo`, `FSCTL_GET_REPARSE_POINT` | Zero-alloc scan, cluster size, dangling reparse | `FILE_FLAG_SEQUENTIAL_SCAN` + hardlink dedup |
+| `usn_journal.rs` | `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_ENUM_USN_DATA` | `< 0.1 ms` dirty mask & cached `$MFT` index | TTL-shared per-volume FRN snapshot |
+| `wof.rs` | `FSCTL_SET_EXTERNAL_BACKING`, `WofIsExternalFile` | Lossless NTFS compression (`Xpress`/`Lzx`) | 4 KiB Shannon entropy skip (`> 7.6`) |
+| `refs_clone.rs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | Zero-copy ReFS block CoW deduplication | Size + edge + full hash + `PathPrefixTrie` guard |
+| `vhd_compact.rs` | `OpenVirtualDisk`, `CompactVirtualDisk` (`virtdisk.dll`) | Offline VHDX slack compaction | Zero `diskpart.exe` child scripts |
+| `lock_probe.rs` | `RmStartSession`, `RmRegisterResources`, `RmGetList` | File-lock process attribution | Actionable PID blocker telemetry |
+| `sys_store_audit.rs` | `MsiEnumProductsExW`, `SetupGetInfDriverStoreLocationW` | T3 MSI & `oem*.inf` DriverStore orphan audit | Zero `pnputil.exe` subprocesses on primary path |
+| `reg_helpers.rs` | `RegOpenKeyExW` (`Uninstall`, `App Paths`, `Services`) | Multi-source installed app footprinting | Prevents false-positive AppData orphan flags |
+| `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) intrinsics | Fast ASCII check & UTF-16 case-fold | Capped at `AVX2` (avoids AVX-512 throttling) |

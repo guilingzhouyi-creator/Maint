@@ -47,8 +47,10 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --features maint-core/testing
 
-      - name: Build zero-test release binaries
-        run: cargo build --workspace --release --bins
+      - name: Build zero-test release binaries and dev-ops CLI
+        run: |
+          cargo build --workspace --release --bins --locked
+          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
       - name: Compile benchmark targets
         run: cargo bench --workspace --no-run
@@ -59,7 +61,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $rel = Join-Path $PWD 'target\release'
           $maint = Join-Path $rel 'maint.exe'
-          & $maint changelog lint --strict-version --format json
+          $maintDev = Join-Path $rel 'maint-dev.exe'
+          & $maintDev changelog lint --strict-version --format json
           if ($LASTEXITCODE -ne 0) { throw "Changelog contract lint failed (exit=$LASTEXITCODE)" }
           $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
           $sbx = Join-Path $env:TEMP ('ci_maint_' + $id)

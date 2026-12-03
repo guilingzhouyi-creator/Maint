@@ -1,14 +1,21 @@
 //! Hardware-safety OS primitives: background I/O thread throttling and TTL-cached NVMe temperature probe.
 
+use crate::os_env::to_wide_nul;
 use crate::wmi_storage::query_physical_disks_health;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
     SetThreadPriority, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 /// Scoped RAII guard shifting the current worker thread into Windows background I/O & CPU scheduling mode.
 pub struct BackgroundThreadPriorityGuard {
@@ -93,7 +100,81 @@ impl Drop for ProcessEcoQosGuard {
 type NvmeTempCache = RwLock<Option<(Instant, Option<i64>)>>;
 static NVME_TEMP_CACHE: OnceLock<NvmeTempCache> = OnceLock::new();
 
-/// Query maximum physical disk temperature (Celsius) with a bounded TTL cache to avoid WMI polling overhead in loops.
+/// Primary sub-millisecond NVMe/disk thermal probe using `IOCTL_STORAGE_QUERY_PROPERTY`
+/// (`StorageDeviceTemperatureProperty = 49`) over `\\.\PhysicalDrive0..7` (no WMI overhead).
+#[must_use]
+pub fn probe_nvme_temp_ioctl() -> Option<i64> {
+    #[repr(C)]
+    struct StoragePropertyQueryTempRaw {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+
+    let query = StoragePropertyQueryTempRaw {
+        property_id: 49, // StorageDeviceTemperatureProperty
+        query_type: 0,   // PropertyStandardQuery
+        additional: [0; 4],
+    };
+    let mut max_temp: Option<i64> = None;
+
+    for idx in 0..8u32 {
+        let dev = format!(r"\\.\PhysicalDrive{idx}");
+        let w = to_wide_nul(std::path::Path::new(&dev));
+        // SAFETY: NUL-terminated physical drive path opened metadata-only (`dwDesiredAccess = 0`) for read-only storage property query.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        let mut ret = 0u32;
+        // SAFETY: valid query & output byte buffer matching `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&raw const query).cast(),
+                std::mem::size_of::<StoragePropertyQueryTempRaw>() as u32,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: closes valid handle opened above.
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if ok == 0 || (ret as usize) < 40 {
+            continue;
+        }
+        let info_count = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+        let max_slots = ((ret as usize).saturating_sub(24) / 16).min(info_count);
+        for slot in 0..max_slots {
+            let off = 24 + slot * 16;
+            if off + 4 <= buf.len() {
+                let t = i64::from(i16::from_le_bytes([buf[off + 2], buf[off + 3]]));
+                if (-20..=125).contains(&t) && t != 0 {
+                    max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+                }
+            }
+        }
+    }
+    max_temp
+}
+
+/// Query maximum physical disk temperature (Celsius) with a bounded TTL cache:
+/// tries native `IOCTL_STORAGE_QUERY_PROPERTY` first (<1 ms) and falls back to WMI only when IOCTL yields `None`.
 #[must_use]
 pub fn query_max_nvme_temp_c_cached(ttl_sec: f64) -> Option<i64> {
     let cache = NVME_TEMP_CACHE.get_or_init(|| RwLock::new(None));
@@ -107,8 +188,10 @@ pub fn query_max_nvme_temp_c_cached(ttl_sec: f64) -> Option<i64> {
             }
         }
     }
-    let disks = query_physical_disks_health();
-    let max_t = disks.iter().filter_map(|d| d.temperature_c).max();
+    let max_t = probe_nvme_temp_ioctl().or_else(|| {
+        let disks = query_physical_disks_health();
+        disks.iter().filter_map(|d| d.temperature_c).max()
+    });
     if let Ok(mut guard) = cache.write() {
         *guard = Some((Instant::now(), max_t));
     }

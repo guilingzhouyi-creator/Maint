@@ -6,7 +6,7 @@ use super::net_sec::{
 };
 use super::probe_helpers::{
     build_triage_value, compute_drive_space, extract_drive_prefix, load_or_refresh_sessions,
-    measure_inference_cache_mb, measure_opencode_db_mb, record_audit_history,
+    measure_agent_sqlite_db_mb, measure_inference_cache_mb, record_audit_history,
     resolve_findings_summary, AuditHistoryInput, ResolveFindingsInput,
 };
 use crate::charts::val_f64;
@@ -189,7 +189,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let m4_dev = wsl_snap.as_ref().map(|w| w.dev_gb);
     let m5_wsl_mb = wsl_snap.as_ref().and_then(|w| w.oc_mb);
     let m5_wsl_events = wsl_snap.as_ref().and_then(|w| w.oc_events);
-    let oc_mb = measure_opencode_db_mb(&home, is_focused_domain);
+    let oc_mb = measure_agent_sqlite_db_mb(&policy, &home, is_focused_domain);
 
     let findings_sum = resolve_findings_summary(&ResolveFindingsInput {
         opts,

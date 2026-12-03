@@ -21,7 +21,8 @@ fn docs_regexes() -> &'static DocsRegexes {
     static CACHE: OnceLock<DocsRegexes> = OnceLock::new();
     #[allow(clippy::expect_used)]
     CACHE.get_or_init(|| DocsRegexes {
-        date: Regex::new(r"最后验证[^\n\r]*20\d{2}-\d{2}-\d{2}").expect("static regex"),
+        date: Regex::new(r"(?:最后验证|Last [Vv]erified)[^\n\r]*20\d{2}-\d{2}-\d{2}")
+            .expect("static regex"),
         placeholder: Regex::new(r"\b(?:TODO|TBD|FIXME|XXX)\b|待补|占位").expect("static regex"),
         md_link: Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").expect("static regex"),
         hist_ref: Regex::new(r"§(H\d+)\b").expect("static regex"),
@@ -109,7 +110,7 @@ fn check_prose_density(text: &str) -> (f64, f64, usize) {
 
 /// Complete doc checker matching `setup\tools\verify-docs.ps1` across encoding, budgets, dates, density, placeholders, links, and history anchors.
 pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result<DocsVerifyReport> {
-    let ports_path = setup_dir.join("ports.json");
+    let ports_path = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
     let retired_ports: Vec<u16> = if ports_path.is_file() {
         cached_ports_config(&ports_path)
             .map(|p| p.retired.iter().map(|r| r.port).collect())
@@ -126,7 +127,7 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         .as_ref()
         .map(|c| c.history_file.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("docs/08-history.md");
+        .unwrap_or(maint_core::config::catalog::DEFAULT_HISTORY_DOC_REL);
     let mut hist_defined: HashSet<String> = HashSet::new();
     let hist_path = setup_dir.join(hist_rel);
     if let Ok(hraw) = fs::read_to_string(&hist_path) {
@@ -143,13 +144,16 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
     for (idx, root) in [Some(setup_dir), main_dir].into_iter().enumerate() {
         let Some(root_dir) = root else { continue };
         let is_setup = idx == 0;
-        for name in ["AGENTS.md", "README.md"] {
+        for name in [
+            maint_core::config::catalog::FILE_AGENTS_MD,
+            maint_core::config::catalog::FILE_README_MD,
+        ] {
             let p = root_dir.join(name);
             if p.is_file() {
                 targets.push((is_setup, root_dir.to_path_buf(), p, name.to_owned()));
             }
         }
-        let docs_dir = root_dir.join("docs");
+        let docs_dir = root_dir.join(maint_core::config::catalog::DIR_DOCS);
         if docs_dir.is_dir() {
             for ent in WalkDir::new(&docs_dir).max_depth(2).into_iter().flatten() {
                 let p = ent.path();
@@ -326,23 +330,25 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                     });
                 }
             }
+            let is_release_archive =
+                rel_unix.starts_with(maint_core::config::catalog::DIR_RELEASES_DOCS_UNIX);
             let check_date = contract
                 .as_ref()
                 .is_none_or(|c| c.require_verification_dates);
-            if check_date {
+            if check_date && !is_release_archive {
                 let has_date = rxs.date.is_match(&text);
                 checks.push(DocCheckItem {
                     file: rel.clone(),
                     check: "last_verified_date".to_owned(),
                     ok: has_date,
                     detail: if has_date {
-                        "has 最后验证 YYYY-MM-DD".to_owned()
+                        "has 最后验证/Last Verified YYYY-MM-DD".to_owned()
                     } else {
-                        "missing 最后验证 YYYY-MM-DD stamp".to_owned()
+                        "missing 最后验证/Last Verified YYYY-MM-DD stamp".to_owned()
                     },
                 });
             }
-            if rel_unix.starts_with("docs/") && rel_unix != hist_rel {
+            if !is_release_archive && rel_unix.starts_with("docs/") && rel_unix != hist_rel {
                 let (prose_r, struct_r, max_prose) = check_prose_density(&text);
                 let dens_ok = prose_r <= 0.35 && max_prose <= 220 && struct_r >= 0.25;
                 checks.push(DocCheckItem {

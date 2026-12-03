@@ -1,8 +1,10 @@
 # `pc-maintenance-rs`
 
 > **Config-driven, zero-panic Pure-Rust Windows maintenance kernel, dual-privilege telemetry daemons, zoned anti-wear disk governor, and agent-native MCP + SQLite memory backend.**
+>
+> Last Verified: 2026-12-03 (`v0.13.0+`)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Evolution & Architecture](docs/evolution-and-architecture.md) · [Telemetry & Protocol Contract](docs/agent-telemetry-contract.md) · [Benchmarking Guide](docs/benchmarking.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-1.80%2B%20Pure%20Rust-DEA584?style=flat-square)
@@ -14,26 +16,47 @@
 
 ## Why `pc-maintenance-rs`?
 
-Traditional Windows maintenance scripts (`PowerShell`/WMI wrappers) pay heavy CLR cold-start penalties (`1–2s` just to start), mix privileged and unprivileged mutations, repeatedly thrash SSDs with full-tree scans, and produce unstructured prose unsuitable for autonomous coding agents.
+Traditional Windows maintenance workflows (`PowerShell` + ad-hoc WMI scripts) suffer from four structural flaws: `1–2s` CLR cold-start latency, mixed elevated/unprivileged side effects without rollback safety, destructive full-SSD scans that accelerate flash wear, and prose outputs opaque to local AI coding agents.
 
-`pc-maintenance-rs` replaces the entire stack with a **6-crate Pure-Rust kernel** (`maint.exe` + `maintd-user.exe` + `maintd-sys.exe`) calling Win32, NT Kernel, COM, PDH, WinHTTP, Task Scheduler 2.0, WOF LZX compression, and NVML APIs directly—with **zero GUI overhead**, **zero panic lints**, and **reversible SHA-256 execution**.
+`pc-maintenance-rs` replaces the entire toolchain with a **6-crate Pure-Rust kernel** compiled into four cleanly isolated executables—calling Win32, NT Native API, PDH, COM, WinHTTP, Task Scheduler 2.0, WOF compression, `rstrtmgr.dll`, `virtdisk.dll`, and NVML directly:
 
-### Key Capabilities
+- **Production binaries** (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`): stripped PE32+ binaries (`DebugDirectory == 0`, zero `.pdb`, zero `self-test` routes, zero developer tooling).
+- **Developer & release binary** (`maint-dev.exe`, gated behind `--features dev-ops`): isolates `release`, `bench`, and `changelog` workflows outside production homes.
 
-- **Dual-IL Privilege Separation**:
-  - `maintd-user.exe` (Medium IL): adaptive dual-speed (`3s` / `9s`) timezone/proxy cascade watcher + fixed-anchor `RuntimeGovernor` (`60s`–`180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle) + `0..15m` boot startup spike envelope tracking.
-  - `maintd-sys.exe` (High IL): windowless supervisor for `ProxyBridge_CLI` + `WinDivert`, `NotifyIpInterfaceChange` event-driven DoH hardening, and single-UAC whitelisted batch synchronization (`maint uac-batch`).
-- **Zoned Interleaved Scanning (Anti-Wear SSD Protection)**:
-  - Partitions filesystem & AutoGC scans across 4 orthogonal zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) cached in `%LOCALAPPDATA%\PC-Maintenance\state\scan-zones-cache.json`.
-  - Default `Quick` / `--interleaved` scans probe at most **1 due zone per cycle** unless a volume delta or emergency threshold forces full traversal, cutting typical AutoGC dry-run scans from `~20.1s` to **`~3.6s`**.
-- **Full Medium-IL User-Mode Telemetry**:
-  - Zero-elevation `NtQuerySystemInformation`, `PdhAddEnglishCounterW`, `GetGuiResources`, and `GetSystemPowerStatus` / `GetLastInputInfo` sampling: handles, threads, commit peak, non-paged/paged pool, write copies/s, GPU adapter dedicated/shared VRAM, per-process `cpu%`, `page_faults/s`, `GDI+USER` counts, and battery/fullscreen state.
-- **Reversible Safety by Default**:
-  - `clean`, `apply`, `autogc`, and `dedup` default to non-mutating dry-run (`--dry-run` always overrides `--approve`) and enforce a non-empty `protected_prefixes` fail-closed guard (`Policy::require_mutation_safelist`) before any mutation.
-  - `plan` -> `apply` -> `rollback` generates 30m-TTL SHA-256 plans and moves files to `<out_dir>\quarantine\<planId>\rollback.json` rather than blind deletion.
-  - Multi-ecosystem project awareness (`kondo`-style `WalkDir::filter_entry` prune-on-match for Cargo/Node/Python/Gradle/Go/Swift) + 3-stage `maint dedup` (Size -> 4 KiB Edge -> Full SHA-256) with optional ReFS Copy-on-Write (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) + locked-safe SQLite `VACUUM` (`>= 20%` freelist).
+---
+
+## Core Design Principles & Generalization Boundary
+
+`pc-maintenance-rs` enforces a strict separation between **Machine-Agnostic Core Behavior** and **Optional Site Presets / Local Overlays**:
+
+1. **Neutral Out-of-the-Box Defaults**:
+   - Ships with `network_profile.enabled = false` (`neutral` preset) and empty site paths (`dev_drive_root = ""`, `manual_path = ""`).
+   - Running `maint init --discover` inspects local disks, ReFS Dev Drives, WSL distros, GPUs, toolchains (`PATH`), active listening ports, and AI coding stores without modifying unrelated services.
+2. **First-Install Port & Network Stack Disclosure**:
+   - On initialization, `NetworkManagementDisclosure` inventories active listening sockets and lets users or agents explicitly choose `ask` (default disclosure), `skip`, `managed` / `--network-preset local_ports`, or `--network-preset proxypair_doh` via CLI (`maint init --network-mode ...`) or MCP (`maint_net_config`).
+3. **Site Overlay Inheritance (`*.local.json`)**:
+   - Host-specific Dev Drive mount points, extra protected paths, custom `RecognitionZoneSpec` / `RegisteredRuleSpec` / `AutoGcPathRuleSpec` definitions, proxy port maps (`ports.json`), and optional integrations (`ProxyBridge`, WSL, local inference endpoints, memory bridges) live in local overlays (`<MAINT_HOME>\config\policy.local.json`) rather than source code. Any absent optional integration degrades cleanly (`SKIPPED`).
+
+---
+
+## Key Capabilities (`v0.13.0` / Stage 27)
+
+- **Dual-Integrity Level (Dual-IL) Separation**:
+  - `maintd-user.exe` (Medium IL): windowless (`#![windows_subsystem = "windows"]`) adaptive dual-speed (`3s` active / `9s` idle) guardian + fixed-anchor `RuntimeGovernor` (`60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle) + `0..15m` boot peak spike envelope + `WM_QUERYENDSESSION`/`PBT_APMSUSPEND` lifecycle persistence + `ProcessEcoQosGuard` (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`).
+  - `maintd-sys.exe` (High IL): optional windowless supervisor for configured network port/tunnel stacks, `NotifyIpInterfaceChange` event-driven DoH resolver enforcement, `LockFreeRing` kernel event telemetry, and single-UAC allowlisted batch execution (`maint uac-batch`).
+- **Zoned Anti-Wear Storage Engine**:
+  - Partitions audits & AutoGC across 4 built-in orthogonal zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) plus user-registered dynamic zones (`scan-zones-cache.json`).
+  - `< 0.1 ms` NTFS USN Change Journal cursor polling (`FSCTL_QUERY_USN_JOURNAL`) + dirty-zone bitmasks skip clean zones automatically; single-pass `FSCTL_ENUM_USN_DATA` MFT FRN scanning (`maint dedup --scan-backend auto|mft|worksteal`) accelerates high-privilege NTFS volumes with automatic ReFS/Medium-IL work-stealing fallback.
+  - Parallel `FindFirstFileExW(LARGE_FETCH)` + `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` with hardlink `FileId` deduplication and `O(depth)` case-insensitive `PathPrefixTrie` exclusion.
+- **Authoritative Windows Cleanup & Compression Primitives**:
+  - Generalized `WofAlgorithm` (`Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx`) with zero-heap 4 KiB Shannon entropy skip (`> 7.6 bits/byte` skips incompressible blobs like `.zst`/`.pack`/media).
+  - Native `virtdisk.dll` offline VHDX compaction (zero `diskpart` scripts), `rstrtmgr.dll` locking-process attribution (`PID` + executable + type), silent `SHEmptyRecycleBinW`, `FSCTL_SET_ZERO_DATA` sparse hole punching, `kondo`-style workspace stale-artifact detection, and `ScopedServicePauseGuard` around protected Windows caches.
+  - Read-only `DriverStore` stale-OEM & `msi.dll` orphan installer audits (`A16`/`A17`) plus allowlisted T3 `UacPlan` remediation (`DISM /StartComponentCleanup`, verified unused `oem*.inf`, and reversible `quarantine_orphan_msi`).
+  - 3-stage `maint dedup` (`Size -> 4 KiB Edge -> Full blake3|sha256`, dry-run by default) with optional ReFS Copy-on-Write extent cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
+- **Mechanical Sympathy Hot Paths**:
+  - Runtime-dispatched 256-bit `AVX2`/`SSE2` UTF-16 helpers (`simd_utf16`), `Aho-Corasick` / `memchr` log/redaction streams, Struct-of-Arrays (`ProcessTableSoA` & `memcache`), bounded `ConfigSnapshotCache<T>` / `ObjectPool`, and `ComputeGuard` (thermal, battery, and foreground fullscreen throttling).
 - **Agent-Native CLI & Cold-Start MCP 2.0**:
-  - Self-describing `init --discover`, `capabilities --format jsonl`, `schema [cmd]`, `dedup --path <dir>`, deterministic semantic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, cold-start `maint mcp-serve` (`~12.3 ms`, including `maint_dedup`), plus multi-agent session distillation into `usage-ledger.sqlite`.
+  - Deterministic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, schema introspection (`capabilities`, `schema`), 30m-TTL SHA-256 `plan -> apply --approve -> rollback` quarantine (`<out_dir>\quarantine\<planId>\rollback.json`), cold-start `maint mcp-serve` (`Core` / `Standard` / `Full` dynamic profiles), and SQLite WAL multi-agent session distillation (`usage-ledger.sqlite` with automatic unlocked `VACUUM`).
 
 ---
 
@@ -41,67 +64,67 @@ Traditional Windows maintenance scripts (`PowerShell`/WMI wrappers) pay heavy CL
 
 ```mermaid
 flowchart LR
-    Agent["CLI / Coding Agent / IDE"] -->|"JSONL / Exit Codes / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
+    Agent["User / Coding Agent / IDE"] -->|"JSON / JSONL / Exit Codes / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
+    Dev["Maintainer / CI"] -->|"release / bench / changelog (dev-ops)"| DevCLI["maint-dev.exe"]
     subgraph Kernel["Workspace Crates"]
-        CLI --> Analytics["maint-analytics<br/>Audit / Zoned AutoGC / Governor / Sessions / SQLite"]
-        Analytics --> Win32["maint-win32<br/>NT / PDH / COM / WOF LZX / NVML / DNS"]
-        Analytics --> Core["maint-core<br/>SSOT Policy / RollingStore / Redaction / PAL"]
+        CLI --> Analytics["maint-analytics<br/>Scoped Audit / Zoned AutoGC / Governor / Dedup / SQLite"]
+        DevCLI --> CLI
+        Analytics --> Win32["maint-win32<br/>NT / MFT / USN / PDH / COM / WOF / RM / VHDX / NVML"]
+        Analytics --> Core["maint-core<br/>SSOT Overlays / ProbeIR / PrefixTrie / Pools / PAL"]
         Win32 --> Core
     end
-    subgraph Daemons["Dual-IL Resident Daemons"]
-        UserD["maintd-user.exe (Medium IL)<br/>3s/9s TZ+Proxy + Adaptive Governor"] --> Analytics
-        SysD["maintd-sys.exe (High IL)<br/>WinDivert + DoH Guard"] --> Win32
+    subgraph Daemons["Dual-IL Windowless Daemons"]
+        UserD["maintd-user.exe (Medium IL)<br/>3s/9s Watcher + EcoQoS Governor"] --> Analytics
+        SysD["maintd-sys.exe (High IL, Optional)<br/>Supervisor + DoH Guard + LockFreeRing"] --> Win32
     end
-    Analytics -->|"Atomic JSONL + WAL SQLite"| State["%LOCALAPPDATA%\\PC-Maintenance"]
+    Analytics -->|"Atomic RollingStore JSONL + WAL SQLite"| State["%LOCALAPPDATA%\\PC-Maintenance"]
 ```
 
 ---
 
-## How Does `pc-maintenance-rs` Compare on GitHub?
+## Comparison with Related Open-Source Ecosystems
 
-Rather than replacing single-purpose UI monitors or one-shot OS tweakers, `pc-maintenance-rs` bridges **local systems operations** and **AI agent infrastructure**:
+Rather than competing with interactive tweakers or pure monitoring dashboards, `pc-maintenance-rs` synthesizes proven cleanup and systems-inspection ideas into a single config-driven, reversible, agent-ready Windows daemon & CLI stack:
 
-| Project | Stack & Cold Start | Execution Model | Mutation Safety & Rollback | Disk Wear Control | Telemetry & AI/Agent Surface |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`ChrisTitusTech/winutil`** | PowerShell + WPF (CLR startup) | Interactive / manual one-shot tweaks | System restore / manual undo | None | Human GUI; no MCP/JSONL/daemon |
-| **`Raphire/Win11Debloat`** | PowerShell script | One-shot app & policy removal | Reversible via re-install/flags | None | Human script; no runtime telemetry |
-| **`prometheus-community/windows_exporter`** | Go HTTP service | Read-only `/metrics` Prometheus scrape | Read-only (no remediation) | N/A | Prometheus/Grafana stack; no local CLI/AI ledger |
-| **`ClementTsang/bottom`** | Rust TUI (`btm`) | Interactive terminal viewer | Read-only (viewer only) | N/A | Human TUI; no scheduled governor/cleanup |
-| **`pc-maintenance-rs` (this repo)** | **Pure Rust (`12–13 ms` CLI cold start)** | **Unified CLI + Dual-IL daemons** | **Dry-run default + SHA-256 `plan`/`apply`/`rollback`** | **4-zone interleaved cache + LZX compaction** | **Machine-readable JSONL, stdio MCP 2.0, boot spike envelope, SQLite AI token & session ledger** |
+| Project / Tool | Primary Domain | Privilege & Safety Model | Disk / Algorithm Strategy | Automation & Agent Surface |
+| :--- | :--- | :--- | :--- | :--- |
+| **`ChrisTitusTech/winutil`** / **`Win11Debloat`** | Interactive PowerShell/WPF system tweaking & debloating | Full elevated script execution; system restore / re-apply undo | One-shot app/registry passes | Human interactive UI/CLI; no resident daemon or MCP |
+| **`BleachBit`** / **`CompactGUI`** / **`Czkawka`** / **`kondo`** | App cache cleanup, WOF compression, dedup, build-dir pruning | Foreground user/admin GUI or CLI tools | CleanerML rules, WOF Shannon skip, staged edge hashes, `filter_entry` tree prune | Single-purpose standalone tools; no unified PDH telemetry or policy engine |
+| **`windows_exporter`** / **`bottom`** | Windows host metrics export / terminal resource viewer | Read-only telemetry | Continuous scraping / TUI refresh | Prometheus endpoint or interactive TUI; no remediation or session analytics |
+| **`pc-maintenance-rs`** | **End-to-end Windows host maintenance, governance & AI telemetry** | **Dual-IL split, dry-run default, `PathPrefixTrie` fail-closed, 30m SHA-256 quarantine + `rollback`** | **Synthesizes CleanerML + `kondo` + `Czkawka` (`blake3`/ReFS CoW) + `CompactGUI` entropy + 4-Zone USN/MFT FRN** | **Cold-start stdio MCP 2.0 (`Core|Standard|Full`), typed JSONL, boot spike envelope, SQLite session & token ledger** |
 
 ---
 
-## Measured Benchmarks & Regression Gates
+## Measured Performance & 3-Layer Regression Gates
 
-All metrics below are verified on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=thin`, stripped zero-debug release binaries) using `cargo bench --workspace` and `maint.exe bench` against [`benches/baseline.json`](benches/baseline.json).
+All figures below were measured on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, `opt-level="s"` binary diet with `opt-level=3` retained on `maint-core` / `maint-win32` / `maint-analytics`, `DebugDirectory == 0`) via `maint-dev.exe bench --include-live-host-readonly` against [`benches/baseline.json`](benches/baseline.json) (5 iterations):
 
-### Layer 1 — Pure-Rust & Native Win32 Microbenchmarks
+### Binary Footprint & Layer 1 Microbenchmarks
 
-| Benchmark | Measured p50 | Hard SLA Ceiling | What It Protects |
+| Component / Benchmark | Measured (`v0.13.0` + Perf) | Hard SLA Ceiling | Protected Critical Path |
 | :--- | ---: | ---: | :--- |
-| `scan_zone_select_interleaved` | **0.32 us** | 25 us | 4-zone TTL + battery/fullscreen scheduler |
-| `query_power_and_idle_status` | **0.68 us** | 250 us | AC/battery, `GetLastInputInfo`, fullscreen query |
-| `redact_text_mixed_4_lines` | **3.71 us** | 80 us | Bearer/API-key/URL credential redaction |
-| `sessions_extract_artifacts` | **19.42 us** | 250 us | Boilerplate strip + artifact extraction |
-| `query_os_memory_quick` | **22.35 us** | 500 us | Handles, threads, commit peak, system cache |
-| `policy_overlay_deep_merge` | **87.29 us** | 1,500 us | SSOT `policy.json` + `.local.json` overlay load |
-| `usage_ledger_query_analytics_1k` | **1.53 ms** | 15 ms | SQLite multi-window aggregation across 1k calls |
-| `pdh_sampler_collect_once` | **4.80 ms** | 25 ms | Live PDH CPU/Pool/Disk/GPU counter collect |
-| `snapshot_processes_nt` | **14.20 ms** | 50 ms | Full NT process table + `GetGuiResources` + page faults |
-| `memcache_3072_report_build` | **20.41 ms** | 90 ms | Full 3,072-row OLS/quantile/ASCII trend report |
+| `maint.exe` (stripped PE32+, no `dev-ops`) | **8.38 MiB (`8,788,480 B`)** | 11,000,000 B | Core CLI + analytics + MCP runtime |
+| `maintd-user.exe` (windowless Medium IL) | **3.69 MiB (`3,865,600 B`)** | 9,000,000 B | Down `-47.8%` from `7.06 MiB` after removing heavy dev/SQLite deps |
+| `maintd-sys.exe` (windowless High IL) | **2.23 MiB (`2,343,424 B`)** | 4,000,000 B | Network supervisor + DoH guard |
+| `query_power_and_idle_status` | **1.00 us** | 250 us | AC/battery, `GetLastInputInfo`, fullscreen detection |
+| `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-zone TTL + USN dirty mask scheduler |
+| `redact_text_mixed_4_lines` | **5.04 us** | 80 us | `Aho-Corasick` / regex credential stripping |
+| `query_os_memory_quick` | **36.99 us** | 500 us | Handles, threads, commit peak, system cache |
+| `snapshot_processes_nt` | **5.62 ms** (`4.73–5.62 ms`) | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA (`-66%` vs `v0.2`) |
+| `memcache_3072_report_build` | **9.81 ms** (`5.96–9.81 ms`) | 90 ms | Typed SoA OLS slope & 3,072-row ASCII trend build (`-54%` to `-70%`) |
 
-### Layer 2 & 3 — Release CLI SLA & Stripped Binary Footprint
+### Layer 2 & 3 — CLI Cold Start, Scoped Audit & Resident Loops
 
-| Artifact / Command | Measured p50 / Size | Hard SLA Ceiling | Notes |
+| Command | Measured p50 | Hard SLA Ceiling | Notes |
 | :--- | ---: | ---: | :--- |
-| `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.09 / 7.06 / 2.75 MiB** | 11 / 9 / 4 MB | `DebugDirectory == 0`, zero `.pdb`, zero `self-test` |
-| `maint.exe mcp-serve` (`initialize` + `tools/list`) | **25.02 ms** | 300 ms | Synchronous cold-start stdio JSON-RPC 2.0 |
-| `maint.exe audit --scope Network --no-wsl` | **178.93 ms** | 600 ms | Focused network & DoH governance check |
-| `maint.exe audit --scope Context --no-wsl` | **47.31 ms** | 700 ms | Cached context & MCP bloat check |
-| `maint.exe audit --scope Security --no-wsl` | **397.72 ms** | 1,200 ms | Elevated task & elevation-hygiene check |
-| `maint.exe audit --scope Quick --no-wsl` | **1.01 s** | 2.5 s | Zoned interleaved host health + parallel WMI/PDH probe |
-| `maint.exe governor --once --dry-run` | **1.13 s** | 2.6 s | Loopback port pre-check + full PDH/ETW tick |
-| `maint.exe autogc --dry-run --interleaved` | **3.47 s** | 6.0 s | Zoned disk/cache GC dry-run (`20.1s` legacy baseline) |
+| `maint.exe --help` / `schema audit` / `mcp-serve` | **37.85 / 37.01 / 40.04 ms** | 200 / 200 / 300 ms | Synchronous cold-start CLI & JSON-RPC handshake |
+| `maint.exe audit --scope Context --no-wsl` | **72.77 ms** (`42–73 ms`) | 700 ms | Focused AI context & MCP bloat inspection |
+| `maint.exe audit --scope Network --no-wsl` | **216.02 ms** | 600 ms | Focused port contract, DoH & TCP state check |
+| `maint.exe audit --scope Security --no-wsl` | **571.55 ms** | 1,200 ms | Parallel WMI Defender / COM Task Scheduler / Win32 `%TEMP%` audit |
+| `maint.exe governor --once --dry-run` | **915.29 ms** (`832–915 ms`) | 2,600 ms | Overlapped `500 ms` PDH window + Win32 temp hygiene |
+| `maint.exe audit --scope Quick --no-wsl` | **1.10–1.27 s** | 2.5 s | `%TEMP%` (21k items) in `106 ms`, `caches_blindspot` in `330 ms`, parallel WMI |
+
+> See [`docs/benchmarking.md`](docs/benchmarking.md) for the full 32-metric baseline methodology and `SandboxCLI` vs `LiveHost` distinctions.
 
 ---
 
@@ -110,57 +133,64 @@ All metrics below are verified on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`
 ### 1. Build, Test & Benchmark
 
 ```powershell
-# Static safety & clippy zero-panic gate
+# Format & static zero-panic Clippy gate (across all crates + optional features)
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
 
-# Full workspace tests (PAL mocks + SSOT parity + standalone CLI E2E)
-cargo test --workspace --features maint-core/testing
+# Full workspace tests (pure PAL doubles + bidirectional SSOT parity + E2E)
+cargo test --workspace --features "testing,dev-ops"
 
-# Zero-test stripped release binaries + 3-layer regression gate
-cargo build --workspace --release --bins
-cargo bench --workspace
-.\target\release\maint.exe bench --sandbox-only --skip-micro
+# Build isolated stripped production binaries + dev-only maint-dev
+cargo build --workspace --release --bins --locked
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+
+# Run 3-layer zero-regression benchmark suite (adds --include-live-host-readonly locally)
+.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 ```
 
-### 2. Initialize & Run Anywhere (`MAINT_HOME`)
+### 2. Initialize a Portable Home (`<MAINT_HOME>`)
 
 ```powershell
-# Auto-discover volumes, Dev Drives, WSL distros, GPU, and AI stores into a standalone home
+# Bootstrap neutral config & discover volumes, Dev Drives, GPU, AI stores, and open ports
 .\target\release\maint.exe --home C:\MaintHome init --discover --format json
 
-# Machine-readable capabilities, subcommand contracts, and daemon telemetry
+# Explicitly configure local network/DoH governance if desired (neutral remains default)
+.\target\release\maint.exe --home C:\MaintHome init --discover --network-mode preset --network-preset local_ports
+
+# Inspect runtime capabilities, schema, and daemon status
 .\target\release\maint.exe --home C:\MaintHome capabilities --format jsonl
 .\target\release\maint.exe schema audit
 .\target\release\maint.exe --home C:\MaintHome daemon status
 
-# Scoped sub-second audit & reversible quarantine plan -> apply -> rollback
+# Scoped sub-second audit + SHA-256 reversible plan -> apply -> rollback
 .\target\release\maint.exe --home C:\MaintHome audit --scope Quick --no-wsl --agent-summary
 .\target\release\maint.exe --home C:\MaintHome plan --target clean --out .\clean-plan.json
 .\target\release\maint.exe --home C:\MaintHome apply --plan .\clean-plan.json --approve
 .\target\release\maint.exe --home C:\MaintHome rollback --plan .\clean-plan.json
 ```
 
-### 3. Automated SemVer Packaging (`maint release`), Zero-Shim Deploy & MCP
+### 3. SemVer Packaging (`maint-dev release`), Zero-Shim Deploy & MCP
 
-- **Strict Three-Part SemVer Packaging & Traceable Release Dossiers**: `maint.exe release` treats root `Cargo.toml` `[workspace.package].version` (`X.Y.Z`, unbounded `u64` per segment) as the single source of truth—auto-incrementing `PATCH` by default (`--bump-patch`, with `recommendedBump` advisory or `--follow-commits` opt-in), requiring explicit `--bump-minor` / `--set-minor <N>` for `MINOR`, and enforcing `--confirm-major` on any `MAJOR` transition (`--bump-major` / `--set-major` / `--set-version`, failing fast with exit code `30` if unconfirmed). Conventional Commits (`maint changelog <preview|sync|lint|lint-commit|notes|report>`, enforced via `.githooks/commit-msg`, preserving commit body bullet points) automatically populate `CHANGELOG.md` and synthesize human-readable, verifiable per-version change & optimization dossiers in `docs/releases/vX.Y.Z.md` (+ `release-manifest-vX.Y.Z.json`), marking skipped checks explicitly as `NOT_RUN`, before generating `dist/pc-maintenance-vX.Y.Z-win64.zip`, `SHA256SUMS-vX.Y.Z.txt`, `RELEASE-NOTES-vX.Y.Z.md`, `RELEASE-REPORT-vX.Y.Z.md`, and `maint-build-manifest.json` (schema v3).
-- **Single-Command Native Deploy & Deployment Provenance Ledger**: `.\target\release\maint.exe deploy --source-bin-dir .\target\release --target C:\MaintHome --cleanup-legacy-shims --install-tasks --run-bench` validates PE32+ zero-debug headers and 3-binary version parity, runs the benchmark gate, stages & deploys binaries plus `releases\vX.Y.Z.md`, `releases\deployments.jsonl`, and `releases\README.md` atomically via single-UAC `uac-batch`, verifies production invariants (including ledger SHA-256 & gitCommit parity) with `maint.exe verify-prod`, and logs audit outcomes to `<out_dir>\logs\deploy-audit.jsonl` (inspectable read-only via `maint releases <list|show>`).
-- **MCP Client Setup**: Copy [`.mcp.json.example`](.mcp.json.example) to `.mcp.json` (gitignored locally) and point `command` to your `maint.exe` path (`maint mcp-serve`).
+- **Automated Release Packaging**: `.\target\release\maint-dev.exe release --run-bench --git-commit --git-tag` increments SemVer cleanly from root `Cargo.toml`, updates `CHANGELOG.md`, synthesizes objective release dossiers in `docs/releases/vX.Y.Z.md` + `release-manifest-vX.Y.Z.json`, verifies zero-debug PE32+ binaries, and builds `dist/pc-maintenance-vX.Y.Z-win64.zip` + `SHA256SUMS-vX.Y.Z.txt`.
+- **Atomic Production Deployment**: `.\target\release\maint.exe deploy --source-bin-dir dist\pc-maintenance-vX.Y.Z-win64\bin --home <MAINT_HOME> --force-restart-daemons --approve` backs up `last-good`, preserves `config\*.local.json` overlays, executes single-UAC elevation if privileged tasks changed, restarts resident daemons, and validates the live home with `maint.exe verify-prod`.
+- **MCP Integration**: Copy [`.mcp.json.example`](.mcp.json.example) to `.mcp.json` (gitignored) and point `command` to your deployed `maint.exe` (`mcp-serve --profile standard|full|core`).
 
 ---
 
-## Workspace Crates & Documentation
+## Workspace Crates & Technical Documentation Index
 
-| Path | Role |
+| Path | Purpose |
 | :--- | :--- |
-| `crates/maint-core` | OS-agnostic SSOT configs, `RollingStore<T>`, `MaintErrorEnvelope`, credential redaction, `pal::testing` doubles |
-| `crates/maint-win32` | Native Win32/NT/COM/WMI/PDH/WOF/NVML/TaskScheduler/DNS-DoH bindings |
-| `crates/maint-analytics` | Scoped audit, 4-zone interleaved AutoGC, adaptive `RuntimeGovernor`, `memcache` OLS, session distillation, SQLite ledger |
-| `crates/maint-cli` | Unified `maint.exe` CLI, `init --discover`, `plan`/`apply`/`rollback`, `uac-batch`, stdio `mcp-serve` |
-| `crates/maintd-user` | Medium-IL dual-speed watcher (`3s`/`9s`) & fixed-anchor adaptive governor daemon |
-| `crates/maintd-sys` | High-IL ProxyBridge/WinDivert supervisor & event-driven DoH hardening daemon |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Phase 0 → Phase 7 engineering evolution chronicle & architecture invariants |
-| [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit codes, JSON/JSONL contracts, MCP tools, and 22 `CON-*` rule IDs |
-| [`docs/benchmarking.md`](docs/benchmarking.md) | 3-layer benchmark architecture, anti-flake SLA rules, and recording guide |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | Engineering rules, dual-IL trust boundaries, and disclosure policy |
-| [`CHANGELOG.md`](CHANGELOG.md) · [`docs/releases/`](docs/releases/) · [`LICENSE`](LICENSE) | Release milestones, per-version optimization dossiers & MIT License |
+| `crates/maint-core` | OS-agnostic SSOT configs, `ConfigSnapshotCache<T>`, `ObjectPool`, `PathPrefixTrie`, `ProbeIR`, `RollingStore<T>`, `pal::testing` |
+| `crates/maint-win32` | Native Win32/NT/MFT/USN/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH bindings |
+| `crates/maint-analytics` | Scoped audit, 4-zone AutoGC, `RuntimeGovernor`, `memcache` OLS, `blake3`/ReFS `dedup`, multi-agent distillation, SQLite ledger |
+| `crates/maint-cli` | Production `maint.exe` CLI, `uac-batch`, `deploy`, `verify-prod`, `mcp-serve` + dev-gated `maint-dev.exe` (`release`/`bench`/`changelog`) |
+| `crates/maintd-user` | Windowless Medium-IL guardian (`3s`/`9s` backoff, `EcoQoS` governor, lifecycle pump) |
+| `crates/maintd-sys` | Windowless High-IL supervisor (`NotifyIpInterfaceChange` DoH guard, `LockFreeRing` telemetry, UAC batching) |
+| [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.md`](docs/agent-guide.md) | **AI Agent Repository Orientation** ([中文版](docs/agent-guide.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Phase 0 → Stage 27** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | Neutral Default, Presets, First-Install Disclosure & Generic Pools ([中文版](docs/config-driven-architecture.zh-CN.md)) |
+| [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, WOF Entropy, Restart Manager, VHDX & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
+| [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Dynamic MCP & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
+| [`docs/benchmarking.md`](docs/benchmarking.md) | 3-Layer Regression Architecture & Statistical SLA Rules ([中文版](docs/benchmarking.zh-CN.md)) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | Contributor Gates & Dual-IL Security Model ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)) |

@@ -17,8 +17,7 @@ pub fn get_maint_mem_cache_analytics(
     recent_spikes_limit: usize,
     live_sample: Option<&Value>,
 ) -> Result<MemCacheAnalytics> {
-    let rep_dir = out_dir.join("reports");
-    let log_dir = out_dir.join("logs");
+    let outp = maint_core::OutPaths::new(out_dir);
     let pol = maint_core::pool::global_policy_pool()
         .snapshot_for(main_dir)
         .map(|s| s.policy)
@@ -29,16 +28,14 @@ pub fn get_maint_mem_cache_analytics(
     let eff_hours = if hours <= 0 { 168 } else { hours };
     let cutoff_utc = now_utc - Duration::hours(eff_hours);
 
-    let mut all_trend: Vec<TrendPt> =
-        read_trend_pts_fast(&rep_dir.join("runtime-trend.jsonl"), &cfg);
-    let raw_hist = read_jsonl_safe(&rep_dir.join("history-metrics.jsonl"));
-    let raw_spike = read_jsonl_safe(&log_dir.join("resource-spikes.jsonl"));
-    let raw_boot = read_jsonl_safe(&log_dir.join("boot-snapshots.jsonl"));
+    let mut all_trend: Vec<TrendPt> = read_trend_pts_fast(&outp.runtime_trend(), &cfg);
+    let raw_hist = read_jsonl_safe(&outp.history_metrics());
+    let raw_spike = read_jsonl_safe(&outp.resource_spikes());
+    let raw_boot = read_jsonl_safe(&outp.boot_snapshots());
 
-    let elev_snap: Option<Value> =
-        std::fs::read_to_string(rep_dir.join("elevated-system-snapshot.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
+    let elev_snap: Option<Value> = std::fs::read_to_string(outp.elevated_snapshot())
+        .ok()
+        .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
 
     if let Some(ls) = live_sample {
         if let Some(mut pt) = parse_trend_row(ls, &cfg) {

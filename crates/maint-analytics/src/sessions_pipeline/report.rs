@@ -58,14 +58,11 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> DevMemSummary {
                     return None;
                 }
                 let cfg_dir = p.dev_memory_sync.projects_dir.trim();
-                if !cfg_dir.is_empty() {
-                    let expanded = maint_core::config::expand_env_vars(cfg_dir);
-                    if !expanded.trim().is_empty() {
-                        return Some(PathBuf::from(expanded));
-                    }
+                if cfg_dir.is_empty() {
+                    return None;
                 }
-                p.resolved_dev_drive()
-                    .map(|d| d.join(r"dev-memory\projects"))
+                let expanded = maint_core::config::expand_env_vars(cfg_dir);
+                (!expanded.trim().is_empty()).then(|| PathBuf::from(expanded))
             })
         });
     let mut devmem_dbs = Vec::new();

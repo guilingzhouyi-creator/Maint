@@ -13,11 +13,11 @@ use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    compose_release_body, compute_next_version, extract_unreleased_body, extract_version_section,
-    find_repo_root_near, parse_cargo_test_summary, read_workspace_version,
-    recommend_bump_from_commits, sha256_hex_file, stamp_changelog_with_notes,
-    write_workspace_version_atomic, BumpIntent, CheckStatus, RecommendedBump, ReleaseBenchSummary,
-    ReleaseDossier, SemVer3, VerificationGateEntry,
+    classify_bump_from_commits_and_diff, compose_release_body, compute_next_version,
+    extract_unreleased_body, extract_version_section, find_repo_root_near,
+    parse_cargo_test_summary, read_workspace_version, sha256_hex_file, stamp_changelog_with_notes,
+    write_workspace_version_atomic, BumpClassificationReport, BumpIntent, CheckStatus,
+    RecommendedBump, ReleaseBenchSummary, ReleaseDossier, SemVer3, VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
@@ -60,6 +60,8 @@ pub(crate) struct ReleaseReport {
     pub version: String,
     #[serde(rename = "recommendedBump")]
     pub recommended_bump: RecommendedBump,
+    #[serde(rename = "bumpClassification")]
+    pub bump_classification: BumpClassificationReport,
     #[serde(rename = "bumpAdvisory", skip_serializing_if = "Option::is_none")]
     pub bump_advisory: Option<String>,
     #[serde(rename = "bundleDir")]
@@ -307,16 +309,18 @@ fn resolve_release_repo_root() -> anyhow::Result<PathBuf> {
 
 pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let repo_root = resolve_release_repo_root()?;
-    let cargo_toml = repo_root.join("Cargo.toml");
-    let cargo_lock = repo_root.join("Cargo.lock");
-    let changelog = repo_root.join("CHANGELOG.md");
+    let rp = maint_core::RepoPaths::new(&repo_root);
+    let cargo_toml = rp.cargo_toml();
+    let cargo_lock = rp.cargo_lock();
+    let changelog = rp.changelog();
     let prev_ver = read_workspace_version(&cargo_toml)?;
 
     let prev_tag = resolve_prev_release_tag(&repo_root);
     let commits = collect_repo_commits(&repo_root, prev_tag.as_deref(), "HEAD").unwrap_or_default();
     let change_summary =
         collect_change_summary(&repo_root, prev_tag.as_deref(), "HEAD", commits.len());
-    let rec_bump = recommend_bump_from_commits(&commits);
+    let bump_classification = classify_bump_from_commits_and_diff(&commits, &change_summary);
+    let rec_bump = bump_classification.recommended;
     let intent = resolve_bump_intent(opts, rec_bump)?;
     let next_ver = compute_next_version(prev_ver, intent)?;
 
@@ -349,19 +353,15 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         extract_version_section(&cl_text, next_ver).unwrap_or_default()
     };
 
-    let dist_root = opts
-        .dist_dir
-        .clone()
-        .unwrap_or_else(|| repo_root.join("dist"));
+    let dist_root = opts.dist_dir.clone().unwrap_or_else(|| rp.dist_dir());
     let bundle_name = format!("pc-maintenance-v{next_ver}-win64");
     let bundle_dir = dist_root.join(&bundle_name);
     let zip_path = dist_root.join(format!("{bundle_name}.zip"));
     let sums_path = dist_root.join(format!("SHA256SUMS-v{next_ver}.txt"));
     let release_notes_path = dist_root.join(format!("RELEASE-NOTES-v{next_ver}.md"));
-    let releases_doc_dir = repo_root.join("docs").join("releases");
-    let dossier_md_path = releases_doc_dir.join(format!("v{next_ver}.md"));
-    let dossier_manifest_path = releases_doc_dir.join(format!("release-manifest-v{next_ver}.json"));
-    let manifest_path = bundle_dir.join("bin").join("maint-build-manifest.json");
+    let dossier_md_path = rp.release_dossier_md(next_ver);
+    let dossier_manifest_path = rp.release_dossier_manifest(next_ver);
+    let manifest_path = maint_core::HomePaths::new(&bundle_dir).build_manifest();
 
     if opts.dry_run {
         return Ok(ReleaseReport {
@@ -371,6 +371,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             previous_version: prev_ver.to_string(),
             version: next_ver.to_string(),
             recommended_bump: rec_bump,
+            bump_classification,
             bump_advisory,
             bundle_dir: bundle_dir.display().to_string(),
             zip_path: zip_path.display().to_string(),
@@ -750,11 +751,11 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             fs::copy(&src, bundle_dir.join(root_doc))?;
         }
     }
-    let contract_doc = repo_root.join("docs").join("agent-telemetry-contract.md");
+    let contract_doc = rp.contract_doc();
     if contract_doc.is_file() {
         fs::copy(
             &contract_doc,
-            bundle_docs.join("agent-telemetry-contract.md"),
+            bundle_docs.join(maint_core::config::catalog::FILE_CONTRACT_DOC),
         )?;
     }
 
@@ -815,6 +816,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         previous_version: prev_ver.to_string(),
         version: next_ver.to_string(),
         recommended_bump: rec_bump,
+        bump_classification,
         bump_advisory,
         bundle_dir: bundle_dir.display().to_string(),
         zip_path: zip_path.display().to_string(),

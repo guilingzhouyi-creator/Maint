@@ -1,8 +1,9 @@
 use super::probes::{
-    audit_global_context, audit_magpie_and_mcp, audit_system_and_gc_state, audit_workspace_context,
-    expand_home_path, GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit, CONTEXT_SCHEMA_VERSION,
+    audit_global_context_with_cfg, audit_magpie_and_mcp_with_cfg, audit_system_and_gc_state,
+    audit_workspace_context, expand_home_path, GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit,
+    CONTEXT_SCHEMA_VERSION,
 };
-use super::rtk::{audit_rtk_leaks, RtkLeaksAudit};
+use super::rtk::{audit_rtk_leaks_with_cfg, RtkLeaksAudit};
 use super::transcript::collect_transcript_telemetry;
 use crate::charts::round_n;
 use maint_core::config::Policy;
@@ -125,15 +126,16 @@ pub fn build_context_analytics(
             .find(|p| p.is_dir())
             .unwrap_or_default()
     };
-    let glob_ctx = audit_global_context(home);
+    let glob_ctx = audit_global_context_with_cfg(home, cg);
     let ws_ctx = audit_workspace_context(&ws_root);
-    let rtk_ctx = audit_rtk_leaks(rolling_days);
-    let magpie_ctx = audit_magpie_and_mcp(home);
+    let rtk_ctx = audit_rtk_leaks_with_cfg(rolling_days, cg);
+    let magpie_ctx = audit_magpie_and_mcp_with_cfg(home, cg, &policy.agent_adapters);
     let sys_ctx = audit_system_and_gc_state(out_dir);
 
     let ctx_dir = out_dir.join("analytics").join("context");
     let (agg, parsed_fresh) = collect_transcript_telemetry(
         home,
+        policy,
         &ctx_dir.join("context-cache.json"),
         rolling_days,
         recent_days,
@@ -310,27 +312,30 @@ pub fn build_context_analytics(
             st.join(", ")
         ));
     }
-    if !rtk_ctx.config_exists || rtk_ctx.active_filters == 0 {
-        recs.push(
-            "RTK config.toml or active filters.toml missing; restore tuned RTK rules.".to_owned(),
-        );
-    } else if !rtk_ctx.filters_trusted {
-        recs.push(
-            "RTK filters.toml is untrusted in trusted_filters.json (0 custom filters active); run 'rtk trust --yes'."
-                .to_owned(),
-        );
-    }
-    if !rtk_ctx.leaks.is_empty() {
-        let top_leak: Vec<String> = rtk_ctx
-            .leaks
-            .iter()
-            .take(3)
-            .map(|x| format!("{}({}K,{}%)", x.family, x.output_tokens / 1000, x.saved_pct))
-            .collect();
-        recs.push(format!(
-            "RTK high-output low-savings leaks (30d): {}; route rg->batch_search, noisy checks->run_checks(compact), or add filters.toml.",
-            top_leak.join(", ")
-        ));
+    if cg.rtk_audit_enabled {
+        if !rtk_ctx.config_exists || rtk_ctx.active_filters == 0 {
+            recs.push(
+                "RTK config.toml or active filters.toml missing; restore tuned RTK rules."
+                    .to_owned(),
+            );
+        } else if !rtk_ctx.filters_trusted {
+            recs.push(
+                "RTK filters.toml is untrusted in trusted_filters.json (0 custom filters active); run 'rtk trust --yes'."
+                    .to_owned(),
+            );
+        }
+        if !rtk_ctx.leaks.is_empty() {
+            let top_leak: Vec<String> = rtk_ctx
+                .leaks
+                .iter()
+                .take(3)
+                .map(|x| format!("{}({}K,{}%)", x.family, x.output_tokens / 1000, x.saved_pct))
+                .collect();
+            recs.push(format!(
+                "RTK high-output low-savings leaks (30d): {}; route rg->batch_search, noisy checks->run_checks(compact), or add filters.toml.",
+                top_leak.join(", ")
+            ));
+        }
     }
     if let Some(ref wm) = sys_ctx.watermark {
         if wm != "GREEN" {

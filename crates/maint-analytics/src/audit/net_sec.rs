@@ -344,7 +344,35 @@ pub fn parse_schtasks_xml_highest(xml: &str) -> Vec<String> {
 }
 
 pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value {
-    let def = query_defender_telemetry();
+    let (def, tasks_res, orphan_audit, reliability_events, path_collisions, temp_uac_leftovers) =
+        std::thread::scope(|s| {
+            let h_def = s.spawn(query_defender_telemetry);
+            let h_tasks = s.spawn(query_all_tasks);
+            let h_orph =
+                s.spawn(|| maint_win32::reg_helpers::scan_orphan_registry_tasks_and_path(12));
+            let h_ev = s.spawn(|| maint_win32::sys_info::query_recent_system_events(168, 12));
+            let h_col = s.spawn(|| maint_win32::sys_info::scan_path_executable_collisions(12));
+            let h_tmp = s.spawn(|| {
+                maint_win32::filesystem_ntfs::list_top_level_entries_win32(&std::env::temp_dir())
+                    .into_iter()
+                    .filter(|e| {
+                        let n = e.name.to_ascii_lowercase();
+                        n.starts_with("maint_uac_")
+                            || n.starts_with("maint-uac-")
+                            || n.starts_with("elev-worker-")
+                    })
+                    .count()
+            });
+            (
+                h_def.join().unwrap_or_default(),
+                h_tasks.join().unwrap_or_else(|_| Ok(Vec::new())),
+                h_orph.join().unwrap_or_default(),
+                h_ev.join().unwrap_or_default(),
+                h_col.join().unwrap_or_default(),
+                h_tmp.join().unwrap_or(0),
+            )
+        });
+
     let reg_path = policy.resolve_cfg_path(
         &policy.elevation_registry_path,
         main_dir,
@@ -357,7 +385,7 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
     if let Ok(reg) = ElevationRegistry::load(&reg_path) {
         let reg_highest = reg.registered_highest_names_lower();
         let reg_all = reg.registered_task_names_lower();
-        if let Ok(tasks) = query_all_tasks() {
+        if let Ok(tasks) = tasks_res {
             for t in tasks {
                 if !t.highest_run_level {
                     continue;
@@ -398,41 +426,50 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
             }
         }
     }
-
-    let temp_uac_leftovers: usize = fs::read_dir(std::env::temp_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-            n.starts_with("maint_uac_")
-                || n.starts_with("maint-uac-")
-                || n.starts_with("elev-worker-")
-        })
-        .count();
-
-    let orphan_audit = maint_win32::reg_helpers::scan_orphan_registry_tasks_and_path(12);
-    let reliability_events = maint_win32::sys_info::query_recent_system_events(168, 12);
-    let path_collisions = maint_win32::sys_info::scan_path_executable_collisions(12);
     // C3: metadata-only credential inventory across built-in & registered adapter stores (never read secret values per R6).
     let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let mut cred_candidates: Vec<PathBuf> = [
-        r".claude\settings.json",
-        r".codex\auth.json",
-        r".local\share\opencode\auth.json",
-        r".config\magpie\logins.json",
-    ]
-    .iter()
-    .map(|r| home_dir.join(r))
-    .collect();
+    let mut cred_candidates: Vec<PathBuf> = [r".claude\settings.json", r".codex\auth.json"]
+        .iter()
+        .map(|r| home_dir.join(r))
+        .collect();
+    for raw_cf in &policy.context_governance.auth_credential_files {
+        let trimmed = raw_cf.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let exp = maint_core::expand_env_vars(trimmed);
+        let p = if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
+            home_dir.join(rest.replace('/', r"\"))
+        } else if Path::new(&exp).is_absolute() {
+            PathBuf::from(exp)
+        } else {
+            home_dir.join(exp)
+        };
+        if !cred_candidates.contains(&p) {
+            cred_candidates.push(p);
+        }
+    }
     for spec in &policy.agent_adapters {
         if !spec.enabled {
             continue;
         }
         for raw_sp in &spec.store_paths {
-            let base = PathBuf::from(maint_core::expand_env_vars(raw_sp));
-            for leaf in ["auth.json", "settings.json", "credentials.json"] {
-                let p = base.join(leaf);
+            let exp_sp = maint_core::expand_env_vars(raw_sp.trim());
+            let base = if let Some(rest) = exp_sp
+                .strip_prefix("~/")
+                .or_else(|| exp_sp.strip_prefix(r"~\"))
+            {
+                home_dir.join(rest.replace('/', r"\"))
+            } else {
+                PathBuf::from(exp_sp)
+            };
+            let leaves: Vec<&str> = if spec.auth_rel_paths.is_empty() {
+                vec!["auth.json", "settings.json", "credentials.json"]
+            } else {
+                spec.auth_rel_paths.iter().map(String::as_str).collect()
+            };
+            for leaf in leaves {
+                let p = base.join(leaf.trim());
                 if !cred_candidates.contains(&p) {
                     cred_candidates.push(p);
                 }

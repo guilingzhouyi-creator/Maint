@@ -322,7 +322,9 @@ fn main() {
     enable_ctrl_c_handler();
     let stop_ev = Arc::new(
         NamedEvent::create_auto_reset(&stop_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset("Local\\PCMaintStopFallback") {
+            match NamedEvent::create_auto_reset(
+                maint_core::config::catalog::EVENT_USER_STOP_FALLBACK,
+            ) {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
@@ -331,7 +333,9 @@ fn main() {
 
     let wake_ev = Arc::new(
         NamedEvent::create_auto_reset(&wake_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset("Local\\PCMaintWakeFallback") {
+            match NamedEvent::create_auto_reset(
+                maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
+            ) {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
@@ -339,7 +343,9 @@ fn main() {
     );
     let reload_ev = Arc::new(
         NamedEvent::create_auto_reset(&reload_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset("Local\\PCMaintReloadFallback") {
+            match NamedEvent::create_auto_reset(
+                maint_core::config::catalog::EVENT_USER_RELOAD_FALLBACK,
+            ) {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
@@ -348,7 +354,7 @@ fn main() {
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
     if args.once {
-        if !args.skip_governor && main_dir.join(r"config\policy.json").is_file() {
+        if !args.skip_governor && maint_core::HomePaths::new(&main_dir).policy().is_file() {
             let _ = run_runtime_governor(&GovernorOpts {
                 main_dir: &main_dir,
                 out_dir_override: None,

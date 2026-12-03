@@ -1,8 +1,10 @@
 use crate::charts::{parse_utc_flex, val_f64};
 use crate::shared::{probe_inference_health, resolve_inference_base_url, InferenceProbeError};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use maint_core::config::{expand_env_vars, Policy};
-use maint_win32::filesystem_ntfs::{is_file_locked, remove_tree_safe};
+use maint_win32::filesystem_ntfs::{
+    is_file_locked, list_top_level_entries_win32, remove_tree_safe,
+};
 use maint_win32::memory_pdh::{
     query_process_command_line, round_n, terminate_process_pid, MemCacheDelta, OsMemoryQuick,
     WinProcessInfo,
@@ -391,36 +393,29 @@ pub(super) fn run_temp_micro_hygiene(
     } else {
         120.0
     };
+    const UNIX_EPOCH_IN_FILETIME_SECS: i64 = 11_644_473_600;
     let cut = Utc::now() - Duration::minutes(min_age_m as i64);
+    let cut_ft = u64::try_from(cut.timestamp().saturating_add(UNIX_EPOCH_IN_FILETIME_SECS))
+        .unwrap_or(0)
+        .saturating_mul(10_000_000);
     let temp = std::env::temp_dir();
     let mut freed_bytes = 0u64;
-    if let Ok(rd) = fs::read_dir(&temp) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if !crate::shared::is_proc_macro_temp_dir(nm, p.is_dir())
-                && !nm.starts_with("rust-analyzer")
+    if !ra_busy {
+        for ent in list_top_level_entries_win32(&temp) {
+            if !crate::shared::is_proc_macro_temp_dir(&ent.name, ent.is_dir)
+                && !ent.name.starts_with("rust-analyzer")
             {
                 continue;
             }
-            if ra_busy {
+            if ent.write_ft >= cut_ft {
                 continue;
             }
-            let mt = ent
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(Utc::now);
-            if mt >= cut {
-                continue;
-            }
-            if p.is_file() && !is_file_locked(&p) && policy.ensure_unprotected(&p).is_ok() {
-                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+            let p = temp.join(&ent.name);
+            if !ent.is_dir && !is_file_locked(&p) && policy.ensure_unprotected(&p).is_ok() {
                 if !dry_run && fs::remove_file(&p).is_ok() {
-                    freed_bytes = freed_bytes.saturating_add(sz);
+                    freed_bytes = freed_bytes.saturating_add(ent.logical_bytes);
                 }
-            } else if p.is_dir() && policy.ensure_unprotected(&p).is_ok() && !dry_run {
+            } else if ent.is_dir && policy.ensure_unprotected(&p).is_ok() && !dry_run {
                 let _ = remove_tree_safe(policy, &p, false);
             }
         }

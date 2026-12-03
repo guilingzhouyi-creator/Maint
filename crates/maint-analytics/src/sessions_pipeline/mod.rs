@@ -4,7 +4,7 @@ pub mod report;
 pub use adapters::{default_agent_adapters, resolve_effective_adapters, MagpieRequestArchiveCands};
 
 use adapters::{
-    collect_by_adapter_specs, load_magpie_tracking, scan_magpie_request_archive, AdapterCollectArgs,
+    collect_by_adapter_specs, load_magpie_tracking, scan_agent_archive_dirs, AdapterCollectArgs,
 };
 use report::{build_unified_reports_and_summary, ReportBuildInput};
 
@@ -106,7 +106,8 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
     } else {
         14.0
     };
-    let active_conv = std::env::var("ANTIGRAVITY_CONVERSATION_ID")
+    let active_conv = std::env::var("MAINT_ACTIVE_CONVERSATION_ID")
+        .or_else(|_| std::env::var("ANTIGRAVITY_CONVERSATION_ID"))
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
@@ -114,7 +115,11 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         .map(PathBuf::from)
         .unwrap_or_else(|_| opts.home.join("AppData").join("Roaming"));
 
-    let (mp_distill_ids, gob_stems) = load_magpie_tracking(opts.home);
+    let adapters = resolve_effective_adapters(opts.policy);
+    let has_magpie_adapter = adapters
+        .iter()
+        .any(|a| a.id.eq_ignore_ascii_case("magpie") && a.enabled);
+    let (mp_distill_ids, gob_stems) = load_magpie_tracking(&adapters, opts.home, &roam_app);
     let sess_dir = opts.out_dir.join("analytics").join("sessions");
     let distilled_root = sess_dir.join("distilled");
     std::fs::create_dir_all(&sess_dir)?;
@@ -133,7 +138,7 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
             csv_text = std::fs::read_to_string(csv_f).unwrap_or_default();
             sync_win = "file".to_owned();
         }
-    } else if !opts.skip_magpie {
+    } else if !opts.skip_magpie && has_magpie_adapter {
         let (ct, w) =
             pull_magpie_usage_incremental(&ledger_con, "magpie.com", opts.full_ledger_sync);
         csv_text = ct;
@@ -158,7 +163,6 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         WorkspaceNormCfg::default()
     };
 
-    let adapters = resolve_effective_adapters(opts.policy);
     let mut collect_args = AdapterCollectArgs {
         home: opts.home,
         roam_app: &roam_app,
@@ -213,7 +217,14 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         .collect();
     upsert_session_rollups(&ledger_con, &rollup_inputs)?;
     let tok_res = build_token_analytics(&ledger_con, opts.out_dir, ingest_stats, Some(now_ts))?;
-    let ra_cands = scan_magpie_request_archive(opts.home, ra_comp_days, ra_prune_days, now_ts);
+    let ra_cands = scan_agent_archive_dirs(
+        &adapters,
+        opts.home,
+        &roam_app,
+        ra_comp_days,
+        ra_prune_days,
+        now_ts,
+    );
 
     build_unified_reports_and_summary(ReportBuildInput {
         mode: opts.mode,

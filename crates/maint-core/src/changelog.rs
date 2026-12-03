@@ -14,7 +14,7 @@ use std::path::Path;
 pub const RELEASE_PLACEHOLDER_MARKER: &str = "Automated release package";
 
 #[cfg(feature = "dev-ops")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecommendedBump {
     Patch,
@@ -318,6 +318,170 @@ pub fn parse_commits_for_changelog(commits: &[GitCommitInput]) -> Vec<ParsedComm
         .iter()
         .filter_map(parse_conventional_commit)
         .collect()
+}
+
+#[cfg(feature = "dev-ops")]
+/// SemVer release scope tier derived objectively from changed files, breaking markers, and commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeImpactTier {
+    /// Docs-only, tests, CI, localized bugfix/optimization, or single-crate patch (PATCH `0.x.Y -> 0.x.Y+1`).
+    Small,
+    /// Cross-crate feature/engine work, config/CLI/MCP schema evolution, or multi-crate `feat` (MINOR only with explicit opt-in; conservative PATCH by default when `0.x`).
+    Medium,
+    /// Incompatible config/protocol/CLI removal (`BREAKING CHANGE` / `!`) or explicit MAJOR governance release.
+    Large,
+}
+
+#[cfg(feature = "dev-ops")]
+impl ChangeImpactTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+#[cfg(feature = "dev-ops")]
+/// Objective decision record separating small patch maintenance from architectural/breaking version bumps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BumpClassificationReport {
+    pub recommended: RecommendedBump,
+    #[serde(rename = "impactTier")]
+    pub impact_tier: ChangeImpactTier,
+    #[serde(rename = "touchedCrates")]
+    pub touched_crates: Vec<String>,
+    #[serde(rename = "publicContractFiles")]
+    pub public_contract_files: Vec<String>,
+    pub rationale: Vec<String>,
+}
+
+#[cfg(feature = "dev-ops")]
+const CORE_RUNTIME_CRATES: &[&str] = &[
+    "maint-core",
+    "maint-win32",
+    "maint-analytics",
+    "maint-cli",
+    "maintd-user",
+    "maintd-sys",
+];
+
+#[cfg(feature = "dev-ops")]
+/// Classify change scope from `git diff --numstat` areas + parsed conventional commits.
+/// Keeps SemVer conservative on `0.x` releases so routine patches/tuning never jump minor versions unnecessarily.
+#[must_use]
+pub fn classify_bump_from_commits_and_diff(
+    commits: &[ParsedCommit],
+    changes: &crate::release_report::ReleaseChangeSummary,
+) -> BumpClassificationReport {
+    let mut touched_crates: Vec<String> = Vec::new();
+    let mut public_contract_files: Vec<String> = Vec::new();
+    let mut total_code_lines = 0usize;
+
+    for area in &changes.areas {
+        if CORE_RUNTIME_CRATES.contains(&area.area.as_str()) {
+            touched_crates.push(area.area.clone());
+            total_code_lines = total_code_lines.saturating_add(area.insertions + area.deletions);
+        }
+        for path in if area.all_paths.is_empty() {
+            &area.sample_paths
+        } else {
+            &area.all_paths
+        } {
+            let norm = path.replace('\\', "/");
+            if norm.ends_with("src/cli_args.rs")
+                || norm.ends_with("src/mcp_server.rs")
+                || norm.ends_with("src/config/policy.rs")
+                || norm.ends_with("src/audit/rules.rs")
+                || norm.ends_with("Cargo.toml")
+            {
+                public_contract_files.push(norm);
+            }
+        }
+    }
+    touched_crates.sort();
+    touched_crates.dedup();
+    public_contract_files.sort();
+    public_contract_files.dedup();
+
+    let has_breaking = commits.iter().any(|c| c.breaking);
+    let has_feat = commits.iter().any(|c| c.kind == "feat");
+    let mut rationale = Vec::new();
+
+    if has_breaking {
+        rationale
+            .push("contains explicit breaking commit marker (`!` / `BREAKING CHANGE`)".to_owned());
+        return BumpClassificationReport {
+            recommended: RecommendedBump::Major,
+            impact_tier: ChangeImpactTier::Large,
+            touched_crates,
+            public_contract_files,
+            rationale,
+        };
+    }
+
+    let doc_or_ops_only = touched_crates.is_empty() && changes.files_changed > 0;
+    let is_cross_crate_feat = has_feat
+        && (touched_crates.len() >= 3
+            || (!public_contract_files.is_empty() && total_code_lines >= 250));
+    let has_broad_contract_breaking = !public_contract_files.is_empty() && total_code_lines >= 600;
+
+    if doc_or_ops_only {
+        rationale.push(
+            "only docs/CI/baseline/config files changed (zero runtime crate diffs) -> Small (PATCH)"
+                .to_owned(),
+        );
+        return BumpClassificationReport {
+            recommended: RecommendedBump::Patch,
+            impact_tier: ChangeImpactTier::Small,
+            touched_crates,
+            public_contract_files,
+            rationale,
+        };
+    }
+
+    if is_cross_crate_feat {
+        rationale.push(format!(
+            "`feat` spans {} runtime crate(s) / {} public contract file(s) ({total_code_lines} lines) -> Medium (MINOR candidate with --follow-commits; PATCH conservative default)",
+            touched_crates.len(),
+            public_contract_files.len()
+        ));
+        return BumpClassificationReport {
+            recommended: RecommendedBump::Minor,
+            impact_tier: ChangeImpactTier::Medium,
+            touched_crates,
+            public_contract_files,
+            rationale,
+        };
+    }
+
+    if has_broad_contract_breaking {
+        rationale.push(format!(
+            "large multi-contract refactor ({} contract file(s), {total_code_lines} lines) without `feat` -> Small/Conservative PATCH (pass --bump-minor only if API surface intentionally expanded)",
+            public_contract_files.len()
+        ));
+    } else if has_feat {
+        rationale.push(format!(
+            "localized `feat` ({} crate(s), {total_code_lines} lines) kept conservative -> PATCH",
+            touched_crates.len()
+        ));
+    } else {
+        rationale.push(format!(
+            "bugfix/perf/refactor/chore scope across {} crate(s) ({total_code_lines} lines) -> PATCH",
+            touched_crates.len()
+        ));
+    }
+
+    BumpClassificationReport {
+        recommended: RecommendedBump::Patch,
+        impact_tier: ChangeImpactTier::Small,
+        touched_crates,
+        public_contract_files,
+        rationale,
+    }
 }
 
 #[cfg(feature = "dev-ops")]
@@ -719,6 +883,63 @@ mod tests {
         let dedup_md = render_commits_markdown(&parsed, "- hand-picked (`aaaa111`)");
         assert!(!dedup_md.contains("aaaa111"));
         assert!(dedup_md.contains("bbbb222"));
+
+        use crate::{AreaChangeStat, ReleaseChangeSummary};
+        let docs_only = ReleaseChangeSummary {
+            commit_count: 1,
+            files_changed: 2,
+            insertions: 40,
+            deletions: 10,
+            areas: vec![AreaChangeStat {
+                area: "docs".to_owned(),
+                files: 2,
+                insertions: 40,
+                deletions: 10,
+                sample_paths: vec!["README.md".to_owned()],
+                all_paths: vec!["README.md".to_owned()],
+            }],
+            ..Default::default()
+        };
+        let cls_docs = classify_bump_from_commits_and_diff(&parsed, &docs_only);
+        assert_eq!(cls_docs.impact_tier, ChangeImpactTier::Small);
+        assert_eq!(cls_docs.recommended, RecommendedBump::Patch);
+
+        let cross_crate = ReleaseChangeSummary {
+            commit_count: 2,
+            files_changed: 4,
+            insertions: 320,
+            deletions: 40,
+            areas: vec![
+                AreaChangeStat {
+                    area: "maint-core".to_owned(),
+                    files: 2,
+                    insertions: 200,
+                    deletions: 20,
+                    sample_paths: vec!["crates/maint-core/src/config/policy.rs".to_owned()],
+                    all_paths: vec!["crates/maint-core/src/config/policy.rs".to_owned()],
+                },
+                AreaChangeStat {
+                    area: "maint-analytics".to_owned(),
+                    files: 1,
+                    insertions: 60,
+                    deletions: 10,
+                    sample_paths: vec!["crates/maint-analytics/src/discovery.rs".to_owned()],
+                    all_paths: vec!["crates/maint-analytics/src/discovery.rs".to_owned()],
+                },
+                AreaChangeStat {
+                    area: "maint-cli".to_owned(),
+                    files: 1,
+                    insertions: 60,
+                    deletions: 10,
+                    sample_paths: vec!["crates/maint-cli/src/mcp_server.rs".to_owned()],
+                    all_paths: vec!["crates/maint-cli/src/mcp_server.rs".to_owned()],
+                },
+            ],
+            ..Default::default()
+        };
+        let cls_feat = classify_bump_from_commits_and_diff(&parsed, &cross_crate);
+        assert_eq!(cls_feat.impact_tier, ChangeImpactTier::Medium);
+        assert_eq!(cls_feat.recommended, RecommendedBump::Minor);
 
         let breaking = parse_git_log_records(
             "dddd4444\x1fdddd444\x1ffeat(core)!: drop v1 schema\x1f\x1f2026-12-01\x1e",

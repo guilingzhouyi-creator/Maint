@@ -4,12 +4,13 @@ use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    compose_release_body, compute_artifact_delta, extract_unreleased_body, extract_version_section,
-    lint_changelog_text, parse_commits_for_changelog, parse_git_log_records, parse_git_numstat,
-    read_workspace_version, recommend_bump_from_commits, render_release_dossier_markdown,
-    sync_unreleased_section, validate_commit_message, ArtifactDelta, BenchDeltaHighlight,
-    ChangelogLintReport, CheckStatus, ParsedCommit, RecommendedBump, ReleaseBenchSummary,
-    ReleaseChangeSummary, ReleaseDossier, SemVer3, VerificationGateEntry,
+    classify_bump_from_commits_and_diff, compose_release_body, compute_artifact_delta,
+    extract_unreleased_body, extract_version_section, lint_changelog_text,
+    parse_commits_for_changelog, parse_git_log_records, parse_git_numstat, read_workspace_version,
+    render_release_dossier_markdown, sync_unreleased_section, validate_commit_message,
+    ArtifactDelta, BenchDeltaHighlight, BumpClassificationReport, ChangelogLintReport, CheckStatus,
+    ParsedCommit, RecommendedBump, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier,
+    SemVer3, VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
@@ -31,6 +32,8 @@ pub(crate) struct ChangelogPreviewReport {
     pub to_ref: String,
     #[serde(rename = "recommendedBump")]
     pub recommended_bump: RecommendedBump,
+    #[serde(rename = "bumpClassification")]
+    pub bump_classification: BumpClassificationReport,
     #[serde(rename = "commitsCount")]
     pub commits_count: usize,
     pub commits: Vec<ParsedCommit>,
@@ -324,7 +327,8 @@ pub(crate) fn run_changelog_report(
     let commits = collect_repo_commits(repo_root, since_tag.as_deref(), &to_ref)?;
     let changes = collect_change_summary(repo_root, since_tag.as_deref(), &to_ref, commits.len());
 
-    let cl_path = repo_root.join("CHANGELOG.md");
+    let rp = maint_core::RepoPaths::new(repo_root);
+    let cl_path = rp.changelog();
     let cl_text = if cl_path.is_file() {
         read_utf8_no_bom(&cl_path)?
     } else {
@@ -479,15 +483,19 @@ pub(crate) fn run_changelog_preview(
     since_opt: Option<&str>,
     to_ref: &str,
 ) -> anyhow::Result<ChangelogPreviewReport> {
-    let cur_ver = read_workspace_version(&repo_root.join("Cargo.toml"))?;
+    let rp = maint_core::RepoPaths::new(repo_root);
+    let cur_ver = read_workspace_version(&rp.cargo_toml())?;
     let eff_since = since_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| resolve_prev_release_tag(repo_root));
     let commits = collect_repo_commits(repo_root, eff_since.as_deref(), to_ref)?;
-    let rec = recommend_bump_from_commits(&commits);
-    let changelog_path = repo_root.join("CHANGELOG.md");
+    let change_summary =
+        collect_change_summary(repo_root, eff_since.as_deref(), to_ref, commits.len());
+    let bump_classification = classify_bump_from_commits_and_diff(&commits, &change_summary);
+    let rec = bump_classification.recommended;
+    let changelog_path = rp.changelog();
     let cl_text = if changelog_path.is_file() {
         read_utf8_no_bom(&changelog_path)?
     } else {
@@ -502,6 +510,7 @@ pub(crate) fn run_changelog_preview(
         since_tag: eff_since,
         to_ref: to_ref.to_owned(),
         recommended_bump: rec,
+        bump_classification,
         commits_count: commits.len(),
         commits,
         curated_unreleased: curated,
@@ -517,7 +526,7 @@ pub(crate) fn run_changelog_sync(
 ) -> anyhow::Result<ChangelogSyncReport> {
     let eff_dry = dry_run || !approve;
     let prev = run_changelog_preview(repo_root, since_opt, "HEAD")?;
-    let changelog_path = repo_root.join("CHANGELOG.md");
+    let changelog_path = maint_core::RepoPaths::new(repo_root).changelog();
     if !changelog_path.is_file() {
         return Err(
             MaintError::InvalidConfig(format!("missing {}", changelog_path.display())).into(),
@@ -542,10 +551,11 @@ pub(crate) fn run_changelog_lint(
     repo_root: &Path,
     strict_version: bool,
 ) -> anyhow::Result<ChangelogLintReport> {
-    let changelog_path = repo_root.join("CHANGELOG.md");
+    let rp = maint_core::RepoPaths::new(repo_root);
+    let changelog_path = rp.changelog();
     let text = read_utf8_no_bom(&changelog_path)?;
     let expected = if strict_version {
-        Some(read_workspace_version(&repo_root.join("Cargo.toml"))?)
+        Some(read_workspace_version(&rp.cargo_toml())?)
     } else {
         None
     };

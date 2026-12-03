@@ -1,7 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_kernel, is_file_locked, KernelDirScanOpts,
+    get_dir_stats_fast, get_dir_stats_kernel, is_file_locked, list_top_level_entries_win32,
+    KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
@@ -109,26 +110,24 @@ pub(super) fn scan_r_drive_breakdown_skip(
     let Some(dev_root) = dev_root else {
         return BTreeMap::new();
     };
-    let Ok(rd) = fs::read_dir(dev_root) else {
-        return BTreeMap::new();
-    };
-    let mut dirs: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .filter_map(|ent| {
-            let ft = ent.file_type().ok()?;
-            if !ft.is_dir() || ft.is_symlink() {
-                return None;
-            }
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let low = name.to_ascii_lowercase();
-            if matches!(low.as_str(), "$recycle.bin" | "system volume information")
-                || skip_folders.iter().any(|s| s.eq_ignore_ascii_case(&name))
-            {
-                return None;
-            }
-            Some((name, ent.path()))
-        })
-        .collect();
+    let mut dirs: Vec<(String, PathBuf)> =
+        maint_win32::filesystem_ntfs::list_top_level_entries_win32(dev_root)
+            .into_iter()
+            .filter(|ent| {
+                if !ent.is_dir {
+                    return false;
+                }
+                let low = ent.name.to_ascii_lowercase();
+                !matches!(low.as_str(), "$recycle.bin" | "system volume information")
+                    && !skip_folders
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&ent.name))
+            })
+            .map(|ent| {
+                let p = dev_root.join(&ent.name);
+                (ent.name, p)
+            })
+            .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let pairs: Vec<(String, f64)> = crate::compute_guard::run_in_default_bounded_pool(|| {
@@ -155,6 +154,7 @@ pub(super) fn scan_r_drive_breakdown_skip(
 pub struct ProjectMarkerSpec {
     pub ecosystem: &'static str,
     pub manifest_names: &'static [&'static str],
+    pub manifest_exts: &'static [&'static str],
     pub artifact_dirs: &'static [&'static str],
 }
 
@@ -162,32 +162,56 @@ pub const PROJECT_MARKERS: &[ProjectMarkerSpec] = &[
     ProjectMarkerSpec {
         ecosystem: "rust",
         manifest_names: &["Cargo.toml"],
+        manifest_exts: &[],
         artifact_dirs: &["target"],
     },
     ProjectMarkerSpec {
         ecosystem: "node",
         manifest_names: &["package.json"],
+        manifest_exts: &[],
         artifact_dirs: &["node_modules", ".next", "dist", ".nuxt"],
     },
     ProjectMarkerSpec {
         ecosystem: "python",
         manifest_names: &["pyproject.toml"],
+        manifest_exts: &[],
         artifact_dirs: &[".venv", "venv", ".pytest_cache", "__pycache__", "dist"],
     },
     ProjectMarkerSpec {
         ecosystem: "gradle",
         manifest_names: &["build.gradle", "build.gradle.kts"],
+        manifest_exts: &[],
         artifact_dirs: &["build", ".gradle"],
     },
     ProjectMarkerSpec {
         ecosystem: "go",
         manifest_names: &["go.mod"],
+        manifest_exts: &[],
         artifact_dirs: &[],
     },
     ProjectMarkerSpec {
         ecosystem: "swift",
         manifest_names: &["Package.swift"],
+        manifest_exts: &[],
         artifact_dirs: &[".build"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "dotnet",
+        manifest_names: &["global.json", "Directory.Build.props"],
+        manifest_exts: &["csproj", "fsproj", "vbproj", "sln"],
+        artifact_dirs: &["bin", "obj"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "cmake",
+        manifest_names: &["CMakeLists.txt"],
+        manifest_exts: &[],
+        artifact_dirs: &["build", "out", "cmake-build-debug", "cmake-build-release"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "unreal",
+        manifest_names: &[],
+        manifest_exts: &["uproject"],
+        artifact_dirs: &["Intermediate", "Binaries", "Saved", "DerivedDataCache"],
     },
 ];
 
@@ -238,6 +262,11 @@ fn is_kondo_skip_dir(name: &str) -> bool {
             | ".build"
             | ".idea"
             | ".vs"
+            | "obj"
+            | "Intermediate"
+            | "DerivedDataCache"
+            | "cmake-build-debug"
+            | "cmake-build-release"
             | ".cargo"
             | ".rustup"
             | "site-packages"
@@ -334,9 +363,22 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         .iter()
         .map(|r| (PathBuf::from(expand_env_vars(r)), 6usize))
         .collect();
-    let worktrees = home.join(r".gemini\antigravity\worktrees");
-    if worktrees.is_dir() {
-        scan_roots.push((worktrees, 6usize));
+    for ad in &policy.agent_adapters {
+        if !ad.enabled {
+            continue;
+        }
+        for raw_wt in &ad.worktree_dirs {
+            let exp = expand_env_vars(raw_wt.trim());
+            let wt_p =
+                if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
+                    home.join(rest.replace('/', r"\"))
+                } else {
+                    PathBuf::from(exp)
+                };
+            if wt_p.is_dir() && !scan_roots.iter().any(|(existing, _)| existing == &wt_p) {
+                scan_roots.push((wt_p, 6usize));
+            }
+        }
     }
 
     let mut level_dirs: Vec<(PathBuf, usize)> = Vec::new();
@@ -347,24 +389,17 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         }
         direct_roots.push(root.clone());
         if depth > 1 {
-            if let Ok(rd) = fs::read_dir(&root) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
-                        continue;
-                    }
-                    let nm = ent.file_name().to_string_lossy().into_owned();
-                    if is_kondo_skip_dir(&nm) {
-                        continue;
-                    }
-                    level_dirs.push((p, depth - 1));
+            for ent in maint_win32::filesystem_ntfs::list_top_level_entries_win32(&root) {
+                if !ent.is_dir || is_kondo_skip_dir(&ent.name) {
+                    continue;
                 }
+                level_dirs.push((root.join(&ent.name), depth - 1));
             }
         }
     }
 
     let mut candidate_manifests: Vec<(PathBuf, &'static ProjectMarkerSpec)> = Vec::new();
-    for root in direct_roots {
+    for root in &direct_roots {
         for spec in PROJECT_MARKERS {
             for mf_name in spec.manifest_names {
                 let p = root.join(mf_name);
@@ -375,6 +410,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         }
     }
 
+    let custom_markers = &policy.custom_project_markers;
     let parallel_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> =
         crate::compute_guard::run_in_default_bounded_pool(|| {
             level_dirs
@@ -406,12 +442,20 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                             continue;
                         }
                         let fname = ent.file_name().to_str().unwrap_or("");
+                        let ext_low = ent
+                            .path()
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
                         for spec in PROJECT_MARKERS {
-                            if spec
+                            let name_hit = spec
                                 .manifest_names
                                 .iter()
-                                .any(|m| fname.eq_ignore_ascii_case(m))
-                            {
+                                .any(|m| fname.eq_ignore_ascii_case(m));
+                            let ext_hit = !ext_low.is_empty()
+                                && spec.manifest_exts.iter().any(|e| ext_low == *e);
+                            if name_hit || ext_hit {
                                 found.push((ent.path().to_path_buf(), spec));
                             }
                         }
@@ -420,6 +464,44 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                 })
                 .collect()
         });
+
+    let mut extra_custom_projects: Vec<DiscoveredProject> = Vec::new();
+    if !custom_markers.is_empty() {
+        for root in &direct_roots {
+            for cm in custom_markers {
+                let mf = cm.marker_file.trim();
+                let adir = cm.artifact_dir.trim();
+                if mf.is_empty() || adir.is_empty() {
+                    continue;
+                }
+                if let Ok(rd) = fs::read_dir(root) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if !p.is_dir() {
+                            continue;
+                        }
+                        let mpath = p.join(mf);
+                        let apath = p.join(adir);
+                        if mpath.is_file() && apath.is_dir() {
+                            let pkg = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("custom")
+                                .to_owned();
+                            extra_custom_projects.push(DiscoveredProject {
+                                ecosystem: "custom",
+                                pkg_name: pkg,
+                                root_dir: p,
+                                artifact_dirs: vec![apath],
+                                manifest_age_days: file_age_days(&mpath),
+                                is_workspace: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut all_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> = candidate_manifests
         .into_iter()
@@ -503,6 +585,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             is_workspace: is_ws,
         });
     }
+    projects.extend(extra_custom_projects);
     projects
 }
 
@@ -1051,8 +1134,9 @@ pub(crate) fn scan_dormant_tools(
     localapp: &str,
     appdata: &str,
     dev_root: Option<&Path>,
-    cfg: &AutoGcCfg,
+    policy: &Policy,
 ) -> Vec<DormantToolEntry> {
+    let cfg = &policy.autogc;
     let min_bytes: u64 = cfg.resolved_dormant_tool_min_mb() * 1_048_576;
     let min_age_days = cfg.resolved_dormant_min_age_days();
     let mut skip_dot: HashSet<String> = [
@@ -1082,14 +1166,12 @@ pub(crate) fn scan_dormant_tools(
         "programs",
         "d3dscache",
         "crashdumps",
-        "antigravityproxypair",
         "pc-maintenance",
         "wsl",
         "nvidia",
         "nvidia corporation",
         "squirreltemp",
         "peerdistrep",
-        "antigravity",
         "code",
     ]
     .into_iter()
@@ -1110,7 +1192,42 @@ pub(crate) fn scan_dormant_tools(
     .into_iter()
     .map(str::to_owned)
     .collect();
-    for raw in &cfg.dormant_skip_extra {
+    if let Some(leaf) = PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root))
+        .file_name()
+        .and_then(|s| s.to_str())
+    {
+        let low = leaf.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            skip_appdata.insert(low);
+        }
+    }
+    for ad in &policy.agent_adapters {
+        if !ad.enabled {
+            continue;
+        }
+        let id_low = ad.id.trim().to_ascii_lowercase();
+        if !id_low.is_empty() {
+            skip_appdata.insert(id_low);
+        }
+        for raw in ad.store_paths.iter().chain(ad.extra_cache_dirs.iter()) {
+            let exp = expand_env_vars(raw.trim());
+            if let Some(leaf) = Path::new(&exp).file_name().and_then(|s| s.to_str()) {
+                let low = leaf.trim().to_ascii_lowercase();
+                if low.starts_with('.') {
+                    skip_dot.insert(low.clone());
+                }
+                if !low.is_empty() {
+                    skip_appdata.insert(low.clone());
+                    skip_r.insert(low);
+                }
+            }
+        }
+    }
+    for raw in cfg
+        .dormant_skip_extra
+        .iter()
+        .chain(policy.dev_drive_skip_dirs_extra.iter())
+    {
         let low = raw.trim().to_ascii_lowercase();
         if low.is_empty() {
             continue;
@@ -1123,17 +1240,14 @@ pub(crate) fn scan_dormant_tools(
     }
 
     let mut check_dirs: Vec<(String, PathBuf, &'static str)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(home) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let nm = ent.file_name().to_string_lossy().into_owned();
-            let low = nm.to_ascii_lowercase();
-            if nm.starts_with('.') && !skip_dot.contains(low.as_str()) {
-                check_dirs.push((format!("~\\{nm}"), p, "DotRoot"));
-            }
+    for ent in list_top_level_entries_win32(home) {
+        if !ent.is_dir {
+            continue;
+        }
+        let low = ent.name.to_ascii_lowercase();
+        if ent.name.starts_with('.') && !skip_dot.contains(low.as_str()) {
+            let p = home.join(&ent.name);
+            check_dirs.push((format!("~\\{}", ent.name), p, "DotRoot"));
         }
     }
     let mut scan_roots: Vec<(PathBuf, String, &'static str)> = vec![
@@ -1155,21 +1269,18 @@ pub(crate) fn scan_dormant_tools(
         scan_roots.push((dr.to_path_buf(), pfx, "DevDrive"));
     }
     for (base, prefix, scope) in scan_roots {
-        if let Ok(rd) = fs::read_dir(&base) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let nm = ent.file_name().to_string_lossy().into_owned();
-                let low = nm.to_ascii_lowercase();
-                if (scope == "DevDrive" && skip_r.contains(low.as_str()))
-                    || (scope != "DevDrive" && skip_appdata.contains(low.as_str()))
-                {
-                    continue;
-                }
-                check_dirs.push((format!("{prefix}{nm}"), p, scope));
+        for ent in list_top_level_entries_win32(&base) {
+            if !ent.is_dir {
+                continue;
             }
+            let low = ent.name.to_ascii_lowercase();
+            if (scope == "DevDrive" && skip_r.contains(low.as_str()))
+                || (scope != "DevDrive" && skip_appdata.contains(low.as_str()))
+            {
+                continue;
+            }
+            let p = base.join(&ent.name);
+            check_dirs.push((format!("{prefix}{}", ent.name), p, scope));
         }
     }
 

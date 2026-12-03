@@ -470,15 +470,33 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
         true,
     );
     for (app_dir, ext_dir, locks) in [
-        ("Antigravity", ".antigravity", &["antigravity"][..]),
         ("Cursor", ".cursor", &["cursor"][..]),
         ("Windsurf", ".windsurf", &["windsurf"][..]),
     ] {
         clean_single_chromium_ide_store(ctx, app_dir, ext_dir, locks, &procs, false);
     }
+    for ad in &ctx.policy.agent_adapters {
+        if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
+            continue;
+        }
+        let app_dir = if ad.label.trim().is_empty() {
+            "Antigravity"
+        } else {
+            ad.label.trim()
+        };
+        clean_single_chromium_ide_store(
+            ctx,
+            app_dir,
+            ".antigravity",
+            &["antigravity"],
+            &procs,
+            false,
+        );
+        break;
+    }
 }
 
-/// Prune `event` table inside a SQLite conversation DB (`A5 opencode.db`) while strictly preserving `session`/`message`/`part` (R6).
+/// Prune `event` table inside any enabled SQLite conversation DB (`A5`) while strictly preserving `session`/`message`/`part` (R6).
 #[cfg(feature = "sqlite-sessions")]
 pub fn prune_sqlite_event_table(db_path: &Path, dry_run: bool) -> Result<(u64, u64, u64, bool)> {
     if !db_path.is_file() {
@@ -524,50 +542,83 @@ pub fn prune_sqlite_event_table(_db_path: &Path, _dry_run: bool) -> Result<(u64,
     Ok((0, 0, 0, true))
 }
 
-fn clean_a5_opencode_events(ctx: &mut CleanRunCtx<'_>) {
+fn expand_clean_adapter_path(raw: &str, home: &str) -> PathBuf {
+    let exp = expand_env_vars(raw.trim());
+    if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
+        return rest
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .fold(PathBuf::from(home), |acc, seg| acc.join(seg));
+    }
+    PathBuf::from(exp)
+}
+
+fn clean_a5_agent_sqlite_events(ctx: &mut CleanRunCtx<'_>) {
     let procs = snapshot_process_names();
-    let active = procs
-        .iter()
-        .any(|p| p.name_lower.trim_end_matches(".exe").contains("opencode"));
-    if active {
-        ctx.log_line("SKIP_RUNNING_OPENCODE: A5");
-        return;
+    for ad in &ctx.policy.agent_adapters {
+        if !ad.enabled || ad.db_rel.trim().is_empty() {
+            continue;
+        }
+        let id_low = ad.id.trim().to_ascii_lowercase();
+        let active = !id_low.is_empty()
+            && procs
+                .iter()
+                .any(|p| p.name_lower.trim_end_matches(".exe").contains(&id_low));
+        if active {
+            ctx.log_line(&format!("SKIP_RUNNING_AGENT_{}: A5", ad.id));
+            continue;
+        }
+        for raw_sp in &ad.store_paths {
+            let store = expand_clean_adapter_path(raw_sp, ctx.home);
+            for rel in ad.db_rel.split('|') {
+                let rel_trimmed = rel.trim();
+                if rel_trimmed.is_empty() {
+                    continue;
+                }
+                let db_path = store.join(rel_trimmed);
+                if !db_path.is_file() {
+                    continue;
+                }
+                let Ok((cnt, before_b, after_b, ok)) =
+                    prune_sqlite_event_table(&db_path, ctx.dry_run)
+                else {
+                    ctx.log_line(&format!(
+                        "WARN_SQLITE_A5: {} open/prune failed",
+                        db_path.display()
+                    ));
+                    continue;
+                };
+                if cnt == 0 {
+                    continue;
+                }
+                let b_mb = round_n(before_b as f64 / 1_048_576.0, 2);
+                let a_mb = round_n(after_b as f64 / 1_048_576.0, 2);
+                let freed_mb = round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 2);
+                let target_str = db_path.display().to_string();
+                ctx.log_line(&format!(
+                    "A5 {} event_rows={cnt} integrity_ok={ok} {b_mb:.1}->{a_mb:.1} MB (freed={freed_mb:.1} MB)",
+                    ad.id
+                ));
+                if !ctx.dry_run && freed_mb > 0.0 {
+                    let drv = gc_drive_key(&target_str, "");
+                    self_record_external_clean(ctx, "A5", &target_str, &drv, freed_mb);
+                }
+                ctx.actions.push(CleanActionResult {
+                    category: "A5".to_owned(),
+                    target: target_str,
+                    before_mb: b_mb,
+                    after_mb: a_mb,
+                    freed_mb: if ctx.dry_run { 0.0 } else { freed_mb },
+                    skipped: usize::from(!ok),
+                    status: if ctx.dry_run {
+                        "DRYRUN".to_owned()
+                    } else {
+                        "EXECUTED".to_owned()
+                    },
+                });
+            }
+        }
     }
-    let db_path = Path::new(ctx.home).join(r".local\share\opencode\opencode.db");
-    if !db_path.is_file() {
-        return;
-    }
-    let Ok((cnt, before_b, after_b, ok)) = prune_sqlite_event_table(&db_path, ctx.dry_run) else {
-        ctx.log_line("WARN_SQLITE_A5: opencode.db open/prune failed");
-        return;
-    };
-    if cnt == 0 {
-        return;
-    }
-    let b_mb = round_n(before_b as f64 / 1_048_576.0, 2);
-    let a_mb = round_n(after_b as f64 / 1_048_576.0, 2);
-    let freed_mb = round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 2);
-    let target_str = db_path.display().to_string();
-    ctx.log_line(&format!(
-        "A5 opencode.db event_rows={cnt} integrity_ok={ok} {b_mb:.1}->{a_mb:.1} MB (freed={freed_mb:.1} MB)"
-    ));
-    if !ctx.dry_run && freed_mb > 0.0 {
-        let drv = gc_drive_key(&target_str, "");
-        self_record_external_clean(ctx, "A5", &target_str, &drv, freed_mb);
-    }
-    ctx.actions.push(CleanActionResult {
-        category: "A5".to_owned(),
-        target: target_str,
-        before_mb: b_mb,
-        after_mb: a_mb,
-        freed_mb: if ctx.dry_run { 0.0 } else { freed_mb },
-        skipped: usize::from(!ok),
-        status: if ctx.dry_run {
-            "DRYRUN".to_owned()
-        } else {
-            "EXECUTED".to_owned()
-        },
-    });
 }
 
 fn self_record_external_clean(
@@ -753,13 +804,26 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
     ] {
         clean_crashpad_reports_dir(ctx, &Path::new(ctx.localapp).join(cp_rel));
     }
-    for cp_rel in [
-        r"Code\Crashpad\reports",
-        r"Antigravity\Crashpad\reports",
-        r"Cursor\Crashpad\reports",
-        r"Windsurf\Crashpad\reports",
-    ] {
-        clean_crashpad_reports_dir(ctx, &Path::new(ctx.appdata).join(cp_rel));
+    let mut crashpad_rels: Vec<PathBuf> = vec![
+        Path::new(ctx.appdata).join(r"Code\Crashpad\reports"),
+        Path::new(ctx.appdata).join(r"Cursor\Crashpad\reports"),
+        Path::new(ctx.appdata).join(r"Windsurf\Crashpad\reports"),
+    ];
+    for ad in &ctx.policy.agent_adapters {
+        if !ad.enabled {
+            continue;
+        }
+        for raw in &ad.extra_cache_dirs {
+            let p = expand_clean_adapter_path(raw, ctx.home)
+                .join("Crashpad")
+                .join("reports");
+            if !crashpad_rels.contains(&p) {
+                crashpad_rels.push(p);
+            }
+        }
+    }
+    for cp in crashpad_rels {
+        clean_crashpad_reports_dir(ctx, &cp);
     }
     let cut_7d = Utc::now() - Duration::days(7);
     let min_log_b = 5 * 1024 * 1024;
@@ -811,21 +875,28 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
             }
         }
     }
-    let agy_bin = Path::new(ctx.home).join(r".gemini\bin");
     let cut30 = Utc::now() - Duration::minutes(30);
-    if let Ok(entries) = fs::read_dir(&agy_bin) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if nm.starts_with("agy.tmp.") && p.is_file() {
-                let mt = ent
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .map(chrono::DateTime::<Utc>::from)
-                    .unwrap_or_else(Utc::now);
-                if mt < cut30 {
-                    ctx.remove_safe("A12", &p, false);
+    for ad in &ctx.policy.agent_adapters {
+        if !ad.enabled {
+            continue;
+        }
+        for raw_bin in &ad.bin_paths {
+            let bin_dir = expand_clean_adapter_path(raw_bin, ctx.home);
+            if let Ok(entries) = fs::read_dir(&bin_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if nm.starts_with("agy.tmp.") && p.is_file() {
+                        let mt = ent
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .map(chrono::DateTime::<Utc>::from)
+                            .unwrap_or_else(Utc::now);
+                        if mt < cut30 {
+                            ctx.remove_safe("A12", &p, false);
+                        }
+                    }
                 }
             }
         }
@@ -894,7 +965,7 @@ pub const CLEANUP_RULES: &[CleanupRuleSpec] = &[
     CleanupRuleSpec {
         id: "A5",
         action_tier: "T1_USER_AUTO_SAFE",
-        run: clean_a5_opencode_events,
+        run: clean_a5_agent_sqlite_events,
     },
     CleanupRuleSpec {
         id: "A8",
@@ -1192,6 +1263,26 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
             continue;
         }
         ctx.remove_safe("EXPLICIT", Path::new(&exp), false);
+    }
+
+    for cm in
+        crate::shared::execute_custom_measures_for_phase(&policy, "clean", dry_run, opts.approve)
+    {
+        ctx.log_line(&format!(
+            "CUSTOM_MEASURE [{}] status={} ok={}",
+            cm.id, cm.status, cm.exit_ok
+        ));
+        ctx.actions.push(CleanActionResult {
+            category: format!("CUSTOM:{}", cm.id),
+            target: if cm.label.is_empty() { cm.id } else { cm.label },
+            before_mb: 0.0,
+            after_mb: 0.0,
+            freed_mb: 0.0,
+            skipped: usize::from(
+                cm.status.starts_with("DRYRUN") || cm.status.starts_with("SKIPPED"),
+            ),
+            status: cm.status,
+        });
     }
 
     let CleanRunCtx {
