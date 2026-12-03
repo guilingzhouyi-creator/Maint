@@ -5,6 +5,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-03
+
 ### Added
 - **core,analytics,cli**: Stage 28 neutral core generalization, single-overlay `init --discover` migration, and on-demand `maint_extensions` MCP control (`dryRun=true` + shell-wrapper guard) with dynamic 9->10 tool exposure.
 - **win32,analytics**: Stage 29 DXGI 1.1 GPU probing (`dxgi_gpu.rs`, `<2 ms` primary path before WMI), primary `IOCTL_STORAGE_QUERY_PROPERTY` (`id=49`) NVMe thermal reads, native `%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` DriverStore enumeration (eliminating `pnputil.exe` subprocesses), multi-source `list_installed_app_footprints`, `.NET`/`CMake`/`Unreal`/`custom_project_markers`, and T0 `find_dangling_reparse_points`.
@@ -15,6 +17,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Documentation & CI
 - **docs,ci**: Rebuilt bilingual (`EN` / `zh-CN`) architecture chronicle, config-driven guide, Win32 internals, agent guide (`AGENTS.md`, `docs/agent-guide*.md`), telemetry contract, contributor/security policies, updated `.github/workflows/{ci,bench,release}.yml` for `maint-dev.exe`, and extended `docs-verify` to validate bilingual verification dates across 34 repo files.
+
+### Added
+- **core,win32,analytics,cli**: neutralize host extensions, upgrade Win32/IOCTL probes, and add path library (`3ea5e78`)
+  - Neutralize host-specific adapter/governance paths into config\policy.local.json via init --discover and on-demand maint_extensions MCP
+  - Replace WMI GPU/thermal and pnputil.exe subprocesses with DXGI 1.1, IOCTL_STORAGE_QUERY_PROPERTY (id=49), and native oem*.inf + SetupGetInfDriverStoreLocationW enumeration
+  - Consolidate HomePaths/OutPaths/RepoPaths, maint-win32::constants, zero-alloc UTF-16 WOF/pattern scratch reuse, shared TTL MFT snapshots, and conservative file-impact SemVer classification
+  - Parallelize LiveHost security/governor hot paths and publish bilingual docs + CI alignment
 
 ## [0.13.0] - 2026-12-03
 
