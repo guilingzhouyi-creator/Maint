@@ -1,0 +1,204 @@
+{
+  "schema": 1,
+  "version": "0.12.0",
+  "previousVersion": "0.11.0",
+  "releaseDate": "2026-12-03",
+  "generatedAtUtc": "2026-12-03T02:12:15Z",
+  "sourceRange": "v0.11.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "",
+  "commits": [
+    {
+      "shortHash": "543e72c",
+      "kind": "feat",
+      "scope": "core,win32,analytics,daemons",
+      "description": "lock-free ring telemetry, USN dirty zone masks, SoA reuse, and dedup hardening",
+      "details": [
+        "maint-core: InlineText N<=255 assert and zero-SipHash U64PassBuild interner/trie buckets",
+        "maint-win32: NTFS worksteal collect_files FindFirst fallback, spin/yield/sleep backoff, ProcessTableSoA::refresh_from_kernel in-place reuse, and LockFreeRing kernel events",
+        "maint-analytics: dedup NTFS/ReFS hardlink skip + per-algo binary edge cache + strict sha256 field gating, and cUsnDirtyPrefixes dirty zone mask wiring in audit & autogc",
+        "maintd-sys: drain LockFreeRing lifecycle/USN telemetry into maintd-sys-state.json"
+      ],
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.11.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 29,
+    "insertions": 2633,
+    "deletions": 336,
+    "areas": [
+      {
+        "area": "maint-win32",
+        "files": 8,
+        "insertions": 1253,
+        "deletions": 137,
+        "samplePaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/benches/win32_probes.rs",
+          "crates/maint-win32/src/event_ring.rs",
+          "crates/maint-win32/src/filesystem_ntfs.rs",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/memory_pdh/mod.rs"
+        ]
+      },
+      {
+        "area": "maint-analytics",
+        "files": 6,
+        "insertions": 604,
+        "deletions": 184,
+        "samplePaths": [
+          "crates/maint-analytics/Cargo.toml",
+          "crates/maint-analytics/benches/analytics_hotpaths.rs",
+          "crates/maint-analytics/src/audit/probe_helpers.rs",
+          "crates/maint-analytics/src/autogc/runner.rs",
+          "crates/maint-analytics/src/dedup.rs",
+          "crates/maint-analytics/src/scan_zones.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 2,
+        "insertions": 570,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-core/src/arena.rs",
+          "crates/maint-core/src/lib.rs"
+        ]
+      },
+      {
+        "area": "maintd-sys",
+        "files": 2,
+        "insertions": 118,
+        "deletions": 14,
+        "samplePaths": [
+          "crates/maintd-sys/Cargo.toml",
+          "crates/maintd-sys/src/main.rs"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 2,
+        "insertions": 64,
+        "deletions": 1,
+        "samplePaths": [
+          "Cargo.lock",
+          "Cargo.toml"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 7,
+        "insertions": 18,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-cli/Cargo.toml",
+          "crates/maint-cli/src/bin/maint_dev.rs",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/main.rs",
+          "crates/maint-cli/src/mcp_server.rs"
+        ]
+      },
+      {
+        "area": "maintd-user",
+        "files": 2,
+        "insertions": 6,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maintd-user/Cargo.toml",
+          "crates/maintd-user/src/main.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 8589312,
+      "sha256": "1c150854fefc73dd9d76ddbf558f43b3faf95c1df1924bc7e10f605fd5f830b7",
+      "prevBytes": 8471552,
+      "prevSource": "v0.11.0",
+      "deltaBytes": 117760,
+      "deltaPct": 1.39
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2328576,
+      "sha256": "ca775f2521b539eaaa3860674471f90f0aa7f8156a10342deb540d6f77dcce01",
+      "prevBytes": 2313216,
+      "prevSource": "v0.11.0",
+      "deltaBytes": 15360,
+      "deltaPct": 0.66
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 3831296,
+      "sha256": "384afe2de996029b17a810a92614a60be11cd00ba4f4dc629c46c224ab3cfc06",
+      "prevBytes": 3820544,
+      "prevSource": "v0.11.0",
+      "deltaBytes": 10752,
+      "deltaPct": 0.28
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "--run-bench omitted",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1048
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 7481
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 252
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "161 passed, 0 failed, 0 ignored across 8 active suites (13 total test targets)",
+      "durationMs": 36225
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 459
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.12.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "NOT_RUN",
+      "summary": "--run-bench omitted"
+    }
+  ]
+}

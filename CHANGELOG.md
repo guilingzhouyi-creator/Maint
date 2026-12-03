@@ -5,6 +5,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-03
+
+### Added
+- **core,win32,analytics,daemons**: lock-free ring telemetry, USN dirty zone masks, SoA reuse, and dedup hardening (`543e72c`)
+  - maint-core: InlineText N<=255 assert and zero-SipHash U64PassBuild interner/trie buckets
+  - maint-win32: NTFS worksteal collect_files FindFirst fallback, spin/yield/sleep backoff, ProcessTableSoA::refresh_from_kernel in-place reuse, and LockFreeRing kernel events
+  - maint-analytics: dedup NTFS/ReFS hardlink skip + per-algo binary edge cache + strict sha256 field gating, and cUsnDirtyPrefixes dirty zone mask wiring in audit & autogc
+  - maintd-sys: drain LockFreeRing lifecycle/USN telemetry into maintd-sys-state.json
+
 ## [0.11.0] - 2026-12-02
 
 ### Added
