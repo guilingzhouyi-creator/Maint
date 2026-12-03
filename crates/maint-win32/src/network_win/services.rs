@@ -8,10 +8,10 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING,
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -138,6 +138,82 @@ pub fn start_service_by_name(service_name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const PAUSABLE_MAINT_SERVICES: &[&str] = &["wuauserv", "DoSvc", "bits"];
+
+/// RAII guard temporarily stopping an allowlisted Windows update/delivery service during elevated cache cleanup
+/// and automatically restarting it on `Drop` if it was originally running.
+pub struct ScopedServicePauseGuard {
+    service_name: String,
+    was_running: bool,
+}
+
+impl ScopedServicePauseGuard {
+    /// Stop `service_name` if it is in [`PAUSABLE_MAINT_SERVICES`] and currently `Running`.
+    #[must_use]
+    pub fn pause_allowlisted(
+        service_name: &str,
+        wait_timeout: std::time::Duration,
+    ) -> Option<Self> {
+        let trimmed = service_name.trim();
+        if !PAUSABLE_MAINT_SERVICES
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(trimmed))
+        {
+            return None;
+        }
+        if !matches!(
+            query_service_state(trimmed),
+            WinServiceState::Running | WinServiceState::StartPending
+        ) {
+            return Some(Self {
+                service_name: trimmed.to_owned(),
+                was_running: false,
+            });
+        }
+        // SAFETY: connects to local SCM.
+        let scm = ScHandleGuard(unsafe {
+            OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT)
+        });
+        if scm.0.is_null() {
+            return None;
+        }
+        let wname = to_wide_null(trimmed);
+        // SAFETY: requests `SERVICE_STOP | SERVICE_QUERY_STATUS` on allowlisted update service.
+        let svc = ScHandleGuard(unsafe {
+            OpenServiceW(scm.0, wname.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS)
+        });
+        if svc.0.is_null() {
+            return None;
+        }
+        let mut st = SERVICE_STATUS::default();
+        // SAFETY: valid service handle and stack `SERVICE_STATUS`.
+        let ok = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) != 0 };
+        if !ok {
+            return None;
+        }
+        let deadline =
+            std::time::Instant::now() + wait_timeout.min(std::time::Duration::from_secs(10));
+        while std::time::Instant::now() < deadline {
+            if matches!(query_service_state(trimmed), WinServiceState::Stopped) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        Some(Self {
+            service_name: trimmed.to_owned(),
+            was_running: true,
+        })
+    }
+}
+
+impl Drop for ScopedServicePauseGuard {
+    fn drop(&mut self) {
+        if self.was_running {
+            let _ = start_service_by_name(&self.service_name);
+        }
+    }
 }
 
 /// RAII IP interface change subscription using `iphlpapi::NotifyIpInterfaceChange`.

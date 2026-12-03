@@ -5,7 +5,7 @@ use crate::pal::{ClockPort, FileSystemPort};
 use crate::pool::global_regex_pool;
 use crate::rules::{
     eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, eval_zombie_empty_dirs,
-    resolve_origin_path, HostPathEnv, PathOriginSpec, RuleMatcherSpec,
+    glob_match_ci, resolve_origin_path, HostPathEnv, PathOriginSpec, RuleMatcherSpec,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,77 @@ fn eval_aged_logs_and_backups_pal(ctx: AgedLogsEvalCtx<'_>, out: &mut ProbeEvalu
                         .any(|want| want.trim_start_matches('.').eq_ignore_ascii_case(ext))
                 });
             if !ext_ok {
+                continue;
+            }
+            out.matched_logical_bytes = out.matched_logical_bytes.saturating_add(ent.size_bytes);
+            out.matched_physical_bytes = out.matched_physical_bytes.saturating_add(ent.size_bytes);
+            out.hit_count += 1;
+            let p_str = p.display().to_string();
+            if out.sample_targets.len() < 10 {
+                out.sample_targets.push(MatchedLeaf {
+                    path: p_str.clone(),
+                    is_dir: false,
+                    logical_bytes: ent.size_bytes,
+                    physical_bytes: ent.size_bytes,
+                    age_days: entry_age_days(now, ent.modified_utc),
+                });
+            }
+            out.victim_paths.push(p_str);
+        }
+    }
+}
+
+struct GlobFilesEvalCtx<'a> {
+    fs: &'a dyn FileSystemPort,
+    now: DateTime<Utc>,
+    dir: &'a Path,
+    patterns: &'a [String],
+    exclude_patterns: &'a [String],
+    min_age_days: u32,
+    recursive: bool,
+    is_protected: &'a dyn Fn(&Path) -> bool,
+}
+
+fn eval_glob_files_pal(ctx: GlobFilesEvalCtx<'_>, out: &mut ProbeEvaluation) {
+    let GlobFilesEvalCtx {
+        fs,
+        now,
+        dir,
+        patterns,
+        exclude_patterns,
+        min_age_days,
+        recursive,
+        is_protected,
+    } = ctx;
+    let cutoff = now - Duration::days(i64::from(min_age_days));
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs.read_dir_entries(&cur) else {
+            continue;
+        };
+        for ent in entries {
+            let p = cur.join(&ent.name);
+            if is_protected(&p) {
+                out.skipped_protected += 1;
+                continue;
+            }
+            if ent.is_dir {
+                if recursive {
+                    stack.push(p);
+                }
+                continue;
+            }
+            out.total_bytes = out.total_bytes.saturating_add(ent.size_bytes);
+            if min_age_days > 0 && ent.modified_utc >= cutoff {
+                continue;
+            }
+            if !patterns.iter().any(|pat| glob_match_ci(pat, &ent.name)) {
+                continue;
+            }
+            if exclude_patterns
+                .iter()
+                .any(|excl| glob_match_ci(excl, &ent.name))
+            {
                 continue;
             }
             out.matched_logical_bytes = out.matched_logical_bytes.saturating_add(ent.size_bytes);
@@ -387,6 +458,26 @@ pub fn evaluate_rule_matcher_pure(
                 &mut eval,
             );
         }
+        RuleMatcherSpec::GlobFiles {
+            patterns,
+            exclude_patterns,
+            min_age_days,
+            recursive,
+        } if eval.is_dir => {
+            eval_glob_files_pal(
+                GlobFilesEvalCtx {
+                    fs,
+                    now,
+                    dir: &resolved,
+                    patterns,
+                    exclude_patterns,
+                    min_age_days: *min_age_days,
+                    recursive: *recursive,
+                    is_protected,
+                },
+                &mut eval,
+            );
+        }
         _ => {}
     }
 
@@ -445,5 +536,40 @@ mod tests {
             assert_eq!(ev.matched_logical_bytes, 4096);
             assert_eq!(ev.total_bytes, 34_096);
         }
+
+        fs.insert_dir_entry(
+            Path::new(r"C:\TempLogs"),
+            "sub",
+            true,
+            0,
+            now_dt - Duration::days(10),
+        );
+        fs.insert_dir_entry(
+            Path::new(r"C:\TempLogs\sub"),
+            "dump_01.dmp",
+            false,
+            8192,
+            now_dt - Duration::days(10),
+        );
+        fs.insert_dir_entry(
+            Path::new(r"C:\TempLogs"),
+            "keep_active.log",
+            false,
+            2048,
+            now_dt - Duration::days(10),
+        );
+        let glob_matcher = RuleMatcherSpec::GlobFiles {
+            patterns: vec!["*.log".to_owned(), "*.dmp".to_owned()],
+            exclude_patterns: vec!["keep_*".to_owned()],
+            min_age_days: 7,
+            recursive: true,
+        };
+        let Ok(gev) =
+            evaluate_rule_matcher_pure(&fs, &clock, Some(&origin), &glob_matcher, &env, &|_| false)
+        else {
+            return;
+        };
+        assert_eq!(gev.hit_count, 2);
+        assert_eq!(gev.matched_logical_bytes, 4096 + 8192);
     }
 }

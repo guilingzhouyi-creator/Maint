@@ -30,6 +30,19 @@ pub(super) fn is_valid_msi_guid(s: &str) -> bool {
     })
 }
 
+/// Strictly validate published OEM INF identifier (`oem<digits>.inf`), rejecting flags or path separators.
+pub(super) fn is_valid_oem_inf(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 8 || t.len() > 16 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    let Some(mid) = low.strip_prefix("oem").and_then(|x| x.strip_suffix(".inf")) else {
+        return false;
+    };
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(super) fn is_safe_defender_exclusion(raw: &str) -> bool {
     let s = raw.trim();
     !s.is_empty()
@@ -119,6 +132,40 @@ pub(super) fn apply_task_and_msi_actions(
             executed.push("VssCheck:ok".to_owned());
         } else {
             errors.push("VssCheck failed".to_owned());
+        }
+    }
+    if plan.dism_component_cleanup {
+        let ok = hidden_command("dism.exe")
+            .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            executed.push("DismComponentCleanup:ok".to_owned());
+        } else {
+            errors.push("DismComponentCleanup failed".to_owned());
+        }
+    }
+    if !plan.remove_stale_drivers.is_empty() {
+        let active_infs = maint_win32::collect_active_class_inf_names();
+        for raw_oem in &plan.remove_stale_drivers {
+            if !is_valid_oem_inf(raw_oem) {
+                errors.push(format!("Rejected unsafe OEM INF name: {raw_oem}"));
+                continue;
+            }
+            let oem_clean = raw_oem.trim();
+            if active_infs.contains(&oem_clean.to_ascii_lowercase()) {
+                errors.push(format!("Refused active bound driver INF: {oem_clean}"));
+                continue;
+            }
+            let ok = hidden_command("pnputil.exe")
+                .args(["/delete-driver", oem_clean])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                executed.push(format!("DeleteStaleDriver:{oem_clean}=ok"));
+            } else {
+                errors.push(format!("DeleteStaleDriver:{oem_clean} failed"));
+            }
         }
     }
 }
@@ -311,26 +358,40 @@ pub(super) fn compact_plan_vhdx(
                 }
             }
             let before_b = get_physical_file_size(&vp).unwrap_or(0);
-            let script = format!(
-                "select vdisk file=\"{}\"\nattach vdisk readonly\ncompact vdisk\ndetach vdisk\n",
-                vp.display()
-            );
-            let tmp_s = out_dir.join("logs").join("diskpart-compact.txt");
-            if let Err(e) = write_atomic_utf8(&tmp_s, &script) {
-                errors.push(format!("Write diskpart script failed: {e}"));
-            } else {
-                match hidden_command("diskpart.exe")
-                    .args(["/s", &tmp_s.to_string_lossy()])
-                    .output()
-                {
-                    Ok(o) if o.status.success() => {}
-                    Ok(o) => errors.push(format!(
-                        "diskpart compact failed: {}",
-                        decode_win_cli_bytes(&o.stderr).trim()
-                    )),
-                    Err(e) => errors.push(format!("diskpart spawn failed: {e}")),
+            let mut compacted_native = false;
+            if policy.autogc.compact_vhdx_native {
+                match maint_win32::compact_vhdx_native(&vp) {
+                    Ok(res) => {
+                        compacted_native = true;
+                        executed.push(format!("VhdxCompactNative:{}B", res.reclaimed_bytes));
+                    }
+                    Err(e) => {
+                        executed.push(format!("VhdxNativeFallback:{e}"));
+                    }
                 }
-                let _ = fs::remove_file(&tmp_s);
+            }
+            if !compacted_native {
+                let script = format!(
+                    "select vdisk file=\"{}\"\nattach vdisk readonly\ncompact vdisk\ndetach vdisk\n",
+                    vp.display()
+                );
+                let tmp_s = out_dir.join("logs").join("diskpart-compact.txt");
+                if let Err(e) = write_atomic_utf8(&tmp_s, &script) {
+                    errors.push(format!("Write diskpart script failed: {e}"));
+                } else {
+                    match hidden_command("diskpart.exe")
+                        .args(["/s", &tmp_s.to_string_lossy()])
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {}
+                        Ok(o) => errors.push(format!(
+                            "diskpart compact failed: {}",
+                            decode_win_cli_bytes(&o.stderr).trim()
+                        )),
+                        Err(e) => errors.push(format!("diskpart spawn failed: {e}")),
+                    }
+                    let _ = fs::remove_file(&tmp_s);
+                }
             }
             let after_b = get_physical_file_size(&vp).unwrap_or(before_b);
             if was_sparse {

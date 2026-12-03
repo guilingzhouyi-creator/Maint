@@ -153,6 +153,16 @@ pub enum RuleMatcherSpec {
     RecycleBinQuery,
     OrphanRegistryAndPathAudit,
     ReadOnlyNotice,
+    /// Multi-pattern case-insensitive wildcard file matcher inside a target directory (`winapp2`-style `FileKey`).
+    GlobFiles {
+        patterns: Vec<String>,
+        #[serde(rename = "excludePatterns", default)]
+        exclude_patterns: Vec<String>,
+        #[serde(rename = "minAgeDays", default)]
+        min_age_days: u32,
+        #[serde(default)]
+        recursive: bool,
+    },
 }
 
 /// Declarative user/agent-registered AutoGC path rule evaluated alongside built-in DevDrive/toolchain scanners.
@@ -268,6 +278,12 @@ pub struct RegisteredRuleSpec {
     pub lock_procs: Vec<String>,
     #[serde(rename = "requiresCapabilities")]
     pub requires_capabilities: Vec<String>,
+    /// Optional existence prerequisites (`winapp2`-style `DetectFile`): rule stays dormant unless any anchor exists.
+    #[serde(rename = "detectPaths", default)]
+    pub detect_paths: Vec<PathOriginSpec>,
+    /// Optional Windows services checked/coordinated safely around elevated cleanup (e.g., `wuauserv`, `DoSvc`).
+    #[serde(rename = "serviceDeps", default)]
+    pub service_deps: Vec<String>,
     pub note: String,
     pub enabled: bool,
 }
@@ -289,6 +305,8 @@ impl Default for RegisteredRuleSpec {
             trigger_gb: None,
             lock_procs: Vec::new(),
             requires_capabilities: Vec::new(),
+            detect_paths: Vec::new(),
+            service_deps: Vec::new(),
             note: String::new(),
             enabled: true,
         }
@@ -603,9 +621,65 @@ pub fn validate_matcher_spec(matcher: &RuleMatcherSpec, label: &str) -> Result<(
                 )));
             }
         }
+        RuleMatcherSpec::GlobFiles { patterns, .. }
+            if patterns.is_empty() || patterns.iter().any(|p| p.trim().is_empty()) =>
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "GlobFiles in {label} requires non-empty wildcard patterns"
+            )));
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// Case-insensitive wildcard matcher supporting `*` and `?`.
+#[must_use]
+pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern
+        .trim()
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let txt: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Evaluate `detectPaths` prerequisites: empty means always active; otherwise at least one resolved anchor must exist.
+#[must_use]
+pub fn should_activate_rule_detect(
+    rule: &RegisteredRuleSpec,
+    env: &HostPathEnv,
+    exists_fn: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if rule.detect_paths.is_empty() {
+        return true;
+    }
+    rule.detect_paths
+        .iter()
+        .filter_map(|ori| resolve_origin_path(ori, env))
+        .any(|p| exists_fn(&p))
 }
 
 /// Validate zones, audit rules, and custom AutoGC path rules against safety and schema invariants.
@@ -977,5 +1051,25 @@ mod tests {
             eval_zombie_empty_dirs(&fs, &clock, Path::new(r"Z:\Zombies"), 24, rx.as_ref());
         assert_eq!(zombies.len(), 1);
         assert_eq!(zombies[0].name, "empty_old");
+
+        assert!(glob_match_ci("*.LOG", "crash_01.log"));
+        assert!(glob_match_ci("shader_??.bin", "Shader_0A.bin"));
+        assert!(!glob_match_ci("*.dmp", "keep.log"));
+
+        let gated_rule = RegisteredRuleSpec {
+            id: "DETECT_TEST".to_owned(),
+            detect_paths: vec![PathOriginSpec::UserHome {
+                rel: r".tool_missing\cfg.json".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let env = HostPathEnv {
+            home: PathBuf::from(r"Z:\Users\dev"),
+            ..Default::default()
+        };
+        assert!(!should_activate_rule_detect(&gated_rule, &env, &|_| false));
+        assert!(should_activate_rule_detect(&gated_rule, &env, &|p| {
+            p.ends_with("cfg.json")
+        }));
     }
 }

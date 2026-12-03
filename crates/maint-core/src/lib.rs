@@ -37,10 +37,11 @@ pub use changelog::{
     ChangelogLintReport,
 };
 pub use config::{
-    catalog, expand_env_vars, normalize_win_path, DeployPipelineCfg, DnsDohConfig, DnsHealthState,
-    DocsContractCfg, ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HotReloadCfg,
-    LocaleTriplet, LoggingPolicy, PathPrefixTrie, Policy, PortsConfig, RuntimePoolsCfg,
-    ScheduledTaskTemplateSpec, TasksCatalogCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    catalog, expand_env_vars, normalize_win_path, CleanBehaviorCfg, DeployPipelineCfg,
+    DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry, GovernanceMatrix,
+    HardwareGuardCfg, HotReloadCfg, LocaleTriplet, LoggingPolicy, PathPrefixTrie, Policy,
+    PortsConfig, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg, DEFAULT_OUT_DIR,
+    DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -90,10 +91,11 @@ pub use release_report::{
 };
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
-    eval_versioned_subdirs, eval_zombie_empty_dirs, is_valid_registry_id, merge_autogc_path_rules,
-    merge_rule_specs, merge_zone_specs, resolve_origin_path, validate_matcher_spec,
-    validate_zones_and_rules, validate_zones_rules_and_autogc, AutoGcPathRuleSpec, HostPathEnv,
-    PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
+    eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, is_valid_registry_id,
+    merge_autogc_path_rules, merge_rule_specs, merge_zone_specs, resolve_origin_path,
+    should_activate_rule_detect, validate_matcher_spec, validate_zones_and_rules,
+    validate_zones_rules_and_autogc, AutoGcPathRuleSpec, HostPathEnv, PathOriginSpec,
+    RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::RollingStore;

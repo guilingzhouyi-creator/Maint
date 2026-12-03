@@ -484,6 +484,7 @@ fn main() {
         .boot_spike_window_min
         .saturating_mul(60);
     let mut boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
+    let _eco_qos = maint_win32::ProcessEcoQosGuard::enter(policy.runtime_monitoring.worker_eco_qos);
 
     while !stop_requested() {
         let now_wall = chrono::Utc::now();

@@ -227,6 +227,7 @@ fn main() {
             ignore_hw_guard: false,
             cache_dir: None,
             algo: maint_analytics::dedup::DedupAlgo::Sha256,
+            ..Default::default()
         };
         runner.run("dedup_120_files_binary_sha", 2, 10, || {
             maint_analytics::dedup::run_dedup(&pol, &opts_sha)

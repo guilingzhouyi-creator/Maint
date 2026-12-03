@@ -636,6 +636,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             refs_clone,
             ignore_hw_guard,
             algo,
+            scan_backend,
         } => {
             let pol = policy_opt.unwrap_or_default();
             let eff_dry = g_dry || !g_approve || !refs_clone;
@@ -645,6 +646,11 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let scan_root = path
                 .or_else(|| pol.resolved_dev_drive())
                 .unwrap_or_else(|| main_dir.to_owned());
+            let backend = match scan_backend.trim().to_ascii_lowercase().as_str() {
+                "mft" | "mft_usn_enum" => maint_win32::VolumeScanBackend::MftUsnEnum,
+                "worksteal" | "walk" => maint_win32::VolumeScanBackend::WorkstealDirWalk,
+                _ => maint_win32::VolumeScanBackend::Auto,
+            };
             let rep = maint_analytics::dedup::run_dedup(
                 &pol,
                 &maint_analytics::dedup::DedupOpts {
@@ -655,6 +661,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     ignore_hw_guard,
                     cache_dir: Some(out_dir.join("state")),
                     algo: maint_analytics::dedup::DedupAlgo::from_str_opt(Some(&algo)),
+                    scan_backend: backend,
                 },
             )?;
             print_value(&rep, g_fmt, g_agent)?;

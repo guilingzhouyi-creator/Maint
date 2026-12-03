@@ -4,8 +4,9 @@ pub mod processes;
 
 pub use maint_core::math::round_n;
 pub use os_cpu::{
-    query_cpu_hardware_info, query_os_memory_quick, query_power_and_idle_status, CpuHwInfo,
-    OsMemoryQuick, PowerAndIdleStatus,
+    purge_low_priority_standby_list, query_cpu_hardware_info, query_os_memory_quick,
+    query_power_and_idle_status, trim_process_working_set, CpuHwInfo, OsMemoryQuick,
+    PowerAndIdleStatus,
 };
 pub use pdh_sampler::{
     compute_mem_cache_delta, DiskRawSample, MemCacheDelta, PdhSampler, PerfSnapshot,

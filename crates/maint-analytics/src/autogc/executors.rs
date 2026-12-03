@@ -11,7 +11,9 @@ use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::sys_info::find_path_executables;
-use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx, DEFAULT_LZX_MIN_BYTES};
+use maint_win32::wof::{
+    compress_file_wof, compress_path_tree_wof, WofAlgorithm, DEFAULT_LZX_MIN_BYTES,
+};
 use rayon::prelude::*;
 #[cfg(feature = "sqlite-sessions")]
 use serde_json::{json, Value};
@@ -155,6 +157,8 @@ fn compact_paths_lzx_detailed(
         after: u64,
         log_line: Option<String>,
     }
+    let wof_mode = policy.autogc.resolved_wof_algorithm();
+    let entropy_th = policy.autogc.resolved_wof_entropy_threshold();
     let per_path: Vec<PerPathOut> = paths
         .par_iter()
         .map(|raw| {
@@ -179,25 +183,39 @@ fn compact_paths_lzx_detailed(
                     log_line: None,
                 };
             }
+            let algo = if wof_mode == "adaptive" {
+                let src = classify_lzx_source(raw);
+                if matches!(
+                    src,
+                    "antigravity" | "magpieRequestArchive" | "codex" | "claude"
+                ) {
+                    WofAlgorithm::Lzx
+                } else {
+                    WofAlgorithm::Xpress8k
+                }
+            } else {
+                WofAlgorithm::from_name(wof_mode)
+            };
             let b = get_dir_stats_fast(p, true).physical_bytes;
             let (mut compressed, mut skipped, mut log_line) = (0u64, 0u64, None);
             if p.is_dir() {
-                let sum = compress_path_tree_lzx(p, DEFAULT_LZX_MIN_BYTES);
+                let sum =
+                    compress_path_tree_wof(p, DEFAULT_LZX_MIN_BYTES, algo, true, Some(entropy_th));
                 compressed = sum.files_compressed;
                 skipped = sum.files_skipped;
                 log_line = Some(format!(
-                    "compact_lzx dir={raw} compressed={} skipped={}",
+                    "compact_wof algo={algo:?} dir={raw} compressed={} skipped={}",
                     sum.files_compressed, sum.files_skipped
                 ));
             } else if p.is_file() {
                 let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                 if len >= DEFAULT_LZX_MIN_BYTES {
-                    match compress_file_lzx(p) {
+                    match compress_file_wof(p, algo) {
                         Ok(true) => compressed = 1,
                         Ok(false) => skipped = 1,
                         Err(e) => {
                             skipped = 1;
-                            log_line = Some(format!("WARN compact_lzx path={raw} err={e}"));
+                            log_line = Some(format!("WARN compact_wof path={raw} err={e}"));
                         }
                     }
                 } else {

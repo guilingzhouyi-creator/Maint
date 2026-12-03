@@ -1,11 +1,21 @@
 use maint_core::error::{MaintError, Result};
 pub use maint_core::math::round_n;
-use windows_sys::Win32::Foundation::{GetLastError, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID, RECT};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows_sys::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetPerformanceInfo, PERFORMANCE_INFORMATION,
+};
 use windows_sys::Win32::System::SystemInformation::{
     GetLogicalProcessorInformation, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -276,5 +286,135 @@ pub fn query_cpu_hardware_info() -> CpuHwInfo {
         cores,
         logical_procs: logical,
         max_mhz,
+    }
+}
+
+/// Gently trim working set pages of an idle non-system user process (`EmptyWorkingSet`).
+/// Never targets `pid <= 4` and degrades gracefully (`false`) on protected processes.
+#[must_use]
+pub fn trim_process_working_set(pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    // SAFETY: requests only quota-trim + limited query rights.
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if h.is_null() {
+        return false;
+    }
+    // SAFETY: valid process handle with `PROCESS_SET_QUOTA`.
+    let ok = unsafe { EmptyWorkingSet(h) != 0 };
+    // SAFETY: closes handle returned by `OpenProcess`.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    ok
+}
+
+fn enable_profile_single_process_privilege() -> bool {
+    let mut tok: HANDLE = std::ptr::null_mut();
+    // SAFETY: opens current process token with privilege adjust access.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut tok,
+        )
+    } == 0
+        || tok.is_null()
+    {
+        return false;
+    }
+    let priv_w: Vec<u16> = "SeProfileSingleProcessPrivilege\0".encode_utf16().collect();
+    let mut luid = LUID::default();
+    // SAFETY: valid NUL-terminated privilege name and mutable `LUID`.
+    let ok_lookup =
+        unsafe { LookupPrivilegeValueW(std::ptr::null(), priv_w.as_ptr(), &mut luid) != 0 };
+    if ok_lookup {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: `tok` valid, `tp` sized to single `LUID_AND_ATTRIBUTES`.
+        unsafe {
+            let _ = AdjustTokenPrivileges(
+                tok,
+                0,
+                &tp,
+                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    // SAFETY: closes token handle.
+    unsafe {
+        let _ = CloseHandle(tok);
+    }
+    ok_lookup
+}
+
+/// Purge only the **Low-Priority** Standby page list (`MemoryPurgeLowPriorityStandbyList = 5`) via `NtSetSystemInformation`.
+/// Requires `SeProfileSingleProcessPrivilege` (typically Administrator/SYSTEM); returns `Ok(false)` on insufficient privilege.
+pub fn purge_low_priority_standby_list() -> Result<bool> {
+    const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+    const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: i32 = 5;
+    if !enable_profile_single_process_privilege() {
+        return Ok(false);
+    }
+    // SAFETY: `ntdll.dll` is always loaded in Win32 user processes; resolves `NtSetSystemInformation`.
+    let ntdll =
+        unsafe { libloading::Library::new("ntdll.dll") }.map_err(|e| MaintError::Win32 {
+            api: "LoadLibrary(ntdll.dll)",
+            code: 126,
+            detail: e.to_string(),
+        })?;
+    type NtSetSysInfoFn = unsafe extern "system" fn(i32, *const i32, u32) -> i32;
+    // SAFETY: symbol matches Win32 native `NtSetSystemInformation(SYSTEM_INFORMATION_CLASS, PVOID, ULONG)`.
+    let func: libloading::Symbol<'_, NtSetSysInfoFn> =
+        unsafe { ntdll.get(b"NtSetSystemInformation\0") }.map_err(|e| MaintError::Win32 {
+            api: "GetProcAddress(NtSetSystemInformation)",
+            code: 127,
+            detail: e.to_string(),
+        })?;
+    let cmd = MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST;
+    // SAFETY: valid initialized stack `i32` command of length 4 bytes.
+    let status = unsafe {
+        func(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            &raw const cmd,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if status == 0 {
+        Ok(true)
+    } else if status == -1073741727_i32 || status == -1073741790_i32 {
+        // STATUS_PRIVILEGE_NOT_HELD / STATUS_ACCESS_DENIED
+        Ok(false)
+    } else {
+        Err(MaintError::Win32 {
+            api: "NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)",
+            code: status as u32,
+            detail: "kernel returned non-zero NTSTATUS".to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_working_set_guards_system_pids() {
+        assert!(!trim_process_working_set(0));
+        assert!(!trim_process_working_set(4));
     }
 }

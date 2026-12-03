@@ -19,9 +19,50 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const WOF_PROVIDER_FILE: u32 = 2;
+const FILE_PROVIDER_COMPRESSION_XPRESS4K: u32 = 0;
 const FILE_PROVIDER_COMPRESSION_LZX: u32 = 1;
-/// CompactGUI-aligned default cluster-worthwhile minimum (32 KiB) for WOF LZX compression.
+const FILE_PROVIDER_COMPRESSION_XPRESS8K: u32 = 2;
+const FILE_PROVIDER_COMPRESSION_XPRESS16K: u32 = 3;
+/// CompactGUI-aligned default cluster-worthwhile minimum (32 KiB) for WOF compression.
 pub const DEFAULT_LZX_MIN_BYTES: u64 = 32_768;
+/// Default Shannon entropy upper bound (`bits/byte`, max `8.0`): files at or above are skipped before WOF IOCTL.
+pub const DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD: f64 = 7.6;
+
+/// Supported Windows Overlay Filter (`wof.sys`) file compression algorithms (`FSCTL_SET_EXTERNAL_BACKING`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WofAlgorithm {
+    /// Fast random-read decompression (`XPRESS4K`), lowest CPU overhead for frequently read files.
+    Xpress4k,
+    /// Balanced speed & ratio (`XPRESS8K`), optimal default for active dev/tool caches.
+    Xpress8k,
+    /// Higher ratio with modest chunk size (`XPRESS16K`).
+    Xpress16k,
+    /// Highest density compression (`LZX`), optimal for cold logs & archived session data.
+    #[default]
+    Lzx,
+}
+
+impl WofAlgorithm {
+    #[must_use]
+    pub const fn as_raw(self) -> u32 {
+        match self {
+            Self::Xpress4k => FILE_PROVIDER_COMPRESSION_XPRESS4K,
+            Self::Xpress8k => FILE_PROVIDER_COMPRESSION_XPRESS8K,
+            Self::Xpress16k => FILE_PROVIDER_COMPRESSION_XPRESS16K,
+            Self::Lzx => FILE_PROVIDER_COMPRESSION_LZX,
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "xpress4k" => Self::Xpress4k,
+            "xpress8k" => Self::Xpress8k,
+            "xpress16k" => Self::Xpress16k,
+            _ => Self::Lzx,
+        }
+    }
+}
 
 const LZX_SKIP_EXTENSIONS: &[&str] = &[
     "png",
@@ -81,6 +122,89 @@ pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u
         }
     }
     false
+}
+
+/// Compute bounded zero-heap-allocation Shannon entropy (`0.0..=8.0` bits/byte) by sampling
+/// up to 4 KiB head + 4 KiB mid slices of `path`.
+#[must_use]
+pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    if len == 0 {
+        return Some(0.0);
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hist = [0u32; 256];
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+
+    let n1 = f.read(&mut buf).ok()?;
+    for &b in &buf[..n1] {
+        hist[usize::from(b)] += 1;
+    }
+    total += n1;
+
+    if len >= 16_384 {
+        let mid = (len / 2).saturating_sub(2048);
+        if f.seek(SeekFrom::Start(mid)).is_ok() {
+            if let Ok(n2) = f.read(&mut buf) {
+                for &b in &buf[..n2] {
+                    hist[usize::from(b)] += 1;
+                }
+                total += n2;
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let inv = 1.0 / (total as f64);
+    let mut entropy = 0.0f64;
+    for &cnt in &hist {
+        if cnt > 0 {
+            let p = (cnt as f64) * inv;
+            entropy -= p * p.log2();
+        }
+    }
+    Some(entropy)
+}
+
+/// CompactGUI-aligned prefilter augmented with bounded Shannon entropy skipping for high-entropy files `>= 64 KiB`.
+#[must_use]
+pub fn should_skip_wof_file_with_entropy(
+    path: &Path,
+    len: u64,
+    file_attrs: u32,
+    min_bytes: u64,
+    entropy_threshold: Option<f64>,
+) -> bool {
+    if should_skip_lzx_file(path, len, file_attrs, min_bytes) {
+        return true;
+    }
+    if len >= 65_536 {
+        if let Some(th) = entropy_threshold {
+            if sample_shannon_entropy(path, len).is_some_and(|h| h >= th) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Read-only probe checking whether Windows CompactOS (`HKLM\SYSTEM\Setup\Compact == 1` or `notepad.exe` WOF backing) is active.
+#[must_use]
+pub fn query_compact_os_status() -> Option<bool> {
+    if let Ok(hklm) =
+        winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\Setup")
+    {
+        if let Ok(v) = hklm.get_value::<u32, _>("Compact") {
+            return Some(v != 0);
+        }
+    }
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let probe_bin = Path::new(&sys_root).join(r"System32\notepad.exe");
+    probe_bin
+        .exists()
+        .then(|| crate::filesystem_ntfs::is_ntfs_or_wof_compressed(&probe_bin))
 }
 
 #[repr(C)]
@@ -249,11 +373,11 @@ pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
     Some((String::from_utf16_lossy(&fs_buf[..end]), flags))
 }
 
-/// Apply native NTFS/WOF LZX file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)`.
+/// Apply native NTFS/WOF file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` using [`WofAlgorithm`].
 ///
 /// Returns `Ok(true)` when newly compressed, `Ok(false)` when compression is not beneficial or
 /// unsupported on the underlying filesystem, and `Err(...)` on access/I/O failures.
-pub fn compress_file_lzx(path: &Path) -> Result<bool> {
+pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
     let wide = to_wide_nul(path);
     // SAFETY: `wide` is NUL-terminated path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
     let h = unsafe {
@@ -271,7 +395,7 @@ pub fn compress_file_lzx(path: &Path) -> Result<bool> {
         // SAFETY: captures Win32 open error for diagnostics.
         let code = unsafe { GetLastError() };
         return Err(MaintError::Win32 {
-            api: "CreateFileW(LZX)",
+            api: "CreateFileW(WOF)",
             code,
             detail: path.display().to_string(),
         });
@@ -285,7 +409,7 @@ pub fn compress_file_lzx(path: &Path) -> Result<bool> {
         },
         provider: FILE_PROVIDER_EXTERNAL_INFO_V1 {
             Version: FILE_PROVIDER_CURRENT_VERSION,
-            Algorithm: FILE_PROVIDER_COMPRESSION_LZX,
+            Algorithm: algo.as_raw(),
             Flags: 0,
         },
     };
@@ -321,6 +445,11 @@ pub fn compress_file_lzx(path: &Path) -> Result<bool> {
     })
 }
 
+/// Apply native NTFS/WOF LZX file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)`.
+pub fn compress_file_lzx(path: &Path) -> Result<bool> {
+    compress_file_wof(path, WofAlgorithm::Lzx)
+}
+
 /// Walk `root` iteratively (skipping reparse points/symlinks) and apply LZX compression using CompactGUI prefilters.
 pub fn compress_path_tree_lzx(root: &Path, min_bytes: u64) -> LzxCompressSummary {
     compress_path_tree_lzx_filtered(root, min_bytes.max(DEFAULT_LZX_MIN_BYTES), true)
@@ -331,6 +460,23 @@ pub fn compress_path_tree_lzx_filtered(
     root: &Path,
     min_bytes: u64,
     prefilter_incompressible: bool,
+) -> LzxCompressSummary {
+    compress_path_tree_wof(
+        root,
+        min_bytes,
+        WofAlgorithm::Lzx,
+        prefilter_incompressible,
+        prefilter_incompressible.then_some(DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD),
+    )
+}
+
+/// Walk `root` iteratively and apply [`WofAlgorithm`] compression with extension/attribute + optional Shannon entropy prefilter.
+pub fn compress_path_tree_wof(
+    root: &Path,
+    min_bytes: u64,
+    algo: WofAlgorithm,
+    prefilter_incompressible: bool,
+    entropy_threshold: Option<f64>,
 ) -> LzxCompressSummary {
     let mut summary = LzxCompressSummary::default();
     if !root.exists() {
@@ -370,7 +516,14 @@ pub fn compress_path_tree_lzx_filtered(
             if !meta.is_file() || meta.permissions().readonly() {
                 continue;
             }
-            if (prefilter_incompressible && should_skip_lzx_file(&p, meta.len(), attrs, min_bytes))
+            if (prefilter_incompressible
+                && should_skip_wof_file_with_entropy(
+                    &p,
+                    meta.len(),
+                    attrs,
+                    min_bytes,
+                    entropy_threshold,
+                ))
                 || meta.len() < min_bytes
             {
                 summary.files_skipped += 1;
@@ -379,7 +532,7 @@ pub fn compress_path_tree_lzx_filtered(
             summary.files_scanned += 1;
             let before = compressed_file_size(&p);
             summary.bytes_before = summary.bytes_before.saturating_add(before);
-            match compress_file_lzx(&p) {
+            match compress_file_wof(&p, algo) {
                 Ok(true) => {
                     summary.files_compressed += 1;
                     summary.bytes_after =
@@ -436,6 +589,27 @@ mod tests {
             0,
             DEFAULT_LZX_MIN_BYTES
         ));
+
+        let high_ent = dir.join("random_high_entropy.dat");
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut noise = vec![0u8; 70 * 1024];
+        for b in &mut noise {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state & 0xFF) as u8;
+        }
+        assert!(std::fs::write(&high_ent, noise).is_ok());
+        let ent_low = sample_shannon_entropy(&target, 64 * 1024);
+        assert!(ent_low.is_some_and(|h| h < 0.1));
+        assert!(should_skip_wof_file_with_entropy(
+            &high_ent,
+            70 * 1024,
+            0,
+            DEFAULT_LZX_MIN_BYTES,
+            Some(DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD)
+        ));
+        let _ = query_compact_os_status();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

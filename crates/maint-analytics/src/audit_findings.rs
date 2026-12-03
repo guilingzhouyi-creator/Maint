@@ -501,7 +501,10 @@ pub fn scan_audit_findings_dynamic(
         {
             return false;
         }
-        // Lightweight O(1) stat prune before dispatching rules to worker pool.
+        // Lightweight O(1) stat prune (`origin` + `detectPaths`) before dispatching rules to worker pool.
+        if !maint_core::should_activate_rule_detect(r, &env, &|p| p.exists()) {
+            return false;
+        }
         if let Some(ref ori) = r.origin {
             if let Some(p) = crate::clean_catalog::resolve_rule_origin_opt(ori, &env) {
                 if !p.exists() {
@@ -651,6 +654,20 @@ pub fn scan_audit_findings_dynamic(
                 .push(f.clone());
             items.push(f);
         }
+        if let Some(f) = probe_driver_store_stale(&env.sys_root) {
+            by_zone
+                .entry(ZONE_OS_TEMP.to_owned())
+                .or_default()
+                .push(f.clone());
+            items.push(f);
+        }
+        if let Some(f) = probe_installer_orphans(&env.sys_root) {
+            by_zone
+                .entry(ZONE_OS_TEMP.to_owned())
+                .or_default()
+                .push(f.clone());
+            items.push(f);
+        }
     }
 
     (summarize_audit_findings(policy, items), by_zone)
@@ -710,6 +727,56 @@ fn probe_winsxs_dism_reclaimable(sys_root: &Path) -> Option<AuditFinding> {
         cleanable: false,
         running_lock: false,
         note: &format!("DISM AnalyzeComponentStore 建议清理 (Reclaimable Packages={detail}); 请人工核对后执行 /StartComponentCleanup"),
+    }))
+}
+
+fn probe_driver_store_stale(sys_root: &Path) -> Option<AuditFinding> {
+    let rep = maint_win32::scan_stale_driver_packages();
+    if rep.stale_packages.is_empty() || rep.total_stale_bytes < 32 * 1024 * 1024 {
+        return None;
+    }
+    let repo_dir = sys_root.join(r"System32\DriverStore\FileRepository");
+    let top_infs: Vec<&str> = rep
+        .stale_packages
+        .iter()
+        .take(4)
+        .map(|s| s.published_name.as_str())
+        .collect();
+    Some(make_finding(FindingInput {
+        id: "A16",
+        name: "DriverStore 冗余历史驱动包 (只读)",
+        path: &repo_dir,
+        bytes: rep.total_stale_bytes,
+        approval: "是",
+        elevate: true,
+        cleanable: false,
+        running_lock: false,
+        note: &format!(
+            "发现 {} 个未被活跃设备引用的历史 OEM 驱动包 (示例: {}); 可经 T3 UAC 计划受控清理",
+            rep.stale_packages.len(),
+            top_infs.join(", ")
+        ),
+    }))
+}
+
+fn probe_installer_orphans(sys_root: &Path) -> Option<AuditFinding> {
+    let rep = maint_win32::scan_orphaned_msi_packages(sys_root);
+    if rep.orphans.is_empty() || rep.orphan_total_bytes < 32 * 1024 * 1024 {
+        return None;
+    }
+    Some(make_finding(FindingInput {
+        id: "A17",
+        name: "Windows Installer 孤立安装包/补丁 (只读)",
+        path: &rep.installer_dir,
+        bytes: rep.orphan_total_bytes,
+        approval: "是",
+        elevate: true,
+        cleanable: false,
+        running_lock: false,
+        note: &format!(
+            "经 MsiEnumProductsExW/MsiEnumPatchesExW 比对发现 {} 个在册表外孤立 .msi/.msp; 仅建议 T3 隔离归档",
+            rep.orphans.len()
+        ),
     }))
 }
 

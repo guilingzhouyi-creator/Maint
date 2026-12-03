@@ -5,6 +5,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **core,win32,analytics,cli,daemons**: Stage 26–27 authoritative Win32 cleanup primitives, MFT FRN scanning, and system store audits
+  - `maint-core`: Added `CleanBehaviorCfg`, `WofAlgorithm`/`AutoGcCfg` & `RuntimeMonCfg` rescue/EcoQoS knobs, `RegisteredRuleSpec::{detect_paths, service_deps}`, and zero-heap `RuleMatcherSpec::GlobFiles` (`glob_match_ci`) in `rules.rs`, `probe_ir.rs`, and `policy.rs`.
+  - `maint-win32`: Added Restart Manager file-lock owner attribution (`lock_probe.rs`), native `virtdisk.dll` offline VHDX compaction (`vhd_compact.rs`), generalized WOF `Xpress4k`/`Xpress8k`/`Xpress16k`/`Lzx` + 4 KiB Shannon entropy skip + CompactOS probe (`wof.rs`), silent `SHEmptyRecycleBinW` & `FSCTL_SET_ZERO_DATA` sparse hole punching (`filesystem_ntfs.rs`), `ProcessEcoQosGuard` (`hw_guard.rs`), gated `trim_process_working_set` / `purge_low_priority_standby_list` (`os_cpu.rs`), RAII `ScopedServicePauseGuard` (`services.rs`), single-pass NTFS `FSCTL_ENUM_USN_DATA` MFT FRN index (`usn_journal.rs`), and read-only `msi.dll` + `DriverStore` auditors (`sys_store_audit.rs`).
+  - `maint-analytics`, `maint-cli`, `maintd-user`: Integrated Restart Manager lock owner logging, `detectPaths`/`GlobFiles`/`A7` Recycle Bin gating, adaptive WOF AutoGC selection, native `virtdisk.dll` VHDX compaction (removing `diskpart` script dependency), `ProcessEcoQosGuard` in `maintd-user`, `dedup --scan-backend auto|mft|worksteal`, `A16`/`A17` full-scan audits, and reversible T3 `quarantine_orphan_msi` + allowlisted `oem*.inf` / DISM `/StartComponentCleanup` execution in `uac_worker`.
+
 ## [0.12.0] - 2026-12-03
 
 ### Added

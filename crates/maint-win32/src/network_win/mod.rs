@@ -21,7 +21,8 @@ pub use probe_tables::{
     TcpStatsSummary, UdpEndpointRow,
 };
 pub use services::{
-    query_service_state, start_service_by_name, IpInterfaceWatcher, WinServiceState,
+    query_service_state, start_service_by_name, IpInterfaceWatcher, ScopedServicePauseGuard,
+    WinServiceState,
 };
 pub use winhttp::{
     broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,

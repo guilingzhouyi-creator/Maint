@@ -4,7 +4,10 @@ use crate::wmi_storage::query_physical_disks_health;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadPriority, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 
 /// Scoped RAII guard shifting the current worker thread into Windows background I/O & CPU scheduling mode.
@@ -31,6 +34,57 @@ impl Drop for BackgroundThreadPriorityGuard {
             // SAFETY: restores thread priority changed by `THREAD_MODE_BACKGROUND_BEGIN` on this same thread.
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    }
+}
+
+/// Scoped RAII guard opting the current process into Windows 11 Efficiency Mode (EcoQoS)
+/// (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) for low-impact background polling.
+pub struct ProcessEcoQosGuard {
+    active: bool,
+}
+
+impl ProcessEcoQosGuard {
+    #[must_use]
+    pub fn enter(enabled: bool) -> Self {
+        if !enabled {
+            return Self { active: false };
+        }
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        // SAFETY: `GetCurrentProcess()` pseudo-handle + initialized `PROCESS_POWER_THROTTLING_STATE`.
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            ) != 0
+        };
+        Self { active: ok }
+    }
+}
+
+impl Drop for ProcessEcoQosGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: 0,
+            };
+            // SAFETY: clears execution speed throttling bit on process exit/guard drop.
+            unsafe {
+                let _ = SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&raw const state).cast(),
+                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                );
             }
         }
     }
@@ -69,5 +123,7 @@ mod tests {
     fn background_thread_priority_guard_enters_and_drops_cleanly() {
         let _disabled = BackgroundThreadPriorityGuard::enter(false);
         let _enabled = BackgroundThreadPriorityGuard::enter(true);
+        let _eco_off = ProcessEcoQosGuard::enter(false);
+        let _eco_on = ProcessEcoQosGuard::enter(true);
     }
 }

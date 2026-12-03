@@ -23,12 +23,12 @@ pub use network_cfg::{
     PortsConfig, RegisteredService, RetiredPort, WslPortProxyCfg,
 };
 pub use policy::{
-    AgentAdapterSpec, AutoGcCfg, ContextGovCfg, DaemonScheduleCfg, DeployPipelineCfg,
-    DevMemorySyncCfg, DohDefaultsCfg, DohGuardPolicyCfg, GeminiGovCfg, HardwareGuardCfg,
-    HotReloadCfg, HttpClientPolicyCfg, InferenceGovCfg, LocaleTriplet, McpProfileCfg,
-    MemoryBridgeCfg, NetworkLogRotationCfg, NetworkProfileCfg, Policy, RuntimeMonCfg,
-    RuntimePoolsCfg, ScanZoneCfg, ScheduledTaskTemplateSpec, SupervisorPolicyCfg, SystemTuningCfg,
-    TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
+    AgentAdapterSpec, AutoGcCfg, CleanBehaviorCfg, ContextGovCfg, DaemonScheduleCfg,
+    DeployPipelineCfg, DevMemorySyncCfg, DohDefaultsCfg, DohGuardPolicyCfg, GeminiGovCfg,
+    HardwareGuardCfg, HotReloadCfg, HttpClientPolicyCfg, InferenceGovCfg, LocaleTriplet,
+    McpProfileCfg, MemoryBridgeCfg, NetworkLogRotationCfg, NetworkProfileCfg, Policy,
+    RuntimeMonCfg, RuntimePoolsCfg, ScanZoneCfg, ScheduledTaskTemplateSpec, SupervisorPolicyCfg,
+    SystemTuningCfg, TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
     DEFAULT_A6_MIN_REPORT_MB, DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB,
     DEFAULT_CARGO_CAP_RED_MB, DEFAULT_CARGO_CAP_YELLOW_MB, DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
     DEFAULT_CARGO_INCREMENTAL_WINDOW_H, DEFAULT_CARGO_SWEEP_DAYS_GREEN,

@@ -1,6 +1,9 @@
-use super::fs_ops::{is_safe_task_name, remove_dir_no_reparse, validate_scoped_remove_path};
+use super::fs_ops::{
+    is_safe_task_name, remove_dir_no_reparse, validate_installer_msi_path,
+    validate_scoped_remove_path,
+};
 use super::git_ops::is_allowed_git_repo;
-use super::sys_ops::{is_safe_defender_exclusion, is_valid_msi_guid};
+use super::sys_ops::{is_safe_defender_exclusion, is_valid_msi_guid, is_valid_oem_inf};
 use super::*;
 
 #[test]
@@ -29,6 +32,19 @@ fn allowlist_validators_block_injections() {
         home,
         &policy
     ));
+
+    assert!(is_valid_oem_inf("oem54.inf"));
+    assert!(is_valid_oem_inf("OEM102.INF"));
+    assert!(!is_valid_oem_inf("oem54.inf /force"));
+    assert!(!is_valid_oem_inf(r"..\oem54.inf"));
+    assert!(!is_valid_oem_inf("acpivpc.inf"));
+
+    let win_dir = Path::new(r"C:\Windows");
+    assert!(validate_installer_msi_path(r"C:\Windows\Installer\12ab34.msi", win_dir).is_some());
+    assert!(validate_installer_msi_path(r"C:\Windows\Installer\patch1.msp", win_dir).is_some());
+    assert!(validate_installer_msi_path(r"C:\Windows\Installer\sub\bad.msi", win_dir).is_none());
+    assert!(validate_installer_msi_path(r"C:\Windows\Installer\..\evil.msi", win_dir).is_none());
+    assert!(validate_installer_msi_path(r"C:\Windows\Installer\run.exe", win_dir).is_none());
 }
 
 #[test]

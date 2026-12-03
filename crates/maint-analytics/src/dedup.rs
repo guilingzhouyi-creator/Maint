@@ -6,10 +6,11 @@ use maint_core::{
 };
 use maint_win32::filesystem_ntfs::{
     is_file_locked, is_refs_volume_path, is_rotational_disk, query_file_first_lcn,
-    walk_files_worksteal,
+    walk_files_worksteal, WalkFileMeta,
 };
 use maint_win32::memory_pdh::round_n;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
+use maint_win32::{enum_ntfs_mft_frn_index, is_current_process_admin, VolumeScanBackend};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,6 +60,7 @@ pub struct DedupOpts {
     pub ignore_hw_guard: bool,
     pub cache_dir: Option<PathBuf>,
     pub algo: DedupAlgo,
+    pub scan_backend: VolumeScanBackend,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +84,8 @@ pub struct DedupReport {
     pub root: String,
     #[serde(rename = "digestAlgo", default)]
     pub digest_algo: String,
+    #[serde(rename = "scanBackendUsed", default)]
+    pub scan_backend_used: String,
     #[serde(rename = "lbaOrdered", default)]
     pub lba_ordered: bool,
     #[serde(rename = "isRefsVolume")]
@@ -346,8 +350,58 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let is_refs = is_refs_volume_path(&opts.root);
     let is_hdd = is_rotational_disk(&opts.root).unwrap_or(false);
 
-    // Stage 0: Parallel work-stealing NTFS kernel walk + PathTrieArena prefix compression.
-    let walked = if opts.root.is_dir() {
+    // Stage 0: Elevated NTFS fast path via MFT FRN (`FSCTL_ENUM_USN_DATA`), else parallel work-stealing walk.
+    let try_mft = opts.root.is_dir()
+        && !is_refs
+        && matches!(
+            opts.scan_backend,
+            VolumeScanBackend::MftUsnEnum
+                | VolumeScanBackend::Auto if opts.scan_backend == VolumeScanBackend::MftUsnEnum
+                    || is_current_process_admin()
+        );
+    let mut scan_backend_used = "worksteal_dir_walk";
+    let walked: Vec<WalkFileMeta> = if try_mft {
+        if let Some(mft_entries) = enum_ntfs_mft_frn_index(&opts.root, 600_000) {
+            scan_backend_used = "mft_usn_enum";
+            mft_entries
+                .into_par_iter()
+                .filter_map(|e| {
+                    let excluded = e
+                        .path
+                        .components()
+                        .any(|c| c.as_os_str().to_str().is_some_and(is_excluded_dedup_dir));
+                    if excluded || policy.is_protected_path(&e.path) {
+                        return None;
+                    }
+                    let meta = std::fs::symlink_metadata(&e.path).ok()?;
+                    if !meta.is_file() || meta.len() < min_bytes {
+                        return None;
+                    }
+                    let write_ft = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| {
+                            d.as_nanos()
+                                .saturating_div(100)
+                                .saturating_add(116_444_736_000_000_000)
+                                .min(u64::MAX as u128) as u64
+                        });
+                    Some(WalkFileMeta {
+                        path: e.path,
+                        len: meta.len(),
+                        write_ft,
+                        file_id: e.frn,
+                        attributes: e.attributes,
+                    })
+                })
+                .collect()
+        } else {
+            walk_files_worksteal(&opts.root, hw.effective_threads, &|nm, p| {
+                !is_excluded_dedup_dir(nm) && !policy.is_protected_path(p)
+            })
+        }
+    } else if opts.root.is_dir() {
         walk_files_worksteal(&opts.root, hw.effective_threads, &|nm, p| {
             !is_excluded_dedup_dir(nm) && !policy.is_protected_path(p)
         })
@@ -566,6 +620,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         ok: true,
         root: opts.root.display().to_string(),
         digest_algo: algo.as_str().to_owned(),
+        scan_backend_used: scan_backend_used.to_owned(),
         lba_ordered: is_hdd,
         is_refs_volume: is_refs,
         dry_run: opts.dry_run,

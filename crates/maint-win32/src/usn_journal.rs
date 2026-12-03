@@ -11,8 +11,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
-    USN_RECORD_V2,
+    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
+    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_RECORD_V2,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -275,6 +275,231 @@ pub fn read_usn_dirty_parents(
         unique_parent_frns: frns.into_iter().collect(),
         dirty_paths: dirty_set.into_iter().collect(),
     })
+}
+
+/// Traversal backend selector for volume/directory scanning (`Auto` uses MFT FRN on elevated NTFS volumes,
+/// transparently falling back to `WorkstealDirWalk` on ReFS or unprivileged Medium-IL handles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeScanBackend {
+    #[default]
+    Auto,
+    MftUsnEnum,
+    WorkstealDirWalk,
+}
+
+/// File entry materialized from a single-pass `FSCTL_ENUM_USN_DATA` MFT FRN scan.
+#[derive(Debug, Clone)]
+pub struct MftFrnFileEntry {
+    pub path: std::path::PathBuf,
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub attributes: u32,
+}
+
+#[derive(Default)]
+struct FrnIdHasher(u64);
+
+impl std::hash::Hasher for FrnIdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Reconstruct file paths under `root` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`)
+/// without recursive directory `CreateFileW` opens. Gracefully returns `None` on ReFS, unprivileged
+/// Medium-IL handles, or non-root / malformed paths so callers fall back to `walk_files_worksteal`.
+#[must_use]
+pub fn enum_ntfs_mft_frn_index(
+    root: &std::path::Path,
+    max_records: usize,
+) -> Option<Vec<MftFrnFileEntry>> {
+    use std::collections::HashMap;
+    use std::hash::BuildHasherDefault;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let abs = std::path::absolute(root).ok()?;
+    let abs_s = abs.to_string_lossy();
+    let clean = abs_s.strip_prefix(r"\\?\").unwrap_or(&abs_s);
+    let bytes = clean.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let drv_letter = (bytes[0] as char).to_ascii_uppercase();
+    let drv_colon = format!("{drv_letter}:");
+    let drv_root = format!("{drv_letter}:\\");
+    if crate::filesystem_ntfs::is_refs_volume_path(&abs) {
+        return None;
+    }
+
+    let h = open_volume_handle(&drv_colon)?;
+    let mut med = MFT_ENUM_DATA_V0 {
+        StartFileReferenceNumber: 0,
+        LowUsn: 0,
+        HighUsn: i64::MAX,
+    };
+    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+    const SLAB_U64S: usize = 8192;
+    if raw_buf.len() < SLAB_U64S {
+        raw_buf.resize(SLAB_U64S, 0);
+    }
+    let buf_bytes = raw_buf.len() * std::mem::size_of::<u64>();
+
+    type FrnMap = HashMap<u64, (u64, maint_core::CompactName), BuildHasherDefault<FrnIdHasher>>;
+    let mut dir_nodes: FrnMap = HashMap::with_capacity_and_hasher(16_384, Default::default());
+    let mut raw_files: Vec<(u64, maint_core::CompactName, u64, u32)> = Vec::with_capacity(32_768);
+    let rec_cap = max_records.clamp(1024, 1_500_000);
+    let mut seen_records = 0usize;
+
+    loop {
+        let mut ret = 0u32;
+        // SAFETY: `h` open volume handle; `med` and 8-byte aligned `raw_buf` valid.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_ENUM_USN_DATA,
+                (&raw const med).cast(),
+                std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
+                raw_buf.as_mut_ptr().cast(),
+                buf_bytes as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (ret as usize) <= 8 {
+            if seen_records == 0 && ok == 0 {
+                // SAFETY: closes volume handle when FSCTL fails on first read.
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return None;
+            }
+            break;
+        }
+        let valid_bytes = (ret as usize).min(buf_bytes);
+        // SAFETY: `raw_buf` initialized for `valid_bytes`.
+        let byte_view =
+            unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), valid_bytes) };
+        let next_start = u64::from_le_bytes([
+            byte_view[0],
+            byte_view[1],
+            byte_view[2],
+            byte_view[3],
+            byte_view[4],
+            byte_view[5],
+            byte_view[6],
+            byte_view[7],
+        ]);
+
+        let mut off = 8usize;
+        while off + std::mem::size_of::<USN_RECORD_V2>() <= valid_bytes {
+            // SAFETY: offset bounds checked above.
+            let rec = unsafe { &*(byte_view.as_ptr().add(off).cast::<USN_RECORD_V2>()) };
+            let rlen = rec.RecordLength as usize;
+            if rlen < 60 || off + rlen > valid_bytes {
+                break;
+            }
+            if rec.MajorVersion == 2 && (rec.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                let fn_off = rec.FileNameOffset as usize;
+                let fn_bytes = rec.FileNameLength as usize;
+                if fn_off >= 60 && off + fn_off + fn_bytes <= valid_bytes && fn_bytes >= 2 {
+                    let wchar_cnt = fn_bytes / 2;
+                    // SAFETY: even UTF-16 slice bounded inside `byte_view`.
+                    let wslice = unsafe {
+                        std::slice::from_raw_parts(
+                            byte_view.as_ptr().add(off + fn_off).cast::<u16>(),
+                            wchar_cnt,
+                        )
+                    };
+                    let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(wslice);
+                    let cname = maint_core::CompactName::from(nm);
+                    let frn = rec.FileReferenceNumber;
+                    let pfrn = rec.ParentFileReferenceNumber;
+                    if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        dir_nodes.insert(frn, (pfrn, cname));
+                    } else {
+                        raw_files.push((pfrn, cname, frn, rec.FileAttributes));
+                    }
+                }
+            }
+            seen_records += 1;
+            if seen_records >= rec_cap {
+                break;
+            }
+            off += rlen;
+        }
+        if seen_records >= rec_cap || next_start <= med.StartFileReferenceNumber {
+            break;
+        }
+        med.StartFileReferenceNumber = next_start;
+    }
+
+    // SAFETY: closes valid volume handle.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+
+    let root_norm_low = clean.trim_end_matches('\\').to_ascii_lowercase();
+    let is_drive_root = root_norm_low.len() == 2;
+    let mut out = Vec::with_capacity(raw_files.len().min(16_384));
+    let mut seg_stack: Vec<&str> = Vec::with_capacity(24);
+    let mut path_str = String::with_capacity(192);
+
+    for (pfrn, fname, frn, attrs) in raw_files {
+        seg_stack.clear();
+        let mut cur_frn = pfrn;
+        let mut reached_root = false;
+        for _ in 0..64 {
+            if (cur_frn & 0x0000_FFFF_FFFF_FFFF) == 5 {
+                reached_root = true;
+                break;
+            }
+            let Some((next_p, dir_nm)) = dir_nodes.get(&cur_frn) else {
+                break;
+            };
+            seg_stack.push(dir_nm.as_str());
+            if *next_p == cur_frn {
+                break;
+            }
+            cur_frn = *next_p;
+        }
+        if !reached_root {
+            continue;
+        }
+        path_str.clear();
+        path_str.push_str(&drv_root);
+        for seg in seg_stack.iter().rev() {
+            path_str.push_str(seg);
+            path_str.push('\\');
+        }
+        path_str.push_str(fname.as_str());
+        if !is_drive_root {
+            let low = path_str.to_ascii_lowercase();
+            let prefix_len = root_norm_low.len();
+            if !low.starts_with(&root_norm_low)
+                || low.as_bytes().get(prefix_len).copied() != Some(b'\\')
+            {
+                continue;
+            }
+        }
+        out.push(MftFrnFileEntry {
+            path: std::path::PathBuf::from(&path_str),
+            frn,
+            parent_frn: pfrn,
+            attributes: attrs,
+        });
+    }
+    Some(out)
 }
 
 #[cfg(test)]

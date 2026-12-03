@@ -1,0 +1,527 @@
+//! Read-only system storage auditors for Windows Installer (`%WINDIR%\Installer`)
+//! and Windows DriverStore (`DriverStore\FileRepository` redundant OEM INFs).
+
+use crate::filesystem_ntfs::get_dir_stats_fast;
+use crate::os_env::{decode_win_cli_bytes, run_command_capture_bounded, to_wide_nul};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
+use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
+    MsiEnumPatchesExW, MsiEnumProductsExW, MsiGetPatchInfoExW, MsiGetProductInfoExW,
+    INSTALLPROPERTY_LOCALPACKAGE, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_ALL, MSIPATCHSTATE_ALL,
+};
+use winreg::enums::HKEY_LOCAL_MACHINE;
+use winreg::RegKey;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanedMsiItem {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MsiAuditReport {
+    pub installer_dir: PathBuf,
+    pub registered_package_count: usize,
+    pub total_installer_bytes: u64,
+    pub orphan_total_bytes: u64,
+    pub orphans: Vec<OrphanedMsiItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleDriverPkg {
+    pub published_name: String,
+    pub original_name: String,
+    pub provider: String,
+    pub version_str: String,
+    pub driver_store_dir: Option<PathBuf>,
+    pub estimated_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverStoreAuditReport {
+    pub enumerated_drivers: usize,
+    pub active_inf_count: usize,
+    pub total_stale_bytes: u64,
+    pub stale_packages: Vec<StaleDriverPkg>,
+}
+
+fn wide_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Enumerate all active Windows Installer `LocalPackage` paths via `msi.dll` (`MsiEnumProductsExW` + `MsiEnumPatchesExW`).
+#[must_use]
+pub fn collect_registered_msi_packages() -> HashSet<String> {
+    let mut out = HashSet::with_capacity(256);
+    let mut prod_code = [0u16; 40];
+    let mut ctx: MSIINSTALLCONTEXT = 0;
+    let mut sid_buf = [0u16; 256];
+    let mut val_buf = [0u16; 520];
+
+    let mut idx = 0u32;
+    loop {
+        let mut sid_len = sid_buf.len() as u32;
+        // SAFETY: enumerates all MSI contexts (`MSIINSTALLCONTEXT_ALL`), output buffers fixed/bounds-checked.
+        let rc = unsafe {
+            MsiEnumProductsExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                MSIINSTALLCONTEXT_ALL as u32,
+                idx,
+                prod_code.as_mut_ptr(),
+                &mut ctx,
+                sid_buf.as_mut_ptr(),
+                &mut sid_len,
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        let sid_ptr = if sid_len > 0 {
+            sid_buf.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let mut vlen = val_buf.len() as u32;
+        // SAFETY: `prod_code` is NUL-terminated GUID returned by `MsiEnumProductsExW`.
+        if unsafe {
+            MsiGetProductInfoExW(
+                prod_code.as_ptr(),
+                sid_ptr,
+                ctx,
+                INSTALLPROPERTY_LOCALPACKAGE,
+                val_buf.as_mut_ptr(),
+                &mut vlen,
+            )
+        } == 0
+        {
+            let p = wide_z_to_string(&val_buf[..vlen.min(val_buf.len() as u32) as usize]);
+            if !p.is_empty() {
+                if let Some(leaf) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
+                    out.insert(leaf.to_ascii_lowercase());
+                }
+                out.insert(p.to_ascii_lowercase());
+            }
+        }
+        idx += 1;
+    }
+
+    let mut patch_code = [0u16; 40];
+    let mut target_prod = [0u16; 40];
+    let mut p_idx = 0u32;
+    loop {
+        let mut sid_len = sid_buf.len() as u32;
+        // SAFETY: enumerates all MSI patches across contexts (`MSIPATCHSTATE_ALL`).
+        let rc = unsafe {
+            MsiEnumPatchesExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                MSIINSTALLCONTEXT_ALL as u32,
+                MSIPATCHSTATE_ALL as u32,
+                p_idx,
+                patch_code.as_mut_ptr(),
+                target_prod.as_mut_ptr(),
+                &mut ctx,
+                sid_buf.as_mut_ptr(),
+                &mut sid_len,
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        let sid_ptr = if sid_len > 0 {
+            sid_buf.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let mut vlen = val_buf.len() as u32;
+        // SAFETY: `patch_code` & `target_prod` NUL-terminated GUIDs returned above.
+        if unsafe {
+            MsiGetPatchInfoExW(
+                patch_code.as_ptr(),
+                target_prod.as_ptr(),
+                sid_ptr,
+                ctx,
+                INSTALLPROPERTY_LOCALPACKAGE,
+                val_buf.as_mut_ptr(),
+                &mut vlen,
+            )
+        } == 0
+        {
+            let p = wide_z_to_string(&val_buf[..vlen.min(val_buf.len() as u32) as usize]);
+            if !p.is_empty() {
+                if let Some(leaf) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
+                    out.insert(leaf.to_ascii_lowercase());
+                }
+                out.insert(p.to_ascii_lowercase());
+            }
+        }
+        p_idx += 1;
+    }
+    out
+}
+
+/// Pure helper computing orphaned `.msi`/`.msp` packages by comparing physical files against `registered_low`.
+#[must_use]
+pub fn diff_orphaned_msi_files(
+    disk_files: &[(PathBuf, u64)],
+    registered_low: &HashSet<String>,
+) -> Vec<OrphanedMsiItem> {
+    if registered_low.is_empty() {
+        return Vec::new();
+    }
+    let mut orphans = Vec::new();
+    for (p, sz) in disk_files {
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("msi") && !ext.eq_ignore_ascii_case("msp") {
+            continue;
+        }
+        let full_low = p.to_string_lossy().to_ascii_lowercase();
+        let leaf_low = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !registered_low.contains(&full_low) && !registered_low.contains(&leaf_low) {
+            orphans.push(OrphanedMsiItem {
+                path: p.clone(),
+                size_bytes: *sz,
+                kind: ext.to_ascii_lowercase(),
+            });
+        }
+    }
+    orphans.sort_by_key(|x| std::cmp::Reverse(x.size_bytes));
+    orphans
+}
+
+/// Read-only audit of `%WINDIR%\Installer` orphaned `.msi`/`.msp` files (`PatchCleaner`-aligned).
+#[must_use]
+pub fn scan_orphaned_msi_packages(win_dir: &Path) -> MsiAuditReport {
+    let installer_dir = win_dir.join("Installer");
+    let mut rep = MsiAuditReport {
+        installer_dir: installer_dir.clone(),
+        ..Default::default()
+    };
+    if !installer_dir.is_dir() {
+        return rep;
+    }
+    let registered = collect_registered_msi_packages();
+    rep.registered_package_count = registered.len();
+    if registered.is_empty() {
+        return rep;
+    }
+    let mut disk_files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&installer_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.is_file() {
+                    let sz = meta.len();
+                    rep.total_installer_bytes = rep.total_installer_bytes.saturating_add(sz);
+                    disk_files.push((p, sz));
+                }
+            }
+        }
+    }
+    rep.orphans = diff_orphaned_msi_files(&disk_files, &registered);
+    rep.orphan_total_bytes = rep.orphans.iter().map(|o| o.size_bytes).sum();
+    rep
+}
+
+/// Collect bound driver `InfPath` leaf names (`oem*.inf`) across all PnP class instances in HKLM Registry (`<3 ms`).
+#[must_use]
+pub fn collect_active_class_inf_names() -> HashSet<String> {
+    let mut active = HashSet::with_capacity(128);
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(classes) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Control\Class") else {
+        return active;
+    };
+    for cls_name in classes.enum_keys().flatten() {
+        let Ok(cls_key) = classes.open_subkey(&cls_name) else {
+            continue;
+        };
+        for inst_name in cls_key.enum_keys().flatten() {
+            let Ok(inst_key) = cls_key.open_subkey(&inst_name) else {
+                continue;
+            };
+            if let Ok(inf) = inst_key.get_value::<String, _>("InfPath") {
+                let clean = inf.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    active.insert(clean);
+                }
+            }
+        }
+    }
+    active
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedPnpDriver {
+    published_name: String,
+    original_name: String,
+    provider: String,
+    version_str: String,
+}
+
+fn parse_version_tuple(raw: &str) -> (u64, u64, u64, u64, u64) {
+    let mut ver_parts = (0u64, 0u64, 0u64, 0u64);
+    let mut date_key = 0u64;
+    for tok in raw.split_whitespace() {
+        if tok.contains('/') {
+            let nums: Vec<u64> = tok
+                .split('/')
+                .filter_map(|s| s.parse::<u64>().ok())
+                .collect();
+            if nums.len() == 3 {
+                date_key = nums[2] * 10_000 + nums[0] * 100 + nums[1];
+            }
+        } else if tok.contains('.') {
+            let nums: Vec<u64> = tok
+                .split('.')
+                .filter_map(|s| s.parse::<u64>().ok())
+                .collect();
+            if !nums.is_empty() {
+                ver_parts = (
+                    nums.first().copied().unwrap_or(0),
+                    nums.get(1).copied().unwrap_or(0),
+                    nums.get(2).copied().unwrap_or(0),
+                    nums.get(3).copied().unwrap_or(0),
+                );
+            }
+        }
+    }
+    (ver_parts.0, ver_parts.1, ver_parts.2, ver_parts.3, date_key)
+}
+
+fn parse_oem_num(pub_inf: &str) -> u32 {
+    let low = pub_inf.trim().to_ascii_lowercase();
+    low.strip_prefix("oem")
+        .and_then(|s| s.strip_suffix(".inf"))
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Pure parser & stale filter over `pnputil /enum-drivers` output (`DriverStoreExplorer` model):
+/// keeps the newest package per `(original_name, provider)` AND preserves any INF still bound in `active_infs_low`.
+#[must_use]
+pub fn parse_pnputil_enum_drivers_and_find_stale(
+    stdout: &str,
+    active_infs_low: &HashSet<String>,
+) -> (usize, Vec<StaleDriverPkg>) {
+    let mut all: Vec<ParsedPnpDriver> = Vec::new();
+    let mut cur = ParsedPnpDriver::default();
+
+    let flush_cur = |item: &mut ParsedPnpDriver, out: &mut Vec<ParsedPnpDriver>| {
+        if !item.published_name.is_empty() && !item.original_name.is_empty() {
+            out.push(std::mem::take(item));
+        } else {
+            *item = ParsedPnpDriver::default();
+        }
+    };
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush_cur(&mut cur, &mut all);
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let key = lhs.trim().to_ascii_lowercase();
+        let val = rhs.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "published name" || key.contains("发布名称") {
+            if !cur.published_name.is_empty() {
+                flush_cur(&mut cur, &mut all);
+            }
+            cur.published_name = val.to_owned();
+        } else if key == "original name" || key.contains("原始名称") {
+            cur.original_name = val.to_owned();
+        } else if key == "provider name" || key.contains("提供程序名称") {
+            cur.provider = val.to_owned();
+        } else if key == "driver version" || key.contains("驱动程序版本") {
+            cur.version_str = val.to_owned();
+        }
+    }
+    flush_cur(&mut cur, &mut all);
+
+    let total = all.len();
+    let mut groups: BTreeMap<(String, String), Vec<ParsedPnpDriver>> = BTreeMap::new();
+    for drv in all {
+        groups
+            .entry((
+                drv.original_name.to_ascii_lowercase(),
+                drv.provider.to_ascii_lowercase(),
+            ))
+            .or_default()
+            .push(drv);
+    }
+
+    let mut stale = Vec::new();
+    for (_key, mut list) in groups {
+        if list.len() < 2 {
+            continue;
+        }
+        list.sort_by(|a, b| {
+            let ka = (
+                parse_version_tuple(&a.version_str),
+                parse_oem_num(&a.published_name),
+            );
+            let kb = (
+                parse_version_tuple(&b.version_str),
+                parse_oem_num(&b.published_name),
+            );
+            kb.cmp(&ka)
+        });
+        for old in list.into_iter().skip(1) {
+            let pub_low = old.published_name.to_ascii_lowercase();
+            if parse_oem_num(&pub_low) == 0 || active_infs_low.contains(&pub_low) {
+                continue;
+            }
+            stale.push(StaleDriverPkg {
+                published_name: old.published_name,
+                original_name: old.original_name,
+                provider: old.provider,
+                version_str: old.version_str,
+                driver_store_dir: None,
+                estimated_bytes: 0,
+            });
+        }
+    }
+    (total, stale)
+}
+
+/// Resolve `%WINDIR%\System32\DriverStore\FileRepository\<pkg>` folder via `SetupGetInfDriverStoreLocationW` and measure bytes.
+#[must_use]
+pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBuf, u64)> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let inf_path = Path::new(&sys_root).join("INF").join(published_inf_name);
+    let wide_inf = to_wide_nul(&inf_path);
+    let mut buf = [0u16; 520];
+    let mut req = 0u32;
+    // SAFETY: NUL-terminated INF path, initialized mutable UTF-16 output buffer.
+    let ok = unsafe {
+        SetupGetInfDriverStoreLocationW(
+            wide_inf.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut req,
+        ) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let inf_store = wide_z_to_string(&buf);
+    let pkg_dir = Path::new(&inf_store).parent()?.to_path_buf();
+    if !pkg_dir.is_dir() {
+        return None;
+    }
+    let sz = get_dir_stats_fast(&pkg_dir, false).logical_bytes;
+    Some((pkg_dir, sz))
+}
+
+/// Read-only audit of redundant old third-party DriverStore packages (`oem*.inf`).
+#[must_use]
+pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
+    let active = collect_active_class_inf_names();
+    let mut rep = DriverStoreAuditReport {
+        active_inf_count: active.len(),
+        ..Default::default()
+    };
+    let Some((ok, raw)) = run_command_capture_bounded(
+        "pnputil.exe",
+        &["/enum-drivers"],
+        None,
+        std::time::Duration::from_millis(5_000),
+    ) else {
+        return rep;
+    };
+    if !ok {
+        return rep;
+    }
+    let stdout = decode_win_cli_bytes(&raw);
+    let (total, mut stale) = parse_pnputil_enum_drivers_and_find_stale(&stdout, &active);
+    rep.enumerated_drivers = total;
+    for item in &mut stale {
+        if let Some((dir, sz)) = query_driver_store_pkg_folder(&item.published_name) {
+            item.driver_store_dir = Some(dir);
+            item.estimated_bytes = sz;
+            rep.total_stale_bytes = rep.total_stale_bytes.saturating_add(sz);
+        }
+    }
+    stale.sort_by_key(|s| std::cmp::Reverse(s.estimated_bytes));
+    rep.stale_packages = stale;
+    rep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_orphaned_msi_files_excludes_registered_and_keeps_unreferenced() {
+        let mut reg = HashSet::new();
+        reg.insert(r"c:\windows\installer\11111.msi".to_owned());
+        reg.insert("22222.msp".to_owned());
+        let disk = vec![
+            (PathBuf::from(r"C:\Windows\Installer\11111.msi"), 1_000_000),
+            (PathBuf::from(r"C:\Windows\Installer\22222.msp"), 2_000_000),
+            (PathBuf::from(r"C:\Windows\Installer\dead9.msi"), 9_500_000),
+            (PathBuf::from(r"C:\Windows\Installer\notes.txt"), 500),
+        ];
+        let orphans = diff_orphaned_msi_files(&disk, &reg);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(
+            orphans[0].path,
+            PathBuf::from(r"C:\Windows\Installer\dead9.msi")
+        );
+        assert_eq!(orphans[0].kind, "msi");
+        assert_eq!(orphans[0].size_bytes, 9_500_000);
+    }
+
+    #[test]
+    fn pnputil_parser_retains_newest_and_active_infs_and_flags_older_duplicates() {
+        let sample = "\
+Published Name:     oem57.inf
+Original Name:      acpivpc.inf
+Provider Name:      Lenovo
+Driver Version:     05/19/2026 15.11.30.14
+
+Published Name:     oem54.inf
+Original Name:      acpivpc.inf
+Provider Name:      Lenovo
+Driver Version:     08/14/2025 15.11.30.11
+
+Published Name:     oem12.inf
+Original Name:      nv_dispig.inf
+Provider Name:      NVIDIA
+Driver Version:     01/10/2025 32.0.15.6636
+
+Published Name:     oem19.inf
+Original Name:      nv_dispig.inf
+Provider Name:      NVIDIA
+Driver Version:     03/01/2026 32.0.15.7216
+";
+        let mut active = HashSet::new();
+        active.insert("oem12.inf".to_owned()); // Active bound older NV driver must NEVER be flagged.
+        let (total, stale) = parse_pnputil_enum_drivers_and_find_stale(sample, &active);
+        assert_eq!(total, 4);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].published_name, "oem54.inf");
+    }
+}

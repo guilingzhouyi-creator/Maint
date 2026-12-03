@@ -9,7 +9,8 @@ pub use git_ops::GitCommitSpec;
 use chrono::Utc;
 use fs_ops::{
     ensure_start_resident_daemons, execute_elevated_cache_cleanup, execute_scoped_removals,
-    sync_file_pair_with_purgatory, wait_stop_resident_daemons, ReclaimAccumulator,
+    quarantine_orphaned_msi_files, sync_file_pair_with_purgatory, wait_stop_resident_daemons,
+    ReclaimAccumulator,
 };
 use git_ops::execute_git_commit;
 use maint_analytics::gc::{
@@ -96,6 +97,12 @@ pub struct UacPlan {
     pub manual_log_note: Option<String>,
     #[serde(rename = "gitCommits")]
     pub git_commits: Vec<GitCommitSpec>,
+    #[serde(rename = "dismComponentCleanup")]
+    pub dism_component_cleanup: bool,
+    #[serde(rename = "removeStaleDrivers")]
+    pub remove_stale_drivers: Vec<String>,
+    #[serde(rename = "quarantineOrphanMsi")]
+    pub quarantine_orphan_msi: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +173,14 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
             items: &mut items,
         };
         execute_elevated_cache_cleanup(&plan, &policy, &mut reclaim, &mut executed);
+        quarantine_orphaned_msi_files(
+            &plan,
+            &out_dir,
+            &op_id,
+            &mut reclaim,
+            &mut executed,
+            &mut errors,
+        );
         apply_task_and_msi_actions(&plan, &out_dir, &mut executed, &mut errors);
         apply_system_tuning(&plan, &policy, &out_dir, &mut executed, &mut errors);
         compact_plan_vhdx(

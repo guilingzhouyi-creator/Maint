@@ -410,6 +410,9 @@ pub(crate) enum Cmd {
         /// Digest algorithm (`blake3` default SIMD fast hash, or `sha256`)
         #[arg(long, default_value = "blake3")]
         algo: String,
+        /// Volume traversal backend (`auto`, `mft`, or `worksteal`)
+        #[arg(long, default_value = "auto")]
+        scan_backend: String,
     },
     #[cfg(feature = "dev-ops")]
     /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report

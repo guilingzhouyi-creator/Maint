@@ -16,11 +16,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_GET_EXTERNAL_BACKING, FSCTL_GET_RETRIEVAL_POINTERS, IOCTL_STORAGE_QUERY_PROPERTY,
-    WOF_EXTERNAL_INFO,
+    FILE_ALLOCATED_RANGE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_EXTERNAL_BACKING,
+    FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
+    FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY, WOF_EXTERNAL_INFO,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
 
 const DRIVE_FIXED_U32: u32 = 3;
 const WOF_COMPRESSION_LZX: u32 = 1;
@@ -1421,6 +1422,230 @@ pub fn query_drive_free_gb(root: &str) -> Option<f64> {
     }
 }
 
+/// Empty the Windows Recycle Bin silently without UI confirmations (`SHEmptyRecycleBinW`).
+pub fn empty_recycle_bin_safe(drive_root: Option<&str>) -> Result<()> {
+    const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
+    const SHERB_NOPROGRESSUI: u32 = 0x0000_0002;
+    const SHERB_NOSOUND: u32 = 0x0000_0004;
+    if let Some((bytes, items)) = query_recycle_bin_bytes(drive_root) {
+        if bytes == 0 && items == 0 {
+            return Ok(());
+        }
+    }
+    let wide = drive_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let mut root = raw.replace('/', "\\");
+            if !root.ends_with('\\') {
+                root.push('\\');
+            }
+            to_wide_nul(&root)
+        });
+    let ptr = wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    // SAFETY: null or NUL-terminated drive root; silent non-interactive flags.
+    let hr = unsafe {
+        SHEmptyRecycleBinW(
+            std::ptr::null_mut(),
+            ptr,
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        )
+    };
+    if hr == 0 || hr == -2147418113_i32 {
+        Ok(())
+    } else {
+        Err(MaintError::Win32 {
+            api: "SHEmptyRecycleBinW",
+            code: hr as u32,
+            detail: drive_root.unwrap_or("all").to_owned(),
+        })
+    }
+}
+
+/// Convert zero-filled allocated byte runs `>= min_zero_run` inside an unlocked regular file into NTFS/ReFS
+/// sparse holes via `FSCTL_SET_SPARSE` + `FSCTL_QUERY_ALLOCATED_RANGES` + `FSCTL_SET_ZERO_DATA`.
+/// Returns reclaimed physical bytes.
+pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+
+    let min_run = min_zero_run.max(65_536);
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() < min_run || is_file_locked(path) {
+        return Ok(0);
+    }
+    let total_len = meta.len();
+    let before_phys = get_physical_file_size(path).unwrap_or(total_len);
+    let wide = to_extended_wide(path);
+    // SAFETY: NUL-terminated extended path opened exclusively for sparse punch IOCTLs.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(MaintError::Win32 {
+            api: "CreateFileW(sparse_punch)",
+            code,
+            detail: path.display().to_string(),
+        });
+    }
+    let mut ret = 0u32;
+    // SAFETY: valid RW handle to regular file; marks sparse attribute.
+    let ok_sparse = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut ret,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    if !ok_sparse {
+        let code = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if matches!(code, 1 | 50) {
+            return Ok(0);
+        }
+        return Err(MaintError::Win32 {
+            api: "DeviceIoControl(FSCTL_SET_SPARSE)",
+            code,
+            detail: path.display().to_string(),
+        });
+    }
+
+    let query_range = FILE_ALLOCATED_RANGE_BUFFER {
+        FileOffset: 0,
+        Length: total_len.min(i64::MAX as u64) as i64,
+    };
+    let mut alloc_ranges = [FILE_ALLOCATED_RANGE_BUFFER::default(); 64];
+    let mut bytes_out = 0u32;
+    // SAFETY: valid handle & initialized query/output range buffers.
+    let ok_q = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_QUERY_ALLOCATED_RANGES,
+            (&raw const query_range).cast(),
+            std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
+            alloc_ranges.as_mut_ptr().cast(),
+            std::mem::size_of_val(&alloc_ranges) as u32,
+            &mut bytes_out,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    let n_ranges = if ok_q {
+        (bytes_out as usize) / std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>()
+    } else {
+        alloc_ranges[0] = query_range;
+        1
+    };
+    let ranges_owned: Vec<(u64, u64)> = alloc_ranges[..n_ranges]
+        .iter()
+        .filter_map(|r| {
+            (r.FileOffset >= 0 && r.Length > 0).then_some((r.FileOffset as u64, r.Length as u64))
+        })
+        .collect();
+    // SAFETY: close win32 RW handle before opening buffered reader, or keep handle? Reopen below after scanning.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+
+    let mut zero_holes: Vec<(u64, u64)> = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut chunk = [0u8; 65_536];
+        for (start, len) in ranges_owned {
+            if len < min_run || f.seek(SeekFrom::Start(start)).is_err() {
+                continue;
+            }
+            let mut cur_off = start;
+            let end_off = start.saturating_add(len);
+            let mut run_start: Option<u64> = None;
+            while cur_off < end_off {
+                let want = ((end_off - cur_off) as usize).min(chunk.len());
+                let Ok(nr) = f.read(&mut chunk[..want]) else {
+                    break;
+                };
+                if nr == 0 {
+                    break;
+                }
+                let all_zero = chunk[..nr].iter().all(|&b| b == 0);
+                if all_zero {
+                    if run_start.is_none() {
+                        run_start = Some(cur_off);
+                    }
+                } else if let Some(rs) = run_start.take() {
+                    if cur_off - rs >= min_run {
+                        zero_holes.push((rs, cur_off));
+                    }
+                }
+                cur_off += nr as u64;
+            }
+            if let Some(rs) = run_start {
+                if cur_off - rs >= min_run {
+                    zero_holes.push((rs, cur_off));
+                }
+            }
+        }
+    }
+    if zero_holes.is_empty() {
+        return Ok(0);
+    }
+
+    // SAFETY: NUL-terminated path opened RW exclusively for `FSCTL_SET_ZERO_DATA`.
+    let hw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if hw == INVALID_HANDLE_VALUE || hw.is_null() {
+        return Ok(0);
+    }
+    for (zs, ze) in zero_holes {
+        let zinfo = FILE_ZERO_DATA_INFORMATION {
+            FileOffset: zs as i64,
+            BeyondFinalZero: ze as i64,
+        };
+        let mut zret = 0u32;
+        // SAFETY: `hw` valid sparse RW handle, `zinfo` bounds initialized.
+        unsafe {
+            let _ = DeviceIoControl(
+                hw,
+                FSCTL_SET_ZERO_DATA,
+                (&raw const zinfo).cast(),
+                std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut zret,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    // SAFETY: closes RW handle opened above.
+    unsafe {
+        let _ = CloseHandle(hw);
+    }
+    let after_phys = get_physical_file_size(path).unwrap_or(before_phys);
+    Ok(before_phys.saturating_sub(after_phys))
+}
+
 /// Query Recycle Bin total bytes and item count via `SHQueryRecycleBinW` without enumerating `C:\$Recycle.Bin`.
 #[must_use]
 pub fn query_recycle_bin_bytes(drive_root: Option<&str>) -> Option<(u64, u64)> {
@@ -1572,5 +1797,14 @@ mod tests {
         assert_eq!(walked.len(), 2);
         let _ = is_rotational_disk(td.path());
         let _ = query_file_first_lcn(&orig);
+
+        let sparse_f = td.path().join("zero_heavy.log");
+        let mut zdata = vec![0u8; 512 * 1024];
+        zdata[0..4].copy_from_slice(b"HEAD");
+        zdata[512 * 1024 - 4..].copy_from_slice(b"TAIL");
+        if std::fs::write(&sparse_f, &zdata).is_ok() {
+            let reclaimed = punch_zero_ranges_sparse(&sparse_f, 128 * 1024).unwrap_or(0);
+            let _ = reclaimed;
+        }
     }
 }

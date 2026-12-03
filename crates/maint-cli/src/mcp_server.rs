@@ -1691,6 +1691,7 @@ fn exec_dedup(
             ignore_hw_guard: false,
             cache_dir: Some(out_dir.join("state")),
             algo: maint_analytics::dedup::DedupAlgo::from_str_opt(a.algo.as_deref()),
+            ..Default::default()
         },
     )?)
 }

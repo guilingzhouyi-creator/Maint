@@ -177,6 +177,17 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         if os_mem.commit_pct >= commit_warn {
             spike_triggers.push(format!("HIGH_COMMIT({}%)", os_mem.commit_pct));
         }
+        if !opts.dry_run
+            && policy.runtime_monitoring.enable_low_priority_standby_rescue
+            && os_mem.commit_pct
+                >= policy
+                    .runtime_monitoring
+                    .resolved_standby_rescue_commit_pct()
+        {
+            if let Ok(true) = maint_win32::purge_low_priority_standby_list() {
+                spike_triggers.push("STANDBY_LOW_PRIO_PURGE".to_owned());
+            }
+        }
         if delta.standby_squeezed && !post_wake {
             spike_triggers.push(format!("STANDBY_SQUEEZE({}GB)", delta.standby_gb));
         }

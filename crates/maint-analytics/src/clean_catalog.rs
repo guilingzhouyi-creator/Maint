@@ -507,6 +507,8 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
                 trigger_gb: None,
                 lock_procs: e.lock_procs.iter().map(|s| (*s).to_owned()).collect(),
                 requires_capabilities: Vec::new(),
+                detect_paths: Vec::new(),
+                service_deps: Vec::new(),
                 note: if coarse_root {
                     format!("{}（根配置目录仅观察，见精细子缓存规则）", e.note)
                 } else {

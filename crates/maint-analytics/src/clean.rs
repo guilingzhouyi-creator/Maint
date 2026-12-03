@@ -16,10 +16,11 @@ use maint_core::rules::{
 };
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, is_file_locked, query_drive_free_gb, remove_tree_safe,
+    empty_recycle_bin_safe, get_dir_stats_fast, is_file_locked, query_drive_free_gb,
+    query_recycle_bin_bytes, remove_tree_safe,
 };
 use maint_win32::os_env::{run_command_bounded, write_maint_event};
-use maint_win32::snapshot_process_names;
+use maint_win32::{query_locking_processes, snapshot_process_names};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
@@ -244,6 +245,34 @@ impl<'a> CleanRunCtx<'a> {
         self.log_line(&format!(
             "RESULT {b_mb:>8.1} -> {a_mb:>8.1} MB (skipped={skipped})  {target_str}"
         ));
+        if skipped > 0 && self.policy.clean_behavior.query_lock_owners {
+            let lock_probe_target = if target.is_file() {
+                Some(target.to_path_buf())
+            } else if target.is_dir() {
+                walkdir::WalkDir::new(target)
+                    .max_depth(2)
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e.path().is_file() && is_file_locked(e.path()))
+                    .map(|e| e.into_path())
+            } else {
+                None
+            };
+            if let Some(ref lp) = lock_probe_target {
+                let owners = query_locking_processes(lp, 4);
+                if !owners.is_empty() {
+                    let desc: Vec<String> = owners
+                        .iter()
+                        .map(|o| format!("{}:{}", o.pid, o.app_name))
+                        .collect();
+                    self.log_line(&format!(
+                        "LOCK_OWNER {} [{}]",
+                        lp.display(),
+                        desc.join(", ")
+                    ));
+                }
+            }
+        }
         if freed_mb > 0.0 {
             let drv = gc_drive_key(&target_str, "");
             let cn = gc_clean_category_name(cur_cat, &target_str);
@@ -971,12 +1000,54 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
             (spec.run)(&mut ctx);
             continue;
         }
+        if cat.eq_ignore_ascii_case("A7") || cat.eq_ignore_ascii_case("RECYCLE") {
+            let min_mb = policy.clean_behavior.empty_recycle_bin_min_mb as f64;
+            if let Some((rb_bytes, _)) = query_recycle_bin_bytes(Some(&sys_drv)) {
+                let b_mb = round_n(rb_bytes as f64 / 1_048_576.0, 2);
+                let target_rb = format!("{sys_drv}\\$Recycle.Bin");
+                if dry_run || b_mb < min_mb {
+                    ctx.log_line(&format!("DRYRUN_RECYCLE {b_mb:.1} MB (min={min_mb:.0} MB)"));
+                    ctx.actions.push(CleanActionResult {
+                        category: "A7".to_owned(),
+                        target: target_rb,
+                        before_mb: b_mb,
+                        after_mb: b_mb,
+                        freed_mb: 0.0,
+                        skipped: 0,
+                        status: "DRYRUN".to_owned(),
+                    });
+                } else if empty_recycle_bin_safe(Some(&sys_drv)).is_ok() {
+                    let after_b = query_recycle_bin_bytes(Some(&sys_drv)).map_or(0, |(b, _)| b);
+                    let a_mb = round_n(after_b as f64 / 1_048_576.0, 2);
+                    let freed_mb = (b_mb - a_mb).max(0.0);
+                    ctx.log_line(&format!("RESULT_RECYCLE {b_mb:.1} -> {a_mb:.1} MB"));
+                    if freed_mb > 0.0 {
+                        ctx.tot_mb += freed_mb;
+                        *ctx.by_drive.entry(sys_drv.clone()).or_insert(0.0) += freed_mb;
+                        *ctx.by_cat.entry("Recycle Bin".to_owned()).or_insert(0.0) += freed_mb;
+                    }
+                    ctx.actions.push(CleanActionResult {
+                        category: "A7".to_owned(),
+                        target: target_rb,
+                        before_mb: b_mb,
+                        after_mb: a_mb,
+                        freed_mb,
+                        skipped: 0,
+                        status: "EXECUTED".to_owned(),
+                    });
+                }
+            }
+            continue;
+        }
         // Execute any T1_USER_AUTO_SAFE declarative registered rule matching id or zone_id.
         for rule in reg_rules.iter().filter(|r| {
             r.cleanable
                 && r.action_tier == "T1_USER_AUTO_SAFE"
                 && (r.id.eq_ignore_ascii_case(cat) || r.zone_id.eq_ignore_ascii_case(cat))
         }) {
+            if !maint_core::should_activate_rule_detect(rule, &env, &|p| p.exists()) {
+                continue;
+            }
             let locked = rule.lock_procs.iter().any(|lp| {
                 running_lower.contains(lp.trim_end_matches(".exe").to_ascii_lowercase().as_str())
             });
@@ -1064,7 +1135,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                         }
                     }
                 }
-                RuleMatcherSpec::AgedLogsAndBackups { .. } => {
+                RuleMatcherSpec::AgedLogsAndBackups { .. } | RuleMatcherSpec::GlobFiles { .. } => {
                     if let Ok(ev) = maint_core::evaluate_rule_matcher_pure(
                         &StdFileSystemPort,
                         &SystemClockPort,

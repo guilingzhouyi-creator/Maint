@@ -4,6 +4,7 @@ use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::error::{MaintError, Result};
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
 use maint_win32::memory_pdh::{round_n, snapshot_process_names, terminate_process_pid};
+use maint_win32::network_win::ScopedServicePauseGuard;
 use maint_win32::win_tasks::{run_scheduled_task, stop_scheduled_task};
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,12 +46,20 @@ impl ReclaimAccumulator<'_> {
     }
 }
 
-pub(super) fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
+pub(crate) fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
     if !p.is_dir() {
         return 0.0;
     }
     let before = get_dir_stats_fast(p, false).logical_bytes;
-    let _ = remove_tree_safe(policy, p, true);
+    let skipped = remove_tree_safe(policy, p, true).unwrap_or(0);
+    if skipped > 0 && policy.clean_behavior.delay_delete_on_reboot {
+        for ent in fs::read_dir(p).ok().into_iter().flatten().flatten() {
+            let child = ent.path();
+            if child.is_file() && !policy.is_protected_path(&child) {
+                let _ = maint_win32::schedule_delete_on_reboot(&child);
+            }
+        }
+    }
     let after = get_dir_stats_fast(p, false).logical_bytes;
     round_n(before.saturating_sub(after) as f64 / 1_048_576.0, 2)
 }
@@ -72,8 +81,26 @@ pub(super) fn execute_elevated_cache_cleanup(
     }
 
     if plan.win_update {
+        let _wu_guard = if policy.clean_behavior.coordinate_update_services {
+            ScopedServicePauseGuard::pause_allowlisted(
+                "wuauserv",
+                std::time::Duration::from_secs(5),
+            )
+        } else {
+            None
+        };
         for raw in policy.deploy_pipeline.resolved_elevated_update_paths() {
             let wud = PathBuf::from(expand_env_vars(&raw));
+            let _do_guard = if policy.clean_behavior.coordinate_update_services
+                && raw.to_ascii_lowercase().contains("deliveryoptimization")
+            {
+                ScopedServicePauseGuard::pause_allowlisted(
+                    "DoSvc",
+                    std::time::Duration::from_secs(4),
+                )
+            } else {
+                None
+            };
             let mb = clean_tree_mb(policy, &wud);
             reclaim.record("A8-WUD", "Windows Update", &wud, mb);
             executed.push(format!("WinUpdate:{mb}MB"));
@@ -647,6 +674,111 @@ pub(super) fn execute_scoped_removals(
                     executed.push(format!("RemoveDir:{}=ok", target.display()));
                 }
             }
+        }
+    }
+}
+
+/// Strictly validate that `raw` is a direct `.msi`/`.msp` child inside `<win_dir>\Installer` without traversal.
+pub(super) fn validate_installer_msi_path(raw: &str, win_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let leaf = p.file_name()?.to_str()?;
+    let ext = p.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("msi") && !ext.eq_ignore_ascii_case("msp") {
+        return None;
+    }
+    let installer_dir = win_dir.join("Installer");
+    let expected = installer_dir.join(leaf);
+    let p_norm = normalize_win_path(p).to_ascii_lowercase();
+    let exp_norm = normalize_win_path(&expected).to_ascii_lowercase();
+    (p_norm == exp_norm).then_some(expected)
+}
+
+/// Move verified orphaned `.msi`/`.msp` packages into a reversible `quarantine/<op_id>/msi` directory with JSON receipt.
+pub(super) fn quarantine_orphaned_msi_files(
+    plan: &UacPlan,
+    out_dir: &Path,
+    op_id: &str,
+    reclaim: &mut ReclaimAccumulator<'_>,
+    executed: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    if plan.quarantine_orphan_msi.is_empty() {
+        return;
+    }
+    let sys_root =
+        PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()));
+    let registered = maint_win32::collect_registered_msi_packages();
+    if registered.is_empty() {
+        errors.push("QuarantineOrphanMsi refused: empty active MSI registry".to_owned());
+        return;
+    }
+    let q_dir = out_dir.join("quarantine").join(op_id).join("msi");
+    if let Err(e) = fs::create_dir_all(&q_dir) {
+        errors.push(format!("Create MSI quarantine dir failed: {e}"));
+        return;
+    }
+
+    let mut receipt_items: Vec<serde_json::Value> = Vec::new();
+    for raw in &plan.quarantine_orphan_msi {
+        let Some(src) = validate_installer_msi_path(raw, &sys_root) else {
+            errors.push(format!("Rejected unsafe Installer path: {raw}"));
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let leaf_low = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let src_low = src.to_string_lossy().to_ascii_lowercase();
+        if registered.contains(&src_low) || registered.contains(&leaf_low) {
+            errors.push(format!("Refused registered MSI package: {}", src.display()));
+            continue;
+        }
+        let Some(leaf) = src.file_name() else {
+            continue;
+        };
+        let dst = q_dir.join(leaf);
+        let bytes = meta.len();
+        let moved = if fs::rename(&src, &dst).is_ok() {
+            true
+        } else if fs::copy(&src, &dst).is_ok() {
+            fs::remove_file(&src).is_ok()
+        } else {
+            false
+        };
+        if moved {
+            let mb = round_n(bytes as f64 / 1_048_576.0, 2);
+            reclaim.record("A17-MSI", "Windows Installer Quarantine", &src, mb);
+            executed.push(format!("QuarantineMsi:{}=ok({mb}MB)", src.display()));
+            receipt_items.push(serde_json::json!({
+                "originalPath": src.display().to_string(),
+                "quarantinedPath": dst.display().to_string(),
+                "bytes": bytes,
+            }));
+        } else {
+            errors.push(format!("QuarantineMsi move failed: {}", src.display()));
+        }
+    }
+    if !receipt_items.is_empty() {
+        let rec_path = q_dir.join("quarantine-msi-receipt.json");
+        let payload = serde_json::json!({
+            "schema": 1,
+            "opId": op_id,
+            "items": receipt_items,
+        });
+        if let Ok(mut raw_json) = serde_json::to_string_pretty(&payload) {
+            raw_json.push('\n');
+            let _ = maint_core::sync::write_atomic_utf8(&rec_path, &raw_json);
         }
     }
 }

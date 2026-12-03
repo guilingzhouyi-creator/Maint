@@ -181,7 +181,7 @@ pub struct WslGovCfg {
     pub audit_restore_if_was_stopped: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeMonCfg {
     pub trend_max_rows: usize,
@@ -214,6 +214,81 @@ pub struct RuntimeMonCfg {
     pub cold_media_standby_min_gb: f64,
     pub static_reserver_max_growth_mb: f64,
     pub static_reserver_names: Vec<String>,
+    pub enable_low_priority_standby_rescue: bool,
+    pub standby_rescue_commit_pct: f64,
+    pub worker_eco_qos: bool,
+}
+
+impl Default for RuntimeMonCfg {
+    fn default() -> Self {
+        Self {
+            trend_max_rows: 0,
+            leak_track_min_priv_mb: 0.0,
+            leak_min_growth_mb: 0.0,
+            leak_min_windows: 0,
+            static_ghost_max_delta_mb: 0.0,
+            standby_warn_gb: 0.0,
+            standby_squeeze_max_free_zero_gb: 0.0,
+            standby_squeeze_max_avail_gb: 0.0,
+            standby_pages_in_warn: 0.0,
+            idle_gradle_min_age_minutes: 0.0,
+            cache_miss_pages_warn: 0.0,
+            cache_miss_severe_pages: 0.0,
+            cache_miss_copy_hit_floor_pct: 0.0,
+            spike_alert_cooldown_minutes: 0.0,
+            defender_warn_priv_mb: 0.0,
+            proc_macro_temp_min_age_minutes: 0.0,
+            temp_hygiene_interval_hours: 0.0,
+            auto_prune_temp_hygiene: false,
+            memcache_report_interval_minutes: 0.0,
+            log_distill_interval_hours: 0.0,
+            copy_hit_warn_pct: 0.0,
+            soft_fault_warn_pct: 0.0,
+            repurpose_thrash_per_sec: 0.0,
+            mem_creep_warn_slope_gb_h: 0.0,
+            standby_squeeze_slope_gb_h: 0.0,
+            copy_active_min_ops_per_sec: 0.0,
+            trend_min_interval_sec: 0.0,
+            cold_media_standby_min_gb: 0.0,
+            static_reserver_max_growth_mb: 0.0,
+            static_reserver_names: Vec::new(),
+            enable_low_priority_standby_rescue: false,
+            standby_rescue_commit_pct: 90.0,
+            worker_eco_qos: true,
+        }
+    }
+}
+
+impl RuntimeMonCfg {
+    #[must_use]
+    pub fn resolved_standby_rescue_commit_pct(&self) -> f64 {
+        or_pos_f64(self.standby_rescue_commit_pct, 90.0).clamp(75.0, 99.0)
+    }
+}
+
+/// Safe cleanup behavior toggles (`policy.json -> clean_behavior`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanBehaviorCfg {
+    #[serde(alias = "queryLockOwners")]
+    pub query_lock_owners: bool,
+    #[serde(alias = "delayDeleteOnReboot")]
+    pub delay_delete_on_reboot: bool,
+    #[serde(alias = "emptyRecycleBinMinMb")]
+    pub empty_recycle_bin_min_mb: u64,
+    #[serde(alias = "coordinateUpdateServices")]
+    pub coordinate_update_services: bool,
+}
+
+impl Default for CleanBehaviorCfg {
+    fn default() -> Self {
+        Self {
+            query_lock_owners: true,
+            delay_delete_on_reboot: false,
+            empty_recycle_bin_min_mb: 1024,
+            coordinate_update_services: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +370,12 @@ pub struct AutoGcCfg {
     pub data_drive_yellow_gb: f64,
     #[serde(alias = "dataDriveRedGb")]
     pub data_drive_red_gb: f64,
+    #[serde(alias = "wofAlgorithm")]
+    pub wof_algorithm: String,
+    #[serde(alias = "wofEntropySkipThreshold")]
+    pub wof_entropy_skip_threshold: f64,
+    #[serde(alias = "compactVhdxNative")]
+    pub compact_vhdx_native: bool,
 }
 
 impl Default for AutoGcCfg {
@@ -338,6 +419,9 @@ impl Default for AutoGcCfg {
             watched_data_drives: Vec::new(),
             data_drive_yellow_gb: 50.0,
             data_drive_red_gb: 25.0,
+            wof_algorithm: "adaptive".to_owned(),
+            wof_entropy_skip_threshold: 7.6,
+            compact_vhdx_native: true,
         }
     }
 }
@@ -514,6 +598,22 @@ impl AutoGcCfg {
     #[must_use]
     pub fn resolved_data_drive_red_gb(&self) -> f64 {
         or_pos_f64(self.data_drive_red_gb, 25.0).min(self.resolved_data_drive_yellow_gb())
+    }
+
+    #[must_use]
+    pub fn resolved_wof_algorithm(&self) -> &'static str {
+        match self.wof_algorithm.trim().to_ascii_lowercase().as_str() {
+            "xpress4k" => "xpress4k",
+            "xpress8k" => "xpress8k",
+            "xpress16k" => "xpress16k",
+            "lzx" => "lzx",
+            _ => "adaptive",
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_wof_entropy_threshold(&self) -> f64 {
+        or_pos_f64(self.wof_entropy_skip_threshold, 7.6).clamp(5.0, 7.99)
     }
 
     /// Validate watermark mode, percentage bounds, monotonic caps, and finite non-negatives.
@@ -1882,6 +1982,7 @@ pub struct Policy {
     pub mcp: McpProfileCfg,
     #[serde(rename = "wsl_clean")]
     pub wsl_clean: WslCleanCfg,
+    pub clean_behavior: CleanBehaviorCfg,
     pub process_families: BTreeMap<String, String>,
     #[doc(hidden)]
     #[serde(skip)]
