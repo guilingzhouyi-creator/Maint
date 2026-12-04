@@ -1,23 +1,37 @@
 # Changelog
 
-All notable engineering milestones in `pc-maintenance-rs` are documented in this file.
+> [English](CHANGELOG.md) · [简体中文更新日志](CHANGELOG.zh-CN.md) · [README](README.md) · [简体中文简介](README.zh-CN.md)
+
+All notable user-facing improvements and engineering milestones in `pc-maintenance-rs` are documented in this file.
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+> **Release Highlights / 版本核心亮点 (`v0.15.0`)**:
+> - **Hardened AI Agent & MCP Safety / 更安全的 AI 助手与 MCP 门控**: Strict runtime tool exposure & target gating (`is_tool_exposed`, `maint_inspect`), read-only enforcement on `maint_net_config` / `maint_extensions` / `maint_maintain`, clean JSON-RPC 2.0 notifications, and deterministic validation/exit codes.
+> - **Lower-Overhead Windows Telemetry / 更低开销的内核遥测与清理**: Direct kernel `Reserved7[3..=4]` per-process I/O accounting (removing 4 background threads per governor tick), O(1) Win32 PID liveness checks, MFT FRN directory memoization, WOF cloud-placeholder protection, and `<= 4 KiB` dedup short-circuiting.
+> - **Smarter Toolchains, SQLite & Contributor Flows / 更精准的开发环境感知与社区工作流**: Pan-drive A–Z Dev Drive & `%APPDATA%\go\env` toolchain discovery, Medium-IL Defender exclusion visibility (`#8`), SQLite WAL covering indexes + unlocked checkpoints, and automated GitHub label/PR/Issue/Immutable Release workflows (`#11`).
+
 ### Added
-- **core,analytics(discovery)**: unify `TOOLCHAIN_CACHE_ENV_KEYS`, `TOOLCHAIN_PROBES` (adding `bun`/`dotnet`/`npm`/`pip`), and `DEFAULT_PATH_FOCUS_CMDS` in `catalog.rs` with `%APPDATA%\go\env` fallback and pan-drive A–Z `gc_drive_key` generalization (`#10`)
-- **core,win32,analytics**: add `RollingStore` high-watermark `memchr` slack compaction, `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, `RunningStats`, stack fast-path `with_wide_nul`, and shared `maint_win32::daemon_rt` supporting both `--home` and `--main-dir`
-- **cli(release,git)**: add `--reuse-prebuilt-bins` on `maint-dev release` to eliminate duplicate release LTO builds when keeping version, and enforce annotated tag + `Cargo.toml` version parity in `maint-dev git push` and `.githooks/pre-push` (`#11`)
-- **github(labels,pr,triage,release)**: declare repository label taxonomy in `.github/labels.yml` + `labels-sync.yml`, add `actions/labeler` (`.github/labeler.yml`), Conventional PR title gate + `size/*` + `breaking-change` checks (`pr-review.yml`), structured Issue Form dropdowns + `issue-triage.yml` + `stale.yml`, and Draft-to-Published Immutable Release flow with SemVer/annotated-tag gates (`release.yml`)
+- **Universal Dev Drive & Toolchain Discovery (`#10`)**: Unified `TOOLCHAIN_CACHE_ENV_KEYS`, `TOOLCHAIN_PROBES` (adding `bun`, `dotnet`, `npm`, `pip`), and `%APPDATA%\go\env` fallback, and generalized `gc_drive_key` across all `A–Z` drives (`dbc7fa3`).
+- **Low-Wear Bounded Containers & Shared Daemon Runtime**: Added `RollingStore` high-watermark `memchr` slack compaction (including `deploy-audit.jsonl` and `sessions-index.jsonl`), amortized-O(1) `BoundedLruCache<K, V>`, `BoundedRing<T, N>`, `BoundedTopK<T>`, `RunningStats`, stack fast-path `with_wide_nul`, unified `DIR_CONTEXT` / `logs\incidents` SSOT paths, and shared `maint_win32::daemon_rt` (`dbc7fa3`).
+- **Shift-Left GitHub Automation & Release Reuse (`#11`)**: Added `--reuse-prebuilt-bins` to `maint-dev release`, annotated-tag + `Cargo.toml` parity enforcement in `maint-dev git push` / `.githooks/pre-push`, declarative `.github/labels.yml` + `labels-sync.yml`, `actions/labeler`, Conventional PR checks (`pr-review.yml`), structured Issue Forms + `issue-triage.yml` + `stale.yml`, and Draft -> Attest -> Publish Immutable Releases in `release.yml` (`449c350`, `353d351`).
+
+### Security & Agent Protocol
+- **Strict MCP Exposure & Mutation Gates (`d32fbd7`)**: Enforced `is_tool_exposed` inside `dispatch_tool_call`, added dynamic `maint_inspect` target validation, gated `maint_net_config` and mutating `maint_extensions` actions behind `expose_mutation_tools = true`, downgraded `maint_maintain` `distill`/`clean` safely to `audit` when mutations are disabled, and enforced `dryRun` defaults across full profiles.
+- **JSON-RPC 2.0 & CLI Error Consistency (`d32fbd7`)**: Added `-32602` validation on invalid enums and unknown `extras` keys, fixed JSON-RPC 2.0 notifications vs `"id": null` handling, capped MCP resource/deployment reads (`2 MiB` / `20` entries), normalized parse exit code `30` and DoH exit code `0`/`1`, expanded `schema` / `protocol` metadata, and documented 15 additional CLI flags/commands.
+
+### Performance
+- **Zero-Thread Kernel SoA I/O & O(1) Liveness (`d32fbd7`)**: Read `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]` directly into `ProcessTableSoA` (`spi_io_transfer_bytes`) to eliminate per-tick `GetProcessIoCounters` calls and 4 thread spawns in `RuntimeGovernor`, paired with O(1) `OpenProcess` + `GetExitCodeProcess` liveness checks.
+- **Faster MFT, Dedup, Kondo & SQLite Pipelines (`d32fbd7`)**: Added FRN directory-path memoization, WOF `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` safety, pre-metadata short-circuits and `<= 4 KiB` Stage-3 dedup skips, lock-free ReFS drive caching, streaming `AcPatternMatcher` boilerplate stripping, SQLite WAL covering indexes (`idx_calls_month`, `idx_calls_model`, `idx_rollups_sess_ws`) + `temp_store = MEMORY`, unlocked `wal_checkpoint(TRUNCATE)` maintenance, and zero-copy `ToolArgsPreview<'a>` scanning.
 
 ### Changed
-- **workspace**: retire intermediate `CLEAN_CATALOG` wrapper, `scan_audit_findings_zoned`, `ElevationRegistry` v1 arrays, `PortsConfig` legacy `clash_mixed`/`proxy_bridge_socks` fallbacks, and legacy `wsl_audit` `M3_USED_GB`/`M4_DEV_GB` keys; upgrade `LzxPolicyMatcher` to `AcPatternMatcher` + `PathPrefixTrie`, convert hot telemetry/governor/state paths to typed `#[derive(Serialize)]`, cache MCP exposure/tool schemas, and sync bilingual documentation (`v0.14.4+`)
+- **Legacy Compatibility Retirement & Bilingual Docs (`dbc7fa3`, `930b113`)**: Retired intermediate `CLEAN_CATALOG` wrapper, `scan_audit_findings_zoned`, `ElevationRegistry` v1 arrays, `PortsConfig` legacy `clash_mixed`/`proxy_bridge_socks` fallbacks, and legacy `wsl_audit` `M3_USED_GB`/`M4_DEV_GB` keys; upgraded `LzxPolicyMatcher` to `AcPatternMatcher` + `PathPrefixTrie`, typed hot telemetry structs, cached MCP schemas (`SURFACE_CACHE`), added user-readable [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md), and updated all English & Chinese storefront docs to `v0.15.0`.
 
 ### Fixed
-- **win32(defender)**: avoid coercing Medium-IL `ERROR_ACCESS_DENIED` on Defender exclusion keys to `0`; switch exclusion counts to `Option<usize>` and fall back to read-only `MSFT_MpPreference` WMI while filtering unprivileged `"N/A:"` sentinels (`#8`)
-- **analytics(autogc,clean)**: extend `LzxPolicyMatcher`, `kondo`/dormant-tool skips, `B1` (`NUGET_PACKAGES`), and `A13` (`RUSTUP_HOME`) guards for dotless Dev Drive toolchain roots and canonicalize cleaned paths before attributing freed bytes (`#9`)
-- **ci(scorecard,release)**: upgrade `ossf/scorecard-action` to `v2.6.0` (GHCR), add `lookup-only: true` on release `rust-cache`, and publish releases natively via `gh release create --verify-tag`
+- **Medium-IL Windows Defender Visibility (`#8`)**: Avoided coercing `ERROR_ACCESS_DENIED` on Defender exclusion registry keys to `0`; switched exclusion counts to `Option<usize>` with read-only `MSFT_MpPreference` WMI fallback (`75fddfe`).
+- **Dotless Dev Drive Cache Guards (`#9`)**: Blocked dotless Dev Drive `CARGO_HOME`/`RUSTUP_HOME`/`NUGET_PACKAGES` roots in `LzxPolicyMatcher`, `kondo`, `B1`, and `A13`, and canonicalized paths before drive GC attribution (`75fddfe`).
+- **CI Supply-Chain & Scorecard Hygiene**: Upgraded `ossf/scorecard-action` to `v2.6.0` (GHCR), enabled `lookup-only: true` on release `rust-cache`, and published releases natively via `gh release create --verify-tag` (`75fddfe`).
 
 ## [0.14.4] - 2026-12-04
 
