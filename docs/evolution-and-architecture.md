@@ -1,8 +1,8 @@
-# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 31 / v0.14.0+`)
+# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 32 / v0.14.4+`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 >
 > How `pc-maintenance-rs` evolved from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel powered by native NT/IOCTL primitives, AVX2/SoA telemetry pipelines, and a cold-start MCP 2.0 control plane.
 
@@ -16,7 +16,7 @@ flowchart TB
     P3["Era 2 · Stages 3–13 (v0.2.0 – v0.2.7)<br/>Fixed-Anchor 3s/9s + 4-Zone SSD Protection<br/>Zero-Shim Convergence, 3x Latency Cut & SemVer Release Dossiers"]
     P14["Era 3 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>Pure ProbeIR/PrefixTrie Kernel + FileId Dedup + Shadow UAC<br/>Runtime AVX2/SSE2 SIMD, Aho-Corasick, Typed SoA & ComputeGuard"]
     P20["Era 4 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub Cleaner Synthesis + USN Cursor + Monorepo Cargo Attribution<br/>maint-dev Isolation (-48% PE Diet) + Neutral Config-Driven Network + LockFreeRing"]
-    P26["Era 5 · Stages 26–31 (v0.13.0 – v0.14.0+)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Cloud Placeholder Guard + Standby 0..7 + AcPatternMatcher"]
+    P26["Era 5 · Stages 26–32 (v0.13.0 – v0.14.4+)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + Slack RollingStore + BoundedRing/TopK/LRU + Typed Telemetry"]
 
     P0 --> P3 --> P14 --> P20 --> P26
 ```
@@ -93,20 +93,20 @@ flowchart TB
 
 ---
 
-### Era 5 · Stages 26–27+ (`v0.13.0`): Kernel-Native Remediation & Quick/LiveHost Hotspot Elimination
+### Era 5 · Stages 26–32 (`v0.13.0 – v0.14.4+`): Kernel-Native Remediation, Anti-Wear Containers & Shift-Left Governance
 
 1. **Authoritative Win32 Primitives & T3 Store Audits (Stages 26–27)**:
    - Generalized WOF (`Xpress4k`/`8k`/`16k`/`Lzx`) with zero-heap 4 KiB Shannon entropy skip (`> 7.6 bits/byte`), `rstrtmgr.dll` file-lock process attribution, native `virtdisk.dll` offline VHDX compaction (eliminating `diskpart`), single-pass `FSCTL_ENUM_USN_DATA` MFT FRN scanning (`--scan-backend auto|mft|worksteal`), `ProcessEcoQosGuard` throttling, policy-gated standby list rescue, `ScopedServicePauseGuard`, and read-only `DriverStore`/`msi.dll` audits (`A16`/`A17`) backed by reversible `quarantine_orphan_msi` + DISM `/StartComponentCleanup`.
 2. **Multi-Zone & LiveHost Bottleneck Elimination (`0ba6579` + Post-Release Tuning)**:
    - When real workstation tests exposed `os_temp = 2005 ms` (21k+ `%TEMP%` files doing 4 serial `stat()` calls per item) and `caches_blindspot = 3343 ms` (redundant full-tree `total_bytes` walks across 47k+ `.vscode\extensions` files), replacing top-level scans with single-pass Win32 `FindFirstFileExW(LARGE_FETCH)` + bounded Rayon fan-out and `RuleEvalOpts` cut **`os_temp` by 18.9x (`106 ms`)** and **`caches_blindspot` by 10.1x (`330 ms`)**.
    - Parallelizing Defender WMI / Task Scheduler COM / Registry / EventLog / `%TEMP%` inside `build_security_section` and overlapping `run_runtime_governor` probes inside its `500 ms` PDH window cut **`live_audit_security` from `1031 ms` to `~548 ms`** and **`live_governor_dry` from `1668 ms` to `~916 ms`**, clearing every regression warning across all 32 baseline metrics.
-3. **Complete Generalization, On-Demand MCP Extensions & Native Kernel Upgrades (Stages 28–30)**:
-   - Stripped all remaining host-specific directories and assistant paths (`opencode`, `workbuddy`, `magpie`, `dev-memory`, `rtk`) from core code and neutral defaults while wiring `maint init --discover` and on-demand `maint_extensions` MCP control (`dryRun: true` + shell-wrapper rejection) to persist optional adapters and `custom_measures` cleanly inside `policy.local.json`.
+3. **Generalization, On-Demand MCP Extensions & Native Kernel Upgrades (Stages 28–30)**:
+   - Stripped host-coupled directory defaults (`policy.json` remains strictly neutral with opt-in local agent adapter discovery via `maint init --discover` and `policy.local.json`), while wiring on-demand `maint_extensions` MCP control (`dryRun: true` + shell-wrapper rejection) for optional adapters and `custom_measures`.
    - Replaced WMI `Win32_VideoController` with DXGI 1.1 (`< 2 ms`), added primary `IOCTL_STORAGE_QUERY_PROPERTY` NVMe thermal probing, eliminated `pnputil.exe` subprocesses via native INF + `SetupGetInfDriverStoreLocationW` enumeration, expanded Windows dev markers (`.NET`, `CMake`, `Unreal`), added T0 dangling reparse detection, and introduced reusable UTF-16 `\\?\` scratch scanning, `FILE_FLAG_SEQUENTIAL_SCAN` dedup streams, and shared drive-level `$MFT` caching.
 
-4. **Native NT Traversal, Cloud Placeholder Guard & SSOT Generalization (Stage 31 / `v0.14.0`)**:
+4. **Native NT Traversal, Shift-Left CI & Container Consolidation (`v0.14.0 – v0.14.4+` / Stages 31–32)**:
    - Upgraded kernel scans (`filesystem_ntfs.rs`) from Win32 wrappers to direct `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with exact 80-byte prefix framing (`FileIdFullDirHeader`), `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` non-hydration safety, and `SHGetKnownFolderPath` directory fallbacks.
-   - Added Standby `0..=7` profiling (`NtQuerySystemInformation(80)`), zero-syscall `KUSER_SHARED_DATA` clock reads, 64-bit SWAR stack UTF-16 lowering (`2.80 us / 1k`), `AcPatternMatcher` USN dirty-zone classification (`7.13 us / 100`), `memchr::memmem` trend prefilters, Winapp2/Kondo expansions (`Maven`/`Zig`/`Godot`/`Bun`/`NuGet`/`WinGet`/`JetBrains`/`Unreal`), and end-to-end `ProcessTableSoA` consumers (`sandbox_plan_clean` `-44.1%`).
+   - Added Standby `0..=7` profiling (`NtQuerySystemInformation(80)`), zero-syscall `KUSER_SHARED_DATA` clock reads, `AcPatternMatcher` + `PathPrefixTrie` USN & LZX path filtering, nullable `defenderExclusionPathsCount: Option<usize>` (`#8`), dotless Dev Drive & generalized `TOOLCHAIN_CACHE_ENV_KEYS`/`TOOLCHAIN_PROBES`/`go env` discovery (`#9`/`#10`), `--reuse-prebuilt-bins` + automated GitHub triage/labeler/Immutable Release pipelines (`#11`), `RollingStore<T>` slack compaction, `BoundedRing<T, N>` / `BoundedTopK<T>` / `BoundedLruCache<K, V>` / `RunningStats`, typed `#[derive(Serialize)]` hotpaths, cached MCP schemas, shared `daemon_rt`, and retired legacy v1 `ElevationRegistry`/`clash_mixed`/`M3_USED_GB` adapters.
 
 ---
 
@@ -118,7 +118,7 @@ flowchart TB
 | Era 2 | Stages 3–13 | `v0.2.0–0.2.7` | 4-zone scheduler, 3-layer `bench`, COM tasks, windowless trampoline | Zero console flashes; `3x` daemon latency drop |
 | Era 3 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`, `ProbeIR`, `AVX2`, `Aho-Corasick`, Typed SoA | `memcache` `20.41ms -> 6.5ms`; `0` allocations |
 | Era 4 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` split, neutral network preset, USN cursor, `LockFreeRing` | `maintd-user` `-47.8%`; `snapshot_processes` `-66%` |
-| Era 5 | Stages 26–31 | `v0.13.0–0.14.0+` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, SWAR, AC | `os_temp` `18.9x`; `sandbox_plan_clean` `-44.1%` |
+| Era 5 | Stages 26–32 | `v0.13.0–0.14.4+` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, Slack `RollingStore`, `BoundedRing`/`TopK`/`LRU`, `daemon_rt` | `os_temp` `18.9x`; `maintd-sys` / `maintd-user` deduplicated |
 
 ## Core Design Invariants (Do Not Regress)
 

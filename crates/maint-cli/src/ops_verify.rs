@@ -32,10 +32,10 @@ pub(crate) struct VerifyProdReport {
 
 fn contains_dev_leak(raw: &str) -> bool {
     let low = raw.to_ascii_lowercase();
-    low.contains(r"r:\")
-        || low.contains("r:/")
-        || low.contains(r"c:\code")
-        || low.contains("c:/code")
+    low.contains(r"\target\release\")
+        || low.contains("/target/release/")
+        || low.contains(r"\.cargo\registry\")
+        || low.contains("/.cargo/registry/")
         || low.contains("dev-memory")
 }
 
@@ -657,8 +657,9 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     // 6. Resident daemons, MCP serve, and log report compactness
     if opts.expect_daemons {
         let dmn = run_cmd_capture(&maint_exe, &["--home", &home_str, "daemon", "status"]);
-        let pol_net_enabled = maint_core::config::Policy::load_from_main_dir(home)
-            .is_ok_and(|p| p.network_profile.enabled);
+        let pol_net_enabled = maint_core::global_policy_pool()
+            .snapshot_for(home)
+            .is_ok_and(|s| s.policy.network_profile.enabled);
         let expect_sys = opts.expect_network_proxy || pol_net_enabled;
         let dmn_ok = dmn.as_ref().is_ok_and(|(c, txt)| {
             *c == 0

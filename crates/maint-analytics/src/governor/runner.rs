@@ -26,7 +26,7 @@ use maint_win32::sync::{with_named_mutex, NamedEvent};
 use maint_win32::sys_info::{
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
 };
-use serde_json::json;
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -408,12 +408,12 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .to_owned();
             *fam_map.entry(fam).or_insert(0.0) += priv_mb;
         }
-        let mut by_priv_desc_idx: Vec<usize> = (0..procs_soa.len()).collect();
-        by_priv_desc_idx.sort_unstable_by(|&a, &b| {
-            procs_soa.private_kb[b]
-                .cmp(&procs_soa.private_kb[a])
-                .then_with(|| procs_soa.pids[a].cmp(&procs_soa.pids[b]))
-        });
+        let by_priv_desc_idx: Vec<usize> =
+            maint_core::select_top_k_unstable_by(0..procs_soa.len(), 12, |&a, &b| {
+                procs_soa.private_kb[b]
+                    .cmp(&procs_soa.private_kb[a])
+                    .then_with(|| procs_soa.pids[a].cmp(&procs_soa.pids[b]))
+            });
         let top3: Vec<String> = by_priv_desc_idx
             .iter()
             .take(3)
@@ -426,11 +426,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 )
             })
             .collect();
-        let mut fam_vec: Vec<(String, f64)> = fam_map.into_iter().collect();
-        maint_core::sort_by_f64_key(&mut fam_vec, true, |x| x.1);
+        let fam_vec: Vec<(String, f64)> =
+            maint_core::select_top_k_unstable_by(fam_map, 3, |a, b| b.1.total_cmp(&a.1));
         let top_fam3: Vec<String> = fam_vec
             .into_iter()
-            .take(3)
             .map(|(f, m)| format!("{f}:{}M", round_n(m, 1)))
             .collect();
 
@@ -465,79 +464,192 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             );
         }
 
-        let mut trend_map = serde_json::Map::new();
-        let trend_part1 = json!({
-            "ts": now_iso,
-            "reason": opts.reason,
-            "usedGb": os_mem.used_gb,
-            "freeGb": os_mem.available_gb,
-            "freeZeroGb": delta.free_zero_gb,
-            "standbyGb": delta.standby_gb,
-            "standbyCoreMb": delta.standby_core_mb,
-            "standbySqueezed": delta.standby_squeezed,
-            "modifiedMb": delta.modified_mb,
-            "sysCacheMb": delta.sys_cache_mb,
-            "sysCacheGb": os_mem.system_cache_gb,
-            "compMb": comp_mb,
-            "commitPct": os_mem.commit_pct,
-            "commitPeakGb": os_mem.commit_peak_gb,
-            "nonPagedGb": os_mem.non_paged_gb,
-            "kernelTotGb": os_mem.kernel_total_gb,
-            "poolNpMb": delta.pool_nonpaged_mb,
-            "poolPgMb": delta.pool_paged_mb,
-            "osProcs": os_mem.process_count,
-            "osHandles": os_mem.handle_count,
-            "osThreads": os_mem.thread_count,
-            "pfUsedMb": pf_used_mb,
-            "pfPeakMb": pf_peak_mb,
-            "pagesInSec": delta.pages_input_per_sec,
-            "repurposedSec": delta.repurposed_per_sec,
-            "wcopySec": delta.write_copies_per_sec,
-        });
-        let trend_part2 = json!({
-            "cpuPct": delta.cpu_util_pct,
-            "gpuDedMb": delta.gpu_dedicated_mb,
-            "gpuShrMb": delta.gpu_shared_mb,
-            "onAc": pwr_idle.on_ac_power,
-            "battPct": pwr_idle.battery_pct,
-            "pwrSaver": pwr_idle.power_saver,
-            "idleSec": pwr_idle.user_idle_sec,
-            "fullscreen": pwr_idle.foreground_fullscreen,
-            "copyActive": delta.copy_read_active,
-            "copyHitPct": delta.copy_read_hit_pct,
-            "copyHitDeltaPct": delta.copy_read_hit_delta_pct,
-            "copyBootPct": delta.copy_read_boot_pct,
-            "copyOpsSec": delta.copy_read_ops_per_sec,
-            "softHitPct": delta.soft_fault_hit_pct,
-            "softBootPct": delta.soft_fault_boot_pct,
-            "regime": delta.cache_regime,
-            "infState": inf_action,
-            "vramResMb": round_n(inf_vram_res_mb, 1),
-            "leakCnt": leak_alerts.len(),
-            "staticCnt": static_cnt,
-            "orphans": orphans_pruned,
-            "tempCleanMb": temp_hyg_mb,
-            "msMpPrivMb": round_n(msmp_priv_mb, 1),
-            "cFreeGb": c_free,
-            "rFreeGb": r_free,
-            "dataDriveFreeGb": data_free_gb,
-            "dataWatermark": data_watermark,
-            "diskWatermark": crate::autogc::evaluate_r_watermark(r_free, &policy.autogc),
-            "top3": top3,
-            "topFam3": top_fam3,
-            "topIo3": top_io3,
-            "topCpu3": perf_rates.top_cpu3,
-            "topFaults3": perf_rates.top_faults3,
-            "topGui3": perf_rates.top_gui3,
-            "bootTimeUtc": boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            "uptimeHours": up_hr,
-        });
-        for part in [trend_part1, trend_part2] {
-            if let serde_json::Value::Object(m) = part {
-                trend_map.extend(m);
-            }
+        #[derive(Serialize)]
+        struct RuntimeTrendEntry<'a> {
+            ts: &'a str,
+            reason: &'a str,
+            #[serde(rename = "usedGb")]
+            used_gb: f64,
+            #[serde(rename = "freeGb")]
+            free_gb: f64,
+            #[serde(rename = "freeZeroGb")]
+            free_zero_gb: f64,
+            #[serde(rename = "standbyGb")]
+            standby_gb: f64,
+            #[serde(rename = "standbyCoreMb")]
+            standby_core_mb: f64,
+            #[serde(rename = "standbySqueezed")]
+            standby_squeezed: bool,
+            #[serde(rename = "modifiedMb")]
+            modified_mb: f64,
+            #[serde(rename = "sysCacheMb")]
+            sys_cache_mb: f64,
+            #[serde(rename = "sysCacheGb")]
+            sys_cache_gb: f64,
+            #[serde(rename = "compMb")]
+            comp_mb: f64,
+            #[serde(rename = "commitPct")]
+            commit_pct: f64,
+            #[serde(rename = "commitPeakGb")]
+            commit_peak_gb: f64,
+            #[serde(rename = "nonPagedGb")]
+            non_paged_gb: f64,
+            #[serde(rename = "kernelTotGb")]
+            kernel_tot_gb: f64,
+            #[serde(rename = "poolNpMb")]
+            pool_np_mb: f64,
+            #[serde(rename = "poolPgMb")]
+            pool_pg_mb: f64,
+            #[serde(rename = "osProcs")]
+            os_procs: u32,
+            #[serde(rename = "osHandles")]
+            os_handles: u32,
+            #[serde(rename = "osThreads")]
+            os_threads: u32,
+            #[serde(rename = "pfUsedMb")]
+            pf_used_mb: u64,
+            #[serde(rename = "pfPeakMb")]
+            pf_peak_mb: u64,
+            #[serde(rename = "pagesInSec")]
+            pages_in_sec: f64,
+            #[serde(rename = "repurposedSec")]
+            repurposed_sec: f64,
+            #[serde(rename = "wcopySec")]
+            wcopy_sec: f64,
+            #[serde(rename = "cpuPct")]
+            cpu_pct: Option<f64>,
+            #[serde(rename = "gpuDedMb")]
+            gpu_ded_mb: f64,
+            #[serde(rename = "gpuShrMb")]
+            gpu_shr_mb: f64,
+            #[serde(rename = "onAc")]
+            on_ac: bool,
+            #[serde(rename = "battPct")]
+            batt_pct: Option<u8>,
+            #[serde(rename = "pwrSaver")]
+            pwr_saver: bool,
+            #[serde(rename = "idleSec")]
+            idle_sec: Option<u64>,
+            fullscreen: bool,
+            #[serde(rename = "copyActive")]
+            copy_active: bool,
+            #[serde(rename = "copyHitPct")]
+            copy_hit_pct: Option<f64>,
+            #[serde(rename = "copyHitDeltaPct")]
+            copy_hit_delta_pct: Option<f64>,
+            #[serde(rename = "copyBootPct")]
+            copy_boot_pct: Option<f64>,
+            #[serde(rename = "copyOpsSec")]
+            copy_ops_sec: f64,
+            #[serde(rename = "softHitPct")]
+            soft_hit_pct: Option<f64>,
+            #[serde(rename = "softBootPct")]
+            soft_boot_pct: Option<f64>,
+            regime: &'a str,
+            #[serde(rename = "infState")]
+            inf_state: &'a str,
+            #[serde(rename = "vramResMb")]
+            vram_res_mb: f64,
+            #[serde(rename = "leakCnt")]
+            leak_cnt: usize,
+            #[serde(rename = "staticCnt")]
+            static_cnt: usize,
+            orphans: usize,
+            #[serde(rename = "tempCleanMb")]
+            temp_clean_mb: f64,
+            #[serde(rename = "msMpPrivMb")]
+            ms_mp_priv_mb: f64,
+            #[serde(rename = "cFreeGb")]
+            c_free_gb: Option<f64>,
+            #[serde(rename = "rFreeGb")]
+            r_free_gb: Option<f64>,
+            #[serde(rename = "dataDriveFreeGb")]
+            data_drive_free_gb: Option<f64>,
+            #[serde(rename = "dataWatermark")]
+            data_watermark: &'a str,
+            #[serde(rename = "diskWatermark")]
+            disk_watermark: &'a str,
+            top3: &'a [String],
+            #[serde(rename = "topFam3")]
+            top_fam3: &'a [String],
+            #[serde(rename = "topIo3")]
+            top_io3: &'a [String],
+            #[serde(rename = "topCpu3")]
+            top_cpu3: &'a [String],
+            #[serde(rename = "topFaults3")]
+            top_faults3: &'a [String],
+            #[serde(rename = "topGui3")]
+            top_gui3: &'a [String],
+            #[serde(rename = "bootTimeUtc")]
+            boot_time_utc: String,
+            #[serde(rename = "uptimeHours")]
+            uptime_hours: f64,
         }
-        let trend_entry = serde_json::Value::Object(trend_map);
+
+        let trend_entry = serde_json::to_value(RuntimeTrendEntry {
+            ts: &now_iso,
+            reason: opts.reason,
+            used_gb: os_mem.used_gb,
+            free_gb: os_mem.available_gb,
+            free_zero_gb: delta.free_zero_gb,
+            standby_gb: delta.standby_gb,
+            standby_core_mb: delta.standby_core_mb,
+            standby_squeezed: delta.standby_squeezed,
+            modified_mb: delta.modified_mb,
+            sys_cache_mb: delta.sys_cache_mb,
+            sys_cache_gb: os_mem.system_cache_gb,
+            comp_mb,
+            commit_pct: os_mem.commit_pct,
+            commit_peak_gb: os_mem.commit_peak_gb,
+            non_paged_gb: os_mem.non_paged_gb,
+            kernel_tot_gb: os_mem.kernel_total_gb,
+            pool_np_mb: delta.pool_nonpaged_mb,
+            pool_pg_mb: delta.pool_paged_mb,
+            os_procs: os_mem.process_count,
+            os_handles: os_mem.handle_count,
+            os_threads: os_mem.thread_count,
+            pf_used_mb,
+            pf_peak_mb,
+            pages_in_sec: delta.pages_input_per_sec,
+            repurposed_sec: delta.repurposed_per_sec,
+            wcopy_sec: delta.write_copies_per_sec,
+            cpu_pct: delta.cpu_util_pct,
+            gpu_ded_mb: delta.gpu_dedicated_mb,
+            gpu_shr_mb: delta.gpu_shared_mb,
+            on_ac: pwr_idle.on_ac_power,
+            batt_pct: pwr_idle.battery_pct,
+            pwr_saver: pwr_idle.power_saver,
+            idle_sec: pwr_idle.user_idle_sec,
+            fullscreen: pwr_idle.foreground_fullscreen,
+            copy_active: delta.copy_read_active,
+            copy_hit_pct: delta.copy_read_hit_pct,
+            copy_hit_delta_pct: delta.copy_read_hit_delta_pct,
+            copy_boot_pct: delta.copy_read_boot_pct,
+            copy_ops_sec: delta.copy_read_ops_per_sec,
+            soft_hit_pct: delta.soft_fault_hit_pct,
+            soft_boot_pct: delta.soft_fault_boot_pct,
+            regime: &delta.cache_regime,
+            inf_state: &inf_action,
+            vram_res_mb: round_n(inf_vram_res_mb, 1),
+            leak_cnt: leak_alerts.len(),
+            static_cnt,
+            orphans: orphans_pruned,
+            temp_clean_mb: temp_hyg_mb,
+            ms_mp_priv_mb: round_n(msmp_priv_mb, 1),
+            c_free_gb: c_free,
+            r_free_gb: r_free,
+            data_drive_free_gb: data_free_gb,
+            data_watermark,
+            disk_watermark: crate::autogc::evaluate_r_watermark(r_free, &policy.autogc),
+            top3: &top3,
+            top_fam3: &top_fam3,
+            top_io3: &top_io3,
+            top_cpu3: &perf_rates.top_cpu3,
+            top_faults3: &perf_rates.top_faults3,
+            top_gui3: &perf_rates.top_gui3,
+            boot_time_utc: boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            uptime_hours: up_hr,
+        })?;
 
         let trend_rows = if !opts.dry_run {
             let max_r = policy.runtime_monitoring.resolved_trend_max_rows();

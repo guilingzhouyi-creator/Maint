@@ -6,8 +6,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **core,analytics(discovery)**: unify `TOOLCHAIN_CACHE_ENV_KEYS`, `TOOLCHAIN_PROBES` (adding `bun`/`dotnet`/`npm`/`pip`), and `DEFAULT_PATH_FOCUS_CMDS` in `catalog.rs` with `%APPDATA%\go\env` fallback and pan-drive A–Z `gc_drive_key` generalization (`#10`)
+- **core,win32,analytics**: add `RollingStore` high-watermark `memchr` slack compaction, `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, `RunningStats`, stack fast-path `with_wide_nul`, and shared `maint_win32::daemon_rt` supporting both `--home` and `--main-dir`
 - **cli(release,git)**: add `--reuse-prebuilt-bins` on `maint-dev release` to eliminate duplicate release LTO builds when keeping version, and enforce annotated tag + `Cargo.toml` version parity in `maint-dev git push` and `.githooks/pre-push` (`#11`)
 - **github(labels,pr,triage,release)**: declare repository label taxonomy in `.github/labels.yml` + `labels-sync.yml`, add `actions/labeler` (`.github/labeler.yml`), Conventional PR title gate + `size/*` + `breaking-change` checks (`pr-review.yml`), structured Issue Form dropdowns + `issue-triage.yml` + `stale.yml`, and Draft-to-Published Immutable Release flow with SemVer/annotated-tag gates (`release.yml`)
+
+### Changed
+- **workspace**: retire intermediate `CLEAN_CATALOG` wrapper, `scan_audit_findings_zoned`, `ElevationRegistry` v1 arrays, `PortsConfig` legacy `clash_mixed`/`proxy_bridge_socks` fallbacks, and legacy `wsl_audit` `M3_USED_GB`/`M4_DEV_GB` keys; upgrade `LzxPolicyMatcher` to `AcPatternMatcher` + `PathPrefixTrie`, convert hot telemetry/governor/state paths to typed `#[derive(Serialize)]`, cache MCP exposure/tool schemas, and sync bilingual documentation (`v0.14.4+`)
 
 ### Fixed
 - **win32(defender)**: avoid coercing Medium-IL `ERROR_ACCESS_DENIED` on Defender exclusion keys to `0`; switch exclusion counts to `Option<usize>` and fall back to read-only `MSFT_MpPreference` WMI while filtering unprivileged `"N/A:"` sentinels (`#8`)

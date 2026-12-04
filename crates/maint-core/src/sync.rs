@@ -292,6 +292,47 @@ pub fn sweep_stale_sync_artifacts() -> usize {
     sweep_stale_sync_artifacts_in(dir, Duration::from_secs(60))
 }
 
+/// Truncate string at `max_chars` Unicode scalar boundaries, appending `"..."` when shortened.
+#[must_use]
+pub fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars - 3).collect();
+    let tail_preview: String = chars.by_ref().take(4).collect();
+    if tail_preview.chars().count() <= 3 && chars.next().is_none() {
+        let mut full = head;
+        full.push_str(&tail_preview);
+        full
+    } else {
+        let mut out = head;
+        out.push_str("...");
+        out
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive prefix match.
+#[inline]
+#[must_use]
+pub fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Zero-allocation ASCII case-insensitive substring match without lowering the whole string.
+#[inline]
+#[must_use]
+pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +390,21 @@ mod tests {
             "Tighten markdown file:/// URI regex"
         ));
         assert!(!contains_local_file_uri("free of `file:///` URIs"));
+    }
+
+    #[test]
+    fn ascii_case_and_truncate_helpers_allocate_minimally() {
+        assert!(starts_with_ignore_ascii_case(
+            "Proc-Macro-Srv.EXE",
+            "proc-macro"
+        ));
+        assert!(!starts_with_ignore_ascii_case("ab", "abc"));
+        assert!(contains_ignore_ascii_case(
+            r"R:\Cargo\Bin\rustc.exe",
+            r"\cargo\bin\"
+        ));
+        assert_eq!(truncate_chars_ellipsis("hello", 10), "hello");
+        assert_eq!(truncate_chars_ellipsis("abcdefghij", 7), "abcd...");
+        assert_eq!(truncate_chars_ellipsis("中文字符测试数据", 5), "中文...");
     }
 }

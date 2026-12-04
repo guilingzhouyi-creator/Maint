@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-03（`v0.14.0+`）
+> 最后验证：2026-12-04（`v0.14.4+`）
 
 本手册旨在让任意 AI Coding Agent 与 MCP 客户端在首次接触 **`pc-maintenance-rs`** 时，能够在几秒内准确理解：**这个仓库解决什么问题、各个二进制和 Crate 的职责边界、通用中立架构如何运作、以及哪些操作安全只读 vs 必须走审批可逆流**。
 
@@ -26,7 +26,7 @@
 | 二进制产物 | 适用场景 | 核心命令与边界 |
 | :--- | :--- | :--- |
 | **`maint.exe`** | 生产主 CLI 与 Agent/MCP 入口 | `init`、`capabilities`、`schema`、`audit`、`plan`、`apply`、`rollback`、`autogc`、`clean`、`dedup`、`zones`、`daemon`、`tasks`、`report`、`mcp-serve`、`deploy`、`verify-prod`、`releases` |
-| **`maint-dev.exe`** | 仓库开发、基准回归与 SemVer 打包（需 `--features dev-ops`） | `bench`、`release`、`changelog <preview\|sync\|lint\|lint-commit\|notes\|report>` |
+| **`maint-dev.exe`** | 仓库开发、基准回归、Git 预检推送与 SemVer 打包（需 `--features dev-ops`） | `bench`、`release [--reuse-prebuilt-bins]`、`changelog <preview\|sync\|lint\|lint-commit\|notes\|report>`、`git <install-hooks\|preflight\|push\|status\|sync-labels\|triage>` |
 | **`maintd-user.exe`** | Windows 计划任务托管（`windows` 无窗口子系统） | Medium-IL 守护巡检、`RuntimeGovernor`（`EcoQoS`）、`--bg-exec` 无闪窗跳板 |
 | **`maintd-sys.exe`** | High-IL 系统级服务/任务托管（`windows` 无窗口子系统） | 可选代理监管、`NotifyIpInterfaceChange` 事件驱动 DoH 守卫、`--bg-doh-nudge` |
 
@@ -81,7 +81,7 @@ maint-core  <───  maint-win32  <───  maint-analytics  <───  ma
 
 | 您想了解的内容 | 推荐阅读 |
 | :--- | :--- |
-| 项目从 `Phase 0` 到 `Stage 31 (v0.14.0)` 是如何一步步演进的？ | [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) |
+| 项目从 `Phase 0` 到 `Stage 32 (v0.14.4+)` 是如何一步步演进的？ | [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) |
 | 如何实现跨机器通用化、中立默认、`*.local.json` 与泛型配置池？ | [`config-driven-architecture.zh-CN.md`](config-driven-architecture.zh-CN.md) |
 | MFT FRN、USN 游标、WOF 香农熵、Restart Manager、VHDX 与 SIMD 实现细节？ | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) |
 | CLI 全参数、退出码、MCP 动态档案与 `22` 条 `CON-*` 规则清单？ | [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) |

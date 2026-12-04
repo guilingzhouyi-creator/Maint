@@ -2,7 +2,7 @@
 
 [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-04 (`v0.14.3+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 >
 > All OS-specific Windows code lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, and x86_64 SIMD intrinsics.
 

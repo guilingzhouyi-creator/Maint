@@ -1,5 +1,4 @@
 use super::runner::AuditScope;
-use crate::charts::val_f64;
 use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, Policy};
 use maint_core::math::round_n;
@@ -16,6 +15,7 @@ use maint_win32::sys_info::{
 use maint_win32::wmi_storage::{
     query_physical_disks_health, PhysicalDiskHealth, VideoAdapterStatus,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -55,6 +55,51 @@ pub(super) struct CpuDiskMetrics {
     pub max_lat: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct RuntimeFamilyRow {
+    pub family: String,
+    pub cnt: usize,
+    #[serde(rename = "privMb")]
+    pub priv_mb: f64,
+    #[serde(rename = "wsMb")]
+    pub ws_mb: f64,
+    #[serde(rename = "peakSumMb")]
+    pub peak_sum_mb: f64,
+    pub handles: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct HeavyWorkerFamilyRow {
+    pub family: String,
+    pub cnt: usize,
+    #[serde(rename = "privMb")]
+    pub priv_mb: f64,
+    #[serde(rename = "wsMb")]
+    pub ws_mb: f64,
+    #[serde(rename = "peakSumMb")]
+    pub peak_sum_mb: f64,
+    pub handles: u32,
+    #[serde(rename = "overLimit")]
+    pub over_limit: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct HeavyWorkerDetailRow {
+    pub pid: u32,
+    pub name: String,
+    #[serde(rename = "privMb")]
+    pub priv_mb: f64,
+    #[serde(rename = "wsMb")]
+    pub ws_mb: f64,
+    pub ppid: u32,
+    #[serde(rename = "parentName")]
+    pub parent_name: Option<String>,
+    #[serde(rename = "rootHost")]
+    pub root_host: Option<String>,
+    #[serde(rename = "cmdSummary")]
+    pub cmd_summary: Option<String>,
+}
+
 /// Boot-window attribution, memory anomalies, and process-family rollup across live processes.
 pub(super) struct ProcessTelemetrySummary {
     pub core_boot_gb: f64,
@@ -66,9 +111,9 @@ pub(super) struct ProcessTelemetrySummary {
     pub comp_mb: f64,
     pub ghost_commits: Vec<Value>,
     pub handle_leaks: Vec<Value>,
-    pub rt_families: Vec<Value>,
-    pub heavy_worker_families: Vec<Value>,
-    pub heavy_worker_details: Vec<Value>,
+    pub rt_families: Vec<RuntimeFamilyRow>,
+    pub heavy_worker_families: Vec<HeavyWorkerFamilyRow>,
+    pub heavy_worker_details: Vec<HeavyWorkerDetailRow>,
     pub vmmem_priv_mb: f64,
     pub vmmem_running: bool,
     pub mcp_cnt: usize,
@@ -487,59 +532,52 @@ pub(super) fn summarize_process_telemetry(
         }
     }
 
-    let mut rt_families: Vec<Value> = fam_priv
+    let mut rt_families: Vec<RuntimeFamilyRow> = fam_priv
         .into_iter()
-        .map(|(f, (cnt, priv_m, ws_m, pk_m, h))| {
-            json!({
-                "family": f,
-                "cnt": cnt,
-                "privMb": round_n(priv_m, 1),
-                "wsMb": round_n(ws_m, 1),
-                "peakSumMb": round_n(pk_m, 1),
-                "handles": h,
-            })
+        .map(|(f, (cnt, priv_m, ws_m, pk_m, h))| RuntimeFamilyRow {
+            family: f,
+            cnt,
+            priv_mb: round_n(priv_m, 1),
+            ws_mb: round_n(ws_m, 1),
+            peak_sum_mb: round_n(pk_m, 1),
+            handles: h,
         })
         .collect();
-    maint_core::sort_by_f64_key(&mut rt_families, true, |v| {
-        val_f64(v, "privMb").unwrap_or(0.0)
-    });
+    maint_core::sort_by_f64_key(&mut rt_families, true, |v| v.priv_mb);
     let dup_min = or_pos_f64(policy.thresholds.m6_dup_worker_min_mb, 500.0);
     let dup_fail = or_pos_f64(policy.thresholds.m6_dup_worker_fail_mb, 1500.0);
-    let mut heavy_worker_families: Vec<Value> = rt_families
+    let heavy_worker_families: Vec<HeavyWorkerFamilyRow> = rt_families
         .iter()
-        .filter_map(|v| {
-            let cnt = v.get("cnt").and_then(Value::as_u64).unwrap_or(0);
-            let priv_mb = val_f64(v, "privMb").unwrap_or(0.0);
-            if cnt >= 2 && priv_mb >= dup_min {
-                let mut obj = v.clone();
-                if let Some(m) = obj.as_object_mut() {
-                    m.insert("overLimit".to_owned(), json!(priv_mb >= dup_fail));
-                }
-                Some(obj)
-            } else {
-                None
-            }
+        .filter(|v| v.cnt >= 2 && v.priv_mb >= dup_min)
+        .take(8)
+        .map(|v| HeavyWorkerFamilyRow {
+            family: v.family.clone(),
+            cnt: v.cnt,
+            priv_mb: v.priv_mb,
+            ws_mb: v.ws_mb,
+            peak_sum_mb: v.peak_sum_mb,
+            handles: v.handles,
+            over_limit: v.priv_mb >= dup_fail,
         })
         .collect();
-    heavy_worker_families.truncate(8);
     rt_families.truncate(8);
-    maint_core::sort_by_f64_key(&mut heavy_worker_cands, true, |c| c.1);
-    let heavy_worker_details: Vec<Value> = heavy_worker_cands
+    let top_worker_cands =
+        maint_core::select_top_k_unstable_by(heavy_worker_cands, 12, |a, b| b.1.total_cmp(&a.1));
+    let heavy_worker_details: Vec<HeavyWorkerDetailRow> = top_worker_cands
         .into_iter()
-        .take(12)
         .map(|(idx, priv_mb)| {
             let (parent_name, root_host, cmd_sum) = summarize_proc_attr(idx);
             let ws_mb = f64::from(soa.working_set_kb[idx]) / 1024.0;
-            json!({
-                "pid": soa.pids[idx],
-                "name": soa.names[idx].as_str(),
-                "privMb": round_n(priv_mb, 1),
-                "wsMb": round_n(ws_mb, 1),
-                "ppid": soa.ppids[idx],
-                "parentName": parent_name,
-                "rootHost": root_host,
-                "cmdSummary": cmd_sum,
-            })
+            HeavyWorkerDetailRow {
+                pid: soa.pids[idx],
+                name: soa.names[idx].as_str().to_owned(),
+                priv_mb: round_n(priv_mb, 1),
+                ws_mb: round_n(ws_mb, 1),
+                ppid: soa.ppids[idx],
+                parent_name,
+                root_host,
+                cmd_summary: cmd_sum,
+            }
         })
         .collect();
 
@@ -563,84 +601,180 @@ pub(super) fn summarize_process_telemetry(
     }
 }
 
+#[derive(Serialize)]
+struct M6StandbyLists {
+    #[serde(rename = "standbyPriorityMb")]
+    standby_priority_mb: [f64; 8],
+    #[serde(rename = "lowPriorityStandbyGb")]
+    low_priority_standby_gb: f64,
+    #[serde(rename = "highPriorityStandbyGb")]
+    high_priority_standby_gb: f64,
+}
+
+#[derive(Serialize)]
+struct M6AuditTelemetry<'a> {
+    #[serde(rename = "bootTimeUtc")]
+    boot_time_utc: String,
+    #[serde(rename = "uptimeHours")]
+    uptime_hours: f64,
+    #[serde(rename = "totalGb")]
+    total_gb: f64,
+    #[serde(rename = "usedGb")]
+    used_gb: f64,
+    #[serde(rename = "freeGb")]
+    free_gb: f64,
+    #[serde(rename = "availableGb")]
+    available_gb: f64,
+    #[serde(rename = "standbyGb")]
+    standby_gb: f64,
+    #[serde(rename = "standbyCoreMb")]
+    standby_core_mb: f64,
+    #[serde(rename = "standbySqueezed")]
+    standby_squeezed: bool,
+    #[serde(rename = "freeZeroGb")]
+    free_zero_gb: f64,
+    #[serde(rename = "modifiedMb")]
+    modified_mb: f64,
+    #[serde(rename = "sysCacheMb")]
+    sys_cache_mb: f64,
+    #[serde(rename = "compMb")]
+    comp_mb: f64,
+    #[serde(rename = "pagesInputPerSec")]
+    pages_input_per_sec: f64,
+    #[serde(rename = "pagesOutputPerSec")]
+    pages_output_per_sec: f64,
+    #[serde(rename = "pageReadsPerSec")]
+    page_reads_per_sec: f64,
+    #[serde(rename = "transFaultsPerSec")]
+    trans_faults_per_sec: f64,
+    #[serde(rename = "repurposedPerSec")]
+    repurposed_per_sec: f64,
+    #[serde(rename = "softFaultHitPct")]
+    soft_fault_hit_pct: Option<f64>,
+    #[serde(rename = "softFaultBootPct")]
+    soft_fault_boot_pct: Option<f64>,
+    #[serde(rename = "copyReadHitPct")]
+    copy_read_hit_pct: Option<f64>,
+    #[serde(rename = "copyReadHitDeltaPct")]
+    copy_read_hit_delta_pct: Option<f64>,
+    #[serde(rename = "copyReadBootPct")]
+    copy_read_boot_pct: Option<f64>,
+    #[serde(rename = "copyReadActive")]
+    copy_read_active: bool,
+    #[serde(rename = "copyReadOpsPerSec")]
+    copy_read_ops_per_sec: f64,
+    #[serde(rename = "cacheRegime")]
+    cache_regime: &'a str,
+    #[serde(rename = "pagefileUsedMb")]
+    pagefile_used_mb: u64,
+    #[serde(rename = "pagefilePeakMb")]
+    pagefile_peak_mb: u64,
+    #[serde(rename = "sysMainState")]
+    sys_main_state: &'a str,
+    #[serde(rename = "commitGb")]
+    commit_gb: f64,
+    #[serde(rename = "commitLimitGb")]
+    commit_limit_gb: f64,
+    #[serde(rename = "commitPct")]
+    commit_pct: f64,
+    #[serde(rename = "nonPagedGb")]
+    non_paged_gb: f64,
+    #[serde(rename = "pagedGb")]
+    paged_gb: f64,
+    #[serde(rename = "procPrivSumGb")]
+    proc_priv_sum_gb: f64,
+    #[serde(rename = "procWsSumGb")]
+    proc_ws_sum_gb: f64,
+    #[serde(rename = "hiberbootEnabled")]
+    hiberboot_enabled: u32,
+    #[serde(rename = "totalProcs")]
+    total_procs: usize,
+    #[serde(rename = "bootWinProcs")]
+    boot_win_procs: usize,
+    #[serde(rename = "coreBootPrivGb")]
+    core_boot_priv_gb: f64,
+    #[serde(rename = "earlyAppPrivGb")]
+    early_app_priv_gb: f64,
+    #[serde(rename = "bootWinPrivGb")]
+    boot_win_priv_gb: f64,
+    #[serde(rename = "bootWinWsGb")]
+    boot_win_ws_gb: f64,
+    #[serde(rename = "runtimeTopFamilies")]
+    runtime_top_families: &'a [RuntimeFamilyRow],
+    #[serde(rename = "heavyWorkerFamilies")]
+    heavy_worker_families: &'a [HeavyWorkerFamilyRow],
+    #[serde(rename = "heavyWorkerDetails")]
+    heavy_worker_details: &'a [HeavyWorkerDetailRow],
+    #[serde(rename = "ghostCommits")]
+    ghost_commits: &'a [Value],
+    #[serde(rename = "handleLeaks")]
+    handle_leaks: &'a [Value],
+    healthy: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    standby_lists: Option<M6StandbyLists>,
+}
+
 /// Build the `m6` memory/boot telemetry JSON object for the audit report.
 pub(super) fn build_m6_value(
     hw: &HardwareSample,
     pt: &ProcessTelemetrySummary,
     total_procs: usize,
 ) -> Value {
-    let mut m6_map = serde_json::Map::new();
-    let m6_part1 = json!({
-        "bootTimeUtc": hw.boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        "uptimeHours": hw.up_hr,
-        "totalGb": hw.os_mem.total_gb,
-        "usedGb": hw.os_mem.used_gb,
-        "freeGb": hw.os_mem.available_gb,
-        "availableGb": hw.mc_delta.available_gb,
-        "standbyGb": hw.mc_delta.standby_gb,
-        "standbyCoreMb": hw.mc_delta.standby_core_mb,
-        "standbySqueezed": hw.mc_delta.standby_squeezed,
-        "freeZeroGb": hw.mc_delta.free_zero_gb,
-        "modifiedMb": hw.mc_delta.modified_mb,
-        "sysCacheMb": hw.mc_delta.sys_cache_mb,
-        "compMb": pt.comp_mb,
-        "pagesInputPerSec": hw.mc_delta.pages_input_per_sec,
-        "pagesOutputPerSec": hw.mc_delta.pages_output_per_sec,
-        "pageReadsPerSec": hw.mc_delta.page_reads_per_sec,
-        "transFaultsPerSec": hw.mc_delta.trans_faults_per_sec,
-        "repurposedPerSec": hw.mc_delta.repurposed_per_sec,
-        "softFaultHitPct": hw.mc_delta.soft_fault_hit_pct,
-        "softFaultBootPct": hw.mc_delta.soft_fault_boot_pct,
-        "copyReadHitPct": hw.mc_delta.copy_read_hit_pct,
-        "copyReadHitDeltaPct": hw.mc_delta.copy_read_hit_delta_pct,
-        "copyReadBootPct": hw.mc_delta.copy_read_boot_pct,
-        "copyReadActive": hw.mc_delta.copy_read_active,
-        "copyReadOpsPerSec": hw.mc_delta.copy_read_ops_per_sec,
-    });
-    let m6_part2 = json!({
-        "cacheRegime": hw.mc_delta.cache_regime,
-        "pagefileUsedMb": hw.pf_used_mb,
-        "pagefilePeakMb": hw.pf_peak_mb,
-        "sysMainState": hw.sysmain,
-        "commitGb": hw.os_mem.commit_gb,
-        "commitLimitGb": hw.os_mem.commit_limit_gb,
-        "commitPct": hw.os_mem.commit_pct,
-        "nonPagedGb": hw.os_mem.non_paged_gb,
-        "pagedGb": hw.os_mem.paged_gb,
-        "procPrivSumGb": round_n(pt.proc_priv_sum / 1024.0, 2),
-        "procWsSumGb": round_n(pt.proc_ws_sum / 1024.0, 2),
-        "hiberbootEnabled": hw.hiberboot,
-        "totalProcs": total_procs,
-        "bootWinProcs": pt.boot_cnt,
-        "coreBootPrivGb": pt.core_boot_gb,
-        "earlyAppPrivGb": pt.early_app_gb,
-        "bootWinPrivGb": round_n(pt.core_boot_gb + pt.early_app_gb, 2),
-        "bootWinWsGb": round_n(pt.boot_ws / 1024.0, 2),
-        "runtimeTopFamilies": pt.rt_families,
-        "heavyWorkerFamilies": pt.heavy_worker_families,
-        "heavyWorkerDetails": pt.heavy_worker_details,
-        "ghostCommits": pt.ghost_commits,
-        "handleLeaks": pt.handle_leaks,
-        "healthy": true,
-    });
-    for part in [m6_part1, m6_part2] {
-        if let Value::Object(obj) = part {
-            m6_map.extend(obj);
-        }
-    }
-    if let Some(ref ml) = hw.mem_lists {
-        m6_map.insert(
-            "standbyPriorityMb".to_owned(),
-            json!(ml.standby_priority_mb),
-        );
-        m6_map.insert(
-            "lowPriorityStandbyGb".to_owned(),
-            json!(ml.low_priority_standby_gb),
-        );
-        m6_map.insert(
-            "highPriorityStandbyGb".to_owned(),
-            json!(ml.high_priority_standby_gb),
-        );
-    }
-    Value::Object(m6_map)
+    let m6 = M6AuditTelemetry {
+        boot_time_utc: hw.boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        uptime_hours: hw.up_hr,
+        total_gb: hw.os_mem.total_gb,
+        used_gb: hw.os_mem.used_gb,
+        free_gb: hw.os_mem.available_gb,
+        available_gb: hw.mc_delta.available_gb,
+        standby_gb: hw.mc_delta.standby_gb,
+        standby_core_mb: hw.mc_delta.standby_core_mb,
+        standby_squeezed: hw.mc_delta.standby_squeezed,
+        free_zero_gb: hw.mc_delta.free_zero_gb,
+        modified_mb: hw.mc_delta.modified_mb,
+        sys_cache_mb: hw.mc_delta.sys_cache_mb,
+        comp_mb: pt.comp_mb,
+        pages_input_per_sec: hw.mc_delta.pages_input_per_sec,
+        pages_output_per_sec: hw.mc_delta.pages_output_per_sec,
+        page_reads_per_sec: hw.mc_delta.page_reads_per_sec,
+        trans_faults_per_sec: hw.mc_delta.trans_faults_per_sec,
+        repurposed_per_sec: hw.mc_delta.repurposed_per_sec,
+        soft_fault_hit_pct: hw.mc_delta.soft_fault_hit_pct,
+        soft_fault_boot_pct: hw.mc_delta.soft_fault_boot_pct,
+        copy_read_hit_pct: hw.mc_delta.copy_read_hit_pct,
+        copy_read_hit_delta_pct: hw.mc_delta.copy_read_hit_delta_pct,
+        copy_read_boot_pct: hw.mc_delta.copy_read_boot_pct,
+        copy_read_active: hw.mc_delta.copy_read_active,
+        copy_read_ops_per_sec: hw.mc_delta.copy_read_ops_per_sec,
+        cache_regime: &hw.mc_delta.cache_regime,
+        pagefile_used_mb: hw.pf_used_mb,
+        pagefile_peak_mb: hw.pf_peak_mb,
+        sys_main_state: &hw.sysmain,
+        commit_gb: hw.os_mem.commit_gb,
+        commit_limit_gb: hw.os_mem.commit_limit_gb,
+        commit_pct: hw.os_mem.commit_pct,
+        non_paged_gb: hw.os_mem.non_paged_gb,
+        paged_gb: hw.os_mem.paged_gb,
+        proc_priv_sum_gb: round_n(pt.proc_priv_sum / 1024.0, 2),
+        proc_ws_sum_gb: round_n(pt.proc_ws_sum / 1024.0, 2),
+        hiberboot_enabled: hw.hiberboot,
+        total_procs,
+        boot_win_procs: pt.boot_cnt,
+        core_boot_priv_gb: pt.core_boot_gb,
+        early_app_priv_gb: pt.early_app_gb,
+        boot_win_priv_gb: round_n(pt.core_boot_gb + pt.early_app_gb, 2),
+        boot_win_ws_gb: round_n(pt.boot_ws / 1024.0, 2),
+        runtime_top_families: &pt.rt_families,
+        heavy_worker_families: &pt.heavy_worker_families,
+        heavy_worker_details: &pt.heavy_worker_details,
+        ghost_commits: &pt.ghost_commits,
+        handle_leaks: &pt.handle_leaks,
+        healthy: true,
+        standby_lists: hw.mem_lists.as_ref().map(|ml| M6StandbyLists {
+            standby_priority_mb: ml.standby_priority_mb,
+            low_priority_standby_gb: ml.low_priority_standby_gb,
+            high_priority_standby_gb: ml.high_priority_standby_gb,
+        }),
+    };
+    serde_json::to_value(m6).unwrap_or(Value::Null)
 }

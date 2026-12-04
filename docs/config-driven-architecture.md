@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.14.3+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 >
 > `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -58,12 +58,13 @@ To guarantee zero-copy hot reads, thread safety, and testability across platform
 - `crates/maint-core/src/pool.rs` provides a generic `Arc<T>` snapshot cache indexed by home path and guarded by mtime/size/content checks (`PoolStats` tracks hits, misses, and bounded evictions).
 - `Policy`, `LoggingPolicy`, `PortsConfig`, `DnsDohConfig`, and `GovernanceMatrix` share this primitive, while `update_policy_local_overlay` guarantees atomic `policy.local.json` writes followed by `.force_reload(...)` across `maint_zones`, `maint_extensions`, `maint_net_config`, and `maint zones`.
 
-### Lock-Safe Typed Buffer & Regex Pools (`ObjectPool<T>`)
-Hot paths reuse pre-allocated heap buffers instead of reallocating per syscall or rule:
+### Lock-Safe Typed Buffer, Ring, LRU & Regex Pools (`pool.rs`, `store.rs`, `math.rs`)
+Hot paths reuse pre-allocated heap buffers, bounded containers, and amortized storage instead of reallocating or rewriting full files per tick:
 - `AlignedU64Pool`: 8-byte aligned `Vec<u64>` slabs for Win32 `FileIdBothDirectoryInfo` and `NtQuerySystemInformation`.
-- `U16ScratchPool`: wide UTF-16 path scratch buffers (`to_extended_wide_into`).
-- `ByteBufferPool`: WinHTTP & log streaming chunks.
-- `RegexPool`: compiled regex deduplication across catalog rules, `LoggingPolicy::validate`, and redaction rules.
+- `U16ScratchPool`: wide UTF-16 path scratch buffers (`with_wide_nul` stack fast path + `to_extended_wide_into`).
+- `ByteBufferPool` & `RollingStore<T>`: WinHTTP/log streaming chunks paired with high-watermark slack compaction using zero-`Vec<String>` `memchr` reverse byte-slicing.
+- `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, & `RunningStats`: constant-memory PID leak tracking rings, $O(N)$ top-K selection across process/finding pipelines, bounded HTTP session LRU, and sentinel-free trend statistics.
+- `RegexPool`: compiled regex deduplication across catalog rules, `LoggingPolicy::validate`, `logs/helpers`, and redaction rules.
 
 ### Typed Guarded Paths & Compact Interning (`arena.rs`)
 - **Typestate Wrappers (`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`)**: Enforces compile-time separation between unverified user/config paths and paths cleared by `PathPrefixTrie`.

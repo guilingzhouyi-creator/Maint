@@ -2,13 +2,12 @@ use super::types::{McThresholds, TrendPt, TrendSaveResult};
 use crate::charts::{parse_utc_flex, round_n, val_bool, val_f64, val_str, val_str_arr};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use maint_core::error::Result;
-use maint_core::store::{write_capped_lines, RollingStore};
-use maint_core::sync::{path_mutex_name, write_atomic_utf8};
+use maint_core::store::RollingStore;
+use maint_core::sync::path_mutex_name;
 use maint_win32::sync::with_named_mutex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
 use std::path::Path;
 
 pub(super) fn read_jsonl_safe(path: &Path) -> Vec<Value> {
@@ -312,122 +311,39 @@ pub fn save_maint_runtime_trend_entry(
     max_rows: usize,
     min_scheduled_interval_sec: f64,
 ) -> Result<TrendSaveResult> {
-    if let Some(parent) = trend_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let entry_json = serde_json::to_string(entry)?;
+    let slack = if max_rows >= 8 {
+        (max_rows / 4).min(64)
+    } else {
+        0
+    };
+    let store =
+        maint_core::RollingStore::<Value>::new(trend_path, max_rows).with_compaction_slack(slack);
     let mtx = path_mutex_name(&trend_path.to_string_lossy());
     with_named_mutex(&mtx, 2500, || {
         let new_reason = val_str(entry, "reason").unwrap_or_default();
         let new_dt = val_str(entry, "ts").and_then(|s| parse_utc_flex(&s));
-
-        if !trend_path.is_file() {
-            write_atomic_utf8(trend_path, &format!("{entry_json}\n"))?;
-            return Ok(TrendSaveResult {
-                saved: true,
-                deduped: false,
-                rows: 1,
-            });
-        }
-
-        // Fast tail scan to decide O(1) append vs full dedup/trim rewrite
-        if let Ok(mut f) = File::open(trend_path) {
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            if len > 0 {
-                let tail_sz = len.min(32_768) as usize;
-                let mut tail_buf = vec![0u8; tail_sz];
-                if f.seek(SeekFrom::End(-(tail_sz as i64))).is_ok()
-                    && f.read_exact(&mut tail_buf).is_ok()
-                {
-                    let ends_with_lf = tail_buf.last().copied() == Some(b'\n');
-                    let tail_str = String::from_utf8_lossy(&tail_buf);
-                    let last_line = maint_core::sync::strip_utf8_bom(&tail_str)
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("");
-                    let mut dedup_fast = false;
-                    if min_scheduled_interval_sec > 0.0 && new_reason == "scheduled" {
-                        if let (Some(ndt), Ok(last_obj)) =
-                            (new_dt, serde_json::from_str::<Value>(last_line))
-                        {
-                            let l_reason = val_str(&last_obj, "reason").unwrap_or_default();
-                            if l_reason.is_empty() || l_reason == "scheduled" {
-                                if let Some(ldt) =
-                                    val_str(&last_obj, "ts").and_then(|s| parse_utc_flex(&s))
-                                {
-                                    let delta_s = (ndt - ldt).num_milliseconds() as f64 / 1000.0;
-                                    if delta_s >= 0.0 && delta_s < min_scheduled_interval_sec {
-                                        dedup_fast = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !dedup_fast && ends_with_lf {
-                        let _ = f.seek(SeekFrom::Start(0));
-                        let mut lf_count = 0usize;
-                        let mut buf = maint_core::global_io_buffer_pool().acquire();
-                        while let Ok(n) = f.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
-                        }
-                        if lf_count > 0 && (max_rows == 0 || lf_count < max_rows) {
-                            drop(f);
-                            let mut af = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(trend_path)?;
-                            af.write_all(format!("{entry_json}\n").as_bytes())?;
-                            return Ok(TrendSaveResult {
-                                saved: true,
-                                deduped: false,
-                                rows: lf_count + 1,
-                            });
-                        }
-                    }
-                }
+        let (rows, deduped) = store.append_or_replace_last_capped(entry, |last_obj| {
+            if min_scheduled_interval_sec <= 0.0 || new_reason != "scheduled" {
+                return false;
             }
-        }
-
-        let trend_raw = std::fs::read_to_string(trend_path).unwrap_or_default();
-        let mut rows: Vec<String> = maint_core::sync::strip_utf8_bom(&trend_raw)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        let mut deduped = false;
-        if min_scheduled_interval_sec > 0.0 && new_reason == "scheduled" {
-            if let (Some(ndt), Some(last_line)) = (new_dt, rows.last()) {
-                if let Ok(last_obj) = serde_json::from_str::<Value>(last_line) {
-                    let l_reason = val_str(&last_obj, "reason").unwrap_or_default();
-                    if l_reason.is_empty() || l_reason == "scheduled" {
-                        if let Some(ldt) = val_str(&last_obj, "ts").and_then(|s| parse_utc_flex(&s))
-                        {
-                            let delta_s = (ndt - ldt).num_milliseconds() as f64 / 1000.0;
-                            if delta_s >= 0.0 && delta_s < min_scheduled_interval_sec {
-                                if let Some(slot) = rows.last_mut() {
-                                    *slot = entry_json.clone();
-                                    deduped = true;
-                                }
-                            }
-                        }
-                    }
-                }
+            let l_reason = val_str(last_obj, "reason").unwrap_or_default();
+            if !l_reason.is_empty() && l_reason != "scheduled" {
+                return false;
             }
-        }
-        if !deduped {
-            rows.push(entry_json);
-        }
-        let kept = write_capped_lines(trend_path, &rows, max_rows)?;
+            if let (Some(ndt), Some(ldt)) = (
+                new_dt,
+                val_str(last_obj, "ts").and_then(|s| parse_utc_flex(&s)),
+            ) {
+                let delta_s = (ndt - ldt).num_milliseconds() as f64 / 1000.0;
+                delta_s >= 0.0 && delta_s < min_scheduled_interval_sec
+            } else {
+                false
+            }
+        })?;
         Ok(TrendSaveResult {
             saved: true,
             deduped,
-            rows: kept,
+            rows,
         })
     })
 }

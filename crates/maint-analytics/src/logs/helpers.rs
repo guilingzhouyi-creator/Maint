@@ -9,15 +9,10 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(super) fn trim_char_limit(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-    out.push_str("...");
-    out
+    maint_core::truncate_chars_ellipsis(s, max_chars)
 }
 
 pub(super) fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
@@ -113,11 +108,11 @@ pub(super) fn resolve_log_dirs(
     }
 }
 
-pub(super) fn compile_opt_regex(raw: &str) -> Option<Regex> {
+pub(super) fn compile_opt_regex(raw: &str) -> Option<Arc<Regex>> {
     if raw.trim().is_empty() {
         None
     } else {
-        Regex::new(raw).ok()
+        maint_core::global_regex_pool().get_or_compile(raw).ok()
     }
 }
 

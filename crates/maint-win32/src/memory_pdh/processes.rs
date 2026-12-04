@@ -1,5 +1,5 @@
 pub use maint_core::math::round_n;
-pub use maint_core::CompactName;
+pub use maint_core::{BoundedTopK, CompactName, FastHashMap};
 use std::collections::HashMap;
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
@@ -863,8 +863,8 @@ pub fn terminate_process_pid(pid: u32) -> bool {
 
 /// Fast snapshot of cumulative per-PID I/O transfer bytes (`ReadTransferCount + WriteTransferCount`).
 #[must_use]
-pub fn snapshot_process_io_bytes() -> HashMap<u32, u64> {
-    let mut map = HashMap::with_capacity(256);
+pub fn snapshot_process_io_bytes() -> FastHashMap<u32, u64> {
+    let mut map = FastHashMap::with_capacity_and_hasher(256, Default::default());
     // SAFETY: read-only process enumeration snapshot closed immediately below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
@@ -912,29 +912,28 @@ pub fn snapshot_process_io_bytes() -> HashMap<u32, u64> {
 /// Compute top 3 per-process delta I/O transfer rates (`Name#pid:XX.XMBs`) across an elapsed sample interval.
 #[must_use]
 pub fn compute_top_io_rates(
-    pre_bytes: &HashMap<u32, u64>,
+    pre_bytes: &FastHashMap<u32, u64>,
     procs: &[WinProcessInfo],
     elapsed_sec: f64,
 ) -> Vec<String> {
     let dt = elapsed_sec.max(0.05);
-    let mut rates: Vec<(f64, u32, &str)> = procs
-        .iter()
-        .filter_map(|p| {
-            let prev = pre_bytes.get(&p.pid).copied()?;
-            let cur = p.io_read_bytes.saturating_add(p.io_write_bytes);
-            let delta = cur.saturating_sub(prev);
-            let mb_sec = round_n((delta as f64 / 1_048_576.0) / dt, 1);
-            if mb_sec >= 0.1 {
-                Some((mb_sec, p.pid, p.name.trim_end_matches(".exe")))
-            } else {
-                None
-            }
-        })
-        .collect();
-    rates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut rates: BoundedTopK<(f64, u32, &str)> = BoundedTopK::new(3);
+    for p in procs {
+        let Some(prev) = pre_bytes.get(&p.pid).copied() else {
+            continue;
+        };
+        let cur = p.io_read_bytes.saturating_add(p.io_write_bytes);
+        let delta = cur.saturating_sub(prev);
+        let mb_sec = round_n((delta as f64 / 1_048_576.0) / dt, 1);
+        if mb_sec >= 0.1 {
+            rates.push_by((mb_sec, p.pid, p.name.trim_end_matches(".exe")), |a, b| {
+                a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1))
+            });
+        }
+    }
     rates
+        .into_sorted_vec()
         .into_iter()
-        .take(3)
         .map(|(rate, pid, name)| format!("{name}#{pid}:{rate}MBs"))
         .collect()
 }
@@ -959,16 +958,16 @@ pub struct ProcPerfRates {
     pub top_cpu3: Vec<String>,
     pub top_faults3: Vec<String>,
     pub top_gui3: Vec<String>,
-    pub io_bytes_map: HashMap<u32, u64>,
-    pub activity_by_pid: HashMap<u32, ProcActivity>,
+    pub io_bytes_map: FastHashMap<u32, u64>,
+    pub activity_by_pid: FastHashMap<u32, ProcActivity>,
 }
 
 /// Single-pass user-mode baseline for CPU ms, page faults, and cumulative I/O transfer bytes.
 #[must_use]
-pub fn snapshot_proc_perf_baseline() -> HashMap<u32, ProcPerfBaseline> {
+pub fn snapshot_proc_perf_baseline() -> FastHashMap<u32, ProcPerfBaseline> {
     let soa = snapshot_processes_soa();
     let io_map = snapshot_process_io_bytes();
-    let mut out = HashMap::with_capacity(soa.len());
+    let mut out = FastHashMap::with_capacity_and_hasher(soa.len(), Default::default());
     for i in 0..soa.len() {
         let pid = soa.pids[i];
         if pid <= 4 {
@@ -997,7 +996,7 @@ struct PerfSampleRow<'a> {
 }
 
 fn compute_proc_perf_deltas_iter<'a>(
-    pre: &HashMap<u32, ProcPerfBaseline>,
+    pre: &FastHashMap<u32, ProcPerfBaseline>,
     rows: impl Iterator<Item = PerfSampleRow<'a>>,
     procs_len: usize,
     elapsed_sec: f64,
@@ -1005,16 +1004,20 @@ fn compute_proc_perf_deltas_iter<'a>(
 ) -> ProcPerfRates {
     let dt = elapsed_sec.max(0.05);
     let cores = f64::from(logical_cores.max(1));
-    let mut io_rates: Vec<(f64, u32, &str)> = Vec::new();
-    let mut cpu_rates: Vec<(f64, u32, &str)> = Vec::new();
-    let mut fault_rates: Vec<(f64, u32, &str)> = Vec::new();
-    let mut gui_ranks: Vec<(u32, u32, u32, u32, &str)> = Vec::new();
-    let mut io_bytes_map = HashMap::with_capacity(pre.len());
-    let mut activity_by_pid = HashMap::with_capacity(procs_len);
+    let mut io_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
+    let mut cpu_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
+    let mut fault_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
+    let mut gui_ranks = BoundedTopK::<(u32, u32, u32, u32, &str)>::new(3);
+    let mut io_bytes_map = FastHashMap::with_capacity_and_hasher(pre.len(), Default::default());
+    let mut activity_by_pid = FastHashMap::with_capacity_and_hasher(procs_len, Default::default());
 
     for (&pid, b) in pre {
         io_bytes_map.insert(pid, b.io_bytes);
     }
+
+    let cmp_rate = |a: &(f64, u32, &str), b: &(f64, u32, &str)| {
+        a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1))
+    };
 
     for p in rows {
         if p.pid <= 4 {
@@ -1023,7 +1026,10 @@ fn compute_proc_perf_deltas_iter<'a>(
         let stem = p.name.trim_end_matches(".exe");
         let gui_tot = p.gdi_objects.saturating_add(p.user_objects);
         if gui_tot >= 300 {
-            gui_ranks.push((gui_tot, p.gdi_objects, p.user_objects, p.pid, stem));
+            gui_ranks.push_by(
+                (gui_tot, p.gdi_objects, p.user_objects, p.pid, stem),
+                |a, b| a.0.cmp(&b.0).then_with(|| b.3.cmp(&a.3)),
+            );
         }
         let Some(prev) = pre.get(&p.pid) else {
             continue;
@@ -1031,7 +1037,7 @@ fn compute_proc_perf_deltas_iter<'a>(
         let d_io = p.io_total_bytes.saturating_sub(prev.io_bytes);
         let mb_sec = round_n((d_io as f64 / 1_048_576.0) / dt, 1);
         if mb_sec >= 0.1 {
-            io_rates.push((mb_sec, p.pid, stem));
+            io_rates.push_by((mb_sec, p.pid, stem), cmp_rate);
         }
         let cpu_pct = if p.cpu_total_ms > prev.cpu_total_ms {
             let pct = round_n(
@@ -1040,7 +1046,7 @@ fn compute_proc_perf_deltas_iter<'a>(
                 1,
             );
             if pct >= 0.5 {
-                cpu_rates.push((pct, p.pid, stem));
+                cpu_rates.push_by((pct, p.pid, stem), cmp_rate);
             }
             pct
         } else {
@@ -1049,7 +1055,7 @@ fn compute_proc_perf_deltas_iter<'a>(
         let fps = if p.page_faults > prev.page_faults {
             let f = round_n(f64::from(p.page_faults - prev.page_faults) / dt, 0);
             if f >= 100.0 {
-                fault_rates.push((f, p.pid, stem));
+                fault_rates.push_by((f, p.pid, stem), cmp_rate);
             }
             f
         } else {
@@ -1065,30 +1071,25 @@ fn compute_proc_perf_deltas_iter<'a>(
         );
     }
 
-    io_rates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    cpu_rates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    fault_rates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    gui_ranks.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
-
     ProcPerfRates {
         top_io3: io_rates
+            .into_sorted_vec()
             .into_iter()
-            .take(3)
             .map(|(r, pid, nm)| format!("{nm}#{pid}:{r}MBs"))
             .collect(),
         top_cpu3: cpu_rates
+            .into_sorted_vec()
             .into_iter()
-            .take(3)
             .map(|(r, pid, nm)| format!("{nm}#{pid}:{r}%"))
             .collect(),
         top_faults3: fault_rates
+            .into_sorted_vec()
             .into_iter()
-            .take(3)
             .map(|(r, pid, nm)| format!("{nm}#{pid}:{r}/s"))
             .collect(),
         top_gui3: gui_ranks
+            .into_sorted_vec()
             .into_iter()
-            .take(3)
             .map(|(_, gdi, usr, pid, nm)| format!("{nm}#{pid}:G{gdi}+U{usr}"))
             .collect(),
         io_bytes_map,
@@ -1099,9 +1100,9 @@ fn compute_proc_perf_deltas_iter<'a>(
 /// Compute top CPU%, page-faults/sec, I/O MB/s directly from [`ProcessTableSoA`] without AoS conversion.
 #[must_use]
 pub fn compute_proc_perf_deltas_soa(
-    pre: &HashMap<u32, ProcPerfBaseline>,
+    pre: &FastHashMap<u32, ProcPerfBaseline>,
     procs: &ProcessTableSoA,
-    io_t1: &HashMap<u32, u64>,
+    io_t1: &FastHashMap<u32, u64>,
     elapsed_sec: f64,
     logical_cores: u32,
 ) -> ProcPerfRates {
@@ -1123,7 +1124,7 @@ pub fn compute_proc_perf_deltas_soa(
 /// Compute top CPU%, page-faults/sec, I/O MB/s, and GUI (GDI+USER) object holders from two snapshots.
 #[must_use]
 pub fn compute_proc_perf_deltas(
-    pre: &HashMap<u32, ProcPerfBaseline>,
+    pre: &FastHashMap<u32, ProcPerfBaseline>,
     procs: &[WinProcessInfo],
     elapsed_sec: f64,
     logical_cores: u32,

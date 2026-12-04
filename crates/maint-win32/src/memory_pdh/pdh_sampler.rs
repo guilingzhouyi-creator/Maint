@@ -1,3 +1,4 @@
+use crate::os_env::with_wide_nul;
 use maint_core::config::RuntimeMonCfg;
 use maint_core::error::{MaintError, Result};
 pub use maint_core::math::round_n;
@@ -7,12 +8,6 @@ use windows_sys::Win32::System::Performance::{
     PdhGetRawCounterValue, PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_RAW_COUNTER,
     PDH_RAW_COUNTER_ITEM_W,
 };
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawCounterSample {
@@ -261,10 +256,11 @@ impl PdhSampler {
 
         let mut counters = Vec::with_capacity(paths.len());
         for (key, path, is_arr) in paths {
-            let wpath = to_wide_null(path);
             let mut ch: PDH_HCOUNTER = std::ptr::null_mut();
-            // SAFETY: valid query handle and NUL-terminated English counter path.
-            let rc = unsafe { PdhAddEnglishCounterW(query, wpath.as_ptr(), 0, &mut ch) };
+            let rc = with_wide_nul(path, |wp| {
+                // SAFETY: valid query handle and NUL-terminated English counter path.
+                unsafe { PdhAddEnglishCounterW(query, wp, 0, &mut ch) }
+            });
             if rc == 0 && !ch.is_null() {
                 counters.push((key, ch, is_arr));
             }

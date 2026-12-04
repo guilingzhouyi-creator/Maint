@@ -3,16 +3,16 @@ use crate::charts::{parse_utc_flex, round_n};
 use chrono::{DateTime, Utc};
 use maint_core::error::Result;
 use maint_core::logging::read_any_log_lines;
-use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_core::sync::named_mutex_key;
 use maint_win32::sync::with_named_mutex;
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[must_use]
 pub fn gc_ledger_path(out_dir: &Path) -> PathBuf {
-    out_dir.join("logs").join("gc-ledger.jsonl")
+    maint_core::OutPaths::new(out_dir).gc_ledger()
 }
 
 pub(super) fn single_run_log_ref(log_name: &str) -> bool {
@@ -29,21 +29,14 @@ pub(super) fn log_base_name(log_ref: &str) -> String {
     fname.strip_suffix(".gz").unwrap_or(fname).to_owned()
 }
 
-/// Drive bucket classification matching `Get-MaintGcDriveKey`.
+/// Drive bucket classification generalized across any ASCII Windows drive letter, with legacy backfill hint fallback.
 #[must_use]
 pub fn gc_drive_key(path: &str, hint: &str) -> String {
-    let p = path.trim();
+    let trimmed = path.trim();
+    let p = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     let bytes = p.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let ch = (bytes[0] as char).to_ascii_uppercase();
-        return match ch {
-            'C' => "C",
-            'R' => "R",
-            'E' => "E",
-            'D' => "D",
-            _ => "OTHER",
-        }
-        .to_owned();
+        return (bytes[0] as char).to_ascii_uppercase().to_string();
     }
     let hl = hint.to_ascii_lowercase();
     if hint.contains("R盘")
@@ -83,6 +76,10 @@ pub fn gc_drive_key(path: &str, hint: &str) -> String {
         || hint.contains("Cargo已解压源码")
     {
         return "C".to_owned();
+    }
+    let hbytes = hint.trim().as_bytes();
+    if hbytes.len() >= 2 && hbytes[0].is_ascii_alphabetic() && hbytes[1] == b':' {
+        return (hbytes[0] as char).to_ascii_uppercase().to_string();
     }
     "OTHER".to_owned()
 }
@@ -243,53 +240,60 @@ pub fn write_maint_gc_event(
     let log_base = log_base_name(&ev.log_ref);
     let mtx = named_mutex_key("GcLedger");
 
+    let slack = if max_rows >= 8 {
+        (max_rows / 4).max(32)
+    } else {
+        0
+    };
+    let store =
+        maint_core::RollingStore::<GcLedgerEvent>::new(&lp, max_rows).with_compaction_slack(slack);
     with_named_mutex(&mtx, 1500, || {
-        let mut existing: Vec<String> = Vec::new();
-        let mut seen_evt: HashSet<String> = HashSet::new();
-        let mut seen_op: HashSet<String> = HashSet::new();
-        let mut seen_log: HashSet<String> = HashSet::new();
+        let ev_key = ev.event_id.to_ascii_lowercase();
+        let op_key = if ev.op_id.is_empty() {
+            String::new()
+        } else {
+            format!("{}|{}|{}", ev.source, ev.mode, ev.op_id).to_ascii_lowercase()
+        };
+        let log_key = if single_run_log_ref(&log_base) {
+            log_base.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
 
+        let mut duplicate = false;
         if let Ok(lines) = read_any_log_lines(&lp) {
             for ln in lines {
                 if ln.trim().is_empty() {
                     continue;
                 }
                 if let Ok(o) = serde_json::from_str::<GcLedgerEvent>(&ln) {
-                    if !o.event_id.is_empty() {
-                        seen_evt.insert(o.event_id.to_ascii_lowercase());
+                    if !o.event_id.is_empty() && o.event_id.eq_ignore_ascii_case(&ev_key) {
+                        duplicate = true;
+                        break;
                     }
-                    if !o.op_id.is_empty() {
-                        seen_op.insert(
-                            format!("{}|{}|{}", o.source, o.mode, o.op_id).to_ascii_lowercase(),
-                        );
+                    if !op_key.is_empty()
+                        && !o.op_id.is_empty()
+                        && format!("{}|{}|{}", o.source, o.mode, o.op_id)
+                            .eq_ignore_ascii_case(&op_key)
+                    {
+                        duplicate = true;
+                        break;
                     }
-                    if !o.log_ref.is_empty() {
+                    if !log_key.is_empty() && !o.log_ref.is_empty() {
                         let lb = log_base_name(&o.log_ref);
-                        if single_run_log_ref(&lb) {
-                            seen_log.insert(lb.to_ascii_lowercase());
+                        if single_run_log_ref(&lb) && lb.eq_ignore_ascii_case(&log_key) {
+                            duplicate = true;
+                            break;
                         }
                     }
                 }
-                existing.push(ln);
             }
         }
-        let op_key = if ev.op_id.is_empty() {
-            String::new()
-        } else {
-            format!("{}|{}|{}", ev.source, ev.mode, ev.op_id).to_ascii_lowercase()
-        };
-        if seen_evt.contains(&ev.event_id.to_ascii_lowercase())
-            || (!op_key.is_empty() && seen_op.contains(&op_key))
-            || (single_run_log_ref(&log_base) && seen_log.contains(&log_base.to_ascii_lowercase()))
-        {
+        if duplicate {
             return Ok(false);
         }
 
-        existing.push(serde_json::to_string(&ev)?);
-        if existing.len() > max_rows {
-            existing = existing.split_off(existing.len() - max_rows);
-        }
-        write_atomic_utf8(&lp, &format!("{}\n", existing.join("\n")))?;
+        let _ = store.append_capped(&ev)?;
         Ok(true)
     })
 }

@@ -126,6 +126,24 @@ pub fn to_wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Zero-allocation stack-first UTF-16LE encoder (`[u16; 260]` inline, falling back to `global_u16_scratch_pool()`).
+pub fn with_wide_nul<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
+    let mut stack = [0u16; 260];
+    let mut n = 0usize;
+    for unit in s.encode_utf16() {
+        if n + 1 >= stack.len() {
+            let mut pooled = maint_core::global_u16_scratch_pool().acquire();
+            pooled.extend(s.encode_utf16());
+            pooled.push(0);
+            return f(pooled.as_ptr());
+        }
+        stack[n] = unit;
+        n += 1;
+    }
+    stack[n] = 0;
+    f(stack.as_ptr())
+}
+
 /// Construct a `std::process::Command` pre-configured with `CREATE_NO_WINDOW` (`0x0800_0000`).
 #[must_use]
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {

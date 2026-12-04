@@ -7,20 +7,27 @@ pub use runtime_guards::{GovernorOpts, GovernorState, GovernorTickReport, PidSam
 #[cfg(test)]
 mod tests {
     use super::runtime_guards::{
-        build_governor_spike_record, evaluate_pid_leak_growth, GovernorSpikeInput,
+        build_governor_spike_record, evaluate_pid_leak_growth, GovernorSpikeInput, PidSamplePoint,
     };
     use super::{run_runtime_governor, GovernorOpts};
     use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
-    use serde_json::json;
 
     #[test]
     fn pid_leak_tracker_flags_sustained_growth() {
-        let samples = vec![
-            json!({ "ts": "2026-11-30T00:00:00Z", "priv": 300.0 }),
-            json!({ "ts": "2026-11-30T00:05:00Z", "priv": 420.0 }),
-            json!({ "ts": "2026-11-30T00:10:00Z", "priv": 540.0 }),
-            json!({ "ts": "2026-11-30T00:15:00Z", "priv": 660.0 }),
-        ];
+        let mut samples = maint_core::BoundedRing::new();
+        for (ts, priv_mb) in [
+            ("2026-11-30T00:00:00Z", 300.0),
+            ("2026-11-30T00:05:00Z", 420.0),
+            ("2026-11-30T00:10:00Z", 540.0),
+            ("2026-11-30T00:15:00Z", 660.0),
+        ] {
+            samples.push(PidSamplePoint {
+                ts: ts.to_owned(),
+                priv_mb,
+                ws_mb: 0.0,
+                peak_mb: 0.0,
+            });
+        }
         assert_eq!(evaluate_pid_leak_growth(&samples, 4, 250.0), Some(360.0));
         assert_eq!(evaluate_pid_leak_growth(&samples, 4, 400.0), None);
     }
@@ -255,7 +262,7 @@ PROCS_BEGIN
         push(&mut soa, 5000, "msedge.exe", 750); // cooldown -> skipped
         push(&mut soa, 6000, "node.exe", 500); // eligible!
 
-        let mut act = std::collections::HashMap::new();
+        let mut act = maint_core::FastHashMap::default();
         for pid in [1000, 2000, 3000, 5000, 6000] {
             act.insert(pid, maint_win32::ProcActivity::default());
         }

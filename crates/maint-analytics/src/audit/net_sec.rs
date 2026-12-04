@@ -125,7 +125,7 @@ pub struct WslAuditSnapshot {
     pub vscode_server_old_mb: f64,
 }
 
-/// Parse pipe- and newline-delimited metrics emitted by `wsl_audit.sh` (plus legacy M3/M4 keys).
+/// Parse pipe- and newline-delimited metrics emitted by `wsl_audit.sh`.
 #[must_use]
 pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
     let mut used_gb: Option<f64> = None;
@@ -165,7 +165,7 @@ pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
             if let Some((k, v)) = trimmed.split_once('=') {
                 let val_clean = v.trim().trim_end_matches(['G', 'g', 'B', 'b']);
                 match k.trim() {
-                    "WSL_USED_GB" | "M3_USED_GB" => {
+                    "WSL_USED_GB" => {
                         if let Ok(parsed) = val_clean.parse::<f64>() {
                             used_gb = Some(round_n(parsed, 2));
                         }
@@ -173,11 +173,6 @@ pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
                     "DEV_BYTES" => {
                         if let Ok(bytes) = v.trim().parse::<f64>() {
                             dev_gb = round_n(bytes / 1_073_741_824.0, 2);
-                        }
-                    }
-                    "M4_DEV_GB" => {
-                        if let Ok(parsed) = val_clean.parse::<f64>() {
-                            dev_gb = round_n(parsed, 2);
                         }
                     }
                     "WSL_OC_BYTES" => {

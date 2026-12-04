@@ -320,7 +320,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 json_only,
             } => {
                 let live_val = if include_live {
-                    let pol = Policy::load_from_main_dir(main_dir)?;
+                    let pol = maint_core::global_policy_pool()
+                        .snapshot_for(main_dir)?
+                        .policy;
                     let samp = maint_win32::memory_pdh::PdhSampler::open_system_monitor(false).ok();
                     let t0 = samp.as_ref().and_then(|s| s.collect().ok());
                     if t0.is_some() {
@@ -450,7 +452,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             full_ledger_sync,
             json_only,
         } => {
-            let policy = Policy::load_from_main_dir(main_dir)?;
+            let policy = maint_core::global_policy_pool()
+                .snapshot_for(main_dir)?
+                .policy;
             let eff_mode = if g_dry { "dry-run" } else { mode.as_str() };
             let res = run_unified_pipeline(&UnifiedPipelineOpts {
                 mode: eff_mode,
@@ -472,7 +476,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             force_refresh,
             json_only,
         } => {
-            let policy = Policy::load_from_main_dir(main_dir)?;
+            let policy = maint_core::global_policy_pool()
+                .snapshot_for(main_dir)?
+                .policy;
             let built =
                 invoke_context_audit(&home, &out_dir, main_dir, &policy, force_refresh, "cli")?;
             if json_only || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {

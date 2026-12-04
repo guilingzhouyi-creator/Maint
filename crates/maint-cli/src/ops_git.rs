@@ -1,5 +1,5 @@
 use crate::ops_changelog::run_changelog_lint;
-use crate::ops_deploy::resolve_changelog_repo_root;
+use crate::ops_deploy::resolve_repo_root;
 use maint_analytics::audit::verify_docs_contract;
 use maint_core::error::MaintError;
 use maint_win32::hidden_command;
@@ -211,7 +211,7 @@ pub(crate) fn run_git_install_hooks(
     dry_run: bool,
     approve: bool,
 ) -> anyhow::Result<GitInstallHooksReport> {
-    let root = resolve_changelog_repo_root()?;
+    let root = resolve_repo_root()?;
     let hooks_dir = root.join(".githooks");
     if !hooks_dir.is_dir() {
         return Err(MaintError::InvalidConfig(format!(
@@ -279,7 +279,7 @@ pub(crate) fn run_git_install_hooks(
 }
 
 pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<GitPreflightReport> {
-    let root = resolve_changelog_repo_root()?;
+    let root = resolve_repo_root()?;
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
 
@@ -495,7 +495,7 @@ fn select_tags_to_push(explicit_tag: Option<&str>, latest_local_tag: Option<&str
 }
 
 pub(crate) fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> {
-    let root = resolve_changelog_repo_root()?;
+    let root = resolve_repo_root()?;
     let remote = opts.remote.trim();
     if !is_safe_git_ref_name(remote) {
         return Err(MaintError::InvalidConfig(format!("unsafe remote name `{remote}`")).into());

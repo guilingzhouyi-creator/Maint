@@ -62,9 +62,10 @@ pub use manual::{
     validate_utf8_no_bom_nl,
 };
 pub use math::{
-    format_utc_iso, now_iso_utc, percent_decode, round_n, sort_by_f64_key, sort_f64_by_total,
-    unix_secs_to_filetime_100ns, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB,
-    FILETIME_TICKS_PER_SEC, UNIX_EPOCH_IN_FILETIME_SECS,
+    format_utc_iso, now_iso_utc, percent_decode, round_n, select_top_k_unstable_by,
+    sort_by_f64_key, sort_f64_by_total, unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK,
+    RunningStats, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
+    UNIX_EPOCH_IN_FILETIME_SECS,
 };
 pub use pal::{
     with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
@@ -75,9 +76,10 @@ pub use pool::{
     all_core_pool_stats, cached_doh_config, cached_governance_matrix, cached_logging_policy,
     cached_ports_config, global_aligned_u64_pool, global_doh_cache, global_governance_cache,
     global_io_buffer_pool, global_logging_policy_cache, global_path_vec_pool, global_policy_pool,
-    global_ports_cache, global_regex_pool, global_u16_scratch_pool, AlignedU64Pool, ByteBufferPool,
-    CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool, CorePoolsSummary, ObjectPool,
-    PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
+    global_ports_cache, global_regex_pool, global_u16_scratch_pool, ports_file_sig, AlignedU64Pool,
+    BoundedLruCache, ByteBufferPool, CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool,
+    CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf,
+    PooledGuard, RegexPool, U16ScratchPool,
 };
 pub use probe_ir::{
     evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, project_target, MatchedLeaf,
@@ -105,12 +107,13 @@ pub use rules::{
     PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
-pub use store::RollingStore;
+pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use sync::{
-    contains_local_file_uri, find_repo_root_near, named_mutex_key, path_mutex_name,
-    read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes,
-    sha256_hex_file, sha256_reader_raw, strip_utf8_bom, sweep_stale_sync_artifacts,
-    sweep_stale_sync_artifacts_in, write_atomic_utf8, TempSandboxDir,
+    contains_ignore_ascii_case, contains_local_file_uri, find_repo_root_near, named_mutex_key,
+    path_mutex_name, read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw,
+    sha256_hex_bytes, sha256_hex_file, sha256_reader_raw, starts_with_ignore_ascii_case,
+    strip_utf8_bom, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in,
+    truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
 };
 pub use version::SemVer3;
 #[cfg(feature = "dev-ops")]

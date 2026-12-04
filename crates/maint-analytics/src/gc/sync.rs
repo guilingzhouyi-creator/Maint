@@ -1,7 +1,6 @@
 use super::ledger_io::{
-    backfill_rxs, gc_category_from_title, gc_clean_category_name, gc_drive_key, gc_ledger_path,
-    log_base_name, normalize_double_map, parse_gc_num, read_maint_gc_ledger, resolve_log_ts,
-    single_run_log_ref,
+    backfill_rxs, gc_category_from_title, gc_clean_category_name, gc_drive_key, log_base_name,
+    normalize_double_map, parse_gc_num, read_maint_gc_ledger, resolve_log_ts, single_run_log_ref,
 };
 use super::types::{GcLedgerEvent, GcLedgerItem};
 use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
@@ -34,13 +33,14 @@ pub fn sync_maint_gc_history(
     _main_dir: &Path,
     force_rescan: bool,
 ) -> Result<GcSyncSummary> {
-    let log_dir = out_dir.join("logs");
-    let lp = gc_ledger_path(out_dir);
+    let op = maint_core::OutPaths::new(out_dir);
+    let log_dir = op.logs_dir();
+    let lp = op.gc_ledger();
     if !log_dir.is_dir() {
         return Ok(GcSyncSummary { added: 0, total: 0 });
     }
 
-    let sync_state_path = log_dir.join("gc-sync-state.json");
+    let sync_state_path = op.gc_sync_state();
     let mut archive_fps: BTreeMap<String, String> = BTreeMap::new();
     if !force_rescan {
         if let Ok(ss) = maint_core::sync::read_json_no_bom::<GcSyncState>(&sync_state_path) {

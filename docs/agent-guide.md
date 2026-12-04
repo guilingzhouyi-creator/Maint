@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 >
 > Equip autonomous coding agents and MCP clients with an exact mental model of **`pc-maintenance-rs`**: crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
 
@@ -26,7 +26,7 @@
 | Binary | When an Agent Uses It | Key Commands |
 | :--- | :--- | :--- |
 | **`maint.exe`** | Everyday host discovery, inspection, safe cleanup planning, MCP server | `init`, `capabilities`, `schema`, `audit`, `plan`, `apply`, `rollback`, `autogc`, `clean`, `dedup`, `zones`, `daemon`, `tasks`, `report`, `mcp-serve`, `deploy`, `verify-prod`, `releases` |
-| **`maint-dev.exe`** | Repo maintenance, benchmarking, changelog lint, and cutting releases (`--features dev-ops`) | `bench`, `release`, `changelog <preview\|sync\|lint\|lint-commit\|notes\|report>` |
+| **`maint-dev.exe`** | Repo maintenance, benchmarking, changelog lint, git hooks/push gates, and cutting releases (`--features dev-ops`) | `bench`, `release [--reuse-prebuilt-bins]`, `changelog <preview\|sync\|lint\|lint-commit\|notes\|report>`, `git <install-hooks\|preflight\|push\|status\|sync-labels\|triage>` |
 | **`maintd-user.exe`** | Spawned invisibly by Task Scheduler (`windows` subsystem) | Guardian loop, `RuntimeGovernor` (`EcoQoS`), `--bg-exec` trampoline |
 | **`maintd-sys.exe`** | Spawned invisibly at High IL (`windows` subsystem) | Opt-in network supervisor, `NotifyIpInterfaceChange` DoH guard, `--bg-doh-nudge` |
 
@@ -83,7 +83,7 @@ maint-core  <───  maint-win32  <───  maint-analytics  <───  ma
 
 | Question You Have | Read Next |
 | :--- | :--- |
-| How did the codebase evolve across `Phase 0 → Stage 31`? | [`evolution-and-architecture.md`](evolution-and-architecture.md) |
+| How did the codebase evolve across `Phase 0 → Stage 32`? | [`evolution-and-architecture.md`](evolution-and-architecture.md) |
 | How do neutral defaults, overlays, pools, and `ProbeIR` work? | [`config-driven-architecture.md`](config-driven-architecture.md) |
 | How are NTFS MFT FRN, USN, WOF entropy, VHDX, RM, and SIMD implemented? | [`win32-kernel-internals.md`](win32-kernel-internals.md) |
 | What are exact CLI flags, exit codes, MCP schemas, and `CON-*` IDs? | [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |

@@ -1,4 +1,4 @@
-use crate::charts::{parse_utc_flex, val_f64};
+use crate::charts::parse_utc_flex;
 use crate::shared::{probe_inference_health, resolve_inference_base_url, InferenceProbeError};
 use chrono::{Duration, Utc};
 use maint_core::config::catalog::DEFAULT_WS_TRIM_PROTECTED_NAMES;
@@ -13,7 +13,7 @@ use maint_win32::memory_pdh::{
 use maint_win32::network_win::winhttp_request;
 use maint_win32::os_env::decode_win_cli_bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,11 +31,15 @@ pub struct GovernorOpts<'a> {
     pub immediate_if_idle: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
 pub struct PidSamplePoint {
     pub ts: String,
+    #[serde(rename = "priv", alias = "priv_mb")]
     pub priv_mb: f64,
+    #[serde(rename = "ws", alias = "ws_mb")]
     pub ws_mb: f64,
+    #[serde(rename = "peak", alias = "peak_mb")]
     pub peak_mb: f64,
 }
 
@@ -76,7 +80,7 @@ pub struct GovernorState {
     #[serde(rename = "lastCheckedUtc")]
     pub last_checked_utc: Option<String>,
     #[serde(rename = "pidTrackers")]
-    pub pid_trackers: BTreeMap<String, Vec<Value>>,
+    pub pid_trackers: BTreeMap<String, maint_core::BoundedRing<PidSamplePoint, 12>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -421,7 +425,7 @@ impl CompiledOrphanRule {
         orphan_parent: bool,
         age: f64,
         private_mb: f64,
-        proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+        proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     ) -> bool {
         if self.require_orphan_parent && !orphan_parent {
             return false;
@@ -452,7 +456,7 @@ impl CompiledOrphanRule {
 pub(super) fn prune_orphans_and_idle_daemons(
     policy: &Policy,
     procs: &ProcessTableSoA,
-    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     foreground_pid: Option<u32>,
     dry_run: bool,
 ) -> (usize, f64) {
@@ -558,7 +562,7 @@ pub(super) struct WsTrimCandidate {
 pub(super) fn select_ws_trim_candidates(
     policy: &Policy,
     procs: &ProcessTableSoA,
-    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     foreground_pid: Option<u32>,
     state: &GovernorState,
 ) -> Vec<WsTrimCandidate> {
@@ -614,9 +618,7 @@ pub(super) fn select_ws_trim_candidates(
             ws_mb,
         });
     }
-    maint_core::sort_by_f64_key(&mut out, true, |c| c.ws_mb);
-    out.truncate(max_pids);
-    out
+    maint_core::select_top_k_unstable_by(out, max_pids, |a, b| b.ws_mb.total_cmp(&a.ws_mb))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -630,7 +632,7 @@ pub(super) struct WsTrimExecCtx<'a> {
 pub(super) fn reclaim_idle_working_sets(
     policy: &Policy,
     procs: &ProcessTableSoA,
-    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     state: &mut GovernorState,
     ctx: WsTrimExecCtx<'_>,
 ) -> (usize, f64, Vec<String>) {
@@ -740,8 +742,71 @@ pub(super) struct GovernorSpikeInput<'a> {
     pub(super) spike_free_gb: f64,
 }
 
+#[derive(Serialize)]
+struct GovernorSpikeRuntimeProc<'a> {
+    family: &'a str,
+    cnt: u32,
+    pid: u32,
+    #[serde(rename = "privMb")]
+    priv_mb: f64,
+    #[serde(rename = "wsMb")]
+    ws_mb: f64,
+}
+
+#[derive(Serialize)]
+struct GovernorSpikeMem<'a> {
+    #[serde(rename = "usedGb")]
+    used_gb: f64,
+    #[serde(rename = "commitPct")]
+    commit_pct: f64,
+    #[serde(rename = "freeGb")]
+    free_gb: f64,
+    #[serde(rename = "standbyGb")]
+    standby_gb: f64,
+    #[serde(rename = "freeZeroGb")]
+    free_zero_gb: f64,
+    #[serde(rename = "compMb")]
+    comp_mb: f64,
+    #[serde(rename = "sysCacheMb")]
+    sys_cache_mb: f64,
+    #[serde(rename = "pfUsedMb")]
+    pf_used_mb: u64,
+    #[serde(rename = "pagesInSec")]
+    pages_in_sec: f64,
+    #[serde(rename = "repurposedSec")]
+    repurposed_sec: f64,
+    #[serde(rename = "copyActive")]
+    copy_active: bool,
+    #[serde(rename = "copyOpsSec")]
+    copy_ops_sec: f64,
+    #[serde(rename = "copyHitPct")]
+    copy_hit_pct: Option<f64>,
+    #[serde(rename = "copyHitDeltaPct")]
+    copy_hit_delta_pct: Option<f64>,
+    #[serde(rename = "softHitPct")]
+    soft_hit_pct: Option<f64>,
+    regime: &'a str,
+    #[serde(rename = "rtOk")]
+    rt_ok: bool,
+    #[serde(rename = "topRuntime")]
+    top_runtime: Vec<GovernorSpikeRuntimeProc<'a>>,
+    #[serde(rename = "topFam3")]
+    top_fam3: &'a [String],
+    #[serde(rename = "topIo3")]
+    top_io3: &'a [String],
+}
+
+#[derive(Serialize)]
+struct GovernorSpikeRecord<'a> {
+    ts: &'a str,
+    source: &'static str,
+    triggers: &'a [String],
+    mem: GovernorSpikeMem<'a>,
+    gpu: Option<()>,
+}
+
 pub(super) fn build_governor_spike_record(inp: &GovernorSpikeInput<'_>) -> Value {
-    let top_runtime: Vec<Value> = inp
+    let top_runtime: Vec<GovernorSpikeRuntimeProc<'_>> = inp
         .by_priv_desc_idx
         .iter()
         .copied()
@@ -754,13 +819,13 @@ pub(super) fn build_governor_spike_record(inp: &GovernorSpikeInput<'_>) -> Value
         .map(|i| {
             let priv_mb = f64::from(inp.procs.private_kb[i]) / 1024.0;
             let ws_mb = f64::from(inp.procs.working_set_kb[i]) / 1024.0;
-            json!({
-                "family": inp.procs.names[i].as_str().trim_end_matches(".exe"),
-                "cnt": 1,
-                "pid": inp.procs.pids[i],
-                "privMb": round_n(priv_mb, 1),
-                "wsMb": round_n(ws_mb, 1),
-            })
+            GovernorSpikeRuntimeProc {
+                family: inp.procs.names[i].as_str().trim_end_matches(".exe"),
+                cnt: 1,
+                pid: inp.procs.pids[i],
+                priv_mb: round_n(priv_mb, 1),
+                ws_mb: round_n(ws_mb, 1),
+            }
         })
         .collect();
     let hard_fault_spike = matches!(
@@ -770,48 +835,49 @@ pub(super) fn build_governor_spike_record(inp: &GovernorSpikeInput<'_>) -> Value
     let rt_ok = !hard_fault_spike
         && inp.os_mem.available_gb >= maint_core::config::or_pos_f64(inp.spike_free_gb, 3.0)
         && inp.triggers.iter().all(|t| !t.starts_with("HIGH_COMMIT"));
-    json!({
-        "ts": inp.now_iso,
-        "source": "runtime-governor",
-        "triggers": inp.triggers,
-        "mem": {
-            "usedGb": inp.os_mem.used_gb,
-            "commitPct": inp.os_mem.commit_pct,
-            "freeGb": inp.os_mem.available_gb,
-            "standbyGb": inp.delta.standby_gb,
-            "freeZeroGb": inp.delta.free_zero_gb,
-            "compMb": inp.comp_mb,
-            "sysCacheMb": inp.delta.sys_cache_mb,
-            "pfUsedMb": inp.pf_used_mb,
-            "pagesInSec": inp.delta.pages_input_per_sec,
-            "repurposedSec": inp.delta.repurposed_per_sec,
-            "copyActive": inp.delta.copy_read_active,
-            "copyOpsSec": inp.delta.copy_read_ops_per_sec,
-            "copyHitPct": inp.delta.copy_read_hit_pct,
-            "copyHitDeltaPct": inp.delta.copy_read_hit_delta_pct,
-            "softHitPct": inp.delta.soft_fault_hit_pct,
-            "regime": inp.delta.cache_regime,
-            "rtOk": rt_ok,
-            "topRuntime": top_runtime,
-            "topFam3": inp.top_fam3,
-            "topIo3": inp.top_io3,
+    let rec = GovernorSpikeRecord {
+        ts: inp.now_iso,
+        source: "runtime-governor",
+        triggers: inp.triggers,
+        mem: GovernorSpikeMem {
+            used_gb: inp.os_mem.used_gb,
+            commit_pct: inp.os_mem.commit_pct,
+            free_gb: inp.os_mem.available_gb,
+            standby_gb: inp.delta.standby_gb,
+            free_zero_gb: inp.delta.free_zero_gb,
+            comp_mb: inp.comp_mb,
+            sys_cache_mb: inp.delta.sys_cache_mb,
+            pf_used_mb: inp.pf_used_mb,
+            pages_in_sec: inp.delta.pages_input_per_sec,
+            repurposed_sec: inp.delta.repurposed_per_sec,
+            copy_active: inp.delta.copy_read_active,
+            copy_ops_sec: inp.delta.copy_read_ops_per_sec,
+            copy_hit_pct: inp.delta.copy_read_hit_pct,
+            copy_hit_delta_pct: inp.delta.copy_read_hit_delta_pct,
+            soft_hit_pct: inp.delta.soft_fault_hit_pct,
+            regime: &inp.delta.cache_regime,
+            rt_ok,
+            top_runtime,
+            top_fam3: inp.top_fam3,
+            top_io3: inp.top_io3,
         },
-        "gpu": Value::Null,
-    })
+        gpu: None,
+    };
+    serde_json::to_value(rec).unwrap_or(Value::Null)
 }
 
 /// Evaluate rolling PID private-memory leak slope across recent tracker samples.
 #[must_use]
 pub fn evaluate_pid_leak_growth(
-    samples: &[Value],
+    samples: &maint_core::BoundedRing<PidSamplePoint, 12>,
     min_windows: usize,
     min_growth_mb: f64,
 ) -> Option<f64> {
     if samples.len() < min_windows.max(2) {
         return None;
     }
-    let first = samples.first().and_then(|s| val_f64(s, "priv"))?;
-    let last = samples.last().and_then(|s| val_f64(s, "priv"))?;
+    let first = samples.front()?.priv_mb;
+    let last = samples.back()?.priv_mb;
     let growth = round_n(last - first, 1);
     if growth >= min_growth_mb {
         Some(growth)
@@ -848,18 +914,14 @@ pub(super) fn update_pid_trackers(
         let peak_ws_mb = f64::from(procs.peak_ws_kb[i]) / 1024.0;
         let key = format!("{}|{}", procs.pids[i], procs.names[i].as_str());
         alive_keys.insert(key.clone());
-        let arr = state.pid_trackers.entry(key.clone()).or_default();
-        arr.push(json!({
-            "ts": now_iso,
-            "priv": round_n(private_mb, 1),
-            "ws": round_n(ws_mb, 1),
-            "peak": round_n(peak_ws_mb, 1),
-        }));
-        if arr.len() > 12 {
-            let drain_n = arr.len() - 12;
-            arr.drain(0..drain_n);
-        }
-        if let Some(grow) = evaluate_pid_leak_growth(arr, min_wins, min_grow) {
+        let ring = state.pid_trackers.entry(key.clone()).or_default();
+        ring.push(PidSamplePoint {
+            ts: now_iso.to_owned(),
+            priv_mb: round_n(private_mb, 1),
+            ws_mb: round_n(ws_mb, 1),
+            peak_mb: round_n(peak_ws_mb, 1),
+        });
+        if let Some(grow) = evaluate_pid_leak_growth(ring, min_wins, min_grow) {
             alerts.push(format!("{key} +{grow}MB"));
         }
     }

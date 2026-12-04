@@ -43,7 +43,7 @@ Traditional Windows maintenance workflows (`PowerShell` + ad-hoc WMI scripts) su
 
 ---
 
-## Key Capabilities (`v0.14.0` / Stage 31)
+## Key Capabilities (`v0.14.4+` / Stages 27–32)
 
 - **Dual-Integrity Level (Dual-IL) Separation**:
   - `maintd-user.exe` (Medium IL): windowless (`#![windows_subsystem = "windows"]`) adaptive dual-speed (`3s` active / `9s` idle) guardian + fixed-anchor `RuntimeGovernor` (`60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle) + `0..15m` boot peak spike envelope + `WM_QUERYENDSESSION`/`PBT_APMSUSPEND` lifecycle persistence + `ProcessEcoQosGuard` (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`).
@@ -58,9 +58,9 @@ Traditional Windows maintenance workflows (`PowerShell` + ad-hoc WMI scripts) su
   - Read-only `DriverStore` stale-OEM & `msi.dll` orphan installer audits (`A16`/`A17`) plus allowlisted T3 `UacPlan` remediation (`DISM /StartComponentCleanup`, verified unused `oem*.inf`, and reversible `quarantine_orphan_msi`).
   - 3-stage `maint dedup` (`Size -> 4 KiB Edge -> Full blake3|sha256`, dry-run by default) with optional ReFS Copy-on-Write extent cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
 - **Mechanical Sympathy Hot Paths**:
-  - Runtime-dispatched 256-bit `AVX2`/`SSE2` + 64-bit SWAR UTF-16 helpers (`simd_utf16`, stack-only `utf16_ascii_lower_to_stack`), `Aho-Corasick` USN dirty-zone bitmasking & `memchr::memmem` stream prefilters, zero-syscall `KUSER_SHARED_DATA` clock, `NtQuerySystemInformation(80)` Standby `0..=7` telemetry, unified `ProcessTableSoA` pipelines, bounded `ConfigSnapshotCache<T>` / `ObjectPool`, and `ComputeGuard` (thermal, battery, and foreground fullscreen throttling).
+  - Runtime-dispatched 256-bit `AVX2`/`SSE2` + 64-bit SWAR UTF-16 helpers (`simd_utf16`, stack-only `with_wide_nul` + `utf16_ascii_lower_to_stack`), `Aho-Corasick` USN & LZX path filtering (`AcPatternMatcher` + `PathPrefixTrie`), `memchr` stream prefilters & high-watermark `RollingStore<T>` slack compaction, zero-syscall `KUSER_SHARED_DATA` clock, `NtQuerySystemInformation(80)` Standby `0..=7` telemetry, unified `ProcessTableSoA`, `BoundedRing<T, N>` / `BoundedTopK<T>` / `BoundedLruCache<K, V>` / `RunningStats` / `ConfigSnapshotCache<T>`, typed `#[derive(Serialize)]` hotpaths, and `ComputeGuard`.
 - **Agent-Native CLI & Cold-Start MCP 2.0**:
-  - Deterministic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, schema introspection (`capabilities`, `schema`), 30m-TTL SHA-256 `plan -> apply --approve -> rollback` quarantine (`<out_dir>\quarantine\<planId>\rollback.json`), cold-start `maint mcp-serve` (`Core` / `Standard` / `Full` dynamic profiles), and SQLite WAL multi-agent session distillation (`usage-ledger.sqlite` with automatic unlocked `VACUUM`).
+  - Deterministic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, schema introspection (`capabilities`, `schema`), 30m-TTL SHA-256 `plan -> apply --approve -> rollback` quarantine (`<out_dir>\quarantine\<planId>\rollback.json`), cold-start schema-cached `maint mcp-serve` (`Core` / `Standard` / `Full` dynamic profiles), and SQLite WAL multi-agent session distillation (`analytics\sessions\usage-ledger.sqlite` with automatic unlocked `VACUUM`).
 
 ---
 
@@ -69,7 +69,7 @@ Traditional Windows maintenance workflows (`PowerShell` + ad-hoc WMI scripts) su
 ```mermaid
 flowchart LR
     Agent["User / Coding Agent / IDE"] -->|"JSON / JSONL / Exit Codes / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
-    Dev["Maintainer / CI"] -->|"release / bench / changelog (dev-ops)"| DevCLI["maint-dev.exe"]
+    Dev["Maintainer / CI"] -->|"release / bench / changelog / git (dev-ops)"| DevCLI["maint-dev.exe"]
     subgraph Kernel["Workspace Crates"]
         CLI --> Analytics["maint-analytics<br/>Scoped Audit / Zoned AutoGC / Governor / Dedup / SQLite"]
         DevCLI --> CLI
@@ -105,29 +105,29 @@ All figures below were measured on Windows 11 x64 (`stable-x86_64-pc-windows-gnu
 
 ### Binary Footprint & Layer 1 Microbenchmarks
 
-| Component / Benchmark | Measured (`v0.13.0` + Perf) | Hard SLA Ceiling | Protected Critical Path |
+| Component / Benchmark | Recorded Baseline (`benches/baseline.json`) | Hard SLA Ceiling | Protected Critical Path |
 | :--- | ---: | ---: | :--- |
-| `maint.exe` (stripped PE32+, no `dev-ops`) | **8.79 MiB (`9,212,928 B`)** | 11,000,000 B | Core CLI + analytics + MCP runtime |
-| `maintd-user.exe` (windowless Medium IL) | **3.79 MiB (`3,969,024 B`)** | 9,000,000 B | Down from `7.06 MiB` via feature isolation + SoA convergence |
-| `maintd-sys.exe` (windowless High IL) | **2.30 MiB (`2,416,640 B`)** | 4,000,000 B | Network supervisor + DoH guard |
-| `query_power_and_idle_status` | **3.04 us** (`kuser` read `~0 ns`) | 250 us | AC/battery, `GetLastInputInfo`, fullscreen & `KUSER_SHARED_DATA` |
-| `scan_zone_select_interleaved` | **1.73 us** (`ac_dirty_100` `7.13 us`) | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
-| `simd_utf16_stack_lower_1k` | **2.80 us** | — | Zero-alloc 64-bit SWAR UTF-16 ASCII lowering (`357k ops/sec`) |
-| `query_os_memory_quick` | **27.54 us** (`mem_lists` `122.90 us`) | 500 us | Handles, threads, commit peak, system cache & Standby `0..=7` |
-| `snapshot_processes_soa` | **6.08 ms** (`nt` `6.75 ms`) | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA + PID index |
-| `memcache_3072_report_build` | **6.39 ms** (`dedup_blake3` `4.50 ms`) | 90 ms | `memchr` prefiltered SoA OLS & 3-stage `blake3` edge dedup |
+| `maint.exe` (stripped PE32+, no `dev-ops`) | **8.38 MiB (`8,788,480 B`)** | 11,000,000 B | Core CLI + analytics + MCP runtime |
+| `maintd-user.exe` (windowless Medium IL) | **3.69 MiB (`3,865,600 B`)** | 9,000,000 B | Feature-isolated guardian + `RuntimeGovernor` |
+| `maintd-sys.exe` (windowless High IL) | **2.23 MiB (`2,343,424 B`)** | 4,000,000 B | Network supervisor + DoH guard |
+| `query_power_and_idle_status` | **1.00 us** | 250 us | AC/battery, `GetLastInputInfo`, fullscreen & `KUSER_SHARED_DATA` |
+| `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
+| `query_os_memory_quick` | **36.99 us** | 500 us | Handles, threads, commit peak & system cache |
+| `snapshot_processes_nt` | **5.62 ms** | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA + PID index |
+| `memcache_3072_report_build` | **9.81 ms** | 90 ms | `memchr` prefiltered SoA OLS + `RunningStats` |
+| `usage_ledger_query_analytics_1k` | **1.61 ms (`1,613.5 us`)** | 15 ms | Indexed SQLite WAL multi-window analytics |
 
 ### Layer 2 & 3 — CLI Cold Start, Scoped Audit & Resident Loops
 
-| Command | Measured p50 | Hard SLA Ceiling | Notes |
+| Command | Baseline (`p50`) | Hard SLA Ceiling | Notes |
 | :--- | ---: | ---: | :--- |
 | `maint.exe --help` / `schema audit` / `mcp-serve` | **37.85 / 37.01 / 40.04 ms** | 200 / 200 / 300 ms | Synchronous cold-start CLI & JSON-RPC handshake |
-| `maint.exe audit --scope Context --no-wsl` | **72.77 ms** (`42–73 ms`) | 700 ms | Focused AI context & MCP bloat inspection |
+| `maint.exe audit --scope Context --no-wsl` | **72.77 ms** | 700 ms | Focused AI context & MCP bloat inspection |
 | `maint.exe audit --scope Network --no-wsl` | **216.02 ms** | 600 ms | Focused port contract, DoH & TCP state check |
 | `maint.exe audit --scope Security --no-wsl` | **571.55 ms** | 1,200 ms | Parallel WMI Defender / COM Task Scheduler / Win32 `%TEMP%` audit |
-| `maint.exe governor --once --dry-run` | **915.29 ms** (`832–915 ms`) | 2,600 ms | Overlapped `500 ms` PDH window + Win32 temp hygiene |
-| `maint.exe plan --target clean` (sandbox) | **479.91 ms** (`-44.1%` vs `858.53 ms` base) | 2,000 ms | `NtQueryDirectoryFileEx` kernel scan + SSOT rule catalog |
-| `maint.exe audit --scope Quick --no-wsl` (sandbox) | **1,536.23 ms** | 2,500 ms | Live Standby `0..=7`, `ProcessTableSoA` & zoned telemetry |
+| `maint.exe governor --once --dry-run` | **915.29 ms** | 2,600 ms | Overlapped `500 ms` PDH window + Win32 temp hygiene |
+| `maint.exe plan --target clean` (sandbox) | **858.53 ms** | 2,000 ms | `NtQueryDirectoryFileEx` kernel scan + SSOT rule catalog |
+| `maint.exe audit --scope Quick --no-wsl` (sandbox) | **1,101.85 ms** (`live`: `1,270.32 ms`) | 2,500 ms | Live Standby `0..=7`, `ProcessTableSoA` & zoned telemetry |
 
 > See [`docs/benchmarking.md`](docs/benchmarking.md) for the full 32-metric baseline methodology and `SandboxCLI` vs `LiveHost` distinctions.
 
@@ -140,10 +140,10 @@ All figures below were measured on Windows 11 x64 (`stable-x86_64-pc-windows-gnu
 ```powershell
 # Format & static zero-panic Clippy gate (across all crates + optional features)
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
+cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
 
 # Full workspace tests (pure PAL doubles + bidirectional SSOT parity + E2E)
-cargo test --workspace --features "testing,dev-ops"
+cargo test --workspace --features "maint-core/testing,dev-ops"
 
 # Build isolated stripped production binaries + dev-only maint-dev (build individually to preserve feature isolation)
 cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
@@ -195,14 +195,14 @@ gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/M
 
 | Path | Purpose |
 | :--- | :--- |
-| `crates/maint-core` | OS-agnostic SSOT configs, `ConfigSnapshotCache<T>`, `ObjectPool`, `PathPrefixTrie`, `ProbeIR`, `RollingStore<T>`, `pal::testing` |
-| `crates/maint-win32` | Native Win32/NT/MFT/USN/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH bindings |
+| `crates/maint-core` | OS-agnostic SSOT configs, `ConfigSnapshotCache<T>`, `RollingStore<T>`, `BoundedRing`/`BoundedTopK`/`BoundedLruCache`, `PathPrefixTrie`, `ProbeIR`, `pal::testing` |
+| `crates/maint-win32` | Native Win32/NT/MFT/USN/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH bindings & `daemon_rt` |
 | `crates/maint-analytics` | Scoped audit, 4-zone AutoGC, `RuntimeGovernor`, `memcache` OLS, `blake3`/ReFS `dedup`, multi-agent distillation, SQLite ledger |
-| `crates/maint-cli` | Production `maint.exe` CLI, `uac-batch`, `deploy`, `verify-prod`, `mcp-serve` + dev-gated `maint-dev.exe` (`release`/`bench`/`changelog`) |
+| `crates/maint-cli` | Production `maint.exe` CLI, `uac-batch`, `deploy`, `verify-prod`, `mcp-serve` + dev-gated `maint-dev.exe` (`release`/`bench`/`changelog`/`git`) |
 | `crates/maintd-user` | Windowless Medium-IL guardian (`3s`/`9s` backoff, `EcoQoS` governor, lifecycle pump) |
 | `crates/maintd-sys` | Windowless High-IL supervisor (`NotifyIpInterfaceChange` DoH guard, `LockFreeRing` telemetry, UAC batching) |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.md`](docs/agent-guide.md) | **AI Agent Repository Orientation** ([中文版](docs/agent-guide.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Phase 0 → Stage 31** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Phase 0 → Stage 32** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | Neutral Default, Presets, First-Install Disclosure & Generic Pools ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, WOF Entropy, Restart Manager, VHDX & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Dynamic MCP & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |

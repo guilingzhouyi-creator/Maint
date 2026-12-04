@@ -159,7 +159,9 @@ pub(crate) fn build_plan_from_scan(
     categories: &[String],
     max_temp_days: i64,
 ) -> Result<MaintPlan> {
-    let policy = Policy::load_from_main_dir(main_dir)?;
+    let policy = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
     let now = Utc::now();
     let plan_id = format!(
         "plan-{}-{}",
@@ -352,7 +354,10 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
             )));
         }
     }
-    let policy = Policy::load_from_main_dir(Path::new(&plan.maint_home))?;
+    let policy = (*maint_core::global_policy_pool()
+        .snapshot_for(Path::new(&plan.maint_home))?
+        .policy)
+        .clone();
     Ok((plan, policy))
 }
 

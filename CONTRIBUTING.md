@@ -37,7 +37,7 @@ git config core.hooksPath .githooks
 
 # 1. Formatting, Clippy zero-panic gate, and workspace unit + integration tests
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
+cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
 cargo nextest run --workspace --features "maint-core/testing"
 cargo test --doc --workspace
 

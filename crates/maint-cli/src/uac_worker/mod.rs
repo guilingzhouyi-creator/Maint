@@ -137,7 +137,10 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     } else {
         PathBuf::from(&plan.main_dir)
     };
-    let mut policy = Policy::load_from_main_dir(&main_dir).unwrap_or_default();
+    let mut policy = maint_core::global_policy_pool()
+        .snapshot_for(&main_dir)
+        .map(|s| (*s.policy).clone())
+        .unwrap_or_default();
     let out_override = plan
         .out_dir_override
         .as_deref()
@@ -316,8 +319,8 @@ fn sync_plan_files_and_reload(
         std::time::Duration::from_secs(1),
     );
     if !plan.sync_pairs.is_empty() {
-        if let Ok(reloaded) = Policy::load_from_main_dir(main_dir) {
-            *policy = reloaded;
+        if let Ok(reloaded) = maint_core::global_policy_pool().force_reload(main_dir) {
+            *policy = (*reloaded.policy).clone();
             *out_dir = out_override
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| policy.resolved_output_dir());

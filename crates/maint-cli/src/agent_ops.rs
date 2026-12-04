@@ -49,7 +49,12 @@ pub(crate) fn build_capabilities_payload_for_home(
     let exe_str = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| r"C:\Maintenance\bin\maint.exe".to_owned());
+        .unwrap_or_else(|| {
+            maint_core::HomePaths::new(main_dir)
+                .maint_exe()
+                .display()
+                .to_string()
+        });
     json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -114,7 +119,10 @@ pub(crate) fn cmd_schema(
 }
 
 pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
-    let pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_default();
     let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
     let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
     let sys_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_SYS_STATE));
@@ -179,7 +187,9 @@ pub(crate) fn cmd_daemon_reload(
     format: Option<CliOutputFormat>,
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
-    let pol = Policy::load_from_main_dir(main_dir)?;
+    let pol = maint_core::global_policy_pool()
+        .force_reload(main_dir)?
+        .policy;
     pol.validate()?;
 
     let sys_state_path = out_dir.join(catalog::REL_DAEMON_SYS_STATE);
@@ -289,7 +299,9 @@ pub(crate) fn cmd_zones(
     use maint_core::rules::{validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RuleMatcherSpec};
     use maint_core::sync::read_json_no_bom;
 
-    let pol = Policy::load_from_main_dir(main_dir)?;
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
     let out: Value = match action {
         ZonesCmd::List => {
             let zones = effective_recognition_zones(&pol);
@@ -334,7 +346,7 @@ pub(crate) fn cmd_zones(
             next_ag.retain(|r| !r.id.eq_ignore_ascii_case(&spec.id));
             next_ag.push(spec);
             let env = build_host_path_env(&pol);
-            let mut sim = pol.clone();
+            let mut sim = (*pol).clone();
             sim.registered_autogc_paths = next_ag.clone();
             sim.validate()?;
             validate_zones_rules_and_autogc(

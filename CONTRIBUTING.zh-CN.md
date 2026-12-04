@@ -36,7 +36,7 @@ git config core.hooksPath .githooks
 
 # 1. 代码格式化、零 Panic Clippy 与全量单元/文档测试
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
+cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
 cargo nextest run --workspace --features "maint-core/testing"
 cargo test --doc --workspace
 

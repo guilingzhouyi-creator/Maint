@@ -5,7 +5,6 @@ use crate::charts::{parse_utc_flex, val_f64};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::error::Result;
 use maint_core::logging::{compress_file_to_gz, get_line_utc, read_any_log_lines, rotate_log_file};
-use maint_core::store::RollingStore;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::sync::with_named_mutex;
 use regex::Regex;
@@ -206,7 +205,7 @@ pub fn save_maint_boot_snapshot_entry(
             .collect();
         let changed = new_entry.is_some() || out_lines != raw_lines;
         let written_rows = if changed {
-            RollingStore::<Value>::new(boot_snap_path, max_rows).write_capped(&out_vals)?
+            maint_core::write_capped_lines(boot_snap_path, &out_lines, max_rows)?
         } else {
             out_vals.len()
         };

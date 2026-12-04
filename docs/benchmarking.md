@@ -2,7 +2,7 @@
 
 [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 >
 > `pc-maintenance-rs` enforces a three-layer benchmark and SLA system to prevent regressions across releases. All benchmark commands run via **`maint-dev.exe`** (`--features dev-ops`) against stripped production `maint.exe`.
 
@@ -24,13 +24,13 @@
 
 ---
 
-## 2. Current `v0.13.0+` Baseline Summary (`benches/baseline.json`)
+## 2. Current `v0.14.4` Baseline Summary (`benches/baseline.json`)
 
-Measured cleanly after Stage 27 + Quick/LiveHost concurrency optimizations (`5` iterations, `failCount=0`, `warnCount=0`):
+Recorded 5-iteration medians cleanly verified under strict SLA gates (`failCount=0`, `warnCount=0`):
 
 - **Production Stripped Binaries**: `maint.exe` = `8,788,480 B` (max `11 MB`), `maintd-sys.exe` = `2,343,424 B` (max `4 MB`), `maintd-user.exe` = `3,865,600 B` (max `9 MB`).
-- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `1.00 us`, `scan_zone_select_interleaved` = `1.69 us`, `redact_text_mixed_4_lines` = `5.04 us`, `query_os_memory_quick` = `36.99 us`, `snapshot_processes_nt` = `4.73–5.62 ms`, `memcache_3072_report_build` = `9.46–9.81 ms`.
-- **Key CLI & LiveHost SLAs**: `cli_help` = `37.85 ms`, `mcp_serve_init_list` = `40.04 ms`, `sandbox_audit_quick` = `1,101.85 ms` (`<= 2500 ms`), `live_audit_security` = `571.55 ms` (`<= 1200 ms`), `live_governor_dry` = `915.29 ms` (`<= 2600 ms`), `live_audit_quick_interleaved` = `1,270.32 ms` (`<= 2500 ms`).
+- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `1.00 us`, `scan_zone_select_interleaved` = `1.69 us`, `redact_text_mixed_4_lines` = `5.04 us`, `query_os_memory_quick` = `36.99 us`, `snapshot_processes_nt` = `5.62 ms`, `memcache_3072_report_build` = `9.81 ms`, `usage_ledger_query_analytics_1k` = `1,613.50 us`.
+- **Key CLI & LiveHost SLAs**: `cli_help` = `37.85 ms`, `mcp_serve_init_list` = `40.04 ms`, `sandbox_plan_clean` = `858.53 ms` (`<= 2000 ms`), `sandbox_audit_quick` = `1,101.85 ms` (`<= 2500 ms`), `live_audit_security` = `571.55 ms` (`<= 1200 ms`), `live_governor_dry` = `915.29 ms` (`<= 2600 ms`), `live_audit_quick_interleaved` = `1,270.32 ms` (`<= 2500 ms`).
 
 ---
 
@@ -41,9 +41,10 @@ Measured cleanly after Stage 27 + Quick/LiveHost concurrency optimizations (`5` 
 cargo bench --workspace
 cargo bench --workspace -- --json
 
-# 2. Build isolated stripped production EXEs + maint-dev
-cargo build --workspace --release --bins --locked
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+# 2. Build isolated stripped production EXEs + maint-dev (never merge feature graphs across bins)
+cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
 # 3. Run CI-safe sandbox benchmark gate against stripped maint.exe
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe

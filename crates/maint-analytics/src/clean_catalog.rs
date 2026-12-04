@@ -1,4 +1,3 @@
-use crate::scan_zones::ScanZone;
 use maint_core::config::Policy;
 use maint_core::rules::{
     merge_rule_specs, merge_zone_specs, resolve_origin_path, HostPathEnv, PathOriginSpec,
@@ -7,426 +6,7 @@ use maint_core::rules::{
 };
 use maint_win32::{resolve_known_folder_path, WinKnownFolder};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-
-/// Declarative path resolution origin for cleanup & audit probes (`CleanerML`-inspired SSOT).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogPathOrigin {
-    WindowsDir(&'static str),
-    LocalAppData(&'static str),
-    AppData(&'static str),
-    UserHome(&'static str),
-    DevRoot(&'static str),
-    ToolCache {
-        key: &'static str,
-        fallback_home_rel: &'static str,
-    },
-}
-
-/// Unified declarative cleanup/audit rule metadata (`BleachBit CleanerML` + `tw93/Mole` discipline).
-#[derive(Debug, Clone, Copy)]
-pub struct CleanRuleEntry {
-    pub id: &'static str,
-    pub zone: ScanZone,
-    pub name: &'static str,
-    pub path_origin: CatalogPathOrigin,
-    pub approval: &'static str,
-    pub action_tier: &'static str,
-    pub elevate: bool,
-    pub cleanable: bool,
-    pub use_phys: bool,
-    pub note: &'static str,
-    pub lock_procs: &'static [&'static str],
-}
-
-/// Resolved filesystem target materialized from [`CleanRuleEntry`] for an active host profile.
-#[derive(Debug, Clone)]
-pub struct CatalogProbeSpec {
-    pub zone: ScanZone,
-    pub id: &'static str,
-    pub name: &'static str,
-    pub path: PathBuf,
-    pub approval: &'static str,
-    pub action_tier: &'static str,
-    pub elevate: bool,
-    pub cleanable: bool,
-    pub locked: bool,
-    pub note: &'static str,
-    pub use_phys: bool,
-}
-
-pub const CLEAN_CATALOG: &[CleanRuleEntry] = &[
-    CleanRuleEntry {
-        id: "A1",
-        zone: ScanZone::OsTemp,
-        name: "系统 Windows\\Temp",
-        path_origin: CatalogPathOrigin::WindowsDir("Temp"),
-        approval: "否",
-        action_tier: "T3_ELEVATED",
-        elevate: true,
-        cleanable: false,
-        use_phys: false,
-        note: "",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A2",
-        zone: ScanZone::CachesBlindspot,
-        name: "NVIDIA DXCache",
-        path_origin: CatalogPathOrigin::LocalAppData(r"NVIDIA\DXCache"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "<5GB 按需可再生清理",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A2",
-        zone: ScanZone::CachesBlindspot,
-        name: "NVIDIA ComputeCache",
-        path_origin: CatalogPathOrigin::AppData(r"NVIDIA\ComputeCache"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "<5GB 按需可再生清理",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A3",
-        zone: ScanZone::CachesBlindspot,
-        name: "VS Code workspaceStorage 全量",
-        path_origin: CatalogPathOrigin::AppData(r"Code\User\workspaceStorage"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "只报告活跃数据",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A3",
-        zone: ScanZone::CachesBlindspot,
-        name: "VS Code User\\History (本地编辑历史)",
-        path_origin: CatalogPathOrigin::AppData(r"Code\User\History"),
-        approval: "按R1",
-        action_tier: "T0_REPORT",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "只报不默认删",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A3",
-        zone: ScanZone::CachesBlindspot,
-        name: "VS Code CachedExtensionVSIXs",
-        path_origin: CatalogPathOrigin::AppData(r"Code\CachedExtensionVSIXs"),
-        approval: "否",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: true,
-        use_phys: false,
-        note: "",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
-        zone: ScanZone::CachesBlindspot,
-        name: "cargo registry bin",
-        path_origin: CatalogPathOrigin::UserHome(r".cargo\registry\cache"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A8",
-        zone: ScanZone::CachesBlindspot,
-        name: "WinGet Packages(受控只报)",
-        path_origin: CatalogPathOrigin::LocalAppData(r"Microsoft\WinGet\Packages"),
-        approval: "只报告",
-        action_tier: "T0_REPORT",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "便携软件本体，严禁通配删除",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A8",
-        zone: ScanZone::OsTemp,
-        name: "Windows Update 缓存",
-        path_origin: CatalogPathOrigin::WindowsDir(r"SoftwareDistribution\Download"),
-        approval: "按R1",
-        action_tier: "T3_ELEVATED",
-        elevate: true,
-        cleanable: false,
-        use_phys: false,
-        note: "",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A12",
-        zone: ScanZone::CachesBlindspot,
-        name: "Explorer 缩略图/图标缓存",
-        path_origin: CatalogPathOrigin::LocalAppData(r"Microsoft\Windows\Explorer"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "Explorer 占用，可按需重建",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A13",
-        zone: ScanZone::CachesBlindspot,
-        name: "浏览器/CEF缓存: Edge",
-        path_origin: CatalogPathOrigin::LocalAppData(r"Microsoft\Edge\User Data"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "进程运行中，跳过",
-        lock_procs: &["msedge", "msedge.exe"],
-    },
-    CleanRuleEntry {
-        id: "A13",
-        zone: ScanZone::CachesBlindspot,
-        name: "Electron缓存: Code",
-        path_origin: CatalogPathOrigin::AppData("Code"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "应用运行中，跳过",
-        lock_procs: &["code", "code.exe"],
-    },
-    CleanRuleEntry {
-        id: "B4",
-        zone: ScanZone::AiAgents,
-        name: "工具缓存: .codex\\cache",
-        path_origin: CatalogPathOrigin::UserHome(r".codex\cache"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
-        zone: ScanZone::DevDrive,
-        name: "npm-cache",
-        path_origin: CatalogPathOrigin::DevRoot("npm-cache"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: true,
-        note: "[DevDrive]",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
-        zone: ScanZone::DevDrive,
-        name: "uv cache",
-        path_origin: CatalogPathOrigin::DevRoot("uv-cache"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: true,
-        note: "[DevDrive] <2GB 暂缓，>2GB 可 prune",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
-        zone: ScanZone::DevDrive,
-        name: "DevDrive cargo registry",
-        path_origin: CatalogPathOrigin::DevRoot(r"cargo\registry"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: true,
-        note: "[DevDrive]",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A13",
-        zone: ScanZone::DevDrive,
-        name: "pnpm store",
-        path_origin: CatalogPathOrigin::DevRoot("pnpm-store"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: true,
-        note: "[DevDrive] pnpm store prune 仅删未引用包",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "B2",
-        zone: ScanZone::DevDrive,
-        name: "sccache 编译缓存",
-        path_origin: CatalogPathOrigin::DevRoot("sccache"),
-        approval: "只报告",
-        action_tier: "T0_REPORT",
-        elevate: false,
-        cleanable: false,
-        use_phys: true,
-        note: "[DevDrive] 跨工作区共享缓存",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
-        zone: ScanZone::CachesBlindspot,
-        name: "Python pip 缓存",
-        path_origin: CatalogPathOrigin::LocalAppData(r"pip\Cache"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "pip 缓存，可按需安全重建",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A4",
-        zone: ScanZone::CachesBlindspot,
-        name: "Go build 编译缓存",
-        path_origin: CatalogPathOrigin::LocalAppData("go-build"),
-        approval: "按R1",
-        action_tier: "T1_USER_AUTO_SAFE",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "Go 编译缓存，可安全重建",
-        lock_procs: &[],
-    },
-    CleanRuleEntry {
-        id: "A13",
-        zone: ScanZone::AiAgents,
-        name: "Electron缓存: Cursor",
-        path_origin: CatalogPathOrigin::AppData("Cursor"),
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: "应用运行中，跳过",
-        lock_procs: &["cursor", "cursor.exe"],
-    },
-    CleanRuleEntry {
-        id: "B1",
-        zone: ScanZone::CachesBlindspot,
-        name: "NuGet 包缓存",
-        path_origin: CatalogPathOrigin::ToolCache {
-            key: "nuget_packages",
-            fallback_home_rel: r".nuget\packages",
-        },
-        approval: "按R1",
-        action_tier: "T2_CONFIRM",
-        elevate: false,
-        cleanable: false,
-        use_phys: false,
-        note: ".NET NuGet 离线包缓存",
-        lock_procs: &[],
-    },
-];
-
-/// Materialize all applicable [`CLEAN_CATALOG`] probe specs for the host directories.
-#[must_use]
-pub fn resolve_catalog_probes(
-    home: &Path,
-    localapp: &str,
-    appdata: &str,
-    win_dir: &Path,
-    dev_root_opt: Option<&Path>,
-    running: &HashSet<&str>,
-) -> Vec<CatalogProbeSpec> {
-    let mut out = Vec::with_capacity(CLEAN_CATALOG.len());
-    for entry in CLEAN_CATALOG {
-        let path = match entry.path_origin {
-            CatalogPathOrigin::WindowsDir(rel) => win_dir.join(rel),
-            CatalogPathOrigin::LocalAppData(rel) => PathBuf::from(localapp).join(rel),
-            CatalogPathOrigin::AppData(rel) => PathBuf::from(appdata).join(rel),
-            CatalogPathOrigin::UserHome(rel) => home.join(rel),
-            CatalogPathOrigin::DevRoot(rel) => {
-                let Some(dr) = dev_root_opt else { continue };
-                dr.join(rel)
-            }
-            CatalogPathOrigin::ToolCache {
-                key,
-                fallback_home_rel,
-            } => maint_core::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS
-                .iter()
-                .find(|s| s.cache_key == key)
-                .and_then(|s| std::env::var(s.env_var).ok())
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(fallback_home_rel)),
-        };
-        let locked = entry.lock_procs.iter().any(|n| running.contains(n));
-        out.push(CatalogProbeSpec {
-            zone: entry.zone,
-            id: entry.id,
-            name: entry.name,
-            path,
-            approval: entry.approval,
-            action_tier: entry.action_tier,
-            elevate: entry.elevate,
-            cleanable: entry.cleanable,
-            locked,
-            note: entry.note,
-            use_phys: entry.use_phys,
-        });
-    }
-    out
-}
-
-fn origin_to_spec(origin: CatalogPathOrigin) -> PathOriginSpec {
-    match origin {
-        CatalogPathOrigin::WindowsDir(rel) => PathOriginSpec::WindowsDir {
-            rel: rel.to_owned(),
-        },
-        CatalogPathOrigin::LocalAppData(rel) => PathOriginSpec::LocalAppData {
-            rel: rel.to_owned(),
-        },
-        CatalogPathOrigin::AppData(rel) => PathOriginSpec::AppData {
-            rel: rel.to_owned(),
-        },
-        CatalogPathOrigin::UserHome(rel) => PathOriginSpec::UserHome {
-            rel: rel.to_owned(),
-        },
-        CatalogPathOrigin::DevRoot(rel) => PathOriginSpec::DevRoot {
-            rel: rel.to_owned(),
-        },
-        CatalogPathOrigin::ToolCache {
-            key,
-            fallback_home_rel,
-        } => PathOriginSpec::ToolCache {
-            key: (*key).to_owned(),
-            fallback: Some(Box::new(PathOriginSpec::UserHome {
-                rel: (*fallback_home_rel).to_owned(),
-            })),
-            sub: String::new(),
-        },
-    }
-}
+use std::path::PathBuf;
 
 /// Build [`HostPathEnv`] once per scan/clean pass using live env dirs, `SHGetKnownFolderPath` fallbacks, and SSOT toolchain cache overrides.
 #[must_use]
@@ -470,59 +50,387 @@ pub fn build_host_path_env(policy: &Policy) -> HostPathEnv {
     env
 }
 
-/// Unified built-in declarative rule specs covering `CLEAN_CATALOG` plus internalized C: manual rules.
+#[allow(clippy::too_many_arguments)]
+fn base_dir_rule(
+    id: &str,
+    zone_id: &str,
+    name: &str,
+    origin: PathOriginSpec,
+    approval: &str,
+    action_tier: &str,
+    elevate: bool,
+    cleanable: bool,
+    use_phys: bool,
+    note: &str,
+    lock_procs: &[&str],
+) -> RegisteredRuleSpec {
+    RegisteredRuleSpec {
+        id: id.to_owned(),
+        zone_id: zone_id.to_owned(),
+        name: name.to_owned(),
+        origin: Some(origin),
+        matcher: RuleMatcherSpec::DirSize,
+        approval: approval.to_owned(),
+        action_tier: action_tier.to_owned(),
+        elevate,
+        cleanable,
+        use_phys,
+        min_report_bytes: if matches!(id, "A1" | "A8") {
+            0
+        } else {
+            1_048_576
+        },
+        trigger_gb: None,
+        lock_procs: lock_procs.iter().map(|s| (*s).to_owned()).collect(),
+        requires_capabilities: Vec::new(),
+        detect_paths: Vec::new(),
+        service_deps: Vec::new(),
+        note: note.to_owned(),
+        enabled: true,
+    }
+}
+
+/// Unified built-in declarative rule specs (`CleanerML`-inspired SSOT covering OS temp, Dev Drive, and blindspots).
 #[must_use]
 pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
-    let mut rules: Vec<RegisteredRuleSpec> = CLEAN_CATALOG
-        .iter()
-        .map(|e| {
-            // Demote coarse Electron/Chromium UserData/AppData roots to observation-only (T0_REPORT)
-            // so BleachBit-style surgical child cache rules handle safe cleanup without touching profiles/tokens.
-            let coarse_root = matches!(
-                e.name,
-                "浏览器/CEF缓存: Edge"
-                    | "Electron缓存: Code"
-                    | "Electron缓存: Antigravity"
-                    | "Electron缓存: Cursor"
-            );
-            RegisteredRuleSpec {
-                id: e.id.to_owned(),
-                zone_id: e.zone.as_str().to_owned(),
-                name: e.name.to_owned(),
-                origin: Some(origin_to_spec(e.path_origin)),
-                matcher: RuleMatcherSpec::DirSize,
-                approval: if coarse_root {
-                    "只报告".to_owned()
-                } else {
-                    e.approval.to_owned()
-                },
-                action_tier: if coarse_root {
-                    "T0_REPORT".to_owned()
-                } else {
-                    e.action_tier.to_owned()
-                },
-                elevate: e.elevate,
-                cleanable: if coarse_root { false } else { e.cleanable },
-                use_phys: e.use_phys,
-                min_report_bytes: if matches!(e.id, "A1" | "A8") {
-                    0
-                } else {
-                    1_048_576
-                },
-                trigger_gb: None,
-                lock_procs: e.lock_procs.iter().map(|s| (*s).to_owned()).collect(),
-                requires_capabilities: Vec::new(),
-                detect_paths: Vec::new(),
-                service_deps: Vec::new(),
-                note: if coarse_root {
-                    format!("{}（根配置目录仅观察，见精细子缓存规则）", e.note)
-                } else {
-                    e.note.to_owned()
-                },
-                enabled: true,
-            }
-        })
-        .collect();
+    let mut rules = vec![
+        base_dir_rule(
+            "A1",
+            ZONE_OS_TEMP,
+            r"系统 Windows\Temp",
+            PathOriginSpec::WindowsDir {
+                rel: "Temp".to_owned(),
+            },
+            "否",
+            "T3_ELEVATED",
+            true,
+            false,
+            false,
+            "",
+            &[],
+        ),
+        base_dir_rule(
+            "A2",
+            ZONE_CACHES_BLINDSPOT,
+            "NVIDIA DXCache",
+            PathOriginSpec::LocalAppData {
+                rel: r"NVIDIA\DXCache".to_owned(),
+            },
+            "按R1",
+            "T2_CONFIRM",
+            false,
+            false,
+            false,
+            "<5GB 按需可再生清理",
+            &[],
+        ),
+        base_dir_rule(
+            "A2",
+            ZONE_CACHES_BLINDSPOT,
+            "NVIDIA ComputeCache",
+            PathOriginSpec::AppData {
+                rel: r"NVIDIA\ComputeCache".to_owned(),
+            },
+            "按R1",
+            "T2_CONFIRM",
+            false,
+            false,
+            false,
+            "<5GB 按需可再生清理",
+            &[],
+        ),
+        base_dir_rule(
+            "A3",
+            ZONE_CACHES_BLINDSPOT,
+            "VS Code workspaceStorage 全量",
+            PathOriginSpec::AppData {
+                rel: r"Code\User\workspaceStorage".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            false,
+            "只报告活跃数据",
+            &[],
+        ),
+        base_dir_rule(
+            "A3",
+            ZONE_CACHES_BLINDSPOT,
+            r"VS Code User\History (本地编辑历史)",
+            PathOriginSpec::AppData {
+                rel: r"Code\User\History".to_owned(),
+            },
+            "按R1",
+            "T0_REPORT",
+            false,
+            false,
+            false,
+            "只报不默认删",
+            &[],
+        ),
+        base_dir_rule(
+            "A3",
+            ZONE_CACHES_BLINDSPOT,
+            "VS Code CachedExtensionVSIXs",
+            PathOriginSpec::AppData {
+                rel: r"Code\CachedExtensionVSIXs".to_owned(),
+            },
+            "否",
+            "T1_USER_AUTO_SAFE",
+            false,
+            true,
+            false,
+            "",
+            &[],
+        ),
+        base_dir_rule(
+            "A4",
+            ZONE_CACHES_BLINDSPOT,
+            "cargo registry bin",
+            PathOriginSpec::UserHome {
+                rel: r".cargo\registry\cache".to_owned(),
+            },
+            "按R1",
+            "T2_CONFIRM",
+            false,
+            false,
+            false,
+            "",
+            &[],
+        ),
+        base_dir_rule(
+            "A8",
+            ZONE_CACHES_BLINDSPOT,
+            "WinGet Packages(受控只报)",
+            PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\WinGet\Packages".to_owned(),
+            },
+            "只报告",
+            "T0_REPORT",
+            false,
+            false,
+            false,
+            "便携软件本体，严禁通配删除",
+            &[],
+        ),
+        base_dir_rule(
+            "A8",
+            ZONE_OS_TEMP,
+            "Windows Update 缓存",
+            PathOriginSpec::WindowsDir {
+                rel: r"SoftwareDistribution\Download".to_owned(),
+            },
+            "按R1",
+            "T3_ELEVATED",
+            true,
+            false,
+            false,
+            "",
+            &[],
+        ),
+        base_dir_rule(
+            "A12",
+            ZONE_CACHES_BLINDSPOT,
+            "Explorer 缩略图/图标缓存",
+            PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\Windows\Explorer".to_owned(),
+            },
+            "按R1",
+            "T2_CONFIRM",
+            false,
+            false,
+            false,
+            "Explorer 占用，可按需重建",
+            &[],
+        ),
+        // Coarse Electron/Chromium UserData/AppData roots stay observation-only (`T0_REPORT`);
+        // surgical child caches below handle safe cleanup without touching auth profiles/tokens.
+        base_dir_rule(
+            "A13",
+            ZONE_CACHES_BLINDSPOT,
+            "浏览器/CEF缓存: Edge",
+            PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\Edge\User Data".to_owned(),
+            },
+            "只报告",
+            "T0_REPORT",
+            false,
+            false,
+            false,
+            "进程运行中，跳过（根配置目录仅观察，见精细子缓存规则）",
+            &["msedge", "msedge.exe"],
+        ),
+        base_dir_rule(
+            "A13",
+            ZONE_CACHES_BLINDSPOT,
+            "Electron缓存: Code",
+            PathOriginSpec::AppData {
+                rel: "Code".to_owned(),
+            },
+            "只报告",
+            "T0_REPORT",
+            false,
+            false,
+            false,
+            "应用运行中，跳过（根配置目录仅观察，见精细子缓存规则）",
+            &["code", "code.exe"],
+        ),
+        base_dir_rule(
+            "B4",
+            ZONE_AI_AGENTS,
+            r"工具缓存: .codex\cache",
+            PathOriginSpec::UserHome {
+                rel: r".codex\cache".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            false,
+            "",
+            &[],
+        ),
+        base_dir_rule(
+            "A4",
+            ZONE_DEV_DRIVE,
+            "npm-cache",
+            PathOriginSpec::DevRoot {
+                rel: "npm-cache".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            true,
+            "[DevDrive]",
+            &[],
+        ),
+        base_dir_rule(
+            "A4",
+            ZONE_DEV_DRIVE,
+            "uv cache",
+            PathOriginSpec::DevRoot {
+                rel: "uv-cache".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            true,
+            "[DevDrive] <2GB 暂缓，>2GB 可 prune",
+            &[],
+        ),
+        base_dir_rule(
+            "A4",
+            ZONE_DEV_DRIVE,
+            "DevDrive cargo registry",
+            PathOriginSpec::DevRoot {
+                rel: r"cargo\registry".to_owned(),
+            },
+            "按R1",
+            "T2_CONFIRM",
+            false,
+            false,
+            true,
+            "[DevDrive]",
+            &[],
+        ),
+        base_dir_rule(
+            "A13",
+            ZONE_DEV_DRIVE,
+            "pnpm store",
+            PathOriginSpec::DevRoot {
+                rel: "pnpm-store".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            true,
+            "[DevDrive] pnpm store prune 仅删未引用包",
+            &[],
+        ),
+        base_dir_rule(
+            "B2",
+            ZONE_DEV_DRIVE,
+            "sccache 编译缓存",
+            PathOriginSpec::DevRoot {
+                rel: "sccache".to_owned(),
+            },
+            "只报告",
+            "T0_REPORT",
+            false,
+            false,
+            true,
+            "[DevDrive] 跨工作区共享缓存",
+            &[],
+        ),
+        base_dir_rule(
+            "A4",
+            ZONE_CACHES_BLINDSPOT,
+            "Python pip 缓存",
+            PathOriginSpec::LocalAppData {
+                rel: r"pip\Cache".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            false,
+            "pip 缓存，可按需安全重建",
+            &[],
+        ),
+        base_dir_rule(
+            "A4",
+            ZONE_CACHES_BLINDSPOT,
+            "Go build 编译缓存",
+            PathOriginSpec::LocalAppData {
+                rel: "go-build".to_owned(),
+            },
+            "按R1",
+            "T1_USER_AUTO_SAFE",
+            false,
+            false,
+            false,
+            "Go 编译缓存，可安全重建",
+            &[],
+        ),
+        base_dir_rule(
+            "A13",
+            ZONE_AI_AGENTS,
+            "Electron缓存: Cursor",
+            PathOriginSpec::AppData {
+                rel: "Cursor".to_owned(),
+            },
+            "只报告",
+            "T0_REPORT",
+            false,
+            false,
+            false,
+            "应用运行中，跳过（根配置目录仅观察，见精细子缓存规则）",
+            &["cursor", "cursor.exe"],
+        ),
+        base_dir_rule(
+            "B1",
+            ZONE_CACHES_BLINDSPOT,
+            "NuGet 包缓存",
+            PathOriginSpec::ToolCache {
+                key: "nuget_packages".to_owned(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r".nuget\packages".to_owned(),
+                })),
+                sub: String::new(),
+            },
+            "按R1",
+            "T2_CONFIRM",
+            false,
+            false,
+            false,
+            ".NET NuGet 离线包缓存",
+            &[],
+        ),
+    ];
 
     rules.extend([
         RegisteredRuleSpec {
@@ -1135,26 +1043,26 @@ mod tests {
 
     #[test]
     fn clean_catalog_entries_are_well_formed_and_consistent() {
-        assert_eq!(CLEAN_CATALOG.len(), 22);
-        for e in CLEAN_CATALOG {
-            assert!(!e.id.is_empty());
-            assert!(!e.name.is_empty());
-            assert!(matches!(
-                e.action_tier,
-                "T0_REPORT" | "T1_USER_AUTO_SAFE" | "T2_CONFIRM" | "T3_ELEVATED"
-            ));
-        }
-        let cat_ids: HashSet<&str> = CLEAN_CATALOG.iter().map(|e| e.id).collect();
         for rule in CLEANUP_RULES {
             assert_eq!(rule.action_tier, "T1_USER_AUTO_SAFE");
             assert!(!rule.id.is_empty());
         }
+        let builtin = builtin_registered_rules();
+        assert!(builtin.len() >= 22);
+        for r in &builtin {
+            assert!(!r.id.is_empty());
+            assert!(!r.name.is_empty());
+            assert!(matches!(
+                r.action_tier.as_str(),
+                "T0_REPORT" | "T1_USER_AUTO_SAFE" | "T2_CONFIRM" | "T3_ELEVATED"
+            ));
+        }
+        let cat_ids: HashSet<&str> = builtin.iter().map(|r| r.id.as_str()).collect();
         assert!(cat_ids.contains("A1"));
         assert!(cat_ids.contains("A3"));
         assert!(cat_ids.contains("B2"));
         assert!(cat_ids.contains("B4"));
 
-        let builtin = builtin_registered_rules();
         let edge_root = builtin.iter().find(|r| r.name == "浏览器/CEF缓存: Edge");
         assert_eq!(edge_root.map(|r| r.action_tier.as_str()), Some("T0_REPORT"));
         let edge_cache = builtin

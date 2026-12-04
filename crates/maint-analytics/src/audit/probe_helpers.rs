@@ -20,6 +20,7 @@ use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, VolumeSpaceInfo};
 use maint_win32::memory_pdh::{query_power_and_idle_status, WinProcessInfo};
 use maint_win32::sync::with_named_mutex;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -360,48 +361,115 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
     let hist_store: RollingStore<Value> =
         RollingStore::new(hist_path, lp.history_metrics_max_rows.max(1));
     let prev_hist: Option<Value> = hist_store.read_tail(1).pop();
-    let delta_since = prev_hist.as_ref().map(|p| {
+    #[derive(Serialize)]
+    struct HistoryMetricDelta {
+        #[serde(rename = "previousAt")]
+        previous_at: String,
+        #[serde(rename = "hoursElapsed")]
+        hours_elapsed: f64,
+        #[serde(rename = "previousVerdict")]
+        previous_verdict: String,
+        #[serde(rename = "m1DeltaGb")]
+        m1_delta_gb: Option<f64>,
+        #[serde(rename = "rFreeDeltaGb")]
+        r_free_delta_gb: Option<f64>,
+        #[serde(rename = "m3DeltaGb")]
+        m3_delta_gb: Option<f64>,
+        #[serde(rename = "m5DeltaMb")]
+        m5_delta_mb: Option<f64>,
+        #[serde(rename = "cleanableDeltaGb")]
+        cleanable_delta_gb: Option<f64>,
+        #[serde(rename = "memUsedDeltaGb")]
+        mem_used_delta_gb: Option<f64>,
+        #[serde(rename = "commitDeltaPct")]
+        commit_delta_pct: Option<f64>,
+        #[serde(rename = "nonPagedDeltaGb")]
+        non_paged_delta_gb: Option<f64>,
+    }
+
+    #[derive(Serialize)]
+    struct HistoryMetricRow<'a> {
+        ts: &'a str,
+        scope: &'a str,
+        verdict: &'a str,
+        #[serde(rename = "cFreeGb")]
+        c_free_gb: f64,
+        #[serde(rename = "rFreeGb")]
+        r_free_gb: f64,
+        #[serde(rename = "wslGb")]
+        wsl_gb: Option<f64>,
+        #[serde(rename = "m5Mb")]
+        m5_mb: f64,
+        #[serde(rename = "memUsedGb")]
+        mem_used_gb: f64,
+        #[serde(rename = "nonPagedGb")]
+        non_paged_gb: f64,
+        #[serde(rename = "commitPct")]
+        commit_pct: f64,
+        #[serde(rename = "coreBootPrivGb")]
+        core_boot_priv_gb: f64,
+        #[serde(rename = "earlyAppPrivGb")]
+        early_app_priv_gb: f64,
+        #[serde(rename = "bootWinPrivGb")]
+        boot_win_priv_gb: f64,
+        #[serde(rename = "cleanableGb")]
+        cleanable_gb: f64,
+        #[serde(rename = "agentPhysGb")]
+        agent_phys_gb: Option<f64>,
+        #[serde(rename = "conPass")]
+        con_pass: usize,
+        #[serde(rename = "conTot")]
+        con_tot: usize,
+        #[serde(rename = "warnErr24h")]
+        warn_err_24h: usize,
+    }
+
+    let delta_since = prev_hist.as_ref().and_then(|p| {
         let prev_at = val_str(p, "ts").unwrap_or_default();
         let hrs = parse_utc_flex(&prev_at)
             .map(|dt| round_n((now_utc - dt).num_seconds() as f64 / 3600.0, 1))
             .unwrap_or(0.0);
-        json!({
-            "previousAt": prev_at,
-            "hoursElapsed": hrs,
-            "previousVerdict": val_str(p, "verdict").unwrap_or_default(),
-            "m1DeltaGb": val_f64(p, "cFreeGb").map(|v| round_n(c_free - v, 2)),
-            "rFreeDeltaGb": val_f64(p, "rFreeGb").map(|v| round_n(r_free - v, 2)),
-            "m3DeltaGb": m3_used.and_then(|m3| val_f64(p, "wslGb").map(|v| round_n(m3 - v, 2))),
-            "m5DeltaMb": val_f64(p, "m5Mb").map(|v| round_n(oc_mb - v, 1)),
-            "cleanableDeltaGb": val_f64(p, "cleanableGb").map(|v| round_n(cleanable_gb - v, 2)),
-            "memUsedDeltaGb": val_f64(p, "memUsedGb").map(|v| round_n(hw.os_mem.used_gb - v, 2)),
-            "commitDeltaPct": val_f64(p, "commitPct").map(|v| round_n(hw.os_mem.commit_pct - v, 1)),
-            "nonPagedDeltaGb": val_f64(p, "nonPagedGb").map(|v| round_n(hw.os_mem.non_paged_gb - v, 2)),
-        })
+        let delta = HistoryMetricDelta {
+            previous_at: prev_at,
+            hours_elapsed: hrs,
+            previous_verdict: val_str(p, "verdict").unwrap_or_default(),
+            m1_delta_gb: val_f64(p, "cFreeGb").map(|v| round_n(c_free - v, 2)),
+            r_free_delta_gb: val_f64(p, "rFreeGb").map(|v| round_n(r_free - v, 2)),
+            m3_delta_gb: m3_used.and_then(|m3| val_f64(p, "wslGb").map(|v| round_n(m3 - v, 2))),
+            m5_delta_mb: val_f64(p, "m5Mb").map(|v| round_n(oc_mb - v, 1)),
+            cleanable_delta_gb: val_f64(p, "cleanableGb").map(|v| round_n(cleanable_gb - v, 2)),
+            mem_used_delta_gb: val_f64(p, "memUsedGb").map(|v| round_n(hw.os_mem.used_gb - v, 2)),
+            commit_delta_pct: val_f64(p, "commitPct").map(|v| round_n(hw.os_mem.commit_pct - v, 1)),
+            non_paged_delta_gb: val_f64(p, "nonPagedGb")
+                .map(|v| round_n(hw.os_mem.non_paged_gb - v, 2)),
+        };
+        serde_json::to_value(delta).ok()
     });
 
-    let hist_row = json!({
-        "ts": now_iso,
-        "scope": scope.as_str(),
-        "verdict": verdict,
-        "cFreeGb": c_free,
-        "rFreeGb": r_free,
-        "wslGb": m3_used,
-        "m5Mb": oc_mb,
-        "memUsedGb": hw.os_mem.used_gb,
-        "nonPagedGb": hw.os_mem.non_paged_gb,
-        "commitPct": hw.os_mem.commit_pct,
-        "coreBootPrivGb": pt.core_boot_gb,
-        "earlyAppPrivGb": pt.early_app_gb,
-        "bootWinPrivGb": round_n(pt.core_boot_gb + pt.early_app_gb, 2),
-        "cleanableGb": cleanable_gb,
-        "agentPhysGb": agent_phys_gb,
-        "conPass": pass_cnt,
-        "conTot": tot_cnt,
-        "warnErr24h": warn_error_count,
-    });
+    let hist_row = HistoryMetricRow {
+        ts: now_iso,
+        scope: scope.as_str(),
+        verdict,
+        c_free_gb: c_free,
+        r_free_gb: r_free,
+        wsl_gb: m3_used,
+        m5_mb: oc_mb,
+        mem_used_gb: hw.os_mem.used_gb,
+        non_paged_gb: hw.os_mem.non_paged_gb,
+        commit_pct: hw.os_mem.commit_pct,
+        core_boot_priv_gb: pt.core_boot_gb,
+        early_app_priv_gb: pt.early_app_gb,
+        boot_win_priv_gb: round_n(pt.core_boot_gb + pt.early_app_gb, 2),
+        cleanable_gb,
+        agent_phys_gb,
+        con_pass: pass_cnt,
+        con_tot: tot_cnt,
+        warn_err_24h: warn_error_count,
+    };
     let hist_lock = hist_store.lock_key();
-    let _ = with_named_mutex(&hist_lock, 1500, || hist_store.append_capped(&hist_row));
+    let _ = with_named_mutex(&hist_lock, 1500, || {
+        hist_store.append_serialized_capped(&hist_row)
+    });
 
     if !is_focused_domain {
         let boot_payload =
@@ -441,23 +509,57 @@ pub(super) fn build_triage_value(
     inc_cnt: usize,
     cleanable_trigger_mb: u64,
 ) -> Value {
-    let mut anom_counts = BTreeMap::from([
-        ("critical".to_owned(), 0usize),
-        ("high".to_owned(), 0usize),
-        ("medium".to_owned(), 0usize),
-        ("info".to_owned(), 0usize),
-    ]);
-    let mut anomalies: Vec<Value> = Vec::new();
+    #[derive(Default, Serialize)]
+    struct AnomalyCounts {
+        critical: usize,
+        high: usize,
+        medium: usize,
+        info: usize,
+    }
+
+    #[derive(Serialize)]
+    struct TriageAnomalyRow<'a> {
+        id: &'a str,
+        sev: &'a str,
+        tier: &'a str,
+        detail: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct TriageReport<'a> {
+        verdict: &'a str,
+        #[serde(rename = "constraintsPass")]
+        constraints_pass: usize,
+        #[serde(rename = "constraintsTot")]
+        constraints_tot: usize,
+        #[serde(rename = "anomalyCounts")]
+        anomaly_counts: AnomalyCounts,
+        anomalies: Vec<TriageAnomalyRow<'a>>,
+        constraints: &'a [AuditConstraintRow],
+        #[serde(rename = "incidentBundles")]
+        incident_bundles: usize,
+        #[serde(rename = "actionCount")]
+        action_count: usize,
+        #[serde(rename = "nextActions")]
+        next_actions: Vec<Value>,
+    }
+
+    let mut anom_counts = AnomalyCounts::default();
+    let mut anomalies = Vec::new();
     for c in constraints {
         if !c.pass {
-            let bucket = match c.sev.as_ref() {
-                "S4_CRITICAL" => "critical",
-                "S3_HIGH" => "high",
-                "S2_MEDIUM" => "medium",
-                _ => "info",
-            };
-            *anom_counts.entry(bucket.to_owned()).or_insert(0) += 1;
-            anomalies.push(json!({ "id": c.id, "sev": c.sev, "tier": c.tier, "detail": c.detail }));
+            match c.sev.as_ref() {
+                "S4_CRITICAL" => anom_counts.critical += 1,
+                "S3_HIGH" => anom_counts.high += 1,
+                "S2_MEDIUM" => anom_counts.medium += 1,
+                _ => anom_counts.info += 1,
+            }
+            anomalies.push(TriageAnomalyRow {
+                id: &c.id,
+                sev: &c.sev,
+                tier: &c.tier,
+                detail: &c.detail,
+            });
         }
     }
     let next_actions = super::triage::build_next_actions_with_threshold(
@@ -466,15 +568,16 @@ pub(super) fn build_triage_value(
         sys_drv,
         cleanable_trigger_mb,
     );
-    json!({
-        "verdict": verdict,
-        "constraintsPass": pass_cnt,
-        "constraintsTot": tot_cnt,
-        "anomalyCounts": anom_counts,
-        "anomalies": anomalies,
-        "constraints": constraints,
-        "incidentBundles": inc_cnt,
-        "actionCount": next_actions.len(),
-        "nextActions": next_actions,
-    })
+    let triage = TriageReport {
+        verdict,
+        constraints_pass: pass_cnt,
+        constraints_tot: tot_cnt,
+        anomaly_counts: anom_counts,
+        anomalies,
+        constraints,
+        incident_bundles: inc_cnt,
+        action_count: next_actions.len(),
+        next_actions,
+    };
+    serde_json::to_value(triage).unwrap_or(Value::Null)
 }

@@ -125,10 +125,10 @@ pub struct DedupReport {
 }
 
 const EDGE_WINDOW: usize = 4096;
-const EDGE_CACHE_FILE_BLAKE3: &str = "dedup-edge-cache-blake3.bin";
-const EDGE_CACHE_FILE_SHA256: &str = "dedup-edge-cache-sha256.bin";
-const LEGACY_EDGE_CACHE_BIN: &str = "dedup-edge-cache.bin";
-const LEGACY_EDGE_CACHE_JSON: &str = "dedup-edge-cache.json";
+const EDGE_CACHE_FILE_BLAKE3: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN;
+const EDGE_CACHE_FILE_SHA256: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_SHA256_BIN;
+const LEGACY_EDGE_CACHE_BIN: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN;
+const LEGACY_EDGE_CACHE_JSON: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON;
 const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED02";
 const EDGE_CACHE_MAX_ENTRIES: usize = 30_000;
 
@@ -639,9 +639,10 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         });
     }
 
-    groups.sort_by_key(|g| std::cmp::Reverse(g.reclaimable_bytes));
     let duplicate_groups = groups.len();
-    groups.truncate(50);
+    let groups = maint_core::select_top_k_unstable_by(groups, 50, |a, b| {
+        b.reclaimable_bytes.cmp(&a.reclaimable_bytes)
+    });
 
     Ok(DedupReport {
         ok: true,

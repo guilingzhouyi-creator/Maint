@@ -3,7 +3,6 @@ use crate::clean_catalog::{
     effective_registered_rules,
 };
 use crate::probe_engine::{evaluate_registered_rule_host, AuditFindingProjCtx};
-use crate::scan_zones::ScanZone;
 use crate::shared::is_proc_macro_temp_dir;
 use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy, DEFAULT_A6_MIN_REPORT_MB};
 use maint_core::rules::{
@@ -340,7 +339,7 @@ fn scan_blind_spot_dirs(
 
 fn collect_os_temp_zone(
     policy: &Policy,
-    by_zone: &mut BTreeMap<ScanZone, Vec<AuditFinding>>,
+    by_zone: &mut BTreeMap<String, Vec<AuditFinding>>,
     items: &mut Vec<AuditFinding>,
 ) {
     let temp_dir = std::env::temp_dir();
@@ -372,12 +371,15 @@ fn collect_os_temp_zone(
         }),
     ];
     items.extend(os_list.clone());
-    by_zone.entry(ScanZone::OsTemp).or_default().extend(os_list);
+    by_zone
+        .entry(ZONE_OS_TEMP.to_owned())
+        .or_default()
+        .extend(os_list);
 }
 
 fn collect_dev_drive_cargo_zone(
     dev_root_opt: Option<&Path>,
-    by_zone: &mut BTreeMap<ScanZone, Vec<AuditFinding>>,
+    by_zone: &mut BTreeMap<String, Vec<AuditFinding>>,
     items: &mut Vec<AuditFinding>,
 ) {
     // Cargo buckets B2 on configured DevDrive\cargo-build\*\* and optional CARGO_TARGET_DIR
@@ -435,7 +437,7 @@ fn collect_dev_drive_cargo_zone(
                 .collect()
         });
         by_zone
-            .entry(ScanZone::DevDrive)
+            .entry(ZONE_DEV_DRIVE.to_owned())
             .or_default()
             .extend(b2_items.clone());
         items.extend(b2_items);
@@ -465,7 +467,7 @@ fn collect_dev_drive_cargo_zone(
                         note: "[CARGO_TARGET_DIR] 可用 cargo sweep 或 AutoGc 裁剪",
                     });
                     by_zone
-                        .entry(ScanZone::DevDrive)
+                        .entry(ZONE_DEV_DRIVE.to_owned())
                         .or_default()
                         .push(f.clone());
                     items.push(f);
@@ -492,25 +494,6 @@ pub fn scan_audit_findings(
     full_scan: bool,
 ) -> FindingsSummary {
     scan_audit_findings_dynamic(policy, procs, full_scan, None).0
-}
-
-pub fn scan_audit_findings_zoned(
-    policy: &Policy,
-    procs: &[WinProcessInfo],
-    full_scan: bool,
-    active_zones: Option<&HashSet<ScanZone>>,
-) -> (FindingsSummary, BTreeMap<ScanZone, Vec<AuditFinding>>) {
-    let active_ids: Option<HashSet<String>> =
-        active_zones.map(|s| s.iter().map(|z| z.as_str().to_owned()).collect());
-    let (summary, dyn_map) =
-        scan_audit_findings_dynamic(policy, procs, full_scan, active_ids.as_ref());
-    let mut legacy_map: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
-    for (zid, list) in dyn_map {
-        if let Some(z) = ScanZone::from_id(&zid) {
-            legacy_map.insert(z, list);
-        }
-    }
-    (summary, legacy_map)
 }
 
 /// Dynamic string-zoned findings scanner backing both built-in [`ScanZone`]s and custom registered zones.
@@ -554,14 +537,7 @@ pub fn scan_audit_findings_dynamic(
     let mut items: Vec<AuditFinding> = Vec::new();
 
     if want_zone(ZONE_OS_TEMP) {
-        let mut legacy_os: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
-        collect_os_temp_zone(policy, &mut legacy_os, &mut items);
-        if let Some(list) = legacy_os.remove(&ScanZone::OsTemp) {
-            by_zone
-                .entry(ZONE_OS_TEMP.to_owned())
-                .or_default()
-                .extend(list);
-        }
+        collect_os_temp_zone(policy, &mut by_zone, &mut items);
     }
 
     let sys_drv = env.sys_drive.clone();
@@ -617,14 +593,7 @@ pub fn scan_audit_findings_dynamic(
     }
 
     if want_zone(ZONE_DEV_DRIVE) {
-        let mut legacy_dev: BTreeMap<ScanZone, Vec<AuditFinding>> = BTreeMap::new();
-        collect_dev_drive_cargo_zone(env.dev_root.as_deref(), &mut legacy_dev, &mut items);
-        if let Some(list) = legacy_dev.remove(&ScanZone::DevDrive) {
-            by_zone
-                .entry(ZONE_DEV_DRIVE.to_owned())
-                .or_default()
-                .extend(list);
-        }
+        collect_dev_drive_cargo_zone(env.dev_root.as_deref(), &mut by_zone, &mut items);
         if full_scan {
             let venv_issues = collect_dev_stale_venvs(policy);
             by_zone

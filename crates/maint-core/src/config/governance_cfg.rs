@@ -33,10 +33,6 @@ pub struct ElevationRegistry {
     pub tiers: ElevationTiers,
     #[serde(rename = "adminScripts")]
     pub admin_scripts: Vec<String>,
-    #[serde(rename = "approvedHighestTasks")]
-    pub approved_highest_tasks: Vec<ElevationTaskEntry>,
-    #[serde(rename = "approvedLimitedTasks")]
-    pub approved_limited_tasks: Vec<ElevationTaskEntry>,
 }
 
 impl ElevationRegistry {
@@ -153,11 +149,10 @@ impl ElevationRegistry {
                 ..Default::default()
             },
             admin_scripts: Vec::new(),
-            ..Default::default()
         }
     }
 
-    /// Load `elevation-registry.json` supporting schema v2 (`tiers.*`) and legacy v1 arrays.
+    /// Load schema v2 `elevation-registry.json` (`tiers.*`).
     pub fn load(path: &Path) -> Result<Self> {
         crate::sync::read_json_no_bom(path)
     }
@@ -171,8 +166,6 @@ impl ElevationRegistry {
             .tier1_scheduled_highest
             .iter()
             .chain(self.tiers.tier1_scheduled_limited.iter())
-            .chain(self.approved_highest_tasks.iter())
-            .chain(self.approved_limited_tasks.iter())
         {
             let trimmed = item
                 .task_name
@@ -190,12 +183,7 @@ impl ElevationRegistry {
     #[must_use]
     pub fn registered_highest_names_lower(&self) -> HashSet<String> {
         let mut out = HashSet::new();
-        for item in self
-            .tiers
-            .tier1_scheduled_highest
-            .iter()
-            .chain(self.approved_highest_tasks.iter())
-        {
+        for item in &self.tiers.tier1_scheduled_highest {
             let trimmed = item
                 .task_name
                 .trim()

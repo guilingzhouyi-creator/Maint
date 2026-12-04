@@ -32,13 +32,14 @@ use maint_core::rules::{
     validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec,
     RuleMatcherSpec,
 };
-use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_win32::doh::verify_ports_contract;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum McpExposureProfile {
@@ -63,7 +64,7 @@ impl McpExposureProfile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct McpExposureContext {
     profile: McpExposureProfile,
     expose_mutations: bool,
@@ -116,7 +117,7 @@ fn compute_exposure_context(
             .join("deployments.jsonl")
             .is_file();
     #[cfg(feature = "dev-ops")]
-    let repo_present = crate::ops_deploy::resolve_changelog_repo_root().is_ok();
+    let repo_present = crate::ops_deploy::resolve_repo_root().is_ok();
     let manual_raw = pol.manual_path.trim();
     let manual_present =
         !manual_raw.is_empty() && Path::new(&expand_env_vars(manual_raw)).is_file();
@@ -572,7 +573,7 @@ fn resource_defs(ctx: &McpExposureContext) -> Value {
         json!({ "uri": "maint://config/schema", "name": "CLI & MCP Schema Contract", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/audit-latest", "name": "Latest Host Audit Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/autogc-latest", "name": "Latest Auto-GC Report", "mimeType": "application/json" }),
-        json!({ "uri": "maint://analytics/sessions", "name": "AI Assistant Sessions & Magpie Analytics", "mimeType": "text/markdown" }),
+        json!({ "uri": "maint://analytics/sessions", "name": "AI Assistant Sessions & Token Analytics", "mimeType": "text/markdown" }),
     ];
     if ctx.prod_initialized {
         res.push(json!({
@@ -584,7 +585,7 @@ fn resource_defs(ctx: &McpExposureContext) -> Value {
     if ctx.manual_present {
         res.push(json!({
             "uri": "maint://manual/guide",
-            "name": "C: Maintenance Manual Anchor",
+            "name": "Host Maintenance Manual Anchor",
             "mimeType": "text/markdown"
         }));
     }
@@ -657,7 +658,7 @@ fn read_mcp_resource(
         }
         "maint://reports/audit-latest" => {
             let p = out_dir.join(r"reports\audit-latest.json");
-            let txt = std::fs::read_to_string(&p).map_err(|e| {
+            let txt = read_utf8_no_bom(&p).map_err(|e| {
                 (
                     -32002,
                     format!("audit-latest missing ({}): {e}", p.display()),
@@ -667,7 +668,7 @@ fn read_mcp_resource(
         }
         "maint://reports/autogc-latest" => {
             let p = out_dir.join(r"reports\autogc-latest.json");
-            let txt = std::fs::read_to_string(&p).map_err(|e| {
+            let txt = read_utf8_no_bom(&p).map_err(|e| {
                 (
                     -32002,
                     format!("autogc-latest missing ({}): {e}", p.display()),
@@ -677,7 +678,7 @@ fn read_mcp_resource(
         }
         "maint://analytics/sessions" => {
             let p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.md");
-            let txt = std::fs::read_to_string(&p).map_err(|e| {
+            let txt = read_utf8_no_bom(&p).map_err(|e| {
                 (
                     -32002,
                     format!("sessions report missing ({}): {e}", p.display()),
@@ -695,7 +696,7 @@ fn read_mcp_resource(
         }
         "maint://manual/guide" => {
             let raw = expand_env_vars(pol.manual_path.trim());
-            let txt = std::fs::read_to_string(&raw)
+            let txt = read_utf8_no_bom(Path::new(&raw))
                 .map_err(|e| (-32002, format!("manual missing ({raw}): {e}")))?;
             Ok(("text/markdown".to_owned(), txt))
         }
@@ -2324,7 +2325,7 @@ fn dispatch_tool_call(
         "maint_dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
         #[cfg(feature = "dev-ops")]
         "maint_changelog_preview" => {
-            let root = crate::ops_deploy::resolve_changelog_repo_root()?;
+            let root = crate::ops_deploy::resolve_repo_root()?;
             let since = args.get("since").and_then(Value::as_str);
             let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
             serialize_tool_result(crate::ops_changelog::run_changelog_preview(
@@ -2363,11 +2364,49 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
     let id_opt = req.get("id").cloned();
     let is_notif = id_opt.is_none() || id_opt.as_ref().is_some_and(Value::is_null);
 
+    struct CachedSurface {
+        ctx: McpExposureContext,
+        tools: Value,
+        resources: Value,
+    }
+    static SURFACE_CACHE: OnceLock<Mutex<Option<CachedSurface>>> = OnceLock::new();
+
     if is_notif && method.starts_with("notifications/") {
         return None;
     }
     let id = id_opt.unwrap_or(Value::Null);
     let ctx = compute_exposure_context(main_dir, profile_override);
+
+    let cached_defs = |need_tools: bool| -> Value {
+        let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(hit) = guard.as_ref().filter(|c| c.ctx == ctx) {
+                return if need_tools {
+                    hit.tools.clone()
+                } else {
+                    hit.resources.clone()
+                };
+            }
+            let tools = tool_defs(&ctx);
+            let resources = resource_defs(&ctx);
+            let out = if need_tools {
+                tools.clone()
+            } else {
+                resources.clone()
+            };
+            *guard = Some(CachedSurface {
+                ctx: ctx.clone(),
+                tools,
+                resources,
+            });
+            return out;
+        }
+        if need_tools {
+            tool_defs(&ctx)
+        } else {
+            resource_defs(&ctx)
+        }
+    };
 
     let resp = match method {
         "initialize" => rpc_ok(
@@ -2386,8 +2425,8 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({ "tools": tool_defs(&ctx) })),
-        "resources/list" => rpc_ok(id, json!({ "resources": resource_defs(&ctx) })),
+        "tools/list" => rpc_ok(id, json!({ "tools": cached_defs(true) })),
+        "resources/list" => rpc_ok(id, json!({ "resources": cached_defs(false) })),
         "resources/read" => {
             let params = req.get("params").unwrap_or(&Value::Null);
             let Some(uri) = params.get("uri").and_then(Value::as_str) else {

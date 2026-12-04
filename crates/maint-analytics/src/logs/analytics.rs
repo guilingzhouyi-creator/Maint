@@ -62,32 +62,28 @@ pub fn get_maint_log_analytics(
         maint_core::global_regex_pool().get_or_compile(&rot_rx_str),
         std::fs::read_dir(&log_dir),
     ) {
-        let mut arch: Vec<(DateTime<Utc>, PathBuf)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if !p.is_file() {
-                    return None;
-                }
-                let nm = p.file_name()?.to_string_lossy().into_owned();
-                if !rot_rx.is_match(&nm) {
-                    return None;
-                }
-                let mt = e
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or_else(Utc::now);
-                if !opts.op_id.is_empty() || mt >= cutoff_utc {
-                    Some((mt, p))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        arch.sort_by_key(|a| std::cmp::Reverse(a.0));
-        arch.truncate(4);
+        let arch = rd.flatten().filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let nm = p.file_name()?.to_string_lossy().into_owned();
+            if !rot_rx.is_match(&nm) {
+                return None;
+            }
+            let mt = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(Utc::now);
+            if !opts.op_id.is_empty() || mt >= cutoff_utc {
+                Some((mt, p))
+            } else {
+                None
+            }
+        });
+        let mut arch = maint_core::select_top_k_unstable_by(arch, 4, |a, b| b.0.cmp(&a.0));
         arch.sort_by_key(|a| a.0);
         sources.extend(arch.into_iter().map(|(_, p)| p));
     }
@@ -378,10 +374,9 @@ pub fn get_maint_log_analytics(
                     }
                 }
             }
-            let mut vals: Vec<ExtAnomaly> = ext_map.into_values().collect();
-            vals.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
-            vals.truncate(8);
-            ext_anoms = vals;
+            ext_anoms = maint_core::select_top_k_unstable_by(ext_map.into_values(), 8, |a, b| {
+                b.last_ts.cmp(&a.last_ts)
+            });
         }
     }
 

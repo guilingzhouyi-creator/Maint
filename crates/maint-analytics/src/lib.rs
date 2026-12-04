@@ -105,6 +105,8 @@ mod tests {
     #[test]
     fn gc_classification_and_ledger_dedup() {
         assert_eq!(gc_drive_key(r"R:\cargo-build\foo", ""), "R");
+        assert_eq!(gc_drive_key(r"F:\scratch\cache", ""), "F");
+        assert_eq!(gc_drive_key(r"\\?\Z:\rustup\tmp", ""), "Z");
         assert_eq!(
             gc_clean_category_name("A1", r"C:\Temp\proc-macro-srv-1"),
             "ProcMacroSrv"

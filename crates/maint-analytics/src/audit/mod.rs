@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn wsl_audit_output_parser_handles_pipe_delimited_and_legacy_keys() {
+    fn wsl_audit_output_parser_handles_pipe_delimited_fields() {
         let sample = "\
 SECTION=M3\n\
 WSL_USED_GB=12G|WSL_SIZE_GB=1007G|WSL_AVAIL_GB=944G|WSL_USE_PCT=2%\n\
@@ -149,14 +149,6 @@ WSL_VSC_OLD|/home/u/.vscode-server/bin|2|2097152\n";
             assert_eq!(s.worktrees.len(), 1);
             assert_eq!(s.worktrees[0].merged, "yes");
             assert_eq!(s.vscode_server_old_mb, 2.0);
-        }
-
-        let legacy = "M3_USED_GB=8.5\nM4_DEV_GB=1.25\n";
-        let snap_leg = parse_wsl_audit_output(legacy);
-        assert!(snap_leg.is_some());
-        if let Some(s) = snap_leg {
-            assert_eq!(s.used_gb, 8.5);
-            assert_eq!(s.dev_gb, 1.25);
         }
     }
 

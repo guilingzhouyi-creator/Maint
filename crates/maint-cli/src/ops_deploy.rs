@@ -8,7 +8,7 @@ use crate::uac_worker::{
 use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
-use maint_core::config::{catalog, expand_env_vars, normalize_win_path, Policy};
+use maint_core::config::{catalog, expand_env_vars, normalize_win_path};
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
@@ -366,7 +366,10 @@ pub(crate) fn run_deploy_rollback(
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
     let op_id = format!("rollback-{stamp}");
-    let pol_cfg = Policy::load_from_main_dir(target_home).unwrap_or_default();
+    let pol_cfg = maint_core::global_policy_pool()
+        .snapshot_for(target_home)
+        .map(|s| s.policy)
+        .unwrap_or_default();
     let has_resident_daemons = detect_resident_daemons(target_home);
     let plan = UacPlan {
         schema: 2,
@@ -421,7 +424,10 @@ pub(crate) fn run_deploy_rollback(
     }
 
     let deployed_maint = target_home.join(catalog::REL_BIN_DIR).join("maint.exe");
-    let pol_after = Policy::load_from_main_dir(target_home).unwrap_or_default();
+    let pol_after = maint_core::global_policy_pool()
+        .force_reload(target_home)
+        .map(|s| s.policy)
+        .unwrap_or_default();
     let verify = run_verify_prod_out_of_process(
         &deployed_maint,
         target_home,
@@ -493,7 +499,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         );
     }
 
-    let pol_cfg = Policy::load_from_main_dir(&opts.target_home).unwrap_or_default();
+    let pol_cfg = maint_core::global_policy_pool()
+        .snapshot_for(&opts.target_home)
+        .map(|s| s.policy)
+        .unwrap_or_default();
     let cleanup_legacy =
         opts.cleanup_legacy_shims || pol_cfg.deploy_pipeline.cleanup_legacy_shims_default;
 
@@ -912,8 +921,8 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         artifact_sha256s,
         dossier_file: dossier_rel_name,
     };
-    let existing_ledger =
-        read_utf8_no_bom(&opts.target_home.join(r"releases\deployments.jsonl")).unwrap_or_default();
+    let existing_ledger = read_utf8_no_bom(&opts.target_home.join(catalog::REL_DEPLOYMENT_LEDGER))
+        .unwrap_or_default();
     let next_ledger = append_deployment_ledger_jsonl(&existing_ledger, &ledger_entry)?;
     let parsed_entries = parse_deployment_ledger(&next_ledger)?;
     let index_md = render_deployments_index_markdown(&parsed_entries);
@@ -926,7 +935,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         src: stage_ledger.display().to_string(),
         dst: opts
             .target_home
-            .join(r"releases\deployments.jsonl")
+            .join(catalog::REL_DEPLOYMENT_LEDGER)
             .display()
             .to_string(),
     });
@@ -1038,7 +1047,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .args(["schema", "audit"])
         .output();
 
-    let pol_after = Policy::load_from_main_dir(&opts.target_home).unwrap_or_default();
+    let pol_after = maint_core::global_policy_pool()
+        .force_reload(&opts.target_home)
+        .map(|s| s.policy)
+        .unwrap_or_default();
     let verify = run_verify_prod_out_of_process(
         &deployed_maint,
         &opts.target_home,
@@ -1097,7 +1109,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
 
 /// Read deployment ledger rows from `<main_dir>\releases\deployments.jsonl` or fallback workspace dossiers.
 pub(crate) fn run_releases_list(main_dir: &Path, out_dir: &Path) -> anyhow::Result<Value> {
-    let ledger_p = main_dir.join(r"releases\deployments.jsonl");
+    let ledger_p = main_dir.join(catalog::REL_DEPLOYMENT_LEDGER);
     let entries = if ledger_p.is_file() {
         let raw = read_utf8_no_bom(&ledger_p)?;
         parse_deployment_ledger(&raw)?
@@ -1105,16 +1117,14 @@ pub(crate) fn run_releases_list(main_dir: &Path, out_dir: &Path) -> anyhow::Resu
         Vec::new()
     };
 
-    let audit_rows: Vec<Value> = read_utf8_no_bom(&out_dir.join(r"logs\deploy-audit.jsonl"))
-        .map(|s| {
-            s.lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let audit_rows: Vec<Value> =
+        maint_core::read_tail_lines(&out_dir.join(catalog::REL_DEPLOY_AUDIT_LOG), 16)
+            .into_iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .collect();
 
     let mut workspace_dossiers = Vec::new();
-    if let Ok(root) = resolve_changelog_repo_root() {
+    if let Ok(root) = resolve_repo_root() {
         let dir = root.join("docs").join("releases");
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
@@ -1185,7 +1195,7 @@ pub(crate) fn run_releases_show(
         }));
     }
 
-    if let Ok(root) = resolve_changelog_repo_root() {
+    if let Ok(root) = resolve_repo_root() {
         let ws_md = root
             .join("docs")
             .join("releases")
@@ -1240,7 +1250,7 @@ pub(crate) fn find_dossier_sources(
     (None, None)
 }
 
-pub(crate) fn resolve_changelog_repo_root() -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_repo_root() -> anyhow::Result<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         if let Some(r) = find_repo_root_near(&cwd) {
             return Ok(r);

@@ -230,7 +230,9 @@ pub fn set_doh_resolver_with(
         let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
     }
 
-    let prev_rot = DnsDohConfig::load(&config_file).ok().map(|c| c.rotation);
+    let prev_rot = maint_core::cached_doh_config(&config_file)
+        .ok()
+        .map(|s| s.rotation.clone());
     let new_cfg = DnsDohConfig {
         schema: 1,
         server: opts.server.clone(),
@@ -380,14 +382,14 @@ pub fn restore_dns_baseline_with(
             }
         }
     }
-    if let Ok(cfg) = DnsDohConfig::load(&config_file) {
-        for s in cfg.rotation.sets {
+    if let Ok(cfg) = maint_core::cached_doh_config(&config_file) {
+        for s in &cfg.rotation.sets {
             if !s.server.is_empty() {
-                servers.insert(s.server);
+                servers.insert(s.server.clone());
             }
         }
         if !cfg.ipv6.is_empty() {
-            servers.insert(cfg.ipv6);
+            servers.insert(cfg.ipv6.clone());
         }
     }
     if servers.is_empty() {

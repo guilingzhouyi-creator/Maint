@@ -1,8 +1,8 @@
-# 架构与工程演进编年史（`Phase 0 → Stage 31 / v0.14.0+`）
+# 架构与工程演进编年史（`Phase 0 → Stage 32 / v0.14.4+`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-03（`v0.14.0+`）
+> 最后验证：2026-12-04（`v0.14.4+`）
 >
 > 讲述 `pc-maintenance-rs` 如何从早期散落的 PowerShell 维护脚本，经由五个大型演进时代，一步步重构为零外部 Shim、双完整性级别隔离、可跨机器通用部署、直接驱动 NT/IOCTL 与 SIMD/SoA 原语的 Rust 系统内核与 Agent 遥测底座。
 
@@ -16,7 +16,7 @@ flowchart TB
     P3["第二纪元 · Stages 3–13 (v0.2.0 – v0.2.7)<br/>固定锚点 3s/9s 退避 + 4-Zone 防伤盘<br/>零 Shim 融合、3 倍延迟压降与可溯源 SemVer 发版台账"]
     P14["第三纪元 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>纯 ProbeIR 泛型/PrefixTrie + FileId 去重 + Shadow UAC<br/>运行时 AVX2/SSE2、Aho-Corasick、Typed SoA 与 ComputeGuard"]
     P20["第四纪元 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub 清理算法融汇 + USN 游标 + Monorepo Cargo 归因<br/>maint-dev 隔离（-48% 瘦身）+ 中立网络栈公示 + LockFreeRing"]
-    P26["第五纪元 · Stages 26–31 (v0.13.0 – v0.14.0+)<br/>WOF 香农熵预跳 + Restart Manager + 原生 VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + 云盘离线存根防线 + Standby 0..7 + AcPatternMatcher"]
+    P26["第五纪元 · Stages 26–32 (v0.13.0 – v0.14.4+)<br/>WOF 香农熵预跳 + Restart Manager + 原生 VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + 惰性压缩 RollingStore + 环形/TopK/LRU 容器 + 强类型热路径"]
 
     P0 --> P3 --> P14 --> P20 --> P26
 ```
@@ -93,20 +93,20 @@ flowchart TB
 
 ---
 
-### 第五纪元 · Stages 26–27+（`v0.13.0`）：Win32 系统内核闭环与 Quick/LiveHost 热点根除
+### 第五纪元 · Stages 26–32（`v0.13.0 – v0.14.4+`）：Win32 内核闭环、抗磨损容器与左移治理体系
 
 1. **权威原生原语与 T3 系统存储审计（Stages 26–27）**：
    - 全量引入多算法 `WofAlgorithm` + 零堆 4 KiB 采样香农熵预跳（`> 7.6 bits/byte`）、`rstrtmgr.dll` 锁源进程归因、原生 `virtdisk.dll` 离线 VHDX 压缩（告别 `diskpart`）、单遍 `FSCTL_ENUM_USN_DATA` MFT FRN 全卷索引（`dedup --scan-backend auto|mft|worksteal`）、`ProcessEcoQosGuard` 节能节流、策略门控备用内存释放、`ScopedServicePauseGuard` 以及 `DriverStore` / `msi.dll` 只读审计（`A16`/`A17`）与可回滚 `quarantine_orphan_msi`。
 2. **多区扫描与 LiveHost 热点消除（`0ba6579` 与发布后并发调优）**：
    - 在大规模真机实测中捕获到 `%TEMP%`（2.1 万文件逐项 4 次 `stat`）耗时 `2005 ms` 与 `.vscode\extensions`（4.7 万文件）冗余全树 `total_bytes` 遍历耗时 `3343 ms`。通过单次 `FindFirstFileExW(LARGE_FETCH)` + 并行子目录统计和 `RuleEvalOpts`，实现 **`os_temp` 提速 18.9 倍（`106 ms`）**、**`caches_blindspot` 提速 10.1 倍（`330 ms`）**。
    - 对 `build_security_section` 实施多线程并发探测、`run_runtime_governor` 并入 `500 ms` PDH 采样窗口并发与 Win32 `%TEMP%` 零 `stat` 微清理，使 **`live_audit_security` 降至 `~548 ms`**、**`live_governor_dry` 降至 `~916 ms`**，32 项三层基准全绿零警告通关。
-3. **彻底去硬编码泛化、按需 MCP 扩展与原生内核再进化（Stages 28–30）**：
-   - 从通用默认态和源码逻辑中全面剔除站点/助手硬编码路径（`opencode`、`workbuddy`、`magpie`、`dev-memory`、`rtk`），在 `maint init --discover` 中启用首次平滑探测迁移至单一 `policy.local.json`，并上线按需暴露的 `maint_extensions` MCP 控制面板（支持安全 `custom_measures`、适配器与可选组件启停，默认 `dryRun=true` 且禁用 Shell 包装器）。
+3. **中立默认泛化、按需 MCP 扩展与原生内核演进（Stages 28–30）**：
+   - 将默认策略（`policy.json`）彻底保持跨主机中立，仅在用户运行 `maint init --discover` 时按需发现本机助手/目录写入局部 `policy.local.json`，并上线按需暴露的 `maint_extensions` MCP 控制面板（支持安全 `custom_measures`、适配器与可选组件启停，默认 `dryRun=true` 且禁用 Shell 包装器）。
    - 使用 DXGI 1.1 替代 WMI `Win32_VideoController`、新增 `IOCTL_STORAGE_QUERY_PROPERTY` NVMe 温度优先探测、以原生 INF + `SetupGetInfDriverStoreLocationW` 替代 `pnputil.exe` 子进程、扩展 `.NET`/`CMake`/`Unreal` 工程特征与 T0 失效符号链接探测，并在底层引入零分配 UTF-16 前缀探测、`FILE_FLAG_SEQUENTIAL_SCAN` 顺序去重流及跨调用共享 `$MFT` 快照缓存。
 
-4. **原生 NT 遍历、云盘离线存根防线与全工作区 SSOT 深度收敛（Stage 31 / `v0.14.0`）**：
+4. **原生 NT 遍历、左移自动化流水线与存储/守护内核重构（`v0.14.0 – v0.14.4+` / Stages 31–32）**：
    - 内核目录引擎从 Win32 封装下探至原生 `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` 配合 80 字节精准帧头 `FileIdFullDirHeader`，内置 `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 防云盘回源水合与 `SHGetKnownFolderPath` 无环境变量依赖定位。
-   - 新增 `NtQuerySystemInformation(80)` Standby 0..7 细粒度剖析、零系统调用 `KUSER_SHARED_DATA` 中断时钟、64-bit SWAR 栈上 UTF-16 折算（`2.80 us / 1k`）、`AcPatternMatcher` USN 脏区分类、`memchr::memmem` 趋势预筛、Winapp2/Kondo 规则扩展，并将 `hw_probe`/`governor`/`discovery` 全面迁移至 `ProcessTableSoA`（`sandbox_plan_clean` 提速 **-44.1%**）。
+   - 补齐 `NtQuerySystemInformation(80)` Standby 0..7 剖析、零系统调用 `KUSER_SHARED_DATA` 中断时钟、`AcPatternMatcher` + `PathPrefixTrie` 联合路径过滤、`defenderExclusionPathsCount: Option<usize>` 可空合约（`#8`）、无点号 Dev Drive 与通用 `TOOLCHAIN_CACHE_ENV_KEYS`/`TOOLCHAIN_PROBES`/`go env` 探测（`#9`/`#10`）、`--reuse-prebuilt-bins` 与全自动 PR/Issue/Immutable Release 流水线（`#11`），推进 `RollingStore<T>` 高水位惰性压缩、`BoundedRing`/`BoundedTopK`/`BoundedLruCache`/`RunningStats`、热路径强类型 `#[derive(Serialize)]`、MCP Schema 缓存、双守护 `daemon_rt` 收口，并安全退役旧版 v1 `ElevationRegistry`/`clash_mixed`/`M3_USED_GB` 兼容分支。
 
 ---
 
@@ -118,7 +118,7 @@ flowchart TB
 | 第二纪元 | Stages 3–13 | `v0.2.0–0.2.7` | 4-Zone 调度、三层 `bench` 门禁、COM 任务、无窗口跳板 | 根治开机闪窗，守护延迟降 `3x` |
 | 第三纪元 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`、`ProbeIR`、`AVX2`、`Aho-Corasick`、Typed SoA | `memcache` `20.41ms -> 6.5ms` |
 | 第四纪元 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` 剥离、中立网络栈公示、USN 游标、`LockFreeRing` | `maintd-user` `-47.8%`；进程快照 `-66%` |
-| 第五纪元 | Stages 26–31 | `v0.13.0–0.14.0+` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、SWAR/AC | `os_temp` `18.9x`；`sandbox_plan_clean` `-44.1%` |
+| 第五纪元 | Stages 26–32 | `v0.13.0–0.14.4+` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、惰性 `RollingStore`、环形/TopK/LRU 容器、`daemon_rt` | `os_temp` `18.9x`；双守护底座去重收敛 |
 
 ## 不可退化的五大核心架构不变式
 

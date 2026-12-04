@@ -1,3 +1,4 @@
+use crate::os_env::{to_wide_nul as to_wide_null, with_wide_nul};
 use maint_core::error::{MaintError, Result};
 use maint_core::pal::LockPort;
 use windows_sys::Win32::Foundation::{
@@ -15,12 +16,6 @@ use windows_sys::Win32::System::Threading::{
 
 const MUTEX_SYNCHRONIZE: u32 = 0x0010_0000;
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
-}
-
 /// Owned Windows Named Mutex guard with symmetric `ReleaseMutex` + `CloseHandle` on drop.
 pub struct NamedMutex {
     handle: HANDLE,
@@ -34,9 +29,10 @@ unsafe impl Send for NamedMutex {}
 impl NamedMutex {
     /// Acquire or wait up to `timeout_ms` on an existing/newly-created named mutex.
     pub fn acquire(name: &str, timeout_ms: u32) -> Result<Option<Self>> {
-        let wide = to_wide_null(name);
-        // SAFETY: `wide` is NUL-terminated UTF-16; `CreateMutexW` returns NULL only on failure.
-        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        let h = with_wide_nul(name, |wide| {
+            // SAFETY: `wide` is NUL-terminated UTF-16; `CreateMutexW` returns NULL only on failure.
+            unsafe { CreateMutexW(std::ptr::null(), 0, wide) }
+        });
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             // SAFETY: thread-local Win32 error code immediately after failed API call.
             let code = unsafe { GetLastError() };

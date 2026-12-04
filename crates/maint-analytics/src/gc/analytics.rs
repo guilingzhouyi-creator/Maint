@@ -164,9 +164,17 @@ pub fn get_maint_gc_analytics(
     let (mut tot_disk_mb, mut tot_lzx_mb, mut tot_mem_mb, mut tot_vram_mb) = (0.0, 0.0, 0.0, 0.0);
     let mut tot_orphans = 0i64;
     let sys_key = sys_drv.trim_end_matches(':');
-    let dev_key = dev_drv_opt
+    let inferred_alt = rows
+        .iter()
+        .flat_map(|e| e.by_drive_mb.keys())
+        .find(|k| !k.eq_ignore_ascii_case(sys_key) && !k.eq_ignore_ascii_case("OTHER"))
+        .cloned();
+    let dev_key_owned = dev_drv_opt
         .as_deref()
-        .map_or("R", |d| d.trim_end_matches(':'));
+        .map(|d| d.trim_end_matches(':').to_owned())
+        .or(inferred_alt)
+        .unwrap_or_default();
+    let dev_key = dev_key_owned.as_str();
     let (mut last24_disk_mb, mut last7d_disk_mb, mut last24_mem_mb, mut last7d_mem_mb) =
         (0.0, 0.0, 0.0, 0.0);
     let (mut disk_runs, mut mem_runs) = (0usize, 0usize);

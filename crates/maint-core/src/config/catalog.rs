@@ -63,6 +63,30 @@ pub const FILE_DAEMON_USER_STATE_JSON: &str = "daemon-user-state.json";
 pub const FILE_DAEMON_SYS_STATE_JSON: &str = "daemon-sys-state.json";
 pub const FILE_USAGE_LEDGER_SQLITE: &str = "usage-ledger.sqlite";
 pub const FILE_SESSIONS_ANALYTICS_LATEST_JSON: &str = "sessions-analytics-latest.json";
+pub const FILE_SESSIONS_ANALYTICS_LATEST_MD: &str = "sessions-analytics-latest.md";
+pub const FILE_SESSIONS_INDEX_JSONL: &str = "sessions-index.jsonl";
+pub const FILE_EXTRACTION_CACHE_JSON: &str = "extraction-cache.json";
+pub const FILE_GC_LEDGER_JSONL: &str = "gc-ledger.jsonl";
+pub const FILE_GC_SYNC_STATE_JSON: &str = "gc-sync-state.json";
+pub const FILE_AUTOGC_LATEST_JSON: &str = "autogc-latest.json";
+pub const FILE_AUTOGC_LATEST_MD: &str = "autogc-latest.md";
+pub const FILE_AUTOGC_PATHS_JSON: &str = "autogc-paths.json";
+pub const FILE_CONTEXT_AUDIT_LATEST_JSON: &str = "context-audit-latest.json";
+pub const FILE_CONTEXT_AUDIT_LATEST_MD: &str = "context-audit-latest.md";
+pub const FILE_CONTEXT_ANALYTICS_LATEST_JSON: &str = "context-analytics-latest.json";
+pub const FILE_CONTEXT_CACHE_JSON: &str = "context-cache.json";
+pub const FILE_CONTEXT_HISTORY_JSONL: &str = "context-history.jsonl";
+pub const FILE_DISTILL_INDEX_JSON: &str = "distill-index.json";
+pub const FILE_MAINTENANCE_LOG: &str = "maintenance.log";
+pub const FILE_MEMCACHE_TREND_LATEST_MD: &str = "mem-cache-trend-latest.md";
+pub const FILE_DEDUP_EDGE_CACHE_BIN: &str = "dedup-edge-cache.bin";
+pub const FILE_DEDUP_EDGE_CACHE_JSON: &str = "dedup-edge-cache.json";
+pub const FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN: &str = "dedup-edge-cache-blake3.bin";
+pub const FILE_DEDUP_EDGE_CACHE_SHA256_BIN: &str = "dedup-edge-cache-sha256.bin";
+pub const FILE_TIMEZONE_CASCADE_LOG: &str = "timezone-cascade.log";
+pub const FILE_SERVICE_LOG: &str = "service.log";
+pub const FILE_BRIDGE_LOG: &str = "bridge.log";
+pub const FILE_BRIDGE_ERROR_LOG: &str = "bridge-error.log";
 pub const FILE_ROLLBACK_JSON: &str = "rollback.json";
 pub const FILE_INFERENCE_CACHE_DB: &str = "inference_cache.db";
 pub const FILE_DEPLOY_AUDIT_JSONL: &str = "deploy-audit.jsonl";
@@ -236,6 +260,30 @@ pub const TOOLCHAIN_CACHE_ENV_KEYS: &[ToolchainEnvVarSpec] = &[
         env_var: "BUN_INSTALL_CACHE_DIR",
     },
     ToolchainEnvVarSpec {
+        cache_key: "bun_install",
+        env_var: "BUN_INSTALL",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "gopath",
+        env_var: "GOPATH",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "sccache_dir",
+        env_var: "SCCACHE_DIR",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "gradle_user_home",
+        env_var: "GRADLE_USER_HOME",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "electron_cache",
+        env_var: "ELECTRON_CACHE",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "npm_config_devdir",
+        env_var: "npm_config_devdir",
+    },
+    ToolchainEnvVarSpec {
         cache_key: "nuget_packages",
         env_var: "NUGET_PACKAGES",
     },
@@ -243,6 +291,20 @@ pub const TOOLCHAIN_CACHE_ENV_KEYS: &[ToolchainEnvVarSpec] = &[
         cache_key: "nuget_http_cache",
         env_var: "NUGET_HTTP_CACHE_PATH",
     },
+];
+
+/// Canonical developer CLI / toolchain executables probed during host discovery (SSOT).
+pub const TOOLCHAIN_PROBES: &[&str] = &[
+    "cargo", "rustc", "rustup", "sccache", "node", "npm", "pnpm", "bun", "uv", "python", "go",
+    "git", "gh", "dotnet", "wsl", "docker", "gradle", "cmake", "ninja", "gcc", "rg", "fd", "jq",
+    "rtk",
+];
+
+/// Default command stems inspected for `PATH` shadowing collisions across dev/system setups (SSOT).
+pub const DEFAULT_PATH_FOCUS_CMDS: &[&str] = &[
+    "python", "python3", "py", "pip", "uv", "node", "npm", "pnpm", "npx", "bun", "cargo", "rustc",
+    "rustup", "git", "gh", "go", "pwsh", "fd", "rg", "bat", "eza", "rtk", "sccache", "sqlite3",
+    "cmake", "ninja", "maint",
 ];
 
 /// Reserved Windows volume directories excluded from arbitrary project/dormant scans (lowercase).
@@ -651,6 +713,90 @@ impl<'a> OutPaths<'a> {
     pub fn sessions_analytics_latest(self) -> PathBuf {
         self.analytics_sessions_dir()
             .join(FILE_SESSIONS_ANALYTICS_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn sessions_analytics_latest_md(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_SESSIONS_ANALYTICS_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn sessions_index(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_SESSIONS_INDEX_JSONL)
+    }
+
+    #[must_use]
+    pub fn extraction_cache(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_EXTRACTION_CACHE_JSON)
+    }
+
+    #[must_use]
+    pub fn context_analytics_latest(self) -> PathBuf {
+        self.analytics_dir()
+            .join(FILE_CONTEXT_ANALYTICS_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn context_cache(self) -> PathBuf {
+        self.analytics_dir().join(FILE_CONTEXT_CACHE_JSON)
+    }
+
+    #[must_use]
+    pub fn context_history(self) -> PathBuf {
+        self.analytics_dir().join(FILE_CONTEXT_HISTORY_JSONL)
+    }
+
+    #[must_use]
+    pub fn context_audit_latest_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_CONTEXT_AUDIT_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn context_audit_latest_md(self) -> PathBuf {
+        self.reports_dir().join(FILE_CONTEXT_AUDIT_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn autogc_latest_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_AUTOGC_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn autogc_latest_md(self) -> PathBuf {
+        self.reports_dir().join(FILE_AUTOGC_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn autogc_paths_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_AUTOGC_PATHS_JSON)
+    }
+
+    #[must_use]
+    pub fn gc_ledger(self) -> PathBuf {
+        self.logs_dir().join(FILE_GC_LEDGER_JSONL)
+    }
+
+    #[must_use]
+    pub fn gc_sync_state(self) -> PathBuf {
+        self.logs_dir().join(FILE_GC_SYNC_STATE_JSON)
+    }
+
+    #[must_use]
+    pub fn distill_index(self) -> PathBuf {
+        self.logs_dir().join(FILE_DISTILL_INDEX_JSON)
+    }
+
+    #[must_use]
+    pub fn maintenance_log(self) -> PathBuf {
+        self.logs_dir().join(FILE_MAINTENANCE_LOG)
+    }
+
+    #[must_use]
+    pub fn memcache_trend_latest_md(self) -> PathBuf {
+        self.reports_dir().join(FILE_MEMCACHE_TREND_LATEST_MD)
     }
 
     #[must_use]

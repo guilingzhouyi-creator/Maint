@@ -21,6 +21,29 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Parse `go env -w` key-value lines into `go_cache` / `go_mod_cache` entries when missing from process env.
+pub(crate) fn parse_go_env_text(raw: &str, out: &mut BTreeMap<String, String>) {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("set ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = match k.trim() {
+            "GOCACHE" => "go_cache",
+            "GOMODCACHE" => "go_mod_cache",
+            _ => continue,
+        };
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if !val.is_empty() && !out.contains_key(key) {
+            out.insert(key.to_owned(), val.to_owned());
+        }
+    }
+}
+
 /// Probe dynamic toolchain cache environment overrides without spawning subprocesses.
 #[must_use]
 pub fn probe_tool_cache_paths() -> BTreeMap<String, String> {
@@ -30,6 +53,17 @@ pub fn probe_tool_cache_paths() -> BTreeMap<String, String> {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 tool_cache_paths.insert(spec.cache_key.to_owned(), trimmed.to_owned());
+            }
+        }
+    }
+    if !tool_cache_paths.contains_key("go_cache") || !tool_cache_paths.contains_key("go_mod_cache")
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let go_env = Path::new(appdata.trim()).join("go").join("env");
+            if go_env.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&go_env) {
+                    parse_go_env_text(&raw, &mut tool_cache_paths);
+                }
             }
         }
     }
@@ -99,12 +133,7 @@ pub fn probe_capabilities(
         .map(|s| s.policy);
     let out_dir = resolve_out_dir_from_home(&res.main_dir, explicit_out_dir);
     let sys_drv = policy.as_deref().map_or_else(
-        || {
-            std::env::var("SystemDrive")
-                .unwrap_or_else(|_| "C:".to_owned())
-                .trim_end_matches(['\\', '/'])
-                .to_owned()
-        },
+        || Policy::default().resolved_system_drive(),
         Policy::resolved_system_drive,
     );
 
@@ -303,12 +332,8 @@ pub fn probe_capabilities(
         .as_ref()
         .is_some_and(|p| p.resolved_memory_bridge_script(&res.main_dir).is_some());
 
-    const TOOLCHAIN_PROBES: &[&str] = &[
-        "cargo", "rustc", "rustup", "sccache", "node", "pnpm", "uv", "python", "go", "git", "wsl",
-        "docker", "gradle",
-    ];
-    let found_bins = find_path_executables(TOOLCHAIN_PROBES);
-    let mut toolchains: Vec<String> = TOOLCHAIN_PROBES
+    let found_bins = find_path_executables(maint_core::config::catalog::TOOLCHAIN_PROBES);
+    let mut toolchains: Vec<String> = maint_core::config::catalog::TOOLCHAIN_PROBES
         .iter()
         .filter(|&&tool| found_bins.get(tool).is_some_and(|paths| !paths.is_empty()))
         .map(|&tool| tool.to_owned())
@@ -571,7 +596,10 @@ pub fn apply_discovered_extensions_to_local_overlay(
 ) -> maint_core::error::Result<bool> {
     let hp = maint_core::HomePaths::new(main_dir);
     let local_p = hp.policy_local();
-    let current_pol = Policy::load_from_main_dir(main_dir).unwrap_or_default();
+    let current_pol = maint_core::global_policy_pool()
+        .force_reload(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_default();
     let mut overlay: Value = if local_p.is_file() {
         read_json_no_bom(&local_p).unwrap_or_else(|_| json!({}))
     } else {
@@ -724,4 +752,27 @@ pub fn apply_discovered_extensions_to_local_overlay(
         )?;
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_go_env_text_fills_missing_go_cache_without_overwriting_env() {
+        let mut map = BTreeMap::new();
+        map.insert("go_cache".to_owned(), r"D:\env-go-cache".to_owned());
+        parse_go_env_text(
+            "# comment\nGOCACHE=R:\\ignored\nGOMODCACHE=\"R:\\go-mod\"\nOTHER=1\n",
+            &mut map,
+        );
+        assert_eq!(
+            map.get("go_cache").map(String::as_str),
+            Some(r"D:\env-go-cache")
+        );
+        assert_eq!(
+            map.get("go_mod_cache").map(String::as_str),
+            Some(r"R:\go-mod")
+        );
+    }
 }

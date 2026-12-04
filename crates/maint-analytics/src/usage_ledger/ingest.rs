@@ -122,10 +122,11 @@ pub fn superseded_legacy_ledger_bytes(out_dir: &Path) -> Option<(PathBuf, u64)> 
         return None;
     }
     let mut total = leg_meta.len();
-    for ext in ["-wal", "-shm"] {
-        let side = out_dir
-            .join("analytics")
-            .join(format!("usage-ledger.sqlite{ext}"));
+    for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
+        let side = outp.analytics_dir().join(format!(
+            "{}{ext}",
+            maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
+        ));
         total = total.saturating_add(side.metadata().map(|m| m.len()).unwrap_or(0));
     }
     Some((legacy, total))
@@ -139,10 +140,12 @@ pub fn cleanup_superseded_legacy_ledger(out_dir: &Path) -> u64 {
     if std::fs::remove_file(&legacy).is_err() {
         return 0;
     }
-    for ext in ["-wal", "-shm"] {
-        let side = out_dir
-            .join("analytics")
-            .join(format!("usage-ledger.sqlite{ext}"));
+    let outp = maint_core::OutPaths::new(out_dir);
+    for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
+        let side = outp.analytics_dir().join(format!(
+            "{}{ext}",
+            maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
+        ));
         let _ = std::fs::remove_file(side);
     }
     total_bytes

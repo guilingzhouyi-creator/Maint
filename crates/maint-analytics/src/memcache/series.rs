@@ -154,57 +154,36 @@ pub(super) fn build_series_and_drivers(
     let mut hourly_series = Vec::new();
     for hk in hourly_keys.into_iter().skip(skip_h) {
         let grp = &hourly_map[&hk];
-        #[derive(Default)]
-        struct HrAcc {
-            sum: f64,
-            min: f64,
-            max: f64,
-            cnt: usize,
+        #[inline]
+        fn stats_avg(st: &maint_core::RunningStats, d: i32) -> Option<f64> {
+            (st.count > 0).then(|| round_n(st.mean(), d))
         }
-        impl HrAcc {
-            #[inline]
-            fn push(&mut self, v: f64) {
-                if self.cnt == 0 {
-                    self.min = v;
-                    self.max = v;
-                } else {
-                    self.min = self.min.min(v);
-                    self.max = self.max.max(v);
-                }
-                self.sum += v;
-                self.cnt += 1;
-            }
-            #[inline]
-            fn avg(&self, d: i32) -> Option<f64> {
-                (self.cnt > 0).then(|| round_n(self.sum / self.cnt as f64, d))
-            }
-            #[inline]
-            fn min(&self, d: i32) -> Option<f64> {
-                (self.cnt > 0).then(|| round_n(self.min, d))
-            }
-            #[inline]
-            fn max(&self, d: i32) -> Option<f64> {
-                (self.cnt > 0).then(|| round_n(self.max, d))
-            }
+        #[inline]
+        fn stats_min(st: &maint_core::RunningStats, d: i32) -> Option<f64> {
+            st.min.map(|v| round_n(v, d))
+        }
+        #[inline]
+        fn stats_max(st: &maint_core::RunningStats, d: i32) -> Option<f64> {
+            st.max.map(|v| round_n(v, d))
         }
 
         let mut high_ops_h: Vec<f64> = Vec::with_capacity(grp.len());
         let mut exact_act_h: Vec<f64> = Vec::with_capacity(grp.len());
-        let mut all_copy = HrAcc::default();
-        let mut soft = HrAcc::default();
-        let mut sb = HrAcc::default();
-        let mut sb_real = HrAcc::default();
-        let mut fz = HrAcc::default();
-        let mut used = HrAcc::default();
-        let mut commit = HrAcc::default();
-        let mut pin = HrAcc::default();
-        let mut comp = HrAcc::default();
+        let mut all_copy = maint_core::RunningStats::default();
+        let mut soft = maint_core::RunningStats::default();
+        let mut sb = maint_core::RunningStats::default();
+        let mut sb_real = maint_core::RunningStats::default();
+        let mut fz = maint_core::RunningStats::default();
+        let mut used = maint_core::RunningStats::default();
+        let mut commit = maint_core::RunningStats::default();
+        let mut pin = maint_core::RunningStats::default();
+        let mut comp = maint_core::RunningStats::default();
         let mut reg_cnts: HashMap<&str, usize> = HashMap::new();
         let mut drv_cnts: HashMap<&str, usize> = HashMap::new();
 
         for p in grp {
             if let Some(ch) = p.copy_hit_pct {
-                all_copy.push(ch);
+                all_copy.record(ch);
                 if p.high_ops_copy {
                     high_ops_h.push(ch);
                 }
@@ -214,21 +193,21 @@ pub(super) fn build_series_and_drivers(
                 }
             }
             if let Some(v) = p.soft_hit_pct {
-                soft.push(v);
+                soft.record(v);
             }
             if let Some(v) = p.standby_gb {
-                sb.push(v);
+                sb.record(v);
                 if !p.is_cold_empty {
-                    sb_real.push(v);
+                    sb_real.record(v);
                 }
             }
             if let Some(v) = p.free_zero_gb {
-                fz.push(v);
+                fz.record(v);
             }
-            used.push(p.used_gb);
-            commit.push(p.commit_pct);
-            pin.push(p.pages_in_sec);
-            comp.push(p.comp_mb);
+            used.record(p.used_gb);
+            commit.record(p.commit_pct);
+            pin.record(p.pages_in_sec);
+            comp.record(p.comp_mb);
 
             *reg_cnts.entry(p.regime.as_str()).or_insert(0) += 1;
             if let Some(first_f) = p.top_fam3.first().and_then(|s| s.split(':').next()) {
@@ -251,7 +230,7 @@ pub(super) fn build_series_and_drivers(
         } else {
             exact_act_h.len()
         };
-        let h_copy_avg = avg_opt(act_h, 1).or_else(|| all_copy.avg(1));
+        let h_copy_avg = avg_opt(act_h, 1).or_else(|| stats_avg(&all_copy, 1));
         let h_copy_p10 = if !act_h.is_empty() {
             quantile(act_h, 0.10)
         } else {
@@ -275,15 +254,15 @@ pub(super) fn build_series_and_drivers(
             active_copy_cnt: act_h_cnt,
             avg_copy_hit_pct: h_copy_avg,
             p10_copy_hit_pct: h_copy_p10,
-            avg_soft_hit_pct: soft.avg(1),
-            avg_used_gb: used.avg(2).unwrap_or(0.0),
-            max_used_gb: used.max(2).unwrap_or(0.0),
-            avg_commit_pct: commit.avg(1).unwrap_or(0.0),
-            avg_standby_gb: sb.avg(2),
-            min_standby_gb: sb_real.min(2).or_else(|| sb.min(2)),
-            min_free_zero_gb: fz.min(2),
-            max_pages_in_sec: pin.max(1).unwrap_or(0.0),
-            avg_comp_mb: comp.avg(0).unwrap_or(0.0),
+            avg_soft_hit_pct: stats_avg(&soft, 1),
+            avg_used_gb: stats_avg(&used, 2).unwrap_or(0.0),
+            max_used_gb: stats_max(&used, 2).unwrap_or(0.0),
+            avg_commit_pct: stats_avg(&commit, 1).unwrap_or(0.0),
+            avg_standby_gb: stats_avg(&sb, 2),
+            min_standby_gb: stats_min(&sb_real, 2).or_else(|| stats_min(&sb, 2)),
+            min_free_zero_gb: stats_min(&fz, 2),
+            max_pages_in_sec: stats_max(&pin, 1).unwrap_or(0.0),
+            avg_comp_mb: stats_avg(&comp, 0).unwrap_or(0.0),
             spike_cnt: *spike_by_hour.get(&grp[0].hour_key).unwrap_or(&0),
             dominant_regime: dom_reg,
             top_driver: top_drv,
@@ -291,6 +270,7 @@ pub(super) fn build_series_and_drivers(
     }
 
     // Daily multi-day fusion
+    #[derive(Default)]
     struct DayAcc {
         trend_cnt: usize,
         hist_cnt: usize,
@@ -303,31 +283,10 @@ pub(super) fn build_series_and_drivers(
         used_sum: f64,
         used_max: f64,
         commit_sum: f64,
-        sb_min: f64,
-        sb_min_real: f64,
+        sb: maint_core::RunningStats,
+        sb_real: maint_core::RunningStats,
         max_pin: f64,
         boot_core: Option<f64>,
-    }
-    impl Default for DayAcc {
-        fn default() -> Self {
-            Self {
-                trend_cnt: 0,
-                hist_cnt: 0,
-                active_copy_cnt: 0,
-                low_hit_cnt: 0,
-                hard_fault_cnt: 0,
-                copy_sum: 0.0,
-                soft_cnt: 0,
-                soft_sum: 0.0,
-                used_sum: 0.0,
-                used_max: 0.0,
-                commit_sum: 0.0,
-                sb_min: 9999.0,
-                sb_min_real: 9999.0,
-                max_pin: 0.0,
-                boot_core: None,
-            }
-        }
     }
     let mut day_map: BTreeMap<String, DayAcc> = BTreeMap::new();
     for pt in all_trend {
@@ -339,11 +298,9 @@ pub(super) fn build_series_and_drivers(
         }
         dm.commit_sum += pt.commit_pct;
         if let Some(sb) = pt.standby_gb {
-            if sb < dm.sb_min {
-                dm.sb_min = sb;
-            }
-            if !pt.is_cold_empty && sb < dm.sb_min_real {
-                dm.sb_min_real = sb;
+            dm.sb.record(sb);
+            if !pt.is_cold_empty {
+                dm.sb_real.record(sb);
             }
         }
         if pt.pages_in_sec > dm.max_pin {
@@ -396,11 +353,9 @@ pub(super) fn build_series_and_drivers(
             && (fzv.is_some_and(|f| f >= cfg.sb_max_fz_gb)
                 || (fzv.is_none() && h_used.is_some_and(|u| u < 12.0)));
         if let Some(s) = sbv {
-            if s < dm.sb_min {
-                dm.sb_min = s;
-            }
-            if !hm_cold && s < dm.sb_min_real {
-                dm.sb_min_real = s;
+            dm.sb.record(s);
+            if !hm_cold {
+                dm.sb_real.record(s);
             }
         }
         if let Some(pin) = val_f64(hm, "pagesInSec") {
@@ -441,13 +396,7 @@ pub(super) fn build_series_and_drivers(
                 avg_used_gb: round_n(dm.used_sum / denom_u as f64, 2),
                 max_used_gb: round_n(dm.used_max, 2),
                 avg_commit_pct: round_n(dm.commit_sum / denom_u as f64, 1),
-                min_standby_gb: if dm.sb_min_real < 9000.0 {
-                    Some(round_n(dm.sb_min_real, 2))
-                } else if dm.sb_min < 9000.0 {
-                    Some(round_n(dm.sb_min, 2))
-                } else {
-                    None
-                },
+                min_standby_gb: dm.sb_real.min.or(dm.sb.min).map(|v| round_n(v, 2)),
                 max_pages_in_sec: round_n(dm.max_pin, 1),
                 core_boot_gb: dm.boot_core,
             }

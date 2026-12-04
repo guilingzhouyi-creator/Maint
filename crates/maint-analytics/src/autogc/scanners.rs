@@ -801,6 +801,7 @@ pub(crate) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
 fn match_root_from_dep_files(
     bucket: &Path,
     projects: &[LiveCargoProject],
+    dev_drive_low: Option<&str>,
 ) -> Option<(String, PathBuf)> {
     let mut visited = 0usize;
     let mut checked = 0usize;
@@ -874,8 +875,8 @@ fn match_root_from_dep_files(
         .max_by(|(ia, ca), (ib, cb)| {
             let pa = &projects[*ia];
             let pb = &projects[*ib];
-            let ra = pa.norm_root_lower.starts_with("r:");
-            let rb = pb.norm_root_lower.starts_with("r:");
+            let ra = dev_drive_low.is_some_and(|dd| pa.norm_root_lower.starts_with(dd));
+            let rb = dev_drive_low.is_some_and(|dd| pb.norm_root_lower.starts_with(dd));
             ca.cmp(cb)
                 .then_with(|| pa.is_workspace.cmp(&pb.is_workspace))
                 .then_with(|| ra.cmp(&rb))
@@ -889,11 +890,12 @@ fn match_root_from_dep_files(
 pub(super) fn resolve_bucket_workspace_hint(
     bucket: &Path,
     projects: &[LiveCargoProject],
+    dev_drive_low: Option<&str>,
 ) -> Option<(String, PathBuf)> {
     if projects.is_empty() {
         return None;
     }
-    if let Some(hit) = match_root_from_dep_files(bucket, projects) {
+    if let Some(hit) = match_root_from_dep_files(bucket, projects, dev_drive_low) {
         return Some(hit);
     }
     let crates_set: HashSet<String> = bucket_top_level_crates(bucket).into_iter().collect();

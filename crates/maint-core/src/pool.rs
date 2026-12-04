@@ -717,6 +717,16 @@ pub fn cached_logging_policy(main_dir: &Path) -> Arc<LoggingPolicy> {
         .unwrap_or_else(|_| Arc::new(LoggingPolicy::default()))
 }
 
+/// Compute a lightweight modification signature `(nanos)` for `ports.json` to trigger hot-reload checks cleanly.
+#[must_use]
+pub fn ports_file_sig(setup_dir: &Path) -> u128 {
+    std::fs::metadata(setup_dir.join(crate::config::catalog::FILE_PORTS_JSON))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
 /// Thin non-generic convenience loader for `ports.json` using [`global_ports_cache`].
 #[inline(never)]
 pub fn cached_ports_config(ports_path: &Path) -> Result<Arc<PortsConfig>> {
@@ -779,6 +789,82 @@ pub fn update_policy_local_overlay(
     crate::sync::write_atomic_utf8(&local_path, &rendered)?;
     let _ = global_policy_pool().force_reload(main_dir);
     Ok(local_path)
+}
+
+/// Bounded O(1)-hit LRU cache backed by `HashMap` + monotonic generation timestamps (zero write-lock/VecDeque scans on hit).
+pub struct BoundedLruCache<K, V> {
+    map: HashMap<K, (V, AtomicU64)>,
+    clock: AtomicU64,
+    max_entries: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            clock: AtomicU64::new(0),
+            max_entries: max_entries.max(1),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<V> {
+        if let Some((val, stamp)) = self.map.get(key) {
+            let seq = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            stamp.store(seq, Ordering::Relaxed);
+            self.hits = self.hits.saturating_add(1);
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        self.misses = self.misses.saturating_add(1);
+        if !self.map.contains_key(&key) {
+            self.evict_excess(self.max_entries.saturating_sub(1));
+        }
+        let seq = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.map.insert(key, (value, AtomicU64::new(seq)));
+    }
+
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
+        self.evict_excess(self.max_entries);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> PoolStats {
+        PoolStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            entries: self.map.len(),
+        }
+    }
+
+    fn evict_excess(&mut self, target_len: usize) {
+        while self.map.len() > target_len {
+            let victim = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, ts))| ts.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            let Some(vk) = victim else { break };
+            self.map.remove(&vk);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

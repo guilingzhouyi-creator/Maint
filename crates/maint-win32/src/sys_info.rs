@@ -616,7 +616,10 @@ fn query_channel_events_xml(channel: &str, xpath: &str, limit: usize) -> Vec<Str
 
     let mut out = Vec::new();
     let mut batch = [0isize; 16];
-    let mut buf: Vec<u16> = vec![0u16; 8192];
+    let mut buf = maint_core::global_u16_scratch_pool().acquire();
+    if buf.len() < 8192 {
+        buf.resize(8192, 0);
+    }
     while out.len() < limit {
         let want = (limit - out.len()).min(batch.len()) as u32;
         let mut returned = 0u32;
@@ -773,16 +776,13 @@ pub struct PathShadowAudit {
     pub groups: Vec<PathCollisionGroup>,
 }
 
-const DEFAULT_PATH_FOCUS_CMDS: &[&str] = &[
-    "python", "python3", "py", "pip", "uv", "node", "npm", "pnpm", "npx", "bun", "cargo", "rustc",
-    "rustup", "git", "gh", "go", "pwsh", "fd", "rg", "bat", "eza", "rtk", "sccache", "sqlite3",
-    "cmake", "ninja", "maint",
-];
-
 /// Pure-Rust `PATH` precedence probe finding CLI/runtime commands shadowed by multiple distinct installations (`A6`/`B5`).
 #[must_use]
 pub fn scan_path_executable_collisions(max_groups: usize) -> PathShadowAudit {
-    scan_path_executable_collisions_with(DEFAULT_PATH_FOCUS_CMDS, max_groups)
+    scan_path_executable_collisions_with(
+        maint_core::config::catalog::DEFAULT_PATH_FOCUS_CMDS,
+        max_groups,
+    )
 }
 
 /// Parameterized `PATH` executable precedence collision probe prioritizing an arbitrary `focus_cmds` list.

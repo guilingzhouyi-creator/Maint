@@ -6,7 +6,30 @@ use maint_core::error::Result;
 use maint_core::logging::{LogLevel, MaintEvent};
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::os_env::write_maint_event;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ContextHistoryRow {
+    ts: String,
+    verdict: String,
+    #[serde(rename = "rulesKb")]
+    rules_kb: f64,
+    #[serde(rename = "cacheHitPct30d")]
+    cache_hit_pct_30d: f64,
+    #[serde(rename = "rtkAllSavedPct")]
+    rtk_all_saved_pct: f64,
+    #[serde(rename = "rtkSavedPct30d")]
+    rtk_saved_pct_30d: f64,
+    #[serde(rename = "staleMcp")]
+    stale_mcp: usize,
+    #[serde(rename = "cFreeGb")]
+    c_free_gb: Option<f64>,
+    #[serde(rename = "rFreeGb")]
+    r_free_gb: Option<f64>,
+    #[serde(rename = "safeGcGb")]
+    safe_gc_gb: Option<f64>,
+}
 use std::path::{Path, PathBuf};
 
 pub struct BuiltContextAudit {
@@ -193,48 +216,29 @@ pub fn invoke_context_audit(
     let latest_md_path = rep_dir.join("context-audit-latest.md");
     write_atomic_utf8(&latest_json_path, &serde_json::to_string(&compact)?)?;
 
-    // Bounded 90-row trend history
-    let ctx_hist_path = rep_dir.join("context-history.jsonl");
-    let hist_row = serde_json::to_string(&json!({
-        "ts": gen_at,
-        "verdict": verdict,
-        "rulesKb": rules_kb,
-        "cacheHitPct30d": hit_pct,
-        "rtkAllSavedPct": rtk_all_pct,
-        "rtkSavedPct30d": rtk_30_pct,
-        "staleMcp": stale_mcp_count,
-        "cFreeGb": val_f64(sys, "cFreeGb"),
-        "rFreeGb": val_f64(sys, "rFreeGb"),
-        "safeGcGb": val_f64(sys, "safeNowGb"),
-    }))?;
-    let mut h_list: Vec<String> = std::fs::read_to_string(&ctx_hist_path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    let mut replaced = false;
-    if let (Some(last_line), Some(gen_dt)) = (h_list.last(), parse_utc_flex(&gen_at)) {
-        if let Ok(last_v) = serde_json::from_str::<Value>(last_line) {
-            if val_str(&last_v, "verdict").as_deref() == Some(verdict.as_str()) {
-                if let Some(lts) = val_str(&last_v, "ts").and_then(|s| parse_utc_flex(&s)) {
-                    if (gen_dt - lts).num_seconds() < 600 {
-                        if let Some(slot) = h_list.last_mut() {
-                            *slot = hist_row.clone();
-                            replaced = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !replaced {
-        h_list.push(hist_row);
-    }
-    if h_list.len() > 90 {
-        h_list = h_list.split_off(h_list.len() - 90);
-    }
-    let _ = write_atomic_utf8(&ctx_hist_path, &format!("{}\n", h_list.join("\n")));
+    // Bounded 90-row trend history via RollingStore slack compaction
+    let ctx_hist_path = maint_core::OutPaths::new(out_dir).context_history();
+    let hist_entry = ContextHistoryRow {
+        ts: gen_at.clone(),
+        verdict: verdict.clone(),
+        rules_kb,
+        cache_hit_pct_30d: hit_pct,
+        rtk_all_saved_pct: rtk_all_pct,
+        rtk_saved_pct_30d: rtk_30_pct,
+        stale_mcp: stale_mcp_count,
+        c_free_gb: val_f64(sys, "cFreeGb"),
+        r_free_gb: val_f64(sys, "rFreeGb"),
+        safe_gc_gb: val_f64(sys, "safeNowGb"),
+    };
+    let gen_dt = parse_utc_flex(&gen_at);
+    let _ = maint_core::RollingStore::<ContextHistoryRow>::new(&ctx_hist_path, 90)
+        .with_compaction_slack(18)
+        .append_or_replace_last_capped(&hist_entry, |last| {
+            last.verdict == verdict
+                && gen_dt
+                    .zip(parse_utc_flex(&last.ts))
+                    .is_some_and(|(g, l)| (g - l).num_seconds() < 600)
+        });
 
     let mut md = vec![
         "# 上下文占用、命中率与冷门淘汰巡检报告 (T0 只读 · UTC)".to_owned(),

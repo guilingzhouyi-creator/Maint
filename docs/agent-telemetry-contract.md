@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for `pc-maintenance-rs` (`v0.14.0+`).
+Canonical protocol specification for `pc-maintenance-rs` (`v0.14.4+`).
 
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 
 ---
 
@@ -42,16 +42,17 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 | Group | Subcommands & Key Flags | Role |
 | :--- | :--- | :--- |
 | **Discovery & Schema** | `init [--discover] [--force] [--network-mode ask\|managed\|skip\|preset] [--network-preset <NAME>]`, `capabilities`, `schema [cmd]` | Neutral bootstrap, first-install port/stack disclosure, live hardware/toolchain/store registry |
-| **Audit & Reports** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`, `report <memcache\|gc\|logs>`, `context` | Sub-second scoped telemetry, zoned findings, `A16`/`A17` DriverStore & MSI orphan audits (`Full` elevated) |
+| **Audit & Reports** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`, `report <memcache\|gc\|logs>`, `context` | Sub-second scoped telemetry, zoned findings, `A16`/`A17` DriverStore & MSI orphan audits (`Full` elevated), nullable `defenderExclusionPathsCount: Option<usize>` |
 | **Plan & Safe Cleanup** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`, `apply --plan <FILE> [--approve]`, `rollback --plan <FILE>` | 30m-TTL SHA-256 reversible quarantine execution (`<out_dir>\quarantine\<planId>\rollback.json`) |
-| **Maintenance & Dedup** | `clean [--categories ...] [--max-temp-days N] [--wsl]`, `autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`, `dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`, `governor [--once] [--wsl-only] [--inference-only]` | Zoned AutoGC, WOF entropy compression, single-pass MFT FRN / work-stealing `dedup`, runtime governor |
+| **Maintenance & Dedup** | `clean [--categories ...] [--max-temp-days N] [--wsl]`, `autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`, `dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`, `governor [--once] [--wsl-only] [--inference-only]` | Zoned AutoGC, WOF entropy compression, dotless Dev Drive & `TOOLCHAIN_CACHE_ENV_KEYS` guards, single-pass MFT FRN / work-stealing `dedup`, runtime governor |
 | **Extensibility & Daemons** | `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`, `daemon <status\|reload>`, `tasks <status\|install\|uninstall>` | Dynamic custom zones/rules into `policy.local.json`, daemon hot-reload, windowless COM tasks |
 | **Network, Ops & MCP** | `net-verify`, `docs-verify`, `doh <check\|ensure\|apply\|restore\|nudge\|status>`, `harden`, `uac-batch <--plan <FILE> \| flags>`, `deploy`, `verify-prod`, `releases <list\|show>`, `distill`, `token-ledger`, `manual <log\|snapshot\|archive>`, `sync-devmem`, `mcp-serve [--profile core\|standard\|full]` | Optional network/DoH enforcement, allowlisted T3 elevation, atomic prod rollout ledger, stdio MCP 2.0 |
 
 ### Developer & Release CLI (`maint-dev.exe`, requires `--features dev-ops`)
 - `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
-- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]` (defaults conservatively to **`PATCH`** `0.x.Y -> 0.x.Y+1`; outputs `bumpClassification` distinguishing `small` / `medium` / `large` file-impact tiers)
+- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--reuse-prebuilt-bins] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]` (defaults conservatively to **`PATCH`** `0.x.Y -> 0.x.Y+1`; outputs `bumpClassification` distinguishing `small` / `medium` / `large` file-impact tiers)
 - `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`
+- `git <install-hooks \| preflight [--full] \| push [--tag vX.Y.Z] [--approve] \| status \| sync-labels \| triage>` (validates annotated tag parity with `Cargo.toml` and enforces webhook-safe single-tag pushes)
 
 ### Conservative SemVer Impact Matrix (`release` & `changelog preview`)
 
@@ -95,11 +96,11 @@ Bidirectional SSOT parity is enforced between `CONSTRAINT_SPECS` (`crates/maint-
 
 | Domain | Rule IDs & Default Tier |
 | :--- | :--- |
-| **Disk & Storage (`3`)** | `CON-DISK-01` (`T2`), `CON-DISK-02` (`T2_USER_APPROVAL_GATED`), `CON-DISK-03` (`T3_ELEVATED_BATCH`) |
+| **Disk & Storage (`3`)** | `CON-DISK-01` (`T2_USER_APPROVAL_GATED`), `CON-DISK-02` (`T2_USER_APPROVAL_GATED`), `CON-DISK-03` (`T3_ELEVATED_BATCH`) |
 | **Compute & GPU (`2`)** | `CON-CPU-01` (`T0_READONLY`), `CON-GPU-01` (`T0_READONLY`) |
 | **Memory & Pools (`4`)** | `CON-MEM-01` (`T3_ELEVATED_BATCH`), `CON-MEM-02` (`T1_USER_AUTO_SAFE`), `CON-MEM-03` (`T0_READONLY`), `CON-MEM-04` (`T1_USER_AUTO_SAFE`) |
 | **Network & Ports (`4`, skipped if neutral)** | `CON-PORT-01` (`T0_READONLY`), `CON-PORT-02` (`T3_ELEVATED_BATCH`), `CON-PORT-03` (`T3_ELEVATED_BATCH`), `CON-PORT-04` (`T3_ELEVATED_BATCH`) |
 | **Security & Elevation (`2`)** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`), `CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **Logs, Agents, Inference, WSL & Context (`7`)** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-02` (`T0_READONLY`), `CON-INF-01` (`T1_USER_AUTO_SAFE`), `CON-WSL-01` (`T1_USER_AUTO_SAFE`), `CON-CTX-01` (`T0_READONLY`), `CON-CTX-02` (`T0_READONLY`) |
 
-- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`history-metrics.jsonl`, `runtime-trend.jsonl`, `boot-snapshots.jsonl`, `gc-ledger.jsonl`, `deploy-audit.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, and `usage-ledger.sqlite` (WAL mode with automatic unlocked `VACUUM` at `>= 20%` freelist).
+- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`reports/history-metrics.jsonl`, `reports/runtime-trend.jsonl`, `logs/boot-snapshots.jsonl`, `logs/gc-ledger.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, and `analytics/sessions/usage-ledger.sqlite` (WAL mode with automatic unlocked `VACUUM` at `>= 20%` freelist); `<MAINT_HOME>\logs\deploy-audit.jsonl` records rollouts alongside `<MAINT_HOME>\releases\deployments.jsonl`.

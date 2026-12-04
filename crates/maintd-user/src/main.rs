@@ -11,12 +11,15 @@ use cascade::{
 };
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
-use maint_core::config::{expand_env_vars, or_pos_u64, Policy, PortsConfig};
+use maint_core::config::{expand_env_vars, or_pos_u64, Policy};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
 use maint_core::pool::global_policy_pool;
-use maint_core::sync::write_atomic_utf8;
+use maint_core::ports_file_sig;
+use maint_win32::daemon_rt::{
+    create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json,
+};
 use maint_win32::is_pid_alive_fast;
 use maint_win32::network_win::{
     invalidate_winhttp_sessions, set_winhttp_session_pool_max_entries, tcp_connect_probe,
@@ -30,23 +33,13 @@ use maint_win32::sys_info::{
 };
 use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 use maint_win32::win_tasks::run_scheduled_task;
-use serde::Deserialize;
-#[cfg(feature = "testing")]
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "testing")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
-
-fn ports_file_sig(setup_dir: &Path) -> u128 {
-    std::fs::metadata(setup_dir.join("ports.json"))
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
-}
+use std::time::Instant;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -89,17 +82,15 @@ impl Args {
                         .ok_or_else(|| "missing --root-dir value".to_owned())?;
                     out.root_dir = Some(PathBuf::from(v));
                 }
-                "--main-dir" => {
-                    let v = it
-                        .next()
-                        .ok_or_else(|| "missing --main-dir value".to_owned())?;
+                "--home" | "--main-dir" => {
+                    let v = it.next().ok_or_else(|| format!("missing {arg} value"))?;
                     out.main_dir = Some(PathBuf::from(v));
                 }
                 "-V" | "--version" => {
                     return Err(format!("maintd-user {}", env!("CARGO_PKG_VERSION")))
                 }
                 "-h" | "--help" => {
-                    return Err("maintd-user [--once] [--dry-run] [--skip-governor] [--root-dir PATH] [--main-dir PATH] [--bg-exec ...]".to_owned());
+                    return Err("maintd-user [--once] [--dry-run] [--skip-governor] [--root-dir PATH] [--home PATH] [--main-dir PATH] [--bg-exec ...]".to_owned());
                 }
                 other => return Err(format!("unknown flag: {other}")),
             }
@@ -138,18 +129,6 @@ struct UserSelfTest {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct PrevUserStateMeta {
-    #[serde(rename = "bootTimeUtc")]
-    boot_time_utc: String,
-    #[serde(rename = "cleanShutdown")]
-    clean_shutdown: Option<bool>,
-    #[serde(rename = "lastCleanShutdownUtc")]
-    last_clean_shutdown_utc: Option<String>,
-    ts: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
 struct AutoGcActiveLockMeta {
     pid: u32,
 }
@@ -170,32 +149,67 @@ struct UserStateSnap<'a> {
     hot_reload_lkg: bool,
 }
 
+#[derive(Serialize)]
+struct UserStateRecord<'a> {
+    schema: u8,
+    daemon: &'static str,
+    version: &'static str,
+    il: &'static str,
+    pid: u32,
+    ts: String,
+    #[serde(rename = "uptimeSec")]
+    uptime_sec: u64,
+    status: &'a str,
+    #[serde(rename = "proxyActive")]
+    proxy_active: bool,
+    #[serde(rename = "clashOnline")]
+    clash_online: Option<bool>,
+    #[serde(rename = "lastExitIp")]
+    last_exit_ip: &'a str,
+    #[serde(rename = "targetWinTz")]
+    target_win_tz: Option<&'a str>,
+    #[serde(rename = "currentWinTz")]
+    current_win_tz: String,
+    #[serde(rename = "bootTimeUtc")]
+    boot_time_utc: &'a str,
+    #[serde(rename = "cleanShutdown")]
+    clean_shutdown: bool,
+    #[serde(rename = "lastCleanShutdownUtc")]
+    last_clean_shutdown_utc: Option<&'a str>,
+    #[serde(rename = "lastWakeUtc")]
+    last_wake_utc: Option<&'a str>,
+    #[serde(rename = "uncleanRestartDetected")]
+    unclean_restart_detected: bool,
+    #[serde(rename = "configGeneration")]
+    config_generation: u64,
+    #[serde(rename = "hotReloadLkg")]
+    hot_reload_lkg: bool,
+}
+
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
-    let val = serde_json::json!({
-        "schema": 2,
-        "daemon": "maintd-user",
-        "version": env!("CARGO_PKG_VERSION"),
-        "il": "Medium",
-        "pid": std::process::id(),
-        "ts": now_iso_utc(),
-        "uptimeSec": snap.uptime_sec,
-        "status": snap.status,
-        "proxyActive": snap.proxy_active,
-        "clashOnline": snap.clash_online,
-        "lastExitIp": snap.last_exit_ip,
-        "targetWinTz": snap.target_win_tz,
-        "currentWinTz": query_current_windows_tz(),
-        "bootTimeUtc": snap.boot_time_utc,
-        "cleanShutdown": snap.clean_shutdown,
-        "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
-        "lastWakeUtc": snap.last_wake_utc,
-        "uncleanRestartDetected": snap.unclean_restart_detected,
-        "configGeneration": snap.config_generation,
-        "hotReloadLkg": snap.hot_reload_lkg,
-    });
-    if let Ok(js) = serde_json::to_string_pretty(&val) {
-        let _ = write_atomic_utf8(path, &format!("{js}\n"));
-    }
+    let rec = UserStateRecord {
+        schema: 2,
+        daemon: "maintd-user",
+        version: env!("CARGO_PKG_VERSION"),
+        il: "Medium",
+        pid: std::process::id(),
+        ts: now_iso_utc(),
+        uptime_sec: snap.uptime_sec,
+        status: snap.status,
+        proxy_active: snap.proxy_active,
+        clash_online: snap.clash_online,
+        last_exit_ip: snap.last_exit_ip,
+        target_win_tz: snap.target_win_tz,
+        current_win_tz: query_current_windows_tz(),
+        boot_time_utc: snap.boot_time_utc,
+        clean_shutdown: snap.clean_shutdown,
+        last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
+        last_wake_utc: snap.last_wake_utc,
+        unclean_restart_detected: snap.unclean_restart_detected,
+        config_generation: snap.config_generation,
+        hot_reload_lkg: snap.hot_reload_lkg,
+    };
+    write_daemon_state_json(path, &rec);
 }
 
 fn run_windowless_maint_exec(exe_p: Option<&Path>, main_dir: &Path, bg_args: &[String]) -> i32 {
@@ -260,7 +274,10 @@ fn main() {
     let tz_log = root.join("timezone-cascade.log");
 
     let mut ports_sig = ports_file_sig(&setup_dir);
-    let mut ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+    let mut ports_cfg_opt = maint_core::cached_ports_config(
+        &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+    )
+    .ok();
     let (mut upstream_port, mut bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
         c.resolve_proxy_ports(
             &policy.network_profile.upstream_role,
@@ -319,36 +336,20 @@ fn main() {
     };
 
     enable_ctrl_c_handler();
-    let stop_ev = Arc::new(
-        NamedEvent::create_auto_reset(&stop_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset(
-                maint_core::config::catalog::EVENT_USER_STOP_FALLBACK,
-            ) {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            }
-        }),
+    let stop_ev = create_named_event_or_exit(
+        &stop_ev_name,
+        maint_core::config::catalog::EVENT_USER_STOP_FALLBACK,
+        false,
     );
-
-    let wake_ev = Arc::new(
-        NamedEvent::create_auto_reset(&wake_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset(
-                maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
-            ) {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            }
-        }),
+    let wake_ev = create_named_event_or_exit(
+        &wake_ev_name,
+        maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
+        false,
     );
-    let reload_ev = Arc::new(
-        NamedEvent::create_auto_reset(&reload_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset(
-                maint_core::config::catalog::EVENT_USER_RELOAD_FALLBACK,
-            ) {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            }
-        }),
+    let reload_ev = create_named_event_or_exit(
+        &reload_ev_name,
+        maint_core::config::catalog::EVENT_USER_RELOAD_FALLBACK,
+        false,
     );
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
@@ -396,8 +397,7 @@ fn main() {
     let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_USER_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
     let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let prev_state: PrevUserStateMeta =
-        maint_core::sync::read_json_no_bom(&state_path).unwrap_or_default();
+    let prev_state = read_prev_daemon_meta(&state_path);
     let unclean_restart_detected = prev_state.clean_shutdown == Some(false);
     let last_clean_shutdown_utc = prev_state.last_clean_shutdown_utc;
     if unclean_restart_detected {
@@ -534,7 +534,10 @@ fn main() {
                     policy = snap.policy;
                     cfg_generation = snap.generation;
                     if cur_ports_sig != ports_sig {
-                        ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+                        ports_cfg_opt = maint_core::cached_ports_config(
+                            &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                        )
+                        .ok();
                         ports_sig = cur_ports_sig;
                     }
                     (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {

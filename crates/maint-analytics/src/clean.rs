@@ -39,15 +39,6 @@ fn compile_cached_regex(pat: &str) -> Option<Arc<Regex>> {
     maint_core::global_regex_pool().get_or_compile(clean).ok()
 }
 
-fn versioned_ext_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| {
-        Regex::new(r"^(.*)-(\d+(?:\.\d+)+)(?:-(?:win32|linux|darwin|alpine)-[a-z0-9]+)?$")
-            .expect("static regex")
-    })
-}
-
 fn numeric_tail_rx() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
     #[allow(clippy::expect_used)]
@@ -189,6 +180,11 @@ struct CleanRunCtx<'a> {
     localapp: &'a str,
     appdata: &'a str,
     temp_dir: &'a Path,
+    env: &'a maint_core::HostPathEnv,
+    reg_rules: &'a [maint_core::RegisteredRuleSpec],
+    procs: &'a [maint_win32::WinProcessName],
+    running_lower: &'a HashSet<String>,
+    sys_drv: &'a str,
     dev_drv_opt: Option<&'a str>,
     by_drive: BTreeMap<String, f64>,
     by_cat: BTreeMap<String, f64>,
@@ -454,32 +450,34 @@ fn clean_single_chromium_ide_store(
                 }
             }
         }
-        let rx = versioned_ext_rx();
-        let stale = eval_versioned_subdirs(&StdFileSystemPort, &ext_dir, rx, 2, false);
-        for ent in stale {
-            let target = ext_dir.join(&ent.name);
-            if target.is_dir() && !is_dir_locked(&target) {
-                ctx.remove_safe("A3", &target, false);
+        if let Some(rx) = compile_cached_regex(
+            r"^(.*)-(\d+(?:\.\d+)+)(?:-(?:win32|linux|darwin|alpine)-[a-z0-9]+)?$",
+        ) {
+            let stale = eval_versioned_subdirs(&StdFileSystemPort, &ext_dir, &rx, 2, false);
+            for ent in stale {
+                let target = ext_dir.join(&ent.name);
+                if target.is_dir() && !is_dir_locked(&target) {
+                    ctx.remove_safe("A3", &target, false);
+                }
             }
         }
     }
 }
 
 fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
-    let procs = snapshot_process_names();
     clean_single_chromium_ide_store(
         ctx,
         "Code",
         ".vscode",
         &["code", "rust-analyzer", "rust-analyzer-proc-macro-srv"],
-        &procs,
+        ctx.procs,
         true,
     );
     for (app_dir, ext_dir, locks) in [
         ("Cursor", ".cursor", &["cursor"][..]),
         ("Windsurf", ".windsurf", &["windsurf"][..]),
     ] {
-        clean_single_chromium_ide_store(ctx, app_dir, ext_dir, locks, &procs, false);
+        clean_single_chromium_ide_store(ctx, app_dir, ext_dir, locks, ctx.procs, false);
     }
     for ad in &ctx.policy.agent_adapters {
         if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
@@ -495,7 +493,7 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
             app_dir,
             ".antigravity",
             &["antigravity"],
-            &procs,
+            ctx.procs,
             false,
         );
         break;
@@ -842,20 +840,12 @@ fn clean_declarative_rules_for_id(
 }
 
 fn clean_a10_ipch(ctx: &mut CleanRunCtx<'_>) {
-    let env = build_host_path_env(ctx.policy);
-    let reg_rules = effective_registered_rules(ctx.policy);
-    let procs = snapshot_process_names();
-    let running_lower: HashSet<String> = procs
-        .iter()
-        .map(|p| p.name_lower.trim_end_matches(".exe").to_owned())
-        .collect();
-    let sys_drv = ctx.policy.resolved_system_drive();
     clean_declarative_rules_for_id(
         ctx,
-        &env,
-        &reg_rules,
-        &running_lower,
-        &sys_drv,
+        ctx.env,
+        ctx.reg_rules,
+        ctx.running_lower,
+        ctx.sys_drv,
         ctx.dry_run,
         "A10",
     );
@@ -1107,20 +1097,12 @@ fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
 }
 
 fn clean_b4_codex(ctx: &mut CleanRunCtx<'_>) {
-    let env = build_host_path_env(ctx.policy);
-    let reg_rules = effective_registered_rules(ctx.policy);
-    let procs = snapshot_process_names();
-    let running_lower: HashSet<String> = procs
-        .iter()
-        .map(|p| p.name_lower.trim_end_matches(".exe").to_owned())
-        .collect();
-    let sys_drv = ctx.policy.resolved_system_drive();
     clean_declarative_rules_for_id(
         ctx,
-        &env,
-        &reg_rules,
-        &running_lower,
-        &sys_drv,
+        ctx.env,
+        ctx.reg_rules,
+        ctx.running_lower,
+        ctx.sys_drv,
         ctx.dry_run,
         "B4",
     );
@@ -1240,6 +1222,8 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     let temp_dir = std::env::temp_dir();
 
+    let env = build_host_path_env(&policy);
+    let reg_rules = effective_registered_rules(&policy);
     let mut ctx = CleanRunCtx {
         policy: &policy,
         opts: &opts,
@@ -1250,6 +1234,11 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         localapp: &localapp,
         appdata: &appdata,
         temp_dir: &temp_dir,
+        env: &env,
+        reg_rules: &reg_rules,
+        procs: &procs,
+        running_lower: &running_lower,
+        sys_drv: &sys_drv,
         dev_drv_opt: dev_drv_opt.as_deref(),
         by_drive: BTreeMap::new(),
         by_cat: BTreeMap::new(),
@@ -1258,8 +1247,6 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         tot_mb: 0.0,
     };
 
-    let env = build_host_path_env(&policy);
-    let reg_rules = effective_registered_rules(&policy);
     for cat in &opts.categories {
         ctx.log_line(&format!("--- Category {cat} ---"));
         if let Some(spec) = CLEANUP_RULES.iter().find(|r| r.id == cat.as_str()) {

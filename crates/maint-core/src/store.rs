@@ -15,20 +15,84 @@ pub fn write_capped_lines(path: &Path, lines: &[String], max_rows: usize) -> Res
     } else {
         lines
     };
-    let body = if slice.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", slice.join("\n"))
-    };
+    let total_bytes: usize = slice.iter().map(|s| s.len() + 1).sum();
+    let mut body = String::with_capacity(total_bytes);
+    for l in slice {
+        body.push_str(l);
+        body.push('\n');
+    }
     write_atomic_utf8(path, &body)?;
     Ok(slice.len())
 }
 
-/// Thread/process-safe bounded JSONL rolling store for append-mostly records and snapshots.
+/// Read at most the last `limit` non-empty raw lines from a potentially large UTF-8 text file via reverse `memchr` chunks.
+#[must_use]
+pub fn read_tail_lines(path: &Path, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len == 0 {
+        return Vec::new();
+    }
+    const CHUNK_SZ: u64 = 16_384;
+    let mut target_start = 0u64;
+    if file_len > 65_536 {
+        let mut pos = file_len;
+        let mut seen_lf = 0usize;
+        let mut buf = [0u8; 16_384];
+        let mut skip_trailing_lf = true;
+        'scan: while pos > 0 {
+            let read_len = pos.min(CHUNK_SZ) as usize;
+            let chunk_start = pos - read_len as u64;
+            if f.seek(SeekFrom::Start(chunk_start)).is_err()
+                || f.read_exact(&mut buf[..read_len]).is_err()
+            {
+                break;
+            }
+            for idx in memchr::memchr_iter(b'\n', &buf[..read_len]).rev() {
+                if skip_trailing_lf && chunk_start + (idx as u64) + 1 == file_len {
+                    skip_trailing_lf = false;
+                    continue;
+                }
+                skip_trailing_lf = false;
+                seen_lf += 1;
+                if seen_lf >= limit {
+                    target_start = chunk_start + (idx as u64) + 1;
+                    break 'scan;
+                }
+            }
+            pos = chunk_start;
+        }
+    }
+    if f.seek(SeekFrom::Start(target_start)).is_err() {
+        return Vec::new();
+    }
+    let mut tail_raw = String::new();
+    if f.read_to_string(&mut tail_raw).is_err() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = crate::sync::strip_utf8_bom(&tail_raw)
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if lines.len() > limit {
+        lines = lines.split_off(lines.len() - limit);
+    }
+    lines
+}
+
+/// Thread/process-safe bounded JSONL rolling store supporting O(1) appends and high-watermark slack compaction.
 #[derive(Debug, Clone)]
 pub struct RollingStore<T> {
     path: PathBuf,
     max_rows: usize,
+    compaction_slack: usize,
     _marker: PhantomData<T>,
 }
 
@@ -42,8 +106,16 @@ where
         Self {
             path: path.into(),
             max_rows,
+            compaction_slack: 0,
             _marker: PhantomData,
         }
+    }
+
+    /// Enable high-watermark lazy compaction: allow O(1) appends up to `max_rows + slack` before trimming to `max_rows`.
+    #[must_use]
+    pub fn with_compaction_slack(mut self, slack: usize) -> Self {
+        self.compaction_slack = slack;
+        self
     }
 
     /// Backing JSONL file path.
@@ -156,18 +228,37 @@ where
         write_capped_lines(&self.path, &lines, self.max_rows)
     }
 
-    /// Append a single item using O(1) append when below `max_rows`, or atomic cap-trim rewrite when full.
+    /// Append a serializable item directly to the JSONL store without building an intermediate `serde_json::Value`.
+    pub fn append_serialized_capped<S: Serialize>(&self, item: &S) -> Result<usize> {
+        let line = serde_json::to_string(item)?;
+        self.append_raw_line_capped(&line)
+    }
+
+    /// Append a single item using O(1) append when below `max_rows + compaction_slack`, or single-slice atomic rewrite on watermark compaction.
     pub fn append_capped(&self, item: &T) -> Result<usize> {
+        let line = serde_json::to_string(item)?;
+        self.append_raw_line_capped(&line)
+    }
+
+    /// Append a pre-serialized JSON line using O(1) append below watermark or zero-copy `memchr` tail-slicing on compaction.
+    pub fn append_raw_line_capped(&self, line: &str) -> Result<usize> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let line = serde_json::to_string(item)?;
         if !self.path.is_file() {
-            write_atomic_utf8(&self.path, &format!("{line}\n"))?;
+            let mut single = String::with_capacity(line.len() + 1);
+            single.push_str(line);
+            single.push('\n');
+            write_atomic_utf8(&self.path, &single)?;
             return Ok(1);
         }
+        let append_cap = if self.max_rows == 0 {
+            0
+        } else {
+            self.max_rows.saturating_add(self.compaction_slack)
+        };
         if let Ok(mut f) = File::open(&self.path) {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             if len > 0 {
@@ -184,26 +275,98 @@ where
                         }
                         lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
                     }
-                    if lf_count > 0 && (self.max_rows == 0 || lf_count < self.max_rows) {
+                    if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
                         drop(f);
                         let mut af = OpenOptions::new()
                             .create(true)
                             .append(true)
                             .open(&self.path)?;
-                        af.write_all(format!("{line}\n").as_bytes())?;
+                        af.write_all(line.as_bytes())?;
+                        af.write_all(b"\n")?;
                         return Ok(lf_count + 1);
                     }
                 }
             }
         }
-        let raw_content = fs::read_to_string(&self.path).unwrap_or_default();
-        let mut raw_lines: Vec<String> = crate::sync::strip_utf8_bom(&raw_content)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        raw_lines.push(line);
-        write_capped_lines(&self.path, &raw_lines, self.max_rows)
+        // Single-allocation raw compaction using `memchr` reverse newline scan (no `Vec<String>` + `.join`).
+        let raw_bytes = fs::read(&self.path).unwrap_or_default();
+        let clean_bytes = raw_bytes
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(&raw_bytes);
+        let trimmed_bytes = if clean_bytes.ends_with(b"\n") {
+            &clean_bytes[..clean_bytes.len() - 1]
+        } else {
+            clean_bytes
+        };
+        let mut keep_start = 0usize;
+        let mut existing_rows = 0usize;
+        if !trimmed_bytes.is_empty() {
+            if self.max_rows <= 1 {
+                keep_start = trimmed_bytes.len();
+            } else {
+                let keep_prev = self.max_rows - 1;
+                let mut seen = 0usize;
+                for idx in memchr::memchr_iter(b'\n', trimmed_bytes).rev() {
+                    seen += 1;
+                    if seen == keep_prev {
+                        keep_start = idx + 1;
+                        break;
+                    }
+                }
+                existing_rows = seen.min(keep_prev) + usize::from(keep_start == 0);
+            }
+        }
+        let tail_slice = &trimmed_bytes[keep_start..];
+        let cap_bytes = tail_slice.len() + 2 + line.len();
+        let mut out = String::with_capacity(cap_bytes);
+        if !tail_slice.is_empty() {
+            out.push_str(&String::from_utf8_lossy(tail_slice));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+        write_atomic_utf8(&self.path, &out)?;
+        Ok(existing_rows.saturating_add(1).min(self.max_rows.max(1)))
+    }
+
+    /// Update the trailing entry in-place when `should_replace_last(&last)` is true, otherwise append via `append_raw_line_capped`.
+    pub fn append_or_replace_last_capped<F>(
+        &self,
+        item: &T,
+        should_replace_last: F,
+    ) -> Result<(usize, bool)>
+    where
+        F: FnOnce(&T) -> bool,
+    {
+        if self.path.is_file() {
+            let tail = self.read_tail(1);
+            if let Some(last) = tail.last() {
+                if should_replace_last(last) {
+                    let raw = fs::read(&self.path).unwrap_or_default();
+                    let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+                    let trimmed = clean.strip_suffix(b"\n").unwrap_or(clean);
+                    let prefix_end = memchr::memchr_iter(b'\n', trimmed)
+                        .next_back()
+                        .map_or(0, |idx| idx + 1);
+                    let line = serde_json::to_string(item)?;
+                    let prefix = String::from_utf8_lossy(&trimmed[..prefix_end]);
+                    let mut out = String::with_capacity(prefix.len() + line.len() + 2);
+                    out.push_str(&prefix);
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(&line);
+                    out.push('\n');
+                    let rows = memchr::memchr_iter(b'\n', out.as_bytes()).count();
+                    write_atomic_utf8(&self.path, &out)?;
+                    return Ok((rows, true));
+                }
+            }
+        }
+        let rows = self.append_capped(item)?;
+        Ok((rows, false))
     }
 
     /// Drop items older than `cutoff_utc` (returning count removed) and rewrite atomically if changed.

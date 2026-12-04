@@ -86,6 +86,9 @@ pub(super) fn scan_cargo_buckets_into(
         opts.ignore_hw_guard,
         watermark == "RED",
     );
+    let dev_low = policy
+        .resolved_dev_drive_prefix()
+        .map(|s| s.to_ascii_lowercase());
     let scanned_buckets: Vec<_> = crate::compute_guard::run_in_bounded_pool(
         hw.effective_threads,
         hw.background_io_priority,
@@ -110,7 +113,8 @@ pub(super) fn scan_cargo_buckets_into(
                         .strip_prefix(&cargo_build_root)
                         .map(|r| r.display().to_string())
                         .unwrap_or_else(|_| bkt.display().to_string());
-                    let matched = resolve_bucket_workspace_hint(&bkt, &live_projects);
+                    let matched =
+                        resolve_bucket_workspace_hint(&bkt, &live_projects, dev_low.as_deref());
                     let (age_days, _) = latest_write_age_days(&bkt, 2);
                     let is_orphan = matched.is_none() && age_days >= 3.0;
                     let inc_res = if !is_orphan {
@@ -394,7 +398,7 @@ mod tests {
                 member_subpaths: Vec::new(),
             },
         ];
-        let matched = resolve_bucket_workspace_hint(&bucket, &projs);
+        let matched = resolve_bucket_workspace_hint(&bucket, &projs, None);
         assert_eq!(
             matched.as_ref().map(|(n, _)| n.as_str()),
             Some("pc-maintenance-rs")
@@ -454,7 +458,7 @@ mod tests {
             deps.join("corrected_date_index.d"),
             r"R:/cargo-build/deps/corrected_date_index.d: crates\fg-algorithms\tests\unit.rs",
         );
-        let matched = resolve_bucket_workspace_hint(&bkt, &live);
+        let matched = resolve_bucket_workspace_hint(&bkt, &live, None);
         assert_eq!(
             matched.as_ref().map(|(n, _)| n.as_str()),
             Some("fractal-git")

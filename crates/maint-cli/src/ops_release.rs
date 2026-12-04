@@ -14,8 +14,8 @@ use maint_core::error::MaintError;
 use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
     classify_bump_from_commits_and_diff, compose_release_body, compute_next_version,
-    extract_unreleased_body, extract_version_section, find_repo_root_near,
-    parse_cargo_test_summary, read_workspace_version, sha256_hex_file, stamp_changelog_with_notes,
+    extract_unreleased_body, extract_version_section, parse_cargo_test_summary,
+    read_workspace_version, sha256_hex_file, stamp_changelog_with_notes,
     write_workspace_version_atomic, BumpClassificationReport, BumpIntent, CheckStatus,
     RecommendedBump, ReleaseBenchSummary, ReleaseDossier, SemVer3, VerificationGateEntry,
 };
@@ -291,25 +291,8 @@ fn resolve_target_release_dir(repo_root: &Path) -> anyhow::Result<PathBuf> {
     Ok(repo_root.join("target").join("release"))
 }
 
-fn resolve_release_repo_root() -> anyhow::Result<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(r) = find_repo_root_near(&cwd) {
-            return Ok(r);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(r) = find_repo_root_near(&exe) {
-            return Ok(r);
-        }
-    }
-    Err(MaintError::InvalidConfig(
-        "cannot locate pc-maintenance-rs workspace Cargo.toml root from cwd or binary".to_owned(),
-    )
-    .into())
-}
-
 pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
-    let repo_root = resolve_release_repo_root()?;
+    let repo_root = crate::ops_deploy::resolve_repo_root()?;
     let rp = maint_core::RepoPaths::new(&repo_root);
     let cargo_toml = rp.cargo_toml();
     let cargo_lock = rp.cargo_lock();

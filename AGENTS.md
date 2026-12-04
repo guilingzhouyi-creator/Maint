@@ -18,7 +18,7 @@ This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how 
 3. **Dual-IL Background Governance (`maintd-user.exe`, `maintd-sys.exe`)**:
    - `maintd-user.exe` (Medium IL): windowless guardian running fixed-anchor `RuntimeGovernor` (`EcoQoS` throttled) and session/boot-spike telemetry.
    - `maintd-sys.exe` (High IL, optional): manages normalized network port/proxy/DoH policies only when the user opts into a managed preset.
-4. **AI Session & Token Analytics (`context`, `distill`, `report`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex) and records usage metrics in `%LOCALAPPDATA%\PC-Maintenance\usage-ledger.sqlite`.
+4. **AI Session & Token Analytics (`context`, `distill`, `report`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex) and records usage metrics in `%LOCALAPPDATA%\PC-Maintenance\analytics\sessions\usage-ledger.sqlite`.
 5. **Machine-Agnostic Generalization**: Core defaults (`policy.json`) are **strictly neutral** (`network_profile.enabled = false`, empty host-specific paths). Host customizations belong in `<MAINT_HOME>\config\policy.local.json` and `ports.json`, discovered via `maint init --discover` with explicit **first-install network port disclosure**.
 
 ---
@@ -30,7 +30,7 @@ This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how 
 | `maint.exe` | Default (`sqlite-sessions` only) | User & agent CLI, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`, `tasks` | **Yes** (`<MAINT_HOME>\bin\maint.exe`) |
 | `maintd-user.exe` | Minimal (`default-features = false` on `maint-analytics`) | Windowless Medium-IL daemon + `--bg-exec` trampoline | **Yes** |
 | `maintd-sys.exe` | Minimal Win32/Core only | Windowless High-IL supervisor + `--bg-doh-nudge` | **Yes** |
-| `maint-dev.exe` | `--features dev-ops` | Developer tooling: `release`, `bench`, `changelog` | **No** (repo build only) |
+| `maint-dev.exe` | `--features dev-ops` | Developer tooling: `release`, `bench`, `changelog`, `git` | **No** (repo build only) |
 | Test builds | `--features "testing,dev-ops"` | Enables `self-test` & `pal::testing` mocks | **No** (`verify-prod` rejects debug/test routes) |
 
 - Never run `cargo build --workspace --release --bins` as one unified feature build for production releases — build `maint`, `maintd-user`, and `maintd-sys` per package so `maintd-user.exe` preserves feature isolation (`default-features = false` on `maint-analytics`).
@@ -42,8 +42,8 @@ This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how 
 ```text
 pc-maintenance-rs/
 ├── crates/
-│   ├── maint-core/       # OS-agnostic SSOT Policy/Overlays, ConfigSnapshotCache<T>, ObjectPool, PathPrefixTrie, ProbeIR, RollingStore, PAL
-│   ├── maint-win32/      # Native Win32/NT/MFT FRN/USN/PDH/COM/WMI/WOF/RestartManager/VHDX/NVML/SIMD UTF-16 wrappers
+│   ├── maint-core/       # OS-agnostic SSOT Policy/Overlays, ProbeIR, PrefixTrie, RollingStore, BoundedRing/TopK/LRU, Pools, PAL
+│   ├── maint-win32/      # Native Win32/NT/MFT FRN/USN/PDH/COM/WMI/WOF/RestartManager/VHDX/NVML/SIMD UTF-16 & shared daemon_rt
 │   ├── maint-analytics/  # Scoped Audit, 4-Zone AutoGC, Governor, blake3/ReFS Dedup, Sessions SQLite, Memcache SoA/OLS
 │   ├── maint-cli/        # maint.exe CLI, plan engine, MCP 2.0 server, deploy/verify-prod/uac-batch, plus maint-dev.exe
 │   ├── maintd-user/      # Windowless Medium-IL guardian daemon
@@ -51,7 +51,7 @@ pc-maintenance-rs/
 ├── benches/baseline.json # 32-metric 3-layer regression baseline (Binary / Micro / SandboxCLI / LiveHost)
 ├── docs/
 │   ├── agent-guide.{md,zh-CN.md}               # Agent operating playbook & repository semantics
-│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 31 chronicle & design trade-offs
+│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 32 chronicle & design trade-offs
 │   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, presets, overlays, ProbeIR & pools
 │   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL & SIMD deep dive
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs
@@ -77,7 +77,7 @@ pc-maintenance-rs/
    - Every code/doc change should pass:
      ```powershell
      cargo fmt --all -- --check
-     cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
-     cargo test --workspace --features "testing,dev-ops"
+     cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
+     cargo test --workspace --features "maint-core/testing,dev-ops"
      ```
    - Never relax `maxUs` / `maxMs` / `maxBytes` in `benches/baseline.json` to mask slowdowns, and keep docs compatible with `maint docs-verify` (UTF-8 without BOM, zero local file-scheme URIs, zero placeholder markers).

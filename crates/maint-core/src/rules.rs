@@ -368,6 +368,13 @@ impl<T: Copy> AcPatternMatcher<T> {
         Some(Self { ac, tags })
     }
 
+    /// Return `true` when any compiled pattern matches inside `haystack`.
+    #[inline]
+    #[must_use]
+    pub fn is_match(&self, haystack: &[u8]) -> bool {
+        self.ac.is_match(haystack)
+    }
+
     /// Fold all overlapping pattern tags matched in a single zero-allocation scan over `haystack`.
     #[inline]
     pub fn fold_overlapping<A>(

@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 `pc-maintenance-rs`（`v0.14.0+`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 `pc-maintenance-rs`（`v0.14.4+`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-03（`v0.14.0+`）
+> 最后验证：2026-12-04（`v0.14.4+`）
 
 ---
 
@@ -42,16 +42,17 @@
 | 能力域 | 核心命令与关键参数 | 职责说明 |
 | :--- | :--- | :--- |
 | **自发现与自省** | `init [--discover] [--force] [--network-mode ask\|managed\|skip\|preset] [--network-preset <NAME>]`、`capabilities`、`schema [cmd]` | 中立默认初始化、首次安装端口/网络栈公示、实时硬件/工具链/商店能力感知 |
-| **巡检与报告** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`、`report <memcache\|gc\|logs>`、`context` | 亚秒级窄域与区域化体检；高权限 `Full` 覆盖 `A16`/`A17` DriverStore 与 MSI 审计 |
+| **巡检与报告** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`、`report <memcache\|gc\|logs>`、`context` | 亚秒级窄域与区域化体检；高权限 `Full` 覆盖 `A16`/`A17`；`defenderExclusionPathsCount` 遵循 `Option<usize>` 可空约定 |
 | **计划与隔离回滚** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`、`apply --plan <FILE> [--approve]`、`rollback --plan <FILE>` | 30 分钟 TTL SHA-256 指纹可逆隔离（`<out_dir>\quarantine\<planId>\rollback.json`） |
-| **清理、压缩与去重** | `clean`、`autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理、WOF 香农熵压缩、单遍 MFT FRN / work-stealing 去重与运行时调速 |
+| **清理、压缩与去重** | `clean`、`autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理、WOF 香农熵压缩、无点号 Dev Drive 与 `TOOLCHAIN_CACHE_ENV_KEYS` 保护、单遍 MFT FRN 去重与调速 |
 | **可扩展性与守护** | `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`、`daemon <status\|reload>`、`tasks <status\|install\|uninstall>` | 无需重编译动态注册 Zone/规则至 `policy.local.json`、配置热更新、无窗口计划任务托管 |
 | **网络、运维与 MCP** | `net-verify`、`docs-verify`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 可选网络/DoH 守卫、白名单提权批处理、现网原子部署台账、同步 stdio MCP 2.0 |
 
 ### 开发与发版域 CLI（`maint-dev.exe`，需 `--features dev-ops`）
 - `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
-- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]`（默认保守递进 **`PATCH`** `0.x.Y -> 0.x.Y+1`；基于 Diff 文件集输出 `bumpClassification` 区分 `small` / `medium` / `large` 改动层级）
+- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--reuse-prebuilt-bins] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]`（默认保守递进 **`PATCH`** `0.x.Y -> 0.x.Y+1`；基于 Diff 文件集输出 `bumpClassification` 区分 `small` / `medium` / `large` 改动层级）
 - `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`
+- `git <install-hooks \| preflight [--full] \| push [--tag vX.Y.Z] [--approve] \| status \| sync-labels \| triage>`（校验 Annotated Tag 与 `Cargo.toml` 版本一致性并确保 Webhook 安全的单标签推送）
 
 ### 保守 SemVer 大小改分级判定矩阵（`release` 与 `changelog preview`）
 
@@ -95,11 +96,11 @@
 
 | 域分类 | 规则编号与默认行动层级 |
 | :--- | :--- |
-| **磁盘与存储（`3`）** | `CON-DISK-01` (`T2`)、`CON-DISK-02` (`T2_USER_APPROVAL_GATED`)、`CON-DISK-03` (`T3_ELEVATED_BATCH`) |
+| **磁盘与存储（`3`）** | `CON-DISK-01` (`T2_USER_APPROVAL_GATED`)、`CON-DISK-02` (`T2_USER_APPROVAL_GATED`)、`CON-DISK-03` (`T3_ELEVATED_BATCH`) |
 | **计算与显卡（`2`）** | `CON-CPU-01` (`T0_READONLY`)、`CON-GPU-01` (`T0_READONLY`) |
 | **内存与内核池（`4`）** | `CON-MEM-01` (`T3_ELEVATED_BATCH`)、`CON-MEM-02` (`T1_USER_AUTO_SAFE`)、`CON-MEM-03` (`T0_READONLY`)、`CON-MEM-04` (`T1_USER_AUTO_SAFE`) |
 | **网络与端口（`4`，中立态跳过）** | `CON-PORT-01` (`T0_READONLY`)、`CON-PORT-02` (`T3_ELEVATED_BATCH`)、`CON-PORT-03` (`T3_ELEVATED_BATCH`)、`CON-PORT-04` (`T3_ELEVATED_BATCH`) |
 | **安全与提权卫生（`2`）** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`)、`CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
-| **日志、助手、推理、WSL 与上下文（`7`）** | `CON-LOG-01` (`T1`)、`CON-AGENT-01` (`T1`)、`CON-AGENT-02` (`T0`)、`CON-INF-01` (`T1`)、`CON-WSL-01` (`T1`)、`CON-CTX-01` (`T0`)、`CON-CTX-02` (`T0`) |
+| **日志、助手、推理、WSL 与上下文（`7`）** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-02` (`T0_READONLY`)、`CON-INF-01` (`T1_USER_AUTO_SAFE`)、`CON-WSL-01` (`T1_USER_AUTO_SAFE`)、`CON-CTX-01` (`T0_READONLY`)、`CON-CTX-02` (`T0_READONLY`) |
 
-- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`history-metrics.jsonl`、`runtime-trend.jsonl`、`boot-snapshots.jsonl`、`gc-ledger.jsonl`、`deploy-audit.jsonl`）、`state/scan-zones-cache.json`、`state/daemon-{sys,user}-state.json`、`quarantine/<planId>/rollback.json` 以及 `usage-ledger.sqlite`（WAL 模式，空闲页率 `>= 20%` 自动无锁整理）。
+- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`）、`state\scan-zones-cache.json`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json` 以及 `analytics\sessions\usage-ledger.sqlite`（WAL 模式，空闲页率 `>= 20%` 自动无锁整理）；部署审计日志记录于 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。

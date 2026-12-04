@@ -20,9 +20,19 @@ pub fn classify_process_family_with<'a>(
     custom: &'a BTreeMap<String, String>,
 ) -> &'a str {
     let base = raw_name.strip_suffix(".exe").unwrap_or(raw_name);
+    let mut stack_buf = [0u8; 64];
+    let mut heap_low: Option<String> = None;
+    let low_str: &str = if base.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf.iter_mut().zip(base.as_bytes().iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_buf[..base.len()]).unwrap_or("")
+    } else {
+        heap_low.insert(base.to_ascii_lowercase()).as_str()
+    };
+
     if !custom.is_empty() {
-        let low = base.to_ascii_lowercase();
-        if let Some(mapped) = custom.get(&low).or_else(|| custom.get(raw_name)) {
+        if let Some(mapped) = custom.get(low_str).or_else(|| custom.get(raw_name)) {
             if !mapped.trim().is_empty() {
                 return mapped.trim();
             }
@@ -33,7 +43,7 @@ pub fn classify_process_family_with<'a>(
             return mapped.trim();
         }
     }
-    match base.to_ascii_lowercase().as_str() {
+    match low_str {
         "code" => "Code",
         "cursor" => "Cursor",
         "windsurf" => "Windsurf",
@@ -58,7 +68,11 @@ pub fn classify_process_family(raw_name: &str) -> &str {
 /// Shared guard recognizing live Rust-analyzer `proc-macro-srv*` temporary folders.
 #[must_use]
 pub fn is_proc_macro_temp_dir(name: &str, is_dir: bool) -> bool {
-    is_dir && name.to_ascii_lowercase().starts_with("proc-macro-srv")
+    is_dir
+        && name
+            .as_bytes()
+            .get(..14)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"proc-macro-srv"))
 }
 
 /// Shared live compiler detection (`cargo` / `rustc`).

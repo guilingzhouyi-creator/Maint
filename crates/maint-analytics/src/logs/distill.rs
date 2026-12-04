@@ -312,17 +312,16 @@ pub fn invoke_maint_log_distill(
             }
             sb.push_str("```\n");
 
-            let mut corr_spikes: Vec<&SpikeRow> = spike_rows
-                .iter()
-                .filter(|sp| {
+            let corr_spikes: Vec<&SpikeRow> = maint_core::select_top_k_unstable_by(
+                spike_rows.iter().filter(|sp| {
                     sorted_sigs.iter().any(|sg| {
                         (sp.utc - sg.last_utc).num_minutes().abs() <= 15
                             || (sp.utc - sg.first_utc).num_minutes().abs() <= 15
                     })
-                })
-                .collect();
-            corr_spikes.sort_by_key(|a| std::cmp::Reverse(a.utc));
-            corr_spikes.truncate(5);
+                }),
+                5,
+                |a, b| b.utc.cmp(&a.utc),
+            );
             if !corr_spikes.is_empty() {
                 sb.push_str("\n## 关联硬件突刺现场 (±15 分钟)\n```text\n");
                 for cs in corr_spikes {

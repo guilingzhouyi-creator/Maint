@@ -2,7 +2,7 @@
 
 [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与协议契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-03（`v0.14.0+`）
+> 最后验证：2026-12-04（`v0.14.4+`）
 
 `pc-maintenance-rs` 建立了一套覆盖微内核热路径、发布体积与真实命令行场景的三层基准验证体系。全部基准指令均已收敛于开发域工具 **`maint-dev.exe`**（`--features dev-ops`），用于检验剥离态生产二进制 `maint.exe`（`--exe-path .\target\release\maint.exe`）。
 
@@ -24,13 +24,13 @@
 
 ---
 
-## 2. `v0.13.0+` 最新基线总览（`benches/baseline.json`）
+## 2. `v0.14.4` 基线总览（`benches/baseline.json`）
 
-以下为完成 Stage 27 与 Quick / LiveHost 并发热点改造后的 5 轮稳态实测中位数（`failCount=0`、`warnCount=0`）：
+以下为静默环境下 `5` 轮采样确认、零失败零警告的当前基线中位数记录：
 
 - **生产剥离产物体积**：`maint.exe` = `8,788,480 B`（上限 `11 MB`）、`maintd-sys.exe` = `2,343,424 B`（上限 `4 MB`）、`maintd-user.exe` = `3,865,600 B`（上限 `9 MB`）。
-- **核心 Layer 1 微基准**：`query_power_and_idle_status` = `1.00 us`、`scan_zone_select_interleaved` = `1.69 us`、`redact_text_mixed_4_lines` = `5.04 us`、`query_os_memory_quick` = `36.99 us`、`snapshot_processes_nt` = `4.73–5.62 ms`、`memcache_3072_report_build` = `9.46–9.81 ms`。
-- **核心 CLI 与 LiveHost SLA**：`cli_help` = `37.85 ms`、`mcp_serve_init_list` = `40.04 ms`、`sandbox_audit_quick` = `1,101.85 ms`（`<= 2500 ms`）、`live_audit_security` = `571.55 ms`（`<= 1200 ms`）、`live_governor_dry` = `915.29 ms`（`<= 2600 ms`）、`live_audit_quick_interleaved` = `1,270.32 ms`（`<= 2500 ms`）。
+- **核心 Layer 1 微基准**：`query_power_and_idle_status` = `1.00 us`、`scan_zone_select_interleaved` = `1.69 us`、`redact_text_mixed_4_lines` = `5.04 us`、`query_os_memory_quick` = `36.99 us`、`snapshot_processes_nt` = `5.62 ms`、`memcache_3072_report_build` = `9.81 ms`、`usage_ledger_query_analytics_1k` = `1,613.50 us`。
+- **核心 CLI 与 LiveHost SLA**：`cli_help` = `37.85 ms`、`mcp_serve_init_list` = `40.04 ms`、`sandbox_plan_clean` = `858.53 ms`（`<= 2000 ms`）、`sandbox_audit_quick` = `1,101.85 ms`（`<= 2500 ms`）、`live_audit_security` = `571.55 ms`（`<= 1200 ms`）、`live_governor_dry` = `915.29 ms`（`<= 2600 ms`）、`live_audit_quick_interleaved` = `1,270.32 ms`（`<= 2500 ms`）。
 
 ---
 
@@ -41,9 +41,10 @@
 cargo bench --workspace
 cargo bench --workspace -- --json
 
-# 2. 隔离构建剥离生产二进制与开发端 maint-dev
-cargo build --workspace --release --bins --locked
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+# 2. 按包隔离构建剥离生产二进制与开发端 maint-dev（防止特性图合并污染 maintd-user）
+cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
 # 3. CI/无守护环境通用的沙箱门禁
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe

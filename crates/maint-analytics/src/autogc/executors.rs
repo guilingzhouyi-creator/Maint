@@ -1,6 +1,6 @@
 use super::runner::{AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts};
 use super::scanners::append_gc_log;
-use crate::gc::{gc_category_from_title, gc_drive_key, GcLedgerItem};
+use crate::gc::{gc_drive_key, GcLedgerItem};
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Duration, Utc};
@@ -43,9 +43,10 @@ pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec
 pub(super) struct LzxPolicyMatcher<'a> {
     policy: &'a Policy,
     home_low: String,
-    proxy_setup_low: Option<String>,
-    extra_blocked_low: Vec<String>,
-    blocked_prefixes_low: Vec<String>,
+    blocked_sub_ac: Option<maint_core::AcPatternMatcher<()>>,
+    agent_sub_ac: Option<maint_core::AcPatternMatcher<()>>,
+    blocked_trie: maint_core::PathPrefixTrie,
+    adapter_trie: maint_core::PathPrefixTrie,
     adapter_paths: Vec<(String, String)>,
 }
 
@@ -117,28 +118,61 @@ impl<'a> LzxPolicyMatcher<'a> {
         nuget_packages: Option<&Path>,
     ) -> Self {
         let home_low = maint_core::config::normalize_win_path(home).to_ascii_lowercase();
-        let proxy_setup_low = if policy.network_profile.enabled {
-            let s = maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir())
-                .to_ascii_lowercase();
-            (!s.is_empty()).then_some(s)
-        } else {
-            None
-        };
-        let extra_blocked_low = policy
-            .autogc
-            .lzx_blocked_substrings_extra
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let blocked_prefixes_low = collect_blocked_toolchain_prefixes_with_env(
+        let mut blocked_prefixes_raw = collect_blocked_toolchain_prefixes_with_env(
             dev_root,
             home,
             cargo_home,
             rustup_home,
             nuget_packages,
         );
+        if policy.network_profile.enabled {
+            let ps = maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir());
+            if !ps.is_empty() {
+                blocked_prefixes_raw.push(ps);
+            }
+        }
+        let blocked_trie = maint_core::PathPrefixTrie::compile(&blocked_prefixes_raw);
+
+        const BLOCKED_SYS: [&str; 10] = [
+            r":\windows\",
+            r":\programdata\package cache",
+            r":\program files",
+            r"\appdata\local\packages\",
+            r"\node_modules\",
+            r"\.git\",
+            r"\.cargo\bin\",
+            r"\cargo\bin\",
+            r"\.rustup\toolchains\",
+            r"\rustup\toolchains\",
+        ];
+        let blocked_sub_ac = maint_core::AcPatternMatcher::build_ascii_ci(
+            BLOCKED_SYS
+                .iter()
+                .copied()
+                .chain(
+                    policy
+                        .autogc
+                        .lzx_blocked_substrings_extra
+                        .iter()
+                        .map(|s| s.trim()),
+                )
+                .filter(|s| !s.is_empty())
+                .map(|s| (s, ())),
+        );
+        let agent_sub_ac = maint_core::AcPatternMatcher::build_ascii_ci(
+            [
+                r"\.gemini\",
+                r"\.codex\",
+                r"\.claude\",
+                r"\.cursor\",
+                r"\.windsurf\",
+            ]
+            .into_iter()
+            .map(|s| (s, ())),
+        );
+
         let mut adapter_paths = Vec::new();
+        let mut adapter_raw_paths = Vec::new();
         for ad in &policy.agent_adapters {
             if !ad.enabled {
                 continue;
@@ -147,16 +181,20 @@ impl<'a> LzxPolicyMatcher<'a> {
                 let resolved = maint_core::expand_home_and_env(sp_raw, home);
                 let sp = maint_core::config::normalize_win_path(&resolved).to_ascii_lowercase();
                 if !sp.is_empty() {
+                    adapter_raw_paths.push(sp.clone());
                     adapter_paths.push((sp, ad.id.clone()));
                 }
             }
         }
+        let adapter_trie = maint_core::PathPrefixTrie::compile(&adapter_raw_paths);
+
         Self {
             policy,
             home_low,
-            proxy_setup_low,
-            extra_blocked_low,
-            blocked_prefixes_low,
+            blocked_sub_ac,
+            agent_sub_ac,
+            blocked_trie,
+            adapter_trie,
             adapter_paths,
         }
     }
@@ -173,34 +211,16 @@ impl<'a> LzxPolicyMatcher<'a> {
         if norm.is_empty() {
             return true;
         }
-        const BLOCKED_SYS: [&str; 10] = [
-            r":\windows\",
-            r":\programdata\package cache",
-            r":\program files",
-            r"\appdata\local\packages\",
-            r"\node_modules\",
-            r"\.git\",
-            r"\.cargo\bin\",
-            r"\cargo\bin\",
-            r"\.rustup\toolchains\",
-            r"\rustup\toolchains\",
-        ];
-        if BLOCKED_SYS.iter().any(|b| norm.contains(b)) {
-            return true;
-        }
         if self
-            .blocked_prefixes_low
-            .iter()
-            .any(|pfx| Self::matches_dir_prefix(&norm, pfx))
+            .blocked_sub_ac
+            .as_ref()
+            .is_some_and(|ac| ac.is_match(norm.as_bytes()))
         {
             return true;
         }
-        if let Some(ref ps) = self.proxy_setup_low {
-            if Self::matches_dir_prefix(&norm, ps) {
-                return true;
-            }
-        }
-        if self.extra_blocked_low.iter().any(|s| norm.contains(s)) {
+        if self.blocked_trie.non_empty_prefix_count() > 0
+            && self.blocked_trie.contains_or_is_descendant(path)
+        {
             return true;
         }
         if path.extension().and_then(|s| s.to_str()).is_some_and(|e| {
@@ -210,20 +230,13 @@ impl<'a> LzxPolicyMatcher<'a> {
         }) {
             return true;
         }
-        let in_adapter_store = self
-            .adapter_paths
-            .iter()
-            .any(|(sp, _)| Self::matches_dir_prefix(&norm, sp));
+        let in_adapter_store = self.adapter_trie.non_empty_prefix_count() > 0
+            && self.adapter_trie.contains_or_is_descendant(path);
         let in_agent_session_store = in_adapter_store
-            || [
-                r"\.gemini\",
-                r"\.codex\",
-                r"\.claude\",
-                r"\.cursor\",
-                r"\.windsurf\",
-            ]
-            .iter()
-            .any(|seg| norm.contains(seg));
+            || self
+                .agent_sub_ac
+                .as_ref()
+                .is_some_and(|ac| ac.is_match(norm.as_bytes()));
         if in_agent_session_store {
             return !self.home_low.is_empty()
                 && !norm.starts_with(&self.home_low)
@@ -632,7 +645,11 @@ pub(super) fn execute_candidates_and_lzx(
         );
         if recl_mb > 0.0 {
             let drv = gc_drive_key(&cand.path, "");
-            let cn = gc_category_from_title(&cand.title, &cand.category);
+            let cn = if cand.category.trim().is_empty() {
+                cand.id.clone()
+            } else {
+                cand.category.clone()
+            };
             total_reclaimed_mb += recl_mb;
             *by_drive.entry(drv.clone()).or_insert(0.0) += recl_mb;
             *by_cat.entry(cn.clone()).or_insert(0.0) += recl_mb;
@@ -718,8 +735,9 @@ pub(super) fn execute_candidates_and_lzx(
                         ),
                     );
                     if saved_mb > 0.0 {
+                        let sys_drv = policy.resolved_system_drive();
                         let drv =
-                            gc_drive_key(paths.first().map(String::as_str).unwrap_or(""), "C");
+                            gc_drive_key(paths.first().map(String::as_str).unwrap_or(""), &sys_drv);
                         total_reclaimed_mb += saved_mb;
                         *by_drive.entry(drv.clone()).or_insert(0.0) += saved_mb;
                         *by_cat.entry("AgentNtfsCompact".to_owned()).or_insert(0.0) += saved_mb;

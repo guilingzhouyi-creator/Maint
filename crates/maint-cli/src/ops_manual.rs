@@ -1,6 +1,6 @@
 use crate::uac_worker::{launch_uac_batch, SyncPair, UacPlan};
 use chrono::Local;
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::expand_env_vars;
 use maint_core::error::MaintError;
 use maint_core::logging::new_op_id;
 use maint_core::manual::{
@@ -91,7 +91,9 @@ pub(crate) fn run_manual_log(
     note: &str,
     approve: bool,
 ) -> anyhow::Result<Value> {
-    let pol = Policy::load_from_main_dir(main_dir)?;
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
     let man_path = PathBuf::from(expand_env_vars(&pol.manual_path));
     let raw = fs::read(&man_path)?;
     let (doc, _) = validate_utf8_no_bom_nl(&raw)?;
@@ -135,7 +137,9 @@ pub(crate) fn run_manual_snapshot(
     out_dir: &Path,
     approve: bool,
 ) -> anyhow::Result<Value> {
-    let pol = Policy::load_from_main_dir(main_dir)?;
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
     let man_path = PathBuf::from(expand_env_vars(&pol.manual_path));
     let raw = fs::read(&man_path)?;
     let (doc, _) = validate_utf8_no_bom_nl(&raw)?;
@@ -197,7 +201,9 @@ pub(crate) fn run_manual_archive(
     keep_latest: usize,
     approve: bool,
 ) -> anyhow::Result<Value> {
-    let pol = Policy::load_from_main_dir(main_dir)?;
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)?
+        .policy;
     let man_path = PathBuf::from(expand_env_vars(&pol.manual_path));
     let arch_path = PathBuf::from(expand_env_vars(&pol.archive_path));
     let man_raw = fs::read(&man_path)?;

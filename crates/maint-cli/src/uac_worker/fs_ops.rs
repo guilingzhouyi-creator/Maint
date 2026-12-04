@@ -199,12 +199,6 @@ pub(super) fn sync_file_pair_with_purgatory(
     Ok(())
 }
 
-/// Backward-compatible atomic swap helper without external purgatory directory.
-#[allow(dead_code)]
-pub(super) fn sync_file_pair(src: &Path, dst: &Path) -> Result<()> {
-    sync_file_pair_with_purgatory(src, dst, None)
-}
-
 fn autogc_lock_is_alive(out_dir: &Path) -> bool {
     let p = out_dir.join(maint_core::config::catalog::REL_AUTOGC_ACTIVE_LOCK);
     if !p.is_file() {

@@ -43,7 +43,7 @@
 
 ---
 
-## 核心工程能力（`v0.14.0` / Stage 31）
+## 核心工程能力（`v0.14.4+` / Stages 27–32）
 
 - **双完整性级别（Dual-IL）守护分权**：
   - `maintd-user.exe`（Medium IL 普通用户态）：`windows` 子系统无窗口托管，双速自适应退避（活跃 `3s` / 闲置 `9s`）守护加固定时间锚点 `RuntimeGovernor`（开机窗口 `60s–180s`、高压 `120s`、常态 `300s`、电池/全屏闲置 `600s`），完整捕捉 `0..15m` 开机峰值包络、`WM_QUERYENDSESSION`/`PBT_APMSUSPEND` 关机与休眠状态落盘，以及 `ProcessEcoQosGuard` 低功耗节流。
@@ -58,9 +58,9 @@
   - 只读 `DriverStore` 冗余驱动包与 `msi.dll` 孤立安装包审计（`A16`/`A17`），配合严格白名单校验与可回滚 `quarantine_orphan_msi` 隔离机制。
   - 三阶段 `maint dedup`（精确体积 -> 首尾 4 KiB -> 全量 `blake3|sha256`）支持 ReFS 块级零拷贝去重（`FSCTL_DUPLICATE_EXTENTS_TO_FILE`）。
 - **机械亲和热路径（Mechanical Sympathy）**：
-  - 256-bit 运行时分发 `AVX2`/`SSE2` + 64-bit SWAR UTF-16 原语（零堆栈折算 `utf16_ascii_lower_to_stack`）、`Aho-Corasick` USN 脏区位掩码、`memchr::memmem` 行预过滤、零系统调用 `KUSER_SHARED_DATA` 时钟、`NtQuerySystemInformation(80)` Standby `0..=7` 分级遥测、全链路 `ProcessTableSoA` 与防热/省电/全屏避让器 `ComputeGuard`。
+  - 256-bit 运行时分发 `AVX2`/`SSE2` + 64-bit SWAR UTF-16 原语（栈快速路径 `with_wide_nul` + `utf16_ascii_lower_to_stack`）、`Aho-Corasick` USN 与 LZX 路径匹配（`AcPatternMatcher` + `PathPrefixTrie`）、`memchr` 预过滤与 `RollingStore<T>` 高水位惰性压缩、零系统调用 `KUSER_SHARED_DATA` 时钟、`NtQuerySystemInformation(80)` Standby `0..=7` 遥测、全链路 `ProcessTableSoA`、`BoundedRing<T, N>` / `BoundedTopK<T>` / `BoundedLruCache<K, V>` / `RunningStats`、热路径强类型 `#[derive(Serialize)]` 序列化与 `ComputeGuard`。
 - **Agent 原生接口与冷启动 MCP 2.0**：
-  - 确定性退出码（`0`/`1`/`10`/`20`/`30`）、统一 `MaintErrorEnvelope`、自省指令（`capabilities` / `schema`）、30 分钟 TTL + SHA-256 指纹可逆 `plan -> apply --approve -> rollback` 隔离箱、支持 `Core | Standard | Full` 动态档案的冷启动 stdio `maint mcp-serve`，以及多助手会话蒸馏 + `usage-ledger.sqlite`（自动 `VACUUM` 维护）。
+  - 确定性退出码（`0`/`1`/`10`/`20`/`30`）、统一 `MaintErrorEnvelope`、自省指令（`capabilities` / `schema`）、30 分钟 TTL + SHA-256 指纹可逆 `plan -> apply --approve -> rollback` 隔离箱、支持 `Core | Standard | Full` Schema 缓存的冷启动 stdio `maint mcp-serve`，以及多助手会话蒸馏 + `analytics\sessions\usage-ledger.sqlite`（自动 `VACUUM` 维护）。
 
 ---
 
@@ -69,7 +69,7 @@
 ```mermaid
 flowchart LR
     Agent["人工 / Coding Agent / IDE"] -->|"JSON / JSONL / 语义退出码 / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
-    Dev["维护者 / CI 流水线"] -->|"release / bench / changelog (dev-ops)"| DevCLI["maint-dev.exe"]
+    Dev["维护者 / CI 流水线"] -->|"release / bench / changelog / git (dev-ops)"| DevCLI["maint-dev.exe"]
     subgraph Kernel["纯 Rust 核心工作区"]
         CLI --> Analytics["maint-analytics<br/>窄域审计 / Zone AutoGC / Governor / 去重 / SQLite"]
         DevCLI --> CLI
@@ -99,35 +99,35 @@ flowchart LR
 
 ---
 
-## 实测性能与三层回归门禁（`v0.13.0` + LiveHost 实测）
+## 实测性能与三层回归门禁（`benches/baseline.json`）
 
-以下为 Windows 11 x64（`stable-x86_64-pc-windows-gnu`、`LTO=fat`、`opt-level="s"` 与核心热路径 `opt-level=3` 混合编译、零调试头 PE32+）下通过 `maint-dev.exe bench --include-live-host-readonly --iterations 5` 对照 [`benches/baseline.json`](benches/baseline.json) 实测记录的数据：
+以下为 Windows 11 x64（`stable-x86_64-pc-windows-gnu`、`LTO=fat`、`opt-level="s"` 与核心热路径 `opt-level=3` 混合编译、零调试头 PE32+）下通过 `maint-dev.exe bench --include-live-host-readonly --iterations 5` 对照 [`benches/baseline.json`](benches/baseline.json) 记录的回归基线中位数：
 
 ### 二进制体积与 Layer 1 微基准
 
-| 制品 / 基准指标 | `v0.13.0` 优化后实测 | 硬性 SLA 上限 | 保护路径说明 |
+| 制品 / 基准指标 | 基线记录值（`benches/baseline.json`） | 硬性 SLA 上限 | 保护路径说明 |
 | :--- | ---: | ---: | :--- |
-| `maint.exe`（剥离生产态，不含 `dev-ops`） | **8.79 MiB (`9,212,928 B`)** | 11,000,000 B | 生产 CLI + 分析引擎 + stdio MCP |
-| `maintd-user.exe`（无窗口 Medium IL） | **3.79 MiB (`3,969,024 B`)** | 9,000,000 B | 特性隔离减重后保持 SoA 低开销运行 |
-| `maintd-sys.exe`（无窗口 High IL） | **2.30 MiB (`2,416,640 B`)** | 4,000,000 B | 网络端口/DoH 守卫进程 |
-| `query_power_and_idle_status` | **3.04 us**（`kuser` 直读 `~0 ns`） | 250 us | 电源/空闲/全屏状态与 `KUSER_SHARED_DATA` 时钟 |
-| `scan_zone_select_interleaved` | **1.73 us**（`ac_dirty_100` `7.13 us`） | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 脏区掩码 |
-| `simd_utf16_stack_lower_1k` | **2.80 us** | — | 零堆分配 64-bit SWAR UTF-16 大小写折算（`357k ops/s`） |
-| `query_os_memory_quick` | **27.54 us**（`mem_lists` `122.90 us`） | 500 us | 系统句柄、提交峰值、缓存与 Standby `0..=7` 列表 |
-| `snapshot_processes_soa` | **6.08 ms**（`nt` `6.75 ms`） | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA` |
-| `memcache_3072_report_build` | **6.39 ms**（`dedup_blake3` `4.50 ms`） | 90 ms | `memchr` 预过滤 SoA OLS 与三级 `blake3` 边缘去重 |
+| `maint.exe`（剥离生产态，不含 `dev-ops`） | **8.38 MiB (`8,788,480 B`)** | 11,000,000 B | 生产 CLI + 分析引擎 + stdio MCP |
+| `maintd-user.exe`（无窗口 Medium IL） | **3.69 MiB (`3,865,600 B`)** | 9,000,000 B | 特性隔离减重 + `RuntimeGovernor` |
+| `maintd-sys.exe`（无窗口 High IL） | **2.23 MiB (`2,343,424 B`)** | 4,000,000 B | 网络端口/DoH 守卫进程 |
+| `query_power_and_idle_status` | **1.00 us** | 250 us | 电源/空闲/全屏状态与 `KUSER_SHARED_DATA` 时钟 |
+| `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 脏区掩码 |
+| `query_os_memory_quick` | **36.99 us** | 500 us | 系统句柄、提交峰值与系统缓存 |
+| `snapshot_processes_nt` | **5.62 ms** | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA` |
+| `memcache_3072_report_build` | **9.81 ms** | 90 ms | `memchr` 预过滤 SoA OLS + `RunningStats` |
+| `usage_ledger_query_analytics_1k` | **1.61 ms (`1,613.5 us`)** | 15 ms | WAL SQLite 索引多窗口分析查询 |
 
 ### Layer 2 & 3 — CLI 冷启动、窄域巡检与常驻负载延迟
 
-| 命令场景 | 实测 p50 耗时 | 硬性 SLA 上限 | 说明 |
+| 命令场景 | 基线中位数 (`p50`) | 硬性 SLA 上限 | 说明 |
 | :--- | ---: | ---: | :--- |
 | `maint.exe --help` / `schema audit` / `mcp-serve` | **37.85 / 37.01 / 40.04 ms** | 200 / 200 / 300 ms | 同步冷启动 CLI 与 JSON-RPC 2.0 握手 |
-| `maint.exe audit --scope Context --no-wsl` | **72.77 ms** (`42–73 ms`) | 700 ms | AI 上下文与 MCP 膨胀窄域审计 |
+| `maint.exe audit --scope Context --no-wsl` | **72.77 ms** | 700 ms | AI 上下文与 MCP 膨胀窄域审计 |
 | `maint.exe audit --scope Network --no-wsl` | **216.02 ms** | 600 ms | 端口暴露面、WinNAT 与 DoH 健康检查 |
-| `maint.exe audit --scope Security --no-wsl` | **571.55 ms** | 1,200 ms | 并发 Defender WMI / COM 计划任务 / `%TEMP%` 零 `stat` 安全审计 |
-| `maint.exe governor --once --dry-run` | **915.29 ms** (`832–915 ms`) | 2,600 ms | 并发重叠进 500 ms PDH 采样窗口与轻量临时目录清理 |
-| `maint.exe plan --target clean`（沙箱） | **479.91 ms**（较 `858.53 ms` 提速 **-44.1%**） | 2,000 ms | `NtQueryDirectoryFileEx` 遍历 + SSOT 清理规则集 |
-| `maint.exe audit --scope Quick --no-wsl`（沙箱） | **1,536.23 ms** | 2,500 ms | Standby `0..=7`、全量 `ProcessTableSoA` 与 Zone 遥测 |
+| `maint.exe audit --scope Security --no-wsl` | **571.55 ms** | 1,200 ms | 并发 Defender WMI / COM 计划任务 / `%TEMP%` 安全审计 |
+| `maint.exe governor --once --dry-run` | **915.29 ms** | 2,600 ms | 并发重叠进 500 ms PDH 采样窗口与轻量临时目录清理 |
+| `maint.exe plan --target clean`（沙箱） | **858.53 ms** | 2,000 ms | `NtQueryDirectoryFileEx` 遍历 + SSOT 清理规则集 |
+| `maint.exe audit --scope Quick --no-wsl`（沙箱） | **1,101.85 ms**（真机：`1,270.32 ms`） | 2,500 ms | Standby `0..=7`、全量 `ProcessTableSoA` 与 Zone 遥测 |
 
 > 完整 32 项基准矩阵与抗抖动说明请参阅 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
 
@@ -140,10 +140,10 @@ flowchart LR
 ```powershell
 # 代码格式与 Clippy 零 Panic 门禁（覆盖测试与 dev-ops 特性）
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
+cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
 
 # 全量单元测试与隔离集成测试
-cargo test --workspace --features "testing,dev-ops"
+cargo test --workspace --features "maint-core/testing,dev-ops"
 
 # 按包分别编译剥离生产产物与开发端 maint-dev（防止特性合并污染 maintd-user 体积）
 cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
@@ -195,14 +195,14 @@ gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/M
 
 | 路径 | 职责说明 |
 | :--- | :--- |
-| `crates/maint-core` | OS 无关 SSOT 配置层、`ConfigSnapshotCache<T>`、对象池、`PathPrefixTrie`、`ProbeIR`、`RollingStore<T>`、`pal::testing` |
-| `crates/maint-win32` | 原生 Win32/NT/MFT/USN/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH 实现 |
+| `crates/maint-core` | OS 无关 SSOT 配置层、`ConfigSnapshotCache<T>`、`RollingStore<T>`、`BoundedRing`/`BoundedTopK`/`BoundedLruCache`、`PathPrefixTrie`、`ProbeIR`、`pal::testing` |
+| `crates/maint-win32` | 原生 Win32/NT/MFT/USN/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH 实现与共享 `daemon_rt` |
 | `crates/maint-analytics` | 窄域审计、4-Zone AutoGC、`RuntimeGovernor`、`memcache` OLS、`blake3`/ReFS 去重、多助手会话蒸馏、SQLite 台账 |
-| `crates/maint-cli` | 生产二进制 `maint.exe`（维护、`uac-batch`、`deploy`、`verify-prod`、`mcp-serve`）+ 开发二进制 `maint-dev.exe` |
+| `crates/maint-cli` | 生产二进制 `maint.exe`（维护、`uac-batch`、`deploy`、`verify-prod`、`mcp-serve`）+ 开发二进制 `maint-dev.exe`（`release`/`bench`/`changelog`/`git`） |
 | `crates/maintd-user` | 无窗口 Medium-IL 守护进程（`3s`/`9s` 自适应看护、`EcoQoS` Governor、生命周期状态机） |
 | `crates/maintd-sys` | 无窗口 High-IL 守护进程（可选代理监管、`NotifyIpInterfaceChange` DoH 守卫、`LockFreeRing` 遥测） |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md) | **AI Agent 专读指南**：用途速览、命令选择、只读/写边界与架构地图（[English](docs/agent-guide.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **Phase 0 → Stage 31 完整演进编年史**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **Phase 0 → Stage 32 完整演进编年史**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
 | [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **配置驱动、泛化中立默认、预设模板与泛型内核原语**（[English](docs/config-driven-architecture.md)） |
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、WOF 熵、Restart Manager、VHDX、SIMD 与并发（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、MCP 动态 Profile、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |

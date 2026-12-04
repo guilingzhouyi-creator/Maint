@@ -1,4 +1,5 @@
 pub mod constants;
+pub mod daemon_rt;
 pub mod doh;
 pub mod dxgi_gpu;
 pub mod event_ring;
@@ -23,6 +24,9 @@ pub mod win_tasks;
 pub mod wmi_storage;
 pub mod wof;
 
+pub use daemon_rt::{
+    create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json, PrevDaemonStateMeta,
+};
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
     ensure_doh_tick, ensure_doh_tick_with, restore_dns_baseline, restore_dns_baseline_with,
@@ -258,7 +262,7 @@ mod tests {
 
     #[test]
     fn compute_top_io_rates_ranks_delta_mb_per_sec() {
-        let mut pre = std::collections::HashMap::new();
+        let mut pre = maint_core::FastHashMap::default();
         pre.insert(10, 10 * 1_048_576);
         pre.insert(20, 500 * 1_048_576);
         let procs = vec![
@@ -280,7 +284,7 @@ mod tests {
         let rates = compute_top_io_rates(&pre, &procs, 0.5);
         assert_eq!(rates, vec!["rustc#10:50MBs".to_owned()]);
 
-        let mut pbase = std::collections::HashMap::new();
+        let mut pbase = maint_core::FastHashMap::default();
         pbase.insert(
             10u32,
             ProcPerfBaseline {

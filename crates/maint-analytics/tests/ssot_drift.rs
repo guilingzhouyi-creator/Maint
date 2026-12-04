@@ -140,7 +140,8 @@ fn fake_pal_doubles_simulate_isolated_ci_probes_without_os_side_effects() {
 fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     use maint_analytics::scan_zones::build_usn_dirty_zone_mask;
     use maint_core::config::catalog::{
-        KNOWN_AGENT_STORE_SPECS, SYSTEM_VOLUME_RESERVED_DIRS, TOOLCHAIN_CACHE_ENV_KEYS,
+        DEFAULT_PATH_FOCUS_CMDS, KNOWN_AGENT_STORE_SPECS, SYSTEM_VOLUME_RESERVED_DIRS,
+        TOOLCHAIN_CACHE_ENV_KEYS, TOOLCHAIN_PROBES,
     };
     use maint_core::config::Policy;
 
@@ -153,7 +154,12 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
         assert!(env_names.insert(spec.env_var));
     }
     assert!(env_names.contains("BUN_INSTALL_CACHE_DIR"));
+    assert!(env_names.contains("BUN_INSTALL"));
+    assert!(env_names.contains("SCCACHE_DIR"));
+    assert!(env_names.contains("GRADLE_USER_HOME"));
     assert!(env_names.contains("NUGET_HTTP_CACHE_PATH"));
+    assert!(TOOLCHAIN_PROBES.contains(&"bun") && TOOLCHAIN_PROBES.contains(&"dotnet"));
+    assert!(DEFAULT_PATH_FOCUS_CMDS.contains(&"maint"));
 
     let mut agent_ids = BTreeSet::new();
     for ad in KNOWN_AGENT_STORE_SPECS {

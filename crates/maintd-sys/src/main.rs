@@ -6,14 +6,19 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod supervisor;
 
-use maint_core::config::{expand_env_vars, Policy, PortsConfig};
+use maint_core::config::{expand_env_vars, Policy};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
 use maint_core::pool::global_policy_pool;
+use maint_core::ports_file_sig;
 #[cfg(test)]
 use maint_core::sha256_hex_file;
+#[cfg(test)]
 use maint_core::sync::write_atomic_utf8;
+use maint_win32::daemon_rt::{
+    create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json,
+};
 use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with};
 #[cfg(feature = "testing")]
 use maint_win32::network_win::query_service_state;
@@ -31,8 +36,6 @@ use maint_win32::{
     purge_low_priority_standby_list, query_os_memory_quick, query_system_memory_lists,
     terminate_process_pid,
 };
-use serde::Deserialize;
-#[cfg(feature = "testing")]
 use serde::Serialize;
 use std::fs;
 #[cfg(feature = "testing")]
@@ -41,7 +44,9 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant};
 #[cfg(feature = "testing")]
 use supervisor::resolve_bridge_exe;
 use supervisor::{
@@ -49,14 +54,6 @@ use supervisor::{
     optimize_tcp_stack_once, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
     stop_all_bridges, verify_bridge_integrity,
 };
-
-fn ports_file_sig(setup_dir: &Path) -> u128 {
-    fs::metadata(setup_dir.join("ports.json"))
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
-}
 
 #[derive(Debug, Default)]
 struct Args {
@@ -92,17 +89,15 @@ impl Args {
                         .ok_or_else(|| "missing --root-dir value".to_owned())?;
                     out.root_dir = Some(PathBuf::from(v));
                 }
-                "--main-dir" => {
-                    let v = it
-                        .next()
-                        .ok_or_else(|| "missing --main-dir value".to_owned())?;
+                "--home" | "--main-dir" => {
+                    let v = it.next().ok_or_else(|| format!("missing {arg} value"))?;
                     out.main_dir = Some(PathBuf::from(v));
                 }
                 "-V" | "--version" => {
                     return Err(format!("maintd-sys {}", env!("CARGO_PKG_VERSION")))
                 }
                 "-h" | "--help" => {
-                    return Err("maintd-sys [--once] [--skip-doh] [--bg-doh-nudge] [--root-dir PATH] [--main-dir PATH]".to_owned());
+                    return Err("maintd-sys [--once] [--skip-doh] [--bg-doh-nudge] [--root-dir PATH] [--home PATH] [--main-dir PATH]".to_owned());
                 }
                 other => return Err(format!("unknown flag: {other}")),
             }
@@ -150,18 +145,6 @@ fn resolve_main_dir(cli_main: Option<PathBuf>) -> PathBuf {
     resolve_maint_home(cli_main.as_deref(), std::env::current_exe().ok().as_deref()).main_dir
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct PrevSysStateMeta {
-    #[serde(rename = "cleanShutdown")]
-    clean_shutdown: Option<bool>,
-    #[serde(rename = "lastCleanShutdownUtc")]
-    last_clean_shutdown_utc: Option<String>,
-    #[serde(rename = "bootTimeUtc")]
-    boot_time_utc: String,
-    ts: String,
-}
-
 struct SysStateSnap<'a> {
     uptime_sec: u64,
     status: &'a str,
@@ -180,6 +163,59 @@ struct SysStateSnap<'a> {
     config_generation: u64,
     hot_reload_lkg: bool,
     telemetry: &'a UsnTelemetryBatch,
+}
+
+#[derive(Serialize)]
+struct SysStateRecord<'a> {
+    schema: u8,
+    daemon: &'static str,
+    version: &'static str,
+    il: &'static str,
+    pid: u32,
+    ts: String,
+    #[serde(rename = "uptimeSec")]
+    uptime_sec: u64,
+    status: &'a str,
+    #[serde(rename = "bridgeEnabled")]
+    bridge_enabled: bool,
+    #[serde(rename = "bridgePort")]
+    bridge_port: u16,
+    #[serde(rename = "upstreamPort")]
+    upstream_port: u16,
+    #[serde(rename = "portReady")]
+    port_ready: Option<bool>,
+    #[serde(rename = "rapidFails")]
+    rapid_fails: u32,
+    #[serde(rename = "faultNotified")]
+    fault_notified: bool,
+    #[serde(rename = "bootTimeUtc")]
+    boot_time_utc: &'a str,
+    #[serde(rename = "cleanShutdown")]
+    clean_shutdown: bool,
+    #[serde(rename = "lastCleanShutdownUtc")]
+    last_clean_shutdown_utc: Option<&'a str>,
+    #[serde(rename = "lastWakeUtc")]
+    last_wake_utc: Option<&'a str>,
+    #[serde(rename = "lastMemRescueUtc")]
+    last_mem_rescue_utc: Option<&'a str>,
+    #[serde(rename = "memRescueCount")]
+    mem_rescue_count: u32,
+    #[serde(rename = "configGeneration")]
+    config_generation: u64,
+    #[serde(rename = "hotReloadLkg")]
+    hot_reload_lkg: bool,
+    #[serde(rename = "cUsnJournalId")]
+    c_usn_journal_id: Option<u64>,
+    #[serde(rename = "cNextUsn")]
+    c_next_usn: Option<i64>,
+    #[serde(rename = "cUsnDirtyPrefixes")]
+    c_usn_dirty_prefixes: &'a [String],
+    #[serde(rename = "kernelRingDrained")]
+    kernel_ring_drained: usize,
+    #[serde(rename = "lastKernelEventKind")]
+    last_kernel_event_kind: Option<&'static str>,
+    #[serde(rename = "lastKernelEventQpc")]
+    last_kernel_event_qpc: u64,
 }
 
 struct UsnTelemetryBatch {
@@ -256,39 +292,37 @@ impl UsnDirtyTracker {
 }
 
 fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
-    let val = serde_json::json!({
-        "schema": 2,
-        "daemon": "maintd-sys",
-        "version": env!("CARGO_PKG_VERSION"),
-        "il": "High",
-        "pid": std::process::id(),
-        "ts": now_iso_utc(),
-        "uptimeSec": snap.uptime_sec,
-        "status": snap.status,
-        "bridgeEnabled": snap.bridge_enabled,
-        "bridgePort": snap.bridge_port,
-        "upstreamPort": snap.upstream_port,
-        "portReady": snap.port_ready,
-        "rapidFails": snap.rapid_fails,
-        "faultNotified": snap.fault_notified,
-        "bootTimeUtc": snap.boot_time_utc,
-        "cleanShutdown": snap.clean_shutdown,
-        "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
-        "lastWakeUtc": snap.last_wake_utc,
-        "lastMemRescueUtc": snap.last_mem_rescue_utc,
-        "memRescueCount": snap.mem_rescue_count,
-        "configGeneration": snap.config_generation,
-        "hotReloadLkg": snap.hot_reload_lkg,
-        "cUsnJournalId": snap.telemetry.usn_journal.map(|u| u.journal_id),
-        "cNextUsn": snap.telemetry.usn_journal.map(|u| u.next_usn),
-        "cUsnDirtyPrefixes": &snap.telemetry.dirty_prefixes,
-        "kernelRingDrained": snap.telemetry.ring_drained,
-        "lastKernelEventKind": snap.telemetry.last_event_kind,
-        "lastKernelEventQpc": snap.telemetry.last_event_qpc,
-    });
-    if let Ok(js) = serde_json::to_string_pretty(&val) {
-        let _ = write_atomic_utf8(path, &format!("{js}\n"));
-    }
+    let rec = SysStateRecord {
+        schema: 2,
+        daemon: "maintd-sys",
+        version: env!("CARGO_PKG_VERSION"),
+        il: "High",
+        pid: std::process::id(),
+        ts: maint_core::now_iso_utc(),
+        uptime_sec: snap.uptime_sec,
+        status: snap.status,
+        bridge_enabled: snap.bridge_enabled,
+        bridge_port: snap.bridge_port,
+        upstream_port: snap.upstream_port,
+        port_ready: snap.port_ready,
+        rapid_fails: snap.rapid_fails,
+        fault_notified: snap.fault_notified,
+        boot_time_utc: snap.boot_time_utc,
+        clean_shutdown: snap.clean_shutdown,
+        last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
+        last_wake_utc: snap.last_wake_utc,
+        last_mem_rescue_utc: snap.last_mem_rescue_utc,
+        mem_rescue_count: snap.mem_rescue_count,
+        config_generation: snap.config_generation,
+        hot_reload_lkg: snap.hot_reload_lkg,
+        c_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
+        c_next_usn: snap.telemetry.usn_journal.map(|u| u.next_usn),
+        c_usn_dirty_prefixes: &snap.telemetry.dirty_prefixes,
+        kernel_ring_drained: snap.telemetry.ring_drained,
+        last_kernel_event_kind: snap.telemetry.last_event_kind,
+        last_kernel_event_qpc: snap.telemetry.last_event_qpc,
+    };
+    write_daemon_state_json(path, &rec);
 }
 
 fn wait_sys_events(
@@ -442,7 +476,10 @@ fn main() {
     #[cfg(feature = "testing")]
     if args.self_test {
         let sup_pol = &policy.network_profile.supervisor_policy;
-        let ports_ok = PortsConfig::load(&setup_dir.join("ports.json")).is_ok();
+        let ports_ok = maint_core::cached_ports_config(
+            &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+        )
+        .is_ok();
         let exe_ok = resolve_bridge_exe(&root, &setup_dir, sup_pol).is_some();
         let prof_ok = resolve_bridge_profile(&root, &setup_dir, sup_pol).is_some();
         let drv = sup_pol.packet_driver_service.trim();
@@ -485,50 +522,30 @@ fn main() {
     };
 
     enable_ctrl_c_handler();
-    let stop_ev = Arc::new(
-        NamedEvent::create_auto_reset(stop_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset(
-                maint_core::config::catalog::EVENT_SYS_STOP_FALLBACK,
-            ) {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            }
-        }),
+    let stop_ev = create_named_event_or_exit(
+        stop_ev_name,
+        maint_core::config::catalog::EVENT_SYS_STOP_FALLBACK,
+        false,
     );
-
-    let wake_ev = Arc::new(
-        NamedEvent::create_auto_reset(wake_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset(maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK)
-            {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            }
-        }),
+    let wake_ev = create_named_event_or_exit(
+        wake_ev_name,
+        maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
+        false,
     );
     let reload_ev_name = policy.hot_reload.resolved_sys_reload_event().to_owned();
-    let reload_ev = Arc::new(
-        NamedEvent::create_auto_reset_medium_signallable(&reload_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset_medium_signallable(
-                maint_core::config::catalog::EVENT_SYS_RELOAD_FALLBACK,
-            ) {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            }
-        }),
+    let reload_ev = create_named_event_or_exit(
+        &reload_ev_name,
+        maint_core::config::catalog::EVENT_SYS_RELOAD_FALLBACK,
+        true,
     );
     let mem_rescue_ev_name = policy
         .runtime_monitoring
         .resolved_sys_mem_rescue_event()
         .to_owned();
-    let mem_rescue_ev = Arc::new(
-        NamedEvent::create_auto_reset_medium_signallable(&mem_rescue_ev_name).unwrap_or_else(
-            |_| match NamedEvent::create_auto_reset_medium_signallable(
-                maint_core::config::catalog::EVENT_SYS_MEM_RESCUE_FALLBACK,
-            ) {
-                Ok(e) => e,
-                Err(_) => std::process::exit(3),
-            },
-        ),
+    let mem_rescue_ev = create_named_event_or_exit(
+        &mem_rescue_ev_name,
+        maint_core::config::catalog::EVENT_SYS_MEM_RESCUE_FALLBACK,
+        true,
     );
     let doh_wait_ms_cfg = Arc::new(AtomicU32::new(
         policy.daemon_schedule.resolved_doh_guard_wait_ms(),
@@ -576,7 +593,10 @@ fn main() {
     }
 
     let mut ports_sig = ports_file_sig(&setup_dir);
-    let mut ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+    let mut ports_cfg_opt = maint_core::cached_ports_config(
+        &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+    )
+    .ok();
     let (mut upstream_port, mut bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
         c.resolve_proxy_ports(
             &policy.network_profile.upstream_role,
@@ -628,8 +648,7 @@ fn main() {
         .join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
     let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let prev_sys: PrevSysStateMeta =
-        maint_core::sync::read_json_no_bom(&state_path).unwrap_or_default();
+    let prev_sys = read_prev_daemon_meta(&state_path);
     let last_clean_shutdown_utc = prev_sys.last_clean_shutdown_utc;
     if prev_sys.clean_shutdown == Some(false) {
         append_svc_log(
@@ -710,7 +729,10 @@ fn main() {
                     policy = snap.policy;
                     cfg_generation = snap.generation;
                     if cur_ports_sig != ports_sig {
-                        ports_cfg_opt = PortsConfig::load(&setup_dir.join("ports.json")).ok();
+                        ports_cfg_opt = maint_core::cached_ports_config(
+                            &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                        )
+                        .ok();
                         ports_sig = cur_ports_sig;
                     }
                     (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {

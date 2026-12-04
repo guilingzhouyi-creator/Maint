@@ -1874,7 +1874,7 @@ impl Default for DeployPipelineCfg {
             daemon_start_probe_attempts: 8,
             daemon_start_probe_ms: 250,
             sandbox_verify_bench_iterations: 2,
-            cleanup_legacy_shims_default: false,
+            cleanup_legacy_shims_default: true,
             elevated_temp_paths: Vec::new(),
             elevated_update_paths: Vec::new(),
             elevated_nvidia_paths: Vec::new(),

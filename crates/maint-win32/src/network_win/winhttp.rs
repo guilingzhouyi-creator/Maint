@@ -1,8 +1,8 @@
 use super::probe_tables::{base64url_no_pad, build_dns_a_query};
+use crate::os_env::to_wide_nul as to_wide_null;
 use maint_core::config::HttpClientPolicyCfg;
 use maint_core::error::{MaintError, Result};
-use maint_core::pool::{global_io_buffer_pool, PoolStats};
-use std::collections::{HashMap, VecDeque};
+use maint_core::pool::{global_io_buffer_pool, BoundedLruCache, PoolStats};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -16,12 +16,6 @@ use windows_sys::Win32::Networking::WinInet::InternetSetOptionW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
-}
 
 struct WinHttpHandle(*mut c_void);
 // SAFETY: WinHTTP HINTERNET session handles support concurrent `WinHttpConnect` calls and safe teardown on last drop.
@@ -42,82 +36,49 @@ impl Drop for WinHttpHandle {
 
 type SessionPoolKey = (Option<String>, String, String);
 
-struct PooledSessionMap {
-    map: HashMap<SessionPoolKey, std::sync::Arc<WinHttpHandle>>,
-    order: VecDeque<SessionPoolKey>,
-    max_entries: usize,
-    hits: u64,
-    misses: u64,
-    evictions: u64,
-}
+static WINHTTP_SESSION_POOL: std::sync::OnceLock<
+    std::sync::Mutex<BoundedLruCache<SessionPoolKey, std::sync::Arc<WinHttpHandle>>>,
+> = std::sync::OnceLock::new();
 
-static WINHTTP_SESSION_POOL: std::sync::OnceLock<std::sync::Mutex<PooledSessionMap>> =
-    std::sync::OnceLock::new();
-
-fn session_pool() -> &'static std::sync::Mutex<PooledSessionMap> {
-    WINHTTP_SESSION_POOL.get_or_init(|| {
-        std::sync::Mutex::new(PooledSessionMap {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries: 8,
-            hits: 0,
-            misses: 0,
-            evictions: 0,
-        })
-    })
+fn session_pool(
+) -> &'static std::sync::Mutex<BoundedLruCache<SessionPoolKey, std::sync::Arc<WinHttpHandle>>> {
+    WINHTTP_SESSION_POOL.get_or_init(|| std::sync::Mutex::new(BoundedLruCache::new(8)))
 }
 
 /// Clear pooled WinHTTP session handles (e.g. after proxy port or DoH hot-reload).
 pub fn invalidate_winhttp_sessions() {
     if let Ok(mut g) = session_pool().lock() {
-        g.map.clear();
-        g.order.clear();
+        g.clear();
     }
 }
 
 /// Adjust maximum cached WinHTTP session handles (clamped >= 1).
 pub fn set_winhttp_session_pool_max_entries(max_entries: usize) {
     if let Ok(mut g) = session_pool().lock() {
-        g.max_entries = max_entries.max(1);
-        while g.map.len() > g.max_entries {
-            if let Some(evict) = g.order.pop_front() {
-                if g.map.remove(&evict).is_some() {
-                    g.evictions = g.evictions.saturating_add(1);
-                }
-            } else if let Some(k) = g.map.keys().next().cloned() {
-                g.map.remove(&k);
-                g.evictions = g.evictions.saturating_add(1);
-            } else {
-                break;
-            }
-        }
+        g.set_max_entries(max_entries);
     }
 }
 
 /// Inspect `(hits, misses, active_sessions)` in the shared WinHTTP session pool.
 #[must_use]
 pub fn winhttp_session_pool_stats() -> (u64, u64, usize) {
-    session_pool()
-        .lock()
-        .map_or((0, 0, 0), |g| (g.hits, g.misses, g.map.len()))
+    session_pool().lock().map_or((0, 0, 0), |g| {
+        let s = g.stats();
+        (s.hits, s.misses, s.entries)
+    })
 }
 
 /// Inspect full [`PoolStats`] telemetry for the shared WinHTTP session pool.
 #[must_use]
 pub fn winhttp_session_pool_stats_full() -> PoolStats {
-    session_pool().lock().map_or_else(
-        |_| PoolStats {
+    session_pool().lock().map_or(
+        PoolStats {
             hits: 0,
             misses: 0,
             evictions: 0,
             entries: 0,
         },
-        |g| PoolStats {
-            hits: g.hits,
-            misses: g.misses,
-            evictions: g.evictions,
-            entries: g.map.len(),
-        },
+        |g| g.stats(),
     )
 }
 
@@ -143,13 +104,7 @@ fn acquire_pooled_winhttp_session(
         bypass.to_owned(),
     );
     if let Ok(mut g) = session_pool().lock() {
-        if let Some(hit) = g.map.get(&key).map(std::sync::Arc::clone) {
-            g.hits = g.hits.saturating_add(1);
-            if let Some(pos) = g.order.iter().position(|k| k == &key) {
-                if let Some(k) = g.order.remove(pos) {
-                    g.order.push_back(k);
-                }
-            }
+        if let Some(hit) = g.get(&key) {
             return Ok(hit);
         }
     }
@@ -189,19 +144,7 @@ fn acquire_pooled_winhttp_session(
     }
 
     if let Ok(mut g) = session_pool().lock() {
-        g.misses = g.misses.saturating_add(1);
-        if g.map.len() >= g.max_entries {
-            if let Some(evict) = g.order.pop_front() {
-                if g.map.remove(&evict).is_some() {
-                    g.evictions = g.evictions.saturating_add(1);
-                }
-            } else if let Some(evict) = g.map.keys().next().cloned() {
-                g.map.remove(&evict);
-                g.evictions = g.evictions.saturating_add(1);
-            }
-        }
-        g.order.push_back(key.clone());
-        g.map.insert(key, std::sync::Arc::clone(&session));
+        g.insert(key, std::sync::Arc::clone(&session));
     }
     Ok(session)
 }

@@ -9,7 +9,7 @@ use crate::ops_changelog::{
     run_changelog_report, run_changelog_sync,
 };
 #[cfg(feature = "dev-ops")]
-use crate::ops_deploy::resolve_changelog_repo_root;
+use crate::ops_deploy::resolve_repo_root;
 use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, DeployOpts};
 #[cfg(feature = "dev-ops")]
 use crate::ops_git::{run_git_install_hooks, run_git_preflight, run_git_push, GitPushOpts};
@@ -91,7 +91,9 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             max_insert,
             json_only,
         } => {
-            let policy = Policy::load_from_main_dir(main_dir)?;
+            let policy = maint_core::global_policy_pool()
+                .snapshot_for(main_dir)?
+                .policy;
             let local_script = main_dir.join(r"lib\devmem_bridge.py");
             let script_opt = policy
                 .resolved_memory_bridge_script(main_dir)
@@ -681,7 +683,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
             ChangelogCmd::Preview { since, to } => {
-                let root = resolve_changelog_repo_root()?;
+                let root = resolve_repo_root()?;
                 let rep = run_changelog_preview(&root, since.as_deref(), &to)?;
                 if matches!(g_fmt, Some(CliOutputFormat::Md)) {
                     println!("{}", rep.rendered_notes);
@@ -691,13 +693,13 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
             ChangelogCmd::Sync { since } => {
-                let root = resolve_changelog_repo_root()?;
+                let root = resolve_repo_root()?;
                 let rep = run_changelog_sync(&root, since.as_deref(), g_dry, g_approve)?;
                 print_value(&rep, g_fmt, g_agent)?;
                 Ok(0)
             }
             ChangelogCmd::Lint { strict_version } => {
-                let root = resolve_changelog_repo_root()?;
+                let root = resolve_repo_root()?;
                 let rep = run_changelog_lint(&root, strict_version)?;
                 if !g_quiet {
                     print_value(&rep, g_fmt, g_agent)?;
@@ -705,7 +707,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(if rep.ok { 0 } else { 30 })
             }
             ChangelogCmd::Notes { version, out } => {
-                let root = resolve_changelog_repo_root()?;
+                let root = resolve_repo_root()?;
                 let rep = run_changelog_notes(&root, version.as_deref(), out.as_deref())?;
                 if matches!(g_fmt, Some(CliOutputFormat::Md)) {
                     println!("{}", rep.notes);
@@ -720,7 +722,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 to,
                 write,
             } => {
-                let root = resolve_changelog_repo_root()?;
+                let root = resolve_repo_root()?;
                 let rep = run_changelog_report(
                     &root,
                     version.as_deref(),

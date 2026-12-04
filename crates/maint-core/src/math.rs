@@ -1,4 +1,6 @@
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::VecDeque;
 
 pub const BYTES_PER_KIB: f64 = 1024.0;
 pub const BYTES_PER_MIB: f64 = 1_048_576.0;
@@ -92,6 +94,185 @@ pub fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Streaming single-pass numeric accumulator avoiding magic `9999.0` sentinels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunningStats {
+    pub count: usize,
+    pub sum: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl RunningStats {
+    /// Record a finite sample (ignoring `NaN`/infinite values).
+    #[inline]
+    pub fn record(&mut self, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
+        self.count += 1;
+        self.sum += val;
+        self.min = Some(self.min.map_or(val, |m| m.min(val)));
+        self.max = Some(self.max.map_or(val, |m| m.max(val)));
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mean(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.sum / (self.count as f64)
+        }
+    }
+}
+
+/// Fixed-capacity chronological ring buffer preserving JSON array serialization without `drain(0..)` shifts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedRing<T, const N: usize> {
+    buf: VecDeque<T>,
+}
+
+impl<T, const N: usize> Default for BoundedRing<T, N> {
+    fn default() -> Self {
+        Self {
+            buf: VecDeque::with_capacity(N),
+        }
+    }
+}
+
+impl<T, const N: usize> BoundedRing<T, N> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: T) {
+        if N == 0 {
+            return;
+        }
+        if self.buf.len() >= N {
+            self.buf.pop_front();
+        }
+        self.buf.push_back(item);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
+        self.buf.iter()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn front(&self) -> Option<&T> {
+        self.buf.front()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn back(&self) -> Option<&T> {
+        self.buf.back()
+    }
+}
+
+impl<T: Serialize, const N: usize> Serialize for BoundedRing<T, N> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.buf.iter())
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for BoundedRing<T, N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let vec = Vec::<T>::deserialize(deserializer)?;
+        let mut ring = Self::new();
+        let skip = if N == 0 {
+            vec.len()
+        } else {
+            vec.len().saturating_sub(N)
+        };
+        for item in vec.into_iter().skip(skip) {
+            ring.push(item);
+        }
+        Ok(ring)
+    }
+}
+
+/// Bounded streaming top-`K` selector maintaining items in descending order by `cmp` without sorting all `N` elements.
+#[derive(Debug, Clone)]
+pub struct BoundedTopK<T> {
+    cap: usize,
+    items: Vec<T>,
+}
+
+impl<T> BoundedTopK<T> {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            items: Vec::with_capacity(cap.min(256)),
+        }
+    }
+
+    /// Insert `item` if it ranks ahead of current worst among top `cap` (`cmp(a, b) == Greater` means `a` ranks higher).
+    #[inline]
+    pub fn push_by(&mut self, item: T, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.items.len() == self.cap {
+            if let Some(last) = self.items.last() {
+                if cmp(&item, last) != std::cmp::Ordering::Greater {
+                    return;
+                }
+            }
+            self.items.pop();
+        }
+        let pos = self
+            .items
+            .iter()
+            .position(|existing| cmp(&item, existing) == std::cmp::Ordering::Greater)
+            .unwrap_or(self.items.len());
+        self.items.insert(pos, item);
+    }
+
+    #[must_use]
+    pub fn into_sorted_vec(self) -> Vec<T> {
+        self.items
+    }
+}
+
+/// Select top `k` elements from an iterator in O(N) average selection + O(k log k) sort without full O(N log N) sort.
+#[must_use]
+pub fn select_top_k_unstable_by<T>(
+    items: impl IntoIterator<Item = T>,
+    k: usize,
+    mut descending_cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) -> Vec<T> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut vec: Vec<T> = items.into_iter().collect();
+    if vec.len() > k {
+        vec.select_nth_unstable_by(k - 1, &mut descending_cmp);
+        vec.truncate(k);
+    }
+    vec.sort_unstable_by(descending_cmp);
+    vec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +283,38 @@ mod tests {
         assert_eq!(round_n(f64::NAN, 2), 0.0);
         assert_eq!(percent_decode("c%3A/dev%20repo"), "c:/dev repo");
         assert!(now_iso_utc().ends_with('Z'));
+    }
+
+    #[test]
+    fn bounded_ring_topk_and_running_stats_behave_deterministically() {
+        let mut ring = BoundedRing::<u32, 3>::new();
+        for x in 1..=5 {
+            ring.push(x);
+        }
+        let got: Vec<u32> = ring.iter().copied().collect();
+        assert_eq!(got, vec![3, 4, 5]);
+        let json = serde_json::to_string(&ring).unwrap_or_default();
+        assert_eq!(json, "[3,4,5]");
+        let parsed: BoundedRing<u32, 3> = serde_json::from_str("[1,2,3,4]").unwrap_or_default();
+        assert_eq!(parsed.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+
+        let mut top3 = BoundedTopK::new(3);
+        for v in [10, 95, 3, 42, 108, 77, 15] {
+            top3.push_by(v, Ord::cmp);
+        }
+        assert_eq!(top3.into_sorted_vec(), vec![108, 95, 77]);
+        assert_eq!(
+            select_top_k_unstable_by([10, 95, 3, 42, 108, 77, 15], 3, |a, b| b.cmp(a)),
+            vec![108, 95, 77]
+        );
+
+        let mut st = RunningStats::default();
+        st.record(f64::NAN);
+        st.record(10.0);
+        st.record(30.0);
+        assert_eq!(st.count, 2);
+        assert_eq!(st.min, Some(10.0));
+        assert_eq!(st.max, Some(30.0));
+        assert_eq!(st.mean(), 20.0);
     }
 }

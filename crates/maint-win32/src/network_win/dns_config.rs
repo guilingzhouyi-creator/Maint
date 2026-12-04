@@ -1,4 +1,4 @@
-use crate::os_env::ScHandleGuard;
+use crate::os_env::{to_wide_nul as to_wide_z, with_wide_nul, ScHandleGuard};
 use std::net::IpAddr;
 
 use maint_core::error::{MaintError, Result};
@@ -16,12 +16,6 @@ use windows_sys::Win32::System::Services::{
 #[link(name = "dnsapi", kind = "raw-dylib")]
 unsafe extern "system" {
     fn DnsFlushResolverCache() -> i32;
-}
-
-fn to_wide_z(s: &str) -> Vec<u16> {
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    w.push(0);
-    w
 }
 
 /// Parse a `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` or unbraced UUID string into `windows_sys::core::GUID`.
@@ -140,9 +134,10 @@ pub fn set_service_demand_start(service_name: &str) -> Result<()> {
         });
     }
     let _scm_guard = ScHandleGuard(scm);
-    let wide = to_wide_z(service_name);
-    // SAFETY: `wide` is valid NUL-terminated service name string.
-    let svc = unsafe { OpenServiceW(scm, wide.as_ptr(), SERVICE_CHANGE_CONFIG) };
+    let svc = with_wide_nul(service_name, |wide| {
+        // SAFETY: `wide` is valid NUL-terminated service name string.
+        unsafe { OpenServiceW(scm, wide, SERVICE_CHANGE_CONFIG) }
+    });
     if svc.is_null() {
         // SAFETY: reads error code immediately after `OpenServiceW`.
         let code = unsafe { GetLastError() };
