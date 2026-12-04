@@ -254,7 +254,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 opts.iterations,
                 Some(&clean_init_dir),
             )?,
-            "sandbox_audit_quick" => measure_cmd_median_ms(
+            "sandbox_audit_quick" => measure_cmd_median_ms_with_env(
                 &exe,
                 &[
                     "--home",
@@ -271,6 +271,13 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 &[0, 10],
                 opts.iterations,
                 None,
+                &[
+                    ("USERPROFILE", &sbx_profile_s),
+                    ("LOCALAPPDATA", &sbx_localapp_s),
+                    ("APPDATA", &sbx_roaming_s),
+                    ("TEMP", &sbx_temp_s),
+                    ("TMP", &sbx_temp_s),
+                ],
             )?,
             "sandbox_plan_clean" => measure_cmd_median_ms_with_env(
                 &exe,
