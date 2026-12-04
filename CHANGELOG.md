@@ -7,6 +7,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-04
+
 > **Release Highlights / 版本核心亮点 (`v0.15.0`)**:
 > - **Hardened AI Agent & MCP Safety / 更安全的 AI 助手与 MCP 门控**: Strict runtime tool exposure & target gating (`is_tool_exposed`, `maint_inspect`), read-only enforcement on `maint_net_config` / `maint_extensions` / `maint_maintain`, clean JSON-RPC 2.0 notifications, and deterministic validation/exit codes.
 > - **Lower-Overhead Windows Telemetry / 更低开销的内核遥测与清理**: Direct kernel `Reserved7[3..=4]` per-process I/O accounting (removing 4 background threads per governor tick), O(1) Win32 PID liveness checks, MFT FRN directory memoization, WOF cloud-placeholder protection, and `<= 4 KiB` dedup short-circuiting.
@@ -32,6 +34,9 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Medium-IL Windows Defender Visibility (`#8`)**: Avoided coercing `ERROR_ACCESS_DENIED` on Defender exclusion registry keys to `0`; switched exclusion counts to `Option<usize>` with read-only `MSFT_MpPreference` WMI fallback (`75fddfe`).
 - **Dotless Dev Drive Cache Guards (`#9`)**: Blocked dotless Dev Drive `CARGO_HOME`/`RUSTUP_HOME`/`NUGET_PACKAGES` roots in `LzxPolicyMatcher`, `kondo`, `B1`, and `A13`, and canonicalized paths before drive GC attribution (`75fddfe`).
 - **CI Supply-Chain & Scorecard Hygiene**: Upgraded `ossf/scorecard-action` to `v2.6.0` (GHCR), enabled `lookup-only: true` on release `rust-cache`, and published releases natively via `gh release create --verify-tag` (`75fddfe`).
+
+### Fixed
+- **verify**: expect semantic exit code 30 for stripped production CLI routes (`784b638`)
 
 ## [0.14.4] - 2026-12-04
 
