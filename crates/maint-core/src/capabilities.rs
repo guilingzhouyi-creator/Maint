@@ -84,7 +84,7 @@ pub struct WindowsOptimizationCapability {
     #[serde(rename = "devDriveProtection", default)]
     pub dev_drive_protection: Option<bool>,
     #[serde(rename = "defenderExclusionPathsCount", default)]
-    pub defender_exclusion_paths_count: usize,
+    pub defender_exclusion_paths_count: Option<usize>,
     #[serde(rename = "memoryCompressionRunning", default)]
     pub memory_compression_running: bool,
     #[serde(rename = "wslConfigPresent", default)]

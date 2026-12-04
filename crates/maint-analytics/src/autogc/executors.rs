@@ -40,16 +40,82 @@ pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec
     }
 }
 
-struct LzxPolicyMatcher<'a> {
+pub(super) struct LzxPolicyMatcher<'a> {
     policy: &'a Policy,
     home_low: String,
     proxy_setup_low: Option<String>,
     extra_blocked_low: Vec<String>,
+    blocked_prefixes_low: Vec<String>,
     adapter_paths: Vec<(String, String)>,
+}
+
+fn push_normalized_prefix_and_canon(out: &mut Vec<String>, p: &Path) {
+    let n = maint_core::config::normalize_win_path(p).to_ascii_lowercase();
+    if !n.is_empty() && !out.iter().any(|existing| existing == &n) {
+        out.push(n);
+    }
+    if let Ok(canon) = fs::canonicalize(p) {
+        let cn = maint_core::config::normalize_win_path(&canon).to_ascii_lowercase();
+        if !cn.is_empty() && !out.iter().any(|existing| existing == &cn) {
+            out.push(cn);
+        }
+    }
+}
+
+fn collect_blocked_toolchain_prefixes_with_env(
+    dev_root: Option<&Path>,
+    home: &Path,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+    nuget_packages: Option<&Path>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ch) = cargo_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_normalized_prefix_and_canon(&mut out, &ch.join("bin"));
+    }
+    if let Some(rh) = rustup_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_normalized_prefix_and_canon(&mut out, &rh.join("toolchains"));
+    }
+    if let Some(np) = nuget_packages.filter(|p| !p.as_os_str().is_empty()) {
+        push_normalized_prefix_and_canon(&mut out, np);
+    }
+    if let Some(dr) = dev_root.filter(|p| !p.as_os_str().is_empty()) {
+        push_normalized_prefix_and_canon(&mut out, &dr.join(r"cargo\bin"));
+        push_normalized_prefix_and_canon(&mut out, &dr.join(r"rustup\toolchains"));
+        push_normalized_prefix_and_canon(&mut out, &dr.join(r"nuget\packages"));
+    }
+    if !home.as_os_str().is_empty() {
+        push_normalized_prefix_and_canon(&mut out, &home.join(r".cargo\bin"));
+        push_normalized_prefix_and_canon(&mut out, &home.join(r".rustup\toolchains"));
+        push_normalized_prefix_and_canon(&mut out, &home.join(r".nuget\packages"));
+    }
+    out
 }
 
 impl<'a> LzxPolicyMatcher<'a> {
     fn new(policy: &'a Policy, home: &Path) -> Self {
+        let dev_root = policy.resolved_dev_drive();
+        let cargo_env = std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from);
+        let rustup_env = std::env::var_os("RUSTUP_HOME").map(std::path::PathBuf::from);
+        let nuget_env = std::env::var_os("NUGET_PACKAGES").map(std::path::PathBuf::from);
+        Self::new_with_env(
+            policy,
+            home,
+            dev_root.as_deref(),
+            cargo_env.as_deref(),
+            rustup_env.as_deref(),
+            nuget_env.as_deref(),
+        )
+    }
+
+    pub(crate) fn new_with_env(
+        policy: &'a Policy,
+        home: &Path,
+        dev_root: Option<&Path>,
+        cargo_home: Option<&Path>,
+        rustup_home: Option<&Path>,
+        nuget_packages: Option<&Path>,
+    ) -> Self {
         let home_low = maint_core::config::normalize_win_path(home).to_ascii_lowercase();
         let proxy_setup_low = if policy.network_profile.enabled {
             let s = maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir())
@@ -65,6 +131,13 @@ impl<'a> LzxPolicyMatcher<'a> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let blocked_prefixes_low = collect_blocked_toolchain_prefixes_with_env(
+            dev_root,
+            home,
+            cargo_home,
+            rustup_home,
+            nuget_packages,
+        );
         let mut adapter_paths = Vec::new();
         for ad in &policy.agent_adapters {
             if !ad.enabled {
@@ -83,6 +156,7 @@ impl<'a> LzxPolicyMatcher<'a> {
             home_low,
             proxy_setup_low,
             extra_blocked_low,
+            blocked_prefixes_low,
             adapter_paths,
         }
     }
@@ -94,12 +168,12 @@ impl<'a> LzxPolicyMatcher<'a> {
                 && norm_low.as_bytes()[dir_low.len()] == b'\\')
     }
 
-    fn is_blocked(&self, path: &Path) -> bool {
+    pub(crate) fn is_blocked(&self, path: &Path) -> bool {
         let norm = maint_core::config::normalize_win_path(path).to_ascii_lowercase();
         if norm.is_empty() {
             return true;
         }
-        const BLOCKED_SYS: [&str; 8] = [
+        const BLOCKED_SYS: [&str; 10] = [
             r":\windows\",
             r":\programdata\package cache",
             r":\program files",
@@ -107,9 +181,18 @@ impl<'a> LzxPolicyMatcher<'a> {
             r"\node_modules\",
             r"\.git\",
             r"\.cargo\bin\",
+            r"\cargo\bin\",
             r"\.rustup\toolchains\",
+            r"\rustup\toolchains\",
         ];
         if BLOCKED_SYS.iter().any(|b| norm.contains(b)) {
+            return true;
+        }
+        if self
+            .blocked_prefixes_low
+            .iter()
+            .any(|pfx| Self::matches_dir_prefix(&norm, pfx))
+        {
             return true;
         }
         if let Some(ref ps) = self.proxy_setup_low {

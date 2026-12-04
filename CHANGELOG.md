@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **win32(defender)**: avoid coercing Medium-IL `ERROR_ACCESS_DENIED` on Defender exclusion keys to `0`; switch exclusion counts to `Option<usize>` and fall back to read-only `MSFT_MpPreference` WMI while filtering unprivileged `"N/A:"` sentinels (`#8`)
+- **analytics(autogc,clean)**: extend `LzxPolicyMatcher`, `kondo`/dormant-tool skips, `B1` (`NUGET_PACKAGES`), and `A13` (`RUSTUP_HOME`) guards for dotless Dev Drive toolchain roots and canonicalize cleaned paths before attributing freed bytes (`#9`)
+- **ci(scorecard,release)**: upgrade `ossf/scorecard-action` to `v2.6.0` (GHCR), add `lookup-only: true` on release `rust-cache`, and publish releases natively via `gh release create --verify-tag`
+
 ## [0.14.4] - 2026-12-04
 
 ### Performance

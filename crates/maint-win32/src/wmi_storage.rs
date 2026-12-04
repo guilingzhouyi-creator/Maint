@@ -4,12 +4,15 @@ use std::path::Path;
 use windows::core::{Interface, BSTR, PCWSTR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_IMP_LEVEL_IMPERSONATE,
+    RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
-use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayGetDim, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayPutElement, SafeArrayUnaccessData,
+};
 use windows::Win32::System::Variant::{
-    VariantClear, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4,
-    VT_UNKNOWN,
+    VariantClear, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I2, VT_I4, VT_NULL, VT_UI1,
+    VT_UI2, VT_UI4, VT_UNKNOWN,
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -80,6 +83,194 @@ impl Drop for VariantGuard {
             let _ = VariantClear(&mut self.0);
         }
     }
+}
+
+struct SafeArrayAccessGuard(*mut SAFEARRAY);
+
+impl Drop for SafeArrayAccessGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: balances prior `SafeArrayAccessData(self.0, ..)` on this pointer.
+            unsafe {
+                let _ = SafeArrayUnaccessData(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DefenderPreferenceWmi {
+    pub rtp_enabled: Option<bool>,
+    pub dev_drive_protection: Option<bool>,
+    pub scan_avg_cpu_factor: Option<u32>,
+    pub exclusion_paths_count: Option<usize>,
+    pub exclusion_procs_count: Option<usize>,
+}
+
+/// Interpret raw `MSFT_MpPreference` exclusion strings, returning `None` when Defender masks values in Medium IL.
+#[must_use]
+pub fn parse_mp_preference_exclusion_items(items: &[String]) -> Option<usize> {
+    if items.iter().any(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        low.starts_with("n/a:") || low.contains("must be an administrator")
+    }) {
+        return None;
+    }
+    Some(items.iter().filter(|s| !s.trim().is_empty()).count())
+}
+
+fn get_prop_opt_i64(obj: &IWbemClassObject, name: &str) -> Option<i64> {
+    let mut v = VARIANT::default();
+    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wname` is NUL-terminated; `VariantGuard` clears the returned COM `VARIANT`.
+    let ok = unsafe {
+        obj.Get(windows::core::PCWSTR(wname.as_ptr()), 0, &mut v, None, None)
+            .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let guard = VariantGuard(v);
+    // SAFETY: reads COM VARIANT tag and integer/bool union fields without assuming ownership transfer.
+    unsafe {
+        let vt = guard.0.Anonymous.Anonymous.vt;
+        if vt == VT_NULL || vt == VT_EMPTY {
+            return None;
+        }
+        if vt == VT_BOOL {
+            return Some(i64::from(bool::from(
+                guard.0.Anonymous.Anonymous.Anonymous.boolVal,
+            )));
+        }
+        if vt == VT_I4 {
+            return Some(guard.0.Anonymous.Anonymous.Anonymous.lVal as i64);
+        }
+        if vt == VT_UI4 {
+            return Some(guard.0.Anonymous.Anonymous.Anonymous.ulVal as i64);
+        }
+        if vt == VT_I2 {
+            return Some(guard.0.Anonymous.Anonymous.Anonymous.iVal as i64);
+        }
+        if vt == VT_UI2 {
+            return Some(guard.0.Anonymous.Anonymous.Anonymous.uiVal as i64);
+        }
+        if vt == VT_UI1 {
+            return Some(guard.0.Anonymous.Anonymous.Anonymous.bVal as i64);
+        }
+        if vt == VT_BSTR {
+            return guard
+                .0
+                .Anonymous
+                .Anonymous
+                .Anonymous
+                .bstrVal
+                .to_string()
+                .trim()
+                .parse::<i64>()
+                .ok();
+        }
+        None
+    }
+}
+
+fn read_prop_bstr_vec(obj: &IWbemClassObject, name: &str) -> Option<Vec<String>> {
+    let mut v = VARIANT::default();
+    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wname` is NUL-terminated; `VariantGuard` frees `SAFEARRAY`/`BSTR` on exit.
+    let ok = unsafe {
+        obj.Get(windows::core::PCWSTR(wname.as_ptr()), 0, &mut v, None, None)
+            .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let guard = VariantGuard(v);
+    // SAFETY: checks VARIANT tag before reading `bstrVal` or locking 1D `BSTR` SAFEARRAY.
+    unsafe {
+        let inner = &*(guard.0.Anonymous.Anonymous);
+        let vt = inner.vt;
+        if vt == VT_NULL || vt == VT_EMPTY {
+            return None;
+        }
+        if vt == VT_BSTR {
+            return Some(vec![inner.Anonymous.bstrVal.to_string()]);
+        }
+        if vt.0 != (VT_ARRAY.0 | VT_BSTR.0) {
+            return None;
+        }
+        let psa = inner.Anonymous.parray;
+        if psa.is_null() || SafeArrayGetDim(psa) != 1 {
+            return None;
+        }
+        let lb = SafeArrayGetLBound(psa, 1).ok()?;
+        let ub = SafeArrayGetUBound(psa, 1).ok()?;
+        if ub < lb {
+            return Some(Vec::new());
+        }
+        let count = usize::try_from(ub.saturating_sub(lb).saturating_add(1))
+            .ok()?
+            .min(65_536);
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        SafeArrayAccessData(psa, &mut raw_ptr).ok()?;
+        let _sa_guard = SafeArrayAccessGuard(psa);
+        if raw_ptr.is_null() {
+            return Some(Vec::new());
+        }
+        let bstrs = std::slice::from_raw_parts(raw_ptr.cast::<*const u16>(), count);
+        let mut out = Vec::with_capacity(count);
+        for &ptr in bstrs {
+            if !ptr.is_null() {
+                if let Ok(s) = PCWSTR(ptr).to_string() {
+                    out.push(s);
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Read-only fallback querying `root\Microsoft\Windows\Defender::MSFT_MpPreference` for fields readable in Medium IL.
+#[must_use]
+pub fn query_defender_preference_wmi() -> Option<DefenderPreferenceWmi> {
+    let _com = init_com_security_guard();
+    let svc = connect_wmi_namespace(r"root\Microsoft\Windows\Defender").ok()?;
+    let wql = BSTR::from("WQL");
+    let q = BSTR::from(
+        "SELECT DisableRealtimeMonitoring, EnableDevDriveProtection, ScanAvgCPULoadFactor, ExclusionPath, ExclusionProcess FROM MSFT_MpPreference",
+    );
+    // SAFETY: read-only Defender WMI query with bounded single-instance fetch.
+    let enm = unsafe {
+        svc.ExecQuery(
+            &wql,
+            &q,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+    }
+    .ok()?;
+    let mut objs: [Option<IWbemClassObject>; 1] = [None];
+    let mut ret = 0u32;
+    // SAFETY: fetches first `MSFT_MpPreference` instance if accessible.
+    let ok = unsafe { enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_ok() && ret > 0 };
+    if !ok {
+        return None;
+    }
+    let obj = objs[0].as_ref()?;
+    let rtp_enabled = get_prop_opt_i64(obj, "DisableRealtimeMonitoring").map(|v| v == 0);
+    let dev_drive_protection = get_prop_opt_i64(obj, "EnableDevDriveProtection").map(|v| v != 0);
+    let scan_avg_cpu_factor =
+        get_prop_opt_i64(obj, "ScanAvgCPULoadFactor").and_then(|v| u32::try_from(v.max(0)).ok());
+    let exclusion_paths_count = read_prop_bstr_vec(obj, "ExclusionPath")
+        .and_then(|v| parse_mp_preference_exclusion_items(&v));
+    let exclusion_procs_count = read_prop_bstr_vec(obj, "ExclusionProcess")
+        .and_then(|v| parse_mp_preference_exclusion_items(&v));
+    Some(DefenderPreferenceWmi {
+        rtp_enabled,
+        dev_drive_protection,
+        scan_avg_cpu_factor,
+        exclusion_paths_count,
+        exclusion_procs_count,
+    })
 }
 
 fn init_com_security_guard() -> Option<ComGuard> {
@@ -700,5 +891,20 @@ mod tests {
         let vols = query_volumes_devdrive_info();
         assert!(!vols.is_empty());
         let _mm = query_mmagent_status();
+    }
+
+    #[test]
+    fn mp_preference_exclusion_sentinel_returns_none_not_fake_zero_or_one() {
+        let masked = vec!["N/A: Must be an administrator to view exclusions".to_owned()];
+        assert_eq!(parse_mp_preference_exclusion_items(&masked), None);
+        assert_eq!(parse_mp_preference_exclusion_items(&[]), Some(0));
+        assert_eq!(
+            parse_mp_preference_exclusion_items(&[
+                r"C:\Maintenance".to_owned(),
+                "   ".to_owned(),
+                r"R:\cargo-build".to_owned()
+            ]),
+            Some(2)
+        );
     }
 }

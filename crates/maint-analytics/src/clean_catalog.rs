@@ -17,6 +17,10 @@ pub enum CatalogPathOrigin {
     AppData(&'static str),
     UserHome(&'static str),
     DevRoot(&'static str),
+    ToolCache {
+        key: &'static str,
+        fallback_home_rel: &'static str,
+    },
 }
 
 /// Unified declarative cleanup/audit rule metadata (`BleachBit CleanerML` + `tw93/Mole` discipline).
@@ -329,7 +333,10 @@ pub const CLEAN_CATALOG: &[CleanRuleEntry] = &[
         id: "B1",
         zone: ScanZone::CachesBlindspot,
         name: "NuGet 包缓存",
-        path_origin: CatalogPathOrigin::UserHome(r".nuget\packages"),
+        path_origin: CatalogPathOrigin::ToolCache {
+            key: "nuget_packages",
+            fallback_home_rel: r".nuget\packages",
+        },
         approval: "按R1",
         action_tier: "T2_CONFIRM",
         elevate: false,
@@ -361,6 +368,17 @@ pub fn resolve_catalog_probes(
                 let Some(dr) = dev_root_opt else { continue };
                 dr.join(rel)
             }
+            CatalogPathOrigin::ToolCache {
+                key,
+                fallback_home_rel,
+            } => maint_core::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS
+                .iter()
+                .find(|s| s.cache_key == key)
+                .and_then(|s| std::env::var(s.env_var).ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(fallback_home_rel)),
         };
         let locked = entry.lock_procs.iter().any(|n| running.contains(n));
         out.push(CatalogProbeSpec {
@@ -396,6 +414,16 @@ fn origin_to_spec(origin: CatalogPathOrigin) -> PathOriginSpec {
         },
         CatalogPathOrigin::DevRoot(rel) => PathOriginSpec::DevRoot {
             rel: rel.to_owned(),
+        },
+        CatalogPathOrigin::ToolCache {
+            key,
+            fallback_home_rel,
+        } => PathOriginSpec::ToolCache {
+            key: (*key).to_owned(),
+            fallback: Some(Box::new(PathOriginSpec::UserHome {
+                rel: (*fallback_home_rel).to_owned(),
+            })),
+            sub: String::new(),
         },
     }
 }

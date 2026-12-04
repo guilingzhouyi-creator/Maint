@@ -241,6 +241,7 @@ impl<'a> CleanRunCtx<'a> {
             });
             return;
         }
+        let canon_before = fs::canonicalize(target).ok();
         let res = remove_tree_safe(self.policy, target, contents_only);
         let a_bytes = dir_or_file_bytes(target);
         let a_mb = round_n(a_bytes as f64 / 1_048_576.0, 2);
@@ -279,7 +280,7 @@ impl<'a> CleanRunCtx<'a> {
             }
         }
         if freed_mb > 0.0 {
-            let drv = gc_drive_key(&target_str, "");
+            let drv = gc_drive_key_from_canonical(canon_before.as_deref(), &target_str);
             let cn = gc_clean_category_name(cur_cat, &target_str);
             self.tot_mb += freed_mb;
             *self.by_drive.entry(drv.clone()).or_insert(0.0) += freed_mb;
@@ -1037,8 +1038,54 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
     }
 }
 
+fn gc_drive_key_from_canonical(canon_before: Option<&Path>, fallback_str: &str) -> String {
+    if let Some(cp) = canon_before {
+        let norm = maint_core::config::normalize_win_path(cp);
+        if !norm.is_empty() {
+            return gc_drive_key(&norm, "");
+        }
+    }
+    gc_drive_key(fallback_str, "")
+}
+
+pub(crate) fn discover_rustup_tmp_roots_with_env(
+    home: &Path,
+    dev_root: Option<&Path>,
+    rustup_home_env: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(rh) = rustup_home_env.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(rh.join("tmp"));
+    }
+    if let Some(dr) = dev_root.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(dr.join(r"rustup\tmp"));
+    }
+    candidates.push(home.join(r".rustup\tmp"));
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in candidates {
+        if !p.is_dir() {
+            continue;
+        }
+        let key = fs::canonicalize(&p)
+            .map(|c| maint_core::config::normalize_win_path(&c).to_ascii_lowercase())
+            .unwrap_or_else(|_| maint_core::config::normalize_win_path(&p).to_ascii_lowercase());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
-    ctx.remove_safe("A13", &Path::new(ctx.home).join(r".rustup\tmp"), true);
+    let rustup_env = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    let dev_root_p = ctx.dev_drv_opt.map(Path::new);
+    for tmp_dir in
+        discover_rustup_tmp_roots_with_env(Path::new(ctx.home), dev_root_p, rustup_env.as_deref())
+    {
+        ctx.remove_safe("A13", &tmp_dir, true);
+    }
     let pw_root = std::env::var("PLAYWRIGHT_BROWSERS_PATH")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1534,5 +1581,35 @@ mod tests {
             .unwrap_or(-1);
         assert_eq!(ev_left, 0);
         assert_eq!(sess_left, 1);
+    }
+
+    #[test]
+    fn discover_rustup_tmp_roots_honors_env_dev_root_and_dedups_canonical_targets() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path().join("home");
+        let dev = td.path().join("dev");
+        let custom_rustup = td.path().join("custom_rustup");
+        assert!(fs::create_dir_all(custom_rustup.join("tmp")).is_ok());
+        assert!(fs::create_dir_all(dev.join(r"rustup\tmp")).is_ok());
+        assert!(fs::create_dir_all(home.join(r".rustup\tmp")).is_ok());
+
+        let roots = discover_rustup_tmp_roots_with_env(&home, Some(&dev), Some(&custom_rustup));
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[0], custom_rustup.join("tmp"));
+
+        // Passing home/.rustup as rustup_home must deduplicate cleanly with fallback
+        let dedup = discover_rustup_tmp_roots_with_env(&home, None, Some(&home.join(".rustup")));
+        assert_eq!(dedup.len(), 1);
+    }
+
+    #[test]
+    fn gc_drive_key_from_canonical_prefers_target_volume_over_junction_letter() {
+        let k = gc_drive_key_from_canonical(
+            Some(Path::new(r"\\?\R:\rustup\tmp")),
+            r"C:\Users\dev\.rustup\tmp",
+        );
+        assert_eq!(k, "R");
     }
 }

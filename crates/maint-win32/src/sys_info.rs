@@ -428,8 +428,8 @@ pub struct DefenderTelemetry {
     pub rtp_enabled: Option<bool>,
     pub dev_drive_protection: Option<bool>,
     pub scan_avg_cpu_factor: Option<u32>,
-    pub exclusion_paths_count: usize,
-    pub exclusion_procs_count: usize,
+    pub exclusion_paths_count: Option<usize>,
+    pub exclusion_procs_count: Option<usize>,
 }
 
 #[must_use]
@@ -451,10 +451,34 @@ pub fn query_defender_telemetry() -> DefenderTelemetry {
         }
     }
     if let Ok(ex) = hklm.open_subkey(REG_DEFENDER_EXCL_PATHS_SUBKEY) {
-        out.exclusion_paths_count = ex.enum_values().count();
+        out.exclusion_paths_count = Some(ex.enum_values().count());
     }
     if let Ok(ep) = hklm.open_subkey(REG_DEFENDER_EXCL_PROCS_SUBKEY) {
-        out.exclusion_procs_count = ep.enum_values().count();
+        out.exclusion_procs_count = Some(ep.enum_values().count());
+    }
+    if out.rtp_enabled.is_none()
+        || out.dev_drive_protection.is_none()
+        || out.scan_avg_cpu_factor.is_none()
+        || out.exclusion_paths_count.is_none()
+        || out.exclusion_procs_count.is_none()
+    {
+        if let Some(wmi) = crate::wmi_storage::query_defender_preference_wmi() {
+            if out.rtp_enabled.is_none() {
+                out.rtp_enabled = wmi.rtp_enabled;
+            }
+            if out.dev_drive_protection.is_none() {
+                out.dev_drive_protection = wmi.dev_drive_protection;
+            }
+            if out.scan_avg_cpu_factor.is_none() {
+                out.scan_avg_cpu_factor = wmi.scan_avg_cpu_factor;
+            }
+            if out.exclusion_paths_count.is_none() {
+                out.exclusion_paths_count = wmi.exclusion_paths_count;
+            }
+            if out.exclusion_procs_count.is_none() {
+                out.exclusion_procs_count = wmi.exclusion_procs_count;
+            }
+        }
     }
     out
 }
@@ -877,5 +901,21 @@ mod tests {
         assert!(!take_wake_requested());
         let shadows = scan_path_executable_collisions(8);
         assert_eq!(shadows.groups.len(), shadows.groups.len().min(8));
+    }
+
+    #[test]
+    fn defender_telemetry_distinguishes_unknown_exclusions_from_zero() {
+        let tel = query_defender_telemetry();
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let reg_paths_readable = hklm.open_subkey(REG_DEFENDER_EXCL_PATHS_SUBKEY).is_ok();
+        let reg_procs_readable = hklm.open_subkey(REG_DEFENDER_EXCL_PROCS_SUBKEY).is_ok();
+        // When HKLM registry access is denied in Medium IL, exclusion counts must stay `None`
+        // unless WMI returns unmasked non-"N/A:" entries, never silently coercing Access Denied -> 0.
+        if !reg_paths_readable {
+            assert_ne!(tel.exclusion_paths_count, Some(0));
+        }
+        if !reg_procs_readable {
+            assert_ne!(tel.exclusion_procs_count, Some(0));
+        }
     }
 }

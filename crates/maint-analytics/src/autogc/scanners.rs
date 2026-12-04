@@ -277,8 +277,55 @@ fn is_kondo_skip_dir(name: &str) -> bool {
     }
     matches!(
         name,
-        ".git" | ".idea" | ".vs" | ".cargo" | ".rustup" | "site-packages" | "fuzz"
+        ".git" | ".idea" | ".vs" | ".cargo" | ".rustup" | ".nuget" | "site-packages" | "fuzz"
     )
+}
+
+fn insert_root_and_canon(roots: &mut HashSet<String>, p: &Path) {
+    let norm = maint_core::config::normalize_win_path(p).to_ascii_lowercase();
+    if !norm.is_empty() {
+        roots.insert(norm);
+    }
+    if let Ok(canon) = fs::canonicalize(p) {
+        let cn = maint_core::config::normalize_win_path(&canon).to_ascii_lowercase();
+        if !cn.is_empty() {
+            roots.insert(cn);
+        }
+    }
+}
+
+pub(crate) fn resolve_toolchain_store_roots_with_env(
+    home: &Path,
+    dev_root: Option<&Path>,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+    nuget_packages: Option<&Path>,
+) -> HashSet<String> {
+    let mut roots = HashSet::new();
+    for env_p in [cargo_home, rustup_home, nuget_packages]
+        .into_iter()
+        .flatten()
+    {
+        if !env_p.as_os_str().is_empty() {
+            insert_root_and_canon(&mut roots, env_p);
+        }
+    }
+    if let Some(dr) = dev_root.filter(|p| !p.as_os_str().is_empty()) {
+        insert_root_and_canon(&mut roots, &dr.join("cargo"));
+        insert_root_and_canon(&mut roots, &dr.join("rustup"));
+        insert_root_and_canon(&mut roots, &dr.join("nuget"));
+    }
+    if !home.as_os_str().is_empty() {
+        insert_root_and_canon(&mut roots, &home.join(".cargo"));
+        insert_root_and_canon(&mut roots, &home.join(".rustup"));
+        insert_root_and_canon(&mut roots, &home.join(".nuget"));
+    }
+    roots
+}
+
+fn is_toolchain_store_root(path: &Path, toolchain_roots: &HashSet<String>) -> bool {
+    let norm = maint_core::config::normalize_win_path(path).to_ascii_lowercase();
+    !norm.is_empty() && toolchain_roots.contains(&norm)
 }
 
 fn is_kondo_monorepo_frontend_src(dir: &Path) -> bool {
@@ -378,10 +425,22 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         }
     }
 
+    let dev_root_opt = policy.resolved_dev_drive();
+    let cargo_env = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let rustup_env = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    let nuget_env = std::env::var_os("NUGET_PACKAGES").map(PathBuf::from);
+    let toolchain_roots = resolve_toolchain_store_roots_with_env(
+        home,
+        dev_root_opt.as_deref(),
+        cargo_env.as_deref(),
+        rustup_env.as_deref(),
+        nuget_env.as_deref(),
+    );
+
     let mut level_dirs: Vec<(PathBuf, usize)> = Vec::new();
     let mut direct_roots: Vec<PathBuf> = Vec::new();
     for (root, depth) in scan_roots {
-        if !root.is_dir() {
+        if !root.is_dir() || is_toolchain_store_root(&root, &toolchain_roots) {
             continue;
         }
         direct_roots.push(root.clone());
@@ -390,7 +449,11 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                 if !ent.is_dir || is_kondo_skip_dir(&ent.name) {
                     continue;
                 }
-                level_dirs.push((root.join(&ent.name), depth - 1));
+                let sub = root.join(&ent.name);
+                if is_toolchain_store_root(&sub, &toolchain_roots) {
+                    continue;
+                }
+                level_dirs.push((sub, depth - 1));
             }
         }
     }
@@ -424,7 +487,9 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                             }
                             let nm = e.file_name().to_str().unwrap_or("");
                             if e.file_type().is_dir() {
-                                if is_kondo_skip_dir(nm) || is_kondo_monorepo_frontend_src(e.path())
+                                if is_kondo_skip_dir(nm)
+                                    || is_toolchain_store_root(e.path(), &toolchain_roots)
+                                    || is_kondo_monorepo_frontend_src(e.path())
                                 {
                                     return false;
                                 }
@@ -1139,6 +1204,7 @@ pub(crate) fn scan_dormant_tools(
     let mut skip_dot: HashSet<String> = [
         ".cargo",
         ".rustup",
+        ".nuget",
         ".gemini",
         ".codex",
         ".claude",
@@ -1176,8 +1242,11 @@ pub(crate) fn scan_dormant_tools(
     .collect();
     let mut skip_r: HashSet<String> = [
         "code",
+        "cargo",
         "cargo-build",
         "cargo-build-nightly",
+        "rustup",
+        "nuget",
         "sccache",
         "uv-cache",
         "npm-cache",
@@ -1192,6 +1261,28 @@ pub(crate) fn scan_dormant_tools(
     )
     .map(str::to_owned)
     .collect();
+    let cargo_env = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let rustup_env = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    let nuget_env = std::env::var_os("NUGET_PACKAGES").map(PathBuf::from);
+    let toolchain_roots = resolve_toolchain_store_roots_with_env(
+        home,
+        dev_root,
+        cargo_env.as_deref(),
+        rustup_env.as_deref(),
+        nuget_env.as_deref(),
+    );
+    for env_p in [&cargo_env, &rustup_env, &nuget_env].into_iter().flatten() {
+        if let Some(leaf) = env_p.file_name().and_then(|s| s.to_str()) {
+            let low = leaf.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                if low.starts_with('.') {
+                    skip_dot.insert(low.clone());
+                }
+                skip_appdata.insert(low.clone());
+                skip_r.insert(low);
+            }
+        }
+    }
     if let Some(leaf) = PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root))
         .file_name()
         .and_then(|s| s.to_str())
@@ -1247,7 +1338,9 @@ pub(crate) fn scan_dormant_tools(
         let low = ent.name.to_ascii_lowercase();
         if ent.name.starts_with('.') && !skip_dot.contains(low.as_str()) {
             let p = home.join(&ent.name);
-            check_dirs.push((format!("~\\{}", ent.name), p, "DotRoot"));
+            if !is_toolchain_store_root(&p, &toolchain_roots) {
+                check_dirs.push((format!("~\\{}", ent.name), p, "DotRoot"));
+            }
         }
     }
     let mut scan_roots: Vec<(PathBuf, String, &'static str)> = vec![
@@ -1280,7 +1373,9 @@ pub(crate) fn scan_dormant_tools(
                 continue;
             }
             let p = base.join(&ent.name);
-            check_dirs.push((format!("{prefix}{}", ent.name), p, scope));
+            if !is_toolchain_store_root(&p, &toolchain_roots) {
+                check_dirs.push((format!("{prefix}{}", ent.name), p, scope));
+            }
         }
     }
 

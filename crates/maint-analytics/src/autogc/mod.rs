@@ -351,6 +351,52 @@ mod tests {
     }
 
     #[test]
+    fn dotless_dev_drive_and_env_toolchain_paths_are_blocked_from_lzx_and_kondo_scans() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path().join("home");
+        let dev = td.path().join("dev");
+        let custom_cargo = td.path().join("env_cargo");
+        let custom_rustup = td.path().join("env_rustup");
+        let pol = maint_core::config::Policy {
+            dev_drive_root: dev.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let matcher = executors::LzxPolicyMatcher::new_with_env(
+            &pol,
+            &home,
+            Some(&dev),
+            Some(&custom_cargo),
+            Some(&custom_rustup),
+            None,
+        );
+        assert!(matcher.is_blocked(&dev.join(r"cargo\bin\rustc.exe")));
+        assert!(matcher.is_blocked(&dev.join(r"cargo\bin\lib\meta.json")));
+        assert!(matcher.is_blocked(&dev.join(r"rustup\toolchains\stable\bin\cargo.txt")));
+        assert!(matcher.is_blocked(&custom_cargo.join(r"bin\helper.bin")));
+        assert!(matcher.is_blocked(&custom_rustup.join(r"toolchains\nightly\lib\data.rlib")));
+        assert!(!matcher.is_blocked(&home.join(r".codex\sessions\2025\01\rollout.jsonl")));
+
+        let skip_roots = super::scanners::resolve_toolchain_store_roots_with_env(
+            &home,
+            Some(&dev),
+            Some(&custom_cargo),
+            Some(&custom_rustup),
+            None,
+        );
+        let dotless_cargo_norm =
+            maint_core::config::normalize_win_path(&dev.join("cargo")).to_ascii_lowercase();
+        let dotless_rustup_norm =
+            maint_core::config::normalize_win_path(&dev.join("rustup")).to_ascii_lowercase();
+        let env_cargo_norm =
+            maint_core::config::normalize_win_path(&custom_cargo).to_ascii_lowercase();
+        assert!(skip_roots.contains(&dotless_cargo_norm));
+        assert!(skip_roots.contains(&dotless_rustup_norm));
+        assert!(skip_roots.contains(&env_cargo_norm));
+    }
+
+    #[test]
     fn boot_quiet_gate_defers_and_preserves_existing_report_when_not_red() {
         let cfg_td = tempfile::tempdir().ok();
         let out_td = tempfile::tempdir().ok();
