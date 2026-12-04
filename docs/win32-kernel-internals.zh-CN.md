@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-04（`v0.14.4+`）
+> 最后验证：2026-12-04（`v0.15.0`）
 >
 > 项目中全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk 与 x86_64 SIMD 指令集。
 
@@ -24,7 +24,7 @@
 ## 2. NT 内存/进程 SoA 与硬件并发采样（`memory_pdh`、`nvml`、`wmi_storage`）
 
 - **单遍无分配进程快照（`ProcessTableSoA`）**：
-  - `snapshot_processes_soa` 调用 `NtQuerySystemInformation(SystemProcessInformation)` 复用 `global_aligned_u64_pool()` 8 字节对齐缓冲区，配合 64-bit SWAR `utf16_ascii_lower_to_stack` 零堆折算文件名，提供 $O(1)$ `build_pid_index()`、`BootSnapshotInput`/`GovernorSpikeInput` 端到端零 AoS 回转直消、无堆分配 ToolHelp 进程探测（`any_process_matches_ci` / `find_matching_process_pids_ci` / `match_process_names_dual_ci`）以及按需惰性 `query_pid_exe_path` / `query_process_command_line`。
+  - `snapshot_processes_soa` 调用 `NtQuerySystemInformation(SystemProcessInformation)` 复用 `global_aligned_u64_pool()` 对齐缓冲区，结合 64-bit SWAR `utf16_ascii_lower_to_stack` 零堆折算文件名、直接解析 `Reserved7[3..=4]` 累计 I/O（`spi_io_transfer_bytes`）、$O(1)$ `build_pid_index()` 与 $O(1)$ `OpenProcess` + `GetExitCodeProcess` 存活判定，以及惰性 `query_pid_exe_path` / `query_process_command_line`。
   - 通过 `query_system_memory_lists`（`NtQuerySystemInformation(80)`）按运行时真实 `system_page_size_bytes()`（`GetSystemInfo`）提取 Standby Priority `0..=7` 与 Modified/Zero 页分布，并通过 `KUSER_SHARED_DATA + 0x08` 实现零系统调用 `read_kuser_interrupt_time_ms()`。
   - 跨 IL 双分型 Standby 救援门控（`evaluate_low_priority_standby_rescue`）：Medium-IL `maintd-user` 在排除 Type-A `Free+Zero` 暴涨后发出零载荷 `NamedEvent` 信号，High-IL `maintd-sys`（`ML;;NW;;;ME` SACL）独立复核 `NtQuerySystemInformation(80)` 才执行 `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)`；受保护 `trim_process_working_set_measured`（`EmptyWorkingSet`）跳过前台窗口 PID、`vmmem*`、高 CPU/IO 活跃进程及核心守护名单。
 - **用户态系统级指标（`PdhAddEnglishCounterW` & `query_os_memory_quick`）**：
@@ -49,7 +49,7 @@
 
 ### `< 0.1 ms` USN 游标与单遍 MFT FRN 全卷索引
 - **零读 USN 增量判断（`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`）**：秒内读取 `(volume_serial, journal_id, next_usn)` 并结合 `cUsnDirtyPrefixes` 生成脏区位掩码，未发生文件变动的 Zone 直接复用缓存。
-- **单遍 MFT FRN 全卷索引与共享快照缓存（`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`）**：在高权限 NTFS 卷上直接流式枚举 `MFT_ENUM_DATA_V0` 记录并按驱动器缓存快照跨阶段复用，供 `maint dedup --scan-backend auto|mft` 使用；遇 ReFS 或 Medium IL 自动无感回落至 `walk_files_worksteal`。
+- **单遍 MFT FRN 全卷索引与共享快照缓存（`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`）**：在高权限 NTFS 卷流式枚举 `MFT_ENUM_DATA_V0` 并使用目录 FRN 路径记忆化加速构建，按驱动器缓存跨阶段复用，遇 ReFS（带无锁盘符缓存）或 Medium IL 自动回落 `walk_files_worksteal`。
 - **顺序预读与簇大小计算（`open_file_sequential_read`、`query_volume_cluster_bytes`）**：`maint dedup` 通过 `FILE_FLAG_SEQUENTIAL_SCAN` 触发 Windows 缓存管理器顺序预读，在旋转机械盘上限制并发并按 LCN 排序；同时提供 `GetDiskFreeSpaceW` 簇对齐函数。
 
 ### 无损压缩、稀疏打孔、CoW 去重与原生 VHDX

@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.14.4+`)
+> Last Verified: 2026-12-04 (`v0.15.0`)
 >
 > `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -63,7 +63,7 @@ Hot paths reuse pre-allocated heap buffers, bounded containers, and amortized st
 - `AlignedU64Pool`: 8-byte aligned `Vec<u64>` slabs for Win32 `FileIdBothDirectoryInfo` and `NtQuerySystemInformation`.
 - `U16ScratchPool`: wide UTF-16 path scratch buffers (`with_wide_nul` stack fast path + `to_extended_wide_into`).
 - `ByteBufferPool` & `RollingStore<T>`: WinHTTP/log streaming chunks paired with high-watermark slack compaction using zero-`Vec<String>` `memchr` reverse byte-slicing.
-- `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, & `RunningStats`: constant-memory PID leak tracking rings, $O(N)$ top-K selection across process/finding pipelines, bounded HTTP session LRU, and sentinel-free trend statistics.
+- `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, & `RunningStats`: constant-memory PID leak tracking rings, $O(N)$ top-K selection across process/finding pipelines, amortized-$O(1)$ indexed HTTP session LRU, and sentinel-free trend statistics.
 - `RegexPool`: compiled regex deduplication across catalog rules, `LoggingPolicy::validate`, `logs/helpers`, and redaction rules.
 
 ### Typed Guarded Paths & Compact Interning (`arena.rs`)

@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for `pc-maintenance-rs` (`v0.14.4+`).
+Canonical protocol specification for `pc-maintenance-rs` (`v0.15.0`).
 
-> Last Verified: 2026-12-04 (`v0.14.4+`)
+> Last Verified: 2026-12-04 (`v0.15.0`)
 
 ---
 
@@ -78,7 +78,7 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
   - `maint_zones`: Manage custom zones, audit rules, AutoGC path rules, `wsl_clean`, and watermarks (`discover_autogc_paths`, `probe_candidate`, `register_*`).
   - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
   - `maint_apply_plan` & `maint_rollback_plan` (`Standard`/`Full`).
-  - `maint_net_config` (`Standard`/`Full`): `get`, `list_presets` (`neutral`, `local_ports`, `proxypair_doh`), `apply_preset`, and `set_config` with LKG validation + daemon hot-reload.
+  - `maint_net_config` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`): `get`, `list_presets` (`neutral`, `local_ports`, `proxypair_doh`), `apply_preset`, and `set_config` with LKG validation + daemon hot-reload.
 - **Standard Dynamic Consolidated Inspector (`Standard` + `Full`)**:
   - `maint_inspect`: Single capability-scoped router (`capabilities`, `daemons`, `tasks`, `context`, `dedup`, `path_collisions`, `eventlog`, `extensions`, plus `net` if opted in, `verify_prod`/`releases` if deployed, and `changelog` on `dev-ops` builds).
 - **Full Granular Compatibility (`Full`)**:
@@ -103,4 +103,4 @@ Bidirectional SSOT parity is enforced between `CONSTRAINT_SPECS` (`crates/maint-
 | **Security & Elevation (`2`)** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`), `CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **Logs, Agents, Inference, WSL & Context (`7`)** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-02` (`T0_READONLY`), `CON-INF-01` (`T1_USER_AUTO_SAFE`), `CON-WSL-01` (`T1_USER_AUTO_SAFE`), `CON-CTX-01` (`T0_READONLY`), `CON-CTX-02` (`T0_READONLY`) |
 
-- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`reports/history-metrics.jsonl`, `reports/runtime-trend.jsonl`, `logs/boot-snapshots.jsonl`, `logs/gc-ledger.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, and `analytics/sessions/usage-ledger.sqlite` (WAL mode with automatic unlocked `VACUUM` at `>= 20%` freelist); `<MAINT_HOME>\logs\deploy-audit.jsonl` records rollouts alongside `<MAINT_HOME>\releases\deployments.jsonl`.
+- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`reports/history-metrics.jsonl`, `reports/runtime-trend.jsonl`, `logs/boot-snapshots.jsonl`, `logs/gc-ledger.jsonl`, `logs/incidents/*.json`, `analytics/sessions/sessions-index.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, and `analytics/sessions/usage-ledger.sqlite` (WAL mode with covering indexes + unlocked `wal_checkpoint(TRUNCATE)` / `VACUUM`); `<MAINT_HOME>\logs\deploy-audit.jsonl` records rollouts via `RollingStore` alongside `<MAINT_HOME>\releases\deployments.jsonl`.

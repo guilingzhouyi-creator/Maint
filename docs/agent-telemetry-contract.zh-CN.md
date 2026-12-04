@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 `pc-maintenance-rs`（`v0.14.4+`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 `pc-maintenance-rs`（`v0.15.0`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-04（`v0.14.4+`）
+> 最后验证：2026-12-04（`v0.15.0`）
 
 ---
 
@@ -78,7 +78,7 @@
   - `maint_zones`：动态查询、校验、试探并增删自定义 Zone、规则、AutoGC 路径、`wsl_clean` 与水位政策。
   - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync`）及禁用 Shell 包装器的 `custom_measures`。
   - `maint_apply_plan` 与 `maint_rollback_plan`（`Standard`/`Full`）。
-  - `maint_net_config`（`Standard`/`Full`）：支持 `get`、`list_presets`（`neutral`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config`，内置 LKG 备份与热更新通知。
+  - `maint_net_config`（`Standard`/`Full`，严格受 `expose_mutation_tools = true` 门控）：支持 `get`、`list_presets`（`neutral`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config`，内置 LKG 备份与热更新通知。
 - **Standard 聚合巡检器（`Standard` + `Full`）**：
   - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`；启用网络时附加 `net`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
 - **Full 细粒度兼容集（`Full`）**：
@@ -103,4 +103,4 @@
 | **安全与提权卫生（`2`）** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`)、`CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **日志、助手、推理、WSL 与上下文（`7`）** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-02` (`T0_READONLY`)、`CON-INF-01` (`T1_USER_AUTO_SAFE`)、`CON-WSL-01` (`T1_USER_AUTO_SAFE`)、`CON-CTX-01` (`T0_READONLY`)、`CON-CTX-02` (`T0_READONLY`) |
 
-- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`）、`state\scan-zones-cache.json`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json` 以及 `analytics\sessions\usage-ledger.sqlite`（WAL 模式，空闲页率 `>= 20%` 自动无锁整理）；部署审计日志记录于 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。
+- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`、`analytics\sessions\sessions-index.jsonl`）、`logs\incidents`、`state\scan-zones-cache.json`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json` 与 `analytics\sessions\usage-ledger.sqlite`（WAL 模式 + 覆盖索引 + 无锁 `wal_checkpoint(TRUNCATE)` / `VACUUM`）；部署审计日志同步经 `RollingStore` 写入 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。

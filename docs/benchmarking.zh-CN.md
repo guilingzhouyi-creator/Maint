@@ -2,7 +2,7 @@
 
 [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与协议契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-04（`v0.14.4+`）
+> 最后验证：2026-12-04（`v0.15.0`）
 
 `pc-maintenance-rs` 建立了一套覆盖微内核热路径、发布体积与真实命令行场景的三层基准验证体系。全部基准指令均已收敛于开发域工具 **`maint-dev.exe`**（`--features dev-ops`），用于检验剥离态生产二进制 `maint.exe`（`--exe-path .\target\release\maint.exe`）。
 
@@ -24,7 +24,7 @@
 
 ---
 
-## 2. `v0.14.4` 基线总览（`benches/baseline.json`）
+## 2. 当前回归基线总览（`benches/baseline.json`）
 
 以下为静默环境下 `5` 轮采样确认、零失败零警告的当前基线中位数记录：
 

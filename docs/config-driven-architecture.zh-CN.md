@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-04（`v0.14.4+`）
+> 最后验证：2026-12-04（`v0.15.0`）
 
 `pc-maintenance-rs` 能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 
@@ -63,7 +63,7 @@ flowchart LR
 - `AlignedU64Pool`：为 `FileIdBothDirectoryInfo` 与 `NtQuerySystemInformation` 提供严格 8 字节对齐的 `[u64]` 缓冲。
 - `U16ScratchPool`：提供栈快速路径（`with_wide_nul`）及 Win32 UTF-16 `\\?\` 长路径临时缓冲（`to_extended_wide_into`）。
 - `ByteBufferPool` 与 `RollingStore<T>`：复用 WinHTTP 与流式读取缓冲，高水位惰性压缩采用零 `Vec<String>` `memchr` 反向切片减少 SSD 写放大。
-- `BoundedRing<T, N>`、`BoundedTopK<T>`、`BoundedLruCache<K, V>` 与 `RunningStats`：提供定长可序列化 PID 泄漏跟踪环、O(N) 堆选截断、有界 LRU Http 会话池与无哨兵流式统计累加器。
+- `BoundedRing<T, N>`、`BoundedTopK<T>`、`BoundedLruCache<K, V>` 与 `RunningStats`：提供定长可序列化 PID/告警环、O(N) 堆选截断、平摊 O(1) 有界 LRU 会话池与无哨兵流式统计累加器。
 - `RegexPool`：统一去重编译清理规则、`LoggingPolicy::validate`、`logs/helpers` 与脱敏规则中的正则表达式。
 
 ### 类型状态防呆与紧凑驻留（`arena.rs`）

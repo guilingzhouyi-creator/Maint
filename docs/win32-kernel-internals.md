@@ -2,7 +2,7 @@
 
 [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-04 (`v0.14.4+`)
+> Last Verified: 2026-12-04 (`v0.15.0`)
 >
 > All OS-specific Windows code lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, and x86_64 SIMD intrinsics.
 
@@ -24,7 +24,7 @@
 ## 2. NT Memory, Process SoA & Hardware Telemetry (`memory_pdh`, `nvml`, `wmi_storage`)
 
 - **Zero-Allocation Single-Pass Process Snapshot (`ProcessTableSoA`)**:
-  - `snapshot_processes_soa` queries `NtQuerySystemInformation(SystemProcessInformation)` into shared `global_aligned_u64_pool()` slabs with `utf16_ascii_lower_to_stack` (`64-bit` SWAR ASCII check + zero-heap stack fold), plus O(1) `build_pid_index()`, end-to-end SoA consumption in `BootSnapshotInput`/`GovernorSpikeInput` (zero AoS round-trip), zero-alloc ToolHelp matching (`any_process_matches_ci` / `find_matching_process_pids_ci` / `match_process_names_dual_ci`), and lazy per-PID `query_pid_exe_path` / `query_process_command_line`.
+  - `snapshot_processes_soa` queries `NtQuerySystemInformation(SystemProcessInformation)` into shared `global_aligned_u64_pool()` slabs with `utf16_ascii_lower_to_stack` (`64-bit` SWAR ASCII check + zero-heap stack fold), extracts cumulative per-process I/O bytes directly from `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]` (`spi_io_transfer_bytes`), provides O(1) `build_pid_index()` and O(1) `OpenProcess` + `GetExitCodeProcess` liveness checks, and runs lazy per-PID `query_pid_exe_path` / `query_process_command_line`.
   - Standby Priority `0..=7` and Modified/Zero page breakdown via `query_system_memory_lists` (`NtQuerySystemInformation(80)`) normalized via live `system_page_size_bytes()` (`GetSystemInfo`) alongside zero-syscall `read_kuser_interrupt_time_ms` (`KUSER_SHARED_DATA + 0x08`).
   - Cross-IL Type-A vs Type-B Standby gating (`evaluate_low_priority_standby_rescue`): Medium-IL `maintd-user` sends zero-payload `NamedEvent` wake signal when `Free+Zero` is dry, and High-IL `maintd-sys` (`ML;;NW;;;ME` SACL) independently verifies `NtQuerySystemInformation(80)` before executing `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)`; gated `trim_process_working_set_measured` (`EmptyWorkingSet`) skips foreground PID, `vmmem*`, active CPU/IO PIDs, and protected names.
 - **Medium-IL Kernel Counters (`PdhAddEnglishCounterW` & `query_os_memory_quick`)**:
@@ -49,7 +49,7 @@
 
 ### Zero-Read USN Journal & MFT FRN Whole-Volume Index
 - **`< 0.1 ms` Dirty Zone Mask (`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`)**: Checks `(volume_serial, journal_id, next_usn)` per drive and tracks `cUsnDirtyPrefixes` so unmutated audit/AutoGC zones skip disk I/O completely.
-- **Single-Pass MFT FRN Volume Index & Shared Cache (`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`)**: Enumerates `MFT_ENUM_DATA_V0` records directly on elevated NTFS volumes, caching drive-level snapshots across `audit` / `dedup` while transparently degrading to `walk_files_worksteal` on ReFS or unprivileged Medium-IL handles.
+- **Single-Pass MFT FRN Volume Index & Shared Cache (`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`)**: Enumerates `MFT_ENUM_DATA_V0` records directly on elevated NTFS volumes with directory FRN path memoization, caching drive-level snapshots across `audit` / `dedup` while degrading transparently to lock-free ReFS-cached work-stealing on ReFS or Medium IL.
 - **Sequential Read-Ahead & Cluster Sizing (`open_file_sequential_read`, `query_volume_cluster_bytes`)**: `maint dedup` opens partial/full hash streams with `FILE_FLAG_SEQUENTIAL_SCAN`, caps rotational HDD hashing concurrency with LCN sorting, and exposes `GetDiskFreeSpaceW` cluster alignment (`align_up_cluster`).
 
 ### Compression, Sparse Hole Punching, Dedup & VHDX
