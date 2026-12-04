@@ -5,6 +5,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-04
+
+### Added
+- **governor,win32**: add standby rescue, idle WS trimming, and WSL three-state telemetry (`15f7418`)
+
+### Fixed
+- **verify**: require sysDaemon mutex only when network_profile or --expect-network-proxy is enabled (`ced98db`)
+  - Gate sysDaemon mutex check in verify-prod on opts.expect_network_proxy or policy.network_profile.enabled while always requiring userDaemon when --expect-daemons is set
+
 ## [0.14.2] - 2026-12-04
 
 ### Fixed

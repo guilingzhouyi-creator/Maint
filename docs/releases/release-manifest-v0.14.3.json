@@ -1,0 +1,352 @@
+{
+  "schema": 1,
+  "version": "0.14.3",
+  "previousVersion": "0.14.2",
+  "releaseDate": "2026-12-04",
+  "generatedAtUtc": "2026-12-04T01:37:21Z",
+  "sourceRange": "v0.14.2..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "",
+  "commits": [
+    {
+      "shortHash": "15f7418",
+      "kind": "feat",
+      "scope": "governor,win32",
+      "description": "add standby rescue, idle WS trimming, and WSL three-state telemetry",
+      "breaking": false,
+      "section": "### Added"
+    },
+    {
+      "shortHash": "ced98db",
+      "kind": "fix",
+      "scope": "verify",
+      "description": "require sysDaemon mutex only when network_profile or --expect-network-proxy is enabled",
+      "details": [
+        "Gate sysDaemon mutex check in verify-prod on opts.expect_network_proxy or policy.network_profile.enabled while always requiring userDaemon when --expect-daemons is set"
+      ],
+      "breaking": false,
+      "section": "### Fixed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.14.2",
+    "toRef": "HEAD",
+    "commitCount": 2,
+    "filesChanged": 21,
+    "insertions": 1709,
+    "deletions": 142,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 5,
+        "insertions": 1022,
+        "deletions": 86,
+        "samplePaths": [
+          "crates/maint-analytics/src/compute_guard.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/governor/mod.rs",
+          "crates/maint-analytics/src/governor/runner.rs",
+          "crates/maint-analytics/src/governor/runtime_guards.rs"
+        ],
+        "allPaths": [
+          "crates/maint-analytics/src/compute_guard.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/governor/mod.rs",
+          "crates/maint-analytics/src/governor/runner.rs",
+          "crates/maint-analytics/src/governor/runtime_guards.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 6,
+        "insertions": 256,
+        "deletions": 32,
+        "samplePaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/memory_pdh/mod.rs",
+          "crates/maint-win32/src/memory_pdh/os_cpu.rs",
+          "crates/maint-win32/src/memory_pdh/processes.rs",
+          "crates/maint-win32/src/sync.rs"
+        ],
+        "allPaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/memory_pdh/mod.rs",
+          "crates/maint-win32/src/memory_pdh/os_cpu.rs",
+          "crates/maint-win32/src/memory_pdh/processes.rs",
+          "crates/maint-win32/src/sync.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 4,
+        "insertions": 218,
+        "deletions": 6,
+        "samplePaths": [
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/lib.rs"
+        ],
+        "allPaths": [
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/lib.rs"
+        ]
+      },
+      {
+        "area": "maintd-sys",
+        "files": 1,
+        "insertions": 188,
+        "deletions": 10,
+        "samplePaths": [
+          "crates/maintd-sys/src/main.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-sys/src/main.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 1,
+        "insertions": 15,
+        "deletions": 4,
+        "samplePaths": [
+          "crates/maint-cli/src/ops_verify.rs"
+        ],
+        "allPaths": [
+          "crates/maint-cli/src/ops_verify.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 4,
+        "insertions": 10,
+        "deletions": 4,
+        "samplePaths": [
+          "docs/config-driven-architecture.md",
+          "docs/config-driven-architecture.zh-CN.md",
+          "docs/win32-kernel-internals.md",
+          "docs/win32-kernel-internals.zh-CN.md"
+        ],
+        "allPaths": [
+          "docs/config-driven-architecture.md",
+          "docs/config-driven-architecture.zh-CN.md",
+          "docs/win32-kernel-internals.md",
+          "docs/win32-kernel-internals.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9368576,
+      "sha256": "cce55af7953785c5ed0a7623ccb1182a15f8052e2a00c83b0f833d60fcb63926",
+      "prevBytes": 9281024,
+      "prevSource": "v0.14.2",
+      "deltaBytes": 87552,
+      "deltaPct": 0.94
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2539008,
+      "sha256": "dd3660058d08c9d5568faf00cc5607d984fab4b549e39c7a55fc00a12fe1301d",
+      "prevBytes": 2497024,
+      "prevSource": "v0.14.2",
+      "deltaBytes": 41984,
+      "deltaPct": 1.68
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4114432,
+      "sha256": "835b6196160e394e260d79f093ae0c9d1be593b42e57dae3809ecc178c67bd90",
+      "prevBytes": 4033536,
+      "prevSource": "v0.14.2",
+      "deltaBytes": 80896,
+      "deltaPct": 2.01
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 1,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 8788480.0,
+        "current": 9368576.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 6.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2343424.0,
+        "current": 2539008.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 8.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 3865600.0,
+        "current": 4114432.0,
+        "maxSla": 9000000.0,
+        "deltaPct": 6.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_idempotent_reingest_1k",
+        "unit": "us",
+        "baseline": 2252.8,
+        "current": 1924.65,
+        "maxSla": 15000.0,
+        "deltaPct": -14.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 200.31,
+        "current": 186.37,
+        "maxSla": 300.0,
+        "deltaPct": -7.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 37.85,
+        "current": 31.93,
+        "maxSla": 200.0,
+        "deltaPct": -15.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 37.01,
+        "current": 30.97,
+        "maxSla": 200.0,
+        "deltaPct": -16.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "mcp_serve_init_list",
+        "unit": "ms",
+        "baseline": 40.04,
+        "current": 35.15,
+        "maxSla": 300.0,
+        "deltaPct": -12.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 1101.85,
+        "current": 1285.71,
+        "maxSla": 2500.0,
+        "deltaPct": 16.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 202.01,
+        "current": 424.08,
+        "maxSla": 2500.0,
+        "deltaPct": 109.9,
+        "status": "WARN"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_memcache_3072_report",
+        "unit": "ms",
+        "baseline": 48.88,
+        "current": 42.37,
+        "maxSla": 750.0,
+        "deltaPct": -13.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 858.53,
+        "current": 452.65,
+        "maxSla": 2000.0,
+        "deltaPct": -47.3,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1585
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 23342
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 378
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "180 passed, 0 failed, 0 ignored across 8 active suites (13 total test targets)",
+      "durationMs": 62332
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 275423
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.14.3` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=1)",
+      "durationMs": 13328
+    }
+  ]
+}
