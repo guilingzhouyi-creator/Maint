@@ -19,7 +19,10 @@ use maint_core::sync::write_atomic_utf8;
 use maint_win32::daemon_rt::{
     create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json,
 };
-use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with};
+use maint_win32::doh::{
+    apply_proxy_hardening_with, ensure_doh_tick_with, remove_wsl_portproxy_with,
+    resolve_wsl_portproxy_listen_port,
+};
 #[cfg(feature = "testing")]
 use maint_win32::network_win::query_service_state;
 use maint_win32::network_win::{
@@ -487,6 +490,24 @@ fn verify_admin_or_exit() -> bool {
     is_current_process_admin()
 }
 
+fn cleanup_wsl_portproxy_for_setup(
+    setup_dir: &Path,
+    sup: &maint_core::config::SupervisorPolicyCfg,
+    svc_log: &Path,
+) {
+    let Some(wsl_port) = resolve_wsl_portproxy_listen_port(setup_dir) else {
+        return;
+    };
+    let (ok, changed) = remove_wsl_portproxy_with(wsl_port, sup);
+    if changed {
+        append_svc_log(
+            svc_log,
+            "INFO",
+            &format!("[PORTPROXY_CLEANUP] listenPort={wsl_port} ok={ok}"),
+        );
+    }
+}
+
 fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let args = Args::parse_cli();
@@ -622,6 +643,12 @@ fn main() {
     if policy.network_profile.enabled {
         let _ = apply_proxy_hardening_with(&policy.network_profile);
         optimize_tcp_stack_once(&policy.network_profile.supervisor_policy, &svc_log);
+    } else {
+        cleanup_wsl_portproxy_for_setup(
+            &setup_dir,
+            &policy.network_profile.supervisor_policy,
+            &svc_log,
+        );
     }
     let doh_thread = if !args.skip_doh {
         Some(spawn_doh_guard_thread(
@@ -842,6 +869,13 @@ fn main() {
                             DEFAULT_BRIDGE_FALLBACK,
                         );
                         stop_all_bridges(&mut child, &cur_pids);
+                        if prev_en && !bridge_enabled {
+                            cleanup_wsl_portproxy_for_setup(
+                                &setup_dir,
+                                &policy.network_profile.supervisor_policy,
+                                &svc_log,
+                            );
+                        }
                         last_port_ready = None;
                         port_down_streak = 0;
                         stable_hits = 0;
@@ -1230,6 +1264,13 @@ fn main() {
         DEFAULT_BRIDGE_FALLBACK,
     );
     stop_all_bridges(&mut child, &final_pids);
+    if !bridge_enabled {
+        cleanup_wsl_portproxy_for_setup(
+            &setup_dir,
+            &policy.network_profile.supervisor_policy,
+            &svc_log,
+        );
+    }
     let clean_ts = now_iso_utc();
     let telem = usn_tracker.collect(&policy.resolved_system_drive());
     write_sys_state_snapshot(

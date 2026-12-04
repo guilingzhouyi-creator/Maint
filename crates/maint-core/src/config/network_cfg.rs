@@ -10,6 +10,8 @@ pub struct PortRole {
     #[serde(rename = "udpPort")]
     pub udp_port: Option<u16>,
     pub band: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
     #[serde(rename = "exposurePolicy")]
     pub exposure_policy: String,
     pub owner: String,
@@ -25,6 +27,8 @@ pub struct BandPlanEntry {
     pub id: String,
     pub range: [u16; 2],
     pub policy: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
     #[serde(rename = "exposurePolicy")]
     pub exposure_policy: String,
     #[serde(rename = "exceptionPorts")]
@@ -38,6 +42,8 @@ pub struct RegisteredService {
     pub name: String,
     pub ports: Vec<u16>,
     pub process: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
     #[serde(rename = "exposurePolicy")]
     pub exposure_policy: String,
     #[serde(rename = "targetPort")]
@@ -146,40 +152,79 @@ impl PortsConfig {
     }
 
     /// Build a neutral, machine-agnostic managed `ports.json` template from observed listening services `(port, proc_name, exposure)`.
+    ///
+    /// Preserves the user's actual scattered numeric port assignments while organizing them into canonical category bands
+    /// (`proxyUpstream`, `proxyRelay`, `aiInference`, `devTooling`, `databaseCache`, `ideRpc`, `systemRuntime`, `localServices`)
+    /// so audit and inspection stay structured even when raw host port numbers are interleaved.
     #[must_use]
     pub fn build_neutral_managed_template(observed: &[(u16, String, String)]) -> Self {
-        let mut reg_svcs = Vec::new();
+        let mut bands: BTreeMap<String, BandInfo> = BTreeMap::new();
+        let mut roles: BTreeMap<String, PortRole> = BTreeMap::new();
+        let mut seen_ports: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+
         for (port, proc_name, exp) in observed {
-            if *port == 0 {
+            if *port == 0 || !seen_ports.insert(*port) {
                 continue;
             }
+            let cls = classify_observed_listener(*port, proc_name, exp);
             let clean_name = proc_name.trim_end_matches(".exe");
             let label = if clean_name.is_empty() {
                 format!("svc-{port}")
             } else {
                 format!("{clean_name}-{port}")
             };
-            reg_svcs.push(RegisteredService {
+            let exp_val = if exp.is_empty() {
+                "LoopbackOnly".to_owned()
+            } else {
+                exp.clone()
+            };
+            let band_entry = bands
+                .entry(cls.band_id.to_owned())
+                .or_insert_with(|| BandInfo {
+                    range: [1024, 49151],
+                    policy: cls.category.default_policy().to_owned(),
+                    registered_services: Vec::new(),
+                });
+            band_entry.registered_services.push(RegisteredService {
                 name: label,
                 ports: vec![*port],
                 process: proc_name.clone(),
-                exposure_policy: if exp.is_empty() {
-                    "LoopbackOnly".to_owned()
-                } else {
-                    exp.clone()
-                },
+                protocol: cls.protocol.to_owned(),
+                exposure_policy: exp_val.clone(),
                 target_port: None,
             });
+            if cls.category == PortAppCategory::ProxyUpstream && !roles.contains_key("upstream") {
+                roles.insert(
+                    "upstream".to_owned(),
+                    PortRole {
+                        port: *port,
+                        udp_port: None,
+                        band: cls.band_id.to_owned(),
+                        protocol: cls.protocol.to_owned(),
+                        exposure_policy: exp_val,
+                        owner: proc_name.clone(),
+                        configurable: true,
+                        where_located: cls.proxy_stack_label.map(str::to_owned),
+                        note: "Auto-discovered local proxy upstream".to_owned(),
+                    },
+                );
+            } else if cls.category == PortAppCategory::ProxyRelay && !roles.contains_key("bridge") {
+                roles.insert(
+                    "bridge".to_owned(),
+                    PortRole {
+                        port: *port,
+                        udp_port: None,
+                        band: cls.band_id.to_owned(),
+                        protocol: cls.protocol.to_owned(),
+                        exposure_policy: exp_val,
+                        owner: proc_name.clone(),
+                        configurable: true,
+                        where_located: cls.proxy_stack_label.map(str::to_owned),
+                        note: "Auto-discovered local proxy relay".to_owned(),
+                    },
+                );
+            }
         }
-        let mut bands = BTreeMap::new();
-        bands.insert(
-            "localServices".to_owned(),
-            BandInfo {
-                range: [1024, 49151],
-                policy: "RegisteredLocalServices".to_owned(),
-                registered_services: reg_svcs,
-            },
-        );
         Self {
             schema: 4,
             block: "host-local-ports".to_owned(),
@@ -188,13 +233,16 @@ impl PortsConfig {
                 .next()
                 .unwrap_or("2026-12-02")
                 .to_owned(),
+            roles,
             band_plan: vec![BandPlanEntry {
                 id: "localServices".to_owned(),
                 range: [1024, 49151],
                 policy: "RegisteredLocalServices".to_owned(),
+                protocol: "tcp".to_owned(),
                 exposure_policy: "LoopbackOnly".to_owned(),
                 exception_ports: Vec::new(),
-                note: "Normalized host local service port inventory".to_owned(),
+                note: "Disjoint OS user-port range covering categorized normalized bands"
+                    .to_owned(),
             }],
             bands,
             ..Default::default()
@@ -211,6 +259,7 @@ impl PortsConfig {
                 port: 7897,
                 udp_port: None,
                 band: "coreProxy".to_owned(),
+                protocol: "mixed".to_owned(),
                 exposure_policy: "LoopbackOnly".to_owned(),
                 owner: "verge-mihomo".to_owned(),
                 configurable: true,
@@ -224,6 +273,7 @@ impl PortsConfig {
                 port: 8329,
                 udp_port: None,
                 band: "bridgeRelay".to_owned(),
+                protocol: "tcp-relay".to_owned(),
                 exposure_policy: "LoopbackOnly".to_owned(),
                 owner: "ProxyBridge_CLI".to_owned(),
                 configurable: true,
@@ -380,4 +430,492 @@ pub struct DnsHealthState {
     pub first_fail_at: String,
     #[serde(rename = "cooldownUntil")]
     pub cooldown_until: String,
+}
+
+/// Canonical domain category used by the internal O(1) port normalization table.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum PortAppCategory {
+    ProxyUpstream,
+    ProxyRelay,
+    AiInference,
+    Database,
+    IdeRpc,
+    DevServer,
+    SystemRuntime,
+    #[default]
+    LocalService,
+}
+
+impl PortAppCategory {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProxyUpstream => "ProxyUpstream",
+            Self::ProxyRelay => "ProxyRelay",
+            Self::AiInference => "AiInference",
+            Self::Database => "Database",
+            Self::IdeRpc => "IdeRpc",
+            Self::DevServer => "DevServer",
+            Self::SystemRuntime => "SystemRuntime",
+            Self::LocalService => "LocalService",
+        }
+    }
+
+    #[must_use]
+    pub const fn band_id(self) -> &'static str {
+        match self {
+            Self::ProxyUpstream => "proxyUpstream",
+            Self::ProxyRelay => "proxyRelay",
+            Self::AiInference => "aiInference",
+            Self::Database => "databaseCache",
+            Self::IdeRpc => "ideRpc",
+            Self::DevServer => "devTooling",
+            Self::SystemRuntime => "systemRuntime",
+            Self::LocalService => "localServices",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_policy(self) -> &'static str {
+        match self {
+            Self::ProxyUpstream | Self::ProxyRelay => "ProxyManaged",
+            Self::AiInference | Self::DevServer | Self::Database | Self::IdeRpc => {
+                "RegisteredDeveloperServices"
+            }
+            Self::SystemRuntime => "SystemReserved",
+            Self::LocalService => "RegisteredLocalServices",
+        }
+    }
+
+    #[must_use]
+    pub fn from_label(raw: &str) -> Self {
+        match raw.trim() {
+            "ProxyUpstream" | "proxyUpstream" | "coreProxy" => Self::ProxyUpstream,
+            "ProxyRelay" | "proxyRelay" | "bridgeRelay" => Self::ProxyRelay,
+            "AiInference" | "aiInference" => Self::AiInference,
+            "Database" | "databaseCache" => Self::Database,
+            "IdeRpc" | "ideRpc" => Self::IdeRpc,
+            "DevServer" | "devTooling" => Self::DevServer,
+            "SystemRuntime" | "systemRuntime" => Self::SystemRuntime,
+            _ => Self::LocalService,
+        }
+    }
+}
+
+/// Result of classifying one observed `(port, process, exposure)` listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortClassification {
+    pub category: PortAppCategory,
+    pub band_id: &'static str,
+    pub protocol: &'static str,
+    pub proxy_stack_id: Option<&'static str>,
+    pub proxy_stack_label: Option<&'static str>,
+}
+
+/// Match a process name against known proxy/relay client definitions (`KNOWN_PROXY_STACK_SPECS`).
+#[must_use]
+pub fn detect_proxy_stack_for_process(
+    proc_name: &str,
+) -> Option<&'static crate::config::catalog::KnownProxyStackSpec> {
+    let low = proc_name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    crate::config::catalog::KNOWN_PROXY_STACK_SPECS
+        .iter()
+        .find(|spec| spec.process_names.iter().any(|p| low.contains(p)))
+}
+
+/// Classify an observed host listener into a normalized domain category, band, and protocol.
+#[must_use]
+pub fn classify_observed_listener(
+    port: u16,
+    proc_name: &str,
+    _exposure: &str,
+) -> PortClassification {
+    if let Some(spec) = detect_proxy_stack_for_process(proc_name) {
+        let cat = if spec.is_bridge {
+            PortAppCategory::ProxyRelay
+        } else {
+            PortAppCategory::ProxyUpstream
+        };
+        return PortClassification {
+            category: cat,
+            band_id: cat.band_id(),
+            protocol: spec.default_protocol,
+            proxy_stack_id: Some(spec.id),
+            proxy_stack_label: Some(spec.label),
+        };
+    }
+
+    let low = proc_name.trim().to_ascii_lowercase();
+    for rule in crate::config::catalog::KNOWN_PORT_APP_RULES {
+        if low.contains(rule.process_substr) {
+            return PortClassification {
+                category: PortAppCategory::from_label(rule.category_id),
+                band_id: rule.band_id,
+                protocol: rule.protocol,
+                proxy_stack_id: None,
+                proxy_stack_label: None,
+            };
+        }
+    }
+
+    if port > 0 && port < 1024 {
+        return PortClassification {
+            category: PortAppCategory::SystemRuntime,
+            band_id: PortAppCategory::SystemRuntime.band_id(),
+            protocol: "tcp",
+            proxy_stack_id: None,
+            proxy_stack_label: None,
+        };
+    }
+
+    let protocol = match port {
+        53 | 5353 => "dns",
+        80 | 8000 | 8080 | 3000 | 5173 => "http",
+        443 | 8443 => "https",
+        5432 => "postgres",
+        6379 => "redis",
+        3306 => "mysql",
+        _ => "tcp",
+    };
+    PortClassification {
+        category: PortAppCategory::LocalService,
+        band_id: PortAppCategory::LocalService.band_id(),
+        protocol,
+        proxy_stack_id: None,
+        proxy_stack_label: None,
+    }
+}
+
+/// Canonical entry inside [`NormalizedPortMap`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedPortEntry {
+    pub port: u16,
+    pub process: String,
+    pub category: PortAppCategory,
+    pub band: String,
+    pub protocol: String,
+    pub exposure_policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub managed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_stack_id: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// Detected desktop proxy / relay endpoint discovered dynamically or from config.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedProxyEndpoint {
+    pub stack_id: String,
+    pub label: String,
+    pub process: String,
+    pub port: u16,
+    pub protocol: String,
+    pub is_bridge: bool,
+    pub managed: bool,
+}
+
+/// Compact serializable summary of [`NormalizedPortMap`] for audit, `maint_net_config`, and disclosure.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedPortSummary {
+    pub total_ports: usize,
+    pub managed_ports: usize,
+    pub probed_ports: usize,
+    pub categories: BTreeMap<String, usize>,
+    pub detected_proxy_endpoints: Vec<DetectedProxyEndpoint>,
+    pub entries: Vec<NormalizedPortEntry>,
+}
+
+/// Unified O(1) internal port lookup and normalization table ("散而不乱").
+///
+/// Maps arbitrary scattered numeric ports `0..=65535` to canonical entries via a dense index vector
+/// while grouping entries deterministically by domain category and protocol.
+#[derive(Debug, Clone)]
+pub struct NormalizedPortMap {
+    slots: Vec<Option<u16>>,
+    entries: Vec<NormalizedPortEntry>,
+    by_category: BTreeMap<PortAppCategory, Vec<u16>>,
+    detected_proxies: Vec<DetectedProxyEndpoint>,
+}
+
+impl NormalizedPortMap {
+    /// Build a unified O(1) port map combining configured `ports.json` (when present) and live listeners.
+    #[must_use]
+    pub fn from_ports_and_observed(
+        cfg: Option<&PortsConfig>,
+        observed: &[(u16, String, String)],
+    ) -> Self {
+        let mut by_port: BTreeMap<u16, NormalizedPortEntry> = BTreeMap::new();
+
+        if let Some(pc) = cfg {
+            for (role_name, rv) in &pc.roles {
+                if rv.port == 0 {
+                    continue;
+                }
+                let cls = classify_observed_listener(rv.port, &rv.owner, &rv.exposure_policy);
+                let cat = if role_name.eq_ignore_ascii_case("bridge")
+                    || rv.band.eq_ignore_ascii_case("bridgeRelay")
+                {
+                    PortAppCategory::ProxyRelay
+                } else if role_name.eq_ignore_ascii_case("upstream")
+                    || rv.band.eq_ignore_ascii_case("coreProxy")
+                {
+                    PortAppCategory::ProxyUpstream
+                } else if rv.band.trim().is_empty() {
+                    cls.category
+                } else {
+                    PortAppCategory::from_label(&rv.band)
+                };
+                let protocol = if rv.protocol.trim().is_empty() {
+                    cls.protocol.to_owned()
+                } else {
+                    rv.protocol.trim().to_owned()
+                };
+                by_port.insert(
+                    rv.port,
+                    NormalizedPortEntry {
+                        port: rv.port,
+                        process: rv.owner.clone(),
+                        category: cat,
+                        band: if rv.band.trim().is_empty() {
+                            cat.band_id().to_owned()
+                        } else {
+                            rv.band.clone()
+                        },
+                        protocol,
+                        exposure_policy: rv.exposure_policy.clone(),
+                        role: Some(role_name.clone()),
+                        managed: true,
+                        proxy_stack_id: cls.proxy_stack_id.map(str::to_owned),
+                        note: rv.note.clone(),
+                    },
+                );
+            }
+
+            for (band_name, band_info) in &pc.bands {
+                for svc in &band_info.registered_services {
+                    for &sp in &svc.ports {
+                        if sp == 0 || by_port.contains_key(&sp) {
+                            continue;
+                        }
+                        let cls =
+                            classify_observed_listener(sp, &svc.process, &svc.exposure_policy);
+                        let cat = if band_name.trim().is_empty() {
+                            cls.category
+                        } else {
+                            PortAppCategory::from_label(band_name)
+                        };
+                        let protocol = if svc.protocol.trim().is_empty() {
+                            cls.protocol.to_owned()
+                        } else {
+                            svc.protocol.trim().to_owned()
+                        };
+                        by_port.insert(
+                            sp,
+                            NormalizedPortEntry {
+                                port: sp,
+                                process: svc.process.clone(),
+                                category: cat,
+                                band: band_name.clone(),
+                                protocol,
+                                exposure_policy: svc.exposure_policy.clone(),
+                                role: None,
+                                managed: true,
+                                proxy_stack_id: cls.proxy_stack_id.map(str::to_owned),
+                                note: svc.name.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        for (port, proc_name, exp) in observed {
+            if *port == 0 {
+                continue;
+            }
+            if let Some(existing) = by_port.get_mut(port) {
+                if existing.process.trim().is_empty() && !proc_name.trim().is_empty() {
+                    existing.process = proc_name.clone();
+                }
+                if existing.proxy_stack_id.is_none() {
+                    existing.proxy_stack_id =
+                        detect_proxy_stack_for_process(proc_name).map(|s| s.id.to_owned());
+                }
+                continue;
+            }
+            let cls = classify_observed_listener(*port, proc_name, exp);
+            by_port.insert(
+                *port,
+                NormalizedPortEntry {
+                    port: *port,
+                    process: proc_name.clone(),
+                    category: cls.category,
+                    band: cls.band_id.to_owned(),
+                    protocol: cls.protocol.to_owned(),
+                    exposure_policy: if exp.is_empty() {
+                        "LoopbackOnly".to_owned()
+                    } else {
+                        exp.clone()
+                    },
+                    role: None,
+                    managed: false,
+                    proxy_stack_id: cls.proxy_stack_id.map(str::to_owned),
+                    note: String::new(),
+                },
+            );
+        }
+
+        let mut entries: Vec<NormalizedPortEntry> = by_port.into_values().collect();
+        entries.sort_by(|a, b| {
+            a.category
+                .cmp(&b.category)
+                .then_with(|| a.port.cmp(&b.port))
+        });
+        // Cap cleanly at u16::MAX so slot index conversion never truncates.
+        entries.truncate(usize::from(u16::MAX));
+
+        let mut slots = vec![None; 65_536];
+        let mut by_category: BTreeMap<PortAppCategory, Vec<u16>> = BTreeMap::new();
+        let mut detected_proxies = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Ok(idx_u16) = u16::try_from(idx) {
+                slots[usize::from(entry.port)] = Some(idx_u16);
+                by_category.entry(entry.category).or_default().push(idx_u16);
+            }
+            if let Some(spec) = detect_proxy_stack_for_process(&entry.process) {
+                detected_proxies.push(DetectedProxyEndpoint {
+                    stack_id: spec.id.to_owned(),
+                    label: spec.label.to_owned(),
+                    process: entry.process.clone(),
+                    port: entry.port,
+                    protocol: entry.protocol.clone(),
+                    is_bridge: spec.is_bridge,
+                    managed: entry.managed,
+                });
+            }
+        }
+
+        Self {
+            slots,
+            entries,
+            by_category,
+            detected_proxies,
+        }
+    }
+
+    /// Strict O(1) lookup by numeric port.
+    #[must_use]
+    pub fn lookup(&self, port: u16) -> Option<&NormalizedPortEntry> {
+        let idx = self.slots.get(usize::from(port)).copied().flatten()?;
+        self.entries.get(usize::from(idx))
+    }
+
+    /// Return all normalized entries belonging to a domain category in sorted order.
+    #[must_use]
+    pub fn entries_in_category(&self, cat: PortAppCategory) -> Vec<&NormalizedPortEntry> {
+        self.by_category
+            .get(&cat)
+            .map(|idxs| {
+                idxs.iter()
+                    .filter_map(|&i| self.entries.get(usize::from(i)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[NormalizedPortEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn detected_proxies(&self) -> &[DetectedProxyEndpoint] {
+        &self.detected_proxies
+    }
+
+    /// Produce a clean categorized summary ("散而不乱") suitable for JSON APIs and audits.
+    #[must_use]
+    pub fn summary(&self) -> NormalizedPortSummary {
+        let mut categories = BTreeMap::new();
+        for (cat, idxs) in &self.by_category {
+            categories.insert(cat.as_str().to_owned(), idxs.len());
+        }
+        let managed_ports = self.entries.iter().filter(|e| e.managed).count();
+        let total_ports = self.entries.len();
+        NormalizedPortSummary {
+            total_ports,
+            managed_ports,
+            probed_ports: total_ports.saturating_sub(managed_ports),
+            categories,
+            detected_proxy_endpoints: self.detected_proxies.clone(),
+            entries: self.entries.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_port_map_handles_scattered_ports_and_custom_proxies_in_o1() {
+        let observed = vec![
+            (10808, "v2rayN.exe".to_owned(), "LoopbackOnly".to_owned()),
+            (
+                3435,
+                "llama-server.exe".to_owned(),
+                "LoopbackOnly".to_owned(),
+            ),
+            (5432, "postgres.exe".to_owned(), "LoopbackOnly".to_owned()),
+            (3000, "node.exe".to_owned(), "LoopbackOnly".to_owned()),
+            (2080, "sing-box.exe".to_owned(), "LoopbackOnly".to_owned()),
+        ];
+        let map = NormalizedPortMap::from_ports_and_observed(None, &observed);
+        assert_eq!(
+            map.lookup(10808).map(|e| e.category),
+            Some(PortAppCategory::ProxyUpstream)
+        );
+        assert_eq!(
+            map.lookup(10808).and_then(|e| e.proxy_stack_id.as_deref()),
+            Some("v2rayn")
+        );
+        assert_eq!(
+            map.lookup(2080).and_then(|e| e.proxy_stack_id.as_deref()),
+            Some("sing-box")
+        );
+        assert_eq!(
+            map.lookup(3435).map(|e| e.category),
+            Some(PortAppCategory::AiInference)
+        );
+        assert_eq!(
+            map.lookup(5432).map(|e| e.category),
+            Some(PortAppCategory::Database)
+        );
+        assert_eq!(
+            map.lookup(3000).map(|e| e.category),
+            Some(PortAppCategory::DevServer)
+        );
+        assert_eq!(map.detected_proxies().len(), 2);
+
+        let tpl = PortsConfig::build_neutral_managed_template(&observed);
+        assert!(tpl.bands.contains_key("proxyUpstream"));
+        assert!(tpl.bands.contains_key("aiInference"));
+        assert!(tpl.bands.contains_key("databaseCache"));
+        assert!(tpl.bands.contains_key("devTooling"));
+        assert_eq!(tpl.band_plan.len(), 1);
+        assert!(matches!(
+            tpl.roles.get("upstream").map(|r| r.port),
+            Some(2080 | 10808)
+        ));
+    }
 }

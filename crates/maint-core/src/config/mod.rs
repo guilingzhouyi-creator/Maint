@@ -21,9 +21,11 @@ pub use governance_cfg::{
 };
 pub use logging_cfg::{DistillCfg, LifecycleCfg, LoggingPolicy};
 pub use network_cfg::{
-    BandInfo, BandPlanEntry, ClientBindingFormat, ClientPortBinding, DnsDohConfig, DnsHealthState,
-    DohEndpointSet, DohRotationCfg, EphemeralPolicies, ExternalDynamicSvc, PortRole, PortsBridges,
-    PortsConfig, RegisteredService, RetiredPort, WslPortProxyCfg,
+    classify_observed_listener, detect_proxy_stack_for_process, BandInfo, BandPlanEntry,
+    ClientBindingFormat, ClientPortBinding, DetectedProxyEndpoint, DnsDohConfig, DnsHealthState,
+    DohEndpointSet, DohRotationCfg, EphemeralPolicies, ExternalDynamicSvc, NormalizedPortEntry,
+    NormalizedPortMap, NormalizedPortSummary, PortAppCategory, PortClassification, PortRole,
+    PortsBridges, PortsConfig, RegisteredService, RetiredPort, WslPortProxyCfg,
 };
 pub use policy::{
     AgentAdapterSpec, AutoGcCfg, CleanBehaviorCfg, ContextGovCfg, CustomCommandMeasureSpec,
@@ -36,7 +38,7 @@ pub use policy::{
     DEFAULT_A6_MIN_REPORT_MB, DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB,
     DEFAULT_CARGO_CAP_RED_MB, DEFAULT_CARGO_CAP_YELLOW_MB, DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,
     DEFAULT_CARGO_INCREMENTAL_WINDOW_H, DEFAULT_CARGO_SWEEP_DAYS_GREEN,
-    DEFAULT_CARGO_SWEEP_DAYS_PRESSURE, DEFAULT_DORMANT_ARTIFACT_MIN_MB,
+    DEFAULT_CARGO_SWEEP_DAYS_PRESSURE, DEFAULT_CASCADE_NO_PROXY, DEFAULT_DORMANT_ARTIFACT_MIN_MB,
     DEFAULT_DORMANT_MIN_AGE_DAYS, DEFAULT_DORMANT_TOOL_MIN_MB, DEFAULT_GOV_C_LOW_COOLDOWN_H,
     DEFAULT_GOV_R_YELLOW_COOLDOWN_H, DEFAULT_M1_FULL_GB, DEFAULT_M1_HEALTHY_GB,
     DEFAULT_M2_HEALTHY_GB, DEFAULT_M3_HEALTHY_GB, DEFAULT_M4_HEALTHY_GB,
@@ -49,6 +51,7 @@ pub use policy::{
     DEFAULT_SQLITE_VACUUM_MIN_WAL_MB, DEFAULT_TIER1_MAX_ITEM_GB, DEFAULT_TREND_MAX_ROWS,
     DEFAULT_TREND_MIN_INTERVAL_SEC, DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB, DEFAULT_WATERMARK_RED_GB,
     DEFAULT_WATERMARK_RED_PCT, DEFAULT_WATERMARK_YELLOW_GB, DEFAULT_WATERMARK_YELLOW_PCT,
+    DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use prefix_trie::PathPrefixTrie;
 pub use session_cfg::{

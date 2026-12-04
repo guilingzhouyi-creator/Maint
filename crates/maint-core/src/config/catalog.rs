@@ -586,6 +586,206 @@ pub const KNOWN_AGENT_STORE_SPECS: &[KnownAgentStoreSpec] = &[
     },
 ];
 
+/// Declarative desktop proxy client / relay metadata shared across discovery and normalization.
+#[derive(Debug, Clone, Copy)]
+pub struct KnownProxyStackSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub process_names: &'static [&'static str],
+    pub default_ports: &'static [u16],
+    pub default_protocol: &'static str,
+    pub is_bridge: bool,
+}
+
+/// Canonical supported desktop proxy & relay descriptors (Clash-agnostic).
+pub const KNOWN_PROXY_STACK_SPECS: &[KnownProxyStackSpec] = &[
+    KnownProxyStackSpec {
+        id: "clash-verge",
+        label: "Clash Verge / Mihomo",
+        process_names: &["verge-mihomo", "clash-verge", "mihomo", "clash"],
+        default_ports: &[7890, 7897, 9090, 9097],
+        default_protocol: "mixed",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "v2rayn",
+        label: "v2rayN / Xray",
+        process_names: &["v2rayn", "xray", "v2ray"],
+        default_ports: &[10808, 10809, 10810],
+        default_protocol: "socks5+http",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "sing-box",
+        label: "sing-box",
+        process_names: &["sing-box"],
+        default_ports: &[2080, 10808, 17890],
+        default_protocol: "mixed",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "nekoray",
+        label: "Nekoray / NekoBox",
+        process_names: &["nekobox", "nekobox_core", "nekoray"],
+        default_ports: &[2080, 2081],
+        default_protocol: "mixed",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "flclash",
+        label: "FlClash",
+        process_names: &["flclash", "flclashcore"],
+        default_ports: &[7890, 9090],
+        default_protocol: "mixed",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "shadowsocks",
+        label: "Shadowsocks",
+        process_names: &["ss-local", "sslocal", "shadowsocks"],
+        default_ports: &[1080],
+        default_protocol: "socks5",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "hysteria",
+        label: "Hysteria / Naive / Surge",
+        process_names: &["hysteria", "naive", "surge-cli"],
+        default_ports: &[1080, 6152, 6153],
+        default_protocol: "mixed",
+        is_bridge: false,
+    },
+    KnownProxyStackSpec {
+        id: "proxybridge",
+        label: "ProxyBridge Relay",
+        process_names: &["proxybridge_cli", "proxybridge"],
+        default_ports: &[8329],
+        default_protocol: "tcp-relay",
+        is_bridge: true,
+    },
+];
+
+/// Declarative process-to-domain classification rule for scattered listening ports.
+#[derive(Debug, Clone, Copy)]
+pub struct KnownPortAppRule {
+    pub process_substr: &'static str,
+    pub category_id: &'static str,
+    pub band_id: &'static str,
+    pub protocol: &'static str,
+}
+
+/// Canonical process/category classification rules (covers AI, Dev, DB, IDE/RPC, System).
+pub const KNOWN_PORT_APP_RULES: &[KnownPortAppRule] = &[
+    KnownPortAppRule {
+        process_substr: "ollama",
+        category_id: "AiInference",
+        band_id: "aiInference",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "llama",
+        category_id: "AiInference",
+        band_id: "aiInference",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "vllm",
+        category_id: "AiInference",
+        band_id: "aiInference",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "lm studio",
+        category_id: "AiInference",
+        band_id: "aiInference",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "postgres",
+        category_id: "Database",
+        band_id: "databaseCache",
+        protocol: "postgres",
+    },
+    KnownPortAppRule {
+        process_substr: "redis",
+        category_id: "Database",
+        band_id: "databaseCache",
+        protocol: "redis",
+    },
+    KnownPortAppRule {
+        process_substr: "mysqld",
+        category_id: "Database",
+        band_id: "databaseCache",
+        protocol: "mysql",
+    },
+    KnownPortAppRule {
+        process_substr: "mongod",
+        category_id: "Database",
+        band_id: "databaseCache",
+        protocol: "mongodb",
+    },
+    KnownPortAppRule {
+        process_substr: "antigravity",
+        category_id: "IdeRpc",
+        band_id: "ideRpc",
+        protocol: "grpc+http",
+    },
+    KnownPortAppRule {
+        process_substr: "rust-analyzer",
+        category_id: "IdeRpc",
+        band_id: "ideRpc",
+        protocol: "lsp-tcp",
+    },
+    KnownPortAppRule {
+        process_substr: "code",
+        category_id: "IdeRpc",
+        band_id: "ideRpc",
+        protocol: "ipc-tcp",
+    },
+    KnownPortAppRule {
+        process_substr: "node",
+        category_id: "DevServer",
+        band_id: "devTooling",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "bun",
+        category_id: "DevServer",
+        band_id: "devTooling",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "deno",
+        category_id: "DevServer",
+        band_id: "devTooling",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "python",
+        category_id: "DevServer",
+        band_id: "devTooling",
+        protocol: "http",
+    },
+    KnownPortAppRule {
+        process_substr: "svchost",
+        category_id: "SystemRuntime",
+        band_id: "systemRuntime",
+        protocol: "rpc",
+    },
+    KnownPortAppRule {
+        process_substr: "lsass",
+        category_id: "SystemRuntime",
+        band_id: "systemRuntime",
+        protocol: "rpc",
+    },
+    KnownPortAppRule {
+        process_substr: "system",
+        category_id: "SystemRuntime",
+        band_id: "systemRuntime",
+        protocol: "smb-tcp",
+    },
+];
+
 /// Zero-allocation canonical path resolver rooted at `<MAINT_HOME>`.
 #[derive(Debug, Clone, Copy)]
 pub struct HomePaths<'a> {

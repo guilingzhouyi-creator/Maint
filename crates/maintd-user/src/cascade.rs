@@ -4,8 +4,8 @@ use maint_core::now_iso_utc;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::network_win::{
     broadcast_setting_change, cleanup_cascade_proxy_artifacts, notify_wininet_proxy_changed,
-    probe_proxy_hygiene, read_cascade_proxy_state, winhttp_request, write_cascade_proxy_state,
-    CascadeProxyState,
+    parse_curlrc_loopback_proxy, probe_proxy_hygiene, read_cascade_proxy_state, winhttp_request,
+    write_cascade_proxy_state, CascadeProxyState,
 };
 use maint_win32::os_env::write_maint_event;
 use maint_win32::reg_helpers::reg_set_str_if_diff;
@@ -117,6 +117,49 @@ pub(crate) fn sync_wsl_timezone(
     }
 }
 
+/// Decide whether to write a managed single-line `proxy = "..."` `.curlrc` / `_curlrc` file.
+///
+/// Returns `(should_write, custom_user_file_preserved)`. Multi-line or user-customized files are never overwritten.
+#[must_use]
+pub(crate) fn plan_curlrc_write(existing: Option<&str>, want: &str) -> (bool, bool) {
+    let Some(raw) = existing else {
+        return (true, false);
+    };
+    if raw.trim().is_empty() {
+        return (true, false);
+    }
+    let (_port, single_managed) = parse_curlrc_loopback_proxy(raw);
+    if single_managed {
+        (raw.trim() != want.trim(), false)
+    } else {
+        (false, true)
+    }
+}
+
+pub(crate) fn teardown_stale_upstream_port(
+    old_port: u16,
+    wsl_proxy_script: &str,
+    no_proxy: &str,
+    log_path: &Path,
+    dry_run: bool,
+) {
+    if old_port == 0 {
+        return;
+    }
+    let cleaned =
+        cleanup_cascade_proxy_artifacts(Some(old_port), wsl_proxy_script, no_proxy, true, dry_run);
+    if cleaned.any_changed() {
+        append_user_log(
+            log_path,
+            "INFO",
+            &format!(
+                "[CASCADE_PORT_SWITCH_CLEANUP] oldPort={old_port} dryRun={dry_run} env={:?} curlrc={:?} wininetCleared={}",
+                cleaned.removed_env_vars, cleaned.removed_curlrc_files, cleaned.cleared_wininet_proxy
+            ),
+        );
+    }
+}
+
 pub(crate) struct ProxyStateCtx<'a> {
     pub enable: bool,
     pub upstream_port: u16,
@@ -143,6 +186,8 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
     let proxy_url = format!("http://127.0.0.1:{upstream_port}");
     let mut env_changed = false;
     let mut inet_changed = false;
+    let mut curlrc_changed = false;
+    let mut cleanup_inet_broadcasted = false;
 
     if enable {
         if let Ok((env_k, _)) = hkcu.create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
@@ -182,16 +227,26 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
         }
         if let Ok(home) = std::env::var("USERPROFILE") {
             let home_p = PathBuf::from(home);
+            let want = format!("proxy = \"{proxy_url}\"\n");
             for fname in [".curlrc", "_curlrc"] {
                 let p = home_p.join(fname);
-                let want = format!("proxy = \"{proxy_url}\"\n");
-                let cur = fs::read_to_string(&p).unwrap_or_default();
-                if cur.trim() != want.trim() {
-                    let _ = write_atomic_utf8(&p, &want);
+                let existing = fs::read_to_string(&p).ok();
+                let (should_write, preserved) = plan_curlrc_write(existing.as_deref(), &want);
+                if should_write {
+                    if write_atomic_utf8(&p, &want).is_ok() {
+                        curlrc_changed = true;
+                    }
+                } else if preserved {
+                    append_user_log(
+                        log_path,
+                        "WARN",
+                        &format!("Cascade UP: preserved custom user {fname} (non-managed directives present)"),
+                    );
                 }
             }
         }
     } else {
+        let mut override_changed = false;
         if let Ok(ie) = hkcu.open_subkey_with_flags(
             maint_win32::constants::REG_INTERNET_SETTINGS_SUBKEY,
             KEY_READ | KEY_WRITE,
@@ -200,19 +255,40 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
                 let dedup = dedup_semicolon_list(&po);
                 if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok()
                 {
-                    inet_changed = true;
+                    override_changed = true;
                 }
             }
         }
+        let recorded_port = read_cascade_proxy_state(ctx.cascade_state_path)
+            .filter(|s| s.cascade_owned && s.upstream_port > 0)
+            .map(|s| s.upstream_port);
+        let cleanup_port = recorded_port.or((upstream_port > 0).then_some(upstream_port));
         let cleaned = cleanup_cascade_proxy_artifacts(
-            Some(upstream_port),
+            cleanup_port,
             wsl_proxy_script,
             ctx.no_proxy,
             true,
             false,
         );
         env_changed |= cleaned.env_changed;
-        inet_changed |= cleaned.inet_changed;
+        cleanup_inet_broadcasted = cleaned.inet_changed;
+        inet_changed |= cleaned.inet_changed || override_changed;
+        curlrc_changed |= !cleaned.removed_curlrc_files.is_empty();
+        if let Some(old_p) = recorded_port {
+            if upstream_port > 0 && old_p != upstream_port {
+                let cleaned_cur = cleanup_cascade_proxy_artifacts(
+                    Some(upstream_port),
+                    wsl_proxy_script,
+                    ctx.no_proxy,
+                    true,
+                    false,
+                );
+                env_changed |= cleaned_cur.env_changed;
+                cleanup_inet_broadcasted |= cleaned_cur.inet_changed;
+                inet_changed |= cleaned_cur.inet_changed;
+                curlrc_changed |= !cleaned_cur.removed_curlrc_files.is_empty();
+            }
+        }
     }
 
     let _ = write_cascade_proxy_state(
@@ -275,16 +351,18 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
         }
     }
 
-    if env_changed {
+    // `cleanup_cascade_proxy_artifacts(..., dry_run = false)` already broadcasts on env/inet edits;
+    // only broadcast here when `enable == true` or `ProxyOverride` changed independently.
+    if enable && env_changed {
         broadcast_setting_change("Environment");
     }
     if intl_changed {
         broadcast_setting_change("intl");
     }
-    if inet_changed {
+    if inet_changed && (enable || !cleanup_inet_broadcasted) {
         notify_wininet_proxy_changed();
     }
-    if env_changed || inet_changed || intl_changed {
+    if env_changed || inet_changed || intl_changed || curlrc_changed {
         append_user_log(
             log_path,
             "INFO",
@@ -394,4 +472,32 @@ pub(crate) fn probe_exit_geoip(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_curlrc_write;
+
+    #[test]
+    fn plan_curlrc_write_preserves_custom_user_directives() {
+        let want = "proxy = \"http://127.0.0.1:8329\"\n";
+        assert_eq!(plan_curlrc_write(None, want), (true, false));
+        assert_eq!(plan_curlrc_write(Some("  \n"), want), (true, false));
+        assert_eq!(plan_curlrc_write(Some(want), want), (false, false));
+        assert_eq!(
+            plan_curlrc_write(Some("proxy = \"http://127.0.0.1:7897\"\n"), want),
+            (true, false)
+        );
+        assert_eq!(
+            plan_curlrc_write(
+                Some("proxy = \"http://127.0.0.1:8329\"\ninsecure\nconnect-timeout = 10\n"),
+                want
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            plan_curlrc_write(Some("proxy = \"http://corp-proxy.internal:8080\"\n"), want),
+            (false, true)
+        );
+    }
 }

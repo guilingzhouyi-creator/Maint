@@ -1,12 +1,12 @@
 use super::common::{
-    append_dns_log, delete_doh_well_known_server, enforce_browser_policies_with,
-    ensure_doh_template, find_primary_adapter, test_dns_resolve_udp_or_os, DnsAppliedState,
-    DnsBaseline,
+    append_dns_log, delete_doh_well_known_server, ensure_doh_template, find_primary_adapter,
+    remove_wsl_portproxy_with, resolve_wsl_portproxy_listen_port, test_dns_resolve_udp_or_os,
+    DnsAppliedState, DnsBaseline,
 };
 use crate::constants::{REG_TCPIP6_INTERFACES_PREFIX, REG_TCPIP_INTERFACES_PREFIX};
 use crate::network_win::{
-    adapter_dns_by_family, broadcast_setting_change, flush_dns_resolver_cache,
-    notify_wininet_proxy_changed, query_active_adapters, reset_winhttp_default_proxy,
+    adapter_dns_by_family, cleanup_cascade_proxy_artifacts, cleanup_dead_wininet_entries,
+    flush_dns_resolver_cache, query_active_adapters, reset_winhttp_default_proxy,
     set_interface_dns_servers, test_doh_template_endpoint_for,
 };
 use crate::os_env::is_current_process_admin;
@@ -17,7 +17,7 @@ use maint_core::sync::write_atomic_utf8;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
+use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
 
 #[derive(Debug, Clone)]
@@ -288,9 +288,24 @@ pub struct DohRestoreOpts {
     pub fallback_iana_tz: Option<String>,
 }
 
+#[must_use]
+fn collect_static_ipv6_restore_servers(baseline: Option<&DnsBaseline>) -> Vec<String> {
+    let Some(b) = baseline else {
+        return Vec::new();
+    };
+    if !b.ipv6_mode.eq_ignore_ascii_case("static") {
+        return Vec::new();
+    }
+    b.ipv6
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Restore OS DNS settings back to `dns-baseline.json` (or DHCP) and opt out cleanly under [`NetworkProfileCfg`].
 pub fn restore_dns_baseline_with(
-    _setup_dir: &Path,
+    setup_dir: &Path,
     archive_dir: &Path,
     opts: DohRestoreOpts,
     net_cfg: &NetworkProfileCfg,
@@ -358,20 +373,7 @@ pub fn restore_dns_baseline_with(
         .collect();
     let _ = set_interface_dns_servers(&adapter.guid, false, &ips4);
 
-    let v6mode = baseline
-        .as_ref()
-        .map(|b| b.ipv6_mode.as_str())
-        .unwrap_or("dhcp");
-    let ips6: Vec<String> = if v6mode == "static" {
-        baseline
-            .as_ref()
-            .and_then(|b| b.ipv6.first())
-            .cloned()
-            .into_iter()
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let ips6 = collect_static_ipv6_restore_servers(baseline.as_ref());
     let _ = set_interface_dns_servers(&adapter.guid, true, &ips6);
 
     let mut servers: HashSet<String> = HashSet::new();
@@ -403,21 +405,22 @@ pub fn restore_dns_baseline_with(
     for s in servers {
         delete_doh_well_known_server(&s);
     }
-    let _ = enforce_browser_policies_with(&net_cfg.doh_policy, &mut |_| {});
 
     if opts.full {
         let _ = reset_winhttp_default_proxy();
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(env_k) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
-            for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_OPTIONS"] {
-                let _ = env_k.delete_value(v);
-            }
-            let wsl_script = net_cfg.resolved_wsl_proxy_script();
-            if !wsl_script.is_empty()
-                && env_k.get_value::<String, _>("BASH_ENV").ok().as_deref() == Some(wsl_script)
-            {
-                let _ = env_k.delete_value("BASH_ENV");
-            }
+        let _ = cleanup_cascade_proxy_artifacts(
+            None,
+            net_cfg.resolved_wsl_proxy_script(),
+            net_cfg.http_client.resolved_no_proxy(),
+            true,
+            false,
+        );
+        if let Some(wsl_port) = resolve_wsl_portproxy_listen_port(setup_dir).or_else(|| {
+            archive_dir
+                .parent()
+                .and_then(resolve_wsl_portproxy_listen_port)
+        }) {
+            let _ = remove_wsl_portproxy_with(wsl_port, &net_cfg.supervisor_policy);
         }
         let stamp = format!(
             "{}Z user rollback\n",
@@ -434,6 +437,8 @@ pub fn restore_dns_baseline_with(
         } else {
             let _ = fs::remove_file(&tz_iana_file);
         }
+    } else {
+        let _ = cleanup_dead_wininet_entries(None, false);
     }
 
     let stamp = format!(
@@ -442,16 +447,6 @@ pub fn restore_dns_baseline_with(
     );
     let _ = write_atomic_utf8(&flag_file, &stamp);
     let _ = flush_dns_resolver_cache();
-    if let Ok(ie) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-        crate::constants::REG_INTERNET_SETTINGS_SUBKEY,
-        KEY_READ | KEY_WRITE,
-    ) {
-        if ie.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1 {
-            let _ = ie.set_value("ProxyEnable", &0u32);
-        }
-    }
-    notify_wininet_proxy_changed();
-    broadcast_setting_change("Environment");
 
     std::thread::sleep(std::time::Duration::from_secs(1));
     let ok = net_cfg
@@ -477,4 +472,33 @@ pub fn restore_dns_baseline(
     opts: DohRestoreOpts,
 ) -> Result<i32> {
     restore_dns_baseline_with(setup_dir, archive_dir, opts, &NetworkProfileCfg::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_static_ipv6_restore_servers_preserves_all_entries() {
+        let bl = DnsBaseline {
+            interface_index: 1,
+            interface_alias: "Ethernet".to_owned(),
+            ipv4_mode: "dhcp".to_owned(),
+            ipv6_mode: "static".to_owned(),
+            ipv6: vec![
+                "2001:4860:4860::8888".to_owned(),
+                "2001:4860:4860::8844".to_owned(),
+                " ".to_owned(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            collect_static_ipv6_restore_servers(Some(&bl)),
+            vec![
+                "2001:4860:4860::8888".to_owned(),
+                "2001:4860:4860::8844".to_owned()
+            ]
+        );
+        assert!(collect_static_ipv6_restore_servers(None).is_empty());
+    }
 }

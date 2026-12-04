@@ -261,6 +261,18 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     },
                     &net_cfg,
                 )?;
+                if full && rc != 2 {
+                    let _ = maint_win32::write_cascade_proxy_state(
+                        &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
+                        &maint_win32::CascadeProxyState {
+                            schema: 1,
+                            cascade_owned: false,
+                            upstream_port: 0,
+                            wsl_proxy_script: net_cfg.resolved_wsl_proxy_script().to_owned(),
+                            updated_utc: maint_core::now_iso_utc(),
+                        },
+                    );
+                }
                 Ok(if rc == 0 { 0 } else { 1 })
             }
             DohCmd::Nudge { setup_dir } => {

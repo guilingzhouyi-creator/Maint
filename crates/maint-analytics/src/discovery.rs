@@ -11,7 +11,9 @@ use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::dxgi_gpu::query_video_adapters_fast;
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
-use maint_win32::memory_pdh::{any_process_matches_ci, snapshot_processes_soa};
+use maint_win32::memory_pdh::{
+    any_process_matches_ci, snapshot_processes, snapshot_processes_soa, WinProcessInfo,
+};
 use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
@@ -217,38 +219,36 @@ pub fn probe_capabilities(
     };
 
     let (tcp_rows, _) = query_tcp_table();
-    let proc_by_pid: std::collections::HashMap<u32, &str> = procs_soa
-        .pids
-        .iter()
-        .zip(procs_soa.names.iter())
-        .map(|(&pid, nm)| (pid, nm.as_str()))
-        .collect();
-    let mut seen_listen: std::collections::BTreeSet<(u16, String)> =
-        std::collections::BTreeSet::new();
-    let mut discovered_listeners: Vec<(u16, String, String)> = Vec::new();
-    let mut listening_ports_sample: Vec<String> = Vec::new();
-    for r in tcp_rows
-        .into_iter()
-        .filter(|r| r.state == 2 && r.local_port > 0)
-    {
-        let pname = proc_by_pid
-            .get(&r.pid)
+    let discovered_listeners = collect_observed_listeners_pairs(
+        procs_soa
+            .pids
+            .iter()
             .copied()
-            .unwrap_or("system")
-            .to_owned();
-        if !seen_listen.insert((r.local_port, pname.clone())) {
-            continue;
+            .zip(procs_soa.names.iter().map(|n| n.as_str())),
+        &tcp_rows,
+    );
+    let ports_cfg_opt = setup_dir_opt
+        .as_ref()
+        .filter(|d| d.join("ports.json").is_file())
+        .and_then(|d| maint_core::cached_ports_config(&d.join("ports.json")).ok());
+    let port_map = maint_core::NormalizedPortMap::from_ports_and_observed(
+        ports_cfg_opt.as_deref(),
+        &discovered_listeners,
+    );
+    let port_summary = port_map.summary();
+    let mut detected_proxy_apps = Vec::new();
+    for ep in &port_summary.detected_proxy_endpoints {
+        let tag = format!("{} ({}/{})", ep.label, ep.port, ep.protocol);
+        if !detected_proxy_apps.contains(&tag) {
+            detected_proxy_apps.push(tag);
         }
-        let exposure = if r.local_addr == "127.0.0.1" || r.local_addr == "::1" {
-            "LoopbackOnly".to_owned()
-        } else {
-            "LocalOrLan".to_owned()
-        };
-        if listening_ports_sample.len() < 16 {
-            listening_ports_sample.push(format!("{}:{}({})", r.local_addr, r.local_port, pname));
-        }
-        discovered_listeners.push((r.local_port, pname, exposure));
     }
+    let listening_ports_sample: Vec<String> = discovered_listeners
+        .iter()
+        .take(16)
+        .map(|(port, pname, exp)| format!("{port}({pname}/{exp})"))
+        .collect();
+    let listener_cnt = discovered_listeners.len();
     let currently_managed = proxy_enabled;
     let disclosure_needed = !currently_managed
         && policy
@@ -265,7 +265,6 @@ pub fn probe_capabilities(
             }
         },
     );
-    let listener_cnt = seen_listen.len();
     let network_disclosure = NetworkManagementDisclosure {
         disclosure_needed,
         currently_managed,
@@ -278,8 +277,18 @@ pub fn probe_capabilities(
             "local_ports".to_owned(),
             "proxypair_doh".to_owned(),
         ],
+        detected_proxy_apps,
+        normalized_categories: port_summary.categories,
+        recommended_protocols: vec![
+            "http".to_owned(),
+            "socks5".to_owned(),
+            "mixed".to_owned(),
+            "dns".to_owned(),
+            "tcp".to_owned(),
+            "udp".to_owned(),
+        ],
         prompt_summary: format!(
-            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s). Default remains neutral; choose whether Maint should normalize and manage local network ports & stack policies via `maint init --network-mode managed|skip|preset` (--network-preset local_ports|proxypair_doh) or MCP `maint_net_config`."
+            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s) and normalized them internally. Default remains neutral (zero Clash/third-party assumptions; inactive probe still builds the internal O(1) NormalizedPortMap); choose custom bands/protocols/proxy stacks via `maint init --network-mode managed|skip|preset` (--network-preset local_ports|proxypair_doh) or MCP `maint_net_config`."
         ),
         discovered_listeners,
     };
@@ -401,6 +410,69 @@ pub struct ExtensionDiscoveryReport {
     pub process_families: BTreeMap<String, String>,
     pub wsl_ignored_daemon_args: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// Collect unique `(port, process_name, exposure_policy)` listeners from `(pid, process_name)` pairs.
+fn collect_observed_listeners_pairs<'a>(
+    procs: impl Iterator<Item = (u32, &'a str)>,
+    tcp_rows: &[maint_win32::network_win::TcpRow],
+) -> Vec<(u16, String, String)> {
+    let proc_by_pid: std::collections::HashMap<u32, &'a str> = procs.collect();
+    let mut seen: std::collections::BTreeSet<(u16, String)> = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for r in tcp_rows.iter().filter(|r| r.state == 2 && r.local_port > 0) {
+        let pname = proc_by_pid
+            .get(&r.pid)
+            .copied()
+            .unwrap_or("system")
+            .to_owned();
+        if !seen.insert((r.local_port, pname.clone())) {
+            continue;
+        }
+        let exposure = if r.local_addr == "127.0.0.1" || r.local_addr == "::1" {
+            "LoopbackOnly".to_owned()
+        } else {
+            "LocalOrLan".to_owned()
+        };
+        out.push((r.local_port, pname, exposure));
+    }
+    out
+}
+
+/// Collect unique `(port, process_name, exposure_policy)` listeners from live process + TCP snapshots.
+#[must_use]
+pub fn collect_observed_listeners(
+    procs: &[WinProcessInfo],
+    tcp_rows: &[maint_win32::network_win::TcpRow],
+) -> Vec<(u16, String, String)> {
+    collect_observed_listeners_pairs(procs.iter().map(|p| (p.pid, p.name.as_str())), tcp_rows)
+}
+
+/// Build an internal O(1) [`maint_core::NormalizedPortMap`] from optional `ports.json` + live listeners.
+#[must_use]
+pub fn build_live_normalized_port_map(
+    ports_cfg: Option<&maint_core::PortsConfig>,
+    procs: Option<&[WinProcessInfo]>,
+    tcp_rows: Option<&[maint_win32::network_win::TcpRow]>,
+) -> maint_core::NormalizedPortMap {
+    let owned_procs;
+    let procs_ref = match procs {
+        Some(p) => p,
+        None => {
+            owned_procs = snapshot_processes(false);
+            &owned_procs
+        }
+    };
+    let owned_tcp;
+    let tcp_ref = match tcp_rows {
+        Some(t) => t,
+        None => {
+            owned_tcp = query_tcp_table().0;
+            &owned_tcp
+        }
+    };
+    let observed = collect_observed_listeners(procs_ref, tcp_ref);
+    maint_core::NormalizedPortMap::from_ports_and_observed(ports_cfg, &observed)
 }
 
 fn known_discoverable_adapters(main_dir: &Path) -> Vec<AgentAdapterSpec> {

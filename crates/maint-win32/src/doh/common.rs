@@ -348,6 +348,63 @@ pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
     ensure_wsl_portproxy_with(wsl_port, upstream_port, &SupervisorPolicyCfg::default())
 }
 
+/// Resolve configured WSL PortProxy listen port from `<setup_dir>/ports.json`, if present.
+#[must_use]
+pub fn resolve_wsl_portproxy_listen_port(setup_dir: &Path) -> Option<u16> {
+    let ports_path = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
+    maint_core::cached_ports_config(&ports_path)
+        .ok()
+        .and_then(|pc| pc.bridges.wsl_port_proxy.as_ref().map(|w| w.port))
+        .filter(|&p| p > 0)
+}
+
+/// Remove Maint-managed High-IL WSL2 `0.0.0.0:<wsl_port>` `PortProxy` listener and firewall rule.
+///
+/// Returns `(clean_or_removed, changed)`. Returns `(false, false)` if elevation is required.
+pub fn remove_wsl_portproxy_with(wsl_port: u16, sup: &SupervisorPolicyCfg) -> (bool, bool) {
+    if wsl_port == 0 {
+        return (true, false);
+    }
+    let has_portproxy = query_portproxy_target(wsl_port).is_some();
+    if !is_current_process_admin() {
+        return (!has_portproxy, false);
+    }
+    let mut changed = false;
+    let mut pp_ok = true;
+    if has_portproxy {
+        pp_ok = crate::os_env::run_command_capture_bounded(
+            "netsh.exe",
+            &[
+                "interface",
+                "portproxy",
+                "delete",
+                "v4tov4",
+                &format!("listenport={wsl_port}"),
+                "listenaddress=0.0.0.0",
+            ],
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .is_some_and(|(ok, _)| ok);
+        if pp_ok {
+            changed = true;
+        }
+    }
+    let prefix = if sup.portproxy_fw_rule_prefix.trim().is_empty() {
+        "Maint WSL proxy"
+    } else {
+        sup.portproxy_fw_rule_prefix.trim()
+    };
+    if delete_firewall_rule(&format!("{prefix} {wsl_port}")) {
+        changed = true;
+    }
+    (pp_ok, changed)
+}
+
+pub fn remove_wsl_portproxy(wsl_port: u16) -> (bool, bool) {
+    remove_wsl_portproxy_with(wsl_port, &SupervisorPolicyCfg::default())
+}
+
 pub(super) fn find_primary_adapter() -> Option<NetworkAdapterInfo> {
     let adapters = query_active_adapters();
     if let Some(best_idx) = query_best_ipv4_interface_index() {

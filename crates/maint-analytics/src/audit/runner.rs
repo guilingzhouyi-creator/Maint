@@ -1,8 +1,8 @@
 use super::evaluator::classify_constraints;
 use super::hw_probe::{build_m6_value, collect_hardware_telemetry, summarize_process_telemetry};
 use super::net_sec::{
-    build_network_section, build_security_section, discover_host_vhdx_and_largest_wsl,
-    run_wsl_audit_script,
+    build_network_section, build_quick_network_section, build_security_section,
+    discover_host_vhdx_and_largest_wsl, run_wsl_audit_script,
 };
 use super::probe_helpers::{
     build_triage_value, compute_drive_space, extract_drive_prefix, load_or_refresh_sessions,
@@ -232,9 +232,13 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
             build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok(),
         )
     };
-    let net_val = matches!(opts.scope, AuditScope::Full | AuditScope::Network)
-        .then(|| build_network_section(&policy, &hw.procs, &out_dir))
-        .transpose()?;
+    let net_val = if matches!(opts.scope, AuditScope::Full | AuditScope::Network) {
+        Some(build_network_section(&policy, &hw.procs, &out_dir)?)
+    } else if opts.scope == AuditScope::Quick {
+        Some(build_quick_network_section(&policy, &out_dir))
+    } else {
+        None
+    };
     let sec_val = (matches!(opts.scope, AuditScope::Full | AuditScope::Security))
         .then(|| build_security_section(&policy, opts.main_dir));
     #[cfg(feature = "sqlite-sessions")]

@@ -1672,6 +1672,12 @@ fn handle_maint_net_config(
             } else {
                 None
             };
+            let normalized_port_map = maint_analytics::discovery::build_live_normalized_port_map(
+                ports.as_ref(),
+                None,
+                None,
+            )
+            .summary();
             Ok(json!({
                 "ok": true,
                 "networkSsotPath": current_policy.network_ssot_path,
@@ -1679,6 +1685,7 @@ fn handle_maint_net_config(
                 "networkProfile": current_policy.network_profile,
                 "portsConfig": ports,
                 "dnsDohConfig": doh,
+                "normalizedPortMap": normalized_port_map,
                 "networkDisclosure": cap.network_disclosure,
                 "poolStats": maint_core::all_core_pool_stats(),
             }))
@@ -1848,6 +1855,7 @@ fn handle_maint_net_config(
             }
 
             let mut proxy_cleanup_val = Value::Null;
+            let mut port_proxy_cleanup_val = Value::Null;
             if mutated && !simulated.network_profile.enabled {
                 let cascade_state_p =
                     out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE);
@@ -1878,6 +1886,28 @@ fn handle_maint_net_config(
                         proxy_cleanup_val = v;
                     }
                 }
+                if let Some(wsl_port) = maint_win32::resolve_wsl_portproxy_listen_port(&sdir) {
+                    let admin = maint_win32::os_env::is_current_process_admin();
+                    if admin {
+                        let (ok, changed) = maint_win32::remove_wsl_portproxy_with(
+                            wsl_port,
+                            &simulated.network_profile.supervisor_policy,
+                        );
+                        port_proxy_cleanup_val = json!({
+                            "port": wsl_port,
+                            "elevated": true,
+                            "cleanOrRemoved": ok,
+                            "changed": changed,
+                        });
+                    } else {
+                        port_proxy_cleanup_val = json!({
+                            "port": wsl_port,
+                            "elevated": false,
+                            "delegatedToSysHotReload": true,
+                            "manualFallback": "maint doh restore --full (Admin)",
+                        });
+                    }
+                }
             }
 
             let hot_reload = if mutated {
@@ -1897,6 +1927,7 @@ fn handle_maint_net_config(
                 "portsConfigWritten": mutated && next_ports_opt.is_some(),
                 "dohConfigWritten": mutated && next_doh_opt.is_some(),
                 "proxyCleanup": proxy_cleanup_val,
+                "portProxyCleanup": port_proxy_cleanup_val,
                 "hotReloadSignaled": hot_reload,
             }))
         }

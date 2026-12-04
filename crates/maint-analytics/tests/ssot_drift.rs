@@ -25,7 +25,7 @@ const BUNDLED_MATRIX_JSON: &str = r#"{
     { "id": "CON-PORT-01", "tier": "S3_HIGH", "rule": "Port band disjoint" },
     { "id": "CON-PORT-02", "tier": "S3_HIGH", "rule": "Excluded port clearance" },
     { "id": "CON-PORT-03", "tier": "S3_HIGH", "rule": "LoopbackOnly binding check" },
-    { "id": "CON-PORT-04", "tier": "S4_CRITICAL", "rule": "ProxyBridge + WinDivert live" },
+    { "id": "CON-PORT-04", "tier": "S4_CRITICAL", "rule": "Proxy supervision live when active & loopback proxyHygiene clean" },
     { "id": "CON-ELEV-01", "tier": "S3_HIGH", "rule": "Highest tasks registered" },
     { "id": "CON-ELEV-02", "tier": "S2_MEDIUM", "rule": "Admin scripts guarded & clean temp" },
     { "id": "CON-LOG-01", "tier": "S2_MEDIUM", "rule": "Incident bundles & gz logs" },

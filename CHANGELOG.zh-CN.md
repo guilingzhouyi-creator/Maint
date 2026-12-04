@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **跨代理 `O(1)` 内置端口规范化映射表与首次安装协议/端口段公示**：在 `maint-core` / `maint-analytics` 新增声明式代理客户端清单 `KNOWN_PROXY_STACK_SPECS`（统一识别 `v2rayN`/`Xray`、`sing-box`、`Nekoray`、`FlClash`、`Shadowsocks`、`Hysteria`/`Surge`、`Clash Verge`/`Mihomo` 与 `ProxyBridge`）及应用分类规则 `KNOWN_PORT_APP_RULES`；新增 65,536 槽位 `O(1)` `NormalizedPortMap`，无论用户处于中立探测模式还是自定义 `ports.json` 模式（在 `PortRole` / `BandPlanEntry` / `RegisteredService` 新增可选 `protocol` 字段），均可将外部散乱混杂的监听端口映射为“散而不乱”的规范域分类与端口视图；同步升级 `PortsConfig::build_neutral_managed_template`、`NetworkManagementDisclosure`、`maint_net_config("get")`（`normalizedPortMap`）与网络审计输出（`normalizedPorts`）。
+
+### 问题修复（Fixed）
+- **修复 `maintd-user` 级联启停不对称、自定义 `.curlrc` 覆写与旧端口漏清（`#12`）**：`Cascade UP` 写入 `.curlrc` / `_curlrc` 前先校验是否为单行托管格式，保护用户自定义多行配置不被覆盖；消除 `Cascade DOWN` 对 `WM_SETTINGCHANGE` / `WinINET` 的重复广播并补全 `removed_curlrc_files` 日志条件；热重载切换 `upstream_port` 时按持久化的旧端口先行退场并收敛至 `maint-core` SSOT 常量。
+- **修复 `maint doh restore` 误删非环回代理、遗漏清理项与 IPv6 截断（`#13`）**：`--full` 恢复路径收口至 `cleanup_cascade_proxy_artifacts`（保护企业/非环回代理与自定义 `NODE_OPTIONS`，并彻底清理 `NO_PROXY`、`WSLENV(BASH_ENV)`、单行 `.curlrc`/`_curlrc` 与环回 PAC），非 `--full` 路径仅经 `cleanup_dead_wininet_entries` 清除失活环回代理；保留全部静态 `DnsBaseline.ipv6` 地址而不再截断为 `.first()`；移除恢复过程中的浏览器策略重施；CLI `maint doh restore --full` 同步重置 `state\cascade-proxy-state.json`。
+- **修复切换为中性模式时 High-IL WSL `PortProxy` 与防火墙规则滞留（`#14`）**：新增 `remove_wsl_portproxy_with` 与 `delete_firewall_rule` 对称清理，并接入 `maintd-sys`（禁用态启动/热重载/关闭）、`restore_dns_baseline_with --full` 与 `maint_net_config` 停用分支。
+- **修复 `CON-PORT-04` SSOT 漂移、`Quick` 快速巡检盲区与 `triage` 动作分流（`#15`）**：同步 `GovernanceMatrix::default_baseline()` 与 `ssot_drift` 中的 `CON-PORT-04` 描述；为默认 `maint audit --scope Quick` 接入轻量 `probe_proxy_hygiene` 并输出 `CON-PORT-04` 约束行；为脏 `proxyHygiene` 失败生成 `maint doh restore --full` 可执行修复建议并更新双语契约文档。
+
 ## [0.17.1] - 2026-12-04
 
 ### 问题修复（Fixed）

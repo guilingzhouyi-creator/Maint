@@ -7,6 +7,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Proxy-Agnostic O(1) Internal Port Normalization Map & First-Install Protocol/Band Disclosure**: Added declarative `KNOWN_PROXY_STACK_SPECS` (supporting `v2rayN`/`Xray`, `sing-box`, `Nekoray`, `FlClash`, `Shadowsocks`, `Hysteria`/`Surge`, `Clash Verge`/`Mihomo`, `ProxyBridge`) and `KNOWN_PORT_APP_RULES`, an O(1) 65,536-slot `NormalizedPortMap` unifying configured `ports.json` entries (with `protocol` metadata on `PortRole`/`BandPlanEntry`/`RegisteredService`) and live listener probes in neutral mode, categorized `PortsConfig::build_neutral_managed_template` generation preserving scattered user ports cleanly without `bandPlan` overlap, and enriched `NetworkManagementDisclosure` / `maint_net_config("get")` / `audit` reports (`normalizedPorts`, `normalizedPortMap`).
+
+### Fixed
+- **Symmetric Cascade Lifecycle & `.curlrc` Preservation (`#12`)**: Preserved custom/multi-line `%USERPROFILE%\.curlrc` / `_curlrc` files on `Cascade UP`, eliminated redundant `WM_SETTINGCHANGE`/`WinINET` broadcasts on `Cascade DOWN`, added missing `removed_curlrc_files` logging, tore down stale persisted `upstream_port` bindings across hot-reloads, and converged hardcoded WSL/NO_PROXY literals onto `maint-core` SSOT constants.
+- **Safe `maint doh restore` & Full Static IPv6/Proxy Convergence (`#13`)**: Switched `restore_dns_baseline_with --full` to `cleanup_cascade_proxy_artifacts` (preserving non-loopback corporate proxies while cleaning `NO_PROXY`, `WSLENV(BASH_ENV)`, managed `.curlrc`/`_curlrc`, and loopback PAC overrides), switched non-`--full` restore to dead/loopback-only `cleanup_dead_wininet_entries`, preserved all static `DnsBaseline.ipv6` addresses instead of only `.first()`, removed browser policy re-enforcement during restore, and synchronized `state\cascade-proxy-state.json` on CLI `--full`.
+- **High-IL WSL `PortProxy` & Firewall Teardown on Neutral Switch (`#14`)**: Added `remove_wsl_portproxy_with` + `delete_firewall_rule` teardown across `maintd-sys` (startup/hot-reload/shutdown when disabled), `restore_dns_baseline_with --full`, and `maint_net_config` neutral transitions.
+- **`CON-PORT-04` SSOT Parity, `Quick`-Scope Hygiene Coverage & Remediation Triage (`#15`)**: Aligned `CON-PORT-04` descriptions across `GovernanceMatrix::default_baseline()` and `ssot_drift`, extended default `maint audit --scope Quick` with lightweight `probe_proxy_hygiene` checks emitting `CON-PORT-04`, routed dirty `proxyHygiene` failures in `triage` to `maint doh restore --full`, and updated bilingual telemetry contract docs.
+
 ## [0.17.1] - 2026-12-04
 
 ### Fixed

@@ -327,7 +327,7 @@ impl GovernanceMatrix {
             (
                 "CON-PORT-04",
                 "S4_CRITICAL",
-                "Proxy supervisor mutex alive & WinDivert running when upstream proxy online",
+                "Proxy supervision live when active & loopback proxyHygiene clean",
             ),
             (
                 "CON-ELEV-01",

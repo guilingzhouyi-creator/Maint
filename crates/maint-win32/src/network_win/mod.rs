@@ -22,10 +22,10 @@ pub use probe_tables::{
     TcpStatsSummary, UdpEndpointRow,
 };
 pub use proxy_hygiene::{
-    cleanup_cascade_proxy_artifacts, evaluate_proxy_hygiene, parse_curlrc_loopback_proxy,
-    parse_loopback_proxy_port, probe_proxy_hygiene, read_cascade_proxy_state,
-    write_cascade_proxy_state, CascadeCleanupReport, CascadeProxyState, ProxyHygieneReport,
-    ProxyHygieneSnapshot,
+    cleanup_cascade_proxy_artifacts, cleanup_dead_wininet_entries, evaluate_proxy_hygiene,
+    parse_curlrc_loopback_proxy, parse_loopback_proxy_port, probe_proxy_hygiene,
+    read_cascade_proxy_state, write_cascade_proxy_state, CascadeCleanupReport, CascadeProxyState,
+    ProxyHygieneReport, ProxyHygieneSnapshot,
 };
 pub use services::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, ScopedServicePauseGuard,

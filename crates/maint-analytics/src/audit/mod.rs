@@ -236,5 +236,35 @@ WSL_VSC_OLD|/home/u/.vscode-server/bin|2|2097152\n";
             clean_rows.push((id.to_owned(), pass, detail))
         });
         assert!(clean_rows.iter().all(|r| r.1));
+
+        let quick_dirty = json!({
+            "skipped": true,
+            "quickHygieneOnly": true,
+            "reason": "scope=Quick (proxyHygiene)",
+            "proxyHygiene": {
+                "ok": false,
+                "issues": ["dead_env_proxy(HTTP_PROXY)"]
+            }
+        });
+        let mut quick_rows = Vec::new();
+        super::evaluator::evaluate_network_constraints(&quick_dirty, |id, pass, _esc, detail| {
+            quick_rows.push((id.to_owned(), pass, detail))
+        });
+        assert_eq!(quick_rows.len(), 1);
+        assert_eq!(quick_rows[0].0, "CON-PORT-04");
+        assert!(!quick_rows[0].1);
+        assert!(quick_rows[0].2.contains("scope=Quick"));
+
+        let triage_rows = vec![AuditConstraintRow {
+            id: "CON-PORT-04".to_owned(),
+            pass: false,
+            tier: std::borrow::Cow::Borrowed("T3_ELEVATED_BATCH"),
+            sev: std::borrow::Cow::Borrowed("S4_CRITICAL"),
+            detail: quick_rows[0].2.clone(),
+        }];
+        let actions = super::triage::build_next_actions(&triage_rows, &json!({}), "C:");
+        assert!(actions
+            .iter()
+            .any(|a| a.get("id").and_then(serde_json::Value::as_str) == Some("doh.restore_full")));
     }
 }

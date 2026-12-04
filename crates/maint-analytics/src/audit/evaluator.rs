@@ -96,6 +96,15 @@ where
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    if nv_val.get("quickHygieneOnly").and_then(Value::as_bool) == Some(true) {
+        let detail = if hygiene_ok {
+            "proxyHygiene=OK (scope=Quick)".to_owned()
+        } else {
+            format!("proxyHygiene=[{}] (scope=Quick)", hygiene_issues.join(", "))
+        };
+        emit("CON-PORT-04", hygiene_ok, None, detail);
+        return;
+    }
     if nv_val.get("skipped").and_then(Value::as_bool) == Some(true) {
         let reason = nv_val
             .get("reason")

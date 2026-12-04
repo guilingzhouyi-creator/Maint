@@ -100,7 +100,7 @@ Thresholds resolve cleanly from `ThresholdsCfg::resolved_*` and `LoggingPolicy::
 | **Disk & Storage (`3`)** | `CON-DISK-01` (`T2_USER_APPROVAL_GATED`), `CON-DISK-02` (`T2_USER_APPROVAL_GATED`), `CON-DISK-03` (`T3_ELEVATED_BATCH`) |
 | **Compute & GPU (`2`)** | `CON-CPU-01` (`T0_READONLY`), `CON-GPU-01` (`T0_READONLY`) |
 | **Memory & Pools (`4`)** | `CON-MEM-01` (`T3_ELEVATED_BATCH`), `CON-MEM-02` (`T1_USER_AUTO_SAFE`), `CON-MEM-03` (`T0_READONLY`), `CON-MEM-04` (`T1_USER_AUTO_SAFE`) |
-| **Network & Ports (`4`, skipped if neutral)** | `CON-PORT-01` (`T0_READONLY`), `CON-PORT-02` (`T3_ELEVATED_BATCH`), `CON-PORT-03` (`T3_ELEVATED_BATCH`), `CON-PORT-04` (`T3_ELEVATED_BATCH`) |
+| **Network & Ports (`4`; `CON-PORT-04` also checks `proxyHygiene` in `Quick`/neutral)** | `CON-PORT-01` (`T0_READONLY`), `CON-PORT-02` (`T3_ELEVATED_BATCH`), `CON-PORT-03` (`T3_ELEVATED_BATCH`), `CON-PORT-04` (`T3_ELEVATED_BATCH`) |
 | **Security & Elevation (`2`)** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`), `CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **Logs, Agents, Inference, WSL & Context (`7`)** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-02` (`T0_READONLY`), `CON-INF-01` (`T1_USER_AUTO_SAFE`), `CON-WSL-01` (`T1_USER_AUTO_SAFE`), `CON-CTX-01` (`T0_READONLY`), `CON-CTX-02` (`T0_READONLY`) |
 

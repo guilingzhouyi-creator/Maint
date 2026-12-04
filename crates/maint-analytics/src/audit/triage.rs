@@ -107,7 +107,28 @@ pub fn build_next_actions_with_threshold(
                     Some("autogc"),
                 ));
             }
-            "CON-PORT-01" | "CON-PORT-02" | "CON-PORT-03" | "CON-PORT-04" => {
+            "CON-PORT-04" => {
+                let hygiene_dirty = row.detail.contains("proxyHygiene=[")
+                    && !row.detail.contains("proxyHygiene=OK");
+                if hygiene_dirty {
+                    push_unique(action_entry(
+                        "doh.restore_full",
+                        "T3_ELEVATED_BATCH",
+                        format!("{}: {}", row.id, row.detail),
+                        vec!["doh".to_owned(), "restore".to_owned(), "--full".to_owned()],
+                        None,
+                    ));
+                } else {
+                    push_unique(action_entry(
+                        "net.verify",
+                        "T0_READONLY",
+                        format!("{}: {}", row.id, row.detail),
+                        vec!["net-verify".to_owned()],
+                        None,
+                    ));
+                }
+            }
+            "CON-PORT-01" | "CON-PORT-02" | "CON-PORT-03" => {
                 push_unique(action_entry(
                     "net.verify",
                     "T0_READONLY",

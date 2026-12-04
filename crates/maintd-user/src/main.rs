@@ -8,7 +8,8 @@ mod cascade;
 
 use cascade::{
     append_user_log_cfg, apply_user_proxy_state, probe_exit_geoip,
-    reconcile_inactive_cascade_state, sync_wsl_timezone, InactiveCascadeCtx, ProxyStateCtx,
+    reconcile_inactive_cascade_state, sync_wsl_timezone, teardown_stale_upstream_port,
+    InactiveCascadeCtx, ProxyStateCtx,
 };
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
@@ -613,6 +614,14 @@ fn main() {
                                 out_dir: &out_dir,
                                 dry_run: args.dry_run,
                             });
+                        } else if prev_active && proxy_active && prev_up != upstream_port {
+                            teardown_stale_upstream_port(
+                                prev_up,
+                                &wsl_proxy_script,
+                                policy.network_profile.http_client.resolved_no_proxy(),
+                                &tz_log,
+                                args.dry_run,
+                            );
                         }
                     }
                     state_changed = true;

@@ -6,7 +6,8 @@ pub mod verify;
 pub use common::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
     enforce_browser_policies, enforce_browser_policies_with, ensure_wsl_portproxy,
-    ensure_wsl_portproxy_with, DnsAppliedState, DnsBaseline, DohGuardReport, RegPolicyVal,
+    ensure_wsl_portproxy_with, remove_wsl_portproxy, remove_wsl_portproxy_with,
+    resolve_wsl_portproxy_listen_port, DnsAppliedState, DnsBaseline, DohGuardReport, RegPolicyVal,
 };
 pub use guard::{ensure_doh_tick, ensure_doh_tick_with};
 pub use resolver::{

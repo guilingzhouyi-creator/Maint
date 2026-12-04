@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
+use maint_core::config::{DEFAULT_CASCADE_NO_PROXY, DEFAULT_WSL_PROXY_SCRIPT};
+
 const CASCADE_NODE_OPTIONS_VAL: &str = "--use-env-proxy";
-const DEFAULT_WSL_PROXY_SCRIPT: &str = "/etc/profile.d/wsl_proxy.sh";
-const DEFAULT_CASCADE_NO_PROXY: &str = "localhost,127.0.0.1,192.168.*,10.*";
 
 /// Persisted marker recording whether `maintd-user` currently owns user-level proxy cascade artifacts.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -340,6 +340,69 @@ fn should_clean_no_proxy(val: &str, configured_no_proxy: &str) -> bool {
         || t == maint_core::config::catalog::LOCALHOST_BYPASS_DEFAULT
 }
 
+fn clean_dead_wininet_internal(
+    hkcu: &RegKey,
+    env_flags: u32,
+    target_port: Option<u16>,
+    dry_run: bool,
+    rep: &mut CascadeCleanupReport,
+) {
+    if let Ok(ie) = hkcu.open_subkey_with_flags(REG_INTERNET_SETTINGS_SUBKEY, env_flags) {
+        let cur_en = ie.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
+        let cur_srv = ie.get_value::<String, _>("ProxyServer").unwrap_or_default();
+        let cur_pac = ie
+            .get_value::<String, _>("AutoConfigURL")
+            .unwrap_or_default();
+        let srv_port = (cur_en == 1)
+            .then(|| parse_loopback_proxy_port(&cur_srv))
+            .flatten();
+        let pac_port = parse_loopback_proxy_port(&cur_pac);
+        if srv_port.is_some() || pac_port.is_some() {
+            let listening = query_listening_port_set();
+            if let Some(p) = srv_port {
+                let targeted_or_dead = target_port.is_some_and(|want| want > 0 && want == p)
+                    || !listening.contains(&p);
+                if targeted_or_dead && (dry_run || ie.set_value("ProxyEnable", &0u32).is_ok()) {
+                    rep.inet_changed = true;
+                    rep.cleared_wininet_proxy = true;
+                }
+            }
+            if let Some(p) = pac_port {
+                let targeted_or_dead = target_port.is_some_and(|want| want > 0 && want == p)
+                    || !listening.contains(&p);
+                if targeted_or_dead && (dry_run || ie.delete_value("AutoConfigURL").is_ok()) {
+                    rep.inet_changed = true;
+                    rep.cleared_wininet_pac = true;
+                }
+            }
+        }
+    }
+}
+
+/// Safely clear only dead or targeted loopback `WinINET` `ProxyEnable` / `AutoConfigURL` overrides
+/// without touching active non-loopback system proxies.
+#[must_use]
+pub fn cleanup_dead_wininet_entries(
+    target_port: Option<u16>,
+    dry_run: bool,
+) -> CascadeCleanupReport {
+    let mut rep = CascadeCleanupReport {
+        dry_run,
+        ..Default::default()
+    };
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let flags = if dry_run {
+        KEY_READ
+    } else {
+        KEY_READ | KEY_WRITE
+    };
+    clean_dead_wininet_internal(&hkcu, flags, target_port, dry_run, &mut rep);
+    if !dry_run && rep.inet_changed {
+        notify_wininet_proxy_changed();
+    }
+    rep
+}
+
 /// Safely remove Maint-managed cascade proxy artifacts from `HKCU\Environment`, `%USERPROFILE%\.curlrc`,
 /// and (optionally) dead or targeted loopback `WinINET` settings without disturbing unrelated user settings.
 #[must_use]
@@ -436,36 +499,7 @@ pub fn cleanup_cascade_proxy_artifacts(
     }
 
     if clear_dead_wininet {
-        if let Ok(ie) = hkcu.open_subkey_with_flags(REG_INTERNET_SETTINGS_SUBKEY, env_flags) {
-            let cur_en = ie.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
-            let cur_srv = ie.get_value::<String, _>("ProxyServer").unwrap_or_default();
-            let cur_pac = ie
-                .get_value::<String, _>("AutoConfigURL")
-                .unwrap_or_default();
-            let srv_port = (cur_en == 1)
-                .then(|| parse_loopback_proxy_port(&cur_srv))
-                .flatten();
-            let pac_port = parse_loopback_proxy_port(&cur_pac);
-            if srv_port.is_some() || pac_port.is_some() {
-                let listening = query_listening_port_set();
-                if let Some(p) = srv_port {
-                    let targeted_or_dead = target_port.is_some_and(|want| want > 0 && want == p)
-                        || !listening.contains(&p);
-                    if targeted_or_dead && (dry_run || ie.set_value("ProxyEnable", &0u32).is_ok()) {
-                        rep.inet_changed = true;
-                        rep.cleared_wininet_proxy = true;
-                    }
-                }
-                if let Some(p) = pac_port {
-                    let targeted_or_dead = target_port.is_some_and(|want| want > 0 && want == p)
-                        || !listening.contains(&p);
-                    if targeted_or_dead && (dry_run || ie.delete_value("AutoConfigURL").is_ok()) {
-                        rep.inet_changed = true;
-                        rep.cleared_wininet_pac = true;
-                    }
-                }
-            }
-        }
+        clean_dead_wininet_internal(&hkcu, env_flags, target_port, dry_run, &mut rep);
     }
 
     if !dry_run {

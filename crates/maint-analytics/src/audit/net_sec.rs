@@ -1,4 +1,7 @@
-use maint_core::config::{expand_env_vars, DnsHealthState, ElevationRegistry, Policy};
+use crate::discovery::build_live_normalized_port_map;
+use maint_core::config::{
+    expand_env_vars, DnsHealthState, ElevationRegistry, NormalizedPortSummary, Policy,
+};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
@@ -37,6 +40,7 @@ struct NetworkSectionReport {
     doh_failures: u32,
     primary_ipv4_dns: Vec<String>,
     proxy_hygiene: ProxyHygieneReport,
+    normalized_ports: NormalizedPortSummary,
 }
 use std::collections::HashSet;
 use std::fs;
@@ -227,6 +231,26 @@ pub(super) fn run_wsl_audit_script(distro: &str) -> Option<WslAuditSnapshot> {
     parse_wsl_audit_output(&out_s)
 }
 
+pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Value {
+    let cascade_marker_active = read_cascade_proxy_state(
+        &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
+    )
+    .is_some_and(|st| st.cascade_owned);
+    let wsl_script = policy.network_profile.resolved_wsl_proxy_script();
+    let proxy_hygiene = probe_proxy_hygiene(
+        policy.network_profile.enabled,
+        wsl_script,
+        cascade_marker_active,
+        None,
+    );
+    json!({
+        "skipped": true,
+        "quickHygieneOnly": true,
+        "reason": "scope=Quick (proxyHygiene)",
+        "proxyHygiene": proxy_hygiene
+    })
+}
+
 pub(super) fn build_network_section(
     policy: &Policy,
     procs: &[WinProcessInfo],
@@ -239,12 +263,25 @@ pub(super) fn build_network_section(
     )
     .is_some_and(|st| st.cascade_owned);
     let wsl_script = policy.network_profile.resolved_wsl_proxy_script();
+    let (tcp_rows, tcp_stats) = query_tcp_table();
+    let listening_ports: HashSet<u16> = tcp_rows
+        .iter()
+        .filter(|r| r.state == 2 && r.local_port > 0)
+        .map(|r| r.local_port)
+        .collect();
+    let ports_cfg_opt = ports_path
+        .is_file()
+        .then(|| maint_core::cached_ports_config(&ports_path).ok())
+        .flatten();
+    let normalized_ports =
+        build_live_normalized_port_map(ports_cfg_opt.as_deref(), Some(procs), Some(&tcp_rows))
+            .summary();
     if !policy.network_profile.enabled || !ports_path.is_file() {
         let proxy_hygiene = probe_proxy_hygiene(
             policy.network_profile.enabled,
             wsl_script,
             cascade_marker_active,
-            None,
+            Some(&listening_ports),
         );
         return Ok(json!({
             "skipped": true,
@@ -253,15 +290,10 @@ pub(super) fn build_network_section(
             } else {
                 "ports.json not present"
             },
-            "proxyHygiene": proxy_hygiene
+            "proxyHygiene": proxy_hygiene,
+            "normalizedPorts": normalized_ports
         }));
     }
-    let (tcp_rows, tcp_stats) = query_tcp_table();
-    let listening_ports: HashSet<u16> = tcp_rows
-        .iter()
-        .filter(|r| r.state == 2 && r.local_port > 0)
-        .map(|r| r.local_port)
-        .collect();
     let proxy_hygiene = probe_proxy_hygiene(
         true,
         wsl_script,
@@ -354,6 +386,7 @@ pub(super) fn build_network_section(
         doh_failures: doh_health.as_ref().map(|h| h.failures).unwrap_or(0),
         primary_ipv4_dns: primary_dns,
         proxy_hygiene,
+        normalized_ports,
     })?)
 }
 

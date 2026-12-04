@@ -43,6 +43,8 @@ pub const DEFAULT_A6_MIN_REPORT_MB: u64 = 20;
 pub const DEFAULT_RULE_MIN_MB: u64 = 250;
 pub const DEFAULT_M1_HEALTHY_GB: f64 = 100.0;
 pub const DEFAULT_M1_FULL_GB: f64 = 80.0;
+pub const DEFAULT_WSL_PROXY_SCRIPT: &str = "/etc/profile.d/wsl_proxy.sh";
+pub const DEFAULT_CASCADE_NO_PROXY: &str = "localhost,127.0.0.1,192.168.*,10.*";
 pub const DEFAULT_M2_HEALTHY_GB: f64 = 30.0;
 pub const DEFAULT_M3_HEALTHY_GB: f64 = 15.0;
 pub const DEFAULT_M4_HEALTHY_GB: f64 = 2.0;
@@ -1440,7 +1442,7 @@ impl NetworkProfileCfg {
             sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
             sys_stop_event: r"Global\MaintSysStop".to_owned(),
             supervisor_task_name: r"\ProxyBridge-Supervisor".to_owned(),
-            wsl_proxy_script: "/etc/profile.d/wsl_proxy.sh".to_owned(),
+            wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
             fallback_iana_tz: None,
             geoip_endpoints: vec![
                 "http://ip-api.com/json/?fields=status,country,city,timezone,query".to_owned(),
@@ -1458,7 +1460,7 @@ impl NetworkProfileCfg {
             },
             doh_defaults: DohDefaultsCfg::preset_proxypair(),
             http_client: HttpClientPolicyCfg {
-                no_proxy: "localhost,127.0.0.1,192.168.*,10.*".to_owned(),
+                no_proxy: DEFAULT_CASCADE_NO_PROXY.to_owned(),
                 ..HttpClientPolicyCfg::default()
             },
             doh_policy: DohGuardPolicyCfg::preset_proxypair(),

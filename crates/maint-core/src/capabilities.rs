@@ -62,6 +62,12 @@ pub struct NetworkManagementDisclosure {
     pub listening_ports_sample: Vec<String>,
     #[serde(rename = "availablePresets", default)]
     pub available_presets: Vec<String>,
+    #[serde(rename = "detectedProxyApps", default)]
+    pub detected_proxy_apps: Vec<String>,
+    #[serde(rename = "normalizedCategories", default)]
+    pub normalized_categories: BTreeMap<String, usize>,
+    #[serde(rename = "recommendedProtocols", default)]
+    pub recommended_protocols: Vec<String>,
     #[serde(rename = "promptSummary", default)]
     pub prompt_summary: String,
     #[serde(skip)]

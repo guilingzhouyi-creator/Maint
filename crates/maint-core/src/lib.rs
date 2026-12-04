@@ -64,14 +64,16 @@ pub use changelog::{
     rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
 pub use config::{
-    catalog, expand_env_vars, expand_home_and_env, normalize_win_path, ActionTier,
-    AgentAdapterSpec, CleanBehaviorCfg, ContextGovCfg, CustomCommandMeasureSpec,
-    CustomProjectMarkerSpec, DeployPipelineCfg, DevMemorySyncCfg, DnsDohConfig, DnsHealthState,
-    DocsContractCfg, ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths,
-    HotReloadCfg, InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg,
-    MonitoredPluginSpec, OrphanPruneRuleSpec, OutPaths, PathPrefixTrie, Policy, PortsConfig,
-    RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
-    WslGovCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    catalog, classify_observed_listener, detect_proxy_stack_for_process, expand_env_vars,
+    expand_home_and_env, normalize_win_path, ActionTier, AgentAdapterSpec, CleanBehaviorCfg,
+    ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
+    DetectedProxyEndpoint, DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg,
+    ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
+    InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
+    NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, OrphanPruneRuleSpec, OutPaths,
+    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, RepoPaths,
+    RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg, WslGovCfg,
+    DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
