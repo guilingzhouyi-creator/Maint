@@ -7,6 +7,10 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **ci(release)**: fix PowerShell quoting in CycloneDX SBOM generation inside `.github/workflows/release.yml` using a literal here-string so GitHub Releases complete with SBOM & SLSA attestations (`e00b815`).
+- **docs**: refresh verification metadata to `v0.15.1` across bilingual changelogs and storefront.
+
 ## [0.15.0] - 2026-12-04
 
 > **Release Highlights / 版本核心亮点 (`v0.15.0`)**:
