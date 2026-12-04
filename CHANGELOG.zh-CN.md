@@ -6,8 +6,14 @@
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-04
+
 ### 问题修复（Fixed）
 - **修复禁用网络配置文件时级联代理残留与巡检盲区（`CON-PORT-04`）**：在写入用户态级联代理时同步持久化 `state\cascade-proxy-state.json`，确保在 `network_profile.enabled = false`（守护进程启动对账、热重载切换为中性模式或调用 `maint_net_config` 停用）时自动回收 `HKCU\Environment` 代理变量、残留 `%USERPROFILE%\.curlrc` / `_curlrc` 及禁用态下的 WinINET 环回代理，避免内嵌 `libcurl` 的游戏/应用（如 BattlEye `aces_BE.exe`）误连已关闭端口；同步扩展 `maint audit` 的 `CON-PORT-04`（`proxyHygiene`），在中性模式下仍检测死端口环回代理与孤儿级联状态。
+- **network,audit,daemon**: clean up orphaned cascade proxy artifacts and audit dead loopback proxies (`bc8c6cc`)
+  - Persist state/cascade-proxy-state.json in maint-win32/maintd-user so disabling network_profile (startup, hot-reload, or maint_net_config) deterministically cleans managed HKCU\\Environment vars, .curlrc/_curlrc, and disabled loopback WinINET proxies.
+  - Probe proxyHygiene in maint-analytics build_network_section even when network_profile.enabled=false and flag dead loopback/orphan cascade states in CON-PORT-04.
+  - Add unit coverage for loopback proxy hygiene evaluation, curlrc parsing, and neutral-mode CON-PORT-04 failure.
 
 ## [0.17.0] - 2026-12-04
 
