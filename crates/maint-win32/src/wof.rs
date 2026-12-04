@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use crate::os_env::to_wide_nul;
+use crate::os_env::{cached_system_root, to_wide_nul, OwnedWinHandle};
 use maint_core::error::{MaintError, Result};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_COMPRESSION_NOT_BENEFICIAL, ERROR_INVALID_FUNCTION,
-    ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
+    GetLastError, ERROR_COMPRESSION_NOT_BENEFICIAL, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetCompressedFileSizeW, GetVolumeInformationByHandleW,
@@ -104,7 +104,8 @@ pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u
         || (file_attrs
             & (FILE_ATTRIBUTE_REPARSE_POINT
                 | crate::constants::FILE_ATTR_COMPRESSED_U32
-                | crate::constants::FILE_ATTR_SPARSE_U32))
+                | crate::constants::FILE_ATTR_SPARSE_U32
+                | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK))
             != 0
     {
         return true;
@@ -204,15 +205,7 @@ pub fn query_compact_os_status() -> Option<bool> {
             return Some(v != 0);
         }
     }
-    let sys_root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            crate::os_env::resolve_known_folder_path(crate::os_env::WinKnownFolder::Windows)
-                .map(|p| p.display().to_string())
-        })
-        .unwrap_or_else(|| crate::constants::DEFAULT_SYSTEM_ROOT.to_owned());
-    let probe_bin = Path::new(&sys_root).join(r"System32\notepad.exe");
+    let probe_bin = cached_system_root().join(r"System32\notepad.exe");
     probe_bin
         .exists()
         .then(|| crate::filesystem_ntfs::is_ntfs_or_wof_compressed(&probe_bin))
@@ -222,17 +215,6 @@ pub fn query_compact_os_status() -> Option<bool> {
 struct WofFileProviderInput {
     wof: WOF_EXTERNAL_INFO,
     provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
-}
-
-struct FileHandleGuard(HANDLE);
-
-impl Drop for FileHandleGuard {
-    fn drop(&mut self) {
-        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
-            // SAFETY: owns a valid Win32 file/directory handle opened by `CreateFileW`.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
 }
 
 /// Summary metrics for an in-process WOF LZX tree compression pass.
@@ -320,7 +302,7 @@ pub fn query_is_persistent_dev_volume(path: &Path) -> Option<bool> {
     if h == INVALID_HANDLE_VALUE {
         return None;
     }
-    let _guard = FileHandleGuard(h);
+    let _guard = OwnedWinHandle(h);
     let mut in_buf = FileFsPersistentVolumeInfo {
         version: 1,
         ..Default::default()
@@ -361,7 +343,7 @@ pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
     if h == INVALID_HANDLE_VALUE {
         return None;
     }
-    let _guard = FileHandleGuard(h);
+    let _guard = OwnedWinHandle(h);
     let mut fs_buf = [0u16; 64];
     let mut flags = 0u32;
     // SAFETY: valid open handle and initialized output buffers.
@@ -411,7 +393,7 @@ pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
             detail: path.display().to_string(),
         });
     }
-    let _guard = FileHandleGuard(h);
+    let _guard = OwnedWinHandle(h);
 
     let input = WofFileProviderInput {
         wof: WOF_EXTERNAL_INFO {
@@ -517,7 +499,11 @@ pub fn compress_path_tree_wof(
                     0u32
                 }
             };
-            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if (attrs
+                & (FILE_ATTRIBUTE_REPARSE_POINT
+                    | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK))
+                != 0
+            {
                 continue;
             }
             if meta.is_dir() {

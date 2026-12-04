@@ -21,6 +21,7 @@ pub const DIR_LOGS: &str = "logs";
 pub const DIR_STATE: &str = "state";
 pub const DIR_REPORTS: &str = "reports";
 pub const DIR_ANALYTICS: &str = "analytics";
+pub const DIR_CONTEXT: &str = "context";
 pub const DIR_SESSIONS: &str = "sessions";
 pub const DIR_QUARANTINE: &str = "quarantine";
 pub const DIR_PLANS: &str = "plans";
@@ -62,6 +63,8 @@ pub const FILE_SCAN_ZONES_CACHE_JSON: &str = "scan-zones-cache.json";
 pub const FILE_DAEMON_USER_STATE_JSON: &str = "daemon-user-state.json";
 pub const FILE_DAEMON_SYS_STATE_JSON: &str = "daemon-sys-state.json";
 pub const FILE_USAGE_LEDGER_SQLITE: &str = "usage-ledger.sqlite";
+pub const FILE_TOKEN_ANALYTICS_LATEST_JSON: &str = "token-analytics-latest.json";
+pub const FILE_TOKEN_ANALYTICS_LATEST_MD: &str = "token-analytics-latest.md";
 pub const FILE_SESSIONS_ANALYTICS_LATEST_JSON: &str = "sessions-analytics-latest.json";
 pub const FILE_SESSIONS_ANALYTICS_LATEST_MD: &str = "sessions-analytics-latest.md";
 pub const FILE_SESSIONS_INDEX_JSONL: &str = "sessions-index.jsonl";
@@ -98,6 +101,7 @@ pub const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm"];
 pub const FILE_CARGO_TOML: &str = "Cargo.toml";
 pub const FILE_CARGO_LOCK: &str = "Cargo.lock";
 pub const FILE_CHANGELOG_MD: &str = "CHANGELOG.md";
+pub const FILE_CHANGELOG_ZH_MD: &str = "CHANGELOG.zh-CN.md";
 pub const FILE_BASELINE_JSON: &str = "baseline.json";
 pub const FILE_AGENTS_MD: &str = "AGENTS.md";
 pub const FILE_README_MD: &str = "README.md";
@@ -126,7 +130,12 @@ pub const SITE_OVERLAY_FILES: &[&str] = &[
 ];
 
 /// Root-level documentation files copied alongside release bundles.
-pub const RELEASE_ROOT_DOCS: &[&str] = &[FILE_README_MD, FILE_README_ZH_MD, FILE_CHANGELOG_MD];
+pub const RELEASE_ROOT_DOCS: &[&str] = &[
+    FILE_README_MD,
+    FILE_README_ZH_MD,
+    FILE_CHANGELOG_MD,
+    FILE_CHANGELOG_ZH_MD,
+];
 
 /// Legacy PowerShell shim files in `<main_dir>` cleaned when `--cleanup-legacy-shims` is active.
 pub const LEGACY_HOME_SHIMS: &[&str] = &["Invoke-Audit.ps1"];
@@ -154,6 +163,20 @@ pub const REL_ELEVATION_REGISTRY_JSON: &str = r"config\elevation-registry.json";
 pub const REL_CONTRACT_DOC: &str = r"docs\agent-telemetry-contract.md";
 pub const REL_MEMORY_BRIDGE: &str = r"lib\memory_bridge.py";
 pub const REL_OPTIONAL_MEMORY_BRIDGE: &str = r"scripts\optional\memory_bridge.py";
+pub const FILE_DEVMEM_BRIDGE_PY: &str = "devmem_bridge.py";
+pub const REL_DEVMEM_BRIDGE: &str = r"lib\devmem_bridge.py";
+pub const REL_OPTIONAL_DEVMEM_BRIDGE: &str = r"scripts\optional\devmem_bridge.py";
+pub const REL_DEVMEM_SYNC_LAST_LOG: &str = r"logs\devmem-sync-last.log";
+pub const REL_DEVMEM_SYNC_LATEST_JSON: &str = r"analytics\sessions\devmem-sync-latest.json";
+pub const REL_PORTS_JSON: &str = r"config\ports.json";
+pub const REL_ARCHIVE_DNS_DOH_CONFIG: &str = r"archive\dns-doh-config.json";
+pub const REL_ARCHIVE_DNS_HEALTH: &str = r"archive\dns-health.json";
+pub const EXE_GIT: &str = "git.exe";
+pub const EXE_WSL: &str = "wsl.exe";
+pub const EXE_MAGPIE: &str = "magpie.com";
+pub const EXE_RUST_ANALYZER_PROC_MACRO_SRV: &str = "rust-analyzer-proc-macro-srv.exe";
+pub const LOOPBACK_IPV4: &str = "127.0.0.1";
+pub const LOCALHOST_BYPASS_DEFAULT: &str = "localhost,127.0.0.1";
 pub const REL_DEPLOYMENT_LEDGER: &str = r"releases\deployments.jsonl";
 pub const REL_DEPLOYMENTS_README: &str = r"releases\README.md";
 
@@ -168,6 +191,11 @@ pub const TEMP_UAC_SHADOW_PREFIX: &str = "maint_uac_shadow";
 pub const IPC_MUTEX_PREFIX: &str = r"Local\PCMaint_";
 pub const IPC_MUTEX_AUTOGC: &str = "AutoGc";
 pub const IPC_MUTEX_RUNTIME_GOVERNOR: &str = "RuntimeGovernor";
+pub const IPC_MUTEX_GC_LEDGER: &str = "GcLedger";
+pub const IPC_MUTEX_DISTILL: &str = "Distill";
+pub const IPC_MUTEX_BOOT_SNAPSHOTS: &str = "BootSnapshots";
+pub const IPC_MUTEX_RETENTION: &str = "Retention";
+pub const IPC_MUTEX_CENTRAL_LOG: &str = "CentralLog";
 pub const EVENT_USER_STOP_FALLBACK: &str = r"Local\PCMaintStopFallback";
 pub const EVENT_USER_WAKE_FALLBACK: &str = r"Local\PCMaintWakeFallback";
 pub const EVENT_USER_RELOAD_FALLBACK: &str = r"Local\PCMaintReloadFallback";
@@ -686,12 +714,17 @@ impl<'a> OutPaths<'a> {
 
     #[must_use]
     pub fn incidents_dir(self) -> PathBuf {
-        self.root.join(DIR_INCIDENTS)
+        self.logs_dir().join(DIR_INCIDENTS)
     }
 
     #[must_use]
     pub fn analytics_dir(self) -> PathBuf {
         self.root.join(DIR_ANALYTICS)
+    }
+
+    #[must_use]
+    pub fn analytics_context_dir(self) -> PathBuf {
+        self.analytics_dir().join(DIR_CONTEXT)
     }
 
     #[must_use]
@@ -735,18 +768,19 @@ impl<'a> OutPaths<'a> {
 
     #[must_use]
     pub fn context_analytics_latest(self) -> PathBuf {
-        self.analytics_dir()
+        self.analytics_context_dir()
             .join(FILE_CONTEXT_ANALYTICS_LATEST_JSON)
     }
 
     #[must_use]
     pub fn context_cache(self) -> PathBuf {
-        self.analytics_dir().join(FILE_CONTEXT_CACHE_JSON)
+        self.analytics_context_dir().join(FILE_CONTEXT_CACHE_JSON)
     }
 
     #[must_use]
     pub fn context_history(self) -> PathBuf {
-        self.analytics_dir().join(FILE_CONTEXT_HISTORY_JSONL)
+        self.analytics_context_dir()
+            .join(FILE_CONTEXT_HISTORY_JSONL)
     }
 
     #[must_use]
@@ -786,7 +820,7 @@ impl<'a> OutPaths<'a> {
 
     #[must_use]
     pub fn distill_index(self) -> PathBuf {
-        self.logs_dir().join(FILE_DISTILL_INDEX_JSON)
+        self.incidents_dir().join(FILE_DISTILL_INDEX_JSON)
     }
 
     #[must_use]
@@ -994,6 +1028,23 @@ mod tests {
         assert_eq!(
             op.scan_zones_cache(),
             out.join("state").join("scan-zones-cache.json")
+        );
+        assert_eq!(op.incidents_dir(), out.join("logs").join("incidents"));
+        assert_eq!(
+            op.distill_index(),
+            out.join("logs")
+                .join("incidents")
+                .join("distill-index.json")
+        );
+        assert_eq!(
+            op.context_analytics_latest(),
+            out.join("analytics")
+                .join("context")
+                .join("context-analytics-latest.json")
+        );
+        assert_eq!(
+            op.context_audit_latest_json(),
+            out.join("reports").join("context-audit-latest.json")
         );
 
         let repo = Path::new(r"R:\CODE\pc-maintenance-rs");

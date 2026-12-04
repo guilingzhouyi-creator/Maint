@@ -1,6 +1,5 @@
 use maint_core::config::{expand_env_vars, NetworkProfileCfg, SupervisorPolicyCfg};
-use maint_core::logging::rotate_log_file;
-use maint_core::now_iso_utc;
+use maint_core::logging::{append_rotating_component_log, rotate_log_file};
 use maint_core::pool::global_policy_pool;
 use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
@@ -12,7 +11,7 @@ use maint_win32::sync::NamedEvent;
 use maint_win32::sys_info::stop_requested;
 use maint_win32::{any_process_matches_ci, terminate_process_pid};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
@@ -21,18 +20,7 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 pub(crate) fn append_svc_log(log_path: &Path, level: &str, msg: &str) {
-    let _ = rotate_log_file(log_path, 2 * 1024 * 1024, 6, true);
-    if let Some(p) = log_path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(
-            f,
-            "{} [{level:<5}] [maintd-sys] [{}] {msg}",
-            now_iso_utc().replace('T', " "),
-            std::process::id()
-        );
-    }
+    append_rotating_component_log(log_path, "maintd-sys", level, msg, 2 * 1024 * 1024, 6);
 }
 
 fn expand_supervisor_candidate(raw: &str, root: &Path, setup_dir: &Path) -> Option<PathBuf> {

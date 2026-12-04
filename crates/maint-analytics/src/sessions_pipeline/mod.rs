@@ -139,8 +139,11 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
             sync_win = "file".to_owned();
         }
     } else if !opts.skip_magpie && has_magpie_adapter {
-        let (ct, w) =
-            pull_magpie_usage_incremental(&ledger_con, "magpie.com", opts.full_ledger_sync);
+        let (ct, w) = pull_magpie_usage_incremental(
+            &ledger_con,
+            maint_core::config::catalog::EXE_MAGPIE,
+            opts.full_ledger_sync,
+        );
         csv_text = ct;
         sync_win = w;
     }
@@ -184,17 +187,16 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
     };
     let (all_rows, agent_stats) = collect_by_adapter_specs(&adapters, &mut collect_args);
 
+    if db_cache.len() > 8192 {
+        let excess = db_cache.len() - 6144;
+        let stale: Vec<String> = db_cache.keys().take(excess).cloned().collect();
+        for k in stale {
+            db_cache.remove(&k);
+        }
+    }
     write_atomic_utf8(&cache_path, &serde_json::to_string(&db_cache)?)?;
-    let idx_lines: Vec<String> = all_rows
-        .iter()
-        .filter_map(|r| serde_json::to_string(r).ok())
-        .collect();
-    let idx_body = if idx_lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", idx_lines.join("\n"))
-    };
-    write_atomic_utf8(&sess_dir.join("sessions-index.jsonl"), &idx_body)?;
+    let idx_path = maint_core::OutPaths::new(opts.out_dir).sessions_index();
+    let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
 
     let rollup_inputs: Vec<SessionRollupInput> = all_rows
         .iter()

@@ -95,11 +95,10 @@ pub(super) fn resolve_log_dirs(
     cfg: &LoggingPolicy,
 ) -> (PathBuf, PathBuf, PathBuf) {
     match out_dir {
-        Some(base) => (
-            base.join("logs"),
-            base.join("reports"),
-            base.join("logs").join("incidents"),
-        ),
+        Some(base) => {
+            let op = maint_core::OutPaths::new(base);
+            (op.logs_dir(), op.reports_dir(), op.incidents_dir())
+        }
         None => (
             PathBuf::from(expand_env_vars(&cfg.log_dir)),
             PathBuf::from(expand_env_vars(&cfg.report_dir)),

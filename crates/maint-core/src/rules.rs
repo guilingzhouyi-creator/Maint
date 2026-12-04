@@ -375,6 +375,28 @@ impl<T: Copy> AcPatternMatcher<T> {
         self.ac.is_match(haystack)
     }
 
+    /// Find the first matching pattern starting from `offset` in `haystack`, returning `(abs_start, abs_end, tag)`.
+    #[inline]
+    #[must_use]
+    pub fn find_first_from(&self, haystack: &[u8], offset: usize) -> Option<(usize, usize, T)> {
+        let sub = haystack.get(offset..)?;
+        let mat = self.ac.find(sub)?;
+        let tag = *self.tags.get(mat.pattern().as_usize())?;
+        Some((offset + mat.start(), offset + mat.end(), tag))
+    }
+
+    /// Iterate all non-overlapping matches `(start, end, tag)` across `haystack` in a single SIMD/DFA scan.
+    #[inline]
+    pub fn find_iter_tags<'a>(
+        &'a self,
+        haystack: &'a [u8],
+    ) -> impl Iterator<Item = (usize, usize, T)> + 'a {
+        self.ac.find_iter(haystack).filter_map(|mat| {
+            self.tags
+                .get(mat.pattern().as_usize())
+                .map(|&tag| (mat.start(), mat.end(), tag))
+        })
+    }
     /// Fold all overlapping pattern tags matched in a single zero-allocation scan over `haystack`.
     #[inline]
     pub fn fold_overlapping<A>(

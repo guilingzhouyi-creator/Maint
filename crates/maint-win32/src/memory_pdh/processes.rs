@@ -7,15 +7,17 @@ use windows_sys::Wdk::System::SystemInformation::{
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Threading::{
-    GetGuiResources, GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, TerminateProcess, GR_GDIOBJECTS, GR_USEROBJECTS, IO_COUNTERS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetExitCodeProcess, GetGuiResources, GetProcessHandleCount, GetProcessIoCounters,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, GR_GDIOBJECTS,
+    GR_USEROBJECTS, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -67,6 +69,8 @@ pub struct ProcessTableSoA {
     pub page_faults: Vec<u32>,
     pub create_filetime_100ns: Vec<u64>,
     pub cpu_total_ms: Vec<f32>,
+    pub io_read_bytes: Vec<u64>,
+    pub io_write_bytes: Vec<u64>,
 }
 
 impl ProcessTableSoA {
@@ -85,6 +89,8 @@ impl ProcessTableSoA {
             page_faults: Vec::with_capacity(cap),
             create_filetime_100ns: Vec::with_capacity(cap),
             cpu_total_ms: Vec::with_capacity(cap),
+            io_read_bytes: Vec::with_capacity(cap),
+            io_write_bytes: Vec::with_capacity(cap),
         }
     }
 
@@ -113,14 +119,17 @@ impl ProcessTableSoA {
         self.page_faults.clear();
         self.create_filetime_100ns.clear();
         self.cpu_total_ms.clear();
+        self.io_read_bytes.clear();
+        self.io_write_bytes.clear();
     }
 
-    /// Re-populate this SoA table in place without reallocating its 12 column vectors.
+    /// Re-populate this SoA table in place without reallocating its column vectors.
     pub fn refresh_from_kernel(&mut self) {
         self.clear();
         for_each_nt_process_record(
             None,
             |pid, ppid, name, name_lower, spi, create_ft, cpu_ms| {
+                let (io_r, io_w) = spi_io_transfer_bytes(spi);
                 self.pids.push(pid);
                 self.ppids.push(ppid);
                 self.names.push(name);
@@ -136,6 +145,8 @@ impl ProcessTableSoA {
                 self.page_faults.push(spi.Reserved4);
                 self.create_filetime_100ns.push(create_ft);
                 self.cpu_total_ms.push(cpu_ms as f32);
+                self.io_read_bytes.push(io_r);
+                self.io_write_bytes.push(io_w);
             },
         );
     }
@@ -178,8 +189,8 @@ impl ProcessTableSoA {
                 threads: self.threads[i],
                 create_filetime_100ns: self.create_filetime_100ns[i],
                 cpu_total_ms: f64::from(self.cpu_total_ms[i]),
-                io_read_bytes: 0,
-                io_write_bytes: 0,
+                io_read_bytes: self.io_read_bytes.get(i).copied().unwrap_or(0),
+                io_write_bytes: self.io_write_bytes.get(i).copied().unwrap_or(0),
                 page_faults: self.page_faults[i],
                 gdi_objects: 0,
                 user_objects: 0,
@@ -387,21 +398,35 @@ pub fn find_matching_process_pids_ci(cfg_names: &[String], exact_fallback: &[&st
     pids
 }
 
-/// Zero-heap ToolHelp liveness check for a single `pid`.
+/// Extract cumulative `(ReadTransferCount, WriteTransferCount)` directly from `SYSTEM_PROCESS_INFORMATION::Reserved7`.
+#[inline]
+fn spi_io_transfer_bytes(spi: &SYSTEM_PROCESS_INFORMATION) -> (u64, u64) {
+    (
+        spi.Reserved7[3].max(0) as u64,
+        spi.Reserved7[4].max(0) as u64,
+    )
+}
+
+/// O(1) Win32 liveness check for a single `pid` via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`.
 #[must_use]
 pub fn is_pid_alive_fast(target_pid: u32) -> bool {
     if target_pid <= 4 {
         return false;
     }
-    let mut alive = false;
-    for_each_toolhelp_exe_lower(|pid, _| {
-        if pid == target_pid {
-            alive = true;
-            return false;
-        }
-        true
-    });
-    alive
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` requests minimal status rights; handle is closed immediately.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target_pid) };
+    if h.is_null() {
+        // SAFETY: `GetLastError` inspected immediately after failed `OpenProcess`.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: `h` valid process handle; `exit_code` stack-allocated `u32`.
+    let ok = unsafe { GetExitCodeProcess(h, &mut exit_code) };
+    // SAFETY: closes handle opened above.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    ok != 0 && exit_code == STILL_ACTIVE as u32
 }
 
 /// Zero-heap-per-process ToolHelp predicate returning whether any process matches `cfg_names` (or `exact_fallback`).
@@ -732,6 +757,7 @@ fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<Win
     for_each_nt_process_record(
         ppid_map,
         |pid, ppid, name, name_lower, spi, create_ft, cpu_ms| {
+            let (io_read_bytes, io_write_bytes) = spi_io_transfer_bytes(spi);
             result.push(WinProcessInfo {
                 pid,
                 ppid,
@@ -744,8 +770,8 @@ fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<Win
                 threads: spi.NumberOfThreads,
                 create_filetime_100ns: create_ft,
                 cpu_total_ms: cpu_ms,
-                io_read_bytes: 0,
-                io_write_bytes: 0,
+                io_read_bytes,
+                io_write_bytes,
                 page_faults: spi.Reserved4,
                 gdi_objects: 0,
                 user_objects: 0,
@@ -861,51 +887,16 @@ pub fn terminate_process_pid(pid: u32) -> bool {
     }
 }
 
-/// Fast snapshot of cumulative per-PID I/O transfer bytes (`ReadTransferCount + WriteTransferCount`).
+/// Single-syscall NT kernel snapshot of cumulative per-PID I/O transfer bytes (`ReadTransferCount + WriteTransferCount`).
 #[must_use]
 pub fn snapshot_process_io_bytes() -> FastHashMap<u32, u64> {
-    let mut map = FastHashMap::with_capacity_and_hasher(256, Default::default());
-    // SAFETY: read-only process enumeration snapshot closed immediately below.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
-        return map;
-    }
-    let mut pe = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `pe.dwSize` initialized; `snap` valid.
-    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-        loop {
-            let pid = pe.th32ProcessID;
-            if pid > 4 {
-                // SAFETY: limited query-only handle closed immediately.
-                let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-                if !h.is_null() {
-                    let mut io = IO_COUNTERS::default();
-                    // SAFETY: `h` open handle and `io` stack struct.
-                    if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
-                        map.insert(
-                            pid,
-                            io.ReadTransferCount.saturating_add(io.WriteTransferCount),
-                        );
-                    }
-                    // SAFETY: closes handle opened above.
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                }
-            }
-            // SAFETY: continues iteration over valid snapshot.
-            if unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                break;
-            }
+    let mut map = FastHashMap::with_capacity_and_hasher(384, Default::default());
+    for_each_nt_process_record(None, |pid, _ppid, _name, _low, spi, _cft, _cpu| {
+        if pid > 4 {
+            let (r, w) = spi_io_transfer_bytes(spi);
+            map.insert(pid, r.saturating_add(w));
         }
-    }
-    // SAFETY: closes snapshot handle acquired above.
-    unsafe {
-        let _ = CloseHandle(snap);
-    }
+    });
     map
 }
 
@@ -926,9 +917,10 @@ pub fn compute_top_io_rates(
         let delta = cur.saturating_sub(prev);
         let mb_sec = round_n((delta as f64 / 1_048_576.0) / dt, 1);
         if mb_sec >= 0.1 {
-            rates.push_by((mb_sec, p.pid, p.name.trim_end_matches(".exe")), |a, b| {
-                a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1))
-            });
+            rates.push_by(
+                (mb_sec, p.pid, maint_core::strip_exe_suffix(&p.name)),
+                |a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)),
+            );
         }
     }
     rates
@@ -962,26 +954,24 @@ pub struct ProcPerfRates {
     pub activity_by_pid: FastHashMap<u32, ProcActivity>,
 }
 
-/// Single-pass user-mode baseline for CPU ms, page faults, and cumulative I/O transfer bytes.
+/// Single-pass NT kernel baseline for CPU ms, page faults, and cumulative I/O transfer bytes (zero ToolHelp/handle opens).
 #[must_use]
 pub fn snapshot_proc_perf_baseline() -> FastHashMap<u32, ProcPerfBaseline> {
-    let soa = snapshot_processes_soa();
-    let io_map = snapshot_process_io_bytes();
-    let mut out = FastHashMap::with_capacity_and_hasher(soa.len(), Default::default());
-    for i in 0..soa.len() {
-        let pid = soa.pids[i];
+    let mut out = FastHashMap::with_capacity_and_hasher(384, Default::default());
+    for_each_nt_process_record(None, |pid, _ppid, _name, _low, spi, _cft, cpu_ms| {
         if pid <= 4 {
-            continue;
+            return;
         }
+        let (r, w) = spi_io_transfer_bytes(spi);
         out.insert(
             pid,
             ProcPerfBaseline {
-                cpu_total_ms: f64::from(soa.cpu_total_ms[i]),
-                page_faults: soa.page_faults[i],
-                io_bytes: io_map.get(&pid).copied().unwrap_or(0),
+                cpu_total_ms: cpu_ms,
+                page_faults: spi.Reserved4,
+                io_bytes: r.saturating_add(w),
             },
         );
-    }
+    });
     out
 }
 
@@ -1023,7 +1013,7 @@ fn compute_proc_perf_deltas_iter<'a>(
         if p.pid <= 4 {
             continue;
         }
-        let stem = p.name.trim_end_matches(".exe");
+        let stem = maint_core::strip_exe_suffix(p.name);
         let gui_tot = p.gdi_objects.saturating_add(p.user_objects);
         if gui_tot >= 300 {
             gui_ranks.push_by(
@@ -1108,12 +1098,22 @@ pub fn compute_proc_perf_deltas_soa(
 ) -> ProcPerfRates {
     let rows = (0..procs.len()).map(|i| {
         let pid = procs.pids[i];
+        let io_total = if io_t1.is_empty() {
+            procs
+                .io_read_bytes
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(procs.io_write_bytes.get(i).copied().unwrap_or(0))
+        } else {
+            io_t1.get(&pid).copied().unwrap_or(0)
+        };
         PerfSampleRow {
             pid,
             name: procs.names[i].as_str(),
             cpu_total_ms: f64::from(procs.cpu_total_ms[i]),
             page_faults: procs.page_faults[i],
-            io_total_bytes: io_t1.get(&pid).copied().unwrap_or(0),
+            io_total_bytes: io_total,
             gdi_objects: 0,
             user_objects: 0,
         }
@@ -1156,8 +1156,26 @@ mod tests {
         let infos = soa.to_win_process_infos();
         assert_eq!(infos.len(), soa.len());
         let idx = soa.build_pid_index();
-        assert!(idx.contains_key(&std::process::id()));
+        let my_pid = std::process::id();
+        assert!(idx.contains_key(&my_pid));
+        if let Some(&row_i) = idx.get(&my_pid) {
+            // Verify SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4] agrees closely with GetProcessIoCounters.
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, my_pid) };
+            if !h.is_null() {
+                let mut io = IO_COUNTERS::default();
+                let ok = unsafe { GetProcessIoCounters(h, &mut io) };
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                if ok != 0 {
+                    assert!(soa.io_read_bytes[row_i] <= io.ReadTransferCount + 1_048_576);
+                    assert!(soa.io_write_bytes[row_i] <= io.WriteTransferCount + 1_048_576);
+                }
+            }
+        }
         let exe = query_pid_exe_path(std::process::id());
         assert!(exe.is_some());
+        assert!(is_pid_alive_fast(std::process::id()));
+        assert!(!is_pid_alive_fast(u32::MAX - 1));
     }
 }

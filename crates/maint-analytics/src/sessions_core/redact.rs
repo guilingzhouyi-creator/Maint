@@ -9,10 +9,6 @@ use super::digest::sha1_hex;
 pub const DISTILL_SCHEMA_VERSION: u32 = 3;
 
 pub(super) struct ExtractRegexes {
-    kv_secret: Regex,
-    sk: Regex,
-    aiza: Regex,
-    gh: Regex,
     query_secret: Regex,
     ws: Regex,
     data_img: Regex,
@@ -32,13 +28,6 @@ pub(super) fn rxs() -> &'static ExtractRegexes {
     static RX: OnceLock<ExtractRegexes> = OnceLock::new();
     #[allow(clippy::expect_used)]
     RX.get_or_init(|| ExtractRegexes {
-        kv_secret: Regex::new(
-            r#"(?i)(token|secret|password|apikey|api_key|authorization|bearer|cookie|session_key)\s*[:=]\s*['"]?([A-Za-z0-9._\-+/=]{8,})['"]?"#,
-        )
-        .expect("static regex"),
-        sk: Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").expect("static regex"),
-        aiza: Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}\b").expect("static regex"),
-        gh: Regex::new(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b").expect("static regex"),
         query_secret: Regex::new(r#"(?i)([?&](?:token|key|secret|auth|sig|password)=)[^&\s'"]+"#)
             .expect("static regex"),
         ws: Regex::new(r"\s+").expect("static regex"),
@@ -70,33 +59,22 @@ pub(super) fn rxs() -> &'static ExtractRegexes {
     })
 }
 
-fn truncate_chars(s: &str, limit: usize) -> String {
-    if limit == 0 || s.chars().count() <= limit {
-        return s.to_owned();
-    }
-    let keep = limit.saturating_sub(3);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push_str("...");
-    out
-}
-
 #[must_use]
 pub fn redact_secret_text(s: &str, limit: usize, collapse_ws: bool) -> String {
     if s.is_empty() {
         return String::new();
     }
+    let redacted = maint_core::redaction::redact_text_cow(s);
     let rx = rxs();
-    let s1 = rx.kv_secret.replace_all(s, "${1}=[REDACTED]");
-    let s2 = rx.sk.replace_all(&s1, "sk-[REDACTED]");
-    let s3 = rx.aiza.replace_all(&s2, "AIza[REDACTED]");
-    let s4 = rx.gh.replace_all(&s3, "gh_[REDACTED]");
-    let s5 = rx.query_secret.replace_all(&s4, "${1}[REDACTED]");
+    let q_clean = rx
+        .query_secret
+        .replace_all(redacted.as_ref(), "${1}[REDACTED]");
     let norm = if collapse_ws {
-        rx.ws.replace_all(&s5, " ").trim().to_owned()
+        rx.ws.replace_all(&q_clean, " ").trim().to_owned()
     } else {
-        s5.trim().to_owned()
+        q_clean.trim().to_owned()
     };
-    truncate_chars(&norm, limit)
+    maint_core::truncate_chars_ellipsis(&norm, limit)
 }
 
 #[must_use]
@@ -159,49 +137,65 @@ fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+fn boilerplate_open_ac() -> &'static maint_core::AcPatternMatcher<usize> {
+    static AC: OnceLock<maint_core::AcPatternMatcher<usize>> = OnceLock::new();
+    AC.get_or_init(|| {
+        let mut needles: Vec<(String, usize)> = Vec::with_capacity(BOILERPLATE_TAGS.len());
+        for (idx, tag) in BOILERPLATE_TAGS.iter().enumerate() {
+            needles.push((format!("<{tag}"), idx));
+        }
+        #[allow(clippy::expect_used)]
+        maint_core::AcPatternMatcher::build_ascii_ci(needles.iter().map(|(s, i)| (s.as_str(), *i)))
+            .expect("static boilerplate tag AC")
+    })
+}
+
 fn strip_boilerplate_tags(input: &str) -> String {
     if memchr::memchr(b'<', input.as_bytes()).is_none() {
         return input.to_owned();
     }
-    let mut out = input.to_owned();
-    let mut open_buf = [0u8; 48];
+    let ac = boilerplate_open_ac();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0usize;
+    let mut scan_from = 0usize;
     let mut close_buf = [0u8; 48];
-    for tag in BOILERPLATE_TAGS {
-        let tb = tag.as_bytes();
-        if tb.len() + 3 > close_buf.len() {
+
+    while let Some((start, open_end, tag_idx)) = ac.find_first_from(bytes, scan_from) {
+        let rest = &input[open_end..];
+        let valid_tag_boundary = rest
+            .chars()
+            .next()
+            .is_none_or(|c| c == '>' || c.is_whitespace());
+        if !valid_tag_boundary {
+            scan_from = start + 1;
             continue;
         }
-        open_buf[0] = b'<';
-        open_buf[1..1 + tb.len()].copy_from_slice(tb);
-        let open_pfx = &open_buf[..1 + tb.len()];
-
+        let tb = BOILERPLATE_TAGS[tag_idx].as_bytes();
+        if tb.len() + 3 > close_buf.len() {
+            scan_from = open_end;
+            continue;
+        }
         close_buf[0] = b'<';
         close_buf[1] = b'/';
         close_buf[2..2 + tb.len()].copy_from_slice(tb);
         close_buf[2 + tb.len()] = b'>';
         let close_tok = &close_buf[..3 + tb.len()];
 
-        let mut scan_from = 0usize;
-        while let Some(rel_start) = find_ascii_ci(&out.as_bytes()[scan_from..], open_pfx) {
-            let start = scan_from + rel_start;
-            let rest = &out[start + open_pfx.len()..];
-            let valid_tag_boundary = rest
-                .chars()
-                .next()
-                .is_none_or(|c| c == '>' || c.is_whitespace());
-            if !valid_tag_boundary {
-                scan_from = start + 1;
-                continue;
-            }
-            if let Some(end_rel) = find_ascii_ci(&out.as_bytes()[start..], close_tok) {
-                let end = start + end_rel + close_tok.len();
-                out.replace_range(start..end, " ");
-                scan_from = start + 1;
-            } else {
-                break;
-            }
+        if let Some(end_rel) = find_ascii_ci(&bytes[open_end..], close_tok) {
+            out.push_str(&input[copy_from..start]);
+            out.push(' ');
+            let end = open_end + end_rel + close_tok.len();
+            copy_from = end;
+            scan_from = end;
+        } else {
+            scan_from = open_end;
         }
     }
+    if copy_from == 0 {
+        return input.to_owned();
+    }
+    out.push_str(&input[copy_from..]);
     out
 }
 

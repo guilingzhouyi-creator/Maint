@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::{FastHashMap, FastHashSet};
 use rusqlite::Connection;
-use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 pub fn build_token_analytics(
@@ -140,7 +140,7 @@ pub fn build_token_analytics(
     }
 
     // Fast hash-join workspace attribution
-    let mut ws_map: HashMap<String, String> = HashMap::new();
+    let mut ws_map: FastHashMap<String, String> = FastHashMap::default();
     {
         let mut st =
             con.prepare("SELECT session, MAX(workspace) FROM session_rollups GROUP BY session")?;
@@ -149,16 +149,17 @@ pub fn build_token_analytics(
             ws_map.insert(item.0, item.1);
         }
     }
+    #[derive(Default)]
     struct WsAcc {
-        sessions: BTreeSet<String>,
+        sessions: usize,
         requests: i64,
         in_tok: i64,
         out_tok: i64,
         cr_tok: i64,
         cost: f64,
     }
-    let mut indexed_sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut ws_agg: HashMap<String, WsAcc> = HashMap::new();
+    let mut indexed_sessions: FastHashSet<String> = FastHashSet::default();
+    let mut ws_agg: FastHashMap<String, WsAcc> = FastHashMap::default();
     {
         let mut st = con.prepare(
             "SELECT session, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
@@ -176,25 +177,23 @@ pub fn build_token_analytics(
             ))
         })?;
         for (sid, reqs, i_t, o_t, cr_t, cost) in iter.flatten() {
-            indexed_sessions.insert(sid.to_ascii_lowercase());
+            let sid_low = if sid.bytes().all(|b| !b.is_ascii_uppercase()) {
+                sid
+            } else {
+                sid.to_ascii_lowercase()
+            };
             let ws_n = ws_map
-                .get(&sid)
+                .get(&sid_low)
                 .cloned()
                 .unwrap_or_else(|| "(no-workspace)".to_owned());
-            let acc = ws_agg.entry(ws_n).or_insert_with(|| WsAcc {
-                sessions: BTreeSet::new(),
-                requests: 0,
-                in_tok: 0,
-                out_tok: 0,
-                cr_tok: 0,
-                cost: 0.0,
-            });
-            acc.sessions.insert(sid);
+            let acc = ws_agg.entry(ws_n).or_default();
+            acc.sessions += 1;
             acc.requests += reqs;
             acc.in_tok += i_t;
             acc.out_tok += o_t;
             acc.cr_tok += cr_t;
             acc.cost += cost;
+            indexed_sessions.insert(sid_low);
         }
     }
     let mut fb_cnt = 0usize;
@@ -227,7 +226,7 @@ pub fn build_token_analytics(
         .into_iter()
         .map(|(ws, acc)| WorkspaceTokenRow {
             workspace: ws,
-            sessions: acc.sessions.len(),
+            sessions: acc.sessions,
             requests: acc.requests,
             in_tokens: acc.in_tok,
             out_tokens: acc.out_tok,

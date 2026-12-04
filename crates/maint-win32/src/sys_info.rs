@@ -806,14 +806,8 @@ pub fn scan_path_executable_collisions_with(
 
     let focus_set: HashSet<String> = focus_cmds.iter().map(|s| s.to_ascii_lowercase()).collect();
 
-    let win_dir_low = std::env::var("SystemRoot")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            crate::os_env::resolve_known_folder_path(crate::os_env::WinKnownFolder::Windows)
-                .map(|p| p.display().to_string())
-        })
-        .unwrap_or_else(|| crate::constants::DEFAULT_SYSTEM_ROOT.to_owned())
+    let win_dir_low = crate::os_env::cached_system_root()
+        .to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .to_ascii_lowercase();
     let mut by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -825,23 +819,24 @@ pub fn scan_path_executable_collisions_with(
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut seen_in_dir: HashSet<String> = HashSet::new();
+        let in_win = dir_low.starts_with(&win_dir_low);
+        let mut seen_in_dir: maint_core::FastHashSet<String> = Default::default();
         for ent in entries.flatten() {
-            let p = ent.path();
-            let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            let fname_os = ent.file_name();
+            let Some(fname) = fname_os.to_str() else {
                 continue;
             };
-            if !matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "exe" | "cmd" | "bat" | "com"
-            ) {
+            let Some((stem, ext)) = fname.rsplit_once('.') else {
+                continue;
+            };
+            if !(ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("cmd")
+                || ext.eq_ignore_ascii_case("bat")
+                || ext.eq_ignore_ascii_case("com"))
+            {
                 continue;
             }
-            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
             let stem_low = stem.to_ascii_lowercase();
-            let in_win = dir_low.starts_with(&win_dir_low);
             if in_win && !focus_set.contains(stem_low.as_str()) {
                 continue;
             }
@@ -851,34 +846,33 @@ pub fn scan_path_executable_collisions_with(
                         by_stem
                             .entry(stem_low)
                             .or_default()
-                            .push(p.to_string_lossy().into_owned());
+                            .push(ent.path().to_string_lossy().into_owned());
                     }
                 }
             }
         }
     }
 
-    let mut groups: Vec<PathCollisionGroup> = Vec::new();
-    for (cmd, hits) in by_stem {
-        if hits.len() >= 2 {
-            let active = hits[0].clone();
-            let shadowed: Vec<String> = hits.into_iter().skip(1).collect();
-            groups.push(PathCollisionGroup {
+    let cands = by_stem.into_iter().filter_map(|(cmd, hits)| {
+        (hits.len() >= 2).then(|| {
+            let mut it = hits.into_iter();
+            let active = it.next().unwrap_or_default();
+            let shadowed: Vec<String> = it.collect();
+            PathCollisionGroup {
                 command: cmd,
                 active_path: active,
                 shadowed_paths: shadowed,
-            });
-        }
-    }
-    groups.sort_by_key(|g| {
-        (
-            usize::from(!focus_set.contains(g.command.as_str())),
-            std::cmp::Reverse(g.shadowed_paths.len()),
-            g.command.clone(),
-        )
+            }
+        })
     });
-    let collision_count = groups.len();
-    groups.truncate(max_groups);
+    let collision_count_all: Vec<PathCollisionGroup> = cands.collect();
+    let collision_count = collision_count_all.len();
+    let groups = maint_core::select_top_k_unstable_by(collision_count_all, max_groups, |a, b| {
+        usize::from(!focus_set.contains(a.command.as_str()))
+            .cmp(&usize::from(!focus_set.contains(b.command.as_str())))
+            .then_with(|| b.shadowed_paths.len().cmp(&a.shadowed_paths.len()))
+            .then_with(|| a.command.cmp(&b.command))
+    });
 
     PathShadowAudit {
         path_dirs_scanned: dirs.len(),

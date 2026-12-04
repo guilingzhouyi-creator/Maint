@@ -451,7 +451,7 @@ fn collect_disk_array(
             continue;
         }
         // SAFETY: `szName` points to NUL-terminated UTF-16 string stored inside `scratch`.
-        let name = unsafe { wide_ptr_to_string(it.szName) };
+        let name = unsafe { crate::os_env::wide_ptr_to_string(it.szName, 1024) };
         if name.is_empty() || name == "_Total" {
             continue;
         }
@@ -483,20 +483,6 @@ fn collect_disk_array(
             _ => {}
         }
     }
-}
-
-unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    // SAFETY: caller guarantees `ptr` is valid NUL-terminated UTF-16 string.
-    while unsafe { *ptr.add(len) } != 0 && len < 1024 {
-        len += 1;
-    }
-    // SAFETY: slice length computed up to NUL terminator.
-    let s = unsafe { std::slice::from_raw_parts(ptr, len) };
-    String::from_utf16_lossy(s)
 }
 
 #[derive(Debug, Clone, Default)]

@@ -5,7 +5,6 @@ use super::common::{
     test_dns_resolve_udp_or_os, DohGuardReport,
 };
 use super::resolver::{set_doh_resolver_with, DohApplyOpts};
-use crate::memory_pdh::snapshot_process_names;
 use crate::network_win::{
     adapter_dns_by_family, flush_dns_resolver_cache, set_interface_dns_servers,
 };
@@ -48,14 +47,11 @@ pub fn ensure_doh_tick_with(
         if !reload_name.is_empty() {
             let reload_flag = archive_dir.join(reload_name);
             if reload_flag.is_file() && fs::remove_file(&reload_flag).is_ok() {
-                for p in snapshot_process_names() {
-                    let is_up = net_cfg.upstream_process_names.iter().any(|u| {
-                        let clean = u.trim().to_ascii_lowercase();
-                        !clean.is_empty() && p.name_lower.contains(&clean)
-                    });
-                    if is_up {
-                        let _ = crate::memory_pdh::terminate_process_pid(p.pid);
-                    }
+                for pid in crate::memory_pdh::find_matching_process_pids_ci(
+                    &net_cfg.upstream_process_names,
+                    &[],
+                ) {
+                    let _ = crate::memory_pdh::terminate_process_pid(pid);
                 }
                 append_dns_log(
                     &log_file,

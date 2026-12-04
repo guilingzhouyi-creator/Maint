@@ -559,9 +559,13 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     stats
 }
 
+static REFS_DRIVE_CACHE: [std::sync::atomic::AtomicU8; 26] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 26];
+
 /// Query whether the drive hosting `path` formats as Windows ReFS (Copy-on-Write Block Cloning capable).
 #[must_use]
 pub fn is_refs_volume_path(path: &Path) -> bool {
+    use std::sync::atomic::Ordering;
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let s = abs.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
@@ -569,8 +573,14 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
     if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
         return false;
     }
-    let drv_root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
-    let wide_root = to_wide_nul(&drv_root);
+    let drv_upper = (b[0] as char).to_ascii_uppercase();
+    let slot_idx = (drv_upper as u8 - b'A') as usize;
+    match REFS_DRIVE_CACHE[slot_idx].load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let wide_root: [u16; 4] = [drv_upper as u16, b':' as u16, b'\\' as u16, 0];
     let mut fs_buf = [0u16; 32];
     // SAFETY: `wide_root` is NUL-terminated UTF-16 drive root; `fs_buf` receives filesystem name.
     let ok = unsafe {
@@ -585,11 +595,14 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
             fs_buf.len() as u32,
         )
     };
-    if ok == 0 {
-        return false;
-    }
-    let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
-    String::from_utf16_lossy(&fs_buf[..len]).eq_ignore_ascii_case("ReFS")
+    let is_refs = if ok == 0 {
+        false
+    } else {
+        let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+        String::from_utf16_lossy(&fs_buf[..len]).eq_ignore_ascii_case("ReFS")
+    };
+    REFS_DRIVE_CACHE[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
+    is_refs
 }
 
 fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool) -> DirStats {
@@ -1205,22 +1218,28 @@ pub fn find_dangling_reparse_points(
             continue;
         }
         loop {
-            let len = fd
-                .cFileName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(MAX_PATH as usize);
-            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
-            if name != "." && name != ".." {
+            let is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let want_reparse = is_reparse
+                && matches!(
+                    fd.dwReserved0,
+                    IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                );
+            let want_dir = is_dir && !is_reparse && depth < max_depth;
+            if (want_reparse || want_dir)
+                && !((fd.cFileName[0] == b'.' as u16 && fd.cFileName[1] == 0)
+                    || (fd.cFileName[0] == b'.' as u16
+                        && fd.cFileName[1] == b'.' as u16
+                        && fd.cFileName[2] == 0))
+            {
+                let len = fd
+                    .cFileName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(MAX_PATH as usize);
+                let name = String::from_utf16_lossy(&fd.cFileName[..len]);
                 let child = dir.join(&name);
-                let is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-                let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                if is_reparse
-                    && matches!(
-                        fd.dwReserved0,
-                        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
-                    )
-                {
+                if want_reparse {
                     if let Ok(target) = std::fs::read_link(&child) {
                         let resolved = if target.is_absolute() {
                             target
@@ -1234,7 +1253,7 @@ pub fn find_dangling_reparse_points(
                             }
                         }
                     }
-                } else if is_dir && !is_reparse && depth < max_depth {
+                } else {
                     stack.push((child, depth + 1));
                 }
             }

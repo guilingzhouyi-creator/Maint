@@ -13,6 +13,77 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn kind_header_ac() -> &'static maint_core::AcPatternMatcher<u8> {
+    static AC: OnceLock<maint_core::AcPatternMatcher<u8>> = OnceLock::new();
+    AC.get_or_init(|| {
+        let items: &[(&str, u8)] = &[
+            ("重构", 1 << 0),
+            ("架构", 1 << 0),
+            ("拆解", 1 << 0),
+            ("管线", 1 << 0),
+            ("设计", 1 << 0),
+            ("schema", 1 << 0),
+            ("architecture", 1 << 0),
+            ("pipeline", 1 << 0),
+            ("topology", 1 << 0),
+            ("design", 1 << 0),
+            ("规范", 1 << 1),
+            ("契约", 1 << 1),
+            ("红线", 1 << 1),
+            ("治理", 1 << 1),
+            ("convention", 1 << 1),
+            ("contract", 1 << 1),
+            ("governance", 1 << 1),
+            ("rule", 1 << 1),
+            ("陷阱", 1 << 2),
+            ("误报", 1 << 2),
+            ("绕过", 1 << 2),
+            ("pitfall", 1 << 2),
+            ("trap", 1 << 2),
+            ("workaround", 1 << 2),
+            ("防", 1 << 2),
+            ("fix", 1 << 3),
+            ("bug", 1 << 3),
+            ("error", 1 << 3),
+            ("traceback", 1 << 3),
+            ("failed", 1 << 3),
+            ("修复", 1 << 3),
+            ("报错", 1 << 3),
+            ("排查", 1 << 3),
+            ("故障", 1 << 3),
+            ("卡死", 1 << 3),
+            ("方案", 1 << 4),
+            ("选型", 1 << 4),
+            ("决策", 1 << 4),
+            ("plan", 1 << 4),
+            ("decision", 1 << 4),
+            ("strategy", 1 << 4),
+        ];
+        #[allow(clippy::expect_used)]
+        maint_core::AcPatternMatcher::build_ascii_ci(items.iter().copied())
+            .expect("static kind_header_ac")
+    })
+}
+
+fn kind_body_ac() -> &'static maint_core::AcPatternMatcher<u8> {
+    static AC: OnceLock<maint_core::AcPatternMatcher<u8>> = OnceLock::new();
+    AC.get_or_init(|| {
+        let items: &[(&str, u8)] = &[
+            ("build", 1 << 0),
+            ("cargo", 1 << 0),
+            ("npm test", 1 << 0),
+            ("traceback", 1 << 0),
+            ("fix", 1 << 1),
+            ("修复", 1 << 1),
+            ("resolved", 1 << 1),
+        ];
+        #[allow(clippy::expect_used)]
+        maint_core::AcPatternMatcher::build_ascii_ci(items.iter().copied())
+            .expect("static kind_body_ac")
+    })
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceNormCfg {
@@ -361,7 +432,7 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
                 n.clear();
                 break;
             }
-            if low_n.starts_with(&format!("{spfx}/")) {
+            if low_n.starts_with(spfx.as_str()) && low_n.as_bytes().get(spfx.len()) == Some(&b'/') {
                 n = n[spfx.len() + 1..].to_owned();
                 break;
             }
@@ -376,97 +447,50 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
             *fp_counts.entry(fp.to_owned()).or_insert(0) += 1;
         }
     }
-    let mut fp_list: Vec<(String, usize)> = fp_counts.into_iter().collect();
-    fp_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let file_paths: Vec<String> = fp_list.into_iter().take(12).map(|(k, _)| k).collect();
+    let file_paths: Vec<String> = maint_core::select_top_k_unstable_by(fp_counts, 12, |a, b| {
+        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    })
+    .into_iter()
+    .map(|(k, _)| k)
+    .collect();
 
     // Symbols
     let mut sym_counts: HashMap<String, usize> = HashMap::new();
     for m in rx.symbol_err.find_iter(&all_text) {
         *sym_counts.entry(m.as_str().to_owned()).or_insert(0) += 1;
     }
-    let mut sym_list: Vec<(String, usize)> = sym_counts.into_iter().collect();
-    sym_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let symbols: Vec<String> = sym_list.into_iter().take(12).map(|(k, _)| k).collect();
+    let symbols: Vec<String> = maint_core::select_top_k_unstable_by(sym_counts, 12, |a, b| {
+        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    })
+    .into_iter()
+    .map(|(k, _)| k)
+    .collect();
 
-    // Kind classification
+    // Kind classification (single-pass Aho-Corasick over UTF-8/ASCII-folded needles without allocating `low_blob`)
     let mut hdr_parts = vec![title.to_owned()];
     hdr_parts.extend(headings.iter().take(6).cloned());
     hdr_parts.extend(user_msgs.iter().take(2).cloned());
     let header_blob = hdr_parts.join("\n").to_ascii_lowercase();
-    let low_blob = all_text.to_ascii_lowercase();
-    let contains_any = |hay: &str, needles: &[&str]| needles.iter().any(|k| hay.contains(k));
-
-    let kind_hint = if contains_any(
-        &header_blob,
-        &[
-            "重构",
-            "架构",
-            "拆解",
-            "管线",
-            "设计",
-            "schema",
-            "architecture",
-            "pipeline",
-            "topology",
-            "design",
-        ],
-    ) {
+    let kind_mask =
+        kind_header_ac().fold_overlapping(header_blob.as_bytes(), 0u8, |acc, bit| acc | bit);
+    let kind_hint = if (kind_mask & (1 << 0)) != 0 {
         "architecture"
-    } else if contains_any(
-        &header_blob,
-        &[
-            "规范",
-            "契约",
-            "红线",
-            "治理",
-            "convention",
-            "contract",
-            "governance",
-            "rule",
-        ],
-    ) {
+    } else if (kind_mask & (1 << 1)) != 0 {
         "convention"
-    } else if contains_any(
-        &header_blob,
-        &[
-            "陷阱",
-            "误报",
-            "绕过",
-            "pitfall",
-            "trap",
-            "workaround",
-            "防",
-        ],
-    ) {
+    } else if (kind_mask & (1 << 2)) != 0 {
         "pitfall"
-    } else if contains_any(
-        &header_blob,
-        &[
-            "fix",
-            "bug",
-            "error",
-            "traceback",
-            "failed",
-            "修复",
-            "报错",
-            "排查",
-            "故障",
-            "卡死",
-        ],
-    ) {
+    } else if (kind_mask & (1 << 3)) != 0 {
         "build_fix"
-    } else if contains_any(
-        &header_blob,
-        &["方案", "选型", "决策", "plan", "decision", "strategy"],
-    ) {
+    } else if (kind_mask & (1 << 4)) != 0 {
         "decision"
-    } else if contains_any(&low_blob, &["build", "cargo", "npm test", "traceback"])
-        && contains_any(&low_blob, &["fix", "修复", "resolved"])
-    {
-        "build_fix"
     } else {
-        "note"
+        let body_mask =
+            kind_body_ac().fold_overlapping(all_text.as_bytes(), 0u8, |acc, bit| acc | bit);
+        if (body_mask & 0b11) == 0b11 {
+            "build_fix"
+        } else {
+            "note"
+        }
     }
     .to_owned();
 
@@ -538,12 +562,22 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
         "discord plugins",
     ];
     let hit_noise = if noise_keywords.is_empty() {
-        DEFAULT_NOISE.iter().any(|k| low_blob.contains(k))
+        static NOISE_AC: OnceLock<maint_core::AcPatternMatcher<()>> = OnceLock::new();
+        let ac = NOISE_AC.get_or_init(|| {
+            #[allow(clippy::expect_used)]
+            maint_core::AcPatternMatcher::build_ascii_ci(DEFAULT_NOISE.iter().map(|s| (*s, ())))
+                .expect("static default noise AC")
+        });
+        ac.is_match(all_text.as_bytes())
     } else {
-        noise_keywords
-            .iter()
-            .filter(|k| !k.trim().is_empty())
-            .any(|k| low_blob.contains(&k.to_ascii_lowercase()))
+        maint_core::AcPatternMatcher::build_ascii_ci(
+            noise_keywords
+                .iter()
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty())
+                .map(|k| (k, ())),
+        )
+        .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
     };
     if hit_noise {
         score = (score - 60).max(0);

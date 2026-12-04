@@ -132,14 +132,10 @@ pub fn build_context_analytics(
     let magpie_ctx = audit_magpie_and_mcp_with_cfg(home, cg, &policy.agent_adapters);
     let sys_ctx = audit_system_and_gc_state(out_dir);
 
-    let ctx_dir = out_dir.join("analytics").join("context");
-    let (agg, parsed_fresh) = collect_transcript_telemetry(
-        home,
-        policy,
-        &ctx_dir.join("context-cache.json"),
-        rolling_days,
-        recent_days,
-    );
+    let op = maint_core::OutPaths::new(out_dir);
+    let cache_path = op.context_cache();
+    let (agg, parsed_fresh) =
+        collect_transcript_telemetry(home, policy, &cache_path, rolling_days, recent_days);
 
     let steps30 = agg.steps_30d as i64;
     let avg_in = if steps30 > 0 {
@@ -413,7 +409,7 @@ pub fn build_context_analytics(
     };
 
     write_atomic_utf8(
-        &ctx_dir.join("context-analytics-latest.json"),
+        &op.context_analytics_latest(),
         &format!("{}\n", serde_json::to_string_pretty(&report)?),
     )?;
     Ok(report)

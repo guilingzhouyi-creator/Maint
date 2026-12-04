@@ -19,7 +19,6 @@ use maint_analytics::logs::{
 use maint_analytics::memcache::{build_maint_mem_cache_report, format_mem_cache_agent_summary};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::capabilities::{init_maint_home_with_network, NetworkInitMode};
-use maint_core::config::Policy;
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::now_iso_utc;
 use serde_json::{json, Value};
@@ -91,7 +90,10 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
     let exe_p = std::env::current_exe().ok();
     let home_res = resolve_maint_home(cli.main_dir.as_deref(), exe_p.as_deref());
     let main_dir = &home_res.main_dir;
-    let policy_opt = Policy::load_from_main_dir(main_dir).ok().map(Box::new);
+    let policy_opt = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| Box::new((*s.policy).clone()));
     let out_dir = resolve_out_dir_from_home(main_dir, cli.out_dir.as_deref());
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
     let g_fmt = cli.format;
@@ -482,7 +484,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             let built =
                 invoke_context_audit(&home, &out_dir, main_dir, &policy, force_refresh, "cli")?;
             if json_only || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
-                let jp = out_dir.join(r"analytics\context\context-audit-latest.json");
+                let jp = maint_core::OutPaths::new(&out_dir).context_audit_latest_json();
                 if jp.is_file() {
                     let raw = fs::read_to_string(&jp)?;
                     if g_fmt == Some(CliOutputFormat::Jsonl) {

@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DDL_SQL: &str = r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA temp_store=MEMORY;
 CREATE TABLE IF NOT EXISTS api_calls (
     call_key TEXT PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -36,9 +37,10 @@ CREATE TABLE IF NOT EXISTS api_calls (
 );
 CREATE INDEX IF NOT EXISTS idx_calls_epoch ON api_calls(epoch);
 CREATE INDEX IF NOT EXISTS idx_calls_day ON api_calls(day);
+CREATE INDEX IF NOT EXISTS idx_calls_month ON api_calls(month);
 CREATE INDEX IF NOT EXISTS idx_calls_agent ON api_calls(agent);
+CREATE INDEX IF NOT EXISTS idx_calls_model ON api_calls(model);
 CREATE INDEX IF NOT EXISTS idx_calls_session ON api_calls(session);
-CREATE INDEX IF NOT EXISTS idx_calls_session_lower ON api_calls(lower(session));
 
 CREATE TABLE IF NOT EXISTS session_rollups (
     agent TEXT NOT NULL,
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS session_rollups (
     requests INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (agent, session)
 );
+CREATE INDEX IF NOT EXISTS idx_rollups_sess_ws ON session_rollups(session, workspace);
 CREATE TABLE IF NOT EXISTS ledger_meta (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
@@ -384,9 +387,7 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
             .unwrap_or("")
     }
 
-    let before: i64 = con
-        .query_row("SELECT COUNT(*) FROM api_calls", [], |r| r.get(0))
-        .unwrap_or(0);
+    let mut inserted_rows = 0usize;
     let mut total_rows = 0usize;
 
     let tx = con.unchecked_transaction()?;
@@ -456,7 +457,7 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
             );
             let call_key = sha256_hex_bytes(key_raw.as_bytes());
 
-            stmt.execute(params![
+            inserted_rows += stmt.execute(params![
                 call_key, t_raw, epoch, day, month, src, agent, model, provider, session, in_tok,
                 out_tok, cw_tok, cr_tok, reas_tok, cost_usd, credits, dur_ms, ttft_ms, status,
                 is_err,
@@ -465,12 +466,9 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
     }
     tx.commit()?;
 
-    let after: i64 = con
-        .query_row("SELECT COUNT(*) FROM api_calls", [], |r| r.get(0))
-        .unwrap_or(before);
     Ok(IngestStats {
         total_csv_rows: total_rows,
-        inserted_rows: (after - before).max(0) as usize,
+        inserted_rows,
         window: None,
     })
 }

@@ -120,6 +120,46 @@ impl Drop for ComGuard {
     }
 }
 
+/// Process-wide cached `%SystemRoot%` directory (`SHGetKnownFolderPath(Windows)` fallback -> `DEFAULT_SYSTEM_ROOT`).
+pub(crate) fn cached_system_root() -> &'static Path {
+    static SYS_ROOT: OnceLock<PathBuf> = OnceLock::new();
+    SYS_ROOT.get_or_init(|| {
+        std::env::var_os("SystemRoot")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| resolve_known_folder_path(WinKnownFolder::Windows))
+            .unwrap_or_else(|| PathBuf::from(crate::constants::DEFAULT_SYSTEM_ROOT))
+    })
+}
+
+/// Decode a NUL-terminated UTF-16 slice (trimmed) into an owned `String`.
+#[inline]
+pub(crate) fn wide_slice_to_string(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end]).trim().to_owned()
+}
+
+/// Decode a NUL-terminated UTF-16LE raw pointer (`<= max_wchars`) into an owned `String`.
+///
+/// # Safety
+/// When non-null, `ptr` must point to a valid NUL-terminated UTF-16LE buffer readable up to `max_wchars`.
+pub(crate) unsafe fn wide_ptr_to_string(ptr: *const u16, max_wchars: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < max_wchars {
+        // SAFETY: caller upholds readable UTF-16 buffer until NUL or `max_wchars`.
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    // SAFETY: `len` bounds valid UTF-16 slice.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
+}
+
 /// Encode any OS string as NUL-terminated UTF-16LE for Win32 `*W` APIs.
 #[must_use]
 pub fn to_wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {

@@ -23,7 +23,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -329,16 +328,9 @@ fn collect_backup_sync_pairs(
 fn record_deploy_audit(target_home: &Path, out_dir_override: Option<&Path>, row: &Value) {
     let eff_out_dir = resolve_out_dir_from_home(target_home, out_dir_override);
     let audit_path = eff_out_dir.join(catalog::REL_DEPLOY_AUDIT_LOG);
-    if let Some(par) = audit_path.parent() {
-        let _ = fs::create_dir_all(par);
-    }
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&audit_path)
-    {
-        let _ = writeln!(f, "{row}");
-    }
+    let _ = maint_core::RollingStore::<Value>::new(&audit_path, 500)
+        .with_compaction_slack(64)
+        .append_capped(row);
 }
 
 /// Restore the last-good deployment snapshot from `<target_home>\.deploy-backup\last-good`.
@@ -785,18 +777,18 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .to_string(),
     });
     if let Some(ref root) = repo_root {
-        let target_has_bridge = opts.target_home.join(r"lib\devmem_bridge.py").is_file();
+        let target_has_bridge = opts.target_home.join(catalog::REL_DEVMEM_BRIDGE).is_file();
         if opts.include_devmem_bridge || target_has_bridge {
-            let bridge_src = root.join(r"scripts\optional\devmem_bridge.py");
+            let bridge_src = root.join(catalog::REL_OPTIONAL_DEVMEM_BRIDGE);
             if bridge_src.is_file() {
                 fs::create_dir_all(&stage_lib)?;
-                let bridge_stage = stage_lib.join("devmem_bridge.py");
+                let bridge_stage = stage_lib.join(catalog::FILE_DEVMEM_BRIDGE_PY);
                 fs::copy(&bridge_src, &bridge_stage)?;
                 sync_pairs.push(SyncPair {
                     src: bridge_stage.display().to_string(),
                     dst: opts
                         .target_home
-                        .join(r"lib\devmem_bridge.py")
+                        .join(catalog::REL_DEVMEM_BRIDGE)
                         .display()
                         .to_string(),
                 });

@@ -443,14 +443,18 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                 inf_health.is_some()
             ),
         );
-        let gov_state_val: Option<Value> =
-            fs::read_to_string(log_dir.join("runtime-governor-state.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
-        let wsl_streak = gov_state_val
-            .as_ref()
-            .and_then(|v| v.get("wslIdleStreak").and_then(Value::as_u64))
-            .unwrap_or(0);
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct GovWslState {
+            #[serde(rename = "wslIdleStreak")]
+            wsl_idle_streak: u64,
+        }
+        let wsl_streak = fs::read_to_string(
+            log_dir.join(maint_core::config::catalog::FILE_RUNTIME_GOVERNOR_STATE_JSON),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str::<GovWslState>(maint_core::strip_utf8_bom(&s)).ok())
+        .map_or(0, |st| st.wsl_idle_streak);
         let idle_probes = or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
         let max_idle_streak = u64::from(idle_probes) * 2;
         let wsl_ok = !vmmem_running || wsl_streak < max_idle_streak;

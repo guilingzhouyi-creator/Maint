@@ -30,7 +30,7 @@ struct GcSyncState {
 /// Idempotently backfill `clean-*`, `auto-gc-*`, `uac-*`, and `maintenance*.jsonl*` into `gc-ledger.jsonl`.
 pub fn sync_maint_gc_history(
     out_dir: &Path,
-    _main_dir: &Path,
+    main_dir: &Path,
     force_rescan: bool,
 ) -> Result<GcSyncSummary> {
     let op = maint_core::OutPaths::new(out_dir);
@@ -586,8 +586,12 @@ pub fn sync_maint_gc_history(
 
     let pending = dedup.pending;
     let added = pending.len();
+    let mut final_total = current_rows.len();
     if added > 0 {
-        let mtx = named_mutex_key("GcLedger");
+        let max_rows = maint_core::cached_logging_policy(main_dir)
+            .gc_ledger_max_rows
+            .max(100);
+        let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_GC_LEDGER);
         with_named_mutex(&mtx, 1500, || {
             let mut all = read_maint_gc_ledger(out_dir);
             let mut kset: HashSet<String> = all
@@ -600,17 +604,14 @@ pub fn sync_maint_gc_history(
                 }
             }
             all.sort_by(|a, b| a.ts.cmp(&b.ts));
-            let lines: Vec<String> = all
-                .iter()
-                .filter_map(|e| serde_json::to_string(e).ok())
-                .collect();
-            write_atomic_utf8(&lp, &format!("{}\n", lines.join("\n")))?;
+            final_total =
+                maint_core::RollingStore::<GcLedgerEvent>::new(&lp, max_rows).write_capped(&all)?;
             Ok(())
         })?;
     }
 
     Ok(GcSyncSummary {
         added,
-        total: current_rows.len() + added,
+        total: final_total,
     })
 }

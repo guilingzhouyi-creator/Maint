@@ -1,6 +1,5 @@
 use maint_core::config::LocaleTriplet;
-use maint_core::logging::rotate_log_file;
-use maint_core::now_iso_utc;
+use maint_core::logging::append_rotating_component_log;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::network_win::{
     broadcast_setting_change, notify_wininet_proxy_changed, winhttp_request,
@@ -9,8 +8,7 @@ use maint_win32::reg_helpers::{reg_del_if_present, reg_set_str_if_diff};
 use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
@@ -26,18 +24,14 @@ pub(crate) fn append_user_log_cfg(
     rotate_bytes: u64,
     keep_files: usize,
 ) {
-    let _ = rotate_log_file(log_path, rotate_bytes.max(4096), keep_files.max(1), true);
-    if let Some(p) = log_path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(
-            f,
-            "{} [{level:<5}] [maintd-user] [{}] {msg}",
-            now_iso_utc().replace('T', " "),
-            std::process::id()
-        );
-    }
+    append_rotating_component_log(
+        log_path,
+        "maintd-user",
+        level,
+        msg,
+        rotate_bytes,
+        keep_files,
+    );
 }
 
 pub(crate) fn dedup_semicolon_list(raw: &str) -> String {

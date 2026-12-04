@@ -49,10 +49,8 @@ pub fn invoke_context_audit(
     force_refresh: bool,
     op_id: &str,
 ) -> Result<BuiltContextAudit> {
-    let ctx_json_path = out_dir
-        .join("analytics")
-        .join("context")
-        .join("context-analytics-latest.json");
+    let op = maint_core::OutPaths::new(out_dir);
+    let ctx_json_path = op.context_analytics_latest();
     let mut need_run = force_refresh || !ctx_json_path.is_file();
     if !need_run {
         if let Ok(mt) = std::fs::metadata(&ctx_json_path).and_then(|m| m.modified()) {
@@ -208,16 +206,16 @@ pub fn invoke_context_audit(
         "recommendations": recs,
     });
 
-    let rep_dir = out_dir.join("reports");
+    let rep_dir = op.reports_dir();
     if !rep_dir.exists() {
         std::fs::create_dir_all(&rep_dir)?;
     }
-    let latest_json_path = rep_dir.join("context-audit-latest.json");
-    let latest_md_path = rep_dir.join("context-audit-latest.md");
+    let latest_json_path = op.context_audit_latest_json();
+    let latest_md_path = op.context_audit_latest_md();
     write_atomic_utf8(&latest_json_path, &serde_json::to_string(&compact)?)?;
 
     // Bounded 90-row trend history via RollingStore slack compaction
-    let ctx_hist_path = maint_core::OutPaths::new(out_dir).context_history();
+    let ctx_hist_path = op.context_history();
     let hist_entry = ContextHistoryRow {
         ts: gen_at.clone(),
         verdict: verdict.clone(),

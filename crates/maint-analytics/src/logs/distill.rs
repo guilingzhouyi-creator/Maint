@@ -59,7 +59,7 @@ pub fn invoke_maint_log_distill(
     let mut seen = 0usize;
     let mut skipped = 0usize;
 
-    let mtx_name = named_mutex_key("Distill");
+    let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_DISTILL);
     with_named_mutex(&mtx_name, 1500, || {
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut seen_stats: HashMap<String, DistillStatsEntry> = HashMap::new();
@@ -222,6 +222,49 @@ pub fn invoke_maint_log_distill(
         let tail_lines = cfg.distill.context_tail_lines.max(1);
         let noise_rx = noise_context_rx();
 
+        // Pre-scan log directory, latest reports, and external sources once instead of per day bucket.
+        let mut win_log_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(ext, "log" | "jsonl")
+                    || matches!(
+                        name,
+                        "maintenance.log"
+                            | "audit.log"
+                            | "boot-snapshots.jsonl"
+                            | "resource-spikes.jsonl"
+                    )
+                {
+                    continue;
+                }
+                if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
+                    win_log_candidates.push((DateTime::<Utc>::from(mt), p));
+                }
+            }
+            win_log_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        let mut win_extra_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+        for rep_name in ["audit-latest.md", "autogc-latest.md"] {
+            let rp = rep_dir.join(rep_name);
+            if let Ok(mt) = std::fs::metadata(&rp).and_then(|m| m.modified()) {
+                win_extra_candidates.push((DateTime::<Utc>::from(mt), rp));
+            }
+        }
+        if !skip_external {
+            for ext_raw in &cfg.distill.external_read_only_sources {
+                let ep = PathBuf::from(expand_env_vars(ext_raw));
+                if let Ok(mt) = std::fs::metadata(&ep).and_then(|m| m.modified()) {
+                    win_extra_candidates.push((DateTime::<Utc>::from(mt), ep));
+                }
+            }
+        }
+
         for (dk, grp) in &anoms_by_day {
             let dk_low = dk.to_ascii_lowercase();
             let safe_origin = sanitize_origin(&grp.origin);
@@ -380,59 +423,19 @@ pub fn invoke_maint_log_distill(
             }
 
             sb.push_str(&format!("\n## 降噪上下文切片 (±{adj_days} 天)\n"));
-            let mut win_items: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(&log_dir) {
-                let mut local_cands = Vec::new();
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if !matches!(ext, "log" | "jsonl")
-                        || matches!(
-                            name,
-                            "maintenance.log"
-                                | "audit.log"
-                                | "boot-snapshots.jsonl"
-                                | "resource-spikes.jsonl"
-                        )
-                    {
-                        continue;
-                    }
-                    if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
-                        let dt = DateTime::<Utc>::from(mt);
-                        if dt >= win_start && dt <= win_end {
-                            local_cands.push((dt, p));
-                        }
-                    }
-                }
-                local_cands.sort_by_key(|a| std::cmp::Reverse(a.0));
-                win_items.extend(local_cands.into_iter().take(6));
-            }
-            for rep_name in ["audit-latest.md", "autogc-latest.md"] {
-                let rp = rep_dir.join(rep_name);
-                if let Ok(mt) = std::fs::metadata(&rp).and_then(|m| m.modified()) {
-                    let dt = DateTime::<Utc>::from(mt);
-                    if dt >= win_start && dt <= win_end {
-                        win_items.push((dt, rp));
-                    }
+            let mut win_items: Vec<(DateTime<Utc>, PathBuf)> = win_log_candidates
+                .iter()
+                .filter(|(dt, _)| *dt >= win_start && *dt <= win_end)
+                .take(6)
+                .cloned()
+                .collect();
+            for (dt, p) in &win_extra_candidates {
+                if *dt >= win_start && *dt <= win_end {
+                    win_items.push((*dt, p.clone()));
                 }
             }
-            if !skip_external {
-                for ext_raw in &cfg.distill.external_read_only_sources {
-                    let ep = PathBuf::from(expand_env_vars(ext_raw));
-                    if let Ok(mt) = std::fs::metadata(&ep).and_then(|m| m.modified()) {
-                        let dt = DateTime::<Utc>::from(mt);
-                        if dt >= win_start && dt <= win_end {
-                            win_items.push((dt, ep));
-                        }
-                    }
-                }
-            }
-            win_items.sort_by_key(|a| std::cmp::Reverse(a.0));
-            let mut seen_win_paths: HashSet<String> = HashSet::new();
+            win_items.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            let mut seen_win_paths: maint_core::FastHashSet<String> = Default::default();
             win_items
                 .retain(|(_, p)| seen_win_paths.insert(p.to_string_lossy().to_ascii_lowercase()));
 

@@ -82,9 +82,7 @@ pub(crate) enum Cmd {
     /// Emit live discovered host capabilities and declarative governance catalogs
     Capabilities,
     /// Emit machine-readable CLI schema, flags, and exit code contracts
-    Schema {
-        command: Option<String>,
-    },
+    Schema { command: Option<String> },
     /// Generate a fingerprinted, short-TTL remediation plan JSON without mutating files
     Plan {
         #[arg(long, value_enum, ignore_case = true, default_value_t = CliPlanTarget::Clean)]
@@ -116,6 +114,7 @@ pub(crate) enum Cmd {
         #[arg(long, value_enum, ignore_case = true)]
         profile: Option<CliMcpProfile>,
     },
+    /// Run hardware, OS, filesystem, security, network, and context health audit
     Audit {
         #[arg(long, value_enum, ignore_case = true, default_value_t = CliAuditScope::Quick)]
         scope: CliAuditScope,
@@ -128,6 +127,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         all_zones: bool,
     },
+    /// Execute bounded runtime governor cycle (RAM/VRAM telemetry, spike capture, deferred tasks)
     Governor {
         #[arg(long)]
         once: bool,
@@ -146,6 +146,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         immediate_if_idle: bool,
     },
+    /// Run 4-zone watermark-driven Auto-GC across toolchain caches and dormant projects
     Autogc {
         #[arg(long)]
         all_safe: bool,
@@ -189,6 +190,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         red_pct: Option<f64>,
     },
+    /// Execute safe category-filtered cleanup across temp, shader, and browser cache rules
     Clean {
         #[arg(long, value_delimiter = ',')]
         categories: Vec<String>,
@@ -199,10 +201,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         wsl: bool,
     },
+    /// Generate or inspect structured maintenance reports (`memcache`, `gc`, `logs`)
     Report {
         #[command(subcommand)]
         kind: ReportCmd,
     },
+    /// Run unified AI assistant session distillation, SQLite token ledger sync, and cleanup pipeline
     Distill {
         #[arg(long, default_value = "clean")]
         mode: String,
@@ -213,12 +217,14 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json_only: bool,
     },
+    /// Collect multi-assistant context telemetry and write `context-audit-latest.{json,md}`
     Context {
         #[arg(long)]
         force_refresh: bool,
         #[arg(long)]
         json_only: bool,
     },
+    /// Synchronize session highlights with external memory bridge (`devmem_bridge.py`)
     SyncDevmem {
         #[arg(long)]
         apply: bool,
@@ -231,29 +237,36 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json_only: bool,
     },
+    /// Verify managed `ports.json`, WinNAT excluded ranges, PortProxy, and loopback bindings
     NetVerify {
         #[arg(long)]
         setup_dir: Option<PathBuf>,
     },
+    /// Verify production home directory layout and `.docs-contract.json` invariants
     DocsVerify {
         #[arg(long)]
         setup_dir: Option<PathBuf>,
     },
+    /// Inspect, check, apply, or restore Windows DNS-over-HTTPS (DoH) guard settings
     Doh {
         #[command(subcommand)]
         action: DohCmd,
     },
+    /// Apply system-wide Chromium/Edge proxy and DoH hardening policies (requires Admin)
     Harden,
+    /// Ingest usage CSV and pull incremental API usage telemetry into SQLite token ledger
     TokenLedger {
         #[arg(long)]
         csv: Option<PathBuf>,
         #[arg(long)]
         full_sync: bool,
     },
+    /// Internal elevated UAC batch worker executing a validated elevated plan JSON
     UacWorker {
         #[arg(long)]
         plan: PathBuf,
     },
+    /// Launch single-UAC elevated batch maintenance operations cleanly without console shims
     UacBatch {
         #[arg(long)]
         plan: Option<PathBuf>,

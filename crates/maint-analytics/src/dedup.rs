@@ -129,7 +129,7 @@ const EDGE_CACHE_FILE_BLAKE3: &str = maint_core::config::catalog::FILE_DEDUP_EDG
 const EDGE_CACHE_FILE_SHA256: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_SHA256_BIN;
 const LEGACY_EDGE_CACHE_BIN: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN;
 const LEGACY_EDGE_CACHE_JSON: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON;
-const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED02";
+const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED03";
 const EDGE_CACHE_MAX_ENTRIES: usize = 30_000;
 
 fn edge_cache_file_name(algo: DedupAlgo) -> &'static str {
@@ -324,17 +324,27 @@ fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 3
 
 fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
     let mut f = open_file_sequential_read(path)?;
+    if len <= EDGE_WINDOW as u64 {
+        let mut buf = [0u8; EDGE_WINDOW];
+        let mut read = 0usize;
+        while read < buf.len() {
+            let n = f.read(&mut buf[read..])?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        return Ok(hash_slice_with(&buf[..read], algo));
+    }
     let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
     buf[..8].copy_from_slice(&len.to_le_bytes());
     let mut pos = 8usize;
     let n_head = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
     pos += n_head;
-    if len > EDGE_WINDOW as u64 {
-        let tail_start = len.saturating_sub(EDGE_WINDOW as u64);
-        f.seek(SeekFrom::Start(tail_start))?;
-        let n_tail = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
-        pos += n_tail;
-    }
+    let tail_start = len.saturating_sub(EDGE_WINDOW as u64);
+    f.seek(SeekFrom::Start(tail_start))?;
+    let n_tail = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
+    pos += n_tail;
     Ok(hash_slice_with(&buf[..pos], algo))
 }
 
@@ -378,42 +388,48 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let walked: Vec<WalkFileMeta> = if try_mft {
         if let Some(mft_entries) = enum_ntfs_mft_frn_index_cached(&opts.root, 600_000, 60.0) {
             scan_backend_used = "mft_usn_enum";
-            mft_entries
-                .into_par_iter()
-                .filter_map(|e| {
-                    let excluded = e
-                        .path
-                        .components()
-                        .any(|c| c.as_os_str().to_str().is_some_and(is_excluded_dedup_dir));
-                    if excluded || policy.is_protected_path(&e.path) {
-                        return None;
-                    }
-                    let meta = std::fs::symlink_metadata(&e.path).ok()?;
-                    if !meta.is_file() || meta.len() < min_bytes {
-                        return None;
-                    }
-                    let write_ft = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| {
-                            d.as_nanos()
-                                .saturating_div(100)
-                                .saturating_add(
-                                    (maint_core::UNIX_EPOCH_IN_FILETIME_SECS as u128)
-                                        * u128::from(maint_core::FILETIME_TICKS_PER_SEC),
-                                )
-                                .min(u64::MAX as u128) as u64
-                        });
-                    Some(WalkFileMeta {
-                        path: e.path,
-                        len: meta.len(),
-                        write_ft,
-                        file_id: e.frn,
-                        attributes: e.attributes,
-                    })
-                })
-                .collect()
+            crate::compute_guard::run_in_bounded_pool(
+                hw.effective_threads,
+                hw.background_io_priority,
+                || {
+                    use std::os::windows::fs::MetadataExt;
+                    mft_entries
+                        .into_par_iter()
+                        .filter_map(|e| {
+                            if (e.attributes
+                                & maint_win32::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK)
+                                != 0
+                            {
+                                return Some(WalkFileMeta {
+                                    path: e.path,
+                                    len: 0,
+                                    write_ft: 0,
+                                    file_id: e.frn,
+                                    attributes: e.attributes,
+                                });
+                            }
+                            let excluded = e
+                                .path
+                                .components()
+                                .any(|c| c.as_os_str().to_str().is_some_and(is_excluded_dedup_dir));
+                            if excluded || policy.is_protected_path(&e.path) {
+                                return None;
+                            }
+                            let meta = std::fs::symlink_metadata(&e.path).ok()?;
+                            if !meta.is_file() || meta.len() < min_bytes {
+                                return None;
+                            }
+                            Some(WalkFileMeta {
+                                path: e.path,
+                                len: meta.len(),
+                                write_ft: meta.last_write_time(),
+                                file_id: e.frn,
+                                attributes: e.attributes,
+                            })
+                        })
+                        .collect()
+                },
+            )
         } else {
             walk_files_worksteal(&opts.root, hw.effective_threads, &|nm, p| {
                 !is_excluded_dedup_dir(nm) && !policy.is_protected_path(p)
@@ -439,7 +455,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             cloud_placeholders_skipped += 1;
             continue;
         }
-        if f.len < min_bytes || policy.is_protected_path(&f.path) {
+        if f.len < min_bytes {
             continue;
         }
         if f.file_id != 0 && !seen_file_ids.insert(f.file_id) {
@@ -532,10 +548,11 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         .collect();
     let partial_groups = group_sorted_collisions(partial_keyed);
     let partial_buckets = partial_groups.len();
-    let mut partial_candidates: Vec<(u64, PathBuf, u64)> = Vec::new();
-    for ((sz, _), grp) in partial_groups {
+    let mut partial_candidates: Vec<(u64, PathBuf, u64, Option<[u8; 32]>)> = Vec::new();
+    for ((sz, ph), grp) in partial_groups {
+        let known_full = (sz <= EDGE_WINDOW as u64).then_some(ph);
         for (p, known_lcn) in grp {
-            let lcn = if is_hdd {
+            let lcn = if is_hdd && known_full.is_none() {
                 if known_lcn == LCN_UNQUERIED {
                     query_file_first_lcn(&p).unwrap_or(u64::MAX)
                 } else {
@@ -544,7 +561,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             } else {
                 0
             };
-            partial_candidates.push((sz, p, lcn));
+            partial_candidates.push((sz, p, lcn, known_full));
         }
     }
     if is_hdd && partial_candidates.len() > 1 {
@@ -554,12 +571,16 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     }
 
     // Stage 3: Parallel full-file verification (`BLAKE3` / `SHA-256`) + flat collision grouping.
+    // Files `<= EDGE_WINDOW` (`4 KiB`) were completely read and hashed in Stage 2, skipping redundant open/read.
     let full_keyed: Vec<((u64, [u8; 32]), PathBuf)> =
         crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             partial_candidates
                 .into_par_iter()
-                .filter_map(|(sz, p, _)| {
-                    let digest = hash_file_stream_with(&p, algo).ok()?;
+                .filter_map(|(sz, p, _, known_full)| {
+                    let digest = match known_full {
+                        Some(d) => d,
+                        None => hash_file_stream_with(&p, algo).ok()?,
+                    };
                     Some(((sz, digest), p))
                 })
                 .collect()

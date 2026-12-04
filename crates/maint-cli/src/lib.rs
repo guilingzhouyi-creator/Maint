@@ -45,7 +45,7 @@ pub fn run_cli_entrypoint() -> i32 {
                 emit_parse_error(&err.to_string(), true)
             } else {
                 let _ = err.print();
-                err.exit_code()
+                30
             };
         }
     });

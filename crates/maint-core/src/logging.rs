@@ -118,7 +118,7 @@ pub fn write_maint_event_with(
 
     let jsonl_path = log_dir.join(&cfg.central_jsonl);
     let text_path = log_dir.join(&cfg.central_text);
-    let mtx_name = named_mutex_key("CentralLog");
+    let mtx_name = named_mutex_key(crate::config::catalog::IPC_MUTEX_CENTRAL_LOG);
 
     lock.with_lock(&mtx_name, 1500, &mut || {
         let _ = rotate_log_file(&jsonl_path, cfg.max_file_bytes, cfg.keep_archives, false);
@@ -127,6 +127,24 @@ pub fn write_maint_event_with(
         append_raw(&text_path, text_line.as_bytes())?;
         Ok(())
     })
+}
+
+/// Append a formatted component daemon log line with bounded size rotation (`rotate_log_file`).
+pub fn append_rotating_component_log(
+    log_path: &Path,
+    component: &str,
+    level: &str,
+    msg: &str,
+    rotate_bytes: u64,
+    keep_files: usize,
+) {
+    let _ = rotate_log_file(log_path, rotate_bytes.max(4096), keep_files.max(1), true);
+    let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
+    let line = format!(
+        "{ts} [{level:<5}] [{component}] [{}] {msg}\n",
+        std::process::id()
+    );
+    let _ = append_raw(log_path, line.as_bytes());
 }
 
 pub fn append_raw(path: &Path, bytes: &[u8]) -> Result<()> {

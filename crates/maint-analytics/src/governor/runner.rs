@@ -19,7 +19,7 @@ use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists, round_n,
-    snapshot_proc_perf_baseline, snapshot_process_io_bytes, snapshot_processes_soa, PdhSampler,
+    snapshot_proc_perf_baseline, snapshot_processes_soa, PdhSampler,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{with_named_mutex, NamedEvent};
@@ -130,25 +130,16 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let io_t0 = Instant::now();
         let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
         let win_start = Instant::now();
-        // Overlap t0 baseline, memory, boot, pagefile, and power transition probes with the 500ms PDH delta window.
-        let (
-            perf_pre,
-            os_mem_res,
-            pwr_idle,
-            (boot_utc, up_min, up_hr),
-            (pf_used_mb, pf_peak_mb),
-            post_wake,
-        ) = std::thread::scope(|s| {
+        // Run lightweight Win32 probes directly instead of spawning OS threads, overlapping heavier snapshot calls with the 500ms PDH delta window.
+        let pwr_idle = query_power_and_idle_status();
+        let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
+        let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
+        let post_wake = maint_win32::sys_info::query_power_transition()
+            .since_wake_sec
+            .is_some_and(|sec| sec < 90.0);
+        let (perf_pre, os_mem_res) = std::thread::scope(|s| {
             let h_perf = s.spawn(snapshot_proc_perf_baseline);
             let h_mem = s.spawn(query_os_memory_quick);
-            let h_pwr = s.spawn(query_power_and_idle_status);
-            let h_boot = s.spawn(query_os_boot_and_uptime);
-            let h_pf = s.spawn(query_pagefile_usage);
-            let h_wake = s.spawn(|| {
-                maint_win32::sys_info::query_power_transition()
-                    .since_wake_sec
-                    .is_some_and(|sec| sec < 90.0)
-            });
             (
                 h_perf.join().unwrap_or_default(),
                 h_mem.join().unwrap_or_else(|_| {
@@ -156,10 +147,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                         "query_os_memory_quick thread panicked",
                     )))
                 }),
-                h_pwr.join().unwrap_or_default(),
-                h_boot.join().unwrap_or_else(|_| (Utc::now(), 0.0, 0.0)),
-                h_pf.join().unwrap_or((0, 0)),
-                h_wake.join().unwrap_or(false),
             )
         });
         let os_mem = os_mem_res?;
@@ -173,14 +160,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
-        let (procs_soa, io_t1) = std::thread::scope(|s| {
-            let h_procs = s.spawn(snapshot_processes_soa);
-            let h_io = s.spawn(snapshot_process_io_bytes);
-            (
-                h_procs.join().unwrap_or_default(),
-                h_io.join().unwrap_or_default(),
-            )
-        });
+        let procs_soa = snapshot_processes_soa();
         let t1 = sampler.as_ref().and_then(|smp| smp.collect().ok());
         let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
 
@@ -204,10 +184,11 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         };
 
+        let empty_io = maint_core::FastHashMap::default();
         let perf_rates = compute_proc_perf_deltas_soa(
             &perf_pre,
             &procs_soa,
-            &io_t1,
+            &empty_io,
             io_elapsed_sec,
             logical_cores,
         );

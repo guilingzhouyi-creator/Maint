@@ -6,7 +6,6 @@ use maint_win32::{
     query_max_nvme_temp_c_cached, query_power_and_idle_status, set_global_simd_mode,
     BackgroundThreadPriorityGuard, PowerAndIdleStatus,
 };
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -179,11 +178,11 @@ pub fn evaluate_hardware_guard(
     )
 }
 
-type PoolCacheMap = Mutex<HashMap<(usize, bool), Arc<rayon::ThreadPool>>>;
+type PoolCacheMap = Mutex<maint_core::FastHashMap<(usize, bool), Arc<rayon::ThreadPool>>>;
 
 fn bounded_pools() -> &'static PoolCacheMap {
     static POOLS: OnceLock<PoolCacheMap> = OnceLock::new();
-    POOLS.get_or_init(|| Mutex::new(HashMap::new()))
+    POOLS.get_or_init(|| Mutex::new(Default::default()))
 }
 
 /// Run parallel Rayon work inside a cached bounded worker pool (`1..=8` threads), optionally setting `THREAD_MODE_BACKGROUND_BEGIN`.
@@ -216,7 +215,9 @@ pub fn run_in_bounded_pool<R: Send>(
         builder.build().ok().map(|built| {
             let arc = Arc::new(built);
             if let Ok(mut g) = bounded_pools().lock() {
-                g.insert((clamped, bg_priority), Arc::clone(&arc));
+                if g.len() < 16 {
+                    g.insert((clamped, bg_priority), Arc::clone(&arc));
+                }
             }
             arc
         })

@@ -436,11 +436,13 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         rustup_env.as_deref(),
         nuget_env.as_deref(),
     );
+    let toolchain_trie_srcs: Vec<String> = toolchain_roots.into_iter().collect();
+    let toolchain_trie = maint_core::PathPrefixTrie::compile(&toolchain_trie_srcs);
 
     let mut level_dirs: Vec<(PathBuf, usize)> = Vec::new();
     let mut direct_roots: Vec<PathBuf> = Vec::new();
     for (root, depth) in scan_roots {
-        if !root.is_dir() || is_toolchain_store_root(&root, &toolchain_roots) {
+        if !root.is_dir() || toolchain_trie.contains_or_is_descendant(&root) {
             continue;
         }
         direct_roots.push(root.clone());
@@ -450,7 +452,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                     continue;
                 }
                 let sub = root.join(&ent.name);
-                if is_toolchain_store_root(&sub, &toolchain_roots) {
+                if toolchain_trie.contains_or_is_descendant(&sub) {
                     continue;
                 }
                 level_dirs.push((sub, depth - 1));
@@ -477,6 +479,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                 .into_par_iter()
                 .flat_map(|(sub_root, sub_depth)| {
                     let mut found = Vec::new();
+                    let mut leaf_memo: maint_core::FastHashMap<PathBuf, bool> = Default::default();
                     let it = WalkDir::new(&sub_root)
                         .max_depth(sub_depth)
                         .follow_links(false)
@@ -488,13 +491,18 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                             let nm = e.file_name().to_str().unwrap_or("");
                             if e.file_type().is_dir() {
                                 if is_kondo_skip_dir(nm)
-                                    || is_toolchain_store_root(e.path(), &toolchain_roots)
+                                    || toolchain_trie.contains_or_is_descendant(e.path())
                                     || is_kondo_monorepo_frontend_src(e.path())
                                 {
                                     return false;
                                 }
-                                if e.path().parent().is_some_and(dir_has_leaf_project_marker) {
-                                    return false;
+                                if let Some(parent) = e.path().parent() {
+                                    let is_leaf = *leaf_memo
+                                        .entry(parent.to_path_buf())
+                                        .or_insert_with(|| dir_has_leaf_project_marker(parent));
+                                    if is_leaf {
+                                        return false;
+                                    }
                                 }
                             }
                             true
@@ -565,16 +573,13 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         }
     }
 
-    let mut all_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> = candidate_manifests
+    let mut all_hits_depth: Vec<(usize, PathBuf, &'static ProjectMarkerSpec)> = candidate_manifests
         .into_iter()
         .chain(parallel_hits)
+        .map(|(p, spec)| (p.components().count(), p, spec))
         .collect();
-    all_hits.sort_by(|(a, _), (b, _)| {
-        a.components()
-            .count()
-            .cmp(&b.components().count())
-            .then_with(|| a.cmp(b))
-    });
+    all_hits_depth.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let all_hits = all_hits_depth.into_iter().map(|(_, p, spec)| (p, spec));
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut non_ws_node_roots: Vec<PathBuf> = Vec::new();
@@ -1160,21 +1165,20 @@ pub(super) fn prune_gradle_old_versions(dir: &Path, keep_n: usize) -> (u64, Vec<
     if !dir.is_dir() {
         return (0, Vec::new());
     }
-    let mut subs: Vec<(DateTime<Utc>, u64, PathBuf)> = Vec::new();
+    let mut subs: Vec<(u64, u64, PathBuf)> = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for ent in rd.flatten() {
             let p = ent.path();
             if p.is_dir() {
-                let (_, dt) = latest_write_age_days(&p, 2);
-                let b = get_dir_stats_fast(&p, true).physical_bytes;
-                subs.push((dt, b, p));
+                let st = get_dir_stats_fast(&p, true);
+                subs.push((st.max_write_ft, st.physical_bytes, p));
             }
         }
     }
     if subs.len() <= keep_n {
         return (0, Vec::new());
     }
-    subs.sort_by_key(|a| std::cmp::Reverse(a.0));
+    subs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     let mut bytes = 0u64;
     let mut victims = Vec::new();
     for (_, b, p) in subs.into_iter().skip(keep_n) {

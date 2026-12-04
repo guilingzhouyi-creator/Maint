@@ -443,36 +443,54 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
     }
 
     let mut out = Vec::with_capacity(raw_files.len().min(16_384));
+    let mut dir_path_memo: HashMap<u64, Option<String>, BuildHasherDefault<FrnIdHasher>> =
+        HashMap::with_capacity_and_hasher(dir_nodes.len(), Default::default());
     let mut seg_stack: Vec<&str> = Vec::with_capacity(24);
     let mut path_str = String::with_capacity(192);
 
     for (pfrn, fname, frn, attrs) in raw_files {
-        seg_stack.clear();
-        let mut cur_frn = pfrn;
-        let mut reached_root = false;
-        for _ in 0..64 {
-            if (cur_frn & 0x0000_FFFF_FFFF_FFFF) == 5 {
-                reached_root = true;
-                break;
+        let dir_prefix: &str = if (pfrn & 0x0000_FFFF_FFFF_FFFF) == 5 {
+            &drv_root
+        } else if let Some(cached) = dir_path_memo.get(&pfrn) {
+            let Some(ref pfx) = cached else { continue };
+            pfx.as_str()
+        } else {
+            seg_stack.clear();
+            let mut cur_frn = pfrn;
+            let mut base_prefix: Option<String> = None;
+            for _ in 0..64 {
+                if (cur_frn & 0x0000_FFFF_FFFF_FFFF) == 5 {
+                    base_prefix = Some(drv_root.clone());
+                    break;
+                }
+                if let Some(hit) = dir_path_memo.get(&cur_frn) {
+                    base_prefix = hit.clone();
+                    break;
+                }
+                let Some((next_p, dir_nm)) = dir_nodes.get(&cur_frn) else {
+                    break;
+                };
+                seg_stack.push(dir_nm.as_str());
+                if *next_p == cur_frn {
+                    break;
+                }
+                cur_frn = *next_p;
             }
-            let Some((next_p, dir_nm)) = dir_nodes.get(&cur_frn) else {
-                break;
+            let computed = base_prefix.map(|mut s| {
+                for seg in seg_stack.iter().rev() {
+                    s.push_str(seg);
+                    s.push('\\');
+                }
+                s
+            });
+            dir_path_memo.insert(pfrn, computed);
+            let Some(Some(ref pfx)) = dir_path_memo.get(&pfrn) else {
+                continue;
             };
-            seg_stack.push(dir_nm.as_str());
-            if *next_p == cur_frn {
-                break;
-            }
-            cur_frn = *next_p;
-        }
-        if !reached_root {
-            continue;
-        }
+            pfx.as_str()
+        };
         path_str.clear();
-        path_str.push_str(&drv_root);
-        for seg in seg_stack.iter().rev() {
-            path_str.push_str(seg);
-            path_str.push('\\');
-        }
+        path_str.push_str(dir_prefix);
         path_str.push_str(fname.as_str());
         out.push(MftFrnFileEntry {
             path: std::path::PathBuf::from(&path_str),
@@ -484,7 +502,7 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
     Some(out)
 }
 
-type MftSnapshotCache = RwLock<HashMap<(char, usize), (Instant, Arc<Vec<MftFrnFileEntry>>)>>;
+type MftSnapshotCache = RwLock<HashMap<char, (Instant, usize, Arc<Vec<MftFrnFileEntry>>)>>;
 static MFT_SNAPSHOT_CACHE: OnceLock<MftSnapshotCache> = OnceLock::new();
 
 fn path_prefix_eq_ignore_ascii_case(full: &std::path::Path, prefix_low: &str) -> bool {
@@ -537,10 +555,13 @@ pub fn peek_cached_ntfs_mft_for_root(
 ) -> Option<Vec<MftFrnFileEntry>> {
     let (drv, root_norm_low) = parse_drive_and_root_norm(root)?;
     let ttl = Duration::from_secs_f64(ttl_sec.clamp(0.0, 300.0));
-    let cache = MFT_SNAPSHOT_CACHE.get()?;
-    let guard = cache.read().ok()?;
-    let (ts, arc) = guard.get(&(drv, max_records))?;
-    (ts.elapsed() <= ttl).then(|| filter_mft_entries_for_root(arc, &root_norm_low))
+    let arc_opt = {
+        let cache = MFT_SNAPSHOT_CACHE.get()?;
+        let guard = cache.read().ok()?;
+        let (ts, cap, arc) = guard.get(&drv)?;
+        (*cap >= max_records && ts.elapsed() <= ttl).then(|| Arc::clone(arc))
+    };
+    arc_opt.map(|arc| filter_mft_entries_for_root(&arc, &root_norm_low))
 }
 
 /// TTL-cached NTFS `$MFT` enumeration (`FSCTL_ENUM_USN_DATA`) sharing one drive snapshot across `audit` / `kondo` / `dedup`.
@@ -561,10 +582,10 @@ pub fn enum_ntfs_mft_frn_index_cached(
     if ttl_sec > 0.0 {
         let cache = MFT_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Ok(mut guard) = cache.write() {
-            if guard.len() >= 2 {
+            if guard.len() >= 2 && !guard.contains_key(&drv) {
                 guard.clear();
             }
-            guard.insert((drv, max_records), (Instant::now(), Arc::clone(&arc)));
+            guard.insert(drv, (Instant::now(), max_records, Arc::clone(&arc)));
         }
     }
     Some(filter_mft_entries_for_root(&arc, &root_norm_low))

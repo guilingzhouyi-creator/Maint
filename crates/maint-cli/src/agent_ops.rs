@@ -88,12 +88,9 @@ pub(crate) fn build_capabilities_payload_for_home(
 }
 
 pub(crate) fn build_capabilities_payload(main_dir: &Path, out_dir: &Path) -> Value {
-    let home_res = MaintHomeResolution {
-        main_dir: main_dir.to_path_buf(),
-        source: "cli_arg",
-        out_dir: out_dir.to_path_buf(),
-        initialized: main_dir.join("config").join("policy.json").is_file(),
-    };
+    let exe_p = std::env::current_exe().ok();
+    let mut home_res = maint_core::discovery::resolve_maint_home(Some(main_dir), exe_p.as_deref());
+    home_res.out_dir = out_dir.to_path_buf();
     build_capabilities_payload_for_home(&home_res, out_dir)
 }
 
@@ -130,18 +127,12 @@ pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Va
     let procs = snapshot_process_names();
     let sys_pids: Vec<u32> = procs
         .iter()
-        .filter(|p| {
-            let n = p.name_lower.trim_end_matches(".exe");
-            n == "maintd-sys"
-        })
+        .filter(|p| maint_core::strip_exe_suffix(&p.name_lower) == "maintd-sys")
         .map(|p| p.pid)
         .collect();
     let user_pids: Vec<u32> = procs
         .iter()
-        .filter(|p| {
-            let n = p.name_lower.trim_end_matches(".exe");
-            n == "maintd-user"
-        })
+        .filter(|p| maint_core::strip_exe_suffix(&p.name_lower) == "maintd-user")
         .map(|p| p.pid)
         .collect();
 

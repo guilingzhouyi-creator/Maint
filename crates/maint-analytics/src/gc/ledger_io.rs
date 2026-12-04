@@ -238,7 +238,7 @@ pub fn write_maint_gc_event(
         .gc_ledger_max_rows
         .max(100);
     let log_base = log_base_name(&ev.log_ref);
-    let mtx = named_mutex_key("GcLedger");
+    let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_GC_LEDGER);
 
     let slack = if max_rows >= 8 {
         (max_rows / 4).max(32)

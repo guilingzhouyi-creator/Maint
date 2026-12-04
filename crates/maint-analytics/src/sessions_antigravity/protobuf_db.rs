@@ -1,4 +1,4 @@
-use crate::charts::{filetime_to_utc, round_n, val_f64, val_str};
+use crate::charts::{filetime_to_utc, round_n, val_f64};
 use maint_core::sha256_hex_bytes;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, stat_file_physical};
 use regex::Regex;
@@ -366,20 +366,37 @@ pub fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String,
                 if sf == 2 {
                     tool = String::from_utf8_lossy(sb).into_owned();
                 } else if sf == 3 && need_cmd && cmd.is_empty() {
-                    if let Ok(args_v) = serde_json::from_slice::<Value>(sb) {
-                        for k in [
-                            "CommandLine",
-                            "Path",
-                            "AbsolutePath",
-                            "Cwd",
-                            "TargetFile",
-                            "SearchPath",
-                        ] {
-                            if let Some(s) = val_str(&args_v, k) {
-                                if !s.is_empty() {
-                                    cmd = s;
-                                    break;
-                                }
+                    #[derive(Deserialize, Default)]
+                    #[serde(default)]
+                    struct ToolArgsPreview<'a> {
+                        #[serde(rename = "CommandLine")]
+                        command_line: Option<&'a str>,
+                        #[serde(rename = "Path")]
+                        path: Option<&'a str>,
+                        #[serde(rename = "AbsolutePath")]
+                        abs_path: Option<&'a str>,
+                        #[serde(rename = "Cwd")]
+                        cwd: Option<&'a str>,
+                        #[serde(rename = "TargetFile")]
+                        target_file: Option<&'a str>,
+                        #[serde(rename = "SearchPath")]
+                        search_path: Option<&'a str>,
+                    }
+                    if let Ok(prev) = serde_json::from_slice::<ToolArgsPreview<'_>>(sb) {
+                        for cand in [
+                            prev.command_line,
+                            prev.path,
+                            prev.abs_path,
+                            prev.cwd,
+                            prev.target_file,
+                            prev.search_path,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !cand.is_empty() {
+                                cmd = cand.to_owned();
+                                break;
                             }
                         }
                     }
@@ -429,22 +446,24 @@ pub(super) fn inspect_agy_db(db_path: &Path, mtime_ns: u64, logical_sz: u64) -> 
     let Ok(con) = crate::sessions_core::open_readonly_sqlite(db_path, 400) else {
         return info;
     };
-    let mut tools: HashMap<String, usize> = HashMap::new();
+    let mut tools: maint_core::FastHashMap<String, usize> = Default::default();
     let mut cmds: Vec<String> = Vec::new();
     if let Ok(mut st) = con.prepare("SELECT metadata FROM steps") {
-        if let Ok(rows) = st.query_map([], |r| r.get::<_, Vec<u8>>(0)) {
-            for meta_res in rows {
+        if let Ok(mut rows) = st.query([]) {
+            while let Ok(Some(r)) = rows.next() {
                 info.steps += 1;
-                if let Ok(meta) = meta_res {
-                    let (i_t, o_t, c_t, tool, cmd) = parse_agy_step_pb(&meta, cmds.len() < 24);
-                    info.in_tokens += i_t;
-                    info.out_tokens += o_t;
-                    info.cache_tokens += c_t;
-                    if !tool.is_empty() {
-                        *tools.entry(tool).or_insert(0) += 1;
-                    }
-                    if !cmd.is_empty() && cmds.len() < 24 {
-                        cmds.push(cmd.chars().take(240).collect());
+                if let Ok(meta_ref) = r.get_ref(0) {
+                    if let Ok(meta) = meta_ref.as_blob() {
+                        let (i_t, o_t, c_t, tool, cmd) = parse_agy_step_pb(meta, cmds.len() < 24);
+                        info.in_tokens += i_t;
+                        info.out_tokens += o_t;
+                        info.cache_tokens += c_t;
+                        if !tool.is_empty() {
+                            *tools.entry(tool).or_insert(0) += 1;
+                        }
+                        if !cmd.is_empty() && cmds.len() < 24 {
+                            cmds.push(cmd.chars().take(240).collect());
+                        }
                     }
                 }
             }

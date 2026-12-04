@@ -1,3 +1,4 @@
+use crate::os_env::wide_ptr_to_string;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetAdaptersAddresses, GetBestInterfaceEx, GetIpForwardTable2,
@@ -5,20 +6,6 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN};
-
-unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    // SAFETY: `GetAdaptersAddresses` guarantees NUL-terminated UTF-16 string pointer.
-    while unsafe { *ptr.add(len) } != 0 && len < 512 {
-        len += 1;
-    }
-    // SAFETY: bounds checked above.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    String::from_utf16_lossy(slice)
-}
 
 #[derive(Debug, Clone)]
 pub struct NetworkAdapterInfo {
@@ -76,7 +63,7 @@ pub fn query_active_adapters() -> Vec<NetworkAdapterInfo> {
         // IfOperStatusUp == 1; skip IfType 24 (SoftwareLoopback)
         if ad.OperStatus == 1 && ad.IfType != 24 {
             // SAFETY: Windows populates valid NUL-terminated UTF-16 `FriendlyName` inside `buf`.
-            let name = unsafe { wide_ptr_to_string(ad.FriendlyName) };
+            let name = unsafe { wide_ptr_to_string(ad.FriendlyName, 512) };
             let is_filter = name.contains("-Filter")
                 || name.contains("-QoS")
                 || name.contains("-Npcap")

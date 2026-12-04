@@ -974,11 +974,9 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
                 continue;
             }
             clean_aged_large_logs_flat_dir(ctx, &vp, cut_7d, min_log_b);
-            for sub in ["logs", "Logs"] {
-                let lp = vp.join(sub);
-                if lp.is_dir() {
-                    clean_aged_large_logs_flat_dir(ctx, &lp, cut_7d, min_log_b);
-                }
+            let lp = vp.join("logs");
+            if lp.is_dir() {
+                clean_aged_large_logs_flat_dir(ctx, &lp, cut_7d, min_log_b);
             }
         }
     }

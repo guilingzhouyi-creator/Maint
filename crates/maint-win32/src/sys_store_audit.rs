@@ -1,9 +1,7 @@
 //! Read-only system storage auditors for Windows Installer (`%WINDIR%\Installer`)
 //! and Windows DriverStore (`DriverStore\FileRepository` redundant OEM INFs).
 
-use crate::constants::{
-    DEFAULT_SYSTEM_ROOT, REG_PNP_CLASSES_SUBKEY, WIN_REL_INF_DIR, WIN_REL_INSTALLER_DIR,
-};
+use crate::constants::{REG_PNP_CLASSES_SUBKEY, WIN_REL_INF_DIR, WIN_REL_INSTALLER_DIR};
 use crate::filesystem_ntfs::{get_dir_stats_fast, list_top_level_entries_win32};
 use crate::os_env::{decode_win_cli_bytes, run_command_capture_bounded, to_wide_nul};
 use serde::{Deserialize, Serialize};
@@ -562,8 +560,7 @@ fn scan_oem_infs_native(sys_root: &Path) -> Vec<(ParsedPnpDriver, Option<PathBuf
 /// Resolve `%WINDIR%\System32\DriverStore\FileRepository\<pkg>` folder via `SetupGetInfDriverStoreLocationW` and measure bytes.
 #[must_use]
 pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBuf, u64)> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| DEFAULT_SYSTEM_ROOT.to_owned());
-    let inf_path = Path::new(&sys_root)
+    let inf_path = crate::os_env::cached_system_root()
         .join(WIN_REL_INF_DIR)
         .join(published_inf_name);
     let inf_store = query_inf_store_location_only(&inf_path)?;
@@ -584,10 +581,7 @@ pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
         active_inf_count: active.len(),
         ..Default::default()
     };
-    let sys_root = PathBuf::from(
-        std::env::var("SystemRoot").unwrap_or_else(|_| DEFAULT_SYSTEM_ROOT.to_owned()),
-    );
-    let native_rows = scan_oem_infs_native(&sys_root);
+    let native_rows = scan_oem_infs_native(crate::os_env::cached_system_root());
     if !native_rows.is_empty() {
         rep.enumerated_drivers = native_rows.len();
         let mut dir_by_pub: BTreeMap<String, PathBuf> = BTreeMap::new();

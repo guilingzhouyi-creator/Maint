@@ -283,8 +283,8 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
         }
     }
 
-    let doh_cfg_p = proxy_dir.join(r"archive\dns-doh-config.json");
-    let doh_health_p = proxy_dir.join(r"archive\dns-health.json");
+    let doh_cfg_p = proxy_dir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
+    let doh_health_p = proxy_dir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
     let doh_cfg = maint_core::cached_doh_config(&doh_cfg_p).ok();
     let doh_health = fs::read_to_string(&doh_health_p)
         .ok()

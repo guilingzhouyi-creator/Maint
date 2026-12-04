@@ -115,10 +115,40 @@ pub(crate) fn emit_parse_error(msg: &str, wants_json: bool) -> i32 {
 
 fn command_tier(name: &str) -> &'static str {
     match name {
-        "apply" | "clean" | "daemon" | "governor" | "autogc" | "init" | "manual" | "rollback"
-        | "tasks" | "zones" | "distill" => "T1_USER_AUTO_SAFE",
-        "deploy" | "uac-batch" | "doh" | "harden" => "T3_ELEVATED_BATCH",
-        _ => "T0_READONLY",
+        "audit" | "capabilities" | "schema" | "plan" | "report" | "context" | "net-verify"
+        | "docs-verify" | "releases" | "verify-prod" => "T0_READONLY",
+        "apply" | "clean" | "governor" | "autogc" | "init" | "manual" | "rollback" | "zones"
+        | "distill" | "dedup" | "sync-devmem" | "token-ledger" | "bench" | "changelog"
+        | "mcp-serve" => "T1_USER_AUTO_SAFE",
+        "daemon" | "tasks" => "T1_MIXED_SUBCOMMAND",
+        "deploy" | "uac-batch" | "uac-worker" | "doh" | "harden" | "release" | "git" => {
+            "T3_ELEVATED_BATCH"
+        }
+        #[cfg(feature = "testing")]
+        "self-test" => "T0_READONLY",
+        _ => "T2_UNKNOWN_VERIFY",
+    }
+}
+
+fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
+    match (parent, sub) {
+        ("daemon", "status")
+        | ("tasks", "status")
+        | ("zones", "list" | "probe" | "discover-autogc")
+        | ("report", _)
+        | ("doh", "check" | "status" | "selftest")
+        | ("releases", _)
+        | ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
+        | ("git", "preflight") => "T0_READONLY",
+        ("daemon", "reload")
+        | ("zones", "register-autogc" | "unregister-autogc")
+        | ("manual", _)
+        | ("changelog", "sync")
+        | ("git", "install-hooks" | "push") => "T1_USER_AUTO_SAFE",
+        ("tasks", "install" | "uninstall") | ("doh", "ensure" | "apply" | "restore" | "nudge") => {
+            "T3_ELEVATED_BATCH"
+        }
+        _ => command_tier(parent),
     }
 }
 
@@ -181,10 +211,26 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
         .map(|sc| {
             let mut args = Vec::new();
-            let sub_names: Vec<&str> = sc
+            let sub_details: Vec<Value> = sc
                 .get_subcommands()
                 .filter(|c| !c.is_hide_set() && c.get_name() != "help")
-                .map(|c| c.get_name())
+                .map(|sub| {
+                    let sub_args: Vec<String> = sub
+                        .get_arguments()
+                        .filter(|a| !a.is_global_set())
+                        .filter_map(format_clap_arg_spec)
+                        .collect();
+                    json!({
+                        "name": sub.get_name(),
+                        "tier": subcommand_tier(sc.get_name(), sub.get_name()),
+                        "args": sub_args,
+                        "summary": sub.get_about().map(|s| s.to_string()).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            let sub_names: Vec<&str> = sub_details
+                .iter()
+                .filter_map(|v| v.get("name").and_then(Value::as_str))
                 .collect();
             if !sub_names.is_empty() {
                 args.push(format!("<{}>", sub_names.join("|")));
@@ -195,14 +241,29 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
                 }
             }
             let summary = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
-            json!({
+            let mut obj = json!({
                 "name": sc.get_name(),
                 "tier": command_tier(sc.get_name()),
                 "args": args,
                 "summary": summary,
-            })
+            });
+            if !sub_details.is_empty() {
+                if let Some(m) = obj.as_object_mut() {
+                    m.insert("subcommands".to_owned(), Value::Array(sub_details));
+                }
+            }
+            obj
         })
         .collect();
+
+    let error_envelope_schema = json!({
+        "ok": false,
+        "exitCode": "i32 (1|20|30; 10 for CLI verdict/contract failures)",
+        "errorCode": "string",
+        "message": "string",
+        "retryable": "bool",
+        "hint": "string"
+    });
 
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();
@@ -219,6 +280,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
             "filter": needle,
             "exitCodes": exit_codes,
             "globalFlags": global_flags,
+            "errorEnvelopeSchema": error_envelope_schema,
             "commands": matched,
         });
     }
@@ -227,14 +289,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "schemaVersion": 1,
         "exitCodes": exit_codes,
         "globalFlags": global_flags,
-        "errorEnvelopeSchema": {
-            "ok": false,
-            "exitCode": "i32 (1|10|20|30)",
-            "errorCode": "string",
-            "message": "string",
-            "retryable": "bool",
-            "hint": "string"
-        },
+        "errorEnvelopeSchema": error_envelope_schema,
         "commands": all_commands,
     })
 }

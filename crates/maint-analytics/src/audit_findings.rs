@@ -151,11 +151,23 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
     (tot, old_cnt, old_b)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_orphan_app_candidate(
     policy: &Policy,
     dir: &Path,
     leaf_lower: &str,
     installed_lower: &[String],
+) -> bool {
+    is_orphan_app_candidate_with_ft(policy, dir, leaf_lower, installed_lower, 0, 0)
+}
+
+fn is_orphan_app_candidate_with_ft(
+    policy: &Policy,
+    dir: &Path,
+    leaf_lower: &str,
+    installed_lower: &[String],
+    max_write_ft: u64,
+    cutoff_45d_ft: u64,
 ) -> bool {
     if policy.is_protected_path(dir) || leaf_lower.len() < 3 {
         return false;
@@ -226,20 +238,12 @@ fn is_orphan_app_candidate(
     {
         return false;
     }
-    let mut newest: Option<std::time::SystemTime> =
-        dir.metadata().ok().and_then(|m| m.modified().ok());
-    for ent in walkdir::WalkDir::new(dir)
-        .max_depth(2)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(mt) = ent.metadata().ok().and_then(|m| m.modified().ok()) {
-            if newest.is_none_or(|prev| mt > prev) {
-                newest = Some(mt);
-            }
-        }
+    if max_write_ft > 0 && cutoff_45d_ft > 0 {
+        return max_write_ft <= cutoff_45d_ft;
     }
-    newest
+    dir.metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
         .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
         .is_some_and(|d| d.as_secs() >= 45 * 86_400)
 }
@@ -293,7 +297,18 @@ fn scan_blind_spot_dirs(
         dedup_hardlinks: true,
         max_tracked_file_ids: 200_000,
     };
-    let mut list: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
+    let cutoff_45d_ft: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| {
+            d.as_secs().checked_sub(45 * 86_400).map(|unix_cut| {
+                unix_cut
+                    .saturating_add(maint_core::UNIX_EPOCH_IN_FILETIME_SECS.max(0) as u64)
+                    .saturating_mul(maint_core::FILETIME_TICKS_PER_SEC)
+            })
+        })
+        .unwrap_or(0);
+    let list_all: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
         crate::compute_guard::evaluate_hardware_guard_with_mode(
             &policy.hardware_guard,
             false,
@@ -306,12 +321,20 @@ fn scan_blind_spot_dirs(
             targets
                 .into_par_iter()
                 .filter_map(|(title, low, p, is_appdata_scope)| {
-                    let b = get_dir_stats_kernel(&p, kopts).physical_bytes;
+                    let st = get_dir_stats_kernel(&p, kopts);
+                    let b = st.physical_bytes;
                     if b < min_bytes {
                         return None;
                     }
                     let orphan = is_appdata_scope
-                        && is_orphan_app_candidate(policy, &p, &low, get_installed());
+                        && is_orphan_app_candidate_with_ft(
+                            policy,
+                            &p,
+                            &low,
+                            get_installed(),
+                            st.max_write_ft,
+                            cutoff_45d_ft,
+                        );
                     let note = if orphan {
                         "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
                     } else {
@@ -332,9 +355,7 @@ fn scan_blind_spot_dirs(
                 .collect()
         },
     );
-    list.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-    list.truncate(20);
-    list
+    maint_core::select_top_k_unstable_by(list_all, 20, |a, b| b.bytes.cmp(&a.bytes))
 }
 
 fn collect_os_temp_zone(

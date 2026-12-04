@@ -326,7 +326,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "redGb": { "type": "number" },
                         "yellowPct": { "type": "number" },
                         "redPct": { "type": "number" },
-                        "mode": { "type": "string", "enum": ["audit", "audit-only", "distill"], "default": "audit" },
+                        "mode": { "type": "string", "enum": ["audit", "audit-only", "distill", "clean"], "default": "audit" },
                         "reason": { "type": "string", "default": "mcp" }
                     },
                     "required": ["action"]
@@ -365,7 +365,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "properties": {
                         "planPath": { "type": "string" },
                         "approve": { "type": "boolean", "default": false },
-                        "dryRun": { "type": "boolean", "default": true }
+                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run }
                     },
                     "required": ["planPath"]
                 }
@@ -374,30 +374,30 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
     }
 
     if ctx.profile != McpExposureProfile::Core {
-        tools.push(json!({
-            "name": "maint_net_config",
-            "description": "Inspect, normalize, preset-switch, or customize network ports & stack governance (ports.json, DoH, WinHTTP, supervisor policies) with dry-run validation and daemon hot-reload.",
-            "annotations": annotations_mut(false, true),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["get", "list_presets", "apply_preset", "set_config"],
-                        "default": "get"
-                    },
-                    "preset": { "type": "string", "enum": ["neutral", "local_ports", "proxypair_doh"] },
-                    "networkSsotPath": { "type": "string" },
-                    "networkProfile": { "type": "object" },
-                    "portsConfig": { "type": "object" },
-                    "dnsDohConfig": { "type": "object" },
-                    "processFamilies": { "type": "object" },
-                    "approve": { "type": "boolean", "default": false },
-                    "dryRun": { "type": "boolean", "default": true }
-                }
-            }
-        }));
         if ctx.expose_mutations {
+            tools.push(json!({
+                "name": "maint_net_config",
+                "description": "Inspect, normalize, preset-switch, or customize network ports & stack governance (ports.json, DoH, WinHTTP, supervisor policies) with dry-run validation and daemon hot-reload.",
+                "annotations": annotations_mut(false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["get", "list_presets", "apply_preset", "set_config"],
+                            "default": "get"
+                        },
+                        "preset": { "type": "string", "enum": ["neutral", "local_ports", "proxypair_doh"] },
+                        "networkSsotPath": { "type": "string" },
+                        "networkProfile": { "type": "object" },
+                        "portsConfig": { "type": "object" },
+                        "dnsDohConfig": { "type": "object" },
+                        "processFamilies": { "type": "object" },
+                        "approve": { "type": "boolean", "default": false },
+                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run }
+                    }
+                }
+            }));
             tools.push(json!({
                 "name": "maint_rollback_plan",
                 "description": "Restore items from a plan's rollback manifest (T1 safe).",
@@ -423,8 +423,12 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "target": { "type": "string", "enum": targets },
                     "path": { "type": "string" },
                     "minKb": { "type": "integer", "default": 64 },
+                    "algo": { "type": "string", "enum": ["blake3", "sha256"], "default": "blake3" },
+                    "limit": { "type": "integer", "default": 100 },
+                    "maxGroups": { "type": "integer", "default": 20 },
+                    "hours": { "type": "integer", "default": 168 },
                     "forceRefresh": { "type": "boolean", "default": false },
-                    "action": { "type": "string", "enum": ["list", "show"], "default": "list" },
+                    "action": { "type": "string", "enum": ["list", "show", "discover_optional"], "default": "list" },
                     "version": { "type": "string" },
                     "since": { "type": "string" },
                     "to": { "type": "string" },
@@ -503,8 +507,31 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                 "annotations": annotations_ro(),
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" }, "minKb": { "type": "integer" } },
+                    "properties": {
+                        "path": { "type": "string" },
+                        "minKb": { "type": "integer", "default": 64 },
+                        "algo": { "type": "string", "enum": ["blake3", "sha256"], "default": "blake3" },
+                        "limit": { "type": "integer", "default": 100 }
+                    },
                     "required": ["path"]
+                }
+            }),
+            json!({
+                "name": "maint_path_collisions",
+                "description": "Detect duplicate executable names shadowing each other along PATH (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "maxGroups": { "type": "integer", "default": 20 } }
+                }
+            }),
+            json!({
+                "name": "maint_eventlog",
+                "description": "Query recent Windows System/Application Warning/Error Event Log entries (T0 read-only).",
+                "annotations": annotations_ro(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "hours": { "type": "integer", "default": 168 } }
                 }
             }),
             json!({
@@ -599,11 +626,11 @@ fn read_mcp_resource(
 ) -> std::result::Result<(String, String), (i64, String)> {
     let pol = cached_policy_or_default(main_dir);
     match uri {
-        "maint://config/capabilities" => Ok((
-            "application/json".to_owned(),
-            serde_json::to_string_pretty(&build_capabilities_payload(main_dir, out_dir))
-                .unwrap_or_default(),
-        )),
+        "maint://config/capabilities" => {
+            let txt = serde_json::to_string_pretty(&build_capabilities_payload(main_dir, out_dir))
+                .map_err(|e| (-32603, format!("serialize capabilities error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
         "maint://config/zones" => {
             let zones = effective_recognition_zones(&pol);
             let payload = json!({
@@ -612,10 +639,9 @@ fn read_mcp_resource(
                 "effectiveCount": zones.len(),
                 "zones": zones,
             });
-            Ok((
-                "application/json".to_owned(),
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            ))
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize zones error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
         }
         "maint://config/rules" => {
             let rules = effective_registered_rules(&pol);
@@ -627,15 +653,15 @@ fn read_mcp_resource(
                 "customAutogcCount": pol.registered_autogc_paths.len(),
                 "autogcRules": pol.registered_autogc_paths,
             });
-            Ok((
-                "application/json".to_owned(),
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            ))
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize rules error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
         }
-        "maint://config/schema" => Ok((
-            "application/json".to_owned(),
-            serde_json::to_string_pretty(&build_cli_schema(None)).unwrap_or_default(),
-        )),
+        "maint://config/schema" => {
+            let txt = serde_json::to_string_pretty(&build_cli_schema(None))
+                .map_err(|e| (-32603, format!("serialize schema error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
         "maint://config/extensions" => {
             let payload = json!({
                 "ok": true,
@@ -651,14 +677,13 @@ fn read_mcp_resource(
                     "devMemorySync": pol.dev_memory_sync,
                 }
             });
-            Ok((
-                "application/json".to_owned(),
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            ))
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize extensions error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
         }
         "maint://reports/audit-latest" => {
-            let p = out_dir.join(r"reports\audit-latest.json");
-            let txt = read_utf8_no_bom(&p).map_err(|e| {
+            let p = maint_core::OutPaths::new(out_dir).audit_latest_json();
+            let txt = read_mcp_resource_bounded(&p).map_err(|e| {
                 (
                     -32002,
                     format!("audit-latest missing ({}): {e}", p.display()),
@@ -667,8 +692,8 @@ fn read_mcp_resource(
             Ok(("application/json".to_owned(), txt))
         }
         "maint://reports/autogc-latest" => {
-            let p = out_dir.join(r"reports\autogc-latest.json");
-            let txt = read_utf8_no_bom(&p).map_err(|e| {
+            let p = maint_core::OutPaths::new(out_dir).autogc_latest_json();
+            let txt = read_mcp_resource_bounded(&p).map_err(|e| {
                 (
                     -32002,
                     format!("autogc-latest missing ({}): {e}", p.display()),
@@ -677,8 +702,8 @@ fn read_mcp_resource(
             Ok(("application/json".to_owned(), txt))
         }
         "maint://analytics/sessions" => {
-            let p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.md");
-            let txt = read_utf8_no_bom(&p).map_err(|e| {
+            let p = maint_core::OutPaths::new(out_dir).sessions_analytics_latest_md();
+            let txt = read_mcp_resource_bounded(&p).map_err(|e| {
                 (
                     -32002,
                     format!("sessions report missing ({}): {e}", p.display()),
@@ -687,16 +712,21 @@ fn read_mcp_resource(
             Ok(("text/markdown".to_owned(), txt))
         }
         "maint://releases/deployments" => {
-            let entries = crate::ops_deploy::run_releases_list(main_dir, out_dir)
+            let mut entries = crate::ops_deploy::run_releases_list(main_dir, out_dir)
                 .map_err(|e| (-32000, e.to_string()))?;
-            Ok((
-                "application/json".to_owned(),
-                serde_json::to_string_pretty(&entries).unwrap_or_default(),
-            ))
+            if let Some(arr) = entries.get_mut("deployments").and_then(Value::as_array_mut) {
+                if arr.len() > 20 {
+                    let drop_n = arr.len() - 20;
+                    *arr = arr.split_off(drop_n);
+                }
+            }
+            let txt = serde_json::to_string_pretty(&entries)
+                .map_err(|e| (-32603, format!("serialize deployments error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
         }
         "maint://manual/guide" => {
             let raw = expand_env_vars(pol.manual_path.trim());
-            let txt = read_utf8_no_bom(Path::new(&raw))
+            let txt = read_mcp_resource_bounded(Path::new(&raw))
                 .map_err(|e| (-32002, format!("manual missing ({raw}): {e}")))?;
             Ok(("text/markdown".to_owned(), txt))
         }
@@ -1207,7 +1237,6 @@ fn handle_maint_extensions(
                 false
             };
             let hot_reload = if mutated {
-                let _ = maint_core::global_policy_pool().force_reload(main_dir);
                 signal_hot_reload(main_dir)
             } else {
                 json!({ "user": false, "sys": false })
@@ -1409,6 +1438,27 @@ fn handle_maint_extensions(
                             ));
                         }
                         "extras" => {
+                            if let Some(obj) = cfg_val.as_object() {
+                                for k in obj.keys() {
+                                    if !matches!(
+                                        k.as_str(),
+                                        "customProjectMarkers"
+                                            | "blindspotVendorSafelistExtra"
+                                            | "devDriveSkipDirsExtra"
+                                            | "extensionsExposure"
+                                    ) {
+                                        return Err(MaintError::InvalidConfig(format!(
+                                            "unknown extras key `{k}`"
+                                        ))
+                                        .into());
+                                    }
+                                }
+                            } else {
+                                return Err(MaintError::InvalidConfig(
+                                    "`config` for `extras` must be a JSON object".to_owned(),
+                                )
+                                .into());
+                            }
                             if let Some(m) = cfg_val.get("customProjectMarkers") {
                                 let markers: Vec<CustomProjectMarkerSpec> =
                                     serde_json::from_value(m.clone()).map_err(MaintError::from)?;
@@ -1529,7 +1579,7 @@ fn handle_maint_net_config(
             let cap = probe_capabilities(Some(main_dir), Some(out_dir));
             let sdir = current_policy.resolved_proxy_setup_dir_in(main_dir);
             let ports_p = sdir.join("ports.json");
-            let doh_p = sdir.join(r"archive\dns-doh-config.json");
+            let doh_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
             let ports = if ports_p.is_file() {
                 maint_core::cached_ports_config(&ports_p)
                     .ok()
@@ -1588,7 +1638,8 @@ fn handle_maint_net_config(
                     }
                     "local_ports" | "local" => {
                         let cap = probe_capabilities(Some(main_dir), Some(out_dir));
-                        simulated.network_ssot_path = r"config\ports.json".to_owned();
+                        simulated.network_ssot_path =
+                            maint_core::config::catalog::REL_PORTS_JSON.to_owned();
                         simulated.network_profile = NetworkProfileCfg::preset_local_ports();
                         next_ports_opt = Some(PortsConfig::build_neutral_managed_template(
                             &cap.network_disclosure.discovered_ports(),
@@ -1597,7 +1648,8 @@ fn handle_maint_net_config(
                     "proxypair_doh" | "proxypair" => {
                         simulated.network_profile = NetworkProfileCfg::preset_proxypair();
                         if simulated.network_ssot_path.trim().is_empty() {
-                            simulated.network_ssot_path = r"config\ports.json".to_owned();
+                            simulated.network_ssot_path =
+                                maint_core::config::catalog::REL_PORTS_JSON.to_owned();
                         }
                         if !simulated
                             .resolved_proxy_setup_dir_in(main_dir)
@@ -1671,7 +1723,7 @@ fn handle_maint_net_config(
                     main_dir.join(raw_ssot)
                 }
             };
-            let doh_path = sdir.join(r"archive\dns-doh-config.json");
+            let doh_path = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
 
             if mutated {
                 let mut patches = vec![
@@ -1775,16 +1827,29 @@ fn handle_maint_maintain(
                         .collect()
                 })
                 .unwrap_or_default();
-            let only_zones: Vec<maint_analytics::scan_zones::ScanZone> = args
-                .get("onlyZones")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .filter_map(maint_analytics::scan_zones::ScanZone::from_id)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let only_zones: Vec<maint_analytics::scan_zones::ScanZone> = match args.get("onlyZones")
+            {
+                Some(v) if !v.is_null() => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        DispatchErr::Protocol(-32602, "`onlyZones` must be an array".to_owned())
+                    })?;
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let raw = item.as_str().ok_or_else(|| {
+                            DispatchErr::Protocol(
+                                -32602,
+                                "`onlyZones` elements must be strings".to_owned(),
+                            )
+                        })?;
+                        let z = maint_analytics::scan_zones::ScanZone::from_id(raw).ok_or_else(
+                            || DispatchErr::Protocol(-32602, format!("unknown scan zone `{raw}`")),
+                        )?;
+                        parsed.push(z);
+                    }
+                    parsed
+                }
+                _ => Vec::new(),
+            };
             let mut opts = AutoGcOpts::new(main_dir);
             opts.out_dir_override = Some(out_dir);
             opts.approve = allow_mut;
@@ -1830,7 +1895,7 @@ fn handle_maint_maintain(
                         .map(ToOwned::to_owned)
                         .collect()
                 })
-                .unwrap_or_else(|| vec!["A1".to_owned(), "A3".to_owned(), "A15".to_owned()]);
+                .unwrap_or_else(|| vec!["A1".to_owned(), "A3".to_owned()]);
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
@@ -1869,10 +1934,21 @@ fn handle_maint_maintain(
         }
         "distill" => {
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("audit");
-            let eff_mode = if mode == "distill" && !allow_mut {
-                "audit"
-            } else {
-                mode
+            let eff_mode = match mode {
+                "audit" | "audit-only" => mode,
+                "distill" | "clean" => {
+                    if allow_mut {
+                        mode
+                    } else {
+                        "audit"
+                    }
+                }
+                other => {
+                    return Err(DispatchErr::Protocol(
+                        -32602,
+                        format!("unknown maint_maintain distill mode `{other}`"),
+                    ));
+                }
             };
             let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
             let policy = maint_core::pool::global_policy_pool()
@@ -1920,6 +1996,15 @@ fn handle_maint_reports(
         .get("section")
         .and_then(Value::as_str)
         .unwrap_or("summary");
+    if !matches!(
+        section,
+        "summary" | "categories" | "daily" | "recent" | "insights" | "all"
+    ) {
+        return Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown report section `{section}`"),
+        ));
+    }
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
     let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24);
     match kind {
@@ -1932,12 +2017,39 @@ fn handle_maint_reports(
                     ..Default::default()
                 },
             )?;
-            serde_json::to_value(an)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+            match section {
+                "recent" => Ok(json!({
+                    "ok": true,
+                    "triageVerdict": an.triage_verdict,
+                    "windowHours": an.window_hours,
+                    "recentWarnErrors": an.recent_warn_errors.into_iter().take(limit).collect::<Vec<_>>(),
+                })),
+                "categories" | "insights" => Ok(json!({
+                    "ok": true,
+                    "triageVerdict": an.triage_verdict,
+                    "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
+                    "externalAnomalies": an.external_anomalies.into_iter().take(limit).collect::<Vec<_>>(),
+                })),
+                "all" => serialize_tool_result(an),
+                _ => Ok(json!({
+                    "ok": true,
+                    "triageVerdict": an.triage_verdict,
+                    "windowHours": an.window_hours,
+                    "totalMatchedEvents": an.total_matched_events,
+                    "warnErrorCount": an.warn_error_count,
+                    "byLevel": an.by_level,
+                    "byDomain": an.by_domain,
+                    "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
+                    "recentIncidents": an.recent_incidents.into_iter().take(limit).collect::<Vec<_>>(),
+                })),
+            }
         }
         "memcache" => {
             let built = build_maint_mem_cache_report(out_dir, main_dir, hours, None)?;
-            Ok(json!({ "ok": true, "summary": built.analytics.summary }))
+            match section {
+                "all" => serialize_tool_result(built.analytics),
+                _ => Ok(json!({ "ok": true, "summary": built.analytics.summary })),
+            }
         }
         "gc" => {
             let built = build_maint_gc_trend_report(out_dir, main_dir, false)?;
@@ -1960,22 +2072,27 @@ fn handle_maint_reports(
                     "insights": an.insights,
                     "summary": an.summary,
                 })),
-                "all" => Ok(serde_json::to_value(an)
-                    .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?),
+                "all" => serialize_tool_result(an),
                 _ => Ok(json!({ "ok": true, "summary": an.summary, "insights": an.insights })),
             }
         }
         "sessions" => {
-            let p = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
+            let p = maint_core::OutPaths::new(out_dir).sessions_analytics_latest();
             let v: Value = read_json_no_bom(&p)?;
             match section {
                 "all" => Ok(v),
-                _ => Ok(json!({
-                    "ok": true,
-                    "generatedAt": v.get("generatedAt"),
-                    "totals": v.get("totals"),
-                    "agents": v.get("agents"),
-                })),
+                _ => {
+                    let agents = v
+                        .get("agents")
+                        .and_then(Value::as_array)
+                        .map(|arr| Value::Array(arr.iter().take(limit).cloned().collect()));
+                    Ok(json!({
+                        "ok": true,
+                        "generatedAt": v.get("generatedAt"),
+                        "totals": v.get("totals"),
+                        "agents": agents.unwrap_or_else(|| v.get("agents").cloned().unwrap_or(Value::Null)),
+                    }))
+                }
             }
         }
         _ => Err(DispatchErr::Protocol(
@@ -2045,6 +2162,7 @@ struct DedupArgs {
     path: Option<String>,
     min_kb: Option<u64>,
     algo: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -2094,7 +2212,7 @@ fn exec_dedup(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing path".to_owned()))?;
     let pol = cached_policy_or_default(main_dir);
-    serialize_tool_result(maint_analytics::dedup::run_dedup(
+    let mut val = serialize_tool_result(maint_analytics::dedup::run_dedup(
         &pol,
         &maint_analytics::dedup::DedupOpts {
             root: PathBuf::from(raw_path),
@@ -2106,7 +2224,22 @@ fn exec_dedup(
             algo: maint_analytics::dedup::DedupAlgo::from_str_opt(a.algo.as_deref()),
             ..Default::default()
         },
-    )?)
+    )?)?;
+    let limit = a.limit.unwrap_or(100);
+    if let Some(obj) = val.as_object_mut() {
+        let total_groups = obj
+            .get("groups")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        obj.insert("totalGroups".to_owned(), json!(total_groups));
+        if limit > 0 && total_groups > limit {
+            if let Some(arr) = obj.get_mut("groups").and_then(Value::as_array_mut) {
+                arr.truncate(limit);
+            }
+            obj.insert("groupsTruncated".to_owned(), json!(true));
+        }
+    }
+    Ok(val)
 }
 
 fn exec_context(
@@ -2166,7 +2299,75 @@ fn exec_verify_prod(
     })?)
 }
 
+fn read_mcp_resource_bounded(path: &Path) -> maint_core::error::Result<String> {
+    const MAX_MCP_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+    let txt = read_utf8_no_bom(path)?;
+    if txt.len() <= MAX_MCP_RESOURCE_BYTES {
+        return Ok(txt);
+    }
+    let mut cut = MAX_MCP_RESOURCE_BYTES;
+    while cut > 0 && !txt.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Ok(format!(
+        "{}\n\n[... truncated at {} bytes by MCP resource guard; inspect full file at {}]",
+        &txt[..cut],
+        cut,
+        path.display()
+    ))
+}
+
+fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
+    match name {
+        "maint_audit" | "maint_reports" | "maint_plan" => true,
+        "maint_maintain" | "maint_zones" | "maint_apply_plan" => ctx.expose_mutations,
+        "maint_net_config" | "maint_rollback_plan" => {
+            ctx.profile != McpExposureProfile::Core && ctx.expose_mutations
+        }
+        "maint_inspect" => ctx.profile != McpExposureProfile::Core,
+        "maint_extensions" => {
+            if ctx.profile == McpExposureProfile::Core || ctx.extensions_exposure == "off" {
+                return false;
+            }
+            if ctx.extensions_exposure == "full_only" && ctx.profile != McpExposureProfile::Full {
+                return false;
+            }
+            ctx.expose_mutations || ctx.should_expose_extensions()
+        }
+        "maint_capabilities"
+        | "maint_daemon_status"
+        | "maint_dedup"
+        | "maint_context"
+        | "maint_tasks_status"
+        | "maint_path_collisions"
+        | "maint_eventlog" => ctx.profile == McpExposureProfile::Full,
+        "maint_net_verify" => ctx.profile == McpExposureProfile::Full && ctx.proxy_configured,
+        "maint_verify_prod" | "maint_releases" => {
+            ctx.profile == McpExposureProfile::Full && ctx.prod_initialized
+        }
+        #[cfg(feature = "dev-ops")]
+        "maint_changelog_preview" => ctx.profile == McpExposureProfile::Full && ctx.repo_present,
+        _ => false,
+    }
+}
+
 fn dispatch_tool_call(
+    name: &str,
+    args: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    ctx: &McpExposureContext,
+) -> std::result::Result<Value, DispatchErr> {
+    if !is_tool_exposed(name, ctx) {
+        return Err(DispatchErr::Protocol(
+            -32601,
+            format!("tool `{name}` is not exposed in active MCP profile/policy"),
+        ));
+    }
+    dispatch_tool_call_inner(name, args, main_dir, out_dir, ctx)
+}
+
+fn dispatch_tool_call_inner(
     name: &str,
     args: &Value,
     main_dir: &Path,
@@ -2177,12 +2378,19 @@ fn dispatch_tool_call(
         "maint_capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
         "maint_daemon_status" => Ok(build_daemon_status_payload(main_dir, out_dir)),
         "maint_audit" => {
-            let scope = match args.get("scope").and_then(Value::as_str).unwrap_or("Quick") {
+            let scope_raw = args.get("scope").and_then(Value::as_str).unwrap_or("Quick");
+            let scope = match scope_raw {
+                "Quick" => AuditScope::Quick,
                 "Full" => AuditScope::Full,
                 "Security" => AuditScope::Security,
                 "Network" => AuditScope::Network,
                 "Context" => AuditScope::Context,
-                _ => AuditScope::Quick,
+                other => {
+                    return Err(DispatchErr::Protocol(
+                        -32602,
+                        format!("unknown maint_audit scope `{other}`"),
+                    ));
+                }
             };
             let no_wsl = args.get("noWsl").and_then(Value::as_bool).unwrap_or(true);
             let include_context = args
@@ -2207,15 +2415,21 @@ fn dispatch_tool_call(
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_plan" => {
-            let tgt = match args
+            let tgt_raw = args
                 .get("target")
                 .and_then(Value::as_str)
-                .unwrap_or("clean")
-            {
+                .unwrap_or("clean");
+            let tgt = match tgt_raw {
+                "clean" => CliPlanTarget::Clean,
                 "autogc" => CliPlanTarget::Autogc,
                 "dedup" => CliPlanTarget::Dedup,
                 "all" => CliPlanTarget::All,
-                _ => CliPlanTarget::Clean,
+                other => {
+                    return Err(DispatchErr::Protocol(
+                        -32602,
+                        format!("unknown maint_plan target `{other}`"),
+                    ));
+                }
             };
             let cats: Vec<String> = args
                 .get("categories")
@@ -2283,19 +2497,40 @@ fn dispatch_tool_call(
         "maint_reports" => handle_maint_reports(args, main_dir, out_dir),
         "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
-        "maint_extensions" => handle_maint_extensions(args, main_dir, ctx.default_dry_run),
+        "maint_extensions" => {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            if !ctx.expose_mutations && !matches!(act, "list" | "show" | "discover_optional") {
+                return Err(DispatchErr::Protocol(
+                    -32601,
+                    "mutating `maint_extensions` actions are disabled (expose_mutation_tools=false)"
+                        .to_owned(),
+                ));
+            }
+            handle_maint_extensions(args, main_dir, ctx.default_dry_run)
+        }
         "maint_net_config" => handle_maint_net_config(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_inspect" => {
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
+            if !dynamic_inspect_targets(ctx).contains(&target) {
+                return Err(DispatchErr::Protocol(
+                    -32602,
+                    format!("inspect target `{target}` is unavailable in current host context"),
+                ));
+            }
             if target == "extensions" {
-                let act = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .filter(|s| *s == "discover_optional" || *s == "list")
-                    .unwrap_or("list");
+                let act_raw = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                let act = match act_raw {
+                    "discover_optional" | "list" => act_raw,
+                    other => {
+                        return Err(DispatchErr::Protocol(
+                            -32602,
+                            format!("unknown maint_inspect(extensions) action `{other}`"),
+                        ));
+                    }
+                };
                 return handle_maint_extensions(&json!({ "action": act }), main_dir, true);
             }
             let mapped = match target {
@@ -2318,7 +2553,7 @@ fn dispatch_tool_call(
                     ))
                 }
             };
-            dispatch_tool_call(mapped, args, main_dir, out_dir, ctx)
+            dispatch_tool_call_inner(mapped, args, main_dir, out_dir, ctx)
         }
         "maint_path_collisions" => invoke_typed(args, exec_path_collisions),
         "maint_eventlog" => invoke_typed(args, exec_eventlog),
@@ -2339,11 +2574,15 @@ fn dispatch_tool_call(
         "maint_releases" => {
             let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
             match act {
+                "list" => Ok(crate::ops_deploy::run_releases_list(main_dir, out_dir)?),
                 "show" => {
                     let ver = args.get("version").and_then(Value::as_str);
                     Ok(crate::ops_deploy::run_releases_show(main_dir, ver)?)
                 }
-                _ => Ok(crate::ops_deploy::run_releases_list(main_dir, out_dir)?),
+                other => Err(DispatchErr::Protocol(
+                    -32602,
+                    format!("unknown maint_releases action `{other}`"),
+                )),
             }
         }
         _ => Err(DispatchErr::Protocol(
@@ -2360,27 +2599,43 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
     out_dir: &Path,
     profile_override: Option<McpExposureProfile>,
 ) -> Option<Value> {
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let id_opt = req.get("id").cloned();
-    let is_notif = id_opt.is_none() || id_opt.as_ref().is_some_and(Value::is_null);
+    let Some(obj) = req.as_object() else {
+        return Some(rpc_err(Value::Null, -32600, "invalid JSON-RPC request"));
+    };
+    let has_id = obj.contains_key("id");
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    if !has_id {
+        return None;
+    }
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_err(
+            id,
+            -32600,
+            "invalid JSON-RPC version (expected 2.0)",
+        ));
+    }
+    let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "ping" {
+        return Some(rpc_ok(id, json!({})));
+    }
 
     struct CachedSurface {
+        main_dir: PathBuf,
+        profile_override: Option<McpExposureProfile>,
         ctx: McpExposureContext,
         tools: Value,
         resources: Value,
     }
-    static SURFACE_CACHE: OnceLock<Mutex<Option<CachedSurface>>> = OnceLock::new();
+    static SURFACE_CACHE: OnceLock<Mutex<Vec<CachedSurface>>> = OnceLock::new();
 
-    if is_notif && method.starts_with("notifications/") {
-        return None;
-    }
-    let id = id_opt.unwrap_or(Value::Null);
     let ctx = compute_exposure_context(main_dir, profile_override);
 
     let cached_defs = |need_tools: bool| -> Value {
-        let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(None));
+        let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = cell.lock() {
-            if let Some(hit) = guard.as_ref().filter(|c| c.ctx == ctx) {
+            if let Some(hit) = guard.iter().find(|c| {
+                c.main_dir == main_dir && c.profile_override == profile_override && c.ctx == ctx
+            }) {
                 return if need_tools {
                     hit.tools.clone()
                 } else {
@@ -2394,7 +2649,13 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
             } else {
                 resources.clone()
             };
-            *guard = Some(CachedSurface {
+            guard.retain(|c| !(c.main_dir == main_dir && c.profile_override == profile_override));
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push(CachedSurface {
+                main_dir: main_dir.to_path_buf(),
+                profile_override,
                 ctx: ctx.clone(),
                 tools,
                 resources,
@@ -3069,5 +3330,52 @@ mod tests {
             arr.iter()
                 .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
         }));
+
+        // Explicit dispatch gates: Core rejects Standard/Full-only tools, read-only policy blocks mutations,
+        // and maint_maintain(distill, mode="clean") refuses mutation without dryRun=false + approve=true.
+        let core_net = handle_jsonrpc_value_with_profile(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": { "name": "maint_net_config", "arguments": { "action": "get" } }
+            }),
+            &home,
+            &out_dir,
+            Some(McpExposureProfile::Core),
+        );
+        assert_eq!(
+            core_net
+                .as_ref()
+                .and_then(|v| v.pointer("/error/code"))
+                .and_then(Value::as_i64),
+            Some(-32601)
+        );
+        let bad_zone = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_maintain",
+                    "arguments": { "action": "autogc", "onlyZones": ["Z99_BOGUS"] }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            bad_zone
+                .as_ref()
+                .and_then(|v| v.pointer("/error/code"))
+                .and_then(Value::as_i64),
+            Some(-32602)
+        );
+        let null_id_ping = handle_jsonrpc_value(
+            &json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            &home,
+            &out_dir,
+        );
+        assert!(null_id_ping.is_some());
     }
 }

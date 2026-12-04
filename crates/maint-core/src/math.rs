@@ -33,6 +33,18 @@ pub fn now_iso_utc() -> String {
     format_utc_iso(Utc::now())
 }
 
+/// Strip a trailing ASCII case-insensitive `.exe` suffix from a process/binary name without allocating.
+#[inline]
+#[must_use]
+pub fn strip_exe_suffix(name: &str) -> &str {
+    let b = name.as_bytes();
+    if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
 /// Deterministic scalar rounding helper shared across all telemetry, chart, and ledger crates.
 #[inline]
 #[must_use]

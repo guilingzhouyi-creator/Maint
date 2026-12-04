@@ -53,9 +53,9 @@ pub use discovery::{
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
-    append_raw, compress_file_to_gz, for_each_line_memchr, for_each_matching_line_memchr,
-    get_line_utc, new_op_id, parse_utc_datetime, read_any_log_lines, rotate_log_file,
-    write_maint_event_with, LogLevel, MaintEvent,
+    append_raw, append_rotating_component_log, compress_file_to_gz, for_each_line_memchr,
+    for_each_matching_line_memchr, get_line_utc, new_op_id, parse_utc_datetime, read_any_log_lines,
+    rotate_log_file, write_maint_event_with, LogLevel, MaintEvent,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -63,8 +63,8 @@ pub use manual::{
 };
 pub use math::{
     format_utc_iso, now_iso_utc, percent_decode, round_n, select_top_k_unstable_by,
-    sort_by_f64_key, sort_f64_by_total, unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK,
-    RunningStats, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
+    sort_by_f64_key, sort_f64_by_total, strip_exe_suffix, unix_secs_to_filetime_100ns, BoundedRing,
+    BoundedTopK, RunningStats, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
     UNIX_EPOCH_IN_FILETIME_SECS,
 };
 pub use pal::{

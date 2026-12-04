@@ -134,7 +134,7 @@ pub fn save_maint_boot_snapshot_entry(
     max_rows: usize,
     keep_days: i64,
 ) -> Result<BootSnapshotSaveResult> {
-    let mtx_name = named_mutex_key("BootSnapshots");
+    let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_BOOT_SNAPSHOTS);
     with_named_mutex(&mtx_name, 1500, || {
         let mut raw_lines: Vec<String> = Vec::new();
         let mut by_boot: BTreeMap<String, Value> = BTreeMap::new();
@@ -284,7 +284,7 @@ pub fn invoke_maint_log_retention(
     let mut reclaimed = 0usize;
     let mut saved_bytes = 0u64;
 
-    let mtx_name = named_mutex_key("Retention");
+    let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_RETENTION);
     with_named_mutex(&mtx_name, 2000, || {
         let lc = &cfg.lifecycle;
         let comp_secs = lc.compress_after_days * 86_400;

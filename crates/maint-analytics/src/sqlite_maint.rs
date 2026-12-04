@@ -97,9 +97,10 @@ pub fn inspect_and_vacuum_sqlite(opts: &SqliteMaintOpts) -> Result<SqliteMaintRe
     };
     let con = Connection::open_with_flags(&opts.db_path, flags)?;
     let (before_bytes, wal_bytes, before_pct) = read_db_metrics(&con, &opts.db_path)?;
-    let needs_vacuum = before_pct >= opts.min_freelist_pct || wal_bytes >= opts.min_wal_bytes;
+    let needs_vacuum = before_pct >= opts.min_freelist_pct;
+    let needs_wal_ckpt = wal_bytes >= opts.min_wal_bytes;
 
-    if opts.dry_run || !needs_vacuum {
+    if opts.dry_run || (!needs_vacuum && !needs_wal_ckpt) {
         return Ok(SqliteMaintReport {
             path: opts.db_path.display().to_string(),
             before_bytes,
@@ -117,7 +118,11 @@ pub fn inspect_and_vacuum_sqlite(opts: &SqliteMaintOpts) -> Result<SqliteMaintRe
         });
     }
 
-    con.execute_batch("PRAGMA busy_timeout=1500; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    if needs_vacuum {
+        con.execute_batch("PRAGMA busy_timeout=1500; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    } else {
+        con.execute_batch("PRAGMA busy_timeout=1500; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
     let (after_bytes, after_wal_bytes, after_pct) = read_db_metrics(&con, &opts.db_path)?;
     let reclaimed_bytes = before_bytes
         .saturating_add(wal_bytes)
@@ -131,7 +136,7 @@ pub fn inspect_and_vacuum_sqlite(opts: &SqliteMaintOpts) -> Result<SqliteMaintRe
         wal_bytes: after_wal_bytes,
         before_freelist_pct: before_pct,
         after_freelist_pct: after_pct,
-        vacuumed: true,
+        vacuumed: needs_vacuum,
         skipped_reason: None,
     })
 }

@@ -94,7 +94,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let policy = maint_core::global_policy_pool()
                 .snapshot_for(main_dir)?
                 .policy;
-            let local_script = main_dir.join(r"lib\devmem_bridge.py");
+            let local_script = main_dir.join(maint_core::config::catalog::REL_DEVMEM_BRIDGE);
             let script_opt = policy
                 .resolved_memory_bridge_script(main_dir)
                 .or_else(|| local_script.is_file().then_some(local_script.clone()));
@@ -158,10 +158,14 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             } else {
                 format!("{stdout_s}\n[stderr]\n{stderr_s}")
             };
-            let _ = write_atomic_utf8(&out_dir.join(r"logs\devmem-sync-last.log"), &combined);
+            let _ = write_atomic_utf8(
+                &out_dir.join(maint_core::config::catalog::REL_DEVMEM_SYNC_LAST_LOG),
+                &combined,
+            );
             if !g_quiet {
                 if json_only {
-                    let rep_p = out_dir.join(r"analytics\sessions\devmem-sync-latest.json");
+                    let rep_p =
+                        out_dir.join(maint_core::config::catalog::REL_DEVMEM_SYNC_LATEST_JSON);
                     if out.status.success() && rep_p.is_file() {
                         println!("{}", fs::read_to_string(&rep_p)?);
                     } else if !stdout_s.trim().is_empty() {
@@ -238,7 +242,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     },
                     &net_cfg,
                 )?;
-                Ok(rc)
+                Ok(if rc == 0 { 0 } else { 1 })
             }
             DohCmd::Restore { full, setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
@@ -257,7 +261,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     },
                     &net_cfg,
                 )?;
-                Ok(rc)
+                Ok(if rc == 0 { 0 } else { 1 })
             }
             DohCmd::Nudge { setup_dir } => {
                 let admin = is_current_process_admin();
@@ -284,7 +288,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             }
             DohCmd::Status { setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
-                let health_p = sdir.join(r"archive\dns-health.json");
+                let health_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
                 let st: Value = fs::read_to_string(&health_p)
                     .ok()
                     .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())

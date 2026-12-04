@@ -5,9 +5,10 @@ use crate::config::{
 };
 use crate::error::{MaintError, Result};
 use crate::sync::sha256_hex_file;
+use crate::FastHashMap;
 use regex::Regex;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::{Deref, DerefMut};
@@ -27,7 +28,7 @@ pub struct PoolStats {
 
 /// Thread-safe bounded cache of compiled `Regex` instances keyed by raw pattern.
 pub struct RegexPool {
-    cache: RwLock<HashMap<String, Arc<Regex>>>,
+    cache: RwLock<FastHashMap<String, Arc<Regex>>>,
     max_entries: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -38,7 +39,7 @@ impl RegexPool {
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
-            cache: RwLock::new(HashMap::new()),
+            cache: RwLock::new(FastHashMap::default()),
             max_entries: AtomicUsize::new(max_entries.max(8)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -471,7 +472,7 @@ fn files_content_sha(paths: &[&Path]) -> String {
 
 /// Generic bounded, Last-Known-Good safe hot-reload cache for typed JSON/config documents.
 pub struct ConfigSnapshotCache<T> {
-    entries: RwLock<HashMap<PathBuf, CachedSnapshotEntry<T>>>,
+    entries: RwLock<FastHashMap<PathBuf, CachedSnapshotEntry<T>>>,
     max_entries: AtomicUsize,
     hits: AtomicU64,
     reloads: AtomicU64,
@@ -482,7 +483,7 @@ impl<T> ConfigSnapshotCache<T> {
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(FastHashMap::default()),
             max_entries: AtomicUsize::new(max_entries.max(4)),
             hits: AtomicU64::new(0),
             reloads: AtomicU64::new(0),
@@ -791,10 +792,11 @@ pub fn update_policy_local_overlay(
     Ok(local_path)
 }
 
-/// Bounded O(1)-hit LRU cache backed by `HashMap` + monotonic generation timestamps (zero write-lock/VecDeque scans on hit).
+/// Bounded amortized-O(1) LRU cache backed by `FastHashMap` + monotonic generation tombstone queue.
 pub struct BoundedLruCache<K, V> {
-    map: HashMap<K, (V, AtomicU64)>,
-    clock: AtomicU64,
+    map: FastHashMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    clock: u64,
     max_entries: usize,
     hits: u64,
     misses: u64,
@@ -805,8 +807,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
-            map: HashMap::new(),
-            clock: AtomicU64::new(0),
+            map: FastHashMap::default(),
+            order: VecDeque::new(),
+            clock: 0,
             max_entries: max_entries.max(1),
             hits: 0,
             misses: 0,
@@ -815,11 +818,18 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
     }
 
     pub fn get(&mut self, key: &K) -> Option<V> {
-        if let Some((val, stamp)) = self.map.get(key) {
-            let seq = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            stamp.store(seq, Ordering::Relaxed);
+        let val = if let Some((val, stamp)) = self.map.get_mut(key) {
+            self.clock = self.clock.wrapping_add(1);
+            *stamp = self.clock;
             self.hits = self.hits.saturating_add(1);
-            Some(val.clone())
+            Some((val.clone(), self.clock))
+        } else {
+            None
+        };
+        if let Some((v, seq)) = val {
+            self.order.push_back((key.clone(), seq));
+            self.compact_order_if_bloated();
+            Some(v)
         } else {
             None
         }
@@ -830,8 +840,11 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
         if !self.map.contains_key(&key) {
             self.evict_excess(self.max_entries.saturating_sub(1));
         }
-        let seq = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(key, (value, AtomicU64::new(seq)));
+        self.clock = self.clock.wrapping_add(1);
+        let seq = self.clock;
+        self.order.push_back((key.clone(), seq));
+        self.map.insert(key, (value, seq));
+        self.compact_order_if_bloated();
     }
 
     pub fn set_max_entries(&mut self, max_entries: usize) {
@@ -841,6 +854,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.order.clear();
     }
 
     #[must_use]
@@ -853,16 +867,26 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
         }
     }
 
+    fn compact_order_if_bloated(&mut self) {
+        if self.order.len() > self.max_entries.saturating_mul(4).max(32) {
+            self.order
+                .retain(|(k, seq)| self.map.get(k).is_some_and(|(_, cur)| cur == seq));
+        }
+    }
+
     fn evict_excess(&mut self, target_len: usize) {
         while self.map.len() > target_len {
-            let victim = self
-                .map
-                .iter()
-                .min_by_key(|(_, (_, ts))| ts.load(Ordering::Relaxed))
-                .map(|(k, _)| k.clone());
-            let Some(vk) = victim else { break };
-            self.map.remove(&vk);
-            self.evictions = self.evictions.saturating_add(1);
+            if let Some((k, seq)) = self.order.pop_front() {
+                if self.map.get(&k).is_some_and(|(_, cur)| *cur == seq) {
+                    self.map.remove(&k);
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+            } else if let Some(vk) = self.map.keys().next().cloned() {
+                self.map.remove(&vk);
+                self.evictions = self.evictions.saturating_add(1);
+            } else {
+                break;
+            }
         }
     }
 }

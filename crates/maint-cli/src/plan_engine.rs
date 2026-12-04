@@ -516,7 +516,12 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
         .map(PathBuf::from);
     let policy = home_dir
         .as_deref()
-        .and_then(|h| Policy::load_from_main_dir(h).ok())
+        .and_then(|h| {
+            maint_core::pool::global_policy_pool()
+                .snapshot_for(h)
+                .ok()
+                .map(|s| (*s.policy).clone())
+        })
         .unwrap_or_default();
 
     let receipt_path = quarantine_root(out_dir, plan_id).join("rollback.json");

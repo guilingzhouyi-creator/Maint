@@ -4,17 +4,30 @@ use super::types::{
     LastByComponentEntry, LogAnalyticsReport, LogCluster, LogFilterOpts, OpTraceEntry,
     RecentWarnErr,
 };
-use crate::charts::{val_f64, val_str, val_str_arr};
+use crate::charts::{parse_utc_flex, val_f64, val_str_arr};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::{get_line_utc, read_any_log_lines};
 use maint_core::redaction::{
-    anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text, sha1_hex8,
+    anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text_cow, sha1_hex8,
 };
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MaintLogRow<'a> {
+    ts: Option<&'a str>,
+    #[serde(rename = "opId")]
+    op_id: Option<&'a str>,
+    level: Option<&'a str>,
+    component: Option<&'a str>,
+    event: Option<&'a str>,
+    message: Option<&'a str>,
+}
 
 /// Structured log clustering, external anomaly scanner & spike correlation (`Get-MaintLogAnalytics` v4).
 pub fn get_maint_log_analytics(
@@ -37,8 +50,8 @@ pub fn get_maint_log_analytics(
     ]);
     let mut by_comp: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_dom: BTreeMap<String, DomainCount> = BTreeMap::new();
-    let mut warn_err: Vec<RecentWarnErr> = Vec::new();
-    let mut cluster_map: HashMap<String, ClusterAccum> = HashMap::new();
+    let mut warn_err: maint_core::BoundedRing<RecentWarnErr, 25> = maint_core::BoundedRing::new();
+    let mut cluster_map: maint_core::FastHashMap<String, ClusterAccum> = Default::default();
     let mut last_by_comp: BTreeMap<String, LastByComponentEntry> = BTreeMap::new();
     let mut op_trace_list: Vec<OpTraceEntry> = Vec::new();
     let mut matched_lines = 0usize;
@@ -91,9 +104,10 @@ pub fn get_maint_log_analytics(
         sources.push(jsonl_path);
     }
 
-    let lv_filters: HashSet<String> = opts.levels.iter().map(|s| s.to_ascii_uppercase()).collect();
-    let cp_filters: HashSet<String> = opts.components.iter().cloned().collect();
-    let dm_filters: HashSet<String> = opts
+    let lv_filters: maint_core::FastHashSet<String> =
+        opts.levels.iter().map(|s| s.to_ascii_uppercase()).collect();
+    let cp_filters: maint_core::FastHashSet<String> = opts.components.iter().cloned().collect();
+    let dm_filters: maint_core::FastHashSet<String> = opts
         .domains
         .iter()
         .map(|s| s.to_ascii_uppercase())
@@ -107,37 +121,45 @@ pub fn get_maint_log_analytics(
             if ln.trim().is_empty() {
                 continue;
             }
-            let Ok(jo) = serde_json::from_str::<Value>(&ln) else {
+            let Ok(row) = serde_json::from_str::<MaintLogRow<'_>>(&ln) else {
                 continue;
             };
-            let lu = get_line_utc(&ln, Utc::now());
-            let oid = val_str(&jo, "opId").unwrap_or_default();
-            if lu < cutoff_utc && (opts.op_id.is_empty() || oid != opts.op_id) {
-                continue;
-            }
-            let lv = val_str(&jo, "level").unwrap_or_default();
-            let cp = val_str(&jo, "component").unwrap_or_default();
-            let ev = val_str(&jo, "event").unwrap_or_default();
-            let msg_raw = val_str(&jo, "message").unwrap_or_default();
-            let red_msg = redact_text(&msg_raw);
-            let dom = anomaly_domain(&cp, &red_msg).to_owned();
-
+            let oid = row.op_id.unwrap_or("");
             if !opts.op_id.is_empty() && oid != opts.op_id {
                 continue;
             }
+            let lu = row
+                .ts
+                .and_then(parse_utc_flex)
+                .unwrap_or_else(|| get_line_utc(&ln, Utc::now()));
+            if lu < cutoff_utc && (opts.op_id.is_empty() || oid != opts.op_id) {
+                continue;
+            }
+            let lv = row.level.unwrap_or("");
+            let cp = row.component.unwrap_or("");
+            let ev = row.event.unwrap_or("");
+            let msg_raw = row.message.unwrap_or("");
+            let red_msg_cow = redact_text_cow(msg_raw);
+            let dom = anomaly_domain(cp, red_msg_cow.as_ref()).to_owned();
+
             if !lv_filters.is_empty() && !lv_filters.contains(&lv.to_ascii_uppercase()) {
                 continue;
             }
-            if !cp_filters.is_empty() && !cp_filters.contains(&cp) {
+            if !cp_filters.is_empty() && !cp_filters.contains(cp) {
                 continue;
             }
             if !dm_filters.is_empty() && !dm_filters.contains(&dom.to_ascii_uppercase()) {
                 continue;
             }
 
+            let lv_own = lv.to_owned();
+            let cp_own = cp.to_owned();
+            let ev_own = ev.to_owned();
+            let oid_own = oid.to_owned();
+            let red_msg = red_msg_cow.into_owned();
             matched_lines += 1;
-            *by_level.entry(lv.clone()).or_insert(0) += 1;
-            *by_comp.entry(cp.clone()).or_insert(0) += 1;
+            *by_level.entry(lv_own.clone()).or_insert(0) += 1;
+            *by_comp.entry(cp_own.clone()).or_insert(0) += 1;
             let dc = by_dom.entry(dom.clone()).or_insert(DomainCount {
                 total: 0,
                 warn_error: 0,
@@ -146,13 +168,13 @@ pub fn get_maint_log_analytics(
             let lu_iso = lu.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
             last_by_comp.insert(
-                cp.clone(),
+                cp_own.clone(),
                 LastByComponentEntry {
                     ts: lu_iso.clone(),
-                    event: ev.clone(),
-                    level: lv.clone(),
+                    event: ev_own.clone(),
+                    level: lv_own.clone(),
                     domain: dom.clone(),
-                    op_id: oid.clone(),
+                    op_id: oid_own.clone(),
                     msg: red_msg.clone(),
                 },
             );
@@ -161,23 +183,23 @@ pub fn get_maint_log_analytics(
                 op_trace_list.push(OpTraceEntry {
                     ts: lu_iso.clone(),
                     source: "maintenance.jsonl".to_owned(),
-                    level: lv.clone(),
+                    level: lv_own.clone(),
                     domain: dom.clone(),
-                    component: cp.clone(),
-                    event: ev.clone(),
+                    component: cp_own.clone(),
+                    event: ev_own.clone(),
                     message: red_msg.clone(),
                 });
             }
 
-            if matches!(lv.as_str(), "WARN" | "ERROR") {
+            if matches!(lv, "WARN" | "ERROR") {
                 dc.warn_error += 1;
                 warn_err.push(RecentWarnErr {
                     ts: lu_iso.clone(),
-                    level: lv.clone(),
+                    level: lv_own.clone(),
                     domain: dom.clone(),
-                    component: cp.clone(),
-                    event: ev.clone(),
-                    op_id: oid.clone(),
+                    component: cp_own.clone(),
+                    event: ev_own.clone(),
+                    op_id: oid_own.clone(),
                     message: red_msg.clone(),
                 });
                 let sig = anomaly_signature(&ln);
@@ -186,14 +208,14 @@ pub fn get_maint_log_analytics(
                     ClusterAccum {
                         sig_id: format!("{dom}-{h}"),
                         domain: dom.clone(),
-                        level: lv.clone(),
-                        component: cp,
-                        event: ev,
+                        level: lv_own.clone(),
+                        component: cp_own,
+                        event: ev_own,
                         count: 0,
                         first_ts: lu_iso.clone(),
                         last_ts: lu_iso.clone(),
-                        latest_op_id: oid.clone(),
-                        op_ids: HashSet::new(),
+                        latest_op_id: oid_own.clone(),
+                        op_ids: std::collections::HashSet::new(),
                         sample_msg: red_msg.clone(),
                         hint_cmd: domain_hint_cmd(&dom).to_owned(),
                     }
@@ -207,33 +229,28 @@ pub fn get_maint_log_analytics(
                 }
                 if lu_iso >= cl.last_ts {
                     cl.last_ts = lu_iso;
-                    cl.latest_op_id = oid.clone();
+                    cl.latest_op_id = oid_own.clone();
                     cl.sample_msg = red_msg;
                 }
-                if !oid.is_empty() {
-                    cl.op_ids.insert(oid);
+                if !oid_own.is_empty() {
+                    cl.op_ids.insert(oid_own);
                 }
             }
         }
     }
 
-    let mut latest_warn_errs = if warn_err.len() > 25 {
-        warn_err.split_off(warn_err.len() - 25)
-    } else {
-        warn_err
-    };
+    let mut latest_warn_errs: Vec<RecentWarnErr> = warn_err.iter().cloned().collect();
     latest_warn_errs.reverse();
 
-    let mut cluster_vals: Vec<ClusterAccum> = cluster_map.into_values().collect();
-    cluster_vals.sort_by(|a, b| {
-        let ra = if a.level == "ERROR" { 2u8 } else { 1u8 };
-        let rb = if b.level == "ERROR" { 2u8 } else { 1u8 };
-        rb.cmp(&ra).then_with(|| b.last_ts.cmp(&a.last_ts))
-    });
-    let uniq_clusters_count = cluster_vals.len();
-    let clusters: Vec<LogCluster> = cluster_vals
+    let uniq_clusters_count = cluster_map.len();
+    let cluster_top =
+        maint_core::select_top_k_unstable_by(cluster_map.into_values(), 15, |a, b| {
+            let ra = if a.level == "ERROR" { 2u8 } else { 1u8 };
+            let rb = if b.level == "ERROR" { 2u8 } else { 1u8 };
+            rb.cmp(&ra).then_with(|| b.last_ts.cmp(&a.last_ts))
+        });
+    let clusters: Vec<LogCluster> = cluster_top
         .into_iter()
-        .take(15)
         .map(|c| LogCluster {
             sig_id: c.sig_id,
             domain: c.domain,
@@ -293,7 +310,7 @@ pub fn get_maint_log_analytics(
             let ign_rx = compile_opt_regex(&cfg.distill.ignore_line_regex);
             let ext_noise = compile_opt_regex(&cfg.distill.external_noise_regex);
             let ext_tail = cfg.distill.external_tail_lines.max(1);
-            let mut ext_map: HashMap<String, ExtAnomaly> = HashMap::new();
+            let mut ext_map: maint_core::FastHashMap<String, ExtAnomaly> = Default::default();
             for ext_raw in &cfg.distill.external_read_only_sources {
                 let ep = PathBuf::from(expand_env_vars(ext_raw));
                 let Ok(meta) = std::fs::metadata(&ep) else {
@@ -354,7 +371,7 @@ pub fn get_maint_log_analytics(
                             }
                         }
                     }
-                    let red_sample = redact_text(&sample_raw);
+                    let red_sample = redact_text_cow(&sample_raw).into_owned();
                     let entry = ext_map.entry(sig_e).or_insert_with(|| ExtAnomaly {
                         origin: orig.clone(),
                         file: ef_name.clone(),

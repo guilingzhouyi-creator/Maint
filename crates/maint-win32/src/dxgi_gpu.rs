@@ -1,4 +1,5 @@
 use crate::constants::REG_DISPLAY_CLASS_SUBKEY;
+use crate::os_env::wide_slice_to_string;
 use crate::wmi_storage::{query_video_controllers, VideoAdapterStatus};
 use std::collections::BTreeMap;
 use windows::Win32::Graphics::Dxgi::{
@@ -32,11 +33,6 @@ fn read_registry_gpu_drivers() -> BTreeMap<String, String> {
         }
     }
     drivers
-}
-
-fn wide_slice_to_string(slice: &[u16]) -> String {
-    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    String::from_utf16_lossy(&slice[..end]).trim().to_owned()
 }
 
 /// Fast DXGI 1.1 hardware adapter enumeration paired with display-class Registry driver versions (<2 ms, no WMI).

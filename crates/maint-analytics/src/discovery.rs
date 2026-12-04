@@ -9,13 +9,13 @@ use maint_core::config::{
 };
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_win32::dxgi_gpu::query_video_adapters_fast;
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
-use maint_win32::memory_pdh::snapshot_processes_soa;
+use maint_win32::memory_pdh::{any_process_matches_ci, snapshot_processes_soa};
 use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
 use maint_win32::sys_info::{find_path_executables, query_defender_telemetry};
-use maint_win32::wmi_storage::query_video_controllers;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,7 +99,11 @@ pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
 /// Probe installed WSL distributions on this machine without hardcoding `"Ubuntu"`.
 #[must_use]
 pub fn discover_wsl_distros() -> Vec<String> {
-    let Ok(out) = run_hidden_capture("wsl.exe", &["--list", "--quiet"], None) else {
+    let Ok(out) = run_hidden_capture(
+        maint_core::config::catalog::EXE_WSL,
+        &["--list", "--quiet"],
+        None,
+    ) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -154,7 +158,7 @@ pub fn probe_capabilities(
         .collect();
 
     let nv = query_nvidia_nvml();
-    let adapters = query_video_controllers();
+    let adapters = query_video_adapters_fast();
     let gpu = GpuCapability {
         present: nv.is_some() || !adapters.is_empty(),
         adapter_names: adapters.into_iter().map(|a| a.name).collect(),
@@ -528,7 +532,10 @@ pub fn discover_suggested_extensions(
         rep.rtk_config_dir = Some(r"%APPDATA%\rtk".to_owned());
     }
 
-    for rel in [r"lib\memory_bridge.py", r"lib\devmem_bridge.py"] {
+    for rel in [
+        maint_core::config::catalog::REL_MEMORY_BRIDGE,
+        maint_core::config::catalog::REL_DEVMEM_BRIDGE,
+    ] {
         if main_dir.join(rel).is_file() {
             rep.memory_bridge_script = Some(rel.to_owned());
             break;
@@ -550,13 +557,10 @@ pub fn discover_suggested_extensions(
             }
         }
     }
-    if maint_win32::snapshot_process_names()
-        .iter()
-        .any(|p| p.name_lower.contains("vmmem"))
-    {
+    if any_process_matches_ci(&["vmmem*".to_owned()], &[]) {
         if let Some(distro) = resolve_wsl_distro("auto") {
             if let Ok(out) = run_hidden_capture(
-                "wsl.exe",
+                maint_core::config::catalog::EXE_WSL,
                 &["-d", &distro, "--", "ps", "-eo", "args="],
                 None,
             ) {
