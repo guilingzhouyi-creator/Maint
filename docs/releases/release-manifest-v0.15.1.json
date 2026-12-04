@@ -1,0 +1,369 @@
+{
+  "schema": 1,
+  "version": "0.15.1",
+  "previousVersion": "0.15.0",
+  "releaseDate": "2026-12-04",
+  "generatedAtUtc": "2026-12-04T10:15:37Z",
+  "sourceRange": "v0.15.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Fixed\n- **ci(release)**: fix PowerShell quoting in CycloneDX SBOM generation inside `.github/workflows/release.yml` using a literal here-string so GitHub Releases complete with SBOM & SLSA attestations (`e00b815`).\n- **docs**: refresh verification metadata to `v0.15.1` across bilingual changelogs and storefront.",
+  "commits": [
+    {
+      "shortHash": "e00b815",
+      "kind": "fix",
+      "scope": "ci",
+      "description": "fix PowerShell quoting in CycloneDX SBOM generation inside release workflow",
+      "breaking": false,
+      "section": "### Fixed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.15.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 5,
+    "insertions": 23,
+    "deletions": 9,
+    "areas": [
+      {
+        "area": "ci-and-config",
+        "files": 1,
+        "insertions": 12,
+        "deletions": 7,
+        "samplePaths": [
+          ".github/workflows/release.yml"
+        ],
+        "allPaths": [
+          ".github/workflows/release.yml"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 4,
+        "insertions": 11,
+        "deletions": 2,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md"
+        ],
+        "allPaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9467392,
+      "sha256": "43f978320c60d59f6ffc018dd15a1a51de9f1d82b8b4e8b0c3005ec6e277d806",
+      "prevBytes": 9467392,
+      "prevSource": "v0.15.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2668032,
+      "sha256": "9b6bbbc9e7e06b78fe1174d9292ffc29a89d4d1b8e5624a479e9bff0368cb79e",
+      "prevBytes": 2668032,
+      "prevSource": "v0.15.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4191744,
+      "sha256": "c6118d98a50a6edbdc953a2fb354f0bb0a8dd6366999c110fc39924e927f6d56",
+      "prevBytes": 4191744,
+      "prevSource": "v0.15.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 8788480.0,
+        "current": 9467392.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 7.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2343424.0,
+        "current": 2668032.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 13.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 3865600.0,
+        "current": 4191744.0,
+        "maxSla": 9000000.0,
+        "deltaPct": 8.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "anomaly_signature_1k_lines",
+        "unit": "us",
+        "baseline": 4123.2,
+        "current": 2684.4,
+        "maxSla": 15000.0,
+        "deltaPct": -34.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "boot_snapshot_envelope_merge",
+        "unit": "us",
+        "baseline": 7027.6,
+        "current": 5874.0,
+        "maxSla": 35000.0,
+        "deltaPct": -16.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "memcache_3072_report_build",
+        "unit": "us",
+        "baseline": 9806.3,
+        "current": 7213.7,
+        "maxSla": 90000.0,
+        "deltaPct": -26.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "policy_overlay_deep_merge",
+        "unit": "us",
+        "baseline": 141.17,
+        "current": 85.71,
+        "maxSla": 1500.0,
+        "deltaPct": -39.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_os_memory_quick",
+        "unit": "us",
+        "baseline": 36.99,
+        "current": 27.28,
+        "maxSla": 500.0,
+        "deltaPct": -26.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_power_and_idle_status",
+        "unit": "us",
+        "baseline": 1.0,
+        "current": 0.68,
+        "maxSla": 250.0,
+        "deltaPct": -32.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "redact_text_mixed_4_lines",
+        "unit": "us",
+        "baseline": 5.04,
+        "current": 3.02,
+        "maxSla": 80.0,
+        "deltaPct": -40.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "rolling_store_3072_append_capped",
+        "unit": "us",
+        "baseline": 10325.65,
+        "current": 7982.65,
+        "maxSla": 45000.0,
+        "deltaPct": -22.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "sessions_extract_artifacts",
+        "unit": "us",
+        "baseline": 23.34,
+        "current": 12.44,
+        "maxSla": 250.0,
+        "deltaPct": -46.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_idempotent_reingest_1k",
+        "unit": "us",
+        "baseline": 2252.8,
+        "current": 1269.4,
+        "maxSla": 15000.0,
+        "deltaPct": -43.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_query_analytics_1k",
+        "unit": "us",
+        "baseline": 1613.5,
+        "current": 1346.2,
+        "maxSla": 15000.0,
+        "deltaPct": -16.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 200.31,
+        "current": 158.89,
+        "maxSla": 300.0,
+        "deltaPct": -20.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 37.85,
+        "current": 27.51,
+        "maxSla": 200.0,
+        "deltaPct": -27.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 37.01,
+        "current": 28.76,
+        "maxSla": 200.0,
+        "deltaPct": -22.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "mcp_serve_init_list",
+        "unit": "ms",
+        "baseline": 40.04,
+        "current": 31.31,
+        "maxSla": 300.0,
+        "deltaPct": -21.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 1101.85,
+        "current": 1386.03,
+        "maxSla": 2500.0,
+        "deltaPct": 25.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 202.01,
+        "current": 183.59,
+        "maxSla": 2500.0,
+        "deltaPct": -9.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_memcache_3072_report",
+        "unit": "ms",
+        "baseline": 48.88,
+        "current": 33.75,
+        "maxSla": 750.0,
+        "deltaPct": -31.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 858.53,
+        "current": 322.95,
+        "maxSla": 2000.0,
+        "deltaPct": -62.4,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1209
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 20866
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 255
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "188 passed, 0 failed, 0 ignored across 8 active suites (13 total test targets)",
+      "durationMs": 40930
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 179769
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.15.1` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=0)",
+      "durationMs": 49927
+    }
+  ]
+}
