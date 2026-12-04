@@ -36,8 +36,7 @@ jobs:
       - name: Build isolated stripped release binaries and maint-dev
         run: |
           cargo build --release --locked -p maint-cli --bin maint
-          cargo build --release --locked -p maintd-user --bin maintd-user
-          cargo build --release --locked -p maintd-sys --bin maintd-sys
+          cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys
           cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 
       - name: Run pure-Rust workspace microbenchmarks

@@ -500,7 +500,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         ],
         "cargo build --release maint",
     )?;
-    let (_, build_user_ms) = run_cargo_captured(
+    let (_, build_daemons_ms) = run_cargo_captured(
         &repo_root,
         &[
             "build",
@@ -510,23 +510,14 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             "maintd-user",
             "--bin",
             "maintd-user",
-        ],
-        "cargo build --release maintd-user",
-    )?;
-    let (_, build_sys_ms) = run_cargo_captured(
-        &repo_root,
-        &[
-            "build",
-            "--release",
-            "--locked",
             "-p",
             "maintd-sys",
             "--bin",
             "maintd-sys",
         ],
-        "cargo build --release maintd-sys",
+        "cargo build --release maintd-user + maintd-sys",
     )?;
-    let build_ms = build_cli_ms + build_user_ms + build_sys_ms;
+    let build_ms = build_cli_ms + build_daemons_ms;
     gates.push(VerificationGateEntry {
         name: "release binary build".to_owned(),
         command: "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)"

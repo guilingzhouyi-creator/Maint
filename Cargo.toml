@@ -76,13 +76,17 @@ opt-level = 2
 
 [profile.release]
 opt-level = "s"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 debug = 0
 debug-assertions = false
 overflow-checks = false
 strip = "symbols"
 panic = "abort"
+
+[profile.bench]
+lto = "thin"
+codegen-units = 8
 
 [profile.release.package.maint-core]
 opt-level = 3
