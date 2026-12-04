@@ -7,6 +7,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-04
+
 > **Release Highlights / 版本核心亮点 (`v0.16.0`)**:
 > - **Hardened Kernel & ReFS Concurrency Safety**: Split `LockFreeRing` into `!Sync` SPSC `(RingProducer, RingConsumer)` halves, enforced Fail-Closed bridge integrity & SHA-256 plan verification, added `< 4 GiB` chunked ReFS cloning, and eliminated `punch_zero_ranges_sparse` TOCTOU races.
 > - **Machine-Wide Storage Perception & Multi-Distro Cleanup**: Unified `LocalAppDataLow` GPU/WebView2/AI/toolchain cache rules, pan-volume Recycle Bin probing, OneDrive cloud-pin vs NTFS Junction separation, `GetVolumePathNameW` mounted Dev Drive resolution, sticky multi-volume NTFS USN cursors, and multi-distro WSL pruning.
@@ -18,9 +20,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Expanded App, GPU, AI & System Dump Cleanup Coverage**: Added cleanup/audit targets in `clean_catalog` & `audit_findings` for `LocalAppDataLow` DirectX/NVIDIA/WebGPU caches, `HF_HOME` & `OLLAMA_MODELS`, `Yarn`/`Conda`/`vcpkg`/`Gradle`/`Maven`/`GoMod`, `EdgeWebView2`, multi-profile Chromium/Edge caches (`Profile *`), `%SystemRoot%\Minidump`, `LiveKernelReports`, and Windows 11 Delivery Optimization caches alongside pan-drive A7 Recycle Bin sizing.
 - **Sticky Multi-Volume USN Cursors & Multi-Distro WSL Maintenance**: Upgraded `UsnDirtyTracker`, `scan_zones`, and `maintd-sys` to track `journalId`, `lowestValidUsn`, `wrapped`/`incomplete` states, per-volume free GB deltas, and custom `usn_watch_prefixes`, while extending `wsl_clean` across all installed/running distributions with bounded timeouts.
 
+- **kernel,win32,analytics,cli**: implement Stages 36-39 kernel safety, storage probes, bounded IO, and SSOT (`abc2e1f`)
+
 ### Security & Safety
 - **Fail-Closed Plan, Bridge, UNC & Privilege Boundaries**: Audited all metadata fields (`opId`, `mainDir`, `quarantinedPath`, rollback policy, corrupt `policy.json`) inside canonical SHA-256 `PlanFingerprintPayload` and UAC execution; enforced Fail-Closed high-IL bridge integrity checks; skipped SMB UNC paths in orphaned Registry audits to prevent network hangs; and preserved Junction vs locally-pinned OneDrive directory safety via `FSCTL_GET_REPARSE_POINT`.
 - **Single-Producer/Consumer Ring, Handle Pinning & Safe Atomics**: Removed unsound `Sync` from `LockFreeRing` (`split()`), marked Win32 `NamedMutex` and `BackgroundThreadPriorityGuard` explicitly `!Send + !Sync`, isolated `maintd-user` `power_resumed_wake` and `maintd-sys` `doh_wake_ev` signals cleanly, and moved `.zip`/`.dedup` persistence onto monotonic `write_atomic_bytes`.
+
+### Fixed
+- **Win32 Kernel, HTTP, DNS, SQLite, MSI & WOF Correctness**: Fixed `punch_zero_ranges_sparse` TOCTOU and dense-file marking, `FileIdFullDirHeader` `read_unaligned` & 64-bit `file_id` sign truncation, `< 4 GiB` `refs_clone` overflow, read-only `is_file_locked`/`remove_tree_safe`, WinHTTP read error propagation (never returning silent truncated bodies), UDP DNS TXID + peer validation, SQLite pre-`VACUUM` WAL checkpoints, multi-account `"s-1-1-0"` MSI `ERROR_MORE_DATA` resizing, `reg_del_if_present` non-string types, `ScopedServicePauseGuard` handle-local polling, PDH `CStatus` checks, `GetLastError()` capture before `LocalFree`, `clean.rs` rule shadowing, DISM byte parsing, and `dedup` 8 KiB `known_full` + edge cache eviction.
+
+- **bench**: isolate USERPROFILE, LOCALAPPDATA, and TEMP env vars in sandbox_audit_quick (`eca23d6`)
 
 ### Performance
 - **Pure-Win32 Dev Drive Probe, Audit Crawl Deduplication & Persistent PDH**: Replaced slow WMI `MSFT_Volume` queries in `query_volumes_devdrive_info` with pure Win32 volume/handle calls, shared single-pass volume/task/TCP/VHDX results across `audit` & `governor` passes, persisted `GOV_PDH_SAMPLER` across governor ticks, skipped already-compressed files before WOF entropy sampling, and eliminated redundant `GetProcessIoCounters` & 3-pass `utf16_decode_with_lower` scans.
@@ -29,8 +38,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - **Workspace SSOT Constants, Dual-Default Alignment & `maint_core::static_regex!`**: Defined strongly typed `ActionTier` (`CON-DISK-01` unified onto `T2_USER_APPROVAL_GATED`), unified `runtime_trend_max_rows` (`3072`), `DEFAULT_MAX_HARDLINK_TRACK_IDS` (`250_000`), `LoggingPolicy::resolved_uncompressed_log_warn_days`, `ThresholdsCfg::resolved_m2..m6_*`, dynamic inference port resolution, and `REG_*`/`EXE_*`/`TASK_*` constants; migrated static regexes to `maint_core::static_regex!`, aligned `ops_deploy`/`ops_release` errors to typed `MaintError`, and expanded `ssot_drift` parity tests.
 
-### Fixed
-- **Win32 Kernel, HTTP, DNS, SQLite, MSI & WOF Correctness**: Fixed `punch_zero_ranges_sparse` TOCTOU and dense-file marking, `FileIdFullDirHeader` `read_unaligned` & 64-bit `file_id` sign truncation, `< 4 GiB` `refs_clone` overflow, read-only `is_file_locked`/`remove_tree_safe`, WinHTTP read error propagation (never returning silent truncated bodies), UDP DNS TXID + peer validation, SQLite pre-`VACUUM` WAL checkpoints, multi-account `"s-1-1-0"` MSI `ERROR_MORE_DATA` resizing, `reg_del_if_present` non-string types, `ScopedServicePauseGuard` handle-local polling, PDH `CStatus` checks, `GetLastError()` capture before `LocalFree`, `clean.rs` rule shadowing, DISM byte parsing, and `dedup` 8 KiB `known_full` + edge cache eviction.
+### Documentation
+- **repo**: update bilingual docs library and detailed changelogs (`793cc2f`)
 
 ### Documentation & CI
 - Updated bilingual architecture chronicles, Win32 kernel internals, config-driven SSOT specs, agent guides, telemetry contracts, and root READMEs to `v0.16.0` (`Stages 36–39`).

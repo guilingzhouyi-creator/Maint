@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-04
+
 > **版本核心亮点（Stages 36–39）**
 > - **内核与 ReFS 并发安全加固**：将 `LockFreeRing` 拆分为 `!Sync` 单生产/单消费通道（`RingProducer`/`RingConsumer`），强化影子计划与桥接程序 Fail-Closed 校验，补齐 `< 4 GiB` 分块 ReFS 克隆并根除 `punch_zero_ranges_sparse` TOCTOU 竞态。
 > - **整机存储感知、多发行版 WSL 与去重完善**：全盘扫描 `A–Z` 回收站，补充 `LocalAppDataLow` 图形缓存、`HF_HOME`/`OLLAMA_MODELS`、主流包管理器、`WebView2` 与系统转储清理，精细区分 NTFS 联接点与 OneDrive 本地云盘目录，扩展多 WSL 发行版清理，升级多卷粘性 USN 游标与 8 KiB 全量特征去重。
@@ -17,9 +19,16 @@
 - **整机清理规则与深度存储感知升级**：在 `clean_catalog` 与 `audit_findings` 新增 `LocalAppDataLow` GPU 着色器/WebGPU 缓存、`HF_HOME`/`OLLAMA_MODELS` AI 模型目录、`Yarn`/`Conda`/`vcpkg`/`Gradle`/`Maven`/`GoMod`、`EdgeWebView2`、多配置浏览器目录（`Profile *`）、`Minidump`/`LiveKernelReports`、Win11 传递优化及全固定卷 `A7` 回收站统计。
 - **多卷粘性 USN 游标与多 WSL 发行版治理**：在 `usn_journal`、`scan_zones` 与 `maintd-sys` 中追踪 `journalId`、`lowestValidUsn`、日志回卷/不完整标记、卷剩余空间变动失效判定以及自定义 `usn_watch_prefixes` 监听路径；`wsl_clean` 支持轮询本机多套 WSL 发行版。
 
+- **kernel,win32,analytics,cli**: implement Stages 36-39 kernel safety, storage probes, bounded IO, and SSOT (`abc2e1f`)
+
 ### 安全与双语门禁（Security & Safety）
 - **中英文更新日志一致性与 Fail-Closed 信任边界**：升级 `maint-dev changelog lint --strict-version` 与 `pr-review.yml` 校验双语对等性与无重复分类标题；将完整计划字段与回滚策略纳入 SHA-256 指纹验签，堵住 `quarantinedPath` 越界与损坏 `policy.json` 回退风险，强化 High-IL 桥接 Fail-Closed 校验，在注册表巡检中跳过 UNC/SMB 网络路径防阻塞，并基于 `FSCTL_GET_REPARSE_POINT` 放行本地固定 OneDrive 目录而拦截危险 Junction。
 - **并发与句柄生命期收敛**：移除 `LockFreeRing` 冗余 `Sync` 实现并改用 `split()`，显式标注 `NamedMutex` 与 `BackgroundThreadPriorityGuard` 为 `!Send + !Sync`，彻底隔离唤醒信号防止误自激，并将 `.zip` / `.dedup` 原子写入统一迁移至单调序列 `write_atomic_bytes`。
+
+### 问题修复（Fixed）
+- **修复内核、网络、数据库与去重系列边界缺陷**：修复 `punch_zero_ranges_sparse` TOCTOU 及密实文件误标稀疏问题、`FileIdFullDirHeader` 未对齐读取与 64 位 `file_id` 高位截断、`refs_clone` 超 `4 GiB` 溢出、只读文件 `is_file_locked`/`remove_tree_safe` 失效、WinHTTP 分片读取出错仍返回截断 `Ok`、UDP DNS 事务 ID/来源 IP 校验缺失、SQLite `VACUUM` 前漏做 `wal_checkpoint`、MSI `s-1-1-0` 多账户与 `ERROR_MORE_DATA` 缓冲区不足、`reg_del_if_present` 漏删非字符串键、服务暂停轮询反复重开句柄、PDH `CStatus` 有效性校验、`clean.rs` 规则遮蔽、DISM 字节解析及 `dedup` 8 KiB 特征与边缘缓存淘汰策略。
+
+- **bench**: isolate USERPROFILE, LOCALAPPDATA, and TEMP env vars in sandbox_audit_quick (`eca23d6`)
 
 ### 性能优化（Performance）
 - **纯 Win32 Dev Drive 探测、去冗余遍历与持久 PDH**：以纯 Win32 句柄/卷标志重写 `query_volumes_devdrive_info`；在单次 `audit` 与 `governor` 周期内共享卷列表、计划任务、TCP 表及 VHDX 遍历成果，取消 `query_all_tasks` / `WalkDir` / `query_fixed_volumes` 重复调用；在 `governor` 中持久化复用 `PdhSampler`；WOF 压缩前直接跳过已压缩文件；`snapshot_processes(true)` 复用内核 `Reserved7` 累计 I/O 计数并消除 `utf16_decode_with_lower` 3 遍冗余 ASCII 扫描。
@@ -28,8 +37,8 @@
 ### 架构收敛与变更（Changed）
 - **SSOT 常量总收口、消除双重默认与 `static_regex!` 宏**：上线强类型 `ActionTier`（统一 `CON-DISK-01` 至 `T2_USER_APPROVAL_GATED`），消除 `runtime_trend_max_rows`（统一 `3072`）、`CON-LOG-01` 天数（收敛至 `LoggingPolicy`）、`:3435` 端口以及 `ThresholdsCfg::resolved_*` 的分散字面值；集中管理 `REG_*`/`EXE_*`/`TASK_*` 与超时常量；提供 `maint_core::static_regex!` 消除 7 处独立 `expect_used` 豁免；部署与发版异常改抛强类型 `MaintError`，并扩展 `ssot_drift` 消除测试路径硬编码。
 
-### 问题修复（Fixed）
-- **修复内核、网络、数据库与去重系列边界缺陷**：修复 `punch_zero_ranges_sparse` TOCTOU 及密实文件误标稀疏问题、`FileIdFullDirHeader` 未对齐读取与 64 位 `file_id` 高位截断、`refs_clone` 超 `4 GiB` 溢出、只读文件 `is_file_locked`/`remove_tree_safe` 失效、WinHTTP 分片读取出错仍返回截断 `Ok`、UDP DNS 事务 ID/来源 IP 校验缺失、SQLite `VACUUM` 前漏做 `wal_checkpoint`、MSI `s-1-1-0` 多账户与 `ERROR_MORE_DATA` 缓冲区不足、`reg_del_if_present` 漏删非字符串键、服务暂停轮询反复重开句柄、PDH `CStatus` 有效性校验、`clean.rs` 规则遮蔽、DISM 字节解析及 `dedup` 8 KiB 特征与边缘缓存淘汰策略。
+### 文档完善（Documentation）
+- **repo**: update bilingual docs library and detailed changelogs (`793cc2f`)
 
 ### 文档与工程体系（Documentation & CI）
 - 同步将全套中英文双语文档库（`README`、架构演进史、Win32 内核原语、配置泛化指南、Agent 导读与遥测契约）更新至 `v0.16.0`（`Stages 36–39`）。
