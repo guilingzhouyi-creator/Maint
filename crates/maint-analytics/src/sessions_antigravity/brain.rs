@@ -216,7 +216,7 @@ pub(super) struct AgySummaryMeta {
     pub(super) pinned: bool,
 }
 
-pub(super) fn check_pb_pinned(raw_blob: &[u8]) -> bool {
+pub fn check_pb_pinned(raw_blob: &[u8]) -> bool {
     super::protobuf_db::PbFieldIter::new(raw_blob).any(|(fnum, val)| {
         matches!(val, super::protobuf_db::PbWireValue::Varint(1)) && matches!(fnum, 21 | 30)
     })

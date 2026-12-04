@@ -1,1 +1,8 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Architecture Q&A & Usage Support (Discussions)
+    url: https://github.com/guilingzhouyi-creator/Maint/discussions
+    about: Ask questions, share host benchmarks, or discuss Windows/NT telemetry patterns.
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/guilingzhouyi-creator/Maint/security/advisories/new
+    about: Privately report security vulnerabilities, PathPrefixTrie bypasses, or privilege flaws.

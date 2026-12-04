@@ -1,0 +1,51 @@
+#!/usr/bin/env sh
+# Shift-left pre-push verification gate for pc-maintenance-rs.
+# Bypass only when explicitly audited: SKIP_PRE_PUSH=1 git push ...
+set -eu
+
+if [ "${SKIP_PRE_PUSH:-0}" = "1" ]; then
+    echo "pre-push: WARNING bypassed via SKIP_PRE_PUSH=1" >&2
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO_ROOT"
+
+# 1. Inspect pushed refs from stdin: <local ref> <local sha> <remote ref> <remote sha>
+TAG_COUNT=0
+ZERO_OID="0000000000000000000000000000000000000000"
+while IFS=' ' read -r LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
+    [ -z "${LOCAL_REF:-}" ] && continue
+    if [ "$LOCAL_SHA" = "$ZERO_OID" ] && printf '%s' "$REMOTE_REF" | grep -q '^refs/tags/v'; then
+        echo "pre-push: refusing remote release tag deletion ($REMOTE_REF)" >&2
+        exit 1
+    fi
+    if printf '%s' "$LOCAL_REF" | grep -q '^refs/tags/'; then
+        TAG_COUNT=$((TAG_COUNT + 1))
+    fi
+done
+
+if [ "$TAG_COUNT" -gt 3 ]; then
+    echo "pre-push: pushing $TAG_COUNT tags at once triggers GitHub Actions webhook throttling (>3 tags drops Release workflows)." >&2
+    echo "  use: maint-dev.exe git push --tag <vX.Y.Z> --approve (or push one tag per command)." >&2
+    exit 1
+fi
+
+# 2. Formatting and strict workspace Clippy gate
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Tests (prefer cargo-nextest when installed; keep doc tests covered)
+if [ "${SKIP_PRE_PUSH_TESTS:-0}" != "1" ]; then
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run --workspace --features maint-core/testing --no-fail-fast
+        cargo test --doc --workspace
+    else
+        cargo test --workspace --features maint-core/testing --no-fail-fast
+    fi
+fi
+
+# 4. Supply-chain check when Cargo.lock changed or cargo-deny is installed
+if [ -f "deny.toml" ] && command -v cargo-deny >/dev/null 2>&1; then
+    cargo deny check
+fi

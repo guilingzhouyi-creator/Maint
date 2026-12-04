@@ -1,0 +1,59 @@
+#!/usr/bin/env sh
+# Fast pre-commit hygiene gate for pc-maintenance-rs.
+# Bypass intentionally only for emergencies: SKIP_PRE_COMMIT=1 git commit ...
+set -eu
+
+if [ "${SKIP_PRE_COMMIT:-0}" = "1" ]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO_ROOT"
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACM || true)"
+if [ -z "$STAGED" ]; then
+    exit 0
+fi
+
+# 1. Block binaries, PDBs, build directories, and host-local overlays
+FORBIDDEN="$(printf '%s\n' "$STAGED" | grep -E -i '(\.(exe|pdb|dll)|\.local\.json|^target/|^dist/)' || true)"
+if [ -n "$FORBIDDEN" ]; then
+    echo "pre-commit: forbidden artifact or host-local overlay staged:" >&2
+    echo "$FORBIDDEN" >&2
+    exit 1
+fi
+
+# 2. Check UTF-8 clean (no BOM) & no local file:/// URIs in staged Markdown
+MD_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.md$' || true)"
+if [ -n "$MD_FILES" ]; then
+    if [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
+        "$REPO_ROOT/target/release/maint.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+    elif command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+        printf '%s\n' "$MD_FILES" | python3 - <<'PY'
+import pathlib, re, sys
+uri_re = re.compile(r'\]\(file:///|file:///(?:[A-Za-z]:[/\\]|Users/|home/|root/|mnt/|wsl)')
+bad = []
+for raw_path in sys.stdin:
+    p = pathlib.Path(raw_path.strip())
+    if not p.is_file():
+        continue
+    raw = p.read_bytes()
+    if raw.startswith(b'\xef\xbb\xbf'):
+        bad.append(f'{p}: UTF-8 BOM detected')
+    txt = raw.decode('utf-8', errors='strict')
+    if '\ufeff' in txt:
+        bad.append(f'{p}: U+FEFF detected')
+    if uri_re.search(txt):
+        bad.append(f'{p}: local file:/// URI detected')
+if bad:
+    print('\n'.join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
+    fi
+fi
+
+# 3. Fast format check on staged Rust files
+RS_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.rs$' || true)"
+if [ -n "$RS_FILES" ] && command -v rustfmt >/dev/null 2>&1; then
+    printf '%s\n' "$RS_FILES" | xargs rustfmt --edition 2021 --check
+fi

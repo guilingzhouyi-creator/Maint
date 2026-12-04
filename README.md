@@ -2,15 +2,16 @@
 
 > **Config-driven, zero-panic Pure-Rust Windows maintenance kernel, dual-privilege telemetry daemons, zoned anti-wear disk governor, and agent-native MCP + SQLite memory backend.**
 >
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
 [![CI](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml)
 [![Security](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/guilingzhouyi-creator/Maint/badge)](https://scorecard.dev/viewer/?uri=github.com/guilingzhouyi-creator/Maint)
 [![Release](https://img.shields.io/github/v/release/guilingzhouyi-creator/Maint?style=flat-square)](https://github.com/guilingzhouyi-creator/Maint/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)
-![Language](https://img.shields.io/badge/rust-1.80%2B%20Pure%20Rust-DEA584?style=flat-square)
+![Language](https://img.shields.io/badge/rust-1.89%2B%20Pure%20Rust-DEA584?style=flat-square)
 ![Safety](https://img.shields.io/badge/clippy-zero--panic%20enforced-2EA043?style=flat-square)
 ![Protocol](https://img.shields.io/badge/agent-JSONL%20%2B%20MCP%202.0-6E40C9?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
@@ -145,10 +146,17 @@ cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnin
 cargo test --workspace --features "testing,dev-ops"
 
 # Build isolated stripped production binaries + dev-only maint-dev (build individually to preserve feature isolation)
-cargo build --release --locked -p maint-cli --bin maint
-cargo build --release --locked -p maintd-user --bin maintd-user
-cargo build --release --locked -p maintd-sys --bin maintd-sys
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+
+# Enable local hooks, run shift-left preflight (fmt/clippy/nextest/deny/docs), and push safely
+.\target\release\maint-dev.exe git install-hooks --approve
+.\target\release\maint-dev.exe git preflight --full
+.\target\release\maint-dev.exe git push --dry-run
+
+# Verify downloaded GitHub Release provenance & SBOM attestations
+gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
 
 # Run 3-layer zero-regression benchmark suite (adds --include-live-host-readonly locally)
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
@@ -199,4 +207,4 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, WOF Entropy, Restart Manager, VHDX & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Dynamic MCP & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 3-Layer Regression Architecture & Statistical SLA Rules ([中文版](docs/benchmarking.zh-CN.md)) |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) | Contributor Gates & Dual-IL Security Model ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`SUPPORT.md`](SUPPORT.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Contributor Gates, Security Model, Support & Community Standards ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md) · [支持与交流](SUPPORT.zh-CN.md)) |

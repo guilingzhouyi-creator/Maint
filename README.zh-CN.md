@@ -2,15 +2,16 @@
 
 > **配置驱动、零 Panic 的纯 Rust Windows 系统维护内核、双完整性级别守护进程、区域化防伤盘垃圾回收器与 Agent 原生 MCP + SQLite 记忆后端。**
 >
-> 最后验证：2026-12-03（`v0.14.0+`）
+> 最后验证：2026-12-04（`v0.14.4+`）
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 
 [![CI](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml)
 [![Security](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/guilingzhouyi-creator/Maint/badge)](https://scorecard.dev/viewer/?uri=github.com/guilingzhouyi-creator/Maint)
 [![Release](https://img.shields.io/github/v/release/guilingzhouyi-creator/Maint?style=flat-square)](https://github.com/guilingzhouyi-creator/Maint/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)
-![Language](https://img.shields.io/badge/rust-1.80%2B%20Pure%20Rust-DEA584?style=flat-square)
+![Language](https://img.shields.io/badge/rust-1.89%2B%20Pure%20Rust-DEA584?style=flat-square)
 ![Safety](https://img.shields.io/badge/clippy-zero--panic%20enforced-2EA043?style=flat-square)
 ![Protocol](https://img.shields.io/badge/agent-JSONL%20%2B%20MCP%202.0-6E40C9?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
@@ -145,10 +146,17 @@ cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnin
 cargo test --workspace --features "testing,dev-ops"
 
 # 按包分别编译剥离生产产物与开发端 maint-dev（防止特性合并污染 maintd-user 体积）
-cargo build --release --locked -p maint-cli --bin maint
-cargo build --release --locked -p maintd-user --bin maintd-user
-cargo build --release --locked -p maintd-sys --bin maintd-sys
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+
+# 激活仓库 Git Hooks、运行全量左移推前校验与 Webhook 安全单标签推送
+.\target\release\maint-dev.exe git install-hooks --approve
+.\target\release\maint-dev.exe git preflight --full
+.\target\release\maint-dev.exe git push --dry-run
+
+# 下游校验 GitHub Release 产物与 CycloneDX SBOM 的 SLSA 构建溯源签名
+gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
 
 # 执行三层回归基准验证（本机存在已初始化主目录时可追加 --include-live-host-readonly）
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
@@ -199,4 +207,4 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、WOF 熵、Restart Manager、VHDX、SIMD 与并发（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、MCP 动态 Profile、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |
 | [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | **三层防退化基准门禁指南**（[English](docs/benchmarking.md)） |
-| [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) | 贡献规范与双完整性安全边界（[Contributing EN](CONTRIBUTING.md) · [Security EN](SECURITY.md)） |
+| [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) · [`SUPPORT.zh-CN.md`](SUPPORT.zh-CN.md) · [`CODE_OF_CONDUCT.zh-CN.md`](CODE_OF_CONDUCT.zh-CN.md) | 贡献规范、双完整性安全边界、社区支持与行为准则（[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support](SUPPORT.md)） |

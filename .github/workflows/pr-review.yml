@@ -1,0 +1,169 @@
+name: PR Automated Review
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  clippy-sarif-inline-review:
+    name: Clippy SARIF Inline Diff Review
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Install clippy-sarif
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: clippy-sarif
+
+      - name: Setup reviewdog
+        uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f # v1
+
+      - name: Cache Cargo registry & clippy build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: pr-review-clippy
+
+      - name: Run Clippy SARIF & annotate added diff lines
+        shell: pwsh
+        env:
+          REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmd /c "cargo clippy --workspace --all-targets --features maint-core/testing --message-format=json > clippy.json"
+          cmd /c "clippy-sarif < clippy.json > clippy-results.sarif"
+          if (Test-Path -LiteralPath clippy-results.sarif) {
+            cmd /c "reviewdog -f=sarif -name=cargo-clippy -reporter=github-pr-review -filter-mode=added -fail-level=error < clippy-results.sarif"
+          }
+
+  pr-governance-summary:
+    name: Contracts, Bilingual Parity & Risk Labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Inspect PR files, label risk areas & post single sticky summary
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.issue.number;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number, per_page: 100
+            });
+            const names = files.map(f => f.filename);
+            const nameSet = new Set(names);
+
+            const warnings = [];
+            const notes = [];
+            const labelsToAdd = new Set();
+
+            // 1. Bilingual docs pair check
+            for (const f of names) {
+              if (!f.startsWith('docs/') && f !== 'README.md' && f !== 'CONTRIBUTING.md' && f !== 'SECURITY.md' && f !== 'CODE_OF_CONDUCT.md' && f !== 'SUPPORT.md') continue;
+              if (f.startsWith('docs/releases/')) continue;
+              if (f.endsWith('.zh-CN.md')) {
+                const en = f.slice(0, -'.zh-CN.md'.length) + '.md';
+                if (!nameSet.has(en)) warnings.push(`Updated \`${f}\` without matching English pair \`${en}\`.`);
+              } else if (f.endsWith('.md')) {
+                const zh = f.slice(0, -'.md'.length) + '.zh-CN.md';
+                if (!nameSet.has(zh)) warnings.push(`Updated \`${f}\` without matching Chinese pair \`${zh}\`.`);
+              }
+            }
+
+            // 2. Governance SSOT parity check
+            if (names.some(f => f.includes('audit/rules.rs') || f.includes('governance-matrix.json'))) {
+              notes.push('Detected `CON-*` rule / `governance-matrix.json` change: `ssot_drift` gate must pass.');
+            }
+
+            // 3. Changelog & security-boundary labeling
+            if (names.some(f => f.startsWith('crates/'))) {
+              if (!nameSet.has('CHANGELOG.md')) {
+                notes.push('Code under `crates/` changed without editing `CHANGELOG.md` `[Unreleased]` (acceptable for internal refactors; add notes for user-visible features/fixes).');
+              }
+            }
+            if (names.some(f => f.startsWith('crates/maint-win32/') || f.includes('uac_worker') || f.endsWith('rules.rs') || f.endsWith('prefix_trie.rs'))) {
+              labelsToAdd.add('security-boundary');
+            }
+            if (names.some(f => f.startsWith('.github/'))) {
+              labelsToAdd.add('ci');
+            }
+
+            // Detect new `unsafe` lines introduced in PR patches
+            let addedUnsafe = 0;
+            for (const f of files) {
+              if (!f.patch) continue;
+              for (const line of f.patch.split('\n')) {
+                if (line.startsWith('+') && !line.startsWith('+++') && /\bunsafe\b/.test(line)) {
+                  addedUnsafe++;
+                }
+              }
+            }
+            if (addedUnsafe > 0) {
+              labelsToAdd.add('unsafe-review');
+              notes.push(`PR adds **${addedUnsafe}** line(s) containing \`unsafe\` — verify \`// SAFETY:\` comments strictly.`);
+            }
+
+            if (labelsToAdd.size > 0) {
+              try {
+                await github.rest.issues.addLabels({
+                  owner, repo, issue_number: pull_number, labels: Array.from(labelsToAdd)
+                });
+              } catch (err) {
+                core.info(`Could not add labels cleanly: ${err.message}`);
+              }
+            }
+
+            const marker = '<!-- maint-pr-review-bot -->';
+            const body = [
+              marker,
+              '### Automated PR Governance Review',
+              '',
+              `- **Changed Files**: ${names.length} (\`+${files.reduce((a, f) => a + f.additions, 0)} / -${files.reduce((a, f) => a + f.deletions, 0)}\`)`,
+              `- **Risk Labels**: ${labelsToAdd.size ? Array.from(labelsToAdd).map(l => `\`${l}\``).join(', ') : 'none'}`,
+              '',
+              ...(warnings.length ? ['#### Action Needed', ...warnings.map(w => `- :warning: ${w}`), ''] : ['#### Contract Checks', '- :white_check_mark: No bilingual doc or policy drift warnings detected.', '']),
+              ...(notes.length ? ['#### Reviewer Notes', ...notes.map(n => `- :information_source: ${n}`), ''] : []),
+              '> Local pre-push verification: `maint-dev git preflight --full` (includes `fmt`, 5-matrix `clippy`, `nextest`, `cargo-deny`, and `docs-verify`).'
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: pull_number, per_page: 100
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+            }

@@ -1,0 +1,30 @@
+name: Performance Regression
+description: Report a binary bloat, microbenchmark, or CLI latency regression against baseline SLAs
+title: "[Perf]: "
+labels: ["performance", "benchmark"]
+body:
+  - type: textarea
+    id: metric
+    attributes:
+      label: Regressed Metric(s) & Layer
+      description: Which metric(s) regressed in `Binary`, `Micro`, `SandboxCLI`, or `LiveHost`?
+      placeholder: |
+        SandboxCLI / sandbox_audit_quick = 1920 ms (baseline 1101.85 ms)
+    validations:
+      required: true
+  - type: textarea
+    id: bench_json
+    attributes:
+      label: Benchmark Output (`maint-dev bench` / `cargo bench`)
+      description: Paste `maint-dev.exe bench --sandbox-only --format json` output or Criterion comparison.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host Hardware & Power State
+      value: |
+        - CPU / RAM:
+        - Power Source (AC / Battery):
+        - Toolchain (`rustc --version`):

@@ -23,15 +23,51 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-audit
 
       - name: Audit Cargo.lock via RustSec
         run: cargo audit --deny warnings
+
+  cargo-deny-check:
+    name: Dependency Licenses, Bans & Sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run cargo-deny policy check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --all-features
+
+  workflow-zizmor-audit:
+    name: GitHub Actions Security Lint (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: zizmor
+
+      - name: Audit GitHub Actions workflows
+        run: zizmor --no-progress .github/workflows/
 
   hygiene-and-conventional-commits:
     name: Repo Neutrality, UTF-8 & Commit Lint
@@ -39,16 +75,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify clean UTF-8, no local file URIs & no tracked binaries
         run: |
           set -euo pipefail
-          tracked_bins="$(git ls-files '*.exe' '*.pdb' '*.dll' || true)"
+          tracked_bins="$(git ls-files '*.exe' '*.pdb' '*.dll' '*.local.json' || true)"
           if [ -n "$tracked_bins" ]; then
-            echo "Forbidden binary artifacts tracked in git:" >&2
+            echo "Forbidden artifacts tracked in git:" >&2
             echo "$tracked_bins" >&2
             exit 1
           fi
@@ -73,11 +110,12 @@ jobs:
 
       - name: Enforce Conventional Commits on Pull Requests
         if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-          for sha in $(git rev-list "${BASE}..${HEAD}"); do
+          for sha in $(git rev-list "${PR_BASE}..${PR_HEAD}"); do
             msg_file="$(mktemp)"
             git log -n 1 --format=%B "$sha" > "$msg_file"
             SKIP_COMMIT_LINT=0 sh .githooks/commit-msg "$msg_file"

@@ -29,23 +29,30 @@
 在仓库根目录执行以下命令（Windows 10/11 `pwsh`）：
 
 ```powershell
-# 0. 克隆后首次启用 Conventional Commits 校验钩子
+# 0. 克隆后一键启用仓库全套 Git Hooks（commit-msg / pre-commit / pre-push）
+.\target\release\maint-dev.exe git install-hooks --approve
+# 或手动执行：
 git config core.hooksPath .githooks
 
-# 1. 代码格式化、零 Panic Clippy 与全量单元/集成测试
+# 1. 代码格式化、零 Panic Clippy 与全量单元/文档测试
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
-cargo test --workspace --features "testing,dev-ops"
+cargo nextest run --workspace --features "maint-core/testing"
+cargo test --doc --workspace
 
-# 2. 分别编译无调试生产二进制与开发版 maint-dev
-cargo build --workspace --release --bins --locked
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+# 2. 供应链、许可证与版本冲突门禁
+cargo deny check
 
-# 3. 校验 CHANGELOG 契约与三层防退化基准门禁
-.\target\release\maint-dev.exe changelog lint --strict-version --format json
+# 3. 分别编译无调试生产二进制与开发版 maint-dev
+cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+
+# 4. 推前全套门禁预检与三层防退化基准校验
+.\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
-# 4. 文档契约校验与生产部署校验（将 <MAINT_HOME> 替换为初始化主目录）
+# 5. 文档契约校验与生产部署校验（将 <MAINT_HOME> 替换为初始化主目录）
 .\target\release\maint.exe --home <MAINT_HOME> docs-verify --setup-dir .
 .\target\release\maint.exe --home <MAINT_HOME> verify-prod --expect-daemons
 ```

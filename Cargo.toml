@@ -8,6 +8,7 @@ members = [
     "crates/maintd-user",
     "crates/maintd-sys",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.14.4"

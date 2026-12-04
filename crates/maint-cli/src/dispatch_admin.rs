@@ -1,5 +1,5 @@
 #[cfg(feature = "dev-ops")]
-use crate::cli_args::ChangelogCmd;
+use crate::cli_args::{ChangelogCmd, GitCmd};
 use crate::cli_args::{Cmd, DohCmd, ManualCmd, ReleasesCmd, TasksCmd};
 #[cfg(feature = "dev-ops")]
 use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
@@ -11,6 +11,8 @@ use crate::ops_changelog::{
 #[cfg(feature = "dev-ops")]
 use crate::ops_deploy::resolve_changelog_repo_root;
 use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, DeployOpts};
+#[cfg(feature = "dev-ops")]
+use crate::ops_git::{run_git_install_hooks, run_git_preflight, run_git_push, GitPushOpts};
 use crate::ops_manual::{run_manual_archive, run_manual_log, run_manual_snapshot};
 #[cfg(feature = "dev-ops")]
 use crate::ops_release::{run_release, ReleaseOpts};
@@ -731,6 +733,41 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     print_value(&rep, g_fmt, g_agent)?;
                 }
                 Ok(0)
+            }
+        },
+        #[cfg(feature = "dev-ops")]
+        Cmd::Git { action } => match action {
+            GitCmd::InstallHooks => {
+                let rep = run_git_install_hooks(g_dry, g_approve)?;
+                print_value(&rep, g_fmt, g_agent)?;
+                Ok(if rep.ok { 0 } else { 1 })
+            }
+            GitCmd::Preflight { full } => {
+                let rep = run_git_preflight(main_dir, full)?;
+                print_value(&rep, g_fmt, g_agent)?;
+                Ok(if rep.ok { 0 } else { 1 })
+            }
+            GitCmd::Push {
+                remote,
+                branch,
+                tag,
+                follow_latest_tag,
+                skip_preflight,
+                full,
+            } => {
+                let rep = run_git_push(&GitPushOpts {
+                    remote,
+                    branch,
+                    tag,
+                    follow_latest_tag,
+                    skip_preflight,
+                    full_preflight: full,
+                    dry_run: g_dry,
+                    approve: g_approve,
+                    main_dir: main_dir.to_owned(),
+                })?;
+                print_value(&rep, g_fmt, g_agent)?;
+                Ok(if rep.ok { 0 } else { 1 })
             }
         },
         Cmd::Releases { action } => match action {

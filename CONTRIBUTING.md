@@ -30,23 +30,30 @@ Thank you for contributing to `pc-maintenance-rs`. Because this project operates
 Run these gates from the repository root on Windows 10/11 (`pwsh`):
 
 ```powershell
-# 0. Enable repository Conventional Commits hook once after cloning
+# 0. Enable repository Git hooks cleanly (commit-msg, pre-commit, pre-push)
+.\target\release\maint-dev.exe git install-hooks --approve
+# Or directly via git:
 git config core.hooksPath .githooks
 
 # 1. Formatting, Clippy zero-panic gate, and workspace unit + integration tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --features "testing,dev-ops" -- -D warnings
-cargo test --workspace --features "testing,dev-ops"
+cargo nextest run --workspace --features "maint-core/testing"
+cargo test --doc --workspace
 
-# 2. Build stripped production binaries + isolated dev-ops CLI
-cargo build --workspace --release --bins --locked
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+# 2. Supply-chain policy check (advisories, licenses, bans, sources)
+cargo deny check
 
-# 3. Changelog contract & 3-layer zero-regression benchmark gate
-.\target\release\maint-dev.exe changelog lint --strict-version --format json
+# 3. Build stripped production binaries + isolated dev-ops CLI
+cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+
+# 4. Run full pre-push verification gate & webhook-safe single-tag push
+.\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
-# 4. Sandbox or host verify-prod + docs-verify (use your initialized <MAINT_HOME>)
+# 5. Sandbox or host verify-prod + docs-verify (use your initialized <MAINT_HOME>)
 .\target\release\maint.exe --home <MAINT_HOME> docs-verify --setup-dir .
 .\target\release\maint.exe --home <MAINT_HOME> verify-prod --expect-daemons
 ```

@@ -420,6 +420,12 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: ChangelogCmd,
     },
+    #[cfg(feature = "dev-ops")]
+    /// Webhook-safe Git push, hook installation, and pre-push workspace verification gates
+    Git {
+        #[command(subcommand)]
+        action: GitCmd,
+    },
     /// Inspect deployed production releases, rollout history ledger, and optimization reports (T0 read-only)
     Releases {
         #[command(subcommand)]
@@ -492,6 +498,37 @@ pub(crate) enum ChangelogCmd {
         to: Option<String>,
         #[arg(long)]
         write: bool,
+    },
+}
+
+#[cfg(feature = "dev-ops")]
+#[derive(Debug, Subcommand)]
+pub(crate) enum GitCmd {
+    /// Activate repository `.githooks` path locally and report dev tool readiness
+    InstallHooks,
+    /// Run shift-left fmt, Clippy, tests, changelog lint, docs-verify, and supply-chain checks
+    Preflight {
+        /// Run extended multi-feature Clippy matrix checks in addition to default workspace checks
+        #[arg(long)]
+        full: bool,
+    },
+    /// Verify preflight gates and push branch + optional single release tag safely (avoids GitHub >3 tag throttling)
+    Push {
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        /// Also push the latest local reachable tag individually after pushing the branch
+        #[arg(long)]
+        follow_latest_tag: bool,
+        /// Skip preflight checks (not recommended except emergency hotfixes)
+        #[arg(long)]
+        skip_preflight: bool,
+        /// Run extended multi-feature Clippy checks during preflight
+        #[arg(long)]
+        full: bool,
     },
 }
 

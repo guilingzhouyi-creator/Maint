@@ -1,0 +1,15 @@
+# Default maintainers & security-boundary reviewers for pc-maintenance-rs
+* @guilingzhouyi-creator
+
+/.github/                         @guilingzhouyi-creator
+/.githooks/                       @guilingzhouyi-creator
+/Cargo.toml                       @guilingzhouyi-creator
+/Cargo.lock                       @guilingzhouyi-creator
+/deny.toml                        @guilingzhouyi-creator
+/SECURITY.md                      @guilingzhouyi-creator
+/SECURITY.zh-CN.md                @guilingzhouyi-creator
+/crates/maint-core/src/rules.rs   @guilingzhouyi-creator
+/crates/maint-core/src/config/    @guilingzhouyi-creator
+/crates/maint-win32/src/          @guilingzhouyi-creator
+/crates/maint-cli/src/uac_worker/ @guilingzhouyi-creator
+/benches/baseline.json            @guilingzhouyi-creator

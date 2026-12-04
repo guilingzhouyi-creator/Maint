@@ -2,7 +2,7 @@
 
 [Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.4+`)
 
 This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
 
@@ -57,7 +57,7 @@ pc-maintenance-rs/
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs
 │   ├── benchmarking.{md,zh-CN.md}              # 3-layer benchmark & anti-flake rules
 │   └── releases/                               # Immutable SemVer release dossiers (v0.2.0..vX.Y.Z)
-└── .github/workflows/    # ci.yml, bench.yml, release.yml
+└── .github/workflows/    # ci.yml, bench.yml, release.yml, security-audit.yml, pr-review.yml, codeql.yml, scorecard.yml
 ```
 
 ---

@@ -497,8 +497,10 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             "maint-cli",
             "--bin",
             "maint",
+            "--features",
+            "mimalloc-alloc",
         ],
-        "cargo build --release maint",
+        "cargo build --release maint (mimalloc-alloc)",
     )?;
     let (_, build_daemons_ms) = run_cargo_captured(
         &repo_root,
@@ -514,8 +516,10 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             "maintd-sys",
             "--bin",
             "maintd-sys",
+            "--features",
+            "mimalloc-alloc",
         ],
-        "cargo build --release maintd-user + maintd-sys",
+        "cargo build --release maintd-user + maintd-sys (mimalloc-alloc)",
     )?;
     let build_ms = build_cli_ms + build_daemons_ms;
     gates.push(VerificationGateEntry {

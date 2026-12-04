@@ -26,15 +26,22 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install cargo-nextest and cargo-llvm-cov
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: cargo-nextest,cargo-llvm-cov
 
       - name: Cache Cargo registry & workspace build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: lint-test
 
@@ -68,7 +75,7 @@ jobs:
               $lines = Get-Content -LiteralPath $tmp -ErrorAction SilentlyContinue
               $hits = New-Object 'System.Collections.Generic.List[string]'
               for ($i = 0; $i -lt $lines.Count; $i++) {
-                if ($lines[$i] -match '(^test .+ FAILED$|panicked at|assertion .+ failed|error\[|error: |LINK :|fatal error|unexpected audit exit)') {
+                if ($lines[$i] -match '(^test .+ FAILED$|FAIL \[|panicked at|assertion .+ failed|error\[|error: |LINK :|fatal error|unexpected audit exit)') {
                   $end = [Math]::Min($lines.Count - 1, $i + 2)
                   for ($j = $i; $j -le $end; $j++) {
                     if ($hits.Count -lt 40) { [void]$hits.Add($lines[$j]) }
@@ -91,10 +98,33 @@ jobs:
             }
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
           }
-          Invoke-CargoTest 'workspace (testing)' @('test', '--workspace', '--features', 'maint-core/testing', '--no-fail-fast')
+          Invoke-CargoTest 'workspace (testing via nextest)' @('nextest', 'run', '--profile', 'ci', '--workspace', '--features', 'maint-core/testing')
+          Invoke-CargoTest 'workspace doc-tests' @('test', '--doc', '--workspace')
           Invoke-CargoTest 'maint-analytics (no-default-features)' @('test', '-p', 'maint-analytics', '--no-default-features', '--lib')
-          Invoke-CargoTest 'maint-cli (testing)' @('test', '-p', 'maint-cli', '--features', 'testing')
-          Invoke-CargoTest 'maint-cli (dev-ops)' @('test', '-p', 'maint-cli', '--features', 'dev-ops')
+          Invoke-CargoTest 'maint-cli (testing)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-cli', '--features', 'testing')
+          Invoke-CargoTest 'maint-cli (dev-ops)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-cli', '--features', 'dev-ops')
+
+      - name: Generate LLVM source coverage summary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo llvm-cov nextest --profile ci --workspace --features maint-core/testing --lcov --output-path lcov.info
+          $covTxt = cargo llvm-cov report --summary-only
+          Write-Output $covTxt
+          if (Test-Path env:GITHUB_STEP_SUMMARY) {
+            "### LLVM Coverage Summary" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            '```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            $covTxt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload coverage LCOV artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-lcov
+          path: lcov.info
+          retention-days: 14
+          if-no-files-found: ignore
 
   release-pe-and-contracts:
     name: Stripped PE32+ Isolation, Docs & Sandbox Deploy
@@ -103,21 +133,25 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry & release artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-contracts
 
       - name: Build isolated stripped release binaries & maint-dev
         run: |
-          cargo build --release --locked -p maint-cli --bin maint
-          cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys
-          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops
+          cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+          cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
       - name: Compile workspace microbenchmarks
         run: cargo bench --workspace --no-run

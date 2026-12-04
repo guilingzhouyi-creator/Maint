@@ -1,0 +1,41 @@
+[package]
+name = "pc-maintenance-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+maint-core = { path = "../crates/maint-core" }
+maint-analytics = { path = "../crates/maint-analytics" }
+
+[[bin]]
+name = "fuzz_pb_field_iter"
+path = "fuzz_targets/fuzz_pb_field_iter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_glob_match_ci"
+path = "fuzz_targets/fuzz_glob_match_ci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_policy_overlay"
+path = "fuzz_targets/fuzz_policy_overlay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_redact_text"
+path = "fuzz_targets/fuzz_redact_text.rs"
+test = false
+doc = false
+bench = false

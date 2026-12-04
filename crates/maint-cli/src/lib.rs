@@ -10,6 +10,8 @@ mod ops_bench;
 #[cfg(feature = "dev-ops")]
 mod ops_changelog;
 mod ops_deploy;
+#[cfg(feature = "dev-ops")]
+mod ops_git;
 mod ops_manual;
 #[cfg(feature = "dev-ops")]
 mod ops_release;

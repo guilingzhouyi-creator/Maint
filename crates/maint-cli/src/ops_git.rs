@@ -1,0 +1,614 @@
+use crate::ops_changelog::run_changelog_lint;
+use crate::ops_deploy::resolve_changelog_repo_root;
+use maint_analytics::audit::verify_docs_contract;
+use maint_core::error::MaintError;
+use maint_win32::hidden_command;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Maximum tags allowed per single `git push` so GitHub Actions tag-push webhooks are never throttled (`>3` skips CI).
+pub(crate) const MAX_TAGS_PER_PUSH: usize = 1;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitGateCheck {
+    pub name: String,
+    pub ok: bool,
+    pub skipped: bool,
+    pub duration_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitToolReadiness {
+    pub tool: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitInstallHooksReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub repo_root: String,
+    pub hooks_path: String,
+    pub configured_before: String,
+    pub configured_after: String,
+    pub hook_files: Vec<String>,
+    pub missing_hooks: Vec<String>,
+    pub tools: Vec<GitToolReadiness>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitPreflightReport {
+    pub ok: bool,
+    pub repo_root: String,
+    pub mode: String,
+    pub checks: Vec<GitGateCheck>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GitPushOpts {
+    pub remote: String,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
+    pub follow_latest_tag: bool,
+    pub skip_preflight: bool,
+    pub full_preflight: bool,
+    pub dry_run: bool,
+    pub approve: bool,
+    pub main_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitPushReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub persisted: bool,
+    pub repo_root: String,
+    pub remote: String,
+    pub branch: String,
+    pub head_commit: String,
+    pub pushed_branch: bool,
+    pub pushed_tags: Vec<String>,
+    pub planned_commands: Vec<String>,
+    pub preflight: Option<GitPreflightReport>,
+    pub detail: String,
+}
+
+fn git_stdout_trim(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = hidden_command("git.exe")
+        .current_dir(repo_root)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(
+            MaintError::InvalidConfig(format!("git {} failed: {stderr}", args.join(" "))).into(),
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn tool_is_available(bin_name: &str, version_arg: &[&str]) -> bool {
+    hidden_command(bin_name)
+        .args(version_arg)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn is_forbidden_tracked_relpath(rel: &str) -> bool {
+    let low = rel.trim().replace('\\', "/").to_ascii_lowercase();
+    low.ends_with(".exe")
+        || low.ends_with(".pdb")
+        || low.ends_with(".dll")
+        || low.ends_with(".local.json")
+        || low.starts_with("target/")
+        || low.starts_with("dist/")
+}
+
+fn is_safe_git_ref_name(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && !t.starts_with('-')
+        && !t.contains("..")
+        && !t.contains('*')
+        && !t.contains('?')
+        && !t.contains(':')
+        && !t.contains(' ')
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
+fn run_step_cmd(
+    repo_root: &Path,
+    name: &str,
+    program: &str,
+    args: &[&str],
+) -> anyhow::Result<GitGateCheck> {
+    let sw = Instant::now();
+    let out = hidden_command(program)
+        .current_dir(repo_root)
+        .args(args)
+        .output()?;
+    let ms = sw.elapsed().as_millis() as u64;
+    let ok = out.status.success();
+    let combined = if ok {
+        format!("{} {} passed", program, args.join(" "))
+    } else {
+        let err_txt = String::from_utf8_lossy(&out.stderr);
+        let out_txt = String::from_utf8_lossy(&out.stdout);
+        let snippet: String = err_txt
+            .lines()
+            .chain(out_txt.lines())
+            .filter(|l| !l.trim().is_empty())
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!("exit={}: {snippet}", out.status.code().unwrap_or(-1))
+    };
+    Ok(GitGateCheck {
+        name: name.to_owned(),
+        ok,
+        skipped: false,
+        duration_ms: ms,
+        detail: combined,
+    })
+}
+
+pub(crate) fn run_git_install_hooks(
+    dry_run: bool,
+    approve: bool,
+) -> anyhow::Result<GitInstallHooksReport> {
+    let root = resolve_changelog_repo_root()?;
+    let hooks_dir = root.join(".githooks");
+    if !hooks_dir.is_dir() {
+        return Err(MaintError::InvalidConfig(format!(
+            "missing repository hooks directory {}",
+            hooks_dir.display()
+        ))
+        .into());
+    }
+    let expected_hooks = ["commit-msg", "pre-commit", "pre-push"];
+    let mut hook_files = Vec::new();
+    let mut missing_hooks = Vec::new();
+    for h in expected_hooks {
+        let p = hooks_dir.join(h);
+        if p.is_file() {
+            hook_files.push(h.to_owned());
+        } else {
+            missing_hooks.push(h.to_owned());
+        }
+    }
+
+    let configured_before = git_stdout_trim(&root, &["config", "--get", "core.hooksPath"])
+        .unwrap_or_else(|_| String::new());
+    let eff_dry = dry_run || !approve;
+    let configured_after = if !eff_dry && configured_before != ".githooks" {
+        let _ = git_stdout_trim(&root, &["config", "--local", "core.hooksPath", ".githooks"])?;
+        ".githooks".to_owned()
+    } else {
+        configured_before.clone()
+    };
+
+    let tools = vec![
+        GitToolReadiness {
+            tool: "cargo-audit".to_owned(),
+            available: tool_is_available("cargo-audit", &["--version"]),
+        },
+        GitToolReadiness {
+            tool: "cargo-deny".to_owned(),
+            available: tool_is_available("cargo-deny", &["--version"]),
+        },
+        GitToolReadiness {
+            tool: "cargo-nextest".to_owned(),
+            available: tool_is_available("cargo-nextest", &["--version"]),
+        },
+        GitToolReadiness {
+            tool: "cargo-llvm-cov".to_owned(),
+            available: tool_is_available("cargo", &["llvm-cov", "--version"]),
+        },
+        GitToolReadiness {
+            tool: "zizmor".to_owned(),
+            available: tool_is_available("zizmor", &["--version"]),
+        },
+    ];
+
+    Ok(GitInstallHooksReport {
+        ok: missing_hooks.is_empty() && (eff_dry || configured_after == ".githooks"),
+        dry_run: eff_dry,
+        repo_root: root.display().to_string(),
+        hooks_path: hooks_dir.display().to_string(),
+        configured_before,
+        configured_after,
+        hook_files,
+        missing_hooks,
+        tools,
+    })
+}
+
+pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<GitPreflightReport> {
+    let root = resolve_changelog_repo_root()?;
+    let mut checks = Vec::new();
+    let mut warnings = Vec::new();
+
+    let hooks_cfg = git_stdout_trim(&root, &["config", "--get", "core.hooksPath"])
+        .unwrap_or_else(|_| String::new());
+    if hooks_cfg != ".githooks" {
+        warnings.push(
+            "git core.hooksPath is not set to `.githooks` (run `maint-dev git install-hooks --approve`)"
+                .to_owned(),
+        );
+    }
+    checks.push(GitGateCheck {
+        name: "git.hooksPath".to_owned(),
+        ok: true,
+        skipped: false,
+        duration_ms: 0,
+        detail: if hooks_cfg.is_empty() {
+            "unset (advisory warning)".to_owned()
+        } else {
+            hooks_cfg
+        },
+    });
+
+    // Block forbidden tracked artifacts (binaries, debug PDBs, local private overlays).
+    let sw_tracked = Instant::now();
+    let tracked_raw = git_stdout_trim(&root, &["ls-files"])?;
+    let bad_tracked: Vec<&str> = tracked_raw
+        .lines()
+        .map(str::trim)
+        .filter(|rel| is_forbidden_tracked_relpath(rel))
+        .collect();
+    checks.push(GitGateCheck {
+        name: "tracked-artifacts-hygiene".to_owned(),
+        ok: bad_tracked.is_empty(),
+        skipped: false,
+        duration_ms: sw_tracked.elapsed().as_millis() as u64,
+        detail: if bad_tracked.is_empty() {
+            "zero tracked binaries or local overlays".to_owned()
+        } else {
+            format!("forbidden tracked files: {}", bad_tracked.join(", "))
+        },
+    });
+
+    checks.push(run_step_cmd(
+        &root,
+        "cargo-fmt",
+        "cargo",
+        &["fmt", "--all", "--", "--check"],
+    )?);
+    checks.push(run_step_cmd(
+        &root,
+        "cargo-clippy-workspace",
+        "cargo",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?);
+
+    if full {
+        for (label, extra_args) in [
+            (
+                "cargo-clippy-core-testing",
+                vec![
+                    "clippy",
+                    "-p",
+                    "maint-core",
+                    "--features",
+                    "testing",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
+                "cargo-clippy-cli-devops",
+                vec![
+                    "clippy",
+                    "-p",
+                    "maint-cli",
+                    "--features",
+                    "dev-ops,mimalloc-alloc",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+        ] {
+            checks.push(run_step_cmd(&root, label, "cargo", &extra_args)?);
+        }
+    }
+
+    let has_nextest = tool_is_available("cargo-nextest", &["--version"]);
+    if has_nextest {
+        checks.push(run_step_cmd(
+            &root,
+            "cargo-nextest",
+            "cargo",
+            &[
+                "nextest",
+                "run",
+                "--workspace",
+                "--features",
+                "maint-core/testing",
+                "--no-fail-fast",
+            ],
+        )?);
+        checks.push(run_step_cmd(
+            &root,
+            "cargo-test-doc",
+            "cargo",
+            &["test", "--doc", "--workspace"],
+        )?);
+    } else {
+        checks.push(run_step_cmd(
+            &root,
+            "cargo-test-workspace",
+            "cargo",
+            &[
+                "test",
+                "--workspace",
+                "--features",
+                "maint-core/testing",
+                "--no-fail-fast",
+            ],
+        )?);
+    }
+
+    let sw_cl = Instant::now();
+    let cl_rep = run_changelog_lint(&root, true)?;
+    checks.push(GitGateCheck {
+        name: "changelog-lint".to_owned(),
+        ok: cl_rep.ok,
+        skipped: false,
+        duration_ms: sw_cl.elapsed().as_millis() as u64,
+        detail: if cl_rep.ok {
+            "CHANGELOG.md matches Cargo.toml".to_owned()
+        } else {
+            cl_rep.errors.join("; ")
+        },
+    });
+
+    let sw_dv = Instant::now();
+    let dv_rep = verify_docs_contract(&root, Some(main_dir))?;
+    checks.push(GitGateCheck {
+        name: "docs-verify".to_owned(),
+        ok: dv_rep.failed_count == 0,
+        skipped: false,
+        duration_ms: sw_dv.elapsed().as_millis() as u64,
+        detail: format!(
+            "{} files, {} passed, {} failed",
+            dv_rep.checked_files, dv_rep.passed_count, dv_rep.failed_count
+        ),
+    });
+
+    if root.join("deny.toml").is_file() && tool_is_available("cargo-deny", &["--version"]) {
+        checks.push(run_step_cmd(
+            &root,
+            "cargo-deny",
+            "cargo",
+            &["deny", "check"],
+        )?);
+    } else if tool_is_available("cargo-audit", &["--version"]) {
+        checks.push(run_step_cmd(
+            &root,
+            "cargo-audit",
+            "cargo",
+            &["audit", "--deny", "warnings"],
+        )?);
+    } else {
+        checks.push(GitGateCheck {
+            name: "supply-chain-audit".to_owned(),
+            ok: true,
+            skipped: true,
+            duration_ms: 0,
+            detail: "neither cargo-deny nor cargo-audit found on PATH".to_owned(),
+        });
+    }
+
+    if tool_is_available("zizmor", &["--version"]) && root.join(".github/workflows").is_dir() {
+        checks.push(run_step_cmd(
+            &root,
+            "zizmor-workflows",
+            "zizmor",
+            &[".github/workflows"],
+        )?);
+    }
+
+    let ok = checks.iter().all(|c| c.ok || c.skipped);
+    Ok(GitPreflightReport {
+        ok,
+        repo_root: root.display().to_string(),
+        mode: if full { "full" } else { "fast" }.to_owned(),
+        checks,
+        warnings,
+    })
+}
+
+fn select_tags_to_push(explicit_tag: Option<&str>, latest_local_tag: Option<&str>) -> Vec<String> {
+    if let Some(t) = explicit_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![t.to_owned()];
+    }
+    if let Some(t) = latest_local_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![t.to_owned()];
+    }
+    Vec::new()
+}
+
+pub(crate) fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> {
+    let root = resolve_changelog_repo_root()?;
+    let remote = opts.remote.trim();
+    if !is_safe_git_ref_name(remote) {
+        return Err(MaintError::InvalidConfig(format!("unsafe remote name `{remote}`")).into());
+    }
+    let current_branch = git_stdout_trim(&root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let branch = opts
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&current_branch)
+        .to_owned();
+    if !is_safe_git_ref_name(&branch) || branch == "HEAD" {
+        return Err(MaintError::InvalidConfig(format!(
+            "cannot safely push detached or invalid branch `{branch}`"
+        ))
+        .into());
+    }
+
+    let head_commit = git_stdout_trim(&root, &["rev-parse", "--short", "HEAD"])?;
+    let latest_tag = if opts.follow_latest_tag {
+        git_stdout_trim(&root, &["describe", "--tags", "--abbrev=0"]).ok()
+    } else {
+        None
+    };
+    let tags = select_tags_to_push(opts.tag.as_deref(), latest_tag.as_deref());
+    for t in &tags {
+        if !is_safe_git_ref_name(t) {
+            return Err(MaintError::InvalidConfig(format!("unsafe tag name `{t}`")).into());
+        }
+    }
+
+    let mut planned_commands = vec![format!("git push {remote} HEAD:{branch}")];
+    for chunk in tags.chunks(MAX_TAGS_PER_PUSH) {
+        for tag in chunk {
+            planned_commands.push(format!("git push {remote} refs/tags/{tag}"));
+        }
+    }
+
+    let preflight = if opts.skip_preflight {
+        None
+    } else {
+        let pf = run_git_preflight(&opts.main_dir, opts.full_preflight)?;
+        let pf_ok = pf.ok;
+        if !pf_ok {
+            return Ok(GitPushReport {
+                ok: false,
+                dry_run: opts.dry_run || !opts.approve,
+                persisted: false,
+                repo_root: root.display().to_string(),
+                remote: remote.to_owned(),
+                branch,
+                head_commit,
+                pushed_branch: false,
+                pushed_tags: Vec::new(),
+                planned_commands,
+                preflight: Some(pf),
+                detail: "aborted before git push because preflight gates failed".to_owned(),
+            });
+        }
+        Some(pf)
+    };
+
+    let eff_dry = opts.dry_run || !opts.approve;
+    if eff_dry {
+        return Ok(GitPushReport {
+            ok: true,
+            dry_run: true,
+            persisted: false,
+            repo_root: root.display().to_string(),
+            remote: remote.to_owned(),
+            branch,
+            head_commit,
+            pushed_branch: false,
+            pushed_tags: tags,
+            planned_commands,
+            preflight,
+            detail: "dry-run passed (pass --approve to execute non-force push)".to_owned(),
+        });
+    }
+
+    let refspec_branch = format!("HEAD:{branch}");
+    let push_br_out = hidden_command("git.exe")
+        .current_dir(&root)
+        .args(["push", remote, &refspec_branch])
+        .output()?;
+    if !push_br_out.status.success() {
+        let stderr = String::from_utf8_lossy(&push_br_out.stderr);
+        return Err(MaintError::InvalidConfig(format!(
+            "git push {remote} {refspec_branch} failed: {stderr}"
+        ))
+        .into());
+    }
+
+    let mut pushed_tags = Vec::new();
+    for chunk in tags.chunks(MAX_TAGS_PER_PUSH) {
+        for tag in chunk {
+            let refspec_tag = format!("refs/tags/{tag}");
+            let push_tag_out = hidden_command("git.exe")
+                .current_dir(&root)
+                .args(["push", remote, &refspec_tag])
+                .output()?;
+            if !push_tag_out.status.success() {
+                let stderr = String::from_utf8_lossy(&push_tag_out.stderr);
+                return Err(MaintError::InvalidConfig(format!(
+                    "git push {remote} {refspec_tag} failed: {stderr}"
+                ))
+                .into());
+            }
+            pushed_tags.push(tag.clone());
+        }
+    }
+
+    Ok(GitPushReport {
+        ok: true,
+        dry_run: false,
+        persisted: true,
+        repo_root: root.display().to_string(),
+        remote: remote.to_owned(),
+        branch,
+        head_commit,
+        pushed_branch: true,
+        pushed_tags,
+        planned_commands,
+        preflight,
+        detail: "branch and single-tag webhook-safe push completed".to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_tracked_paths_and_ref_names_validate_cleanly() {
+        assert!(is_forbidden_tracked_relpath("target/release/maint.exe"));
+        assert!(is_forbidden_tracked_relpath("crates/bin/test.pdb"));
+        assert!(is_forbidden_tracked_relpath("config/policy.local.json"));
+        assert!(!is_forbidden_tracked_relpath("src/ops_git.rs"));
+        assert!(!is_forbidden_tracked_relpath("config/policy.json"));
+
+        assert!(is_safe_git_ref_name("main"));
+        assert!(is_safe_git_ref_name("v0.14.4"));
+        assert!(!is_safe_git_ref_name("--force"));
+        assert!(!is_safe_git_ref_name("refs/tags/*"));
+        assert!(!is_safe_git_ref_name("a..b"));
+    }
+
+    #[test]
+    fn single_tag_selector_respects_github_webhook_cap() {
+        assert_eq!(MAX_TAGS_PER_PUSH, 1);
+        assert_eq!(
+            select_tags_to_push(Some("v0.14.4"), Some("v0.14.3")),
+            vec!["v0.14.4".to_owned()]
+        );
+        assert_eq!(
+            select_tags_to_push(None, Some("v0.14.4")),
+            vec!["v0.14.4".to_owned()]
+        );
+        assert!(select_tags_to_push(None, None).is_empty());
+    }
+}

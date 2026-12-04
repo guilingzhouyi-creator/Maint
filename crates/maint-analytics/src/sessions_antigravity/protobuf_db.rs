@@ -351,7 +351,7 @@ pub(super) fn read_varint(buf: &[u8], mut idx: usize) -> (u64, usize) {
     (val, idx)
 }
 
-pub(super) fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String, String) {
+pub fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String, String) {
     let (mut in_tok, mut out_tok, mut cache_tok) = (0i64, 0i64, 0i64);
     let (mut tool, mut cmd) = (String::new(), String::new());
     for (fnum, val) in PbFieldIter::new(meta) {
