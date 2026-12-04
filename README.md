@@ -2,7 +2,7 @@
 
 > **Fast, Reversible, Zero-Panic Windows 10/11 Maintenance Kernel, Silent Background Governor & Native AI Agent (MCP 2.0) Control Plane.**
 >
-> Last Verified: 2026-12-04 (`v0.15.0` / Stages 33–35)
+> Last Verified: 2026-12-04 (`v0.15.1` / Stages 33–35)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 

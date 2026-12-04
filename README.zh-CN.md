@@ -2,7 +2,7 @@
 
 > **极速、可回滚、零 Panic 的纯 Rust Windows 10/11 系统维护内核、静默后台调速守护进程与 Agent 原生 MCP 2.0 控制面。**
 >
-> 最后验证：2026-12-04（`v0.15.0` / Stages 33–35）
+> 最后验证：2026-12-04（`v0.15.1` / Stages 33–35）
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 

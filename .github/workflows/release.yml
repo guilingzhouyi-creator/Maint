@@ -152,19 +152,22 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $sbomOut = Join-Path 'dist' ("pc-maintenance-v{0}-sbom.cdx.json" -f $ver)
-          cargo metadata --format-version 1 --locked | python -c "
-          import json, sys, datetime
-          m = json.load(sys.stdin)
+          $py = @'
+          import datetime, json, subprocess, sys
+          raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
+          m = json.loads(raw)
           ws_ids = set(m.get('workspace_members', []))
           comps = []
           for p in m.get('packages', []):
               if p['id'] in ws_ids:
                   continue
+              name = p['name']
+              version = p['version']
               comp = {
                   'type': 'library',
-                  'name': p['name'],
-                  'version': p['version'],
-                  'purl': f'pkg:cargo/{p[\"name\"]}@{p[\"version\"]}',
+                  'name': name,
+                  'version': version,
+                  'purl': f'pkg:cargo/{name}@{version}',
               }
               if p.get('license'):
                   comp['licenses'] = [{'expression': p['license']}]
@@ -182,7 +185,9 @@ jobs:
           with open(sys.argv[2], 'w', encoding='utf-8') as f:
               json.dump(bom, f, indent=2)
               f.write('\n')
-          " $ver $sbomOut
+          '@
+          python -c $py $ver $sbomOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Create draft GitHub Release with verified assets
         if: startsWith(github.ref, 'refs/tags/v')

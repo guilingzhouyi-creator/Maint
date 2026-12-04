@@ -8,6 +8,11 @@
 
 - 后续开发中的变更将在此累计并在发版时归档。
 
+## [0.15.1] - 2026-12-04
+
+### 问题修复（Fixed）
+- **修复 GitHub Release CycloneDX SBOM 生成引号解析问题**：改用 PowerShell 字面量 Here-String 执行 Python SBOM 脚本，消除 `\"` 转义截断导致的 CI 发版失败，确保完整产出 Windows 发行包、SBOM 与 SLSA 溯源证明（完整变更含 `v0.15.0` 全部特性）。
+
 ## [0.15.0] - 2026-12-04
 
 > **版本亮点速览（Stages 33–35）**
