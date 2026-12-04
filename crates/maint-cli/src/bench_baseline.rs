@@ -131,13 +131,37 @@ pub(crate) fn measure_cmd_median_ms(
     runs: usize,
     before_each: Option<&dyn Fn()>,
 ) -> anyhow::Result<f64> {
+    measure_cmd_median_ms_with_env(
+        exe,
+        args,
+        stdin_payload,
+        allowed_exits,
+        runs,
+        before_each,
+        &[],
+    )
+}
+
+pub(crate) fn measure_cmd_median_ms_with_env(
+    exe: &Path,
+    args: &[&str],
+    stdin_payload: Option<&str>,
+    allowed_exits: &[i32],
+    runs: usize,
+    before_each: Option<&dyn Fn()>,
+    envs: &[(&str, &str)],
+) -> anyhow::Result<f64> {
     let run_once = || -> anyhow::Result<f64> {
         if let Some(cb) = before_each {
             cb();
         }
         let start = Instant::now();
         let status_code = if let Some(sin_txt) = stdin_payload {
-            let mut child = hidden_command(exe)
+            let mut cmd = hidden_command(exe);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let mut child = cmd
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -148,8 +172,11 @@ pub(crate) fn measure_cmd_median_ms(
             }
             child.wait()?.code().unwrap_or(-1)
         } else {
-            hidden_command(exe)
-                .args(args)
+            let mut cmd = hidden_command(exe);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            cmd.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

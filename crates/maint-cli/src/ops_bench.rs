@@ -1,7 +1,7 @@
 pub(crate) use crate::bench_baseline::{format_bench_table, BenchGateOpts};
 use crate::bench_baseline::{
-    measure_cmd_median_ms, resolve_cargo_toml_near, resolve_default_baseline, round2, BaselineDoc,
-    BenchAccumulator, BenchGateReport, BenchRecord,
+    measure_cmd_median_ms, measure_cmd_median_ms_with_env, resolve_cargo_toml_near,
+    resolve_default_baseline, round2, BaselineDoc, BenchAccumulator, BenchGateReport, BenchRecord,
 };
 use chrono::Utc;
 use maint_core::sync::write_atomic_utf8;
@@ -143,16 +143,27 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     let sbx_out = sbx.join("out");
     let sbx_init_home = sbx.join("init_home");
     let sbx_mc_out = sbx.join("mc_out");
+    let sbx_profile = sbx.join("profile");
+    let sbx_localapp = sbx_profile.join(r"AppData\Local");
+    let sbx_roaming = sbx_profile.join(r"AppData\Roaming");
+    let sbx_temp = sbx_localapp.join("Temp");
     let plan_out = sbx.join("clean-plan.json");
     fs::create_dir_all(&sbx_home)?;
     fs::create_dir_all(&sbx_out)?;
     fs::create_dir_all(sbx_mc_out.join("reports"))?;
     fs::create_dir_all(sbx_mc_out.join("logs"))?;
+    fs::create_dir_all(&sbx_temp)?;
+    fs::create_dir_all(&sbx_roaming)?;
+    write_atomic_utf8(&sbx_temp.join("bench_sample.tmp"), "bench\n")?;
 
     let sbx_home_s = sbx_home.display().to_string();
     let sbx_out_s = sbx_out.display().to_string();
     let sbx_init_s = sbx_init_home.display().to_string();
     let sbx_mc_s = sbx_mc_out.display().to_string();
+    let sbx_profile_s = sbx_profile.display().to_string();
+    let sbx_localapp_s = sbx_localapp.display().to_string();
+    let sbx_roaming_s = sbx_roaming.display().to_string();
+    let sbx_temp_s = sbx_temp.display().to_string();
     let plan_s = plan_out.display().to_string();
 
     let init_st = hidden_command(&exe)
@@ -261,7 +272,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 opts.iterations,
                 None,
             )?,
-            "sandbox_plan_clean" => measure_cmd_median_ms(
+            "sandbox_plan_clean" => measure_cmd_median_ms_with_env(
                 &exe,
                 &[
                     "--home",
@@ -278,6 +289,13 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 &[0],
                 opts.iterations,
                 None,
+                &[
+                    ("USERPROFILE", &sbx_profile_s),
+                    ("LOCALAPPDATA", &sbx_localapp_s),
+                    ("APPDATA", &sbx_roaming_s),
+                    ("TEMP", &sbx_temp_s),
+                    ("TMP", &sbx_temp_s),
+                ],
             )?,
             "sandbox_memcache_3072_report" => measure_cmd_median_ms(
                 &exe,
