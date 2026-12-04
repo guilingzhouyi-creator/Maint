@@ -4,13 +4,15 @@ use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    classify_bump_from_commits_and_diff, compose_release_body, compute_artifact_delta,
-    extract_unreleased_body, extract_version_section, lint_changelog_text,
+    classify_bump_from_commits_and_diff, compose_release_body_with_diff,
+    compose_release_body_with_diff_localized, compute_artifact_delta, extract_unreleased_body,
+    extract_version_section, lint_bilingual_changelogs, lint_changelog_text,
     parse_commits_for_changelog, parse_git_log_records, parse_git_numstat, read_workspace_version,
-    render_release_dossier_markdown, sync_unreleased_section, validate_commit_message,
-    ArtifactDelta, BenchDeltaHighlight, BumpClassificationReport, ChangelogLintReport, CheckStatus,
-    ParsedCommit, RecommendedBump, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier,
-    SemVer3, VerificationGateEntry,
+    render_release_dossier_markdown, summarize_commit_categories,
+    sync_unreleased_section_with_diff_localized, validate_commit_message, ArtifactDelta,
+    BenchDeltaHighlight, BumpClassificationReport, ChangelogCategoryBreakdown, ChangelogLintReport,
+    CheckStatus, ParsedCommit, RecommendedBump, ReleaseBenchSummary, ReleaseChangeSummary,
+    ReleaseDossier, SemVer3, VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
@@ -36,11 +38,17 @@ pub(crate) struct ChangelogPreviewReport {
     pub bump_classification: BumpClassificationReport,
     #[serde(rename = "commitsCount")]
     pub commits_count: usize,
+    #[serde(rename = "categoryCounts")]
+    pub category_counts: ChangelogCategoryBreakdown,
+    #[serde(rename = "changeSummary")]
+    pub change_summary: ReleaseChangeSummary,
     pub commits: Vec<ParsedCommit>,
     #[serde(rename = "curatedUnreleased")]
     pub curated_unreleased: String,
     #[serde(rename = "renderedNotes")]
     pub rendered_notes: String,
+    #[serde(rename = "renderedNotesZh")]
+    pub rendered_notes_zh: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +57,8 @@ pub(crate) struct ChangelogSyncReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
     pub updated: bool,
+    #[serde(rename = "zhUpdated")]
+    pub zh_updated: bool,
     #[serde(rename = "sinceTag")]
     pub since_tag: Option<String>,
     #[serde(rename = "commitsCount")]
@@ -501,8 +511,22 @@ pub(crate) fn run_changelog_preview(
     } else {
         String::new()
     };
+    let zh_path = rp.changelog_zh();
+    let zh_text = if zh_path.is_file() {
+        read_utf8_no_bom(&zh_path)?
+    } else {
+        String::new()
+    };
     let curated = extract_unreleased_body(&cl_text);
-    let rendered = compose_release_body(&cl_text, &commits, true)?;
+    let rendered = compose_release_body_with_diff(&cl_text, &commits, Some(&change_summary), true)?;
+    let rendered_zh = compose_release_body_with_diff_localized(
+        &zh_text,
+        &commits,
+        Some(&change_summary),
+        true,
+        true,
+    )?;
+    let category_counts = summarize_commit_categories(&commits);
     Ok(ChangelogPreviewReport {
         ok: true,
         repo_root: repo_root.display().to_string(),
@@ -512,9 +536,12 @@ pub(crate) fn run_changelog_preview(
         recommended_bump: rec,
         bump_classification,
         commits_count: commits.len(),
+        category_counts,
+        change_summary,
         commits,
         curated_unreleased: curated,
         rendered_notes: rendered,
+        rendered_notes_zh: rendered_zh,
     })
 }
 
@@ -526,7 +553,9 @@ pub(crate) fn run_changelog_sync(
 ) -> anyhow::Result<ChangelogSyncReport> {
     let eff_dry = dry_run || !approve;
     let prev = run_changelog_preview(repo_root, since_opt, "HEAD")?;
-    let changelog_path = maint_core::RepoPaths::new(repo_root).changelog();
+    let rp = maint_core::RepoPaths::new(repo_root);
+    let changelog_path = rp.changelog();
+    let zh_path = rp.changelog_zh();
     if !changelog_path.is_file() {
         return Err(
             MaintError::InvalidConfig(format!("missing {}", changelog_path.display())).into(),
@@ -535,12 +564,28 @@ pub(crate) fn run_changelog_sync(
     let updated = if eff_dry {
         false
     } else {
-        sync_unreleased_section(&changelog_path, &prev.commits)?
+        sync_unreleased_section_with_diff_localized(
+            &changelog_path,
+            &prev.commits,
+            Some(&prev.change_summary),
+            false,
+        )?
+    };
+    let zh_updated = if eff_dry || !zh_path.is_file() {
+        false
+    } else {
+        sync_unreleased_section_with_diff_localized(
+            &zh_path,
+            &prev.commits,
+            Some(&prev.change_summary),
+            true,
+        )?
     };
     Ok(ChangelogSyncReport {
         ok: true,
         dry_run: eff_dry,
         updated,
+        zh_updated,
         since_tag: prev.since_tag,
         commits_count: prev.commits_count,
         rendered_notes: prev.rendered_notes,
@@ -559,6 +604,11 @@ pub(crate) fn run_changelog_lint(
     } else {
         None
     };
+    let zh_path = rp.changelog_zh();
+    if zh_path.is_file() {
+        let zh_text = read_utf8_no_bom(&zh_path)?;
+        return Ok(lint_bilingual_changelogs(&text, &zh_text, expected));
+    }
     Ok(lint_changelog_text(&text, expected))
 }
 

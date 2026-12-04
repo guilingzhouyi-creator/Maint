@@ -28,14 +28,19 @@ pub use capabilities::{
 };
 #[cfg(feature = "dev-ops")]
 pub use changelog::{
-    classify_bump_from_commits_and_diff, compose_release_body, extract_commit_details,
-    extract_unreleased_body, parse_commits_for_changelog, parse_conventional_commit,
-    parse_git_log_records, recommend_bump_from_commits, render_commits_markdown,
-    sync_unreleased_section, validate_commit_message, BumpClassificationReport, ChangeImpactTier,
-    GitCommitInput, ParsedCommit, RecommendedBump,
+    classify_bump_from_commits_and_diff, compose_release_body, compose_release_body_with_diff,
+    compose_release_body_with_diff_localized, extract_commit_details, extract_unreleased_body,
+    format_change_scope_note, merge_markdown_sections, parse_commits_for_changelog,
+    parse_conventional_commit, parse_git_log_records, recommend_bump_from_commits,
+    render_commits_markdown, render_commits_markdown_localized, summarize_commit_categories,
+    sync_unreleased_section, sync_unreleased_section_with_diff,
+    sync_unreleased_section_with_diff_localized, validate_commit_message, BumpClassificationReport,
+    ChangeImpactTier, ChangelogCategoryBreakdown, ChangelogSection, GitCommitInput, ParsedCommit,
+    RecommendedBump,
 };
 pub use changelog::{
-    extract_version_section, lint_changelog_text, rewrite_unresolvable_doc_links_for_doc,
+    extract_version_section, lint_bilingual_changelogs, lint_changelog_text,
+    normalize_subsection_key, rewrite_unresolvable_doc_links_for_doc,
     rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
 pub use config::{

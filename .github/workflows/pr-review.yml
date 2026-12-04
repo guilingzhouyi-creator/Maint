@@ -142,11 +142,20 @@ jobs:
               notes.push('Benchmark files changed: run `maint-dev bench --sandbox-only` and never relax baseline SLA thresholds (`benches/baseline.json`).');
             }
 
-            // 3. Changelog & security-boundary labeling
+            // 3. Bilingual Changelog & security-boundary labeling
             if (names.some(f => f.startsWith('crates/'))) {
               if (!nameSet.has('CHANGELOG.md')) {
-                notes.push('Code under `crates/` changed without editing `CHANGELOG.md` `[Unreleased]` (acceptable for internal refactors; add notes for user-visible features/fixes).');
+                notes.push('Code under `crates/` changed without editing `CHANGELOG.md` `[Unreleased]` (add user-visible Added/Fixed/Performance/Changed bullets or run `maint-dev changelog sync --approve`).');
               }
+              if (!nameSet.has('CHANGELOG.zh-CN.md')) {
+                notes.push('Code under `crates/` changed without editing `CHANGELOG.zh-CN.md` `[Unreleased]` (required for bilingual release parity).');
+              }
+            }
+            if (nameSet.has('CHANGELOG.md') && !nameSet.has('CHANGELOG.zh-CN.md')) {
+              warnings.push('Updated `CHANGELOG.md` without matching `CHANGELOG.zh-CN.md` (`maint-dev changelog lint` enforces bilingual parity).');
+            }
+            if (!nameSet.has('CHANGELOG.md') && nameSet.has('CHANGELOG.zh-CN.md')) {
+              warnings.push('Updated `CHANGELOG.zh-CN.md` without matching `CHANGELOG.md` (`maint-dev changelog lint` enforces bilingual parity).');
             }
             if (names.some(f => f.startsWith('crates/maint-win32/') || f.includes('uac_worker') || f.endsWith('rules.rs') || f.endsWith('prefix_trie.rs'))) {
               labelsToAdd.add('security-boundary');
@@ -158,11 +167,12 @@ jobs:
             // 4. Conventional PR title type & breaking-change heuristics
             const title = String(pr.title || '');
             const body = String(pr.body || '');
-            const hdrMatch = title.match(/^(feat|fix|perf|refactor|docs|style|test|build|ci|chore)(?:\([^)]+\))?(!)?:\s+/);
+            const hdrMatch = title.match(/^(feat|fix|perf|security|sec|refactor|docs|style|test|build|ci|chore)(?:\([^)]+\))?(!)?:\s+/);
             if (hdrMatch) {
               const kind = hdrMatch[1];
               if (kind === 'feat') labelsToAdd.add('enhancement');
               else if (kind === 'fix') labelsToAdd.add('bug');
+              else if (kind === 'security' || kind === 'sec') labelsToAdd.add('security-boundary');
               else if (kind === 'perf') { labelsToAdd.add('performance'); labelsToAdd.add('benchmark'); }
               else if (kind === 'docs') labelsToAdd.add('documentation');
               else if (kind === 'refactor') labelsToAdd.add('refactor');

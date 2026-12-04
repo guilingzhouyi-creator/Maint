@@ -43,9 +43,9 @@ case "$FIRST_LINE" in
         ;;
 esac
 
-if ! printf '%s\n' "$FIRST_LINE" | grep -Eq '^(feat|fix|perf|refactor|docs|style|test|build|ci|chore)(\([A-Za-z0-9._, /-]+\))?(!)?: .+'; then
+if ! printf '%s\n' "$FIRST_LINE" | grep -Eq '^(feat|fix|perf|security|sec|refactor|docs|style|test|build|ci|chore)(\([A-Za-z0-9._, /-]+\))?(!)?: .+'; then
     echo "commit-msg: invalid header '$FIRST_LINE'" >&2
-    echo "  expected: <type>(<scope>): <subject>  (types: feat, fix, perf, refactor, docs, style, test, build, ci, chore)" >&2
+    echo "  expected: <type>(<scope>): <subject>  (types: feat, fix, perf, security, refactor, docs, style, test, build, ci, chore)" >&2
     echo "  example : feat(cli): add changelog sync command" >&2
     exit 1
 fi

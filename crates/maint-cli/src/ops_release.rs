@@ -13,11 +13,12 @@ use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
-    classify_bump_from_commits_and_diff, compose_release_body, compute_next_version,
-    extract_unreleased_body, extract_version_section, parse_cargo_test_summary,
-    read_workspace_version, sha256_hex_file, stamp_changelog_with_notes,
-    write_workspace_version_atomic, BumpClassificationReport, BumpIntent, CheckStatus,
-    RecommendedBump, ReleaseBenchSummary, ReleaseDossier, SemVer3, VerificationGateEntry,
+    classify_bump_from_commits_and_diff, compose_release_body_with_diff,
+    compose_release_body_with_diff_localized, compute_next_version, extract_unreleased_body,
+    extract_version_section, parse_cargo_test_summary, read_workspace_version, sha256_hex_file,
+    stamp_changelog_with_notes, write_workspace_version_atomic, BumpClassificationReport,
+    BumpIntent, CheckStatus, RecommendedBump, ReleaseBenchSummary, ReleaseDossier, SemVer3,
+    VerificationGateEntry,
 };
 use maint_win32::hidden_command;
 use serde::Serialize;
@@ -321,26 +322,48 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         None
     };
 
+    let changelog_zh = rp.changelog_zh();
     let cl_text = if changelog.is_file() {
         read_utf8_no_bom(&changelog)?
     } else {
         String::new()
     };
+    let cl_zh_text = if changelog_zh.is_file() {
+        read_utf8_no_bom(&changelog_zh)?
+    } else {
+        String::new()
+    };
     let curated_unreleased = extract_unreleased_body(&cl_text);
-    let composed_notes = if next_ver != prev_ver {
+    let (composed_notes, composed_notes_zh) = if next_ver != prev_ver {
         if opts.reuse_prebuilt_bins {
             return Err(MaintError::InvalidConfig(
                 "--reuse-prebuilt-bins requires an unchanged version (--keep-version); rebuilding is mandatory when bumping versions".to_owned(),
             )
             .into());
         }
-        compose_release_body(
+        let en = compose_release_body_with_diff(
             &cl_text,
             &commits,
+            Some(&change_summary),
             opts.allow_empty_changelog || opts.dry_run,
-        )?
+        )?;
+        let zh = if changelog_zh.is_file() {
+            compose_release_body_with_diff_localized(
+                &cl_zh_text,
+                &commits,
+                Some(&change_summary),
+                true,
+                true,
+            )?
+        } else {
+            String::new()
+        };
+        (en, zh)
     } else {
-        extract_version_section(&cl_text, next_ver).unwrap_or_default()
+        (
+            extract_version_section(&cl_text, next_ver).unwrap_or_default(),
+            extract_version_section(&cl_zh_text, next_ver).unwrap_or_default(),
+        )
     };
 
     let dist_root = opts.dist_dir.clone().unwrap_or_else(|| rp.dist_dir());
@@ -382,6 +405,9 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     }
 
     let mut file_guard = ReleaseFileGuard::capture(&[&cargo_toml, &cargo_lock, &changelog])?;
+    if changelog_zh.is_file() {
+        file_guard.track_create_or_backup(&changelog_zh)?;
+    }
     file_guard.track_create_or_backup(&dossier_md_path)?;
     file_guard.track_create_or_backup(&dossier_manifest_path)?;
     let release_date_iso = Utc::now().format("%Y-%m-%d").to_string();
@@ -394,6 +420,14 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             &release_date_iso,
             Some(&composed_notes),
         )?;
+        if changelog_zh.is_file() && !composed_notes_zh.is_empty() {
+            let _ = stamp_changelog_with_notes(
+                &changelog_zh,
+                next_ver,
+                &release_date_iso,
+                Some(&composed_notes_zh),
+            )?;
+        }
         // Refresh workspace package version entries inside Cargo.lock offline before --locked builds.
         let _ = run_cargo_captured(
             &repo_root,
@@ -690,17 +724,21 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     if opts.git_commit {
         let md_rel = format!("docs/releases/v{next_ver}.md");
         let js_rel = format!("docs/releases/release-manifest-v{next_ver}.json");
+        let mut git_add_args = vec![
+            "add".to_owned(),
+            "--".to_owned(),
+            "Cargo.toml".to_owned(),
+            "Cargo.lock".to_owned(),
+            "CHANGELOG.md".to_owned(),
+            md_rel.clone(),
+            js_rel.clone(),
+        ];
+        if changelog_zh.is_file() {
+            git_add_args.push("CHANGELOG.zh-CN.md".to_owned());
+        }
         let st_add = hidden_command("git.exe")
             .current_dir(&repo_root)
-            .args([
-                "add",
-                "--",
-                "Cargo.toml",
-                "Cargo.lock",
-                "CHANGELOG.md",
-                &md_rel,
-                &js_rel,
-            ])
+            .args(&git_add_args)
             .status()?;
         if st_add.success() {
             let diff_chk = hidden_command("git.exe")

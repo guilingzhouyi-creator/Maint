@@ -952,6 +952,11 @@ impl<'a> RepoPaths<'a> {
     }
 
     #[must_use]
+    pub fn changelog_zh(self) -> PathBuf {
+        self.root.join(FILE_CHANGELOG_ZH_MD)
+    }
+
+    #[must_use]
     pub fn benches_dir(self) -> PathBuf {
         self.root.join(DIR_BENCHES)
     }
