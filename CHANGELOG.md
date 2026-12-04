@@ -7,6 +7,9 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Automatic Cascade Proxy Cleanup & Neutral-Mode Audit (`CON-PORT-04`)**: Persisted `state\cascade-proxy-state.json` when applying cascade user proxy settings so disabling `network_profile` (at `maintd-user` startup, hot-reload to neutral mode, or via `maint_net_config`) deterministically removes managed `HKCU\Environment` proxy variables, stale `%USERPROFILE%\.curlrc` / `_curlrc` files, and disabled-mode loopback WinINET settings instead of leaving orphaned `127.0.0.1:<port>` overrides behind; extended `maint audit` `CON-PORT-04` (`proxyHygiene`) to detect dead loopback proxies and orphaned cascade artifacts even when `network_profile.enabled=false`.
+
 ## [0.17.0] - 2026-12-04
 
 ### Added

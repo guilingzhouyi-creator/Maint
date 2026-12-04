@@ -7,7 +7,8 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod cascade;
 
 use cascade::{
-    append_user_log_cfg, apply_user_proxy_state, probe_exit_geoip, sync_wsl_timezone, ProxyStateCtx,
+    append_user_log_cfg, apply_user_proxy_state, probe_exit_geoip,
+    reconcile_inactive_cascade_state, sync_wsl_timezone, InactiveCascadeCtx, ProxyStateCtx,
 };
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
@@ -400,6 +401,7 @@ fn main() {
     let started_at = Instant::now();
     let out_dir = resolve_out_dir_from_home(&main_dir, None);
     let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_USER_STATE);
+    let cascade_state_path = out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
     let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let prev_state = read_prev_daemon_meta(&state_path);
@@ -440,6 +442,18 @@ fn main() {
 
     let mut last_clash_state: Option<bool> = None;
     let mut last_wake_utc: Option<String> = None;
+    if !proxy_active {
+        reconcile_inactive_cascade_state(InactiveCascadeCtx {
+            cascade_state_path: &cascade_state_path,
+            wsl_proxy_script: &wsl_proxy_script,
+            no_proxy: policy.network_profile.http_client.resolved_no_proxy(),
+            force_teardown: false,
+            log_path: &tz_log,
+            main_dir: &main_dir,
+            out_dir: &out_dir,
+            dry_run: args.dry_run,
+        });
+    }
     write_user_state_snapshot(
         &state_path,
         &UserStateSnap {
@@ -586,6 +600,20 @@ fn main() {
                     if prev_up != upstream_port || prev_active != proxy_active {
                         invalidate_winhttp_sessions();
                         last_clash_state = None;
+                        if prev_active && !proxy_active {
+                            target_win_tz = None;
+                            last_exit_ip.clear();
+                            reconcile_inactive_cascade_state(InactiveCascadeCtx {
+                                cascade_state_path: &cascade_state_path,
+                                wsl_proxy_script: &wsl_proxy_script,
+                                no_proxy: policy.network_profile.http_client.resolved_no_proxy(),
+                                force_teardown: true,
+                                log_path: &tz_log,
+                                main_dir: &main_dir,
+                                out_dir: &out_dir,
+                                dry_run: args.dry_run,
+                            });
+                        }
                     }
                     state_changed = true;
                     append_user_log_cfg(
@@ -664,6 +692,7 @@ fn main() {
                             last_live_tz: &mut last_wsl_live_tz,
                             locale_up: &policy.network_profile.locale_up,
                             locale_down: &policy.network_profile.locale_down,
+                            cascade_state_path: &cascade_state_path,
                         });
                     }
                     if up_now {

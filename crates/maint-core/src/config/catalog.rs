@@ -64,6 +64,7 @@ pub const FILE_AUTOGC_ACTIVE_JSON: &str = "autogc-active.json";
 pub const FILE_SCAN_ZONES_CACHE_JSON: &str = "scan-zones-cache.json";
 pub const FILE_DAEMON_USER_STATE_JSON: &str = "daemon-user-state.json";
 pub const FILE_DAEMON_SYS_STATE_JSON: &str = "daemon-sys-state.json";
+pub const FILE_CASCADE_PROXY_STATE_JSON: &str = "cascade-proxy-state.json";
 pub const FILE_USAGE_LEDGER_SQLITE: &str = "usage-ledger.sqlite";
 pub const FILE_TOKEN_ANALYTICS_LATEST_JSON: &str = "token-analytics-latest.json";
 pub const FILE_TOKEN_ANALYTICS_LATEST_MD: &str = "token-analytics-latest.md";
@@ -211,6 +212,7 @@ pub const REL_DEPLOY_AUDIT_LOG: &str = r"logs\deploy-audit.jsonl";
 pub const REL_AUTOGC_ACTIVE_LOCK: &str = r"logs\autogc-active.json";
 pub const REL_DAEMON_SYS_STATE: &str = r"state\daemon-sys-state.json";
 pub const REL_DAEMON_USER_STATE: &str = r"state\daemon-user-state.json";
+pub const REL_CASCADE_PROXY_STATE: &str = r"state\cascade-proxy-state.json";
 
 pub const TEMP_STAGE_PREFIX: &str = "maint_prod_stage";
 pub const TEMP_UAC_SHADOW_PREFIX: &str = "maint_uac_shadow";

@@ -233,7 +233,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         )
     };
     let net_val = matches!(opts.scope, AuditScope::Full | AuditScope::Network)
-        .then(|| build_network_section(&policy, &hw.procs))
+        .then(|| build_network_section(&policy, &hw.procs, &out_dir))
         .transpose()?;
     let sec_val = (matches!(opts.scope, AuditScope::Full | AuditScope::Security))
         .then(|| build_security_section(&policy, opts.main_dir));

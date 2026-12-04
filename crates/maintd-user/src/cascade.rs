@@ -1,10 +1,14 @@
 use maint_core::config::LocaleTriplet;
-use maint_core::logging::append_rotating_component_log;
+use maint_core::logging::{append_rotating_component_log, new_op_id, LogLevel, MaintEvent};
+use maint_core::now_iso_utc;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::network_win::{
-    broadcast_setting_change, notify_wininet_proxy_changed, winhttp_request,
+    broadcast_setting_change, cleanup_cascade_proxy_artifacts, notify_wininet_proxy_changed,
+    probe_proxy_hygiene, read_cascade_proxy_state, winhttp_request, write_cascade_proxy_state,
+    CascadeProxyState,
 };
-use maint_win32::reg_helpers::{reg_del_if_present, reg_set_str_if_diff};
+use maint_win32::os_env::write_maint_event;
+use maint_win32::reg_helpers::reg_set_str_if_diff;
 use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -126,6 +130,7 @@ pub(crate) struct ProxyStateCtx<'a> {
     pub last_live_tz: &'a mut String,
     pub locale_up: &'a LocaleTriplet,
     pub locale_down: &'a LocaleTriplet,
+    pub cascade_state_path: &'a Path,
 }
 
 pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
@@ -137,9 +142,10 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let proxy_url = format!("http://127.0.0.1:{upstream_port}");
     let mut env_changed = false;
+    let mut inet_changed = false;
 
-    if let Ok((env_k, _)) = hkcu.create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
-        if enable {
+    if enable {
+        if let Ok((env_k, _)) = hkcu.create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
             for (k, v) in [
                 ("HTTP_PROXY", proxy_url.as_str()),
                 ("HTTPS_PROXY", proxy_url.as_str()),
@@ -161,81 +167,64 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
                     env_changed = true;
                 }
             }
-        } else {
-            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_OPTIONS"] {
-                if reg_del_if_present(&env_k, k) {
-                    env_changed = true;
-                }
-            }
-            if env_k.get_value::<String, _>("BASH_ENV").ok().as_deref() == Some(wsl_proxy_script)
-                && reg_del_if_present(&env_k, "BASH_ENV")
-            {
-                env_changed = true;
-            }
-            if let Ok(cur_wslenv) = env_k.get_value::<String, _>("WSLENV") {
-                let parts: Vec<&str> = cur_wslenv
-                    .split(':')
-                    .filter(|s| !s.is_empty() && *s != "BASH_ENV")
-                    .collect();
-                let want = parts.join(":");
-                if want != cur_wslenv {
-                    let ok = if want.is_empty() {
-                        env_k.delete_value("WSLENV").is_ok()
-                    } else {
-                        env_k.set_value("WSLENV", &want).is_ok()
-                    };
-                    if ok {
-                        env_changed = true;
-                    }
-                }
-            }
         }
-    }
-
-    let mut inet_changed = false;
-    if let Ok(ie) = hkcu.open_subkey_with_flags(
-        maint_win32::constants::REG_INTERNET_SETTINGS_SUBKEY,
-        KEY_READ | KEY_WRITE,
-    ) {
-        if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {
-            let dedup = dedup_semicolon_list(&po);
-            if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok() {
-                inet_changed = true;
-            }
-        }
-        if !enable {
-            let cur_en = ie.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
-            let cur_srv = ie.get_value::<String, _>("ProxyServer").unwrap_or_default();
-            let port_needle = format!("127.0.0.1:{upstream_port}");
-            if cur_en == 1
-                && cur_srv.contains(&port_needle)
-                && ie.set_value("ProxyEnable", &0u32).is_ok()
-            {
-                inet_changed = true;
-            }
-            if let Ok(pac) = ie.get_value::<String, _>("AutoConfigURL") {
-                if pac.contains(&port_needle) && ie.delete_value("AutoConfigURL").is_ok() {
+        if let Ok(ie) = hkcu.open_subkey_with_flags(
+            maint_win32::constants::REG_INTERNET_SETTINGS_SUBKEY,
+            KEY_READ | KEY_WRITE,
+        ) {
+            if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {
+                let dedup = dedup_semicolon_list(&po);
+                if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok()
+                {
                     inet_changed = true;
                 }
             }
         }
-    }
-
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let home_p = PathBuf::from(home);
-        for fname in [".curlrc", "_curlrc"] {
-            let p = home_p.join(fname);
-            if enable {
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let home_p = PathBuf::from(home);
+            for fname in [".curlrc", "_curlrc"] {
+                let p = home_p.join(fname);
                 let want = format!("proxy = \"{proxy_url}\"\n");
                 let cur = fs::read_to_string(&p).unwrap_or_default();
                 if cur.trim() != want.trim() {
                     let _ = write_atomic_utf8(&p, &want);
                 }
-            } else if p.is_file() {
-                let _ = fs::remove_file(&p);
             }
         }
+    } else {
+        if let Ok(ie) = hkcu.open_subkey_with_flags(
+            maint_win32::constants::REG_INTERNET_SETTINGS_SUBKEY,
+            KEY_READ | KEY_WRITE,
+        ) {
+            if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {
+                let dedup = dedup_semicolon_list(&po);
+                if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok()
+                {
+                    inet_changed = true;
+                }
+            }
+        }
+        let cleaned = cleanup_cascade_proxy_artifacts(
+            Some(upstream_port),
+            wsl_proxy_script,
+            ctx.no_proxy,
+            true,
+            false,
+        );
+        env_changed |= cleaned.env_changed;
+        inet_changed |= cleaned.inet_changed;
     }
+
+    let _ = write_cascade_proxy_state(
+        ctx.cascade_state_path,
+        &CascadeProxyState {
+            schema: 1,
+            cascade_owned: enable,
+            upstream_port: if enable { upstream_port } else { 0 },
+            wsl_proxy_script: wsl_proxy_script.to_owned(),
+            updated_utc: now_iso_utc(),
+        },
+    );
 
     let mut intl_changed = false;
     if let Ok(intl) =
@@ -304,6 +293,70 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
                 if enable { "UP" } else { "DOWN" }
             ),
         );
+    }
+}
+
+pub(crate) struct InactiveCascadeCtx<'a> {
+    pub cascade_state_path: &'a Path,
+    pub wsl_proxy_script: &'a str,
+    pub no_proxy: &'a str,
+    pub force_teardown: bool,
+    pub log_path: &'a Path,
+    pub main_dir: &'a Path,
+    pub out_dir: &'a Path,
+    pub dry_run: bool,
+}
+
+/// Reconcile and remove orphaned `Cascade UP` artifacts whenever `network_profile` is disabled/inactive.
+pub(crate) fn reconcile_inactive_cascade_state(ctx: InactiveCascadeCtx<'_>) {
+    let InactiveCascadeCtx {
+        cascade_state_path,
+        wsl_proxy_script,
+        no_proxy,
+        force_teardown,
+        log_path,
+        main_dir,
+        out_dir,
+        dry_run,
+    } = ctx;
+    let marker = read_cascade_proxy_state(cascade_state_path);
+    let marker_active = marker.as_ref().is_some_and(|m| m.cascade_owned);
+    let hygiene = probe_proxy_hygiene(false, wsl_proxy_script, marker_active, None);
+    if !(force_teardown || marker_active || hygiene.orphan_cascade_detected) {
+        return;
+    }
+    let target_port = marker.as_ref().map(|m| m.upstream_port).filter(|&p| p > 0);
+    let rep =
+        cleanup_cascade_proxy_artifacts(target_port, wsl_proxy_script, no_proxy, true, dry_run);
+    if !dry_run {
+        let _ = write_cascade_proxy_state(
+            cascade_state_path,
+            &CascadeProxyState {
+                schema: 1,
+                cascade_owned: false,
+                upstream_port: 0,
+                wsl_proxy_script: wsl_proxy_script.to_owned(),
+                updated_utc: now_iso_utc(),
+            },
+        );
+    }
+    if rep.any_changed() || marker_active {
+        let msg = format!(
+            "[CASCADE_ORPHAN_CLEANUP] dryRun={dry_run} env={:?} curlrc={:?} wininetCleared={}",
+            rep.removed_env_vars, rep.removed_curlrc_files, rep.cleared_wininet_proxy
+        );
+        append_user_log(log_path, "INFO", &msg);
+        let op_id = new_op_id("cascade-clean");
+        let _ = write_maint_event(MaintEvent {
+            out_dir: Some(out_dir),
+            main_dir,
+            component: "maintd-user",
+            event: "cascade_orphan_cleanup",
+            message: &msg,
+            level: LogLevel::Info,
+            op_id: &op_id,
+            data: None,
+        });
     }
 }
 

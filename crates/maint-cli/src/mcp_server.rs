@@ -1847,6 +1847,39 @@ fn handle_maint_net_config(
                 }
             }
 
+            let mut proxy_cleanup_val = Value::Null;
+            if mutated && !simulated.network_profile.enabled {
+                let cascade_state_p =
+                    out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE);
+                let marker_active = maint_win32::read_cascade_proxy_state(&cascade_state_p)
+                    .is_some_and(|st| st.cascade_owned);
+                let wsl_script = simulated.network_profile.resolved_wsl_proxy_script();
+                let hygiene =
+                    maint_win32::probe_proxy_hygiene(false, wsl_script, marker_active, None);
+                if marker_active || hygiene.orphan_cascade_detected {
+                    let cleaned = maint_win32::cleanup_cascade_proxy_artifacts(
+                        None,
+                        wsl_script,
+                        simulated.network_profile.http_client.resolved_no_proxy(),
+                        true,
+                        false,
+                    );
+                    let _ = maint_win32::write_cascade_proxy_state(
+                        &cascade_state_p,
+                        &maint_win32::CascadeProxyState {
+                            schema: 1,
+                            cascade_owned: false,
+                            upstream_port: 0,
+                            wsl_proxy_script: wsl_script.to_owned(),
+                            updated_utc: maint_core::now_iso_utc(),
+                        },
+                    );
+                    if let Ok(v) = serde_json::to_value(cleaned) {
+                        proxy_cleanup_val = v;
+                    }
+                }
+            }
+
             let hot_reload = if mutated {
                 signal_hot_reload(main_dir)
             } else {
@@ -1863,6 +1896,7 @@ fn handle_maint_net_config(
                 "networkProfile": simulated.network_profile,
                 "portsConfigWritten": mutated && next_ports_opt.is_some(),
                 "dohConfigWritten": mutated && next_doh_opt.is_some(),
+                "proxyCleanup": proxy_cleanup_val,
                 "hotReloadSignaled": hot_reload,
             }))
         }

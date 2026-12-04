@@ -2,6 +2,7 @@ pub mod adapters_routes;
 pub mod dns_config;
 pub mod firewall;
 pub mod probe_tables;
+pub mod proxy_hygiene;
 pub mod services;
 pub mod winhttp;
 
@@ -19,6 +20,12 @@ pub use probe_tables::{
     is_loopback_ip, parse_loopback_http_port, probe_dns_udp_server, query_listening_port_set,
     query_tcp_table, query_udp_v4_table, tcp_connect_probe, test_socks5_upstream, TcpRow,
     TcpStatsSummary, UdpEndpointRow,
+};
+pub use proxy_hygiene::{
+    cleanup_cascade_proxy_artifacts, evaluate_proxy_hygiene, parse_curlrc_loopback_proxy,
+    parse_loopback_proxy_port, probe_proxy_hygiene, read_cascade_proxy_state,
+    write_cascade_proxy_state, CascadeCleanupReport, CascadeProxyState, ProxyHygieneReport,
+    ProxyHygieneSnapshot,
 };
 pub use services::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, ScopedServicePauseGuard,

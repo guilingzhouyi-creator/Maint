@@ -204,4 +204,37 @@ WSL_VSC_OLD|/home/u/.vscode-server/bin|2|2097152\n";
         assert!(kinds.contains(&"docker_desktop_data"));
         assert!(kinds.contains(&"wsl2"));
     }
+
+    #[test]
+    fn evaluate_network_constraints_flags_proxy_hygiene_even_when_neutral() {
+        let skipped_dirty = json!({
+            "skipped": true,
+            "reason": "network_profile.enabled=false",
+            "proxyHygiene": {
+                "ok": false,
+                "issues": ["orphan_cascade_state", "dead_env_proxy(HTTP_PROXY)"]
+            }
+        });
+        let mut rows = Vec::new();
+        super::evaluator::evaluate_network_constraints(&skipped_dirty, |id, pass, _esc, detail| {
+            rows.push((id.to_owned(), pass, detail))
+        });
+        let con4 = rows.iter().find(|r| r.0 == "CON-PORT-04");
+        assert!(con4.is_some());
+        if let Some((_, pass, detail)) = con4 {
+            assert!(!pass, "CON-PORT-04 must fail on dirty proxyHygiene");
+            assert!(detail.contains("orphan_cascade_state"));
+        }
+
+        let skipped_clean = json!({
+            "skipped": true,
+            "reason": "network_profile.enabled=false",
+            "proxyHygiene": { "ok": true, "issues": [] }
+        });
+        let mut clean_rows = Vec::new();
+        super::evaluator::evaluate_network_constraints(&skipped_clean, |id, pass, _esc, detail| {
+            clean_rows.push((id.to_owned(), pass, detail))
+        });
+        assert!(clean_rows.iter().all(|r| r.1));
+    }
 }

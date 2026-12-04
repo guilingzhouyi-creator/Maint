@@ -67,15 +67,18 @@ pub use memory_pdh::{
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
-    flush_dns_resolver_cache, invalidate_winhttp_sessions, is_clash_gui_proc,
-    is_loopback_http_reachable, notify_wininet_proxy_changed, parse_loopback_http_port,
-    probe_dns_udp_server, query_active_adapters, query_best_ipv4_interface_index,
-    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
-    query_udp_v4_table, set_interface_dns_servers, set_service_demand_start,
-    set_winhttp_session_pool_max_entries, start_service_by_name, tcp_connect_probe,
-    test_doh_template_endpoint, test_doh_template_endpoint_for, test_socks5_upstream,
-    winhttp_request, winhttp_session_pool_stats, DefaultRouteRow, HttpResponse, IpInterfaceWatcher,
-    NetworkAdapterInfo, ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow,
+    cleanup_cascade_proxy_artifacts, evaluate_proxy_hygiene, flush_dns_resolver_cache,
+    invalidate_winhttp_sessions, is_clash_gui_proc, is_loopback_http_reachable,
+    notify_wininet_proxy_changed, parse_curlrc_loopback_proxy, parse_loopback_http_port,
+    parse_loopback_proxy_port, probe_dns_udp_server, probe_proxy_hygiene, query_active_adapters,
+    query_best_ipv4_interface_index, query_default_routes, query_listening_port_set,
+    query_service_state, query_tcp_table, query_udp_v4_table, read_cascade_proxy_state,
+    set_interface_dns_servers, set_service_demand_start, set_winhttp_session_pool_max_entries,
+    start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
+    test_doh_template_endpoint_for, test_socks5_upstream, winhttp_request,
+    winhttp_session_pool_stats, write_cascade_proxy_state, CascadeCleanupReport, CascadeProxyState,
+    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport,
+    ProxyHygieneSnapshot, ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow,
     WinServiceState,
 };
 pub use ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};

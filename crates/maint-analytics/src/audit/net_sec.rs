@@ -5,7 +5,8 @@ use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
 use maint_win32::filesystem_ntfs::get_physical_file_size;
 use maint_win32::memory_pdh::WinProcessInfo;
 use maint_win32::network_win::{
-    query_active_adapters, query_service_state, query_tcp_table, WinServiceState,
+    probe_proxy_hygiene, query_active_adapters, query_service_state, query_tcp_table,
+    read_cascade_proxy_state, ProxyHygieneReport, WinServiceState,
 };
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use maint_win32::sync::NamedMutex;
@@ -35,6 +36,7 @@ struct NetworkSectionReport {
     doh_configured: bool,
     doh_failures: u32,
     primary_ipv4_dns: Vec<String>,
+    proxy_hygiene: ProxyHygieneReport,
 }
 use std::collections::HashSet;
 use std::fs;
@@ -225,20 +227,47 @@ pub(super) fn run_wsl_audit_script(distro: &str) -> Option<WslAuditSnapshot> {
     parse_wsl_audit_output(&out_s)
 }
 
-pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -> Result<Value> {
+pub(super) fn build_network_section(
+    policy: &Policy,
+    procs: &[WinProcessInfo],
+    out_dir: &Path,
+) -> Result<Value> {
     let proxy_dir = policy.resolved_proxy_setup_dir();
     let ports_path = proxy_dir.join("ports.json");
+    let cascade_marker_active = read_cascade_proxy_state(
+        &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
+    )
+    .is_some_and(|st| st.cascade_owned);
+    let wsl_script = policy.network_profile.resolved_wsl_proxy_script();
     if !policy.network_profile.enabled || !ports_path.is_file() {
+        let proxy_hygiene = probe_proxy_hygiene(
+            policy.network_profile.enabled,
+            wsl_script,
+            cascade_marker_active,
+            None,
+        );
         return Ok(json!({
             "skipped": true,
             "reason": if !policy.network_profile.enabled {
                 "network_profile.enabled=false"
             } else {
                 "ports.json not present"
-            }
+            },
+            "proxyHygiene": proxy_hygiene
         }));
     }
     let (tcp_rows, tcp_stats) = query_tcp_table();
+    let listening_ports: HashSet<u16> = tcp_rows
+        .iter()
+        .filter(|r| r.state == 2 && r.local_port > 0)
+        .map(|r| r.local_port)
+        .collect();
+    let proxy_hygiene = probe_proxy_hygiene(
+        true,
+        wsl_script,
+        cascade_marker_active,
+        Some(&listening_ports),
+    );
     let ports_rep = verify_ports_contract_with_tcp(&proxy_dir, &tcp_rows).ok();
     let sup_mtx = policy.network_profile.resolved_supervisor_mutex().trim();
     let mtx_alive = if sup_mtx.is_empty() {
@@ -324,6 +353,7 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
         doh_configured: doh_cfg.is_some(),
         doh_failures: doh_health.as_ref().map(|h| h.failures).unwrap_or(0),
         primary_ipv4_dns: primary_dns,
+        proxy_hygiene,
     })?)
 }
 

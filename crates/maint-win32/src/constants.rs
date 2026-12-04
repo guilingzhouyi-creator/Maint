@@ -151,6 +151,7 @@ pub const REG_DOH_WELL_KNOWN_SUBKEY: &str =
     r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers";
 pub const REG_INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+pub const REG_HKCU_ENVIRONMENT_SUBKEY: &str = "Environment";
 pub const REG_SESSION_ENV_SUBKEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 pub const REG_RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
