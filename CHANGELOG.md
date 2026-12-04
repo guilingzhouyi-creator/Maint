@@ -5,6 +5,21 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-04
+
+### Fixed
+- **core,verify**: detect concrete local file:/// URIs without flagging scheme prose (`6941a6b`)
+  - Add contains_local_file_uri in maint-core::sync using SIMD memmem prefix matching
+  - Share contains_local_file_uri across docs-verify and verify-prod dossier hygiene checks
+
+### Performance
+- **bench,build**: restore compact FatLTO binaries with 16-CGU parallel codegen and isolate sandbox_plan_clean (`7170311`)
+  - Set codegen-units=16 with lto=fat in [profile.release] to parallelize per-crate LLVM codegen while preserving compact stripped binaries (0 WARN)
+  - Pass sandboxed USERPROFILE/LOCALAPPDATA/APPDATA/TEMP/TMP env vars to sandbox_plan_clean so host Temp caches cannot cause flaky SLA spikes
+- **build**: switch release/bench profiles to ThinLTO and parallelize daemon builds (`a3df8ab`)
+  - Use lto=thin and codegen-units=4 (8 for bench) in Cargo.toml to cut 32-core release link time dramatically while preserving LLD/strip PE32+ hygiene
+  - Combine maintd-user and maintd-sys release cargo invocations (disjoint feature graph preserved for maint-cli)
+
 ## [0.14.1] - 2026-12-03
 
 ### Fixed
