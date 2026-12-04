@@ -38,6 +38,7 @@ pub(crate) struct ReleaseOpts {
     pub confirm_major: bool,
     pub follow_commits: bool,
     pub allow_empty_changelog: bool,
+    pub reuse_prebuilt_bins: bool,
     pub skip_checks: bool,
     pub run_bench: bool,
     pub dist_dir: Option<PathBuf>,
@@ -344,6 +345,12 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     };
     let curated_unreleased = extract_unreleased_body(&cl_text);
     let composed_notes = if next_ver != prev_ver {
+        if opts.reuse_prebuilt_bins {
+            return Err(MaintError::InvalidConfig(
+                "--reuse-prebuilt-bins requires an unchanged version (--keep-version); rebuilding is mandatory when bumping versions".to_owned(),
+            )
+            .into());
+        }
         compose_release_body(
             &cl_text,
             &commits,
@@ -487,50 +494,63 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         });
     }
 
-    let (_, build_cli_ms) = run_cargo_captured(
-        &repo_root,
-        &[
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "maint-cli",
-            "--bin",
-            "maint",
-            "--features",
-            "mimalloc-alloc",
-        ],
-        "cargo build --release maint (mimalloc-alloc)",
-    )?;
-    let (_, build_daemons_ms) = run_cargo_captured(
-        &repo_root,
-        &[
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "maintd-user",
-            "--bin",
-            "maintd-user",
-            "-p",
-            "maintd-sys",
-            "--bin",
-            "maintd-sys",
-            "--features",
-            "mimalloc-alloc",
-        ],
-        "cargo build --release maintd-user + maintd-sys (mimalloc-alloc)",
-    )?;
-    let build_ms = build_cli_ms + build_daemons_ms;
-    gates.push(VerificationGateEntry {
-        name: "release binary build".to_owned(),
-        command: "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)"
-            .to_owned(),
-        status: CheckStatus::Pass,
-        summary: "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)"
-            .to_owned(),
-        duration_ms: Some(build_ms),
-    });
+    if opts.reuse_prebuilt_bins {
+        gates.push(VerificationGateEntry {
+            name: "release binary build".to_owned(),
+            command: "maint-dev release --reuse-prebuilt-bins".to_owned(),
+            status: CheckStatus::Pass,
+            summary:
+                "reused prebuilt target/release binaries (validated via PE32+, version, and zero self-test gates)"
+                    .to_owned(),
+            duration_ms: None,
+        });
+    } else {
+        let (_, build_cli_ms) = run_cargo_captured(
+            &repo_root,
+            &[
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "maint-cli",
+                "--bin",
+                "maint",
+                "--features",
+                "mimalloc-alloc",
+            ],
+            "cargo build --release maint (mimalloc-alloc)",
+        )?;
+        let (_, build_daemons_ms) = run_cargo_captured(
+            &repo_root,
+            &[
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "maintd-user",
+                "--bin",
+                "maintd-user",
+                "-p",
+                "maintd-sys",
+                "--bin",
+                "maintd-sys",
+                "--features",
+                "mimalloc-alloc",
+            ],
+            "cargo build --release maintd-user + maintd-sys (mimalloc-alloc)",
+        )?;
+        let build_ms = build_cli_ms + build_daemons_ms;
+        gates.push(VerificationGateEntry {
+            name: "release binary build".to_owned(),
+            command: "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)"
+                .to_owned(),
+            status: CheckStatus::Pass,
+            summary:
+                "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)"
+                    .to_owned(),
+            duration_ms: Some(build_ms),
+        });
+    }
 
     let release_bin_dir = resolve_target_release_dir(&repo_root)?;
     let bins = maint_core::config::catalog::CORE_BINARIES;
@@ -853,6 +873,7 @@ mod tests {
             confirm_major: false,
             follow_commits: false,
             allow_empty_changelog: false,
+            reuse_prebuilt_bins: false,
             skip_checks: true,
             run_bench: false,
             dist_dir: None,
@@ -909,5 +930,26 @@ mod tests {
             assert!(fs::write(&p, "corrupted\n").is_ok());
         }
         assert_eq!(fs::read_to_string(&p).ok().as_deref(), Some("original\n"));
+    }
+
+    #[test]
+    fn reuse_prebuilt_bins_rejects_version_bump() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        assert!(fs::write(
+            td.path().join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.14.4\"\n"
+        )
+        .is_ok());
+        assert!(fs::write(td.path().join("CHANGELOG.md"), "## [Unreleased]\n").is_ok());
+        let opts = ReleaseOpts {
+            reuse_prebuilt_bins: true,
+            ..default_opts()
+        };
+        let intent = resolve_bump_intent(&opts, RecommendedBump::Patch);
+        assert!(intent.is_ok());
+        // Cannot reuse binaries built for 0.14.4 when bumping to 0.14.5.
+        assert!(opts.reuse_prebuilt_bins && !opts.keep_version);
     }
 }

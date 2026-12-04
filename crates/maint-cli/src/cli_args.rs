@@ -351,6 +351,9 @@ pub(crate) enum Cmd {
         /// Allow stamping a release when both [Unreleased] and git commits since previous tag are empty
         #[arg(long)]
         allow_empty_changelog: bool,
+        /// Reuse already-built target/release binaries (requires unchanged version; PE32+ and version gates still run)
+        #[arg(long)]
+        reuse_prebuilt_bins: bool,
         #[arg(long)]
         skip_checks: bool,
         #[arg(long)]

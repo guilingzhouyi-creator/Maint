@@ -22,6 +22,13 @@ while IFS=' ' read -r LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
     fi
     if printf '%s' "$LOCAL_REF" | grep -q '^refs/tags/'; then
         TAG_COUNT=$((TAG_COUNT + 1))
+        if [ "$LOCAL_SHA" != "$ZERO_OID" ] && printf '%s' "$LOCAL_REF" | grep -q '^refs/tags/v'; then
+            OBJ_TYPE="$(git cat-file -t "$LOCAL_SHA" 2>/dev/null || echo unknown)"
+            if [ "$OBJ_TYPE" != "tag" ]; then
+                echo "pre-push: release tag $LOCAL_REF must be an annotated tag (git tag -a <tag> -m \"Release <tag>\"), found $OBJ_TYPE" >&2
+                exit 1
+            fi
+        fi
     fi
 done
 

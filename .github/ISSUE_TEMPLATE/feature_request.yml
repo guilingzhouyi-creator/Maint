@@ -1,8 +1,22 @@
 name: Feature Request
 description: Propose a new governance constraint, Win32 probe, adapter, or benchmark target
 title: "[Feat]: "
-labels: ["enhancement"]
+labels: ["enhancement", "status: needs-triage"]
 body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component / Crate
+      description: Primary subsystem where this capability belongs.
+      options:
+        - maint-core (Config / Policy / SSOT / ProbeIR)
+        - maint-win32 (Native Win32 / NT / COM / WMI / Defender)
+        - maint-analytics (Audit / AutoGC / Clean / Governor / Dedup)
+        - maint-cli (maint CLI / MCP / release / git / deploy)
+        - maintd-sys / maintd-user (Background Daemons & Tasks)
+        - CI / Docs / Benchmarks
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:

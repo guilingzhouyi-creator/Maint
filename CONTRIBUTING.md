@@ -59,3 +59,12 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 ```
 
 For non-trivial commits, include concise factual bullet points in the commit message body so `maint-dev changelog` and `docs/releases/vX.Y.Z.md` preserve verifiable optimization and change provenance automatically.
+
+---
+
+## Pull Request, Issue Triage & Release Tagging Governance
+
+- **PR Titles & Labels**: PR titles must follow Conventional Commits (`<type>(<scope>): <subject>`). Changed workspace crate paths are auto-labeled via `.github/labeler.yml` (`actions/labeler`), while `pr-review.yml` checks bilingual `*.md` / `*.zh-CN.md` parity, `CON-*` SSOT notes, `size/*`, `breaking-change`, and newly added `unsafe` lines.
+- **Label SSOT**: `.github/labels.yml` is the single source of truth for repository labels, synced idempotently by `labels-sync.yml`.
+- **Issue Triage**: Structured fields in `.github/ISSUE_TEMPLATE/*.yml` auto-assign `area:*`, `priority:*`, and `status: needs-triage` (`issue-triage.yml`), automatically clearing `status: needs-triage` once maintainers apply a priority or triage decision.
+- **Annotated Release Tags & Immutable Releases**: Production release tags (`vX.Y.Z`) must be **annotated tags** (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`) matching `Cargo.toml` and `CHANGELOG.md`, pushed singly via `maint-dev git push --tag vX.Y.Z --approve`. `.github/workflows/release.yml` builds release binaries once (`maint-dev release --reuse-prebuilt-bins`), creates a draft GitHub Release, generates SLSA provenance attestations, and finalizes publication cleanly for Immutable Releases.

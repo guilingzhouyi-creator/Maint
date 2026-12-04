@@ -70,6 +70,31 @@ jobs:
           key: release-win64
           lookup-only: true
 
+      - name: Verify release tag SemVer, annotated tag object, and Cargo/CHANGELOG parity
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG_NAME -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Release tag '$($env:TAG_NAME)' does not match strict SemVer vX.Y.Z"
+          }
+          $tagObjType = (git cat-file -t "refs/tags/$($env:TAG_NAME)" 2>&1).Trim()
+          if ($LASTEXITCODE -ne 0 -or $tagObjType -ne 'tag') {
+            throw "Release tag '$($env:TAG_NAME)' must be an annotated tag (git cat-file -t == 'tag', got '$tagObjType')"
+          }
+          $expectedVer = $env:TAG_NAME.Substring(1)
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($cargoVer -ne $expectedVer) {
+            throw "Tag version '$expectedVer' mismatches Cargo.toml version '$cargoVer'"
+          }
+          $cl = Get-Content -Raw CHANGELOG.md
+          if ($cl -notmatch "(?m)^## \[$([regex]::Escape($expectedVer))\]") {
+            throw "CHANGELOG.md missing section '## [$expectedVer]'"
+          }
+          Write-Output "Verified annotated release tag $($env:TAG_NAME) == Cargo.toml $cargoVer"
+
       - name: Run quality gates and package deterministic release bundle
         shell: pwsh
         env:
@@ -80,19 +105,28 @@ jobs:
           INPUT_RUN_BENCH: ${{ inputs.run_bench }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+          $isKeepMode = ($env:EVENT_NAME -eq 'push') -or ($env:INPUT_BUMP_KIND -eq 'keep')
           cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
-          .\target\release\maint.exe docs-verify --setup-dir . --format json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
           Copy-Item -LiteralPath '.\target\release\maint-dev.exe' -Destination $runnerExe -Force
+          if ($isKeepMode) {
+            cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            .\target\release\maint.exe docs-verify --setup-dir . --format json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $runnerExe changelog lint --strict-version --format json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $bumpArgs = @()
           if ($env:EVENT_NAME -eq 'push') {
-            $bumpArgs += '--keep-version'
+            $bumpArgs += @('--keep-version', '--reuse-prebuilt-bins')
           } else {
             switch ($env:INPUT_BUMP_KIND) {
               'auto-patch'  { $bumpArgs += '--bump-patch' }
-              'keep'        { $bumpArgs += '--keep-version' }
+              'keep'        { $bumpArgs += @('--keep-version', '--reuse-prebuilt-bins') }
               'bump-minor'  { $bumpArgs += '--bump-minor' }
               'bump-major'  { $bumpArgs += '--bump-major' }
               'set-version' {
@@ -150,6 +184,25 @@ jobs:
               f.write('\n')
           " $ver $sbomOut
 
+      - name: Create draft GitHub Release with verified assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = @(
+            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-win64.zip").FullName,
+            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-win64.zip.sha256").FullName,
+            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-sbom.cdx.json").FullName,
+            (Get-Item "dist/SHA256SUMS-$($env:TAG_NAME).txt").FullName,
+            (Get-Item "dist/RELEASE-REPORT-$($env:TAG_NAME).md").FullName
+          )
+          $notesFile = "dist/RELEASE-NOTES-$($env:TAG_NAME).md"
+          gh release create $env:TAG_NAME @assets --draft --verify-tag --title $env:TAG_NAME --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
@@ -170,7 +223,7 @@ jobs:
             dist/RELEASE-REPORT-v*.md
           if-no-files-found: error
 
-      - name: Publish GitHub Release on tag push
+      - name: Finalize & Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
@@ -178,12 +231,5 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $assets = @(
-            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-win64.zip").FullName,
-            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-win64.zip.sha256").FullName,
-            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-sbom.cdx.json").FullName,
-            (Get-Item "dist/SHA256SUMS-$($env:TAG_NAME).txt").FullName,
-            (Get-Item "dist/RELEASE-REPORT-$($env:TAG_NAME).md").FullName
-          )
-          $notesFile = "dist/RELEASE-NOTES-$($env:TAG_NAME).md"
-          gh release create $env:TAG_NAME @assets --title $env:TAG_NAME --notes-file $notesFile --verify-tag
+          gh release edit $env:TAG_NAME --draft=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

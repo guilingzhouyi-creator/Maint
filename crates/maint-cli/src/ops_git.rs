@@ -125,6 +125,52 @@ fn is_safe_git_ref_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
 }
 
+fn parse_workspace_package_version(cargo_toml: &str) -> Option<String> {
+    let mut in_ws_pkg = false;
+    for line in cargo_toml.lines() {
+        let tr = line.trim();
+        if tr.starts_with('[') {
+            in_ws_pkg = tr == "[workspace.package]" || tr == "[package]";
+            continue;
+        }
+        if in_ws_pkg && tr.starts_with("version") {
+            if let Some((_, rhs)) = tr.split_once('=') {
+                let clean = rhs.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    return Some(clean.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn verify_release_tag_object(repo_root: &Path, tag: &str) -> anyhow::Result<()> {
+    let ref_name = format!("refs/tags/{tag}");
+    let obj_type = git_stdout_trim(repo_root, &["cat-file", "-t", &ref_name])?;
+    if obj_type != "tag" {
+        return Err(MaintError::InvalidConfig(format!(
+            "release tag `{tag}` must be an annotated tag (`git tag -a {tag} -m \"Release {tag}\"`), found `{obj_type}`"
+        ))
+        .into());
+    }
+    if let Some(raw_ver) = tag.strip_prefix('v') {
+        if maint_core::SemVer3::parse_cli(raw_ver).is_ok() {
+            let spec = format!("{ref_name}^{{commit}}:Cargo.toml");
+            let cargo_toml = git_stdout_trim(repo_root, &["show", &spec])?;
+            let found = parse_workspace_package_version(&cargo_toml);
+            if found.as_deref() != Some(raw_ver) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "release tag `{tag}` points to Cargo.toml version `{}` instead of `{raw_ver}`",
+                    found.as_deref().unwrap_or("<missing>")
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_step_cmd(
     repo_root: &Path,
     name: &str,
@@ -480,6 +526,7 @@ pub(crate) fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> 
         if !is_safe_git_ref_name(t) {
             return Err(MaintError::InvalidConfig(format!("unsafe tag name `{t}`")).into());
         }
+        verify_release_tag_object(&root, t)?;
     }
 
     let mut planned_commands = vec![format!("git push {remote} HEAD:{branch}")];
@@ -610,5 +657,14 @@ mod tests {
             vec!["v0.14.4".to_owned()]
         );
         assert!(select_tags_to_push(None, None).is_empty());
+    }
+
+    #[test]
+    fn parse_workspace_package_version_reads_workspace_table() {
+        let raw = "[workspace]\nmembers = [\"a\"]\n\n[workspace.package]\nversion = \"0.14.4\"\nedition = \"2021\"\n";
+        assert_eq!(
+            parse_workspace_package_version(raw).as_deref(),
+            Some("0.14.4")
+        );
     }
 }

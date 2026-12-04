@@ -1,11 +1,49 @@
 name: Bug Report
 description: Report a bug, Win32 probe failure, telemetry anomaly, or performance regression
 title: "[Bug]: "
-labels: ["bug"]
+labels: ["bug", "status: needs-triage"]
 body:
   - type: markdown
     attributes:
       value: Thank you for reporting an issue. Please do not include personal tokens, raw log credentials, or local workspace secrets.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component / Crate
+      description: Select the crate or subsystem where the issue occurs (choose Unknown if unsure).
+      options:
+        - maint-core (Config / Policy / SSOT / ProbeIR)
+        - maint-win32 (Native Win32 / NT / COM / WMI / Defender)
+        - maint-analytics (Audit / AutoGC / Clean / Governor / Dedup)
+        - maint-cli (maint CLI / MCP / release / git / deploy)
+        - maintd-sys / maintd-user (Background Daemons & Tasks)
+        - CI / Docs / Unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: Impact on safety, correctness, or primary workflow.
+      default: 2
+      options:
+        - P0 - Critical (Data loss, crash, or privilege/security failure)
+        - P1 - High (Core command or telemetry broken)
+        - P2 - Medium (Incorrect fallback, edge case, or degraded output)
+        - P3 - Low (Minor UI/output or cosmetic defect)
+    validations:
+      required: true
+  - type: dropdown
+    id: integrity_level
+    attributes:
+      label: Windows Integrity Level
+      default: 0
+      options:
+        - Medium IL (Standard User)
+        - High IL (Elevated Administrator)
+        - Both / Unknown
+    validations:
+      required: true
   - type: textarea
     id: summary
     attributes:
@@ -30,7 +68,7 @@ body:
       value: |
         - OS: Windows 11 x64
         - Rust: 
-        - Integrity Level: Medium / High
+        - maint --version: 
   - type: textarea
     id: output
     attributes:

@@ -1,8 +1,19 @@
 name: Performance Regression
 description: Report a binary bloat, microbenchmark, or CLI latency regression against baseline SLAs
 title: "[Perf]: "
-labels: ["performance", "benchmark"]
+labels: ["performance", "benchmark", "area: bench", "status: needs-triage"]
 body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Layer / Crate
+      options:
+        - Binary Size (maint / maintd-* stripped PE32+)
+        - Microbenchmark (maint-core / maint-win32 / maint-analytics)
+        - SandboxCLI (audit / clean / dedup / init latency)
+        - LiveHost (daemon tick / USN / WMI probe)
+    validations:
+      required: true
   - type: textarea
     id: metric
     attributes:

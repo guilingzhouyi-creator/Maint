@@ -1,0 +1,173 @@
+# Declarative Repository Label Taxonomy (SSOT)
+# Synchronized idempotently to GitHub by `.github/workflows/labels-sync.yml`.
+# Colors are 6-hex strings without `#`.
+
+# --- Work Types ---
+- name: "bug"
+  color: "d73a4a"
+  description: "Something isn't working as expected"
+
+- name: "enhancement"
+  color: "a2eeef"
+  description: "New feature or enhancement request"
+
+- name: "documentation"
+  color: "0075ca"
+  description: "Improvements or additions to documentation"
+
+- name: "performance"
+  color: "fbca04"
+  description: "Performance optimization or SLA latency issue"
+
+- name: "security"
+  color: "b60205"
+  description: "Security hardening, privilege boundary, or vulnerability"
+
+- name: "dependencies"
+  color: "0366d6"
+  description: "Pull requests that update a dependency file"
+
+- name: "refactor"
+  color: "1d76db"
+  description: "Code cleanup, SSOT convergence, or internal refactoring"
+
+- name: "accessibility"
+  color: "f143ab"
+  description: "Barrier affecting people with disabilities"
+
+# --- Workspace Crate & Area Scope ---
+- name: "area: core"
+  color: "0e8a16"
+  description: "OS-agnostic core library (crates/maint-core)"
+
+- name: "area: win32"
+  color: "5319e7"
+  description: "Native Win32, NT, COM, WMI, MFT, and USN wrappers (crates/maint-win32)"
+
+- name: "area: analytics"
+  color: "006b75"
+  description: "Audit, AutoGC, Governor, Sessions, Dedup, and clean catalog (crates/maint-analytics)"
+
+- name: "area: cli"
+  color: "1d76db"
+  description: "CLI binaries maint / maint-dev, MCP server, and ops modules (crates/maint-cli)"
+
+- name: "area: daemons"
+  color: "c5def5"
+  description: "Windowless background daemons maintd-sys and maintd-user"
+
+- name: "area: bench"
+  color: "f9d0c4"
+  description: "Criterion microbenchmarks and 3-layer SLA baseline gate"
+
+- name: "area: docs"
+  color: "0075ca"
+  description: "Bilingual documentation, runbooks, and release dossiers"
+
+- name: "area: ci"
+  color: "bfd4f2"
+  description: "GitHub Actions workflows, hooks, supply-chain gates, and templates"
+
+# --- Triage & Resolution Status ---
+- name: "status: needs-triage"
+  color: "ededed"
+  description: "Needs initial maintainer triage and classification"
+
+- name: "status: confirmed"
+  color: "0e8a16"
+  description: "Confirmed reproducible bug or accepted roadmap item"
+
+- name: "status: needs-info"
+  color: "d876e3"
+  description: "Waiting for reproduction details or host diagnostics from author"
+
+- name: "status: blocked"
+  color: "b60205"
+  description: "Blocked by external dependency, platform constraint, or design gate"
+
+- name: "duplicate"
+  color: "cfd3d7"
+  description: "This issue or pull request already exists"
+
+- name: "invalid"
+  color: "e4e669"
+  description: "This doesn't seem right"
+
+- name: "wontfix"
+  color: "ffffff"
+  description: "This will not be worked on"
+
+- name: "question"
+  color: "d876e3"
+  description: "Further information or usage clarification requested"
+
+- name: "good first issue"
+  color: "7057ff"
+  description: "Good for newcomers"
+
+- name: "help wanted"
+  color: "008672"
+  description: "Extra attention is needed"
+
+# --- Priority ---
+- name: "priority: P0-critical"
+  color: "b60205"
+  description: "Critical data loss, crash, or security issue"
+
+- name: "priority: P1-high"
+  color: "d93f0b"
+  description: "High-priority bug on primary workflow"
+
+- name: "priority: P2-medium"
+  color: "fbca04"
+  description: "Normal priority fix or improvement"
+
+- name: "priority: P3-low"
+  color: "c2e0c6"
+  description: "Low-priority polish or nice-to-have improvement"
+
+# --- Risk, Governance & Tech ---
+- name: "security-boundary"
+  color: "b60205"
+  description: "Touches privilege boundary, PathPrefixTrie, ACL, or UAC escalation"
+
+- name: "unsafe-review"
+  color: "e11d21"
+  description: "Introduces or modifies unsafe Rust / Win32 FFI blocks"
+
+- name: "breaking-change"
+  color: "d93f0b"
+  description: "Contains breaking API, CLI, or JSON schema changes"
+
+- name: "benchmark"
+  color: "f9d0c4"
+  description: "Tracks benchmark numbers, Criterion baselines, or SLA limits"
+
+- name: "rust"
+  color: "dea584"
+  description: "Pull requests that update Cargo dependencies or Rust code"
+
+- name: "ci"
+  color: "bfd4f2"
+  description: "CI workflows, runners, or automation configuration"
+
+# --- PR Size Buckets ---
+- name: "size/XS"
+  color: "0e8a16"
+  description: "Very small PR (<= 20 changed lines)"
+
+- name: "size/S"
+  color: "70c167"
+  description: "Small PR (21-100 changed lines)"
+
+- name: "size/M"
+  color: "fbca04"
+  description: "Medium PR (101-350 changed lines)"
+
+- name: "size/L"
+  color: "d93f0b"
+  description: "Large PR (351-1000 changed lines)"
+
+- name: "size/XL"
+  color: "b60205"
+  description: "Extra-large PR (> 1000 changed lines); consider splitting"

@@ -1,0 +1,72 @@
+# Automatic PR Path -> Label Mapping for `actions/labeler@v7`
+# Kept synchronized with `.github/labels.yml` and Cargo workspace crates.
+
+"area: core":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-core/**"
+
+"area: win32":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-win32/**"
+
+"area: analytics":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-analytics/**"
+
+"area: cli":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-cli/**"
+
+"area: daemons":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maintd-sys/**"
+          - "crates/maintd-user/**"
+
+"area: bench":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "benches/**"
+          - "crates/**/benches/**"
+
+"area: docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "*.md"
+          - "!CHANGELOG.md"
+
+"area: ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - ".githooks/**"
+          - ".config/**"
+          - "deny.toml"
+
+"dependencies":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "crates/*/Cargo.toml"
+
+"rust":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.rs"
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "rust-toolchain.toml"
+
+"security-boundary":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-win32/**"
+          - "**/uac_worker/**"
+          - "crates/maint-analytics/src/audit/rules.rs"
+          - "crates/maint-core/src/policy/prefix_trie.rs"

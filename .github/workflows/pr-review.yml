@@ -3,9 +3,9 @@ name: PR Automated Review
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
-permissions:
-  contents: read
+permissions: read-all
 
 concurrency:
   group: pr-review-${{ github.event.pull_request.number }}
@@ -16,6 +16,36 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  semantic-pr-title:
+    name: Conventional PR Title Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Validate PR title matches Conventional Commits
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          case "${PR_TITLE}" in
+            Revert\ *|Merge\ *)
+              echo "Exempt revert/merge PR title: ${PR_TITLE}"
+              exit 0
+              ;;
+          esac
+          if printf '%s\n' "${PR_TITLE}" | grep -Eq '^(feat|fix|perf|refactor|docs|style|test|build|ci|chore)(\([A-Za-z0-9._, /-]+\))?(!)?: .+'; then
+            echo "Semantic PR title passed: ${PR_TITLE}"
+            exit 0
+          fi
+          echo "ERROR: PR title must follow Conventional Commits (<type>(<scope>): <subject>)." >&2
+          echo "  received: ${PR_TITLE}" >&2
+          echo "  allowed types: feat, fix, perf, refactor, docs, style, test, build, ci, chore" >&2
+          echo "  example : fix(win32): handle Medium-IL Defender WMI fallback" >&2
+          exit 1
+
   clippy-sarif-inline-review:
     name: Clippy SARIF Inline Diff Review
     runs-on: windows-latest
@@ -73,12 +103,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Inspect PR files, label risk areas & post single sticky summary
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      - name: Inspect PR files, size/risk labels & post single sticky summary
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pull_number = context.issue.number;
+            const pr = context.payload.pull_request;
+            const pull_number = pr.number;
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner, repo, pull_number, per_page: 100
             });
@@ -102,9 +133,13 @@ jobs:
               }
             }
 
-            // 2. Governance SSOT parity check
+            // 2. Governance SSOT parity & benchmark reminders
             if (names.some(f => f.includes('audit/rules.rs') || f.includes('governance-matrix.json'))) {
               notes.push('Detected `CON-*` rule / `governance-matrix.json` change: `ssot_drift` gate must pass.');
+            }
+            if (names.some(f => f.includes('benches/'))) {
+              labelsToAdd.add('benchmark');
+              notes.push('Benchmark files changed: run `maint-dev bench --sandbox-only` and never relax baseline SLA thresholds (`benches/baseline.json`).');
             }
 
             // 3. Changelog & security-boundary labeling
@@ -116,11 +151,42 @@ jobs:
             if (names.some(f => f.startsWith('crates/maint-win32/') || f.includes('uac_worker') || f.endsWith('rules.rs') || f.endsWith('prefix_trie.rs'))) {
               labelsToAdd.add('security-boundary');
             }
-            if (names.some(f => f.startsWith('.github/'))) {
+            if (names.some(f => f.startsWith('.github/') || f.startsWith('.githooks/'))) {
               labelsToAdd.add('ci');
             }
 
-            // Detect new `unsafe` lines introduced in PR patches
+            // 4. Conventional PR title type & breaking-change heuristics
+            const title = String(pr.title || '');
+            const body = String(pr.body || '');
+            const hdrMatch = title.match(/^(feat|fix|perf|refactor|docs|style|test|build|ci|chore)(?:\([^)]+\))?(!)?:\s+/);
+            if (hdrMatch) {
+              const kind = hdrMatch[1];
+              if (kind === 'feat') labelsToAdd.add('enhancement');
+              else if (kind === 'fix') labelsToAdd.add('bug');
+              else if (kind === 'perf') { labelsToAdd.add('performance'); labelsToAdd.add('benchmark'); }
+              else if (kind === 'docs') labelsToAdd.add('documentation');
+              else if (kind === 'refactor') labelsToAdd.add('refactor');
+              if (hdrMatch[2] === '!') labelsToAdd.add('breaking-change');
+            }
+            if (/^BREAKING CHANGE:/m.test(body)) {
+              labelsToAdd.add('breaking-change');
+            }
+
+            // 5. PR Size bucketing (additive/deletions)
+            const totalAdditions = files.reduce((a, f) => a + f.additions, 0);
+            const totalDeletions = files.reduce((a, f) => a + f.deletions, 0);
+            const churn = totalAdditions + totalDeletions;
+            const sizeLabel =
+              churn <= 20 ? 'size/XS' :
+              churn <= 100 ? 'size/S' :
+              churn <= 350 ? 'size/M' :
+              churn <= 1000 ? 'size/L' : 'size/XL';
+            labelsToAdd.add(sizeLabel);
+            if (sizeLabel === 'size/XL') {
+              notes.push(`PR touches **${churn}** lines (\`size/XL\`): consider splitting independent changes if review becomes complex.`);
+            }
+
+            // 6. Detect new `unsafe` lines introduced in PR patches
             let addedUnsafe = 0;
             for (const f of files) {
               if (!f.patch) continue;
@@ -135,35 +201,48 @@ jobs:
               notes.push(`PR adds **${addedUnsafe}** line(s) containing \`unsafe\` — verify \`// SAFETY:\` comments strictly.`);
             }
 
-            if (labelsToAdd.size > 0) {
+            // 7. Reconcile size/* and apply labels cleanly (skip gracefully on read-only fork PRs)
+            if (pr.head.repo && pr.head.repo.full_name === `${owner}/${repo}`) {
               try {
-                await github.rest.issues.addLabels({
-                  owner, repo, issue_number: pull_number, labels: Array.from(labelsToAdd)
-                });
+                const existingLabels = (pr.labels || []).map(l => l.name);
+                for (const cur of existingLabels) {
+                  if (cur.startsWith('size/') && cur !== sizeLabel) {
+                    await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: cur });
+                  }
+                }
+                if (labelsToAdd.size > 0) {
+                  await github.rest.issues.addLabels({
+                    owner, repo, issue_number: pull_number, labels: Array.from(labelsToAdd)
+                  });
+                }
               } catch (err) {
-                core.info(`Could not add labels cleanly: ${err.message}`);
+                core.info(`Could not update PR labels: ${err.message}`);
               }
             }
 
             const marker = '<!-- maint-pr-review-bot -->';
-            const body = [
+            const reportBody = [
               marker,
               '### Automated PR Governance Review',
               '',
-              `- **Changed Files**: ${names.length} (\`+${files.reduce((a, f) => a + f.additions, 0)} / -${files.reduce((a, f) => a + f.deletions, 0)}\`)`,
-              `- **Risk Labels**: ${labelsToAdd.size ? Array.from(labelsToAdd).map(l => `\`${l}\``).join(', ') : 'none'}`,
+              `- **Changed Files**: ${names.length} (\`+${totalAdditions} / -${totalDeletions}\`, \`${sizeLabel}\`)`,
+              `- **Derived Labels**: ${labelsToAdd.size ? Array.from(labelsToAdd).map(l => `\`${l}\``).join(', ') : 'none'}`,
               '',
               ...(warnings.length ? ['#### Action Needed', ...warnings.map(w => `- :warning: ${w}`), ''] : ['#### Contract Checks', '- :white_check_mark: No bilingual doc or policy drift warnings detected.', '']),
               ...(notes.length ? ['#### Reviewer Notes', ...notes.map(n => `- :information_source: ${n}`), ''] : []),
-              '> Local pre-push verification: `maint-dev git preflight --full` (includes `fmt`, 5-matrix `clippy`, `nextest`, `cargo-deny`, and `docs-verify`).'
+              '> Local pre-push verification: `maint-dev git preflight --full` (includes `fmt`, 5-matrix `clippy`, `nextest`, `cargo-deny`, `changelog lint`, and `docs-verify`).'
             ].join('\n');
 
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner, repo, issue_number: pull_number, per_page: 100
-            });
-            const existing = comments.find(c => c.body && c.body.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-            } else {
-              await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: pull_number, per_page: 100
+              });
+              const existing = comments.find(c => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: reportBody });
+              } else {
+                await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: reportBody });
+              }
+            } catch (err) {
+              core.info(`Skipping PR sticky comment cleanly: ${err.message}`);
             }

@@ -1,0 +1,45 @@
+name: Stale Needs-Info Cleanup
+
+on:
+  schedule:
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+
+permissions: read-all
+
+concurrency:
+  group: stale-cleanup
+  cancel-in-progress: true
+
+jobs:
+  stale:
+    name: Gently Close Unanswered needs-info Issues
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Mark and close inactive needs-info items cleanly
+        uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11
+        with:
+          days-before-stale: -1
+          days-before-issue-stale: 21
+          days-before-issue-close: 7
+          only-issue-labels: "status: needs-info"
+          exempt-issue-labels: "bug,security,priority: P0-critical,priority: P1-high,status: confirmed"
+          days-before-pr-stale: 45
+          days-before-pr-close: 14
+          exempt-pr-labels: "security,dependencies,priority: P0-critical"
+          stale-issue-message: >
+            This issue has been waiting for additional host/reproduction details (`status: needs-info`) for 21 days.
+            If you still hit this behavior, please reply with updated logs or environment info; otherwise it will be closed in 7 days.
+          close-issue-message: >
+            Closing automatically due to inactivity while awaiting diagnostics (`status: needs-info`).
+            Feel free to reopen or file a new report once reproduction details are available.
+          stale-pr-message: >
+            This pull request has been inactive for 45 days. Please rebase onto `main` and resolve review feedback, or it will be closed in 14 days.
+          close-pr-message: >
+            Closing stale pull request after 14 days without activity. Reopen anytime when ready to continue.
+          stale-pr-label: "status: needs-info"
+          operations-per-run: 30

@@ -5,6 +5,10 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **cli(release,git)**: add `--reuse-prebuilt-bins` on `maint-dev release` to eliminate duplicate release LTO builds when keeping version, and enforce annotated tag + `Cargo.toml` version parity in `maint-dev git push` and `.githooks/pre-push` (`#11`)
+- **github(labels,pr,triage,release)**: declare repository label taxonomy in `.github/labels.yml` + `labels-sync.yml`, add `actions/labeler` (`.github/labeler.yml`), Conventional PR title gate + `size/*` + `breaking-change` checks (`pr-review.yml`), structured Issue Form dropdowns + `issue-triage.yml` + `stale.yml`, and Draft-to-Published Immutable Release flow with SemVer/annotated-tag gates (`release.yml`)
+
 ### Fixed
 - **win32(defender)**: avoid coercing Medium-IL `ERROR_ACCESS_DENIED` on Defender exclusion keys to `0`; switch exclusion counts to `Option<usize>` and fall back to read-only `MSFT_MpPreference` WMI while filtering unprivileged `"N/A:"` sentinels (`#8`)
 - **analytics(autogc,clean)**: extend `LzxPolicyMatcher`, `kondo`/dormant-tool skips, `B1` (`NUGET_PACKAGES`), and `A13` (`RUSTUP_HOME`) guards for dotless Dev Drive toolchain roots and canonicalize cleaned paths before attributing freed bytes (`#9`)

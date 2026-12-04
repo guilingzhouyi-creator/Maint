@@ -1,0 +1,147 @@
+name: Issue Automated Triage
+
+on:
+  issues:
+    types: [opened, reopened, labeled, unlabeled]
+
+permissions: read-all
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    name: Auto-Classify Issue Area, Priority & Triage State
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Classify structured issue fields & reconcile triage status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const action = context.payload.action;
+            const issue = context.payload.issue;
+            if (!issue || issue.pull_request) return;
+
+            const issue_number = issue.number;
+            const currentLabels = new Set((issue.labels || []).map(l => l.name));
+            const title = String(issue.title || '');
+            const body = String(issue.body || '');
+            const text = `${title}\n${body}`;
+            const lowText = text.toLowerCase();
+
+            // 1. State transition: once a maintainer applies a triage decision/priority label, clear `status: needs-triage`.
+            const resolvedPrefixes = ['priority:', 'status: confirmed', 'status: blocked', 'status: needs-info', 'duplicate', 'invalid', 'wontfix'];
+            const hasDecisionLabel = Array.from(currentLabels).some(l =>
+              resolvedPrefixes.some(pfx => l === pfx || l.startsWith(pfx))
+            );
+            if (hasDecisionLabel && currentLabels.has('status: needs-triage')) {
+              await github.rest.issues.removeLabel({
+                owner, repo, issue_number, name: 'status: needs-triage'
+              });
+              core.info(`Cleared status: needs-triage on #${issue_number} after triage decision.`);
+            }
+
+            if (action !== 'opened' && action !== 'reopened') {
+              return;
+            }
+
+            const toAdd = new Set();
+
+            // 2. Ensure `status: needs-triage` on newly opened/reopened issues without priority/decision.
+            if (!hasDecisionLabel && !currentLabels.has('status: needs-triage')) {
+              toAdd.add('status: needs-triage');
+            }
+
+            // 3. Parse structured Issue Form dropdown sections first (`### Heading\n\nValue`)
+            function extractSection(heading) {
+              const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const re = new RegExp(`^###\\s+${escaped}\\s*\\n+([^\\n#]+)`, 'm');
+              const m = body.match(re);
+              return m ? m[1].trim() : '';
+            }
+
+            const compRaw = (
+              extractSection('Affected Component / Crate') ||
+              extractSection('Target Component / Crate') ||
+              extractSection('Affected Layer / Crate')
+            ).toLowerCase();
+
+            if (compRaw.includes('maint-core')) toAdd.add('area: core');
+            if (compRaw.includes('maint-win32') || compRaw.includes('defender') || compRaw.includes('wmi')) toAdd.add('area: win32');
+            if (compRaw.includes('maint-analytics') || compRaw.includes('autogc') || compRaw.includes('audit')) toAdd.add('area: analytics');
+            if (compRaw.includes('maint-cli') || compRaw.includes('mcp')) toAdd.add('area: cli');
+            if (compRaw.includes('maintd-') || compRaw.includes('daemon')) toAdd.add('area: daemons');
+            if (compRaw.includes('bench') || compRaw.includes('binary size') || compRaw.includes('microbenchmark') || compRaw.includes('sandboxcli') || compRaw.includes('livehost')) {
+              toAdd.add('area: bench');
+            }
+            if (compRaw.includes('docs')) toAdd.add('area: docs');
+            if (compRaw.includes('ci')) toAdd.add('area: ci');
+
+            // 4. Fallback keyword inference for blank/untemplated or cross-cutting issues
+            if (/\b(maint-win32|msft_mppreference|win32|ioctl|usn_journal|mft|wmi|pdh|wof|defender)\b/.test(lowText)) toAdd.add('area: win32');
+            if (/\b(maint-analytics|autogc|kondo|lzx|dedup|governor|clean_catalog|dev drive)\b/.test(lowText)) toAdd.add('area: analytics');
+            if (/\b(maint-core|pathprefixtrie|probeir|ssot|policy\.json|configsnapshotcache)\b/.test(lowText)) toAdd.add('area: core');
+            if (/\b(maint-cli|maint-dev|mcp_server|ops_release|ops_git|ops_changelog|uac-batch)\b/.test(lowText)) toAdd.add('area: cli');
+            if (/\b(maintd-sys|maintd-user|schtasks|scheduled task)\b/.test(lowText)) toAdd.add('area: daemons');
+            if (/\b(zizmor|scorecard|workflow|release\.yml|ci\.yml|dependabot|actions\/)\b/.test(lowText)) toAdd.add('area: ci');
+
+            const sevRaw = extractSection('Severity').toLowerCase();
+            const hasPriority = Array.from(currentLabels).some(l => l.startsWith('priority:'));
+            if (!hasPriority) {
+              if (sevRaw.startsWith('p0')) toAdd.add('priority: P0-critical');
+              else if (sevRaw.startsWith('p1')) toAdd.add('priority: P1-high');
+              else if (sevRaw.startsWith('p2')) toAdd.add('priority: P2-medium');
+              else if (sevRaw.startsWith('p3')) toAdd.add('priority: P3-low');
+            }
+
+            if (/^\[bug\]/i.test(title) || lowText.includes('panic') || lowText.includes('regression')) {
+              if (!currentLabels.has('bug') && !currentLabels.has('enhancement')) toAdd.add('bug');
+            }
+            if (/^\[perf\]/i.test(title)) {
+              toAdd.add('performance');
+              toAdd.add('benchmark');
+            }
+            if (/\b(uac|privilege|elevation|access denied|pathprefixtrie|protected_prefixes|bypass)\b/.test(lowText)) {
+              toAdd.add('security-boundary');
+            }
+
+            // Remove any already-present labels before calling API
+            const newLabels = Array.from(toAdd).filter(l => !currentLabels.has(l));
+            if (newLabels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner, repo, issue_number, labels: newLabels
+              });
+            }
+
+            // 5. Post friendly triage guidance once on `opened` when info is sparse or touches security boundary
+            if (action === 'opened') {
+              const isSparse = body.trim().length < 120;
+              const isSecurityMention = /\b(vulnerability|privilege escalation|sandbox escape|security advisory|cve-)\b/.test(lowText);
+              if (isSparse || isSecurityMention) {
+                const marker = '<!-- maint-issue-triage-bot -->';
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner, repo, issue_number, per_page: 100
+                });
+                if (!comments.some(c => c.body && c.body.includes(marker))) {
+                  const lines = [
+                    marker,
+                    'Thanks for opening this issue! Automated triage applied initial labels based on your report.',
+                    '',
+                  ];
+                  if (isSecurityMention) {
+                    lines.push('- :shield: **Security notice**: If this involves an exploitable privilege-boundary or sandbox bypass, please report it privately via **Security Advisories** instead of public issues.');
+                  }
+                  if (isSparse) {
+                    lines.push('- :mag: **Helpful diagnostics**: Please include redacted `maint audit --scope Quick --no-wsl --format json` (or `maint.exe --version` + OS Integrity Level) so maintainers can reproduce quickly.');
+                  }
+                  await github.rest.issues.createComment({
+                    owner, repo, issue_number, body: lines.join('\n')
+                  });
+                }
+              }
+            }

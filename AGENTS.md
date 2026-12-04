@@ -57,7 +57,8 @@ pc-maintenance-rs/
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs
 │   ├── benchmarking.{md,zh-CN.md}              # 3-layer benchmark & anti-flake rules
 │   └── releases/                               # Immutable SemVer release dossiers (v0.2.0..vX.Y.Z)
-└── .github/workflows/    # ci.yml, bench.yml, release.yml, security-audit.yml, pr-review.yml, codeql.yml, scorecard.yml
+├── .github/              # labels.yml, labeler.yml, ISSUE_TEMPLATE, dependabot.yml, workflows/
+│   └── workflows/        # ci, bench, release, security-audit, pr-review, labeler, labels-sync, issue-triage, stale, codeql, scorecard
 ```
 
 ---

@@ -58,3 +58,12 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 ```
 
 若改动涉及多个模块或性能优化，请在 Git Commit 正文中列出简洁真实的要点列表，以便 `maint-dev changelog` 与 `docs/releases/vX.Y.Z.md` 自动生成可溯源的发布档案。
+
+---
+
+## PR 审查、Issue 自动分诊与发行版打标规范
+
+- **PR 标题与自动打标**：PR 标题须遵循 Conventional Commits（`<type>(<scope>): <subject>`）。`.github/labeler.yml`（`actions/labeler`）按变更 Crate 路径自动标定 `area:*`，`pr-review.yml` 同步执行中英双语文档配对检查、`CON-*` SSOT 提示、`size/*` 分级、`breaking-change` 识别与新增 `unsafe` 审查提示。
+- **标签体系 SSOT**：全仓库标准标签集中声明于 `.github/labels.yml`，由 `labels-sync.yml` 幂等同步。
+- **Issue 自动分诊**：`.github/ISSUE_TEMPLATE/*.yml` 结构化字段在开启 Issue 时由 `issue-triage.yml` 自动分配 `area:*`、`priority:*` 与 `status: needs-triage`；待维护者标记优先级或分诊结论后自动摘除 `needs-triage`。
+- **附注 Tag 与不可变发行版**：生产发布标签（`vX.Y.Z`）必须为 **Annotated Tag**（`git tag -a vX.Y.Z -m "Release vX.Y.Z"`），且版本须与 `Cargo.toml` 和 `CHANGELOG.md` 严格一致，通过 `maint-dev git push --tag vX.Y.Z --approve` 单标签防限流推送。`.github/workflows/release.yml` 采用单次构建（`maint-dev release --reuse-prebuilt-bins`）、两段式 Draft 创建 → SLSA 溯源签名 → 转正发布流程以契合 Immutable Releases。

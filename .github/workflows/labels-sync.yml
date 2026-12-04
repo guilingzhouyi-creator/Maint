@@ -1,0 +1,109 @@
+name: Label Taxonomy Sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/labels.yml"
+      - ".github/workflows/labels-sync.yml"
+  workflow_dispatch:
+    inputs:
+      prune:
+        description: "Delete repository labels not declared in .github/labels.yml"
+        required: true
+        default: false
+        type: boolean
+
+permissions: read-all
+
+concurrency:
+  group: labels-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Sync .github/labels.yml to Repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Parse .github/labels.yml into JSON
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby -ryaml -rjson -e '
+            raw = YAML.load_file(".github/labels.yml")
+            raise "expected array in .github/labels.yml" unless raw.is_a?(Array)
+            File.write(File.join(ENV.fetch("RUNNER_TEMP"), "labels.json"), JSON.generate(raw))
+          '
+
+      - name: Idempotently upsert repository labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          LABELS_JSON_PATH: ${{ runner.temp }}/labels.json
+          PRUNE_UNKNOWN: ${{ inputs.prune || 'false' }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { owner, repo } = context.repo;
+            const desired = JSON.parse(fs.readFileSync(process.env.LABELS_JSON_PATH, 'utf8'));
+            const prune = process.env.PRUNE_UNKNOWN === 'true';
+
+            const existing = await github.paginate(github.rest.issues.listLabelsForRepo, {
+              owner, repo, per_page: 100
+            });
+            const byLower = new Map(existing.map(l => [l.name.toLowerCase(), l]));
+            const desiredLower = new Set();
+
+            let created = 0;
+            let updated = 0;
+            for (const item of desired) {
+              const name = String(item.name || '').trim();
+              const color = String(item.color || '').replace(/^#/, '').toLowerCase();
+              const description = String(item.description || '').trim();
+              if (!name || !/^[0-9a-f]{6}$/.test(color)) {
+                core.setFailed(`Invalid label entry: ${JSON.stringify(item)}`);
+                return;
+              }
+              const low = name.toLowerCase();
+              desiredLower.add(low);
+              const cur = byLower.get(low);
+              if (!cur) {
+                await github.rest.issues.createLabel({ owner, repo, name, color, description });
+                created++;
+                core.info(`Created label: ${name}`);
+              } else if (
+                cur.name !== name ||
+                cur.color.toLowerCase() !== color ||
+                (cur.description || '') !== description
+              ) {
+                await github.rest.issues.updateLabel({
+                  owner, repo, name: cur.name, new_name: name, color, description
+                });
+                updated++;
+                core.info(`Updated label: ${name}`);
+              }
+            }
+
+            let deleted = 0;
+            if (prune) {
+              for (const cur of existing) {
+                if (!desiredLower.has(cur.name.toLowerCase())) {
+                  await github.rest.issues.deleteLabel({ owner, repo, name: cur.name });
+                  deleted++;
+                  core.info(`Pruned undeclared label: ${cur.name}`);
+                }
+              }
+            }
+
+            core.summary
+              .addHeading('Label Taxonomy Sync')
+              .addRaw(`Declared: **${desired.length}** | Created: **${created}** | Updated: **${updated}** | Pruned: **${deleted}**`)
+              .write();
