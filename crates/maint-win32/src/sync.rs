@@ -17,14 +17,13 @@ use windows_sys::Win32::System::Threading::{
 const MUTEX_SYNCHRONIZE: u32 = 0x0010_0000;
 
 /// Owned Windows Named Mutex guard with symmetric `ReleaseMutex` + `CloseHandle` on drop.
+/// Deliberately `!Send + !Sync` because Win32 mutex ownership is thread-affine.
 pub struct NamedMutex {
     handle: HANDLE,
     acquired: bool,
     created_new: bool,
+    _not_send_sync: std::marker::PhantomData<*const ()>,
 }
-
-// SAFETY: Win32 mutex handles created/opened without thread affinity restrictions can be released on the acquiring owner thread.
-unsafe impl Send for NamedMutex {}
 
 impl NamedMutex {
     /// Acquire or wait up to `timeout_ms` on an existing/newly-created named mutex.
@@ -52,6 +51,7 @@ impl NamedMutex {
                 handle: h,
                 acquired: true,
                 created_new,
+                _not_send_sync: std::marker::PhantomData,
             }));
         }
         // SAFETY: we are not taking ownership so close handle before returning None/Err.
@@ -169,18 +169,22 @@ impl NamedEvent {
             bInheritHandle: 0,
         };
         let wide = to_wide_null(name);
-        // SAFETY: `sa` points to valid SD until after `CreateEventW`; freed immediately below.
+        // SAFETY: `sa` points to valid SD until after `CreateEventW`; capture error code before `LocalFree`.
         let h = unsafe { CreateEventW(&raw const sa, 0, 0, wide.as_ptr()) };
+        let err_code = if h.is_null() || h == INVALID_HANDLE_VALUE {
+            // SAFETY: immediate error code after CreateEventW before `LocalFree` clears LastError.
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
         // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
         unsafe {
             let _ = LocalFree(sd);
         }
         if h.is_null() || h == INVALID_HANDLE_VALUE {
-            // SAFETY: immediate error code after CreateEventW.
-            let code = unsafe { GetLastError() };
             return Err(MaintError::Win32 {
                 api: "CreateEventW",
-                code,
+                code: err_code,
                 detail: name.to_owned(),
             });
         }

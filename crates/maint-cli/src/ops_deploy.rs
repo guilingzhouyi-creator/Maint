@@ -15,7 +15,7 @@ use maint_core::{
     append_deployment_ledger_jsonl, extract_version_section, find_repo_root_near,
     parse_deployment_ledger, render_deployments_index_markdown,
     rewrite_unresolvable_doc_links_for_doc, rewrite_unresolvable_doc_links_for_prod,
-    sha256_hex_file, DeploymentLedgerEntry, SemVer3, TempSandboxDir,
+    sha256_hex_file, DeploymentLedgerEntry, MaintError, SemVer3, TempSandboxDir,
 };
 use maint_win32::hidden_command;
 use maint_win32::memory_pdh::snapshot_processes;
@@ -97,10 +97,11 @@ pub(crate) fn probe_binary_version(exe: &Path) -> anyhow::Result<maint_core::Sem
         if !is_sys_daemon || maint_win32::is_current_process_admin() {
             let cli_ver = probe_cli_version(exe)?;
             if cli_ver != pe_ver {
-                anyhow::bail!(
+                return Err(MaintError::InvalidConfig(format!(
                     "version drift inside {}: PE FileVersion={pe_ver}, CLI --version={cli_ver}",
                     exe.display()
-                );
+                ))
+                .into());
             }
         }
         return Ok(pe_ver);
@@ -111,11 +112,12 @@ pub(crate) fn probe_binary_version(exe: &Path) -> anyhow::Result<maint_core::Sem
 fn probe_cli_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
     let out = hidden_command(exe).arg("--version").output()?;
     if !out.status.success() {
-        anyhow::bail!(
-            "{} --version failed with code {:?}",
-            exe.display(),
-            out.status.code()
-        );
+        return Err(MaintError::ExternalCommand {
+            cmd: format!("{} --version", exe.display()),
+            exit_code: out.status.code().unwrap_or(1),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        }
+        .into());
     }
     let txt = String::from_utf8_lossy(&out.stdout);
     let token = txt.split_whitespace().last().unwrap_or("");
@@ -136,25 +138,46 @@ pub(crate) fn detect_target_toolchain() -> &'static str {
     }
 }
 
+#[derive(Serialize)]
+struct BuildManifestSemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildManifest {
+    schema: u32,
+    version: String,
+    semver: BuildManifestSemVer,
+    built_at: String,
+    git_commit: String,
+    toolchain: &'static str,
+    zero_test: bool,
+    files: BTreeMap<String, serde_json::Value>,
+}
+
 pub(crate) fn build_manifest_value(
     version: maint_core::SemVer3,
     repo_root: Option<&Path>,
     manifest_files: BTreeMap<String, serde_json::Value>,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "schema": 3,
-        "version": version.to_string(),
-        "semver": {
-            "major": version.major,
-            "minor": version.minor,
-            "patch": version.patch,
+    serde_json::to_value(BuildManifest {
+        schema: 3,
+        version: version.to_string(),
+        semver: BuildManifestSemVer {
+            major: version.major,
+            minor: version.minor,
+            patch: version.patch,
         },
-        "builtAt": maint_core::now_iso_utc(),
-        "gitCommit": resolve_git_short_rev(repo_root),
-        "toolchain": detect_target_toolchain(),
-        "zeroTest": true,
-        "files": manifest_files,
+        built_at: maint_core::now_iso_utc(),
+        git_commit: resolve_git_short_rev(repo_root),
+        toolchain: detect_target_toolchain(),
+        zero_test: true,
+        files: manifest_files,
     })
+    .unwrap_or(serde_json::Value::Null)
 }
 
 fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()> {
@@ -181,10 +204,11 @@ fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()>
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
         {
-            anyhow::bail!(
+            return Err(MaintError::InvalidConfig(format!(
                 "refusing deployment containing .pdb symbol file: {}",
                 p.display()
-            );
+            ))
+            .into());
         }
     }
     Ok(())
@@ -342,18 +366,20 @@ pub(crate) fn run_deploy_rollback(
     let last_good_dir = target_home.join(catalog::REL_LAST_GOOD_BACKUP);
     let backup_maint = last_good_dir.join(catalog::REL_BIN_DIR).join("maint.exe");
     if !backup_maint.is_file() {
-        anyhow::bail!(
+        return Err(MaintError::InvalidConfig(format!(
             "no rollback snapshot found under {}",
             last_good_dir.display()
-        );
+        ))
+        .into());
     }
     let mut sync_pairs = Vec::new();
     collect_backup_sync_pairs(&last_good_dir, &last_good_dir, target_home, &mut sync_pairs)?;
     if sync_pairs.is_empty() {
-        anyhow::bail!(
+        return Err(MaintError::InvalidConfig(format!(
             "rollback snapshot under {} is empty",
             last_good_dir.display()
-        );
+        ))
+        .into());
     }
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
@@ -412,7 +438,12 @@ pub(crate) fn run_deploy_rollback(
     let _ = fs::remove_file(plan_path.with_extension("done"));
     let uac = uac_res?;
     if !uac.ok {
-        anyhow::bail!("rollback uac-batch failed: {}", uac.errors.join("; "));
+        return Err(MaintError::ExternalCommand {
+            cmd: "uac-batch(rollback)".to_owned(),
+            exit_code: 1,
+            stderr: uac.errors.join("; "),
+        }
+        .into());
     }
 
     let deployed_maint = target_home.join(catalog::REL_BIN_DIR).join("maint.exe");
@@ -485,10 +516,11 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .or_else(|| cur_exe.parent().map(Path::to_path_buf))
         .ok_or_else(|| anyhow::anyhow!("cannot resolve source binary directory"))?;
     if !source_bin_dir.is_dir() {
-        anyhow::bail!(
+        return Err(MaintError::InvalidConfig(format!(
             "missing source binary directory: {}",
             source_bin_dir.display()
-        );
+        ))
+        .into());
     }
 
     let pol_cfg = maint_core::global_policy_pool()
@@ -501,11 +533,14 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let bins = catalog::CORE_BINARIES;
     check_no_pdbs_in(&source_bin_dir, true)?;
 
-    let src_maint = source_bin_dir.join("maint.exe");
+    let src_maint = source_bin_dir.join(catalog::BIN_MAINT_EXE);
     let help_out = hidden_command(&src_maint).arg("--help").output()?;
     let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
     if help_txt.contains("self-test") || help_txt.contains("selftest") {
-        anyhow::bail!("refusing release maint.exe exposing self-test route");
+        return Err(MaintError::InvalidConfig(
+            "refusing release maint.exe exposing self-test route".to_owned(),
+        )
+        .into());
     }
 
     let stage_td = TempSandboxDir::create(catalog::TEMP_STAGE_PREFIX)?;
@@ -538,7 +573,11 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                 scope.spawn(move || -> anyhow::Result<StagedBinaryArtifact<'_>> {
                     let bp = sdir.join(b);
                     if !bp.is_file() {
-                        anyhow::bail!("missing release binary: {}", bp.display());
+                        return Err(MaintError::InvalidConfig(format!(
+                            "missing release binary: {}",
+                            bp.display()
+                        ))
+                        .into());
                     }
                     let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
                     let ver = probe_binary_version(&bp)?;
@@ -574,11 +613,11 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .ok_or_else(|| anyhow::anyhow!("no staged binaries resolved"))?;
     for art in &staged_bins {
         if art.ver != maint_ver {
-            anyhow::bail!(
+            return Err(MaintError::InvalidConfig(format!(
                 "version mismatch across staged release binaries: maint.exe is {maint_ver}, {} is {}",
-                art.name,
-                art.ver
-            );
+                art.name, art.ver
+            ))
+            .into());
         }
     }
 
@@ -602,14 +641,19 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                 out_md: None,
             })?;
             if !rep.ok {
-                anyhow::bail!(
-                    "pre-deploy sandbox benchmark gate failed (failures={})",
-                    rep.fail_count
-                );
+                return Err(MaintError::ExternalCommand {
+                    cmd: "bench(pre-deploy-sandbox)".to_owned(),
+                    exit_code: 1,
+                    stderr: format!("failures={}", rep.fail_count),
+                }
+                .into());
             }
         }
         #[cfg(not(feature = "dev-ops"))]
-        anyhow::bail!("deploy --run-bench requires maint-dev (--features dev-ops)");
+        return Err(MaintError::InvalidConfig(
+            "deploy --run-bench requires maint-dev (--features dev-ops)".to_owned(),
+        )
+        .into());
     }
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
@@ -1013,7 +1057,12 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let _ = fs::remove_file(plan_path.with_extension("done"));
     let uac = uac_res?;
     if !uac.ok {
-        anyhow::bail!("deploy uac-batch failed: {}", uac.errors.join("; "));
+        return Err(MaintError::ExternalCommand {
+            cmd: "uac-batch(deploy)".to_owned(),
+            exit_code: 1,
+            stderr: uac.errors.join("; "),
+        }
+        .into());
     }
 
     if cleanup_legacy {

@@ -126,9 +126,22 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             });
         }
 
-        let sampler = PdhSampler::open_system_monitor(false).ok();
+        static GOV_PDH_SAMPLER: std::sync::OnceLock<std::sync::Mutex<Option<PdhSampler>>> =
+            std::sync::OnceLock::new();
+        let sampler_mtx = GOV_PDH_SAMPLER.get_or_init(|| std::sync::Mutex::new(None));
+        let mut sampler = sampler_mtx
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .or_else(|| PdhSampler::open_system_monitor(false).ok());
         let io_t0 = Instant::now();
-        let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
+        let t0 = match sampler.as_ref().and_then(|s| s.collect().ok()) {
+            Some(v) => Some(v),
+            None => {
+                sampler = PdhSampler::open_system_monitor(false).ok();
+                sampler.as_ref().and_then(|s| s.collect().ok())
+            }
+        };
         let win_start = Instant::now();
         // Run lightweight Win32 probes directly instead of spawning OS threads, overlapping heavier snapshot calls with the 500ms PDH delta window.
         let pwr_idle = query_power_and_idle_status();
@@ -162,6 +175,11 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .unwrap_or(1);
         let procs_soa = snapshot_processes_soa();
         let t1 = sampler.as_ref().and_then(|smp| smp.collect().ok());
+        if let (Some(smp), Ok(mut g)) = (sampler, sampler_mtx.lock()) {
+            if g.is_none() {
+                *g = Some(smp);
+            }
+        }
         let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
 
         let delta = match (&t0, &t1) {
@@ -797,13 +815,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             let c_free_val = c_free.unwrap_or(999.0);
             let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {
                 policy.resolved_dev_drive_prefix().and_then(|dd| {
-                    let want = dd.trim_end_matches(['\\', '/']).to_owned();
-                    maint_win32::filesystem_ntfs::query_fixed_volumes()
-                        .into_iter()
+                    let want = dd.trim_end_matches(['\\', '/']);
+                    fixed_vols
+                        .iter()
                         .find(|v| {
                             v.drive
                                 .trim_end_matches(['\\', '/'])
-                                .eq_ignore_ascii_case(&want)
+                                .eq_ignore_ascii_case(want)
                         })
                         .map(|v| v.size_gb)
                 })

@@ -16,7 +16,7 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 
 const RPC_C_AUTHN_WINNT_U32: u32 = 10;
@@ -250,8 +250,12 @@ pub fn query_defender_preference_wmi() -> Option<DefenderPreferenceWmi> {
     .ok()?;
     let mut objs: [Option<IWbemClassObject>; 1] = [None];
     let mut ret = 0u32;
-    // SAFETY: fetches first `MSFT_MpPreference` instance if accessible.
-    let ok = unsafe { enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_ok() && ret > 0 };
+    // SAFETY: fetches first `MSFT_MpPreference` instance if accessible with bounded timeout.
+    let ok = unsafe {
+        enm.Next(crate::constants::WMI_NEXT_TIMEOUT_MS, &mut objs, &mut ret)
+            .is_ok()
+            && ret > 0
+    };
     if !ok {
         return None;
     }
@@ -425,7 +429,11 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
             loop {
                 let mut objs: [Option<IWbemClassObject>; 1] = [None];
                 let mut ret = 0u32;
-                if enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_err() || ret == 0 {
+                if enm
+                    .Next(crate::constants::WMI_NEXT_TIMEOUT_MS, &mut objs, &mut ret)
+                    .is_err()
+                    || ret == 0
+                {
                     break;
                 }
                 if let Some(obj) = &objs[0] {
@@ -469,7 +477,11 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
         loop {
             let mut objs: [Option<IWbemClassObject>; 1] = [None];
             let mut ret = 0u32;
-            if enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_err() || ret == 0 {
+            if enm
+                .Next(crate::constants::WMI_NEXT_TIMEOUT_MS, &mut objs, &mut ret)
+                .is_err()
+                || ret == 0
+            {
                 break;
             }
             if let Some(obj) = &objs[0] {
@@ -546,7 +558,11 @@ pub fn query_video_controllers() -> Vec<VideoAdapterStatus> {
         loop {
             let mut objs: [Option<IWbemClassObject>; 1] = [None];
             let mut ret = 0u32;
-            if enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_err() || ret == 0 {
+            if enm
+                .Next(crate::constants::WMI_NEXT_TIMEOUT_MS, &mut objs, &mut ret)
+                .is_err()
+                || ret == 0
+            {
                 break;
             }
             if let Some(obj) = &objs[0] {
@@ -564,76 +580,40 @@ pub fn query_video_controllers() -> Vec<VideoAdapterStatus> {
     out
 }
 
-/// Query mounted volumes from `MSFT_Volume` combined with `GetVolumeInformationByHandleW` Dev Drive detection.
+/// Query mounted fixed volumes via pure Win32 (`GetLogicalDriveStringsW` + `GetVolumeInformationByHandleW`),
+/// avoiding slow `MSFT_Volume` WMI COM roundtrips.
 #[must_use]
 pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
-    let _com = init_com_security_guard();
     let mut out = Vec::new();
-    let Ok(svc) = connect_wmi_namespace(r"root\Microsoft\Windows\Storage") else {
-        return out;
-    };
-    let wql = BSTR::from("WQL");
-    let q =
-        BSTR::from("SELECT DriveLetter, FileSystem, FileSystemType, HealthStatus FROM MSFT_Volume");
-    // SAFETY: read-only Storage WMI enumeration.
-    let Ok(enm) = (unsafe {
-        svc.ExecQuery(
-            &wql,
-            &q,
-            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-            None,
-        )
-    }) else {
-        return out;
-    };
-    loop {
-        let mut objs: [Option<IWbemClassObject>; 1] = [None];
-        let mut ret = 0u32;
-        // SAFETY: iterates returned WMI instances cleanly until exhausted.
-        let ok = unsafe { enm.Next(WBEM_INFINITE, &mut objs, &mut ret).is_ok() && ret > 0 };
-        if !ok {
-            break;
-        }
-        let Some(obj) = &objs[0] else {
-            continue;
-        };
-        let dl_raw = get_prop_str(obj, "DriveLetter");
-        let dl_char = dl_raw
-            .chars()
-            .find(|c| c.is_ascii_alphabetic())
-            .or_else(|| {
-                let code = get_prop_i64(obj, "DriveLetter", 0);
-                u32::try_from(code)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .filter(|c| c.is_ascii_alphabetic())
-            });
-        let Some(ch) = dl_char else {
+    for vol in crate::filesystem_ntfs::query_fixed_volumes() {
+        let Some(ch) = vol.drive.chars().find(|c| c.is_ascii_alphabetic()) else {
             continue;
         };
         let drive_letter = format!("{}:", ch.to_ascii_uppercase());
-        let mut filesystem = get_prop_str(obj, "FileSystem");
-        let file_system_type = get_prop_i64(obj, "FileSystemType", 0);
-        let health_status = get_prop_i64(obj, "HealthStatus", 5);
         let root_str = format!("{drive_letter}\\");
+        let root_path = Path::new(&root_str);
         let (fs_handle, volume_flags) =
-            crate::wof::query_volume_fs_flags_by_handle(Path::new(&root_str))
-                .unwrap_or_else(|| (filesystem.clone(), 0));
-        if filesystem.is_empty() && !fs_handle.is_empty() {
-            filesystem = fs_handle;
-        }
-        let dev_volume_flag = crate::wof::query_is_persistent_dev_volume(Path::new(&root_str));
+            crate::wof::query_volume_fs_flags_by_handle(root_path).unwrap_or((vol.fs, 0));
+        let filesystem = fs_handle;
+        let file_system_type = if filesystem.eq_ignore_ascii_case("ReFS") {
+            15
+        } else if filesystem.eq_ignore_ascii_case("NTFS") {
+            14
+        } else {
+            0
+        };
+        let dev_volume_flag = crate::wof::query_is_persistent_dev_volume(root_path);
         let is_dev_drive = dev_volume_flag == Some(true)
             || file_system_type == 15
             || filesystem.eq_ignore_ascii_case("ReFS");
         let defender_async_filter = is_dev_drive.then(|| {
             let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
             let pol_dis: u32 = hklm
-                .open_subkey(r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection")
+                .open_subkey(crate::constants::REG_DEFENDER_POLICIES_RTP_SUBKEY)
                 .and_then(|k| k.get_value::<u32, _>("DisableAsyncScanOnDevDrive"))
                 .unwrap_or(0);
             let rtp = hklm
-                .open_subkey(r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection")
+                .open_subkey(crate::constants::REG_DEFENDER_RTP_SUBKEY)
                 .ok();
             let rtp_dis: u32 = rtp
                 .as_ref()
@@ -650,7 +630,7 @@ pub fn query_volumes_devdrive_info() -> Vec<VolumeDevDriveInfo> {
             filesystem,
             file_system_type,
             volume_flags,
-            health_status,
+            health_status: 0,
             is_dev_drive,
             dev_volume_flag,
             defender_async_filter,

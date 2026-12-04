@@ -21,6 +21,7 @@ pub const CREATE_NO_WINDOW_FLAG: u32 = WIN_CREATE_NO_WINDOW_FLAG;
 pub enum WinKnownFolder {
     Profile,
     LocalAppData,
+    LocalAppDataLow,
     RoamingAppData,
     ProgramData,
     Windows,
@@ -31,13 +32,14 @@ pub enum WinKnownFolder {
 pub fn resolve_known_folder_path(folder: WinKnownFolder) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
-        FOLDERID_Windows, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow, FOLDERID_Profile, FOLDERID_ProgramData,
+        FOLDERID_RoamingAppData, FOLDERID_Windows, SHGetKnownFolderPath,
     };
     const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000;
     let rfid = match folder {
         WinKnownFolder::Profile => &FOLDERID_Profile,
         WinKnownFolder::LocalAppData => &FOLDERID_LocalAppData,
+        WinKnownFolder::LocalAppDataLow => &FOLDERID_LocalAppDataLow,
         WinKnownFolder::RoamingAppData => &FOLDERID_RoamingAppData,
         WinKnownFolder::ProgramData => &FOLDERID_ProgramData,
         WinKnownFolder::Windows => &FOLDERID_Windows,

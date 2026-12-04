@@ -340,3 +340,42 @@ fn execute_git_commit_handles_clean_dirty_unstaged_and_disallowed_repos() {
     );
     assert!(r4.is_err());
 }
+
+#[test]
+fn uac_worker_blocks_op_id_traversal_and_corrupt_policy_fail_closed() {
+    let Ok(td) = tempfile::tempdir() else {
+        return;
+    };
+    let root = td.path();
+    let main_dir = root.join("home");
+    assert!(fs::create_dir_all(main_dir.join("config")).is_ok());
+    assert!(fs::write(main_dir.join("config").join("policy.json"), "{bad json").is_ok());
+
+    let bad_op_plan = root.join("bad_op.json");
+    assert!(fs::write(
+        &bad_op_plan,
+        serde_json::json!({
+            "schema": 1,
+            "opId": "../../evil",
+            "mainDir": main_dir.display().to_string(),
+        })
+        .to_string()
+    )
+    .is_ok());
+    let op_err = execute_uac_plan_inner(&bad_op_plan);
+    assert_eq!(op_err.err().map(|e| e.exit_code()), Some(30));
+
+    let corrupt_pol_plan = root.join("corrupt_pol.json");
+    assert!(fs::write(
+        &corrupt_pol_plan,
+        serde_json::json!({
+            "schema": 1,
+            "opId": "valid-op-1",
+            "mainDir": main_dir.display().to_string(),
+        })
+        .to_string()
+    )
+    .is_ok());
+    let pol_err = execute_uac_plan_inner(&corrupt_pol_plan);
+    assert!(pol_err.is_err(), "corrupt policy.json must fail-closed");
+}

@@ -1,7 +1,7 @@
 use maint_core::config::{expand_env_vars, DnsHealthState, ElevationRegistry, Policy};
 use maint_core::error::Result;
 use maint_core::math::round_n;
-use maint_win32::doh::verify_ports_contract;
+use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
 use maint_win32::filesystem_ntfs::get_physical_file_size;
 use maint_win32::memory_pdh::WinProcessInfo;
 use maint_win32::network_win::{
@@ -11,7 +11,31 @@ use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use maint_win32::sync::NamedMutex;
 use maint_win32::sys_info::query_defender_telemetry;
 use maint_win32::win_tasks::query_all_tasks;
+use serde::Serialize;
 use serde_json::{json, Value};
+
+#[derive(Serialize)]
+struct TcpSocketsSummary {
+    total: usize,
+    listen: usize,
+    established: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkSectionReport {
+    supervisor_mutex_alive: bool,
+    proxy_bridge_running: bool,
+    win_divert_state: String,
+    win_divert_running: bool,
+    clash_online: bool,
+    wildcard_violations: Vec<u16>,
+    tcp_sockets: TcpSocketsSummary,
+    verify_ports: Option<PortsVerifyReport>,
+    doh_configured: bool,
+    doh_failures: u32,
+    primary_ipv4_dns: Vec<String>,
+}
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,10 +43,13 @@ use walkdir::WalkDir;
 
 const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
 
-pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {
+pub(super) fn discover_host_vhdx_and_largest_wsl(
+    localapp: &str,
+) -> (Vec<Value>, Option<(PathBuf, f64, f64)>) {
     let mut seen = HashSet::new();
     let mut out: Vec<(u64, Value)> = Vec::new();
-    let mut inspect_file = |kind: &str, p: PathBuf| {
+    let mut best_wsl: Option<(PathBuf, u64, u64)> = None;
+    let mut inspect_file = |kind: &str, p: PathBuf, track_best_wsl: bool| {
         if !p.is_file() {
             return;
         }
@@ -32,6 +59,9 @@ pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {
         }
         let log_b = p.metadata().map(|m| m.len()).unwrap_or(0);
         let phy_b = get_physical_file_size(&p).unwrap_or(log_b);
+        if track_best_wsl && best_wsl.as_ref().is_none_or(|b| log_b > b.1) {
+            best_wsl = Some((p.clone(), log_b, phy_b));
+        }
         let log_gb = round_n(log_b as f64 / 1_073_741_824.0, 2);
         let phy_gb = round_n(phy_b as f64 / 1_073_741_824.0, 2);
         out.push((
@@ -51,11 +81,11 @@ pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {
         ("docker_desktop_data", r"Docker\wsl\disk\docker_data.vhdx"),
         ("docker_wsl_data", r"Docker\wsl\data\ext4.vhdx"),
     ] {
-        inspect_file(kind, base.join(rel));
+        inspect_file(kind, base.join(rel), false);
     }
-    for (kind, sub, depth) in [
-        ("wsl2", "wsl", 3usize),
-        ("wsl_store_pkg", "Packages", 3usize),
+    for (kind, sub, depth, track_best) in [
+        ("wsl2", "wsl", 3usize, true),
+        ("wsl_store_pkg", "Packages", 3usize, false),
     ] {
         let root = base.join(sub);
         if root.is_dir() {
@@ -66,42 +96,25 @@ pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {
                         .to_string_lossy()
                         .eq_ignore_ascii_case("ext4.vhdx")
                 {
-                    inspect_file(kind, ent.into_path());
+                    inspect_file(kind, ent.into_path(), track_best);
                 }
             }
         }
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.0));
-    out.into_iter().map(|(_, v)| v).collect()
-}
-
-pub(super) fn find_largest_wsl_vhdx(localapp: &str) -> Option<(PathBuf, f64, f64)> {
-    let mut best: Option<(PathBuf, u64, u64)> = None;
-    let wsl_root = Path::new(localapp).join("wsl");
-    if wsl_root.is_dir() {
-        for ent in WalkDir::new(&wsl_root).max_depth(3).into_iter().flatten() {
-            if ent.file_type().is_file()
-                && ent
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("ext4.vhdx")
-            {
-                let p = ent.path().to_path_buf();
-                let log_b = ent.metadata().map(|m| m.len()).unwrap_or(0);
-                let phy_b = get_physical_file_size(&p).unwrap_or(log_b);
-                if best.as_ref().is_none_or(|b| log_b > b.1) {
-                    best = Some((p, log_b, phy_b));
-                }
-            }
-        }
-    }
-    best.map(|(p, l, ph)| {
+    let largest_wsl = best_wsl.map(|(p, l, ph)| {
         (
             p,
             round_n(l as f64 / 1_073_741_824.0, 2),
             round_n(ph as f64 / 1_073_741_824.0, 2),
         )
-    })
+    });
+    (out.into_iter().map(|(_, v)| v).collect(), largest_wsl)
+}
+
+#[cfg(test)]
+pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {
+    discover_host_vhdx_and_largest_wsl(localapp).0
 }
 
 #[derive(Debug, Clone, Default)]
@@ -225,7 +238,8 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
             }
         }));
     }
-    let ports_rep = verify_ports_contract(&proxy_dir).ok();
+    let (tcp_rows, tcp_stats) = query_tcp_table();
+    let ports_rep = verify_ports_contract_with_tcp(&proxy_dir, &tcp_rows).ok();
     let sup_mtx = policy.network_profile.resolved_supervisor_mutex().trim();
     let mtx_alive = if sup_mtx.is_empty() {
         false
@@ -261,7 +275,6 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
             })
     });
 
-    let (tcp_rows, tcp_stats) = query_tcp_table();
     let mut wildcard_ports: Vec<u16> = Vec::new();
     let loopback_only_ports: HashSet<u16> =
         if let Ok(pc) = maint_core::cached_ports_config(&ports_path) {
@@ -295,19 +308,23 @@ pub(super) fn build_network_section(policy: &Policy, procs: &[WinProcessInfo]) -
         .map(|a| a.dns_servers.clone())
         .unwrap_or_default();
 
-    Ok(json!({
-        "supervisorMutexAlive": mtx_alive,
-        "proxyBridgeRunning": pb_proc,
-        "winDivertState": format!("{wd_state:?}"),
-        "winDivertRunning": windivert_running,
-        "clashOnline": clash_proc,
-        "wildcardViolations": wildcard_ports,
-        "tcpSockets": { "total": tcp_stats.total, "listen": tcp_stats.listen, "established": tcp_stats.established },
-        "verifyPorts": ports_rep,
-        "dohConfigured": doh_cfg.is_some(),
-        "dohFailures": doh_health.as_ref().map(|h| h.failures).unwrap_or(0),
-        "primaryIpv4Dns": primary_dns,
-    }))
+    Ok(serde_json::to_value(NetworkSectionReport {
+        supervisor_mutex_alive: mtx_alive,
+        proxy_bridge_running: pb_proc,
+        win_divert_state: format!("{wd_state:?}"),
+        win_divert_running: windivert_running,
+        clash_online: clash_proc,
+        wildcard_violations: wildcard_ports,
+        tcp_sockets: TcpSocketsSummary {
+            total: tcp_stats.total,
+            listen: tcp_stats.listen,
+            established: tcp_stats.established,
+        },
+        verify_ports: ports_rep,
+        doh_configured: doh_cfg.is_some(),
+        doh_failures: doh_health.as_ref().map(|h| h.failures).unwrap_or(0),
+        primary_ipv4_dns: primary_dns,
+    })?)
 }
 
 /// Extract normalized non-Microsoft scheduled task URIs configured with `<RunLevel>HighestAvailable</RunLevel>`.
@@ -339,12 +356,11 @@ pub fn parse_schtasks_xml_highest(xml: &str) -> Vec<String> {
 }
 
 pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value {
-    let (def, tasks_res, orphan_audit, reliability_events, path_collisions, temp_uac_leftovers) =
+    let (def, tasks_res, mut orphan_audit, reliability_events, path_collisions, temp_uac_leftovers) =
         std::thread::scope(|s| {
             let h_def = s.spawn(query_defender_telemetry);
             let h_tasks = s.spawn(query_all_tasks);
-            let h_orph =
-                s.spawn(|| maint_win32::reg_helpers::scan_orphan_registry_tasks_and_path(12));
+            let h_orph = s.spawn(|| maint_win32::reg_helpers::scan_orphan_registry_and_path(12));
             let h_ev = s.spawn(|| maint_win32::sys_info::query_recent_system_events(168, 12));
             let h_col = s.spawn(|| maint_win32::sys_info::scan_path_executable_collisions(12));
             let h_tmp = s.spawn(|| {
@@ -367,6 +383,10 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
                 h_tmp.join().unwrap_or(0),
             )
         });
+
+    if let Ok(ref tasks) = tasks_res {
+        maint_win32::reg_helpers::scan_task_script_orphans(tasks, 12, &mut orphan_audit);
+    }
 
     let reg_path = policy.resolve_cfg_path(
         &policy.elevation_registry_path,

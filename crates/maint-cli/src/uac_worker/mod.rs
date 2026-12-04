@@ -121,26 +121,55 @@ pub struct UacDoneReport {
 /// Execute allowlisted elevated plan (`maint.exe uac-worker --plan <json>`). Requires Administrator token.
 pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     if !is_current_process_admin() {
-        return Err(MaintError::Win32 {
-            api: "CheckTokenMembership",
-            code: 5,
-            detail: "uac-worker requires Administrator token".to_owned(),
-        });
+        return Err(MaintError::RequiresAdmin { op: "uac-worker" });
     }
     execute_uac_plan_inner(plan_path)
 }
 
+fn is_safe_uac_op_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
 pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
     let plan: UacPlan = read_json_no_bom(plan_path)?;
+    let trimmed_op = plan.op_id.trim();
+    if !trimmed_op.is_empty() && !is_safe_uac_op_id(trimmed_op) {
+        return Err(MaintError::InvalidConfig(format!(
+            "unsafe uac opId `{}`",
+            plan.op_id
+        )));
+    }
     let main_dir = if plan.main_dir.trim().is_empty() {
         resolve_maint_home(None, std::env::current_exe().ok().as_deref()).main_dir
     } else {
         PathBuf::from(&plan.main_dir)
     };
-    let mut policy = maint_core::global_policy_pool()
-        .snapshot_for(&main_dir)
-        .map(|s| (*s.policy).clone())
-        .unwrap_or_default();
+    let policy_path = maint_core::HomePaths::new(&main_dir).policy();
+    let mut policy = if policy_path.is_file() {
+        (*maint_core::global_policy_pool()
+            .snapshot_for(&main_dir)?
+            .policy)
+            .clone()
+    } else if !plan.sync_pairs.is_empty() {
+        // Fresh bootstrap deploy where `policy.json` is being materialized by `sync_pairs`.
+        Policy::default()
+    } else {
+        return Err(MaintError::InvalidConfig(format!(
+            "missing policy.json for uac-worker at {}",
+            policy_path.display()
+        )));
+    };
+    let has_destructive_pre_sync = plan.sys_temp
+        || plan.win_update
+        || plan.nvidia_cache
+        || !plan.quarantine_orphan_msi.is_empty();
+    if has_destructive_pre_sync {
+        policy.require_mutation_safelist()?;
+    }
     let out_override = plan
         .out_dir_override
         .as_deref()
@@ -149,10 +178,10 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     let mut out_dir = out_override
         .clone()
         .unwrap_or_else(|| policy.resolved_output_dir());
-    let op_id = if plan.op_id.trim().is_empty() {
+    let op_id = if trimmed_op.is_empty() {
         new_op_id("uac")
     } else {
-        plan.op_id.clone()
+        trimmed_op.to_owned()
     };
 
     let sys_drv = policy.resolved_system_drive();
@@ -228,6 +257,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     );
 
     if !plan.remove_files.is_empty() || !plan.remove_dirs.is_empty() {
+        policy.require_mutation_safelist()?;
         execute_scoped_removals(
             &main_dir,
             &policy,

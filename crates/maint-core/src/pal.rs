@@ -133,6 +133,15 @@ impl FileSystemPort for StdFileSystemPort {
             if meta.file_type().is_symlink() {
                 continue;
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                // Skip NTFS Junctions & reparse points (`is_symlink()` alone returns false for Junctions on Windows).
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    continue;
+                }
+            }
             let modified_utc = meta
                 .modified()
                 .ok()

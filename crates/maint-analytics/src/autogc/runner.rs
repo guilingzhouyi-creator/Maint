@@ -963,6 +963,7 @@ fn run_auto_gc_inner(
                 r_free_gb: r_free,
                 usn_journal_id: c_usn_head.map(|u| u.journal_id),
                 usn_next: c_usn_head.map(|u| u.next_usn),
+                usn_lowest_valid: c_usn_head.map(|u| u.lowest_valid_usn),
                 r_breakdown: if z == ScanZone::DevDrive {
                     r_breakdown.clone()
                 } else {
@@ -970,6 +971,7 @@ fn run_auto_gc_inner(
                 },
                 candidates: z_cands,
                 sidecar: z_sidecar,
+                ..Default::default()
             },
         );
     }

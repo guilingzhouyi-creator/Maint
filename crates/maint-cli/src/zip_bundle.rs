@@ -63,7 +63,11 @@ pub(crate) fn write_directory_zip(
     zip_path: &Path,
 ) -> anyhow::Result<usize> {
     if !src_dir.is_dir() {
-        anyhow::bail!("zip source directory does not exist: {}", src_dir.display());
+        return Err(maint_core::MaintError::InvalidConfig(format!(
+            "zip source directory does not exist: {}",
+            src_dir.display()
+        ))
+        .into());
     }
     let mut files = Vec::new();
     collect_files_sorted(src_dir, &mut files)?;
@@ -167,15 +171,7 @@ pub(crate) fn write_directory_zip(
     out_bytes.extend_from_slice(&cd_offset.to_le_bytes());
     out_bytes.extend_from_slice(&0_u16.to_le_bytes());
 
-    if let Some(parent) = zip_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = zip_path.with_extension("zip.tmp");
-    fs::write(&tmp, &out_bytes)?;
-    if zip_path.exists() {
-        fs::remove_file(zip_path)?;
-    }
-    fs::rename(&tmp, zip_path)?;
+    maint_core::sync::write_atomic_bytes(zip_path, &out_bytes)?;
     Ok(total_entries)
 }
 

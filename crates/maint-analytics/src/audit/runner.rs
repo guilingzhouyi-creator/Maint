@@ -1,8 +1,8 @@
 use super::evaluator::classify_constraints;
 use super::hw_probe::{build_m6_value, collect_hardware_telemetry, summarize_process_telemetry};
 use super::net_sec::{
-    build_network_section, build_security_section, discover_host_vhdx_footprints,
-    find_largest_wsl_vhdx, run_wsl_audit_script,
+    build_network_section, build_security_section, discover_host_vhdx_and_largest_wsl,
+    run_wsl_audit_script,
 };
 use super::probe_helpers::{
     build_triage_value, compute_drive_space, extract_drive_prefix, load_or_refresh_sessions,
@@ -123,16 +123,11 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
                     query_fixed_volumes()
                 }
             });
-            let h_m2 = scope.spawn(|| {
-                (!is_focused_domain)
-                    .then(|| find_largest_wsl_vhdx(&localapp))
-                    .flatten()
-            });
             let h_vhdx = scope.spawn(|| {
                 if is_focused_domain {
-                    Vec::new()
+                    (Vec::new(), None)
                 } else {
-                    discover_host_vhdx_footprints(&localapp)
+                    discover_host_vhdx_and_largest_wsl(&localapp)
                 }
             });
             let h_ddv = scope.spawn(|| {
@@ -162,11 +157,12 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
                 )
             });
             let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy);
+            let (vhdx_footprints, m2_info) = h_vhdx.join().unwrap_or((Vec::new(), None));
             (
                 hw,
                 h_vol.join().unwrap_or_default(),
-                h_m2.join().unwrap_or(None),
-                h_vhdx.join().unwrap_or_default(),
+                m2_info,
+                vhdx_footprints,
                 h_ddv.join().unwrap_or_default(),
                 h_inf.join().unwrap_or(None),
                 h_log.join().unwrap_or_else(|_| {
@@ -200,6 +196,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         c_free,
         r_free,
         dev_drv_prefix: dev_drv_prefix.as_deref(),
+        volumes: &volumes,
         procs: &hw.procs,
         is_focused_domain,
     });
@@ -257,6 +254,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
             registry: &registry,
             scope: opts.scope,
             policy: &policy,
+            main_dir: opts.main_dir,
             log_dir: &log_dir,
             rep_dir: &rep_dir,
             now_utc,

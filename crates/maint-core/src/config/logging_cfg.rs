@@ -69,6 +69,8 @@ pub struct LifecycleCfg {
     pub reclaim_compressed_after_days: i64,
     #[serde(rename = "reclaimLegacyUncompressedAfterDays")]
     pub reclaim_legacy_uncompressed_after_days: i64,
+    #[serde(rename = "uncompressedLogWarnDays")]
+    pub uncompressed_log_warn_days: i64,
     #[serde(rename = "maxTotalStorageMb")]
     pub max_total_storage_mb: f64,
     #[serde(rename = "neverDelete")]
@@ -86,6 +88,7 @@ impl Default for LifecycleCfg {
             compress_large_closed_logs_after_hours: 12,
             reclaim_compressed_after_days: 14,
             reclaim_legacy_uncompressed_after_days: 7,
+            uncompressed_log_warn_days: super::catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS,
             max_total_storage_mb: 50.0,
             never_delete: vec![
                 catalog::FILE_MAINT_EVENTS_JSONL.to_owned(),
@@ -173,7 +176,7 @@ impl Default for LoggingPolicy {
             history_metrics_max_rows: 90,
             boot_snapshots_max_rows: 30,
             resource_spikes_max_rows: 40,
-            runtime_trend_max_rows: 2016,
+            runtime_trend_max_rows: super::policy::DEFAULT_TREND_MAX_ROWS,
             gc_ledger_max_rows: 5000,
             boot_snapshot_keep_days: 60,
             rollback_backup_keep_days: 30,
@@ -184,6 +187,18 @@ impl Default for LoggingPolicy {
 }
 
 impl LoggingPolicy {
+    /// Resolve age threshold (days) beyond which uncompressed loose log artifacts trigger `CON-LOG-01`.
+    #[must_use]
+    pub fn resolved_uncompressed_log_warn_days(&self) -> i64 {
+        if self.lifecycle.uncompressed_log_warn_days > 0 {
+            self.lifecycle.uncompressed_log_warn_days
+        } else if self.lifecycle.compress_after_days > 0 {
+            self.lifecycle.compress_after_days
+        } else {
+            super::catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS
+        }
+    }
+
     /// Load and validate logging policy from `path` (merging optional `*.local.json` sibling overlay).
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let merged = super::load_json_with_local_overlay(path)?;

@@ -86,7 +86,13 @@ pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
 pub struct UsnDirtySummary {
     pub journal_id: u64,
     pub next_usn: i64,
+    #[serde(default)]
+    pub lowest_valid_usn: i64,
     pub records_read: usize,
+    #[serde(default)]
+    pub incomplete: bool,
+    #[serde(default)]
+    pub wrapped: bool,
     pub unique_parent_frns: Vec<u64>,
     pub dirty_paths: Vec<String>,
 }
@@ -167,6 +173,19 @@ pub fn read_usn_dirty_parents(
     journal_id: u64,
     max_records: usize,
 ) -> Option<UsnDirtySummary> {
+    let head = query_ntfs_usn_head(drive)?;
+    if head.journal_id != journal_id || since_usn < head.lowest_valid_usn {
+        return Some(UsnDirtySummary {
+            journal_id: head.journal_id,
+            next_usn: head.next_usn,
+            lowest_valid_usn: head.lowest_valid_usn,
+            records_read: 0,
+            incomplete: true,
+            wrapped: true,
+            unique_parent_frns: Vec::new(),
+            dirty_paths: Vec::new(),
+        });
+    }
     let h = open_volume_handle(drive)?;
     let mut query = READ_USN_JOURNAL_DATA_V0 {
         StartUsn: since_usn,
@@ -235,8 +254,10 @@ pub fn read_usn_dirty_parents(
 
         let mut off = 8usize;
         while off + std::mem::size_of::<USN_RECORD_V2>() <= valid_bytes {
-            // SAFETY: alignment and bounds verified above.
-            let rec = unsafe { &*(byte_view.as_ptr().add(off).cast::<USN_RECORD_V2>()) };
+            // SAFETY: bounds verified above; `read_unaligned` prevents unaligned ref UB on variable-stride records.
+            let rec = unsafe {
+                std::ptr::read_unaligned(byte_view.as_ptr().add(off).cast::<USN_RECORD_V2>())
+            };
             let rlen = rec.RecordLength as usize;
             if rlen < 60 || off + rlen > valid_bytes {
                 break;
@@ -270,10 +291,14 @@ pub fn read_usn_dirty_parents(
         let _ = CloseHandle(h);
     }
 
+    let incomplete = records_read >= rec_cap || frns.len() >= 128;
     Some(UsnDirtySummary {
         journal_id,
         next_usn: cur_usn,
+        lowest_valid_usn: head.lowest_valid_usn,
         records_read,
+        incomplete,
+        wrapped: false,
         unique_parent_frns: frns.into_iter().collect(),
         dirty_paths: dirty_set.into_iter().collect(),
     })
@@ -392,8 +417,10 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
 
         let mut off = 8usize;
         while off + std::mem::size_of::<USN_RECORD_V2>() <= valid_bytes {
-            // SAFETY: offset bounds checked above.
-            let rec = unsafe { &*(byte_view.as_ptr().add(off).cast::<USN_RECORD_V2>()) };
+            // SAFETY: offset bounds checked above; `read_unaligned` handles arbitrary record offsets cleanly.
+            let rec = unsafe {
+                std::ptr::read_unaligned(byte_view.as_ptr().add(off).cast::<USN_RECORD_V2>())
+            };
             let rlen = rec.RecordLength as usize;
             if rlen < 60 || off + rlen > valid_bytes {
                 break;
@@ -403,14 +430,24 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
                 let fn_bytes = rec.FileNameLength as usize;
                 if fn_off >= 60 && off + fn_off + fn_bytes <= valid_bytes && fn_bytes >= 2 {
                     let wchar_cnt = fn_bytes / 2;
-                    // SAFETY: even UTF-16 slice bounded inside `byte_view`.
-                    let wslice = unsafe {
-                        std::slice::from_raw_parts(
-                            byte_view.as_ptr().add(off + fn_off).cast::<u16>(),
-                            wchar_cnt,
-                        )
+                    let name_ptr = byte_view.as_ptr().wrapping_add(off + fn_off);
+                    let cname = if (name_ptr as usize).is_multiple_of(2) {
+                        // SAFETY: even UTF-16 slice bounded inside `byte_view` and 2-byte aligned.
+                        let wslice = unsafe {
+                            std::slice::from_raw_parts(name_ptr.cast::<u16>(), wchar_cnt)
+                        };
+                        crate::simd_utf16::utf16_decode_compact(wslice)
+                    } else {
+                        let mut scratch = [0u16; 260];
+                        let take = wchar_cnt.min(scratch.len());
+                        for (i, slot) in scratch[..take].iter_mut().enumerate() {
+                            // SAFETY: `off + fn_off + i*2 + 2 <= valid_bytes`.
+                            *slot = u16::from_le_bytes(unsafe {
+                                [*name_ptr.add(i * 2), *name_ptr.add(i * 2 + 1)]
+                            });
+                        }
+                        crate::simd_utf16::utf16_decode_compact(&scratch[..take])
                     };
-                    let cname = crate::simd_utf16::utf16_decode_compact(wslice);
                     let frn = rec.FileReferenceNumber;
                     let pfrn = rec.ParentFileReferenceNumber;
                     if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -571,6 +608,14 @@ pub fn enum_ntfs_mft_frn_index_cached(
     max_records: usize,
     ttl_sec: f64,
 ) -> Option<Vec<MftFrnFileEntry>> {
+    static MFT_REFRESH_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    if ttl_sec > 0.0 {
+        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, max_records, ttl_sec) {
+            return Some(hit);
+        }
+    }
+    let refresh_mtx = MFT_REFRESH_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _refresh_guard = refresh_mtx.lock().ok();
     if ttl_sec > 0.0 {
         if let Some(hit) = peek_cached_ntfs_mft_for_root(root, max_records, ttl_sec) {
             return Some(hit);

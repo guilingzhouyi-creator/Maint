@@ -1,4 +1,4 @@
-use libloading::{Library, Symbol};
+use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, CStr};
 use std::sync::OnceLock;
 
@@ -35,12 +35,6 @@ pub struct NvidiaTelemetry {
 /// Dynamically probe NVIDIA GPU via `nvml.dll` without spawning `nvidia-smi.exe`.
 #[must_use]
 pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
-    static NVML_LIB: OnceLock<Option<Library>> = OnceLock::new();
-    // SAFETY: `nvml.dll` is cached for process lifetime once loaded; failures return None cleanly.
-    let lib = NVML_LIB
-        .get_or_init(|| unsafe { Library::new("nvml.dll") }.ok())
-        .as_ref()?;
-
     type FnInit = unsafe extern "C" fn() -> c_int;
     type FnShutdown = unsafe extern "C" fn() -> c_int;
     type FnCount = unsafe extern "C" fn(*mut c_uint) -> c_int;
@@ -53,15 +47,83 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
     type FnClock = unsafe extern "C" fn(*mut std::ffi::c_void, c_uint, *mut c_uint) -> c_int;
     type FnPstate = unsafe extern "C" fn(*mut std::ffi::c_void, *mut c_int) -> c_int;
 
-    // SAFETY: symbol signatures follow NVIDIA NVML C ABI verbatim; shutdown called symmetrically on exit.
+    struct NvmlProcs {
+        _lib: Library,
+        init: FnInit,
+        shutdown: FnShutdown,
+        get_cnt: FnCount,
+        get_handle: FnHandle,
+        get_name: Option<FnName>,
+        get_temp: Option<FnTemp>,
+        get_util: Option<FnUtil>,
+        get_mem: Option<FnMem>,
+        get_pwr: Option<FnPower>,
+        get_clk: Option<FnClock>,
+        get_ps: Option<FnPstate>,
+    }
+    // SAFETY: proc pointers belong to `_lib` held static in `OnceLock` for process lifetime; C functions are thread-safe.
+    unsafe impl Send for NvmlProcs {}
+    unsafe impl Sync for NvmlProcs {}
+
+    static NVML_PROCS: OnceLock<Option<NvmlProcs>> = OnceLock::new();
+    let procs = NVML_PROCS
+        .get_or_init(|| unsafe {
+            let lib = Library::new("nvml.dll").ok()?;
+            let init = *lib.get::<FnInit>(b"nvmlInit_v2\0").ok()?;
+            let shutdown = *lib.get::<FnShutdown>(b"nvmlShutdown\0").ok()?;
+            let get_cnt = *lib.get::<FnCount>(b"nvmlDeviceGetCount_v2\0").ok()?;
+            let get_handle = *lib
+                .get::<FnHandle>(b"nvmlDeviceGetHandleByIndex_v2\0")
+                .ok()?;
+            let get_name = lib.get::<FnName>(b"nvmlDeviceGetName\0").ok().map(|s| *s);
+            let get_temp = lib
+                .get::<FnTemp>(b"nvmlDeviceGetTemperature\0")
+                .ok()
+                .map(|s| *s);
+            let get_util = lib
+                .get::<FnUtil>(b"nvmlDeviceGetUtilizationRates\0")
+                .ok()
+                .map(|s| *s);
+            let get_mem = lib
+                .get::<FnMem>(b"nvmlDeviceGetMemoryInfo\0")
+                .ok()
+                .map(|s| *s);
+            let get_pwr = lib
+                .get::<FnPower>(b"nvmlDeviceGetPowerUsage\0")
+                .ok()
+                .map(|s| *s);
+            let get_clk = lib
+                .get::<FnClock>(b"nvmlDeviceGetClockInfo\0")
+                .ok()
+                .map(|s| *s);
+            let get_ps = lib
+                .get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0")
+                .ok()
+                .map(|s| *s);
+            Some(NvmlProcs {
+                _lib: lib,
+                init,
+                shutdown,
+                get_cnt,
+                get_handle,
+                get_name,
+                get_temp,
+                get_util,
+                get_mem,
+                get_pwr,
+                get_clk,
+                get_ps,
+            })
+        })
+        .as_ref()?;
+
+    // SAFETY: cached NVML C ABI function pointers backed by static `_lib`; `nvmlShutdown` paired via RAII guard.
     unsafe {
-        let init: Symbol<'_, FnInit> = lib.get(b"nvmlInit_v2\0").ok()?;
-        let shutdown: Symbol<'_, FnShutdown> = lib.get(b"nvmlShutdown\0").ok()?;
-        if init() != 0 {
+        if (procs.init)() != 0 {
             return None;
         }
-        struct NvmlGuard<'a>(Symbol<'a, FnShutdown>);
-        impl Drop for NvmlGuard<'_> {
+        struct NvmlGuard(FnShutdown);
+        impl Drop for NvmlGuard {
             fn drop(&mut self) {
                 // SAFETY: balances `nvmlInit_v2`.
                 unsafe {
@@ -69,30 +131,21 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
                 }
             }
         }
-        let _guard = NvmlGuard(shutdown);
+        let _guard = NvmlGuard(procs.shutdown);
 
-        let get_cnt: Symbol<'_, FnCount> = lib.get(b"nvmlDeviceGetCount_v2\0").ok()?;
         let mut count = 0u32;
-        if get_cnt(&mut count) != 0 || count == 0 {
+        if (procs.get_cnt)(&mut count) != 0 || count == 0 {
             return None;
         }
-        let get_handle: Symbol<'_, FnHandle> = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
-        let get_name = lib.get::<FnName>(b"nvmlDeviceGetName\0").ok();
-        let get_temp = lib.get::<FnTemp>(b"nvmlDeviceGetTemperature\0").ok();
-        let get_util = lib.get::<FnUtil>(b"nvmlDeviceGetUtilizationRates\0").ok();
-        let get_mem = lib.get::<FnMem>(b"nvmlDeviceGetMemoryInfo\0").ok();
-        let get_pwr = lib.get::<FnPower>(b"nvmlDeviceGetPowerUsage\0").ok();
-        let get_clk = lib.get::<FnClock>(b"nvmlDeviceGetClockInfo\0").ok();
-        let get_ps = lib.get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0").ok();
 
         let mut best: Option<NvidiaTelemetry> = None;
         for idx in 0..count.min(16) {
             let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
-            if get_handle(idx, &mut dev) != 0 || dev.is_null() {
+            if (procs.get_handle)(idx, &mut dev) != 0 || dev.is_null() {
                 continue;
             }
             let mut name_buf = [0 as c_char; 96];
-            let name = if let Some(ref gn) = get_name {
+            let name = if let Some(gn) = procs.get_name {
                 if gn(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0 {
                     CStr::from_ptr(name_buf.as_ptr())
                         .to_string_lossy()
@@ -106,28 +159,28 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
             };
 
             let mut temp_c = 0u32;
-            if let Some(ref gt) = get_temp {
+            if let Some(gt) = procs.get_temp {
                 let _ = gt(dev, 0, &mut temp_c);
             }
             let mut util = NvmlUtilization::default();
-            if let Some(ref gu) = get_util {
+            if let Some(gu) = procs.get_util {
                 let _ = gu(dev, &mut util);
             }
             let mut mem = NvmlMemory::default();
-            if let Some(ref gm) = get_mem {
+            if let Some(gm) = procs.get_mem {
                 let _ = gm(dev, &mut mem);
             }
             let mut power_mw = 0u32;
-            if let Some(ref gp) = get_pwr {
+            if let Some(gp) = procs.get_pwr {
                 let _ = gp(dev, &mut power_mw);
             }
             let mut sm_clk = 0u32;
-            if let Some(ref gc) = get_clk {
+            if let Some(gc) = procs.get_clk {
                 // NVML_CLOCK_SM = 1
                 let _ = gc(dev, 1, &mut sm_clk);
             }
             let mut pstate = String::from("P?");
-            if let Some(ref gps) = get_ps {
+            if let Some(gps) = procs.get_ps {
                 let mut ps_num = -1i32;
                 if gps(dev, &mut ps_num) == 0 && ps_num >= 0 {
                     pstate = format!("P{ps_num}");

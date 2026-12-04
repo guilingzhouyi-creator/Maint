@@ -1,5 +1,5 @@
 use super::runner::AuditConstraintRow;
-use maint_core::config::{GovernanceConstraintSpec, GovernanceMatrix, Policy};
+use maint_core::config::{ActionTier, GovernanceConstraintSpec, GovernanceMatrix, Policy};
 use maint_core::pool::cached_governance_matrix;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ fn canonical_sev(s: &str) -> Cow<'static, str> {
 pub struct ConstraintSpec {
     pub id: &'static str,
     pub default_fail_sev: &'static str,
-    pub action_tier: &'static str,
+    pub action_tier: ActionTier,
 }
 
 /// Complete SSOT catalog of all `CON-*` constraint IDs verified against `governance-matrix.json`.
@@ -30,112 +30,112 @@ pub const CONSTRAINT_SPECS: &[ConstraintSpec] = &[
     ConstraintSpec {
         id: "CON-DISK-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T2",
+        action_tier: ActionTier::T2UserApprovalGated,
     },
     ConstraintSpec {
         id: "CON-DISK-02",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T2_USER_APPROVAL_GATED",
+        action_tier: ActionTier::T2UserApprovalGated,
     },
     ConstraintSpec {
         id: "CON-DISK-03",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T3_ELEVATED_BATCH",
+        action_tier: ActionTier::T3ElevatedBatch,
     },
     ConstraintSpec {
         id: "CON-CPU-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
     ConstraintSpec {
         id: "CON-GPU-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
     ConstraintSpec {
         id: "CON-MEM-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T3_ELEVATED_BATCH",
+        action_tier: ActionTier::T3ElevatedBatch,
     },
     ConstraintSpec {
         id: "CON-MEM-02",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-MEM-03",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
     ConstraintSpec {
         id: "CON-MEM-04",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-PORT-01",
         default_fail_sev: "S3_HIGH",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
     ConstraintSpec {
         id: "CON-PORT-02",
         default_fail_sev: "S3_HIGH",
-        action_tier: "T3_ELEVATED_BATCH",
+        action_tier: ActionTier::T3ElevatedBatch,
     },
     ConstraintSpec {
         id: "CON-PORT-03",
         default_fail_sev: "S3_HIGH",
-        action_tier: "T3_ELEVATED_BATCH",
+        action_tier: ActionTier::T3ElevatedBatch,
     },
     ConstraintSpec {
         id: "CON-PORT-04",
         default_fail_sev: "S4_CRITICAL",
-        action_tier: "T3_ELEVATED_BATCH",
+        action_tier: ActionTier::T3ElevatedBatch,
     },
     ConstraintSpec {
         id: "CON-ELEV-01",
         default_fail_sev: "S3_HIGH",
-        action_tier: "T3_ELEVATED_BATCH",
+        action_tier: ActionTier::T3ElevatedBatch,
     },
     ConstraintSpec {
         id: "CON-ELEV-02",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-LOG-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-AGENT-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-AGENT-02",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
     ConstraintSpec {
         id: "CON-INF-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-WSL-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T1_USER_AUTO_SAFE",
+        action_tier: ActionTier::T1UserAutoSafe,
     },
     ConstraintSpec {
         id: "CON-CTX-01",
         default_fail_sev: "S2_MEDIUM",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
     ConstraintSpec {
         id: "CON-CTX-02",
         default_fail_sev: "S1_LOW",
-        action_tier: "T0_READONLY",
+        action_tier: ActionTier::T0Readonly,
     },
 ];
 
@@ -209,7 +209,9 @@ impl ConstraintRegistry {
             Some(esc) if severity_rank(esc) > severity_rank(base_sev) => esc,
             _ => base_sev,
         };
-        let tier = spec.map_or("T0_READONLY", |s| s.action_tier);
+        let tier = spec
+            .map_or(ActionTier::T0Readonly, |s| s.action_tier)
+            .as_str();
         AuditConstraintRow {
             id: id.to_owned(),
             pass,

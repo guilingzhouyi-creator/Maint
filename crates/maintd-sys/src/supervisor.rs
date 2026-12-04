@@ -69,25 +69,63 @@ pub(crate) fn verify_bridge_integrity(
         return Some(exe_cand);
     }
     let hash_file = setup_dir.join(hash_rel);
-    if let Ok((actual, _)) = sha256_hex_file(&exe_cand) {
-        if hash_file.is_file() {
-            if let Ok(expected) = fs::read_to_string(&hash_file) {
-                let exp_clean = expected.trim().to_ascii_lowercase();
-                if !exp_clean.is_empty() && exp_clean != actual {
-                    append_svc_log(
-                        log_path,
-                        "ERROR",
-                        &format!(
-                            "{} SHA-256 mismatch! expected={exp_clean} actual={actual}",
-                            exe_cand.display()
-                        ),
-                    );
-                    return None;
-                }
-            }
-        } else {
-            let _ = write_atomic_utf8(&hash_file, &format!("{actual}\n"));
+    let actual = match sha256_hex_file(&exe_cand) {
+        Ok((h, _)) => h,
+        Err(e) => {
+            append_svc_log(
+                log_path,
+                "ERROR",
+                &format!(
+                    "{} SHA-256 computation failed (fail-closed): {e}",
+                    exe_cand.display()
+                ),
+            );
+            return None;
         }
+    };
+    if hash_file.is_file() {
+        let expected = match fs::read_to_string(&hash_file) {
+            Ok(s) => s,
+            Err(e) => {
+                append_svc_log(
+                    log_path,
+                    "ERROR",
+                    &format!(
+                        "Failed to read bridge SHA-256 manifest {} (fail-closed): {e}",
+                        hash_file.display()
+                    ),
+                );
+                return None;
+            }
+        };
+        let exp_clean = expected.trim().to_ascii_lowercase();
+        let valid_hex = exp_clean.len() == 64 && exp_clean.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_hex || exp_clean != actual {
+            append_svc_log(
+                log_path,
+                "ERROR",
+                &format!(
+                    "{} SHA-256 verification failed! expected='{}' actual={actual}",
+                    exe_cand.display(),
+                    if exp_clean.is_empty() {
+                        "<empty>"
+                    } else {
+                        &exp_clean
+                    }
+                ),
+            );
+            return None;
+        }
+    } else if let Err(e) = write_atomic_utf8(&hash_file, &format!("{actual}\n")) {
+        append_svc_log(
+            log_path,
+            "ERROR",
+            &format!(
+                "Failed to pin initial bridge SHA-256 manifest {} (fail-closed): {e}",
+                hash_file.display()
+            ),
+        );
+        return None;
     }
     Some(exe_cand)
 }
@@ -102,7 +140,7 @@ pub(crate) fn optimize_tcp_stack_once(sup: &SupervisorPolicyCfg, log_path: &Path
     };
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let Ok(tcp) = hklm.open_subkey_with_flags(
-        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
+        maint_win32::constants::REG_TCPIP_PARAMS_SUBKEY,
         KEY_READ | KEY_WRITE,
     ) else {
         return;
@@ -266,7 +304,7 @@ pub(crate) fn spawn_doh_guard_thread(
     archive_dir: PathBuf,
     wake: Arc<NamedEvent>,
     wait_ms_cfg: Arc<std::sync::atomic::AtomicU32>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let watcher_hold = IpInterfaceWatcher::register(Arc::clone(&wake)).ok();
         while !stop_requested() {
@@ -277,11 +315,14 @@ pub(crate) fn spawn_doh_guard_thread(
             if net_cfg.enabled {
                 let _ = ensure_doh_tick_with(&setup_dir, &archive_dir, &net_cfg, true, true);
             }
+            if stop_requested() {
+                break;
+            }
             let wait_ms = wait_ms_cfg
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .max(10_000);
             let _ = wake.wait(wait_ms);
         }
         drop(watcher_hold);
-    });
+    })
 }

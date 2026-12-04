@@ -4,7 +4,7 @@ use crate::gc::BuiltGcTrendReport;
 use crate::logs::LogAnalyticsReport;
 use crate::memcache::BuiltMemCacheReport;
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, Policy};
+use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::logging::{LogLevel, MaintEvent};
 use maint_core::math::round_n;
@@ -14,7 +14,188 @@ use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick};
 use maint_win32::nvml::NvidiaTelemetry;
 use maint_win32::os_env::write_maint_event;
 use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus, VolumeDevDriveInfo};
+use serde::Serialize;
 use serde_json::{json, Value};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M1Baseline<'a> {
+    drive: &'a str,
+    c_free_gb: f64,
+    c_used_gb: f64,
+    healthy: bool,
+    need_full: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M2Baseline {
+    path: String,
+    logical_gb: f64,
+    physical_gb: f64,
+    is_sparse: bool,
+    healthy: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M3Baseline {
+    wsl_used_gb: Option<f64>,
+    healthy: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M4Baseline {
+    dev_total_gb: Option<f64>,
+    healthy: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M5Baseline {
+    win_mb: f64,
+    win_events: u64,
+    wsl_mb: Option<f64>,
+    wsl_events: Option<u64>,
+    healthy: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M7Baseline<'a> {
+    name: &'a str,
+    cores: u32,
+    logical_procs: u32,
+    current_mhz: u32,
+    max_mhz: u32,
+    clock_ratio: f64,
+    load_pct: f64,
+    kernel_pct: f64,
+    interrupt_pct: f64,
+    dpc_pct: f64,
+    queue_len: i64,
+    ctx_switch_per_sec: u64,
+}
+
+#[derive(Serialize)]
+struct M8Baseline<'a> {
+    adapters: &'a [VideoAdapterStatus],
+    nvidia: Option<&'a NvidiaTelemetry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct M9Baseline<'a> {
+    physical_disks: &'a [PhysicalDiskHealth],
+    volumes: &'a [VolumeSpaceInfo],
+    dev_drive_volumes: &'a [VolumeDevDriveInfo],
+    vhdx_footprints: &'a [Value],
+    max_busy_pct: f64,
+    max_queue_len: u32,
+    max_lat_ms: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RDriveBaseline {
+    present: bool,
+    r_free_gb: f64,
+    r_used_gb: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditBaseline<'a> {
+    m1: M1Baseline<'a>,
+    m2: Option<M2Baseline>,
+    m3: M3Baseline,
+    m4: M4Baseline,
+    m5: M5Baseline,
+    m6: &'a Value,
+    m7: M7Baseline<'a>,
+    m8: M8Baseline<'a>,
+    m9: M9Baseline<'a>,
+    r_drive: RDriveBaseline,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactM6 {
+    used_gb: f64,
+    commit_pct: f64,
+    standby_gb: f64,
+    cache_regime: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactM7 {
+    load_pct: f64,
+    clk_mhz: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactM8 {
+    gpu_temp_c: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactM9 {
+    max_lat_ms: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactBaseline<'a> {
+    m1_free_gb: f64,
+    r_free_gb: f64,
+    m6: CompactM6,
+    m7: CompactM7,
+    m8: CompactM8,
+    m9: CompactM9,
+    #[serde(skip)]
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactReportPaths {
+    json: String,
+    md: String,
+    history: String,
+    trend: String,
+    gc_trend_json: String,
+    gc_trend_md: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditCompactSummary<'a> {
+    v: &'static str,
+    ts: &'a str,
+    scope: &'static str,
+    dur_s: f64,
+    verdict: &'a str,
+    exit_code: i32,
+    con_pass: &'a str,
+    constraints: &'a str,
+    anomalies: &'a [String],
+    next_actions: &'a Value,
+    c_free_gb: f64,
+    r_free_gb: f64,
+    zones_scanned: Option<&'a Value>,
+    zones_cached: Option<&'a Value>,
+    mem_used_gb: f64,
+    commit_pct: f64,
+    cache_regime: &'a str,
+    baseline: CompactBaseline<'a>,
+    reports: CompactReportPaths,
+    report_json: String,
+    report_md: String,
+}
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -159,41 +340,75 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         constraints,
     } = inp;
 
-    let m1_healthy = or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
-    let m1_full = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
-    let baseline_val = json!({
-        "m1": { "drive": sys_drv, "cFreeGb": c_free, "cUsedGb": c_used, "healthy": c_free >= m1_healthy, "needFull": c_free < m1_full },
-        "m2": m2_info.map(|(p, l, ph)| json!({ "path": p.display().to_string(), "logicalGb": l, "physicalGb": ph, "isSparse": *ph < *l * 0.96, "healthy": *ph <= or_pos_f64(policy.thresholds.m2_healthy_gb, 30.0) })),
-        "m3": { "wslUsedGb": m3_used, "healthy": m3_used.map(|u| u <= or_pos_f64(policy.thresholds.m3_healthy_gb, 15.0)) },
-        "m4": { "devTotalGb": m4_dev, "healthy": m4_dev.map(|d| d <= or_pos_f64(policy.thresholds.m4_healthy_gb, 2.0)) },
-        "m5": { "winMb": oc_mb, "winEvents": 0, "wslMb": m5_wsl_mb, "wslEvents": m5_wsl_events, "healthy": true },
-        "m6": m6_val,
-        "m7": {
-            "name": cpu_hw.name,
-            "cores": cpu_hw.cores,
-            "logicalProcs": cpu_hw.logical_procs,
-            "currentMhz": cur_mhz,
-            "maxMhz": cpu_hw.max_mhz,
-            "clockRatio": clk_ratio,
-            "loadPct": load_pct,
-            "kernelPct": kernel_pct,
-            "interruptPct": intr_pct,
-            "dpcPct": dpc_pct,
-            "queueLen": q_len,
-            "ctxSwitchPerSec": ctx_s,
+    let m1_healthy = policy.thresholds.resolved_m1_healthy_gb();
+    let m1_full = policy.thresholds.resolved_m1_full_gb();
+    let m2_lim = policy.thresholds.resolved_m2_healthy_gb();
+    let m3_lim = policy.thresholds.resolved_m3_healthy_gb();
+    let m4_lim = policy.thresholds.resolved_m4_healthy_gb();
+    let baseline_val = AuditBaseline {
+        m1: M1Baseline {
+            drive: sys_drv,
+            c_free_gb: c_free,
+            c_used_gb: c_used,
+            healthy: c_free >= m1_healthy,
+            need_full: c_free < m1_full,
         },
-        "m8": { "adapters": adapters_v, "nvidia": nv },
-        "m9": {
-            "physicalDisks": phys_disks,
-            "volumes": volumes,
-            "devDriveVolumes": devdrive_volumes,
-            "vhdxFootprints": vhdx_footprints,
-            "maxBusyPct": max_busy,
-            "maxQueueLen": max_q,
-            "maxLatMs": max_lat,
+        m2: m2_info.map(|(p, l, ph)| M2Baseline {
+            path: p.display().to_string(),
+            logical_gb: *l,
+            physical_gb: *ph,
+            is_sparse: *ph < *l * 0.96,
+            healthy: *ph <= m2_lim,
+        }),
+        m3: M3Baseline {
+            wsl_used_gb: m3_used,
+            healthy: m3_used.map(|u| u <= m3_lim),
         },
-        "rDrive": { "present": dev_drv_present, "rFreeGb": r_free, "rUsedGb": r_used },
-    });
+        m4: M4Baseline {
+            dev_total_gb: m4_dev,
+            healthy: m4_dev.map(|d| d <= m4_lim),
+        },
+        m5: M5Baseline {
+            win_mb: oc_mb,
+            win_events: 0,
+            wsl_mb: m5_wsl_mb,
+            wsl_events: m5_wsl_events,
+            healthy: true,
+        },
+        m6: &m6_val,
+        m7: M7Baseline {
+            name: &cpu_hw.name,
+            cores: cpu_hw.cores,
+            logical_procs: cpu_hw.logical_procs,
+            current_mhz: cur_mhz,
+            max_mhz: cpu_hw.max_mhz,
+            clock_ratio: clk_ratio,
+            load_pct,
+            kernel_pct,
+            interrupt_pct: intr_pct,
+            dpc_pct,
+            queue_len: q_len,
+            ctx_switch_per_sec: ctx_s,
+        },
+        m8: M8Baseline {
+            adapters: adapters_v,
+            nvidia: nv,
+        },
+        m9: M9Baseline {
+            physical_disks: phys_disks,
+            volumes,
+            dev_drive_volumes: devdrive_volumes,
+            vhdx_footprints,
+            max_busy_pct: max_busy,
+            max_queue_len: max_q,
+            max_lat_ms: max_lat,
+        },
+        r_drive: RDriveBaseline {
+            present: dev_drv_present,
+            r_free_gb: r_free,
+            r_used_gb: r_used,
+        },
+    };
     let report_val = json!({
         "schemaVersion": "3.3",
         "generatedAt": now_iso,
@@ -300,48 +515,67 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         .get("nextActions")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let summary_json = serde_json::to_string(&json!({
-        "v": "3.3",
-        "ts": now_iso,
-        "scope": opts.scope.as_str(),
-        "durS": dur_s,
-        "verdict": verdict,
-        "exitCode": exit_code,
-        "conPass": con_pass_str,
-        "constraints": con_pass_str,
-        "anomalies": compact_anomalies,
-        "nextActions": next_actions,
-        "cFreeGb": c_free,
-        "rFreeGb": r_free,
-        "zonesScanned": findings_sum.totals.get("zonesScanned"),
-        "zonesCached": findings_sum.totals.get("zonesCached"),
-        "memUsedGb": os_mem.used_gb,
-        "commitPct": os_mem.commit_pct,
-        "cacheRegime": mc_delta.cache_regime,
-        "baseline": {
-            "m1FreeGb": c_free,
-            "rFreeGb": r_free,
-            "m6": {
-                "usedGb": os_mem.used_gb,
-                "commitPct": os_mem.commit_pct,
-                "standbyGb": mc_delta.standby_gb,
-                "cacheRegime": mc_delta.cache_regime,
+    let rep_json_str = rep_json_path.display().to_string();
+    let rep_md_str = rep_md_path.display().to_string();
+    let summary_json = serde_json::to_string(&AuditCompactSummary {
+        v: "3.3",
+        ts: now_iso,
+        scope: opts.scope.as_str(),
+        dur_s,
+        verdict,
+        exit_code,
+        con_pass: &con_pass_str,
+        constraints: &con_pass_str,
+        anomalies: &compact_anomalies,
+        next_actions: &next_actions,
+        c_free_gb: c_free,
+        r_free_gb: r_free,
+        zones_scanned: findings_sum.totals.get("zonesScanned"),
+        zones_cached: findings_sum.totals.get("zonesCached"),
+        mem_used_gb: os_mem.used_gb,
+        commit_pct: os_mem.commit_pct,
+        cache_regime: &mc_delta.cache_regime,
+        baseline: CompactBaseline {
+            m1_free_gb: c_free,
+            r_free_gb: r_free,
+            m6: CompactM6 {
+                used_gb: os_mem.used_gb,
+                commit_pct: os_mem.commit_pct,
+                standby_gb: mc_delta.standby_gb,
+                cache_regime: mc_delta.cache_regime.clone(),
             },
-            "m7": { "loadPct": load_pct, "clkMhz": cur_mhz },
-            "m8": { "gpuTempC": nv.as_ref().map(|n| n.temp_c) },
-            "m9": { "maxLatMs": max_lat },
+            m7: CompactM7 {
+                load_pct,
+                clk_mhz: cur_mhz,
+            },
+            m8: CompactM8 {
+                gpu_temp_c: nv.as_ref().map(|n| n.temp_c),
+            },
+            m9: CompactM9 {
+                max_lat_ms: max_lat,
+            },
+            _phantom: std::marker::PhantomData,
         },
-        "reports": {
-            "json": rep_json_path.display().to_string(),
-            "md": rep_md_path.display().to_string(),
-            "history": hist_path.display().to_string(),
-            "trend": rep_dir.join(maint_core::config::catalog::FILE_RUNTIME_TREND_JSONL).display().to_string(),
-            "gcTrendJson": rep_dir.join(maint_core::config::catalog::FILE_GC_TREND_LATEST_JSON).display().to_string(),
-            "gcTrendMd": rep_dir.join(maint_core::config::catalog::FILE_GC_TREND_LATEST_MD).display().to_string(),
+        reports: CompactReportPaths {
+            json: rep_json_str.clone(),
+            md: rep_md_str.clone(),
+            history: hist_path.display().to_string(),
+            trend: rep_dir
+                .join(maint_core::config::catalog::FILE_RUNTIME_TREND_JSONL)
+                .display()
+                .to_string(),
+            gc_trend_json: rep_dir
+                .join(maint_core::config::catalog::FILE_GC_TREND_LATEST_JSON)
+                .display()
+                .to_string(),
+            gc_trend_md: rep_dir
+                .join(maint_core::config::catalog::FILE_GC_TREND_LATEST_MD)
+                .display()
+                .to_string(),
         },
-        "reportJson": rep_json_path.display().to_string(),
-        "reportMd": rep_md_path.display().to_string(),
-    }))?;
+        report_json: rep_json_str,
+        report_md: rep_md_str,
+    })?;
 
     let msg = format!(
         "scope={} verdict={verdict} constraints={pass_cnt}/{tot_cnt} cFree={c_free}GB",

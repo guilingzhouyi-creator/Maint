@@ -261,7 +261,13 @@ pub(super) fn govern_inference_daemon(
             return ("would_unload".to_owned(), 0.0, vram_mb);
         }
         let u_url = format!("{endpoint}/unload");
-        let _ = winhttp_request("POST", &u_url, None, None, 2500);
+        let _ = winhttp_request(
+            "POST",
+            &u_url,
+            None,
+            None,
+            maint_core::config::catalog::DEFAULT_HTTP_UNLOAD_TIMEOUT_MS,
+        );
         state.last_inf_unload_utc = Some(maint_core::now_iso_utc());
         return ("unloaded".to_owned(), vram_mb, 0.0);
     }
@@ -294,6 +300,7 @@ pub(super) fn govern_inference_daemon(
                 return true;
             }
             if name_lower == "python" || name_lower == "python.exe" {
+                let ep_port = maint_win32::parse_loopback_http_port(&endpoint);
                 return query_process_command_line(pid).is_some_and(|cmd| {
                     let cl = cmd.to_ascii_lowercase();
                     cl.contains("inference")
@@ -301,8 +308,9 @@ pub(super) fn govern_inference_daemon(
                         || cl.contains("embedding")
                         || cl.contains("llama")
                         || cl.contains("uvicorn")
-                        || cl.contains(":3435")
-                        || cl.contains("3435")
+                        || ep_port.is_some_and(|p| {
+                            cl.contains(&format!(":{p}")) || cl.contains(&p.to_string())
+                        })
                 });
             }
             false
@@ -312,7 +320,13 @@ pub(super) fn govern_inference_daemon(
                 return ("would_exit_bloat".to_owned(), 0.0, vram_mb);
             }
             let e_url = format!("{endpoint}/exit");
-            let _ = winhttp_request("POST", &e_url, None, None, 2000);
+            let _ = winhttp_request(
+                "POST",
+                &e_url,
+                None,
+                None,
+                maint_core::config::catalog::DEFAULT_HTTP_PROBE_TIMEOUT_MS,
+            );
             return ("exited_bloat".to_owned(), 0.0, 0.0);
         }
     }
@@ -1200,15 +1214,15 @@ pub(super) fn govern_wsl_idle(
         return ("skipped".to_owned(), 0.0);
     };
 
-    let sample = maint_win32::os_env::run_hidden_capture(
+    let sample = maint_win32::os_env::run_command_capture_bounded(
         "wsl.exe",
         &["-d", &distro, "--", "sh", "-c", WSL_PROBE_CMD],
         None,
+        std::time::Duration::from_secs(8),
     )
-    .ok()
-    .filter(|out| out.status.success())
-    .and_then(|out| {
-        parse_wsl_telemetry_output(&decode_win_cli_bytes(&out.stdout), &policy.wsl_governor)
+    .filter(|(ok, _)| *ok)
+    .and_then(|(_, stdout)| {
+        parse_wsl_telemetry_output(&decode_win_cli_bytes(&stdout), &policy.wsl_governor)
     });
 
     let timing = WslTimingWindows {

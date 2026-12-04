@@ -173,10 +173,32 @@ pub const REL_ARCHIVE_DNS_DOH_CONFIG: &str = r"archive\dns-doh-config.json";
 pub const REL_ARCHIVE_DNS_HEALTH: &str = r"archive\dns-health.json";
 pub const EXE_GIT: &str = "git.exe";
 pub const EXE_WSL: &str = "wsl.exe";
+pub const EXE_REG: &str = "reg.exe";
+pub const EXE_NETSH: &str = "netsh.exe";
+pub const EXE_SCHTASKS: &str = "schtasks.exe";
 pub const EXE_MAGPIE: &str = "magpie.com";
 pub const EXE_RUST_ANALYZER_PROC_MACRO_SRV: &str = "rust-analyzer-proc-macro-srv.exe";
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
 pub const LOCALHOST_BYPASS_DEFAULT: &str = "localhost,127.0.0.1";
+pub const FILE_DNS_BASELINE_JSON: &str = "dns-baseline.json";
+pub const FILE_DNS_APPLIED_JSON: &str = "dns-applied.json";
+pub const FILE_AUDIT_LATEST_PREFIX: &str = "audit-latest";
+pub const FILE_AUTOGC_LATEST_PREFIX: &str = "autogc-latest";
+pub const FILE_DEVDRIVE_SETUP_LOG: &str = "devdrive-setup.log";
+pub const FILE_BOOT_OPT_BACKUP_PREFIX: &str = "boot-opt-backup-";
+pub const TASK_RUNTIME_GOVERNOR: &str = "PC-Maintenance-RuntimeGovernor";
+pub const TASK_BOOT_MEM_PROBE: &str = "PC-Maintenance-BootMemProbe";
+pub const TASK_RUST_WORKER_GC: &str = "PC-Maintenance-RustWorkerGC";
+pub const TASK_JUNK_SCAN: &str = "PC-Maintenance-JunkScan";
+pub const TASK_DOH_GUARD: &str = "DNS-DoH-Guard";
+pub const TASK_PROXY_SUPERVISOR: &str = "ProxyBridge-Supervisor";
+pub const DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS: i64 = 3;
+pub const DEFAULT_HTTP_PROBE_TIMEOUT_MS: i32 = 2_000;
+pub const DEFAULT_HTTP_UNLOAD_TIMEOUT_MS: i32 = 2_500;
+pub const DEFAULT_SUBPROCESS_TIMEOUT_SEC: u64 = 15;
+pub const DEFAULT_WSL_SUBPROCESS_TIMEOUT_SEC: u64 = 8;
+pub const DEFAULT_NETSH_TIMEOUT_SEC: u64 = 5;
+pub const DEFAULT_MAX_HARDLINK_TRACK_IDS: usize = 250_000;
 pub const REL_DEPLOYMENT_LEDGER: &str = r"releases\deployments.jsonl";
 pub const REL_DEPLOYMENTS_README: &str = r"releases\README.md";
 
@@ -231,11 +253,19 @@ pub const DEFAULT_WS_TRIM_PROTECTED_NAMES: &[&str] = &[
     "maintd-sys",
 ];
 
-pub const DEFAULT_ELEVATED_TEMP_PATHS: &[&str] = &[r"%SystemRoot%\Temp"];
-pub const DEFAULT_ELEVATED_UPDATE_PATHS: &[&str] = &[r"%SystemRoot%\SoftwareDistribution\Download"];
+pub const DEFAULT_ELEVATED_TEMP_PATHS: &[&str] = &[
+    r"%SystemRoot%\Temp",
+    r"%SystemRoot%\Minidump",
+    r"%SystemRoot%\LiveKernelReports",
+];
+pub const DEFAULT_ELEVATED_UPDATE_PATHS: &[&str] = &[
+    r"%SystemRoot%\SoftwareDistribution\Download",
+    r"%SystemRoot%\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
+];
 pub const DEFAULT_ELEVATED_NVIDIA_PATHS: &[&str] = &[
     r"%LOCALAPPDATA%\NVIDIA\DXCache",
     r"%APPDATA%\NVIDIA\ComputeCache",
+    r"%LOCALAPPDATA%\NVIDIA Corporation\NV_Cache",
 ];
 
 /// Declarative environment-variable cache override mapping shared by discovery, catalog, and clean runners.
@@ -319,6 +349,26 @@ pub const TOOLCHAIN_CACHE_ENV_KEYS: &[ToolchainEnvVarSpec] = &[
         cache_key: "nuget_http_cache",
         env_var: "NUGET_HTTP_CACHE_PATH",
     },
+    ToolchainEnvVarSpec {
+        cache_key: "hf_home",
+        env_var: "HF_HOME",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "ollama_models",
+        env_var: "OLLAMA_MODELS",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "yarn_cache_folder",
+        env_var: "YARN_CACHE_FOLDER",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "conda_pkgs_dirs",
+        env_var: "CONDA_PKGS_DIRS",
+    },
+    ToolchainEnvVarSpec {
+        cache_key: "vcpkg_default_binary_cache",
+        env_var: "VCPKG_DEFAULT_BINARY_CACHE",
+    },
 ];
 
 /// Canonical developer CLI / toolchain executables probed during host discovery (SSOT).
@@ -344,6 +394,8 @@ pub const CHROMIUM_SURGICAL_CACHE_SUBDIRS: &[&str] = &[
     r"Cache\Cache_Data",
     "Code Cache",
     "GPUCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
     r"Crashpad\reports",
 ];
 

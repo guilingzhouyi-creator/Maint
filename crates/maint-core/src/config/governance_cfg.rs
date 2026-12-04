@@ -3,6 +3,44 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+/// Canonical governance execution safety tier shared across audit specs, AutoGC rules, clean rules, and triage.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum ActionTier {
+    #[default]
+    #[serde(rename = "T0_READONLY")]
+    T0Readonly,
+    #[serde(rename = "T1_USER_AUTO_SAFE")]
+    T1UserAutoSafe,
+    #[serde(rename = "T2_USER_APPROVAL_GATED", alias = "T2")]
+    T2UserApprovalGated,
+    #[serde(rename = "T3_ELEVATED_BATCH")]
+    T3ElevatedBatch,
+}
+
+impl ActionTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::T0Readonly => "T0_READONLY",
+            Self::T1UserAutoSafe => "T1_USER_AUTO_SAFE",
+            Self::T2UserApprovalGated => "T2_USER_APPROVAL_GATED",
+            Self::T3ElevatedBatch => "T3_ELEVATED_BATCH",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_flex(raw: &str) -> Self {
+        match raw.trim() {
+            "T1_USER_AUTO_SAFE" => Self::T1UserAutoSafe,
+            "T2_USER_APPROVAL_GATED" | "T2" => Self::T2UserApprovalGated,
+            "T3_ELEVATED_BATCH" => Self::T3ElevatedBatch,
+            _ => Self::T0Readonly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ElevationTaskEntry {
@@ -39,15 +77,19 @@ impl ElevationRegistry {
     /// Generate a machine-agnostic v2 `elevation-registry.json` aligned with native Rust tasks and zero `.ps1` shims.
     #[must_use]
     pub fn default_for_capabilities(proxy_configured: bool, main_dir: &Path) -> Self {
-        let exe_disp = main_dir.join("bin").join("maint.exe").display().to_string();
+        let exe_disp = main_dir
+            .join(super::catalog::DIR_BIN)
+            .join(super::catalog::BIN_MAINT_EXE)
+            .display()
+            .to_string();
         let user_daemon = main_dir
-            .join("bin")
-            .join("maintd-user.exe")
+            .join(super::catalog::DIR_BIN)
+            .join(super::catalog::BIN_MAINTD_USER_EXE)
             .display()
             .to_string();
         let sys_daemon = main_dir
-            .join("bin")
-            .join("maintd-sys.exe")
+            .join(super::catalog::DIR_BIN)
+            .join(super::catalog::BIN_MAINTD_SYS_EXE)
             .display()
             .to_string();
 
@@ -81,7 +123,7 @@ impl ElevationRegistry {
         let tier1_scheduled_limited = vec![
             ElevationTaskEntry {
                 order: Some(10),
-                task_name: "PC-Maintenance-RuntimeGovernor".to_owned(),
+                task_name: super::catalog::TASK_RUNTIME_GOVERNOR.to_owned(),
                 trigger: "Logon (windowless resident daemon)".to_owned(),
                 binary: user_daemon.clone(),
                 script: String::new(),
@@ -89,7 +131,7 @@ impl ElevationRegistry {
             },
             ElevationTaskEntry {
                 order: Some(20),
-                task_name: "PC-Maintenance-BootMemProbe".to_owned(),
+                task_name: super::catalog::TASK_BOOT_MEM_PROBE.to_owned(),
                 trigger: "Logon+PT3M".to_owned(),
                 binary: format!("{user_daemon} --bg-exec audit --scope Quick --no-wsl --quiet"),
                 script: String::new(),
@@ -97,7 +139,7 @@ impl ElevationRegistry {
             },
             ElevationTaskEntry {
                 order: Some(30),
-                task_name: "PC-Maintenance-RustWorkerGC".to_owned(),
+                task_name: super::catalog::TASK_RUST_WORKER_GC.to_owned(),
                 trigger: "Daily 04:00".to_owned(),
                 binary: format!(
                     "{user_daemon} --bg-exec autogc --auto-compact-cold --skip-context-audit"
@@ -107,7 +149,7 @@ impl ElevationRegistry {
             },
             ElevationTaskEntry {
                 order: Some(40),
-                task_name: "PC-Maintenance-JunkScan".to_owned(),
+                task_name: super::catalog::TASK_JUNK_SCAN.to_owned(),
                 trigger: "Weekly Sun 06:00".to_owned(),
                 binary: format!("{user_daemon} --bg-exec audit --scope Full --quiet"),
                 script: String::new(),
@@ -119,7 +161,7 @@ impl ElevationRegistry {
             vec![
                 ElevationTaskEntry {
                     order: Some(10),
-                    task_name: "DNS-DoH-Guard".to_owned(),
+                    task_name: super::catalog::TASK_DOH_GUARD.to_owned(),
                     trigger: "Logon + NetworkProfile Event(10000/10001)+PT8S".to_owned(),
                     binary: format!("{sys_daemon} --bg-doh-nudge"),
                     script: String::new(),
@@ -127,7 +169,7 @@ impl ElevationRegistry {
                 },
                 ElevationTaskEntry {
                     order: Some(30),
-                    task_name: "ProxyBridge-Supervisor".to_owned(),
+                    task_name: super::catalog::TASK_PROXY_SUPERVISOR.to_owned(),
                     trigger: "Logon+PT20S (windowless resident daemon)".to_owned(),
                     binary: sys_daemon,
                     script: String::new(),

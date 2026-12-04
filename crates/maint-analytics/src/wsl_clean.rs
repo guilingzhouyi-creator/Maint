@@ -27,21 +27,19 @@ pub struct WslCleanReport {
     pub actions: Vec<WslCleanAction>,
 }
 
-/// Check if the configured WSL distribution is currently running without waking a stopped VM.
-fn is_wsl_distro_running(distro: &str) -> bool {
-    let Ok(out) = hidden_command("wsl.exe")
-        .args(["--list", "--running", "--quiet"])
-        .output()
-    else {
-        return false;
+fn running_wsl_distros_set() -> Vec<String> {
+    let Some((ok, stdout)) = maint_win32::os_env::run_command_capture_bounded(
+        maint_core::config::catalog::EXE_WSL,
+        &["--list", "--running", "--quiet"],
+        None,
+        Duration::from_secs(5),
+    ) else {
+        return Vec::new();
     };
-    if !out.status.success() {
-        return false;
+    if !ok {
+        return Vec::new();
     }
-    let txt = decode_win_cli_bytes(&out.stdout);
-    txt.lines()
-        .map(str::trim)
-        .any(|l| !l.is_empty() && l.eq_ignore_ascii_case(distro))
+    crate::discovery::parse_wsl_distro_list(&stdout)
 }
 
 fn build_wsl_clean_script(cfg: &WslCleanCfg, dry_run: bool) -> String {
@@ -206,31 +204,12 @@ pub fn parse_wsl_clean_stdout(distro: &str, stdout: &str) -> WslCleanReport {
     rep
 }
 
-/// Run bounded opt-in T1-safe WSL cleanup (`B3/B4/A10/merged B1`) via temp `.sh` without violating `CON-WSL-01`.
-pub fn run_wsl_safe_clean(
+fn run_wsl_safe_clean_single(
     policy: &Policy,
     out_dir: &Path,
+    distro: &str,
     dry_run: bool,
-    only_if_running: bool,
 ) -> Result<WslCleanReport> {
-    let Some(resolved_distro) = crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro)
-    else {
-        return Ok(WslCleanReport {
-            skipped: true,
-            skip_reason: "no_wsl_distro_installed".to_owned(),
-            ..Default::default()
-        });
-    };
-    let distro = resolved_distro.as_str();
-    if only_if_running && !is_wsl_distro_running(distro) {
-        return Ok(WslCleanReport {
-            skipped: true,
-            skip_reason: "wsl_stopped_con_wsl_01".to_owned(),
-            distro: distro.to_owned(),
-            ..Default::default()
-        });
-    }
-
     let script_dir = out_dir.join("tmp");
     fs::create_dir_all(&script_dir)?;
     let script_path = script_dir.join(format!("wsl-clean-{}.sh", std::process::id()));
@@ -245,7 +224,7 @@ pub fn run_wsl_safe_clean(
         wsl_path
     };
 
-    let mut cmd = hidden_command("wsl.exe");
+    let mut cmd = hidden_command(maint_core::config::catalog::EXE_WSL);
     cmd.env("WSL_UTF8", "1").args([
         "-d",
         distro,
@@ -301,6 +280,59 @@ pub fn run_wsl_safe_clean(
             ..Default::default()
         }),
     }
+}
+
+/// Run bounded opt-in T1-safe WSL cleanup (`B3/B4/A10/merged B1`) across target/all WSL distributions without violating `CON-WSL-01`.
+pub fn run_wsl_safe_clean(
+    policy: &Policy,
+    out_dir: &Path,
+    dry_run: bool,
+    only_if_running: bool,
+) -> Result<WslCleanReport> {
+    let configured = policy.wsl_governor.distro.trim();
+    let candidates: Vec<String> =
+        if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+            crate::discovery::discover_wsl_distros()
+        } else {
+            vec![configured.to_owned()]
+        };
+    if candidates.is_empty() {
+        return Ok(WslCleanReport {
+            skipped: true,
+            skip_reason: "no_wsl_distro_installed".to_owned(),
+            ..Default::default()
+        });
+    }
+    let targets: Vec<String> = if only_if_running {
+        let running = running_wsl_distros_set();
+        let active: Vec<String> = candidates
+            .iter()
+            .filter(|d| running.iter().any(|r| r.eq_ignore_ascii_case(d)))
+            .cloned()
+            .collect();
+        if active.is_empty() {
+            return Ok(WslCleanReport {
+                skipped: true,
+                skip_reason: "wsl_stopped_con_wsl_01".to_owned(),
+                distro: candidates[0].clone(),
+                ..Default::default()
+            });
+        }
+        active
+    } else {
+        candidates
+    };
+
+    let mut agg = WslCleanReport {
+        distro: targets.join(","),
+        ..Default::default()
+    };
+    for d in &targets {
+        let sub = run_wsl_safe_clean_single(policy, out_dir, d, dry_run)?;
+        agg.total_freed_mb = round_n(agg.total_freed_mb + sub.total_freed_mb, 2);
+        agg.actions.extend(sub.actions);
+    }
+    Ok(agg)
 }
 
 #[cfg(test)]

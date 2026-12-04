@@ -632,6 +632,53 @@ pub fn scan_audit_findings_dynamic(
             .or_default()
             .extend(a6.clone());
         items.extend(a6);
+
+        // Probe additional Edge/Chrome User Data `Profile *` & IDE Chromium surgical sub-caches cleanly.
+        let profile_roots = [
+            (
+                "Edge",
+                env.local_app.join(r"Microsoft\Edge\User Data"),
+                "msedge",
+            ),
+            (
+                "Chrome",
+                env.local_app.join(r"Google\Chrome\User Data"),
+                "chrome",
+            ),
+        ];
+        for (browser, ud_root, lock_stem) in profile_roots {
+            for ent in list_top_level_entries_win32(&ud_root) {
+                if !ent.is_dir || !ent.name.starts_with("Profile ") {
+                    continue;
+                }
+                let pdir = ud_root.join(&ent.name);
+                let mut total_b = 0u64;
+                for sub in maint_core::config::catalog::CHROMIUM_SURGICAL_CACHE_SUBDIRS {
+                    let sp = pdir.join(sub);
+                    if sp.is_dir() {
+                        total_b = total_b.saturating_add(dir_finding_bytes(&sp, false));
+                    }
+                }
+                if total_b >= 32 * 1024 * 1024 {
+                    let f = make_finding(FindingInput {
+                        id: "A13",
+                        name: &format!("{browser} {} 精细缓存", ent.name),
+                        path: &pdir,
+                        bytes: total_b,
+                        approval: "是",
+                        elevate: false,
+                        cleanable: false,
+                        running_lock: running.contains(lock_stem),
+                        note: "多配置浏览器 Profile 磁盘与着色器缓存（T2 确认可清）",
+                    });
+                    by_zone
+                        .entry(ZONE_CACHES_BLINDSPOT.to_owned())
+                        .or_default()
+                        .push(f.clone());
+                    items.push(f);
+                }
+            }
+        }
     }
 
     if want_zone(ZONE_AI_AGENTS) {
@@ -811,12 +858,35 @@ fn parse_dism_component_store_recommendation(stdout: &str) -> (bool, Option<Stri
     (recommended, size_str)
 }
 
+fn parse_human_size_bytes(raw: &str) -> u64 {
+    let tr = raw.trim();
+    let num_end = tr
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(tr.len());
+    let Ok(val) = tr[..num_end].trim().parse::<f64>() else {
+        return 0;
+    };
+    let unit = tr[num_end..].trim().to_ascii_lowercase();
+    let mult: f64 = if unit.starts_with("tb") {
+        1_099_511_627_776.0
+    } else if unit.starts_with("gb") {
+        1_073_741_824.0
+    } else if unit.starts_with("mb") {
+        1_048_576.0
+    } else if unit.starts_with("kb") {
+        1024.0
+    } else {
+        1.0
+    };
+    (val.max(0.0) * mult).round() as u64
+}
+
 fn probe_winsxs_dism_reclaimable(sys_root: &Path) -> Option<AuditFinding> {
     let (ok, raw) = maint_win32::run_command_capture_bounded(
         "dism.exe",
         &["/Online", "/Cleanup-Image", "/AnalyzeComponentStore"],
         None,
-        std::time::Duration::from_millis(8_000),
+        std::time::Duration::from_millis(20_000),
     )?;
     if !ok {
         return None;
@@ -826,13 +896,14 @@ fn probe_winsxs_dism_reclaimable(sys_root: &Path) -> Option<AuditFinding> {
     if !recommended {
         return None;
     }
+    let bytes = pkg_hint.as_deref().map_or(0, parse_human_size_bytes);
     let detail = pkg_hint.unwrap_or_else(|| "Yes".to_owned());
     let winsxs = sys_root.join("WinSxS");
     Some(make_finding(FindingInput {
         id: "A15",
         name: "WinSxS 组件存储可回收 (DISM 只读)",
         path: &winsxs,
-        bytes: 0,
+        bytes,
         approval: "是",
         elevate: true,
         cleanable: false,

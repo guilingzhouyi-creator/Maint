@@ -28,6 +28,8 @@ pub struct RecognitionZoneSpec {
     pub requires_capabilities: Vec<String>,
     #[serde(rename = "blindspotSkipNames")]
     pub blindspot_skip_names: Vec<String>,
+    #[serde(rename = "usnWatchPrefixes")]
+    pub usn_watch_prefixes: Vec<String>,
     pub enabled: bool,
 }
 
@@ -41,6 +43,7 @@ impl Default for RecognitionZoneSpec {
             uses_dev_drive: false,
             requires_capabilities: Vec::new(),
             blindspot_skip_names: Vec::new(),
+            usn_watch_prefixes: Vec::new(),
             enabled: true,
         }
     }
@@ -54,6 +57,9 @@ pub enum PathOriginSpec {
         rel: String,
     },
     LocalAppData {
+        rel: String,
+    },
+    LocalAppDataLow {
         rel: String,
     },
     AppData {
@@ -318,6 +324,7 @@ impl Default for RegisteredRuleSpec {
 pub struct HostPathEnv {
     pub home: PathBuf,
     pub local_app: PathBuf,
+    pub local_app_low: PathBuf,
     pub app_data: PathBuf,
     pub program_data: PathBuf,
     pub sys_root: PathBuf,
@@ -429,6 +436,15 @@ pub fn resolve_origin_path(spec: &PathOriginSpec, env: &HostPathEnv) -> Option<P
         }
         PathOriginSpec::LocalAppData { rel } => {
             (!env.local_app.as_os_str().is_empty()).then(|| join_rel_segments(&env.local_app, rel))
+        }
+        PathOriginSpec::LocalAppDataLow { rel } => {
+            if !env.local_app_low.as_os_str().is_empty() {
+                Some(join_rel_segments(&env.local_app_low, rel))
+            } else if !env.home.as_os_str().is_empty() {
+                Some(join_rel_segments(&env.home.join(r"AppData\LocalLow"), rel))
+            } else {
+                None
+            }
         }
         PathOriginSpec::AppData { rel } => {
             (!env.app_data.as_os_str().is_empty()).then(|| join_rel_segments(&env.app_data, rel))
@@ -559,6 +575,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
             uses_dev_drive: false,
             requires_capabilities: Vec::new(),
             blindspot_skip_names: vec!["temp".to_owned(), "crashdumps".to_owned()],
+            usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
         RecognitionZoneSpec {
@@ -569,6 +586,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
             uses_dev_drive: true,
             requires_capabilities: vec!["dev_drive".to_owned()],
             blindspot_skip_names: Vec::new(),
+            usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
         RecognitionZoneSpec {
@@ -585,6 +603,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
                 ".config".to_owned(),
                 "antigravity".to_owned(),
             ],
+            usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
         RecognitionZoneSpec {
@@ -609,6 +628,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
                 ".cargo".to_owned(),
                 ".rustup".to_owned(),
             ],
+            usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
     ]
@@ -1034,6 +1054,7 @@ mod tests {
             uses_dev_drive: false,
             requires_capabilities: vec![],
             blindspot_skip_names: vec!["unity".to_owned()],
+            usn_watch_prefixes: Vec::new(),
             enabled: true,
         }];
         let merged = merge_zone_specs(&cfg, &custom_zones);

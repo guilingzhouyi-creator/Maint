@@ -16,8 +16,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformation, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
-    MEMORYSTATUSEX, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    GetLogicalProcessorInformationEx, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
+    RelationProcessorCore, MEMORYSTATUSEX, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -270,59 +270,113 @@ pub struct CpuHwInfo {
 
 #[must_use]
 pub fn query_cpu_hardware_info() -> CpuHwInfo {
-    let mut name = "CPU".to_owned();
-    let mut max_mhz = 0u32;
-    if let Ok(hklm) = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
-    {
-        if let Ok(s) = hklm.get_value::<String, _>("ProcessorNameString") {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                name = trimmed.to_owned();
-            }
-        }
-        if let Ok(m) = hklm.get_value::<u32, _>("~MHz") {
-            max_mhz = m;
-        }
-    }
-
-    let (mut cores, mut logical) = (0u32, 0u32);
-    let mut len = 0u32;
-    // SAFETY: first call probes required byte buffer length.
-    unsafe {
-        let _ = GetLogicalProcessorInformation(std::ptr::null_mut(), &mut len);
-    }
-    if len > 0 {
-        let elem_sz = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
-        let cap = (len as usize) / elem_sz.max(1) + 1;
-        let mut buf: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
-            vec![unsafe { std::mem::zeroed() }; cap];
-        // SAFETY: `buf` holds `cap` zeroed `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` structs and `len` matches byte capacity.
-        if unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut len) } != 0 {
-            let count = (len as usize) / elem_sz;
-            for item in buf.iter().take(count) {
-                if item.Relationship == 0 {
-                    cores += 1;
-                    logical += item.ProcessorMask.count_ones();
+    static CPU_HW_CACHE: OnceLock<CpuHwInfo> = OnceLock::new();
+    CPU_HW_CACHE
+        .get_or_init(|| {
+            let mut name = "CPU".to_owned();
+            let mut max_mhz = 0u32;
+            if let Ok(hklm) =
+                RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(crate::constants::REG_CPU_0_SUBKEY)
+            {
+                if let Ok(s) = hklm.get_value::<String, _>("ProcessorNameString") {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        name = trimmed.to_owned();
+                    }
+                }
+                if let Ok(m) = hklm.get_value::<u32, _>("~MHz") {
+                    max_mhz = m;
                 }
             }
-        }
-    }
-    let fallback_lp = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(1);
-    if cores == 0 {
-        cores = fallback_lp;
-    }
-    if logical == 0 {
-        logical = fallback_lp;
-    }
-    CpuHwInfo {
-        name,
-        cores,
-        logical_procs: logical,
-        max_mhz,
-    }
+
+            let (mut cores, mut logical) = (0u32, 0u32);
+            let mut len = 0u32;
+            // SAFETY: first call probes required byte buffer length for multi-group topology (`>64` CPUs).
+            unsafe {
+                let _ = GetLogicalProcessorInformationEx(
+                    RelationProcessorCore,
+                    std::ptr::null_mut(),
+                    &mut len,
+                );
+            }
+            if len > 0 {
+                let mut buf = vec![0u8; len as usize];
+                // SAFETY: `buf` holds `len` writable bytes matching `GetLogicalProcessorInformationEx`.
+                if unsafe {
+                    GetLogicalProcessorInformationEx(
+                        RelationProcessorCore,
+                        buf.as_mut_ptr().cast(),
+                        &mut len,
+                    )
+                } != 0
+                {
+                    let valid = (len as usize).min(buf.len());
+                    let hdr_sz = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+                    let mask_sz = std::mem::size_of::<
+                        windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+                    >();
+                    let mut off = 0usize;
+                    while off + hdr_sz <= valid {
+                        // SAFETY: alignment-safe copy of fixed `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` header.
+                        let rec = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr()
+                                    .add(off)
+                                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+                            )
+                        };
+                        let rec_sz = rec.Size as usize;
+                        if rec_sz < hdr_sz || off + rec_sz > valid {
+                            break;
+                        }
+                        if rec.Relationship == RelationProcessorCore {
+                            cores += 1;
+                            // SAFETY: `Anonymous.Processor` valid when `Relationship == RelationProcessorCore`.
+                            let group_cnt = unsafe { rec.Anonymous.Processor.GroupCount as usize };
+                            let masks_base = off
+                                + std::mem::offset_of!(
+                                    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                                    Anonymous
+                                )
+                                + std::mem::offset_of!(
+                                    windows_sys::Win32::System::SystemInformation::PROCESSOR_RELATIONSHIP,
+                                    GroupMask
+                                );
+                            for g in 0..group_cnt {
+                                let m_off = masks_base + g * mask_sz;
+                                if m_off + mask_sz > off + rec_sz {
+                                    break;
+                                }
+                                // SAFETY: `m_off + mask_sz <= valid`; unaligned read avoids alignment UB.
+                                let ga = unsafe {
+                                    std::ptr::read_unaligned(
+                                        buf.as_ptr().add(m_off).cast::<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>(),
+                                    )
+                                };
+                                logical += ga.Mask.count_ones();
+                            }
+                        }
+                        off += rec_sz;
+                    }
+                }
+            }
+            let fallback_lp = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1);
+            if cores == 0 {
+                cores = fallback_lp;
+            }
+            if logical == 0 {
+                logical = fallback_lp;
+            }
+            CpuHwInfo {
+                name,
+                cores,
+                logical_procs: logical,
+                max_mhz,
+            }
+        })
+        .clone()
 }
 
 /// Gently trim working set pages of an idle non-system user process (`EmptyWorkingSet`) and
@@ -441,34 +495,43 @@ pub fn purge_low_priority_standby_list() -> Result<bool> {
         MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST, NT_STATUS_ACCESS_DENIED,
         NT_STATUS_PRIVILEGE_NOT_HELD, NT_STATUS_SUCCESS, SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
     };
-    static NTDLL: OnceLock<std::result::Result<libloading::Library, (u32, String)>> =
-        OnceLock::new();
+    type NtSetSysInfoFn = unsafe extern "system" fn(i32, *const i32, u32) -> i32;
+    struct NtSetSysInfoHolder {
+        _lib: libloading::Library,
+        func: NtSetSysInfoFn,
+    }
+    static NT_SET_SYS_INFO: OnceLock<
+        std::result::Result<NtSetSysInfoHolder, (&'static str, u32, String)>,
+    > = OnceLock::new();
     if !enable_profile_single_process_privilege() {
         return Ok(false);
     }
-    let ntdll = NTDLL
+    let holder = NT_SET_SYS_INFO
         .get_or_init(|| {
-            // SAFETY: `ntdll.dll` is always loaded in Win32 user processes; resolves `NtSetSystemInformation`.
-            unsafe { libloading::Library::new("ntdll.dll") }.map_err(|e| (126u32, e.to_string()))
+            // SAFETY: `ntdll.dll` stays resident for process lifetime; caches `NtSetSystemInformation`.
+            let lib = unsafe { libloading::Library::new("ntdll.dll") }
+                .map_err(|e| ("LoadLibrary(ntdll.dll)", 126u32, e.to_string()))?;
+            let sym_ptr = unsafe { lib.get::<NtSetSysInfoFn>(b"NtSetSystemInformation\0") }
+                .map_err(|e| {
+                    (
+                        "GetProcAddress(NtSetSystemInformation)",
+                        127u32,
+                        e.to_string(),
+                    )
+                })?;
+            let func = *sym_ptr;
+            Ok(NtSetSysInfoHolder { _lib: lib, func })
         })
         .as_ref()
-        .map_err(|(code, detail)| MaintError::Win32 {
-            api: "LoadLibrary(ntdll.dll)",
+        .map_err(|(api, code, detail)| MaintError::Win32 {
+            api,
             code: *code,
             detail: detail.clone(),
         })?;
-    type NtSetSysInfoFn = unsafe extern "system" fn(i32, *const i32, u32) -> i32;
-    // SAFETY: symbol matches Win32 native `NtSetSystemInformation(SYSTEM_INFORMATION_CLASS, PVOID, ULONG)`.
-    let func: libloading::Symbol<'_, NtSetSysInfoFn> =
-        unsafe { ntdll.get(b"NtSetSystemInformation\0") }.map_err(|e| MaintError::Win32 {
-            api: "GetProcAddress(NtSetSystemInformation)",
-            code: 127,
-            detail: e.to_string(),
-        })?;
     let cmd = MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST;
-    // SAFETY: valid initialized stack `i32` command of length 4 bytes.
+    // SAFETY: cached Win32 `NtSetSystemInformation` proc pointer backed by living `_lib` with 4-byte command.
     let status = unsafe {
-        func(
+        (holder.func)(
             SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
             &raw const cmd,
             std::mem::size_of::<i32>() as u32,

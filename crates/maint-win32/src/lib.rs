@@ -34,7 +34,9 @@ pub use doh::{
     DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
 pub use dxgi_gpu::query_video_adapters_fast;
-pub use event_ring::{query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing};
+pub use event_ring::{
+    query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing, RingConsumer, RingProducer,
+};
 pub use filesystem_ntfs::{
     align_up_cluster, empty_recycle_bin_safe, find_dangling_reparse_points, get_dir_stats_fast,
     get_dir_stats_kernel, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
@@ -90,8 +92,8 @@ pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
     export_hklm_subkey_backup, list_installed_app_footprints, list_installed_display_names,
     reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
-    scan_orphan_registry_and_path, scan_orphan_registry_tasks_and_path, OrphanAuditSummary,
-    OrphanSystemEntry,
+    scan_orphan_registry_and_path, scan_orphan_registry_tasks_and_path, scan_task_script_orphans,
+    OrphanAuditSummary, OrphanSystemEntry,
 };
 pub use simd_utf16::{
     active_simd_isa, current_simd_mode, set_global_simd_mode, utf16_ascii_lower_to_stack,

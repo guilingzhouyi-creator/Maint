@@ -443,7 +443,7 @@ pub fn restore_dns_baseline_with(
     let _ = write_atomic_utf8(&flag_file, &stamp);
     let _ = flush_dns_resolver_cache();
     if let Ok(ie) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        crate::constants::REG_INTERNET_SETTINGS_SUBKEY,
         KEY_READ | KEY_WRITE,
     ) {
         if ie.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1 {

@@ -3,7 +3,7 @@ use super::runner::{AuditConstraintRow, AuditScope};
 use crate::logs::LogAnalyticsReport;
 use crate::memcache::BuiltMemCacheReport;
 use chrono::{DateTime, Utc};
-use maint_core::config::{expand_env_vars, or_pos_f64, or_pos_u32, Policy};
+use maint_core::config::{expand_env_vars, or_pos_f64, or_pos_u32, LoggingPolicy, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick, WinProcessInfo};
@@ -34,6 +34,7 @@ pub(super) struct AuditEvalInput<'a> {
     pub registry: &'a ConstraintRegistry,
     pub scope: AuditScope,
     pub policy: &'a Policy,
+    pub main_dir: &'a Path,
     pub log_dir: &'a Path,
     pub rep_dir: &'a Path,
     pub now_utc: DateTime<Utc>,
@@ -87,6 +88,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         registry,
         scope,
         policy,
+        main_dir,
         log_dir,
         rep_dir,
         now_utc,
@@ -155,9 +157,9 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             format!("{drv_tag}_Free={c_free}GB (healthy>={m1_healthy})"),
         );
 
-        let m2_lim = or_pos_f64(policy.thresholds.m2_healthy_gb, 30.0);
-        let m3_lim = or_pos_f64(policy.thresholds.m3_healthy_gb, 15.0);
-        let m4_lim = or_pos_f64(policy.thresholds.m4_healthy_gb, 2.0);
+        let m2_lim = policy.thresholds.resolved_m2_healthy_gb();
+        let m3_lim = policy.thresholds.resolved_m3_healthy_gb();
+        let m4_lim = policy.thresholds.resolved_m4_healthy_gb();
         let m2_phys = m2_info.as_ref().map(|(_, _, ph)| *ph);
         let disk2_ok = m2_phys.is_none_or(|ph| ph <= m2_lim)
             && m3_used.is_none_or(|u| u <= m3_lim)
@@ -174,9 +176,9 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             ),
         );
 
-        let np_warn = or_pos_f64(policy.thresholds.m6_nonpaged_warn_gb, 2.2);
-        let np_high = or_pos_f64(policy.thresholds.m6_nonpaged_high_gb, 3.0);
-        let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);
+        let np_warn = policy.thresholds.resolved_m6_nonpaged_warn_gb();
+        let np_high = policy.thresholds.resolved_m6_nonpaged_high_gb();
+        let commit_warn = policy.thresholds.resolved_m6_commit_warn_pct();
         let np_esc = (os_mem.non_paged_gb >= np_high).then_some("S3_HIGH");
         let mem1_ok =
             os_mem.commit_pct <= commit_warn && os_mem.non_paged_gb < np_warn && hiberboot == 0;
@@ -190,8 +192,8 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             ),
         );
 
-        let core_win = or_pos_f64(policy.thresholds.m6_core_window_minutes, 1.5);
-        let core_boot_lim = or_pos_f64(policy.thresholds.m6_core_boot_priv_healthy_gb, 6.5);
+        let core_win = policy.thresholds.resolved_m6_core_window_minutes();
+        let core_boot_lim = policy.thresholds.resolved_m6_core_boot_priv_healthy_gb();
         let mem2_ok = core_boot_gb <= core_boot_lim;
         emit(
             "CON-MEM-02",
@@ -578,7 +580,13 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
     }
     let inc_cnt = log_an.recent_incidents.len();
     if scope == AuditScope::Full {
-        let cut_3d = now_utc - chrono::Duration::days(3);
+        use maint_core::config::catalog::{
+            FILE_AUDIT_LATEST_PREFIX, FILE_AUDIT_LOG, FILE_AUTOGC_LATEST_PREFIX,
+            FILE_BOOT_OPT_BACKUP_PREFIX, FILE_DEVDRIVE_SETUP_LOG, FILE_MAINTENANCE_LOG,
+        };
+        let warn_days =
+            LoggingPolicy::load_or_default(main_dir).resolved_uncompressed_log_warn_days();
+        let cut_warn = now_utc - chrono::Duration::days(warn_days);
         let stale_unc: usize = [log_dir, rep_dir]
             .into_iter()
             .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
@@ -588,24 +596,24 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                     && p.extension().is_some_and(|x| x == "log" || x == "md")
                     && !p.file_name().is_some_and(|n| {
                         let s = n.to_string_lossy();
-                        s.starts_with("audit-latest")
-                            || s.starts_with("autogc-latest")
+                        s.starts_with(FILE_AUDIT_LATEST_PREFIX)
+                            || s.starts_with(FILE_AUTOGC_LATEST_PREFIX)
                             || s.ends_with("-latest.md")
-                            || s == "devdrive-setup.log"
-                            || s == "maintenance.log"
-                            || s == "audit.log"
-                            || s.starts_with("boot-opt-backup-")
+                            || s == FILE_DEVDRIVE_SETUP_LOG
+                            || s == FILE_MAINTENANCE_LOG
+                            || s == FILE_AUDIT_LOG
+                            || s.starts_with(FILE_BOOT_OPT_BACKUP_PREFIX)
                     })
                     && e.metadata()
                         .and_then(|m| m.modified())
-                        .is_ok_and(|t| DateTime::<Utc>::from(t) < cut_3d)
+                        .is_ok_and(|t| DateTime::<Utc>::from(t) < cut_warn)
             })
             .count();
         emit(
             "CON-LOG-01",
             stale_unc == 0,
             None,
-            format!("uncompressedGt3d={stale_unc}, incidentBundles={inc_cnt}"),
+            format!("uncompressedGt{warn_days}d={stale_unc}, incidentBundles={inc_cnt}"),
         );
     }
     if let Some(cv) = ctx_val {

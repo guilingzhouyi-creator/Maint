@@ -8,16 +8,33 @@ use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 struct CachePadded<T>(T);
 
 /// Wait-free fixed-capacity SPSC lock-free ring buffer (`CAP` must be a non-zero power of two).
+///
+/// Direct methods require `&mut self`; call [`Self::split`] to obtain disjoint producer/consumer halves for cross-thread SPSC.
 pub struct LockFreeRing<T: Copy, const CAP: usize> {
     head: CachePadded<AtomicUsize>,
     tail: CachePadded<AtomicUsize>,
     slots: [UnsafeCell<MaybeUninit<T>>; CAP],
 }
 
-// SAFETY: SPSC protocol synchronizes slot initialization/visibility via Acquire/Release operations on `head` & `tail`.
+// SAFETY: Whole ring moves safely between threads when no aliases remain (`&mut` or unshared ownership).
 unsafe impl<T: Copy + Send, const CAP: usize> Send for LockFreeRing<T, CAP> {}
-// SAFETY: Single-producer (`try_push`) and single-consumer (`try_pop`) operate on disjoint slot indices guarded by atomic cursors.
-unsafe impl<T: Copy + Send, const CAP: usize> Sync for LockFreeRing<T, CAP> {}
+
+/// Single-producer half created by [`LockFreeRing::split`]. `!Sync` to enforce single producer invariant.
+pub struct RingProducer<'a, T: Copy, const CAP: usize> {
+    ring: &'a LockFreeRing<T, CAP>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+/// Single-consumer half created by [`LockFreeRing::split`]. `!Sync` to enforce single consumer invariant.
+pub struct RingConsumer<'a, T: Copy, const CAP: usize> {
+    ring: &'a LockFreeRing<T, CAP>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+// SAFETY: A single producer owns push rights to `head` and disjoint unconsumed slots.
+unsafe impl<T: Copy + Send, const CAP: usize> Send for RingProducer<'_, T, CAP> {}
+// SAFETY: A single consumer owns pop rights to `tail` and initialized slots below `head`.
+unsafe impl<T: Copy + Send, const CAP: usize> Send for RingConsumer<'_, T, CAP> {}
 
 impl<T: Copy, const CAP: usize> LockFreeRing<T, CAP> {
     const ASSERT_POW2: () = assert!(CAP > 0 && CAP.is_power_of_two());
@@ -30,6 +47,21 @@ impl<T: Copy, const CAP: usize> LockFreeRing<T, CAP> {
             tail: CachePadded(AtomicUsize::new(0)),
             slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CAP],
         }
+    }
+
+    /// Split into disjoint single-producer and single-consumer endpoints for cross-thread SPSC usage.
+    #[must_use]
+    pub fn split(&mut self) -> (RingProducer<'_, T, CAP>, RingConsumer<'_, T, CAP>) {
+        (
+            RingProducer {
+                ring: self,
+                _not_sync: std::marker::PhantomData,
+            },
+            RingConsumer {
+                ring: self,
+                _not_sync: std::marker::PhantomData,
+            },
+        )
     }
 
     #[inline]
@@ -52,9 +84,8 @@ impl<T: Copy, const CAP: usize> LockFreeRing<T, CAP> {
         self.len() == 0
     }
 
-    /// Push an item from the single producer side; returns `Err(val)` if full without blocking.
     #[inline]
-    pub fn try_push(&self, val: T) -> Result<(), T> {
+    fn try_push_inner(&self, val: T) -> Result<(), T> {
         let h = self.head.0.load(Ordering::Relaxed);
         let t = self.tail.0.load(Ordering::Acquire);
         if h.wrapping_sub(t) >= CAP {
@@ -69,9 +100,8 @@ impl<T: Copy, const CAP: usize> LockFreeRing<T, CAP> {
         Ok(())
     }
 
-    /// Pop the oldest item from the single consumer side; returns `None` if empty.
     #[inline]
-    pub fn try_pop(&self) -> Option<T> {
+    fn try_pop_inner(&self) -> Option<T> {
         let t = self.tail.0.load(Ordering::Relaxed);
         let h = self.head.0.load(Ordering::Acquire);
         if t == h {
@@ -84,7 +114,48 @@ impl<T: Copy, const CAP: usize> LockFreeRing<T, CAP> {
         Some(val)
     }
 
+    /// Push an item exclusively from the ring owner; returns `Err(val)` if full without blocking.
+    #[inline]
+    pub fn try_push(&mut self, val: T) -> Result<(), T> {
+        self.try_push_inner(val)
+    }
+
+    /// Pop the oldest item exclusively from the ring owner; returns `None` if empty.
+    #[inline]
+    pub fn try_pop(&mut self) -> Option<T> {
+        self.try_pop_inner()
+    }
+
     /// Drain up to `max_items` queued records into caller vector (`T: Copy`, no drop needed on overwrite).
+    pub fn drain_batch(&mut self, out: &mut Vec<T>, max_items: usize) -> usize {
+        let mut n = 0usize;
+        while n < max_items {
+            let Some(v) = self.try_pop() else {
+                break;
+            };
+            out.push(v);
+            n += 1;
+        }
+        n
+    }
+}
+
+impl<T: Copy, const CAP: usize> RingProducer<'_, T, CAP> {
+    /// Push an item from the single producer endpoint; returns `Err(val)` if full.
+    #[inline]
+    pub fn try_push(&self, val: T) -> Result<(), T> {
+        self.ring.try_push_inner(val)
+    }
+}
+
+impl<T: Copy, const CAP: usize> RingConsumer<'_, T, CAP> {
+    /// Pop the oldest item from the single consumer endpoint; returns `None` if empty.
+    #[inline]
+    pub fn try_pop(&self) -> Option<T> {
+        self.ring.try_pop_inner()
+    }
+
+    /// Drain up to `max_items` queued records from the consumer endpoint.
     pub fn drain_batch(&self, out: &mut Vec<T>, max_items: usize) -> usize {
         let mut n = 0usize;
         while n < max_items {
@@ -153,38 +224,41 @@ mod tests {
 
     #[test]
     fn lock_free_ring_preserves_fifo_order_under_spsc_concurrency() {
-        let ring: LockFreeRing<u64, 64> = LockFreeRing::new();
+        let mut ring: LockFreeRing<u64, 64> = LockFreeRing::new();
         assert_eq!(ring.capacity(), 64);
         assert!(ring.is_empty());
 
         const TOTAL: u64 = 20_000;
-        std::thread::scope(|s| {
-            let prod = s.spawn(|| {
-                for i in 1..=TOTAL {
-                    let mut v = i;
-                    while let Err(back) = ring.try_push(v) {
-                        v = back;
-                        std::thread::yield_now();
+        {
+            let (prod_end, cons_end) = ring.split();
+            std::thread::scope(|s| {
+                let prod = s.spawn(move || {
+                    for i in 1..=TOTAL {
+                        let mut v = i;
+                        while let Err(back) = prod_end.try_push(v) {
+                            v = back;
+                            std::thread::yield_now();
+                        }
                     }
-                }
-            });
-            let cons = s.spawn(|| {
-                let mut sum = 0u64;
-                let mut expected = 1u64;
-                while expected <= TOTAL {
-                    if let Some(v) = ring.try_pop() {
-                        assert_eq!(v, expected);
-                        sum += v;
-                        expected += 1;
-                    } else {
-                        std::thread::yield_now();
+                });
+                let cons = s.spawn(move || {
+                    let mut sum = 0u64;
+                    let mut expected = 1u64;
+                    while expected <= TOTAL {
+                        if let Some(v) = cons_end.try_pop() {
+                            assert_eq!(v, expected);
+                            sum += v;
+                            expected += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
-                }
-                sum
+                    sum
+                });
+                assert!(prod.join().is_ok());
+                assert_eq!(cons.join().ok(), Some(TOTAL * (TOTAL + 1) / 2));
             });
-            assert!(prod.join().is_ok());
-            assert_eq!(cons.join().ok(), Some(TOTAL * (TOTAL + 1) / 2));
-        });
+        }
         assert!(ring.is_empty());
 
         let ev = KernelEventSample::now(KernelEventKind::UsnDirtyTick, 42);

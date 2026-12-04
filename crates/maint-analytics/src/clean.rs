@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 fn compile_cached_regex(pat: &str) -> Option<Arc<Regex>> {
@@ -40,9 +40,7 @@ fn compile_cached_regex(pat: &str) -> Option<Arc<Regex>> {
 }
 
 fn numeric_tail_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| Regex::new(r"^(.*)-(\d+)$").expect("static regex"))
+    maint_core::static_regex!(r"^(.*)-(\d+)$")
 }
 
 /// Decode a local VS Code `file:///` URI (`file:///c%3A/...`) into a Windows `PathBuf`, ignoring remote/virtual URIs.
@@ -190,6 +188,7 @@ struct CleanRunCtx<'a> {
     by_cat: BTreeMap<String, f64>,
     items: Vec<GcLedgerItem>,
     actions: Vec<CleanActionResult>,
+    seen_targets: HashSet<String>,
     tot_mb: f64,
 }
 
@@ -212,6 +211,10 @@ impl<'a> CleanRunCtx<'a> {
         contents_only: bool,
     ) {
         if target.as_os_str().is_empty() || (known_bytes.is_none() && !target.exists()) {
+            return;
+        }
+        let seen_key = maint_core::config::normalize_win_path(target).to_ascii_lowercase();
+        if !seen_key.is_empty() && !self.seen_targets.insert(seen_key) {
             return;
         }
         if self.policy.is_protected_path(target) {
@@ -666,10 +669,14 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
                         .to_string()
                 })
         });
-    let pip_dir = Path::new(ctx.localapp).join(r"pip\cache");
+    let pip_dir = std::env::var("PIP_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(ctx.localapp).join(r"pip\cache"));
+    ctx.remove_safe("A4", &pip_dir, true);
     if ctx.dry_run {
         ctx.remove_safe("A4", Path::new(&npm_cache), true);
-        ctx.remove_safe("A4", &pip_dir, true);
         ctx.remove_safe("A4", Path::new(&uv_cache), true);
     } else {
         let cmd_timeout = StdDuration::from_secs(25);
@@ -749,6 +756,12 @@ fn clean_declarative_rules_for_id(
         };
         if !target.exists() {
             continue;
+        }
+        if let Some(min_gb) = rule.trigger_gb {
+            let cur_gb = dir_or_file_bytes(&target) as f64 / 1_073_741_824.0;
+            if cur_gb < min_gb {
+                continue;
+            }
         }
         match &rule.matcher {
             RuleMatcherSpec::KeepNewestSubdirs { keep } => {
@@ -1242,22 +1255,37 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         by_cat: BTreeMap::new(),
         items: Vec::new(),
         actions: Vec::new(),
+        seen_targets: HashSet::new(),
         tot_mb: 0.0,
     };
 
     for cat in &opts.categories {
         ctx.log_line(&format!("--- Category {cat} ---"));
-        if let Some(spec) = CLEANUP_RULES.iter().find(|r| r.id == cat.as_str()) {
-            (spec.run)(&mut ctx);
-            continue;
-        }
         if cat.eq_ignore_ascii_case("A7") || cat.eq_ignore_ascii_case("RECYCLE") {
             let min_mb = policy.clean_behavior.empty_recycle_bin_min_mb as f64;
-            if let Some((rb_bytes, _)) = query_recycle_bin_bytes(Some(&sys_drv)) {
+            let vols = maint_win32::filesystem_ntfs::query_fixed_volumes();
+            let drive_list: Vec<String> = if vols.is_empty() {
+                vec![sys_drv.clone()]
+            } else {
+                vols.into_iter().map(|v| v.drive).collect()
+            };
+            for drv in drive_list {
+                let target_rb = format!("{drv}\\$Recycle.Bin");
+                if ctx.policy.is_protected_path(Path::new(&target_rb)) {
+                    continue;
+                }
+                let root_slash = format!("{drv}\\");
+                let Some((rb_bytes, _)) = query_recycle_bin_bytes(Some(&root_slash)) else {
+                    continue;
+                };
+                if rb_bytes == 0 && !drv.eq_ignore_ascii_case(&sys_drv) {
+                    continue;
+                }
                 let b_mb = round_n(rb_bytes as f64 / 1_048_576.0, 2);
-                let target_rb = format!("{sys_drv}\\$Recycle.Bin");
                 if dry_run || b_mb < min_mb {
-                    ctx.log_line(&format!("DRYRUN_RECYCLE {b_mb:.1} MB (min={min_mb:.0} MB)"));
+                    ctx.log_line(&format!(
+                        "DRYRUN_RECYCLE {drv} {b_mb:.1} MB (min={min_mb:.0} MB)"
+                    ));
                     ctx.actions.push(CleanActionResult {
                         category: "A7".to_owned(),
                         target: target_rb,
@@ -1267,14 +1295,14 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                         skipped: 0,
                         status: "DRYRUN".to_owned(),
                     });
-                } else if empty_recycle_bin_safe(Some(&sys_drv)).is_ok() {
-                    let after_b = query_recycle_bin_bytes(Some(&sys_drv)).map_or(0, |(b, _)| b);
+                } else if empty_recycle_bin_safe(Some(&root_slash)).is_ok() {
+                    let after_b = query_recycle_bin_bytes(Some(&root_slash)).map_or(0, |(b, _)| b);
                     let a_mb = round_n(after_b as f64 / 1_048_576.0, 2);
                     let freed_mb = (b_mb - a_mb).max(0.0);
-                    ctx.log_line(&format!("RESULT_RECYCLE {b_mb:.1} -> {a_mb:.1} MB"));
+                    ctx.log_line(&format!("RESULT_RECYCLE {drv} {b_mb:.1} -> {a_mb:.1} MB"));
                     if freed_mb > 0.0 {
                         ctx.tot_mb += freed_mb;
-                        *ctx.by_drive.entry(sys_drv.clone()).or_insert(0.0) += freed_mb;
+                        *ctx.by_drive.entry(drv.clone()).or_insert(0.0) += freed_mb;
                         *ctx.by_cat.entry("Recycle Bin".to_owned()).or_insert(0.0) += freed_mb;
                     }
                     ctx.actions.push(CleanActionResult {
@@ -1290,16 +1318,26 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
             }
             continue;
         }
-        // Execute any T1_USER_AUTO_SAFE declarative registered rule matching id or zone_id.
-        clean_declarative_rules_for_id(
-            &mut ctx,
-            &env,
-            &reg_rules,
-            &running_lower,
-            &sys_drv,
-            dry_run,
-            cat,
-        );
+        let mut already_ran_declarative = false;
+        if let Some(spec) = CLEANUP_RULES
+            .iter()
+            .find(|r| r.id.eq_ignore_ascii_case(cat.as_str()))
+        {
+            (spec.run)(&mut ctx);
+            already_ran_declarative = matches!(cat.to_ascii_uppercase().as_str(), "A10" | "B4");
+        }
+        // Also run T1_USER_AUTO_SAFE declarative catalog rules for this id/zone (e.g. A1 WinGet Temp, A4 Bun, user extensions)
+        if !already_ran_declarative {
+            clean_declarative_rules_for_id(
+                &mut ctx,
+                &env,
+                &reg_rules,
+                &running_lower,
+                &sys_drv,
+                dry_run,
+                cat,
+            );
+        }
     }
 
     if opts.include_wsl || policy.wsl_clean.include_in_clean {

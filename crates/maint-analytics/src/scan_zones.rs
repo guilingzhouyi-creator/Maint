@@ -92,8 +92,10 @@ pub struct ZoneAuditCacheEntry {
     pub duration_ms: u64,
     pub c_free_gb: Option<f64>,
     pub r_free_gb: Option<f64>,
+    pub drive_free_gb: BTreeMap<String, f64>,
     pub usn_journal_id: Option<u64>,
     pub usn_next: Option<i64>,
+    pub usn_lowest_valid: Option<i64>,
     pub findings: Vec<AuditFinding>,
 }
 
@@ -104,8 +106,10 @@ pub struct ZoneAutoGcCacheEntry {
     pub duration_ms: u64,
     pub c_free_gb: Option<f64>,
     pub r_free_gb: Option<f64>,
+    pub drive_free_gb: BTreeMap<String, f64>,
     pub usn_journal_id: Option<u64>,
     pub usn_next: Option<i64>,
+    pub usn_lowest_valid: Option<i64>,
     pub r_breakdown: BTreeMap<String, f64>,
     pub candidates: Vec<AutoGcCandidate>,
     pub sidecar: BTreeMap<String, Vec<String>>,
@@ -238,10 +242,14 @@ pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalH
     let val = read_sys_daemon_state_val(out_dir)?;
     let journal_id = val.get("cUsnJournalId")?.as_u64()?;
     let next_usn = val.get("cNextUsn")?.as_i64()?;
+    let lowest_valid_usn = val
+        .get("cLowestValidUsn")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
     Some(UsnJournalHead {
         journal_id,
         next_usn,
-        lowest_valid_usn: 0,
+        lowest_valid_usn,
     })
 }
 
@@ -440,6 +448,28 @@ pub fn select_dynamic_zones_with_dirty<T: ZoneMetaView>(
     input: &ZoneProbeInput<'_>,
     dirty_zone_mask: u32,
 ) -> DynamicZoneSelection {
+    select_dynamic_zones_with_dirty_prefixes(
+        cache,
+        cursor,
+        zones,
+        caps,
+        input,
+        dirty_zone_mask,
+        &[],
+    )
+}
+
+/// Select dynamic recognition zones using both bitmask hits and custom [`RecognitionZoneSpec::usn_watch_prefixes`].
+#[must_use]
+pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
+    cache: &BTreeMap<String, T>,
+    cursor: &mut usize,
+    zones: &[RecognitionZoneSpec],
+    caps: Option<&CapabilityRegistry>,
+    input: &ZoneProbeInput<'_>,
+    dirty_zone_mask: u32,
+    dirty_prefixes: &[String],
+) -> DynamicZoneSelection {
     let mut eligible: Vec<&RecognitionZoneSpec> = Vec::with_capacity(zones.len());
     let mut skipped_by_cap: Vec<String> = Vec::new();
     for z in zones.iter().filter(|z| z.enabled) {
@@ -526,7 +556,16 @@ pub fn select_dynamic_zones_with_dirty<T: ZoneMetaView>(
                     (Some(a), Some(b)) => (a - b).abs() >= delta_thresh,
                     _ => false,
                 };
-                let zone_dirty_hit = (dirty_zone_mask & zone_id_dirty_bit(&zone.id)) != 0;
+                let custom_prefix_hit = !zone.usn_watch_prefixes.is_empty()
+                    && dirty_prefixes.iter().any(|dp| {
+                        let dp_low = dp.replace('/', "\\").to_ascii_lowercase();
+                        zone.usn_watch_prefixes.iter().any(|wp| {
+                            let wp_clean = wp.trim().replace('/', "\\").to_ascii_lowercase();
+                            !wp_clean.is_empty() && dp_low.contains(&wp_clean)
+                        })
+                    });
+                let zone_dirty_hit =
+                    ((dirty_zone_mask & zone_id_dirty_bit(&zone.id)) != 0) || custom_prefix_hit;
                 let (usn_advanced, quiet, usn_byte_churn) = if !zone.uses_dev_drive {
                     match (
                         input.c_usn_head,
@@ -534,7 +573,9 @@ pub fn select_dynamic_zones_with_dirty<T: ZoneMetaView>(
                         ent.prev_usn_next(),
                     ) {
                         (Some(cur), Some(pid), Some(pnext))
-                            if cur.journal_id == pid && cur.next_usn >= pnext =>
+                            if cur.journal_id == pid
+                                && cur.next_usn >= pnext
+                                && cur.lowest_valid_usn <= pnext =>
                         {
                             let delta = cur.next_usn.saturating_sub(pnext);
                             (
@@ -543,6 +584,8 @@ pub fn select_dynamic_zones_with_dirty<T: ZoneMetaView>(
                                 zone.id == ZONE_OS_TEMP && delta >= 32 * 1024 * 1024,
                             )
                         }
+                        // Journal ID rotated or USN history wrapped below previous cursor -> invalidate & reprobe.
+                        (Some(_), Some(_), Some(_)) => (true, false, true),
                         _ => (true, false, false),
                     }
                 } else {
@@ -805,6 +848,7 @@ mod tests {
                     usn_journal_id: Some(777),
                     usn_next: Some(100_000),
                     findings: Vec::new(),
+                    ..Default::default()
                 },
             );
         }
@@ -877,6 +921,7 @@ mod tests {
                     usn_journal_id: Some(888),
                     usn_next: Some(50_000),
                     findings: Vec::new(),
+                    ..Default::default()
                 },
             );
         }

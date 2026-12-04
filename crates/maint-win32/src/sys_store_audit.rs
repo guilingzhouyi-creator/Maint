@@ -61,111 +61,179 @@ fn wide_z_to_string(buf: &[u16]) -> String {
 /// Enumerate all active Windows Installer `LocalPackage` paths via `msi.dll` (`MsiEnumProductsExW` + `MsiEnumPatchesExW`).
 #[must_use]
 pub fn collect_registered_msi_packages() -> HashSet<String> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA};
+
     let mut out = HashSet::with_capacity(256);
     let mut prod_code = [0u16; 40];
     let mut ctx: MSIINSTALLCONTEXT = 0;
     let mut sid_buf = [0u16; 256];
-    let mut val_buf = [0u16; 520];
+    let mut val_buf: Vec<u16> = vec![0u16; 520];
+    let everyone_sid: [u16; 8] = [
+        b's' as u16,
+        b'-' as u16,
+        b'1' as u16,
+        b'-' as u16,
+        b'1' as u16,
+        b'-' as u16,
+        b'0' as u16,
+        0,
+    ];
 
-    let mut idx = 0u32;
-    loop {
-        let mut sid_len = sid_buf.len() as u32;
-        // SAFETY: enumerates all MSI contexts (`MSIINSTALLCONTEXT_ALL`), output buffers fixed/bounds-checked.
-        let rc = unsafe {
-            MsiEnumProductsExW(
-                std::ptr::null(),
-                std::ptr::null(),
-                MSIINSTALLCONTEXT_ALL as u32,
-                idx,
-                prod_code.as_mut_ptr(),
-                &mut ctx,
-                sid_buf.as_mut_ptr(),
-                &mut sid_len,
-            )
-        };
-        if rc != 0 {
+    let mut query_product_info = |pc: *const u16, sid_ptr: *const u16, ictx: MSIINSTALLCONTEXT| {
+        loop {
+            let mut vlen = val_buf.len() as u32;
+            // SAFETY: `pc` is NUL-terminated GUID returned by `MsiEnumProductsExW`; `val_buf` holds `vlen` u16 elements.
+            let rc = unsafe {
+                MsiGetProductInfoExW(
+                    pc,
+                    sid_ptr,
+                    ictx,
+                    INSTALLPROPERTY_LOCALPACKAGE,
+                    val_buf.as_mut_ptr(),
+                    &mut vlen,
+                )
+            };
+            if rc == ERROR_MORE_DATA {
+                let need = (vlen as usize).saturating_add(2);
+                if need > val_buf.len() && need <= 32_768 {
+                    val_buf.resize(need, 0);
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                let p = wide_z_to_string(&val_buf[..vlen.min(val_buf.len() as u32) as usize]);
+                if !p.is_empty() {
+                    if let Some(leaf) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
+                        out.insert(leaf.to_ascii_lowercase());
+                    }
+                    out.insert(p.to_ascii_lowercase());
+                }
+            }
             break;
         }
-        let sid_ptr = if sid_len > 0 {
-            sid_buf.as_ptr()
+    };
+
+    for use_everyone in [true, false] {
+        let mut idx = 0u32;
+        let query_sid = if use_everyone {
+            everyone_sid.as_ptr()
         } else {
             std::ptr::null()
         };
-        let mut vlen = val_buf.len() as u32;
-        // SAFETY: `prod_code` is NUL-terminated GUID returned by `MsiEnumProductsExW`.
-        if unsafe {
-            MsiGetProductInfoExW(
-                prod_code.as_ptr(),
-                sid_ptr,
-                ctx,
-                INSTALLPROPERTY_LOCALPACKAGE,
-                val_buf.as_mut_ptr(),
-                &mut vlen,
-            )
-        } == 0
-        {
-            let p = wide_z_to_string(&val_buf[..vlen.min(val_buf.len() as u32) as usize]);
-            if !p.is_empty() {
-                if let Some(leaf) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
-                    out.insert(leaf.to_ascii_lowercase());
-                }
-                out.insert(p.to_ascii_lowercase());
+        let mut hit_denied = false;
+        loop {
+            let mut sid_len = sid_buf.len() as u32;
+            // SAFETY: enumerates MSI contexts (`MSIINSTALLCONTEXT_ALL`), output buffers bounds-checked.
+            let rc = unsafe {
+                MsiEnumProductsExW(
+                    std::ptr::null(),
+                    query_sid,
+                    MSIINSTALLCONTEXT_ALL as u32,
+                    idx,
+                    prod_code.as_mut_ptr(),
+                    &mut ctx,
+                    sid_buf.as_mut_ptr(),
+                    &mut sid_len,
+                )
+            };
+            if rc == ERROR_ACCESS_DENIED && use_everyone {
+                hit_denied = true;
+                break;
             }
+            if rc != 0 {
+                break;
+            }
+            let sid_ptr = if sid_len > 0 {
+                sid_buf.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            query_product_info(prod_code.as_ptr(), sid_ptr, ctx);
+            idx += 1;
         }
-        idx += 1;
+        if !hit_denied && (!use_everyone || idx > 0) {
+            break;
+        }
     }
 
     let mut patch_code = [0u16; 40];
     let mut target_prod = [0u16; 40];
-    let mut p_idx = 0u32;
-    loop {
-        let mut sid_len = sid_buf.len() as u32;
-        // SAFETY: enumerates all MSI patches across contexts (`MSIPATCHSTATE_ALL`).
-        let rc = unsafe {
-            MsiEnumPatchesExW(
-                std::ptr::null(),
-                std::ptr::null(),
-                MSIINSTALLCONTEXT_ALL as u32,
-                MSIPATCHSTATE_ALL as u32,
-                p_idx,
-                patch_code.as_mut_ptr(),
-                target_prod.as_mut_ptr(),
-                &mut ctx,
-                sid_buf.as_mut_ptr(),
-                &mut sid_len,
-            )
-        };
-        if rc != 0 {
-            break;
-        }
-        let sid_ptr = if sid_len > 0 {
-            sid_buf.as_ptr()
+    for use_everyone in [true, false] {
+        let mut p_idx = 0u32;
+        let query_sid = if use_everyone {
+            everyone_sid.as_ptr()
         } else {
             std::ptr::null()
         };
-        let mut vlen = val_buf.len() as u32;
-        // SAFETY: `patch_code` & `target_prod` NUL-terminated GUIDs returned above.
-        if unsafe {
-            MsiGetPatchInfoExW(
-                patch_code.as_ptr(),
-                target_prod.as_ptr(),
-                sid_ptr,
-                ctx,
-                INSTALLPROPERTY_LOCALPACKAGE,
-                val_buf.as_mut_ptr(),
-                &mut vlen,
-            )
-        } == 0
-        {
-            let p = wide_z_to_string(&val_buf[..vlen.min(val_buf.len() as u32) as usize]);
-            if !p.is_empty() {
-                if let Some(leaf) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
-                    out.insert(leaf.to_ascii_lowercase());
-                }
-                out.insert(p.to_ascii_lowercase());
+        let mut hit_denied = false;
+        loop {
+            let mut sid_len = sid_buf.len() as u32;
+            // SAFETY: enumerates MSI patches across contexts (`MSIPATCHSTATE_ALL`).
+            let rc = unsafe {
+                MsiEnumPatchesExW(
+                    std::ptr::null(),
+                    query_sid,
+                    MSIINSTALLCONTEXT_ALL as u32,
+                    MSIPATCHSTATE_ALL as u32,
+                    p_idx,
+                    patch_code.as_mut_ptr(),
+                    target_prod.as_mut_ptr(),
+                    &mut ctx,
+                    sid_buf.as_mut_ptr(),
+                    &mut sid_len,
+                )
+            };
+            if rc == ERROR_ACCESS_DENIED && use_everyone {
+                hit_denied = true;
+                break;
             }
+            if rc != 0 {
+                break;
+            }
+            let sid_ptr = if sid_len > 0 {
+                sid_buf.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            loop {
+                let mut vlen = val_buf.len() as u32;
+                // SAFETY: `patch_code` & `target_prod` NUL-terminated GUIDs returned above.
+                let prc = unsafe {
+                    MsiGetPatchInfoExW(
+                        patch_code.as_ptr(),
+                        target_prod.as_ptr(),
+                        sid_ptr,
+                        ctx,
+                        INSTALLPROPERTY_LOCALPACKAGE,
+                        val_buf.as_mut_ptr(),
+                        &mut vlen,
+                    )
+                };
+                if prc == ERROR_MORE_DATA {
+                    let need = (vlen as usize).saturating_add(2);
+                    if need > val_buf.len() && need <= 32_768 {
+                        val_buf.resize(need, 0);
+                        continue;
+                    }
+                    break;
+                }
+                if prc == 0 {
+                    let p = wide_z_to_string(&val_buf[..vlen.min(val_buf.len() as u32) as usize]);
+                    if !p.is_empty() {
+                        if let Some(leaf) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
+                            out.insert(leaf.to_ascii_lowercase());
+                        }
+                        out.insert(p.to_ascii_lowercase());
+                    }
+                }
+                break;
+            }
+            p_idx += 1;
         }
-        p_idx += 1;
+        if !hit_denied && (!use_everyone || p_idx > 0) {
+            break;
+        }
     }
     out
 }

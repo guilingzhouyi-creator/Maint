@@ -146,8 +146,11 @@ pub fn probe_capabilities(
         .map(|v| {
             let is_sys = v.drive.eq_ignore_ascii_case(&sys_drv);
             let fs_low = v.fs.to_ascii_lowercase();
+            let root_p = PathBuf::from(format!("{}\\", v.drive));
+            let is_dev_drive = fs_low == "refs"
+                || maint_win32::wof::query_is_persistent_dev_volume(&root_p) == Some(true);
             DiscoveredVolume {
-                is_dev_drive: fs_low == "refs",
+                is_dev_drive,
                 is_system: is_sys,
                 drive: v.drive,
                 filesystem: v.fs,

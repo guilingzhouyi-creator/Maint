@@ -155,19 +155,43 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
     ) -> Result<ProbeEvaluation> {
         let sw = Instant::now();
         if matches!(matcher, RuleMatcherSpec::RecycleBinQuery) {
-            let root = format!("{}\\", env.sys_drive);
+            let vols = maint_win32::filesystem_ntfs::query_fixed_volumes();
+            let mut tot_bytes = 0u64;
+            let mut tot_count = 0u64;
+            let mut active_bins = Vec::new();
+            let roots: Vec<String> = if vols.is_empty() {
+                vec![env.sys_drive.clone()]
+            } else {
+                vols.into_iter().map(|v| v.drive).collect()
+            };
+            for drv in roots {
+                let rb_path = format!("{drv}\\$Recycle.Bin");
+                if is_protected(Path::new(&rb_path)) {
+                    continue;
+                }
+                let root = format!("{drv}\\");
+                if let Some((bytes, count)) = query_recycle_bin_bytes(Some(&root)) {
+                    tot_bytes = tot_bytes.saturating_add(bytes);
+                    tot_count = tot_count.saturating_add(count);
+                    if bytes > 0 {
+                        active_bins.push(rb_path);
+                    }
+                }
+            }
             let mut ev = ProbeEvaluation {
-                resolved_path: Some(format!("{}\\$Recycle.Bin", env.sys_drive)),
+                resolved_path: Some(if active_bins.is_empty() {
+                    format!("{}\\$Recycle.Bin", env.sys_drive)
+                } else {
+                    active_bins.join(", ")
+                }),
                 exists: true,
                 is_dir: true,
+                total_bytes: tot_bytes,
+                matched_logical_bytes: tot_bytes,
+                matched_physical_bytes: tot_bytes,
+                hit_count: tot_count as usize,
                 ..Default::default()
             };
-            if let Some((bytes, count)) = query_recycle_bin_bytes(Some(&root)) {
-                ev.total_bytes = bytes;
-                ev.matched_logical_bytes = bytes;
-                ev.matched_physical_bytes = bytes;
-                ev.hit_count = count as usize;
-            }
             ev.eval_ms = sw.elapsed().as_millis() as u64;
             return Ok(ev);
         }

@@ -339,33 +339,38 @@ pub fn utf16_ascii_lower_to_stack(
     Some(n)
 }
 
+#[inline]
+fn utf16_push_lower_ascii_fast(units: &[u16], dst: &mut String) {
+    let mode = current_simd_mode();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if mode == SimdDispatchMode::Auto
+            && units.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: `units` verified pure ASCII and runtime checked `avx2`.
+            unsafe { x86::utf16_push_lower_ascii_avx2(units, dst) };
+            return;
+        }
+        if mode != SimdDispatchMode::Scalar
+            && units.len() >= 8
+            && std::arch::is_x86_feature_detected!("sse2")
+        {
+            // SAFETY: `units` verified pure ASCII and runtime checked `sse2`.
+            unsafe { x86::utf16_push_lower_ascii_sse2(units, dst) };
+            return;
+        }
+    }
+    utf16_push_lower_ascii_only_scalar(units, dst);
+}
+
 /// Convert `units` into UTF-8 (preserving case cleanly when `lowercase == false`) or push lowercased ASCII/UTF-8 into `dst`.
 pub fn utf16_push_lower_lossy(units: &[u16], dst: &mut String) {
     if units.is_empty() {
         return;
     }
     if utf16_is_ascii(units) {
-        let mode = current_simd_mode();
-        #[cfg(target_arch = "x86_64")]
-        {
-            if mode == SimdDispatchMode::Auto
-                && units.len() >= 16
-                && std::arch::is_x86_feature_detected!("avx2")
-            {
-                // SAFETY: `units` verified pure ASCII and runtime checked `avx2`.
-                unsafe { x86::utf16_push_lower_ascii_avx2(units, dst) };
-                return;
-            }
-            if mode != SimdDispatchMode::Scalar
-                && units.len() >= 8
-                && std::arch::is_x86_feature_detected!("sse2")
-            {
-                // SAFETY: `units` verified pure ASCII and runtime checked `sse2`.
-                unsafe { x86::utf16_push_lower_ascii_sse2(units, dst) };
-                return;
-            }
-        }
-        utf16_push_lower_ascii_only_scalar(units, dst);
+        utf16_push_lower_ascii_fast(units, dst);
         return;
     }
     dst.reserve(units.len());
@@ -418,14 +423,25 @@ pub fn utf16_decode_compact(units: &[u16]) -> maint_core::CompactName {
     maint_core::CompactName::from(utf16_decode_orig_lossy(units))
 }
 
-/// Convert a UTF-16 slice to `String` (preserving exact original casing) and populate `lower_out` simultaneously when ASCII.
+/// Convert a UTF-16 slice to `String` (preserving exact original casing) and populate `lower_out` simultaneously with a single ASCII scan.
 pub fn utf16_decode_with_lower(units: &[u16]) -> (String, String) {
-    let orig = utf16_decode_orig_lossy(units);
+    if units.is_empty() {
+        return (String::new(), String::new());
+    }
     if utf16_is_ascii(units) {
+        let mut orig = String::with_capacity(units.len());
+        // SAFETY: `utf16_is_ascii(units)` checked once above.
+        unsafe {
+            let v = orig.as_mut_vec();
+            for &u in units {
+                v.push(u as u8);
+            }
+        }
         let mut lower = String::with_capacity(units.len());
-        utf16_push_lower_lossy(units, &mut lower);
+        utf16_push_lower_ascii_fast(units, &mut lower);
         return (orig, lower);
     }
+    let orig = String::from_utf16_lossy(units);
     let lower = orig.to_ascii_lowercase();
     (orig, lower)
 }

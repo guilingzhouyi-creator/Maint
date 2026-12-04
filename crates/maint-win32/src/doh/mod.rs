@@ -13,4 +13,6 @@ pub use resolver::{
     restore_dns_baseline, restore_dns_baseline_with, set_doh_resolver, set_doh_resolver_with,
     DohApplyOpts, DohRestoreOpts,
 };
-pub use verify::{verify_ports_contract, PortCheckItem, PortsVerifyReport};
+pub use verify::{
+    verify_ports_contract, verify_ports_contract_with_tcp, PortCheckItem, PortsVerifyReport,
+};

@@ -26,8 +26,8 @@ pub struct NetworkAdapterInfo {
 pub fn query_active_adapters() -> Vec<NetworkAdapterInfo> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX;
     let mut sz = 32_768u32;
-    let mut buf = vec![0u8; sz as usize];
-    // SAFETY: `sz` matches `buf.len()`; retries once if ERROR_BUFFER_OVERFLOW (111).
+    let mut buf = vec![0u64; (sz as usize).div_ceil(8)];
+    // SAFETY: `sz` matches byte capacity of 8-byte aligned `buf`; retries once if ERROR_BUFFER_OVERFLOW (111).
     let mut rc = unsafe {
         GetAdaptersAddresses(
             AF_UNSPEC as u32,
@@ -37,10 +37,10 @@ pub fn query_active_adapters() -> Vec<NetworkAdapterInfo> {
             &mut sz,
         )
     };
-    if rc == 111 && (sz as usize) > buf.len() {
-        buf.resize(sz as usize + 4096, 0);
-        sz = buf.len() as u32;
-        // SAFETY: resized buffer now fits full adapter table.
+    if rc == 111 && (sz as usize) > buf.len() * 8 {
+        buf.resize((sz as usize + 4096).div_ceil(8), 0);
+        sz = (buf.len() * 8) as u32;
+        // SAFETY: resized 8-byte aligned buffer now fits full adapter table.
         rc = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC as u32,
@@ -108,11 +108,11 @@ fn sockaddr_to_ip(
     if sa_ptr.is_null() {
         return None;
     }
-    // SAFETY: `sa_ptr` comes from valid Win32 adapter linked list node with matching `sa_family`.
-    let fam = unsafe { (*sa_ptr).sa_family };
+    // SAFETY: `sa_ptr` comes from valid Win32 adapter linked list node; `read_unaligned` handles packed sockaddrs safely.
+    let fam = unsafe { std::ptr::read_unaligned(&raw const (*sa_ptr).sa_family) };
     if fam == AF_INET {
         // SAFETY: `AF_INET` layout matches `SOCKADDR_IN`.
-        let sin = unsafe { &*(sa_ptr.cast::<SOCKADDR_IN>()) };
+        let sin = unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN>()) };
         let raw = unsafe { sin.sin_addr.S_un.S_addr };
         return Some((true, Ipv4Addr::from(raw.to_ne_bytes()).to_string()));
     }

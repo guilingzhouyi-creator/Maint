@@ -2,6 +2,7 @@
 
 pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 pub const NT_EXTENDED_PREFIX: &str = r"\\?\";
+pub const NT_EXTENDED_UNC_PREFIX: &str = r"\\?\UNC\";
 pub const NT_DEVICE_PREFIX: &str = r"\??\";
 
 /// Common Win32 / HRESULT error codes shared across filesystem, service, and IPC wrappers.
@@ -39,15 +40,52 @@ pub const NT_STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
 pub const NT_STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061_u32 as i32;
 
 /// Win32 file attributes including NTFS/ReFS compression, sparse, and cloud-file hydration guards.
+pub const FILE_ATTR_READONLY_U32: u32 = 0x0000_0001;
+pub const FILE_ATTR_DIRECTORY_U32: u32 = 0x0000_0010;
 pub const FILE_ATTR_SPARSE_U32: u32 = 0x0000_0200;
 pub const FILE_ATTR_REPARSE_POINT_U32: u32 = 0x0000_0400;
 pub const FILE_ATTR_COMPRESSED_U32: u32 = 0x0000_0800;
 pub const FILE_ATTR_OFFLINE_U32: u32 = 0x0000_1000;
 pub const FILE_ATTR_RECALL_ON_OPEN_U32: u32 = 0x0004_0000;
+pub const FILE_ATTR_PINNED_U32: u32 = 0x0008_0000;
+pub const FILE_ATTR_UNPINNED_U32: u32 = 0x0010_0000;
 pub const FILE_ATTR_RECALL_ON_DATA_ACCESS_U32: u32 = 0x0040_0000;
+/// Reparse tags used to separate NTFS Junctions/Symlinks from OneDrive/Cloud Files placeholders.
+pub const IO_REPARSE_TAG_MOUNT_POINT_U32: u32 = 0xA000_0003;
+pub const IO_REPARSE_TAG_SYMLINK_U32: u32 = 0xA000_000C;
+pub const IO_REPARSE_TAG_CLOUD_FAMILY_MASK: u32 = 0xFFFF_0FFF;
+pub const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
 /// Mask identifying OneDrive/iCloud/ProjFS cloud placeholders that must not be hydrated on stats/dedup.
 pub const FILE_ATTR_CLOUD_PLACEHOLDER_MASK: u32 =
     FILE_ATTR_OFFLINE_U32 | FILE_ATTR_RECALL_ON_OPEN_U32 | FILE_ATTR_RECALL_ON_DATA_ACCESS_U32;
+
+/// True when `tag` identifies a Windows Cloud Files / OneDrive filter reparse point (`IO_REPARSE_TAG_CLOUD*`).
+#[inline]
+#[must_use]
+pub const fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & IO_REPARSE_TAG_CLOUD_FAMILY_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+/// True when a file/directory entry is a symlink/junction OR an unpinned/dehydrated cloud placeholder
+/// that must NOT be traversed or opened for content hashing, while permitting locally pinned OneDrive directories.
+#[inline]
+#[must_use]
+pub const fn is_link_or_cloud_dehydrated(attrs: u32, reparse_tag: u32) -> bool {
+    if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+        return true;
+    }
+    if (attrs & FILE_ATTR_REPARSE_POINT_U32) == 0 {
+        return false;
+    }
+    if reparse_tag == IO_REPARSE_TAG_MOUNT_POINT_U32 || reparse_tag == IO_REPARSE_TAG_SYMLINK_U32 {
+        return true;
+    }
+    if is_cloud_reparse_tag(reparse_tag) {
+        return (attrs & FILE_ATTR_UNPINNED_U32) != 0;
+    }
+    // Unknown non-cloud reparse points (or missing tag) are skipped conservatively on directories and non-plain files.
+    true
+}
 
 /// `NtQuerySystemInformation` / `NtSetSystemInformation` class & command constants (`System Informer / phnt`).
 pub const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: i32 = 80;
@@ -61,7 +99,10 @@ pub const WOF_PROBE_MIN_BYTES: u64 = 8192;
 /// 64 KiB aligned buffer size (`8192 * 8` bytes) for `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`.
 pub const KERNEL_DIR_INFO_SLAB_U64: usize = 8192;
 /// Maximum tracked NTFS/ReFS `FileId` entries per single recursive traversal before disabling dedup tracking.
-pub const MAX_HARDLINK_TRACK_IDS: usize = 250_000;
+pub const MAX_HARDLINK_TRACK_IDS: usize =
+    maint_core::config::catalog::DEFAULT_MAX_HARDLINK_TRACK_IDS;
+/// Bounded timeout (ms) for synchronous WMI enumerator `Next()` calls.
+pub const WMI_NEXT_TIMEOUT_MS: i32 = 5_000;
 /// Preallocated wide UTF-16 buffer capacity for extended `\\?\` path joins.
 pub const EXT_PATH_WIDE_CAP: usize = 512;
 
@@ -84,6 +125,13 @@ pub const REG_SESSION_POWER_SUBKEY: &str =
 pub const REG_SYSMAIN_SERVICE_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\SysMain";
 pub const REG_DEFENDER_RTP_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection";
+pub const REG_DEFENDER_POLICIES_RTP_SUBKEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection";
+pub const REG_CPU_0_SUBKEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+pub const REG_MEMORY_MGMT_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+pub const REG_SETUP_COMPACT_SUBKEY: &str = r"SYSTEM\Setup";
+pub const REG_TCPIP_PARAMS_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
 pub const REG_DEFENDER_SCAN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows Defender\Scan";
 pub const REG_DEFENDER_EXCL_PATHS_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths";

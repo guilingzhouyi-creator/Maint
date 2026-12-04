@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub(super) fn trim_char_limit(s: &str, max_chars: usize) -> String {
     maint_core::truncate_chars_ellipsis(s, max_chars)
@@ -71,23 +71,13 @@ pub(super) fn read_first_lines(path: &Path, count: usize) -> String {
 }
 
 pub(super) fn noise_context_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| {
-        Regex::new(
-            r#"(?:SyncFiles OK:|UAC_START |UAC_DONE |M1_POST_UAC=|GitCommit \(0\)|Starting elevated batch|"event":"uac_step")"#,
-        )
-        .expect("static regex")
-    })
+    maint_core::static_regex!(
+        r#"(?:SyncFiles OK:|UAC_START |UAC_DONE |M1_POST_UAC=|GitCommit \(0\)|Starting elevated batch|"event":"uac_step")"#,
+    )
 }
 
 pub(super) fn junk_legacy_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| {
-        Regex::new(r"^(junk-latest\.json|manual-log-fragment\.txt|scan\.log)$")
-            .expect("static regex")
-    })
+    maint_core::static_regex!(r"^(junk-latest\.json|manual-log-fragment\.txt|scan\.log)$")
 }
 
 pub(super) fn resolve_log_dirs(

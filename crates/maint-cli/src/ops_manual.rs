@@ -77,7 +77,12 @@ fn write_or_uac_sync_pairs(
     let uac_res = launch_uac_batch(&plan_path, 120)?;
     let _ = fs::remove_dir_all(&stage_dir);
     if !uac_res.ok {
-        anyhow::bail!("uac manual sync errors: {:?}", uac_res.errors);
+        return Err(maint_core::MaintError::ExternalCommand {
+            cmd: "uac-batch(manual-sync)".to_owned(),
+            exit_code: 1,
+            stderr: uac_res.errors.join("; "),
+        }
+        .into());
     }
     Ok(true)
 }

@@ -373,8 +373,28 @@ fn compact_paths_lzx_detailed(
                             sum.files_compressed, sum.files_skipped
                         ));
                     } else if p.is_file() {
-                        let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                        if len >= DEFAULT_LZX_MIN_BYTES {
+                        let meta = fs::symlink_metadata(p).ok();
+                        let len = meta.as_ref().map_or(0, fs::Metadata::len);
+                        let attrs = {
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::MetadataExt;
+                                meta.as_ref().map_or(0, MetadataExt::file_attributes)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                0u32
+                            }
+                        };
+                        if len >= DEFAULT_LZX_MIN_BYTES
+                            && !maint_win32::should_skip_wof_file_with_entropy(
+                                p,
+                                len,
+                                attrs,
+                                DEFAULT_LZX_MIN_BYTES,
+                                Some(entropy_th),
+                            )
+                        {
                             match compress_file_wof(p, algo) {
                                 Ok(true) => compressed = 1,
                                 Ok(false) => skipped = 1,

@@ -110,10 +110,11 @@ pub fn test_socks5_upstream(host: &str, port: u16, timeout_ms: u64) -> bool {
 
 /// Build an RFC 1035 wireformat A-record DNS query packet cleanly.
 #[must_use]
-pub fn build_dns_a_query(domain: &str) -> Vec<u8> {
+pub fn build_dns_a_query_with_id(domain: &str, txid: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
+    let [id_hi, id_lo] = txid.to_be_bytes();
     pkt.extend_from_slice(&[
-        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        id_hi, id_lo, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]);
     for label in domain.split('.').filter(|l| !l.is_empty()) {
         let bytes = label.as_bytes();
@@ -126,9 +127,18 @@ pub fn build_dns_a_query(domain: &str) -> Vec<u8> {
     pkt
 }
 
+/// Build an RFC 1035 wireformat A-record DNS query packet cleanly.
+#[must_use]
+pub fn build_dns_a_query(domain: &str) -> Vec<u8> {
+    build_dns_a_query_with_id(domain, 0x1234)
+}
+
 /// Native UDP DNS A-record latency/health probe against a specific resolver (`::1`, `127.0.0.1`, etc.).
 #[must_use]
 pub fn probe_dns_udp_server(server_ip: &str, query_name: &str, timeout_ms: u64) -> (bool, u64) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static DNS_TXID_SEQ: AtomicU16 = AtomicU16::new(0x1001);
+
     let sw = Instant::now();
     let bind_addr = if server_ip.contains(':') {
         "[::]:0"
@@ -140,21 +150,27 @@ pub fn probe_dns_udp_server(server_ip: &str, query_name: &str, timeout_ms: u64) 
     } else {
         format!("{server_ip}:53")
     };
+    let Ok(target_addr) = target_str.parse::<std::net::SocketAddr>() else {
+        return (false, sw.elapsed().as_millis() as u64);
+    };
     let Ok(sock) = UdpSocket::bind(bind_addr) else {
         return (false, sw.elapsed().as_millis() as u64);
     };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
     let _ = sock.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
-    let pkt = build_dns_a_query(query_name);
-    if sock.send_to(&pkt, &target_str).is_err() {
+    let txid = DNS_TXID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pkt = build_dns_a_query_with_id(query_name, txid);
+    if sock.send_to(&pkt, target_addr).is_err() {
         return (false, sw.elapsed().as_millis() as u64);
     }
     let mut resp = [0u8; 512];
-    match sock.recv(&mut resp) {
-        Ok(n) if n >= 12 => {
+    match sock.recv_from(&mut resp) {
+        Ok((n, src)) if n >= 12 && src.ip() == target_addr.ip() => {
+            let rx_id = u16::from_be_bytes([resp[0], resp[1]]);
+            let is_response = (resp[2] & 0x80) != 0;
             let rcode = resp[3] & 0x0F;
             let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-            let ok = rcode == 0 && ancount > 0;
+            let ok = rx_id == txid && is_response && rcode == 0 && ancount > 0;
             (ok, sw.elapsed().as_millis() as u64)
         }
         _ => (false, sw.elapsed().as_millis() as u64),

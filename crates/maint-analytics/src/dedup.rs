@@ -130,7 +130,7 @@ const EDGE_CACHE_FILE_SHA256: &str = maint_core::config::catalog::FILE_DEDUP_EDG
 const LEGACY_EDGE_CACHE_BIN: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN;
 const LEGACY_EDGE_CACHE_JSON: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON;
 const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED03";
-const EDGE_CACHE_MAX_ENTRIES: usize = 30_000;
+const EDGE_CACHE_MAX_ENTRIES: usize = 250_000;
 
 fn edge_cache_file_name(algo: DedupAlgo) -> &'static str {
     match algo {
@@ -263,37 +263,57 @@ fn save_edge_cache(
     dir: Option<&Path>,
     algo: DedupAlgo,
     map: &FastHashMap<String, (u64, i64, [u8; 32])>,
+    live_keys: &FastHashSet<String>,
 ) {
     let Some(d) = dir else {
         return;
     };
+    let prioritize_live = map.len() > EDGE_CACHE_MAX_ENTRIES;
     let take_cnt = map.len().min(EDGE_CACHE_MAX_ENTRIES);
     let mut raw = Vec::with_capacity(11 + take_cnt * 120);
     raw.extend_from_slice(EDGE_CACHE_MAGIC);
     raw.push(algo.tag());
-    raw.extend_from_slice(&(take_cnt as u32).to_le_bytes());
-    for (k, (len, mtime_ft, digest)) in map.iter().take(EDGE_CACHE_MAX_ENTRIES) {
+    let mut written = 0u32;
+    let cnt_pos = raw.len();
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    let push_entry = |raw: &mut Vec<u8>,
+                      written: &mut u32,
+                      k: &str,
+                      len: u64,
+                      mtime_ft: i64,
+                      digest: &[u8; 32]| {
         let kb = k.as_bytes();
         let Ok(plen) = u32::try_from(kb.len()) else {
-            continue;
+            return;
         };
         raw.extend_from_slice(&len.to_le_bytes());
         raw.extend_from_slice(&mtime_ft.to_le_bytes());
         raw.extend_from_slice(digest);
         raw.extend_from_slice(&plen.to_le_bytes());
         raw.extend_from_slice(kb);
-    }
-    if std::fs::create_dir_all(d).is_ok() {
-        let target = d.join(edge_cache_file_name(algo));
-        let tmp = d.join(format!(
-            ".{}.{}.tmp",
-            edge_cache_file_name(algo),
-            std::process::id()
-        ));
-        if std::fs::write(&tmp, &raw).is_ok() {
-            let _ = std::fs::rename(&tmp, &target);
+        *written += 1;
+    };
+    for (k, &(len, mtime_ft, ref digest)) in map {
+        if written as usize >= EDGE_CACHE_MAX_ENTRIES {
+            break;
+        }
+        if !prioritize_live || live_keys.contains(k) {
+            push_entry(&mut raw, &mut written, k, len, mtime_ft, digest);
         }
     }
+    if prioritize_live && (written as usize) < EDGE_CACHE_MAX_ENTRIES {
+        for (k, &(len, mtime_ft, ref digest)) in map {
+            if written as usize >= EDGE_CACHE_MAX_ENTRIES {
+                break;
+            }
+            if !live_keys.contains(k) {
+                push_entry(&mut raw, &mut written, k, len, mtime_ft, digest);
+            }
+        }
+    }
+    raw[cnt_pos..cnt_pos + 4].copy_from_slice(&written.to_le_bytes());
+    let target = d.join(edge_cache_file_name(algo));
+    let _ = maint_core::sync::write_atomic_bytes(&target, &raw);
 }
 
 fn hash_slice_with(bytes: &[u8], algo: DedupAlgo) -> [u8; 32] {
@@ -322,30 +342,33 @@ fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 3
     }
 }
 
+fn read_chunk_full<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let n = reader.read(&mut dst[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
 fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
     let mut f = open_file_sequential_read(path)?;
-    if len <= EDGE_WINDOW as u64 {
-        let mut buf = [0u8; EDGE_WINDOW];
-        let mut read = 0usize;
-        while read < buf.len() {
-            let n = f.read(&mut buf[read..])?;
-            if n == 0 {
-                break;
-            }
-            read += n;
-        }
+    if len <= (EDGE_WINDOW * 2) as u64 {
+        let mut buf = [0u8; EDGE_WINDOW * 2];
+        let want = (len as usize).min(buf.len());
+        let read = read_chunk_full(&mut f, &mut buf[..want])?;
         return Ok(hash_slice_with(&buf[..read], algo));
     }
     let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
     buf[..8].copy_from_slice(&len.to_le_bytes());
-    let mut pos = 8usize;
-    let n_head = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
-    pos += n_head;
+    let n_head = read_chunk_full(&mut f, &mut buf[8..8 + EDGE_WINDOW])?;
     let tail_start = len.saturating_sub(EDGE_WINDOW as u64);
     f.seek(SeekFrom::Start(tail_start))?;
-    let n_tail = f.read(&mut buf[pos..pos + EDGE_WINDOW])?;
-    pos += n_tail;
-    Ok(hash_slice_with(&buf[..pos], algo))
+    let n_tail = read_chunk_full(&mut f, &mut buf[8 + n_head..8 + n_head + EDGE_WINDOW])?;
+    Ok(hash_slice_with(&buf[..8 + n_head + n_tail], algo))
 }
 
 fn is_excluded_dedup_dir(name: &str) -> bool {
@@ -386,7 +409,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         };
     let mut scan_backend_used = "worksteal_dir_walk";
     let walked: Vec<WalkFileMeta> = if try_mft {
-        if let Some(mft_entries) = enum_ntfs_mft_frn_index_cached(&opts.root, 600_000, 60.0) {
+        if let Some(mft_entries) = enum_ntfs_mft_frn_index_cached(&opts.root, 1_500_000, 60.0) {
             scan_backend_used = "mft_usn_enum";
             crate::compute_guard::run_in_bounded_pool(
                 hw.effective_threads,
@@ -492,7 +515,14 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let mut cached_hits: Vec<(u64, [u8; 32], PathBuf, u64)> =
         Vec::with_capacity(size_candidates.len());
     let mut to_hash: Vec<(u64, PathBuf, i64, String, u64)> = Vec::new();
+    let mut live_keys: FastHashSet<String> = FastHashSet::with_capacity_and_hasher(
+        size_candidates.len().min(65_536),
+        Default::default(),
+    );
     for (cand, pb, key_low) in size_candidates {
+        if opts.cache_dir.is_some() {
+            live_keys.insert(key_low.clone());
+        }
         let mtime_ft = cand.write_ft.min(i64::MAX as u64) as i64;
         if let Some(&(c_len, c_mt, c_hash)) = edge_cache.get(&key_low) {
             if c_len == cand.len && c_mt == mtime_ft {
@@ -538,7 +568,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         cached_hits.push((sz, ph, p, lcn));
     }
     if cache_dirty {
-        save_edge_cache(opts.cache_dir.as_deref(), algo, &edge_cache);
+        save_edge_cache(opts.cache_dir.as_deref(), algo, &edge_cache, &live_keys);
     }
 
     type PartialBucketEntry = ((u64, [u8; 32]), (PathBuf, u64));
@@ -550,7 +580,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let partial_buckets = partial_groups.len();
     let mut partial_candidates: Vec<(u64, PathBuf, u64, Option<[u8; 32]>)> = Vec::new();
     for ((sz, ph), grp) in partial_groups {
-        let known_full = (sz <= EDGE_WINDOW as u64).then_some(ph);
+        let known_full = (sz <= (EDGE_WINDOW * 2) as u64).then_some(ph);
         for (p, known_lcn) in grp {
             let lcn = if is_hdd && known_full.is_none() {
                 if known_lcn == LCN_UNQUERIED {

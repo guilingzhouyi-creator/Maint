@@ -1,5 +1,5 @@
 use super::common::query_portproxy_target;
-use crate::network_win::query_tcp_table;
+use crate::network_win::{query_tcp_table, TcpRow};
 use crate::os_env::decode_win_cli_bytes;
 use maint_core::config::{expand_env_vars, ClientBindingFormat, ClientPortBinding, PortRole};
 use maint_core::error::Result;
@@ -29,19 +29,21 @@ pub struct PortsVerifyReport {
 /// Query dynamic/Hyper-V excluded ephemeral port ranges via the supported `netsh` CLI
 /// (backing `\Device\Nsi` state has no documented Win32 API).
 fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
-    let Ok(out) = crate::os_env::hidden_command("netsh")
-        .args([
+    let Some((_ok, stdout)) = crate::os_env::run_command_capture_bounded(
+        "netsh",
+        &[
             "int",
             "ipv4",
             "show",
             "excludedportrange",
             &format!("protocol={proto}"),
-        ])
-        .output()
-    else {
+        ],
+        None,
+        std::time::Duration::from_secs(5),
+    ) else {
         return Vec::new();
     };
-    let text = decode_win_cli_bytes(&out.stdout);
+    let text = decode_win_cli_bytes(&stdout);
     let mut ranges = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -109,6 +111,15 @@ fn verify_client_binding(
 
 /// Config-driven port-band & external client binding governance (`verify_ports_contract`).
 pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
+    let (tcp_rows, _) = query_tcp_table();
+    verify_ports_contract_with_tcp(setup_dir, &tcp_rows)
+}
+
+/// Config-driven port-band & external client binding verification reusing pre-fetched `tcp_rows`.
+pub fn verify_ports_contract_with_tcp(
+    setup_dir: &Path,
+    tcp_rows: &[TcpRow],
+) -> Result<PortsVerifyReport> {
     let cfg = maint_core::cached_ports_config(&setup_dir.join("ports.json"))?;
     let mut checks = Vec::new();
     let mut push = |name: &str, ok: bool, detail: String| {
@@ -172,8 +183,7 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
     // 3. Windows TCP/UDP exclusions & LoopbackOnly listener verification
     let excl_tcp = parse_excluded_port_ranges("tcp");
     let excl_udp = parse_excluded_port_ranges("udp");
-    let (tcp_rows, _) = query_tcp_table();
-    let listeners: Vec<_> = tcp_rows.into_iter().filter(|r| r.state == 2).collect();
+    let listeners: Vec<&TcpRow> = tcp_rows.iter().filter(|r| r.state == 2).collect();
     let mut exp_violations = Vec::new();
 
     let mut non_loopback_by_port: std::collections::HashMap<u16, Vec<&str>> =

@@ -18,8 +18,10 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 /// Scoped RAII guard shifting the current worker thread into Windows background I/O & CPU scheduling mode.
+/// `!Send + !Sync` because `THREAD_MODE_BACKGROUND_BEGIN` / `END` applies strictly to the calling thread.
 pub struct BackgroundThreadPriorityGuard {
     active: bool,
+    _not_send_sync: std::marker::PhantomData<*const ()>,
 }
 
 impl BackgroundThreadPriorityGuard {
@@ -27,11 +29,17 @@ impl BackgroundThreadPriorityGuard {
     #[must_use]
     pub fn enter(enabled: bool) -> Self {
         if !enabled {
-            return Self { active: false };
+            return Self {
+                active: false,
+                _not_send_sync: std::marker::PhantomData,
+            };
         }
         // SAFETY: `GetCurrentThread()` returns a pseudo-handle valid for the calling thread; flag lowers only this thread's priority.
         let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-        Self { active: ok != 0 }
+        Self {
+            active: ok != 0,
+            _not_send_sync: std::marker::PhantomData,
+        }
     }
 }
 
@@ -99,6 +107,7 @@ impl Drop for ProcessEcoQosGuard {
 
 type NvmeTempCache = RwLock<Option<(Instant, Option<i64>)>>;
 static NVME_TEMP_CACHE: OnceLock<NvmeTempCache> = OnceLock::new();
+static NVME_REFRESH_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 /// Primary sub-millisecond NVMe/disk thermal probe using `IOCTL_STORAGE_QUERY_PROPERTY`
 /// (`StorageDeviceTemperatureProperty = 49`) over `\\.\PhysicalDrive0..7` (no WMI overhead).
@@ -185,6 +194,17 @@ pub fn probe_nvme_temp_ioctl() -> Option<i64> {
 pub fn query_max_nvme_temp_c_cached(ttl_sec: f64) -> Option<i64> {
     let cache = NVME_TEMP_CACHE.get_or_init(|| RwLock::new(None));
     let ttl = Duration::from_secs_f64(ttl_sec.clamp(0.0, 300.0));
+    if ttl > Duration::ZERO {
+        if let Ok(guard) = cache.read() {
+            if let Some((ts, val)) = *guard {
+                if ts.elapsed() <= ttl {
+                    return val;
+                }
+            }
+        }
+    }
+    let refresh_mtx = NVME_REFRESH_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _refresh_guard = refresh_mtx.lock().ok();
     if ttl > Duration::ZERO {
         if let Ok(guard) = cache.read() {
             if let Some((ts, val)) = *guard {

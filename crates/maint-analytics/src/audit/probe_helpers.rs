@@ -7,8 +7,8 @@ use crate::charts::{parse_utc_flex, val_f64, val_str};
 use crate::clean_catalog::effective_recognition_zones;
 use crate::logs::save_maint_boot_snapshot_entry;
 use crate::scan_zones::{
-    build_usn_dirty_zone_mask, resolve_c_usn_dirty_prefixes, select_dynamic_zones_with_dirty,
-    ScanZoneCacheStore, ZoneAuditCacheEntry, ZoneProbeInput,
+    build_usn_dirty_zone_mask, resolve_c_usn_dirty_prefixes, ScanZoneCacheStore,
+    ZoneAuditCacheEntry, ZoneProbeInput,
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
@@ -170,6 +170,7 @@ pub(super) struct ResolveFindingsInput<'a> {
     pub c_free: f64,
     pub r_free: f64,
     pub dev_drv_prefix: Option<&'a str>,
+    pub volumes: &'a [VolumeSpaceInfo],
     pub procs: &'a [WinProcessInfo],
     pub is_focused_domain: bool,
 }
@@ -184,6 +185,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
         c_free,
         r_free,
         dev_drv_prefix,
+        volumes,
         procs,
         is_focused_domain,
     } = *input;
@@ -208,8 +210,8 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {
         dev_drv_prefix.and_then(|dd| {
             let want = dd.trim_end_matches(['\\', '/']);
-            maint_win32::filesystem_ntfs::query_fixed_volumes()
-                .into_iter()
+            volumes
+                .iter()
                 .find(|v| {
                     v.drive
                         .trim_end_matches(['\\', '/'])
@@ -230,7 +232,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
         crate::scan_zones::resolve_c_usn_head(&policy.resolved_system_drive(), out_dir);
     let dirty_prefixes = resolve_c_usn_dirty_prefixes(out_dir);
     let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
-    let sel = select_dynamic_zones_with_dirty(
+    let sel = crate::scan_zones::select_dynamic_zones_with_dirty_prefixes(
         &zone_store.audit,
         &mut zone_store.next_audit_cursor,
         &zones,
@@ -247,6 +249,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             c_usn_head,
         },
         dirty_zone_mask,
+        &dirty_prefixes,
     );
     let active_set = sel.scan_id_set();
     let zone_sw = Instant::now();
@@ -278,7 +281,9 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
                 r_free_gb: dev_drv_prefix.map(|_| r_free),
                 usn_journal_id: c_usn_head.map(|u| u.journal_id),
                 usn_next: c_usn_head.map(|u| u.next_usn),
+                usn_lowest_valid: c_usn_head.map(|u| u.lowest_valid_usn),
                 findings: z_items,
+                ..Default::default()
             },
         );
     }

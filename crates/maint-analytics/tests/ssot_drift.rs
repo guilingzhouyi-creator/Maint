@@ -81,9 +81,12 @@ fn ssot_constraint_specs_match_governance_matrix_bidirectionally() {
     );
     assert_eq!(reg_with_proxy.tiers.tier1_scheduled_highest.len(), 2);
 
-    let host_matrix = Path::new(r"C:\Maintenance\config\governance-matrix.json");
-    if host_matrix.is_file() {
-        let loaded = GovernanceMatrix::load(host_matrix);
+    let host_matrix_path = std::env::var_os("MAINT_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| maint_core::discovery::resolve_maint_home(None, None).main_dir)
+        .join(maint_core::config::catalog::REL_GOVERNANCE_MATRIX_JSON);
+    if host_matrix_path.is_file() {
+        let loaded = GovernanceMatrix::load(&host_matrix_path);
         assert!(
             loaded.is_ok(),
             "failed to parse host governance-matrix.json"
@@ -92,6 +95,66 @@ fn ssot_constraint_specs_match_governance_matrix_bidirectionally() {
             assert_bidirectional_parity(&gm);
         }
     }
+}
+
+#[test]
+fn ssot_action_tier_thresholds_logging_and_catalog_constants_stay_aligned() {
+    use maint_core::config::catalog;
+    use maint_core::config::{
+        ActionTier, LoggingPolicy, TasksCatalogCfg, ThresholdsCfg, DEFAULT_M2_HEALTHY_GB,
+        DEFAULT_M3_HEALTHY_GB, DEFAULT_M4_HEALTHY_GB, DEFAULT_M6_COMMIT_WARN_PCT,
+        DEFAULT_M6_CORE_BOOT_PRIV_HEALTHY_GB, DEFAULT_M6_CORE_WINDOW_MINUTES,
+        DEFAULT_M6_NONPAGE_HIGH_GB, DEFAULT_M6_NONPAGE_WARN_GB, DEFAULT_TREND_MAX_ROWS,
+    };
+
+    assert_eq!(ActionTier::T0Readonly.as_str(), "T0_READONLY");
+    assert_eq!(ActionTier::T1UserAutoSafe.as_str(), "T1_USER_AUTO_SAFE");
+    assert_eq!(
+        ActionTier::T2UserApprovalGated.as_str(),
+        "T2_USER_APPROVAL_GATED"
+    );
+    assert_eq!(ActionTier::T3ElevatedBatch.as_str(), "T3_ELEVATED_BATCH");
+    assert_eq!(
+        ActionTier::parse_flex("T2"),
+        ActionTier::T2UserApprovalGated
+    );
+
+    let th = ThresholdsCfg::default();
+    assert_eq!(th.resolved_m2_healthy_gb(), DEFAULT_M2_HEALTHY_GB);
+    assert_eq!(th.resolved_m3_healthy_gb(), DEFAULT_M3_HEALTHY_GB);
+    assert_eq!(th.resolved_m4_healthy_gb(), DEFAULT_M4_HEALTHY_GB);
+    assert_eq!(
+        th.resolved_m6_nonpaged_warn_gb(),
+        DEFAULT_M6_NONPAGE_WARN_GB
+    );
+    assert_eq!(
+        th.resolved_m6_nonpaged_high_gb(),
+        DEFAULT_M6_NONPAGE_HIGH_GB
+    );
+    assert_eq!(th.resolved_m6_commit_warn_pct(), DEFAULT_M6_COMMIT_WARN_PCT);
+    assert_eq!(
+        th.resolved_m6_core_window_minutes(),
+        DEFAULT_M6_CORE_WINDOW_MINUTES
+    );
+    assert_eq!(
+        th.resolved_m6_core_boot_priv_healthy_gb(),
+        DEFAULT_M6_CORE_BOOT_PRIV_HEALTHY_GB
+    );
+
+    let lp = LoggingPolicy::default();
+    assert_eq!(lp.runtime_trend_max_rows, DEFAULT_TREND_MAX_ROWS);
+    assert_eq!(
+        lp.resolved_uncompressed_log_warn_days(),
+        catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS
+    );
+    assert_eq!(
+        maint_win32::constants::MAX_HARDLINK_TRACK_IDS,
+        catalog::DEFAULT_MAX_HARDLINK_TRACK_IDS
+    );
+    let _tasks = TasksCatalogCfg::default();
+    assert!(!catalog::TASK_RUNTIME_GOVERNOR.is_empty());
+    assert!(!catalog::EXE_REG.is_empty());
+    assert!(!catalog::EXE_NETSH.is_empty());
 }
 
 #[test]

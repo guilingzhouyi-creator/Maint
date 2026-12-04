@@ -290,7 +290,7 @@ pub fn apply_proxy_hardening() -> Result<Vec<String>> {
 pub(super) fn query_portproxy_target(listen_port: u16) -> Option<String> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let pp = hklm
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\PortProxy\v4tov4\tcp")
+        .open_subkey(crate::constants::REG_PORTPROXY_V4TOV4_SUBKEY)
         .ok()?;
     let key = format!("0.0.0.0/{listen_port}");
     pp.get_value::<String, _>(&key).ok()
@@ -312,8 +312,9 @@ pub fn ensure_wsl_portproxy_with(
     // Windows PortProxy (`iphlpsvc`) requires `netsh interface portproxy` to register live socket
     // forwarding after persisting `HKLM\...\PortProxy\v4tov4\tcp`; Registry check above avoids spawning
     // `netsh.exe` whenever the desired mapping is already active.
-    let ok = crate::os_env::hidden_command("netsh.exe")
-        .args([
+    let ok = crate::os_env::run_command_capture_bounded(
+        "netsh.exe",
+        &[
             "interface",
             "portproxy",
             "set",
@@ -322,9 +323,11 @@ pub fn ensure_wsl_portproxy_with(
             "listenaddress=0.0.0.0",
             &format!("connectport={upstream_port}"),
             "connectaddress=127.0.0.1",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
+        ],
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .is_some_and(|(ok, _)| ok);
     if ok {
         let prefix = if sup.portproxy_fw_rule_prefix.trim().is_empty() {
             "Maint WSL proxy"

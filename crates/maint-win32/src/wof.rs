@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::filesystem_ntfs::{is_ntfs_or_wof_compressed, is_refs_volume_path, to_extended_wide};
 use crate::os_env::{cached_system_root, to_wide_nul, OwnedWinHandle};
 use maint_core::error::{MaintError, Result};
 use windows_sys::Win32::Foundation::{
@@ -7,14 +8,14 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetCompressedFileSizeW, GetVolumeInformationByHandleW,
+    CreateFileW, GetCompressedFileSizeW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_COMPRESSED,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_SET_EXTERNAL_BACKING,
-    WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
+    FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_GET_EXTERNAL_BACKING,
+    FSCTL_SET_EXTERNAL_BACKING, WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -198,8 +199,8 @@ pub fn should_skip_wof_file_with_entropy(
 /// Read-only probe checking whether Windows CompactOS (`HKLM\SYSTEM\Setup\Compact == 1` or `notepad.exe` WOF backing) is active.
 #[must_use]
 pub fn query_compact_os_status() -> Option<bool> {
-    if let Ok(hklm) =
-        winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\Setup")
+    if let Ok(hklm) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(crate::constants::REG_SETUP_COMPACT_SUBKEY)
     {
         if let Ok(v) = hklm.get_value::<u32, _>("Compact") {
             return Some(v != 0);
@@ -236,7 +237,7 @@ impl LzxCompressSummary {
 }
 
 fn compressed_file_size(path: &Path) -> u64 {
-    let wide = to_wide_nul(path);
+    let wide = to_extended_wide(path);
     let mut high = 0u32;
     // SAFETY: `wide` is NUL-terminated path and `high` points to valid `u32`.
     let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
@@ -285,7 +286,7 @@ pub fn query_is_persistent_dev_volume(path: &Path) -> Option<bool> {
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        let wide_dir = to_wide_nul(path);
+        let wide_dir = to_extended_wide(path);
         // SAFETY: fallback read-attributes handle on mount directory if volume device path was refused.
         h = unsafe {
             CreateFileW(
@@ -327,7 +328,7 @@ pub fn query_is_persistent_dev_volume(path: &Path) -> Option<bool> {
 
 /// Query filesystem name and volume flags directly via an open handle (`GetVolumeInformationByHandleW`).
 pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
-    let wide = to_wide_nul(path);
+    let wide = to_extended_wide(path);
     // SAFETY: read-only handle open with `FILE_FLAG_BACKUP_SEMANTICS` for files or directories.
     let h = unsafe {
         CreateFileW(
@@ -366,13 +367,46 @@ pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
     Some((String::from_utf16_lossy(&fs_buf[..end]), flags))
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WofBackingQueryOut {
+    wof: WOF_EXTERNAL_INFO,
+    file: WofQueryCompressionInfoV1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WofQueryCompressionInfoV1 {
+    algorithm: u32,
+    flags: u32,
+}
+
+fn is_handle_wof_backed(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    let mut out = WofBackingQueryOut::default();
+    let mut ret = 0u32;
+    // SAFETY: valid handle & output buffer for `FSCTL_GET_EXTERNAL_BACKING`.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_GET_EXTERNAL_BACKING,
+            std::ptr::null(),
+            0,
+            (&raw mut out).cast(),
+            std::mem::size_of::<WofBackingQueryOut>() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    ok && ret >= 16
+}
+
 /// Apply native NTFS/WOF file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` using [`WofAlgorithm`].
 ///
-/// Returns `Ok(true)` when newly compressed, `Ok(false)` when compression is not beneficial or
+/// Returns `Ok(true)` when newly compressed, `Ok(false)` when already compressed, not beneficial, or
 /// unsupported on the underlying filesystem, and `Err(...)` on access/I/O failures.
 pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
-    let wide = to_wide_nul(path);
-    // SAFETY: `wide` is NUL-terminated path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
+    let wide = to_extended_wide(path);
+    // SAFETY: `wide` is NUL-terminated extended path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
     let h = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -394,6 +428,9 @@ pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
         });
     }
     let _guard = OwnedWinHandle(h);
+    if is_handle_wof_backed(h) {
+        return Ok(false);
+    }
 
     let input = WofFileProviderInput {
         wof: WOF_EXTERNAL_INFO {
@@ -472,7 +509,7 @@ pub fn compress_path_tree_wof(
     entropy_threshold: Option<f64>,
 ) -> LzxCompressSummary {
     let mut summary = LzxCompressSummary::default();
-    if !root.exists() {
+    if !root.exists() || is_refs_volume_path(root) {
         return summary;
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
@@ -510,7 +547,14 @@ pub fn compress_path_tree_wof(
                 stack.push((p, depth + 1));
                 continue;
             }
-            if !meta.is_file() || meta.permissions().readonly() {
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !meta.is_file()
+                || meta.permissions().readonly()
+            {
+                continue;
+            }
+            if (attrs & FILE_ATTRIBUTE_COMPRESSED) != 0 || is_ntfs_or_wof_compressed(&p) {
+                summary.files_skipped += 1;
                 continue;
             }
             if (prefilter_incompressible

@@ -351,7 +351,12 @@ fn main() {
         maint_core::config::catalog::EVENT_USER_RELOAD_FALLBACK,
         false,
     );
-    install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
+    let power_resumed_wake = create_named_event_or_exit(
+        &format!(r"Local\PCMaintUserPowerWake_{}", std::process::id()),
+        maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
+        false,
+    );
+    install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&power_resumed_wake)));
 
     if args.once {
         if !args.skip_governor && maint_core::HomePaths::new(&main_dir).policy().is_file() {
@@ -469,6 +474,7 @@ fn main() {
     let mut last_snap = Instant::now();
     let mut last_cfg_poll = Instant::now();
     let mut reload_requested = false;
+    let mut external_wake_requested = false;
     let mut last_reload_err: Option<String> = None;
     let mut steady_polls = 0u32;
 
@@ -759,7 +765,7 @@ fn main() {
             false
         };
 
-        let wake_triggered = wake_ev.wait(0);
+        let wake_triggered = std::mem::take(&mut external_wake_requested) && !power_resumed;
         let now_tick = Instant::now();
         let now_gov_wall = chrono::Utc::now();
         if !args.skip_governor
@@ -859,9 +865,12 @@ fn main() {
         } else {
             poll_sleep_ms
         };
-        let wait_rc = NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], wait_ms);
+        let wait_rc = NamedEvent::wait_any(
+            &[&stop_ev, &wake_ev, &reload_ev, &power_resumed_wake],
+            wait_ms,
+        );
         if wait_rc == Some(1) {
-            let _ = wake_ev.signal();
+            external_wake_requested = true;
         } else if wait_rc == Some(2) {
             reload_requested = true;
         }

@@ -119,7 +119,9 @@ pub fn inspect_and_vacuum_sqlite(opts: &SqliteMaintOpts) -> Result<SqliteMaintRe
     }
 
     if needs_vacuum {
-        con.execute_batch("PRAGMA busy_timeout=1500; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        con.execute_batch(
+            "PRAGMA busy_timeout=1500; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
     } else {
         con.execute_batch("PRAGMA busy_timeout=1500; PRAGMA wal_checkpoint(TRUNCATE);")?;
     }

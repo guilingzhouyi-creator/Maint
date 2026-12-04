@@ -179,7 +179,19 @@ impl ScopedServicePauseGuard {
         let deadline =
             std::time::Instant::now() + wait_timeout.min(std::time::Duration::from_secs(10));
         while std::time::Instant::now() < deadline {
-            if matches!(query_service_state(trimmed), WinServiceState::Stopped) {
+            let mut ssp = SERVICE_STATUS_PROCESS::default();
+            let mut needed = 0u32;
+            // SAFETY: polls state directly on open `svc.0` handle (`SERVICE_QUERY_STATUS`).
+            let q_ok = unsafe {
+                QueryServiceStatusEx(
+                    svc.0,
+                    SC_STATUS_PROCESS_INFO,
+                    (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast(),
+                    std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                    &mut needed,
+                ) != 0
+            };
+            if q_ok && ssp.dwCurrentState == SERVICE_STOPPED {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(120));

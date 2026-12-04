@@ -32,9 +32,9 @@ pub fn reg_set_u64_if_diff(key: &RegKey, name: &str, want: u64) -> bool {
     key.set_value(name, &want).is_ok()
 }
 
-/// Delete registry value only if present, returning `true` on deletion.
+/// Delete registry value only if present (supports any registry value type), returning `true` on deletion.
 pub fn reg_del_if_present(key: &RegKey, name: &str) -> bool {
-    if key.get_value::<String, _>(name).is_ok() {
+    if key.get_raw_value(name).is_ok() {
         return key.delete_value(name).is_ok();
     }
     false
@@ -167,9 +167,9 @@ pub struct OrphanAuditSummary {
 
 /// Export an HKLM uninstall subkey via `reg.exe export` prior to elevated deletion (`A14` backup).
 pub fn export_hklm_subkey_backup(subkey: &str, out_reg_path: &Path) -> std::io::Result<()> {
-    if !(subkey.starts_with(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\")
-        || subkey.starts_with(r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\"))
-    {
+    let valid_p1 = format!(r"{REG_UNINSTALL_SUBKEY}\");
+    let valid_p2 = format!(r"{REG_UNINSTALL_WOW64_SUBKEY}\");
+    if !(subkey.starts_with(&valid_p1) || subkey.starts_with(&valid_p2)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "disallowed registry backup subkey",
@@ -180,16 +180,21 @@ pub fn export_hklm_subkey_backup(subkey: &str, out_reg_path: &Path) -> std::io::
     }
     let full = format!(r"HKLM\{subkey}");
     let out_s = out_reg_path.to_string_lossy().into_owned();
-    let out = crate::os_env::hidden_command("reg.exe")
-        .args(["export", &full, &out_s, "/y"])
-        .output()?;
-    if out.status.success() && out_reg_path.is_file() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
+    let res = crate::os_env::run_command_capture_bounded(
+        maint_core::config::catalog::EXE_REG,
+        &["export", &full, &out_s, "/y"],
+        None,
+        std::time::Duration::from_secs(maint_core::config::catalog::DEFAULT_SUBPROCESS_TIMEOUT_SEC),
+    );
+    match res {
+        Some((true, _)) if out_reg_path.is_file() => Ok(()),
+        Some((_, raw)) => Err(std::io::Error::other(format!(
             "reg export failed for {full}: {}",
-            crate::os_env::decode_win_cli_bytes(&out.stderr).trim()
-        )))
+            crate::os_env::decode_win_cli_bytes(&raw).trim()
+        ))),
+        None => Err(std::io::Error::other(format!(
+            "reg export spawn/timeout failed for {full}"
+        ))),
     }
 }
 
@@ -255,6 +260,10 @@ pub fn extract_leading_exe_path(raw_cmd: &str) -> Option<String> {
     }
 }
 
+fn is_unc_network_path(raw: &str) -> bool {
+    raw.starts_with(r"\\") && !raw.starts_with(r"\\?\")
+}
+
 fn looks_like_system_relative_exe(exe: &str) -> bool {
     let p = Path::new(exe);
     if p.is_absolute() {
@@ -268,6 +277,52 @@ fn looks_like_system_relative_exe(exe: &str) -> bool {
 #[must_use]
 pub fn scan_orphan_registry_and_path(max_samples: usize) -> OrphanAuditSummary {
     scan_orphan_registry_inner(max_samples, false)
+}
+
+/// Scan pre-fetched scheduled task actions/scripts for dead local targets without repeating Task Scheduler COM enumeration.
+pub fn scan_task_script_orphans(
+    tasks: &[crate::win_tasks::ScheduledTaskInfo],
+    max_samples: usize,
+    sum: &mut OrphanAuditSummary,
+) {
+    for t in tasks {
+        let uri_low = t.uri.to_ascii_lowercase();
+        if uri_low.starts_with(r"\microsoft\") {
+            continue;
+        }
+        if let Some(ref raw_cmd) = t.exec_command {
+            let expanded_cmd = expand_env_vars(raw_cmd.trim().trim_matches('"'));
+            let p = Path::new(&expanded_cmd);
+            if p.is_absolute() && !is_unc_network_path(&expanded_cmd) && !p.exists() {
+                sum.task_script_count += 1;
+                if sum.samples.len() < max_samples {
+                    sum.samples.push(OrphanSystemEntry {
+                        kind: "task_exec".to_owned(),
+                        name: t.name.clone(),
+                        missing_target: expanded_cmd,
+                        source: t.uri.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(ref args) = t.exec_arguments {
+            for raw_tok in extract_script_path_tokens(args) {
+                let expanded = expand_env_vars(&raw_tok);
+                let p = Path::new(&expanded);
+                if p.is_absolute() && !is_unc_network_path(&expanded) && !p.exists() {
+                    sum.task_script_count += 1;
+                    if sum.samples.len() < max_samples {
+                        sum.samples.push(OrphanSystemEntry {
+                            kind: "task_script".to_owned(),
+                            name: t.name.clone(),
+                            missing_target: expanded,
+                            source: t.uri.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Complete A14/C2 audit including Task Scheduler COM script deadlink verification (`Security`/`Full` security section).
@@ -304,7 +359,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             let Some(exe) = extract_leading_exe_path(&uninst_str) else {
                 continue;
             };
-            if looks_like_system_relative_exe(&exe) {
+            if looks_like_system_relative_exe(&exe) || is_unc_network_path(&exe) {
                 continue;
             }
             if !Path::new(&exe).exists() {
@@ -341,7 +396,9 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             } else {
                 raw_exe.clone()
             };
-            if resolved.to_ascii_lowercase().starts_with(&sys_root_low) {
+            if resolved.to_ascii_lowercase().starts_with(&sys_root_low)
+                || is_unc_network_path(&resolved)
+            {
                 continue;
             }
             if Path::new(&resolved).is_absolute() && !Path::new(&resolved).exists() {
@@ -374,7 +431,10 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
                 continue;
             }
             let expanded = expand_env_vars(trimmed);
-            if !expanded.is_empty() && !Path::new(&expanded).exists() {
+            if !expanded.is_empty()
+                && !is_unc_network_path(&expanded)
+                && !Path::new(&expanded).exists()
+            {
                 sum.dead_path_count += 1;
                 if sum.samples.len() < max_samples {
                     sum.samples.push(OrphanSystemEntry {
@@ -401,7 +461,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             let cmd = val_res.to_string();
             if let Some(exe) = extract_leading_exe_path(&cmd) {
                 let p = Path::new(&exe);
-                if p.is_absolute() && !p.exists() {
+                if p.is_absolute() && !is_unc_network_path(&exe) && !p.exists() {
                     sum.startup_count += 1;
                     if sum.samples.len() < max_samples {
                         sum.samples.push(OrphanSystemEntry {
@@ -418,44 +478,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
 
     if include_tasks {
         if let Ok(tasks) = crate::win_tasks::query_all_tasks() {
-            for t in tasks {
-                let uri_low = t.uri.to_ascii_lowercase();
-                if uri_low.starts_with(r"\microsoft\") {
-                    continue;
-                }
-                if let Some(ref raw_cmd) = t.exec_command {
-                    let expanded_cmd = expand_env_vars(raw_cmd.trim().trim_matches('"'));
-                    let p = Path::new(&expanded_cmd);
-                    if p.is_absolute() && !p.exists() {
-                        sum.task_script_count += 1;
-                        if sum.samples.len() < max_samples {
-                            sum.samples.push(OrphanSystemEntry {
-                                kind: "task_exec".to_owned(),
-                                name: t.name.clone(),
-                                missing_target: expanded_cmd,
-                                source: t.uri.clone(),
-                            });
-                        }
-                    }
-                }
-                if let Some(ref args) = t.exec_arguments {
-                    for raw_tok in extract_script_path_tokens(args) {
-                        let expanded = expand_env_vars(&raw_tok);
-                        let p = Path::new(&expanded);
-                        if p.is_absolute() && !p.exists() {
-                            sum.task_script_count += 1;
-                            if sum.samples.len() < max_samples {
-                                sum.samples.push(OrphanSystemEntry {
-                                    kind: "task_script".to_owned(),
-                                    name: t.name.clone(),
-                                    missing_target: expanded,
-                                    source: t.uri.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+            scan_task_script_orphans(&tasks, max_samples, &mut sum);
         }
     }
 

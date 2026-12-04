@@ -179,8 +179,10 @@ pub fn named_mutex_key(key: &str) -> String {
     out
 }
 
-/// Atomic UTF-8 (no BOM, LF) file write via same-directory staging file + flush + rename.
-pub fn write_atomic_utf8(path: &Path, content: &str) -> Result<()> {
+static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomic binary file write via same-directory unique staging file (`pid + seq`) + flush + rename.
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|source| MaintError::IoPath {
@@ -190,31 +192,29 @@ pub fn write_atomic_utf8(path: &Path, content: &str) -> Result<()> {
         }
     }
     let pid = std::process::id();
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "maint".to_owned());
-    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.tmp"));
+    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
 
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(&tmp_path)
-            .map_err(|source| MaintError::IoPath {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        f.write_all(content.as_bytes())
-            .map_err(|source| MaintError::IoPath {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        f.flush().map_err(|source| MaintError::IoPath {
-            path: tmp_path.clone(),
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(MaintError::IoPath {
+            path: tmp_path,
             source,
-        })?;
+        });
     }
 
     if let Err(err) = std::fs::rename(&tmp_path, path) {
@@ -225,6 +225,11 @@ pub fn write_atomic_utf8(path: &Path, content: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Atomic UTF-8 (no BOM, LF) file write via [`write_atomic_bytes`].
+pub fn write_atomic_utf8(path: &Path, content: &str) -> Result<()> {
+    write_atomic_bytes(path, content.as_bytes())
 }
 
 /// Best-effort cleanup of stale sync staging artifacts in `dir`:

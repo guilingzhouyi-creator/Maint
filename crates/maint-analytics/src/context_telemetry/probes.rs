@@ -5,7 +5,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 pub const CONTEXT_SCHEMA_VERSION: u32 = 4;
 
@@ -15,20 +14,19 @@ pub(super) fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
 }
 
 pub(super) struct CtxRegexes {
-    pub(super) ws_skill: Regex,
-    pub(super) frontmatter: Regex,
-    pub(super) yaml_key: Regex,
+    pub(super) ws_skill: &'static Regex,
+    pub(super) frontmatter: &'static Regex,
+    pub(super) yaml_key: &'static Regex,
 }
 
-pub(super) fn ctx_rxs() -> &'static CtxRegexes {
-    static RX: OnceLock<CtxRegexes> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| CtxRegexes {
-        ws_skill: Regex::new(r"(?i)\.agents[/\\]+skills[/\\]+([a-z0-9-]+)[/\\]+SKILL\.md")
-            .expect("static regex"),
-        frontmatter: Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---").expect("static regex"),
-        yaml_key: Regex::new(r"^[A-Za-z_][\w-]*:").expect("static regex"),
-    })
+pub(super) fn ctx_rxs() -> CtxRegexes {
+    CtxRegexes {
+        ws_skill: maint_core::static_regex!(
+            r"(?i)\.agents[/\\]+skills[/\\]+([a-z0-9-]+)[/\\]+SKILL\.md"
+        ),
+        frontmatter: maint_core::static_regex!(r"(?s)^---\r?\n(.*?)\r?\n---"),
+        yaml_key: maint_core::static_regex!(r"^[A-Za-z_][\w-]*:"),
+    }
 }
 
 pub(super) fn extract_frontmatter_desc_len(skill_md: &Path) -> usize {

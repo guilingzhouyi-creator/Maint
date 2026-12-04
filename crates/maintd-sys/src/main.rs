@@ -208,6 +208,8 @@ struct SysStateRecord<'a> {
     c_usn_journal_id: Option<u64>,
     #[serde(rename = "cNextUsn")]
     c_next_usn: Option<i64>,
+    #[serde(rename = "cLowestValidUsn")]
+    c_lowest_valid_usn: Option<i64>,
     #[serde(rename = "cUsnDirtyPrefixes")]
     c_usn_dirty_prefixes: &'a [String],
     #[serde(rename = "kernelRingDrained")]
@@ -227,19 +229,23 @@ struct UsnTelemetryBatch {
 }
 
 struct UsnDirtyTracker {
-    prev_head: Option<maint_win32::usn_journal::UsnJournalHead>,
+    prev_heads: std::collections::HashMap<String, maint_win32::usn_journal::UsnJournalHead>,
+    sticky_dirty_prefixes: Vec<String>,
+    dirty_ttl_ticks: u8,
     ring: maint_win32::LockFreeRing<maint_win32::KernelEventSample, 64>,
 }
 
 impl UsnDirtyTracker {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            prev_head: None,
+            prev_heads: std::collections::HashMap::new(),
+            sticky_dirty_prefixes: Vec::new(),
+            dirty_ttl_ticks: 0,
             ring: maint_win32::LockFreeRing::new(),
         }
     }
 
-    fn record_event(&self, kind: maint_win32::KernelEventKind, count_or_pid: u32) {
+    fn record_event(&mut self, kind: maint_win32::KernelEventKind, count_or_pid: u32) {
         let _ = self
             .ring
             .try_push(maint_win32::KernelEventSample::now(kind, count_or_pid));
@@ -259,31 +265,85 @@ impl UsnDirtyTracker {
     }
 
     fn collect(&mut self, sys_drive: &str) -> UsnTelemetryBatch {
-        let cur = maint_win32::usn_journal::query_ntfs_usn_head(sys_drive);
-        let mut dirty_prefixes = Vec::new();
-        if let (Some(prev), Some(now_h)) = (self.prev_head, cur) {
-            if prev.journal_id == now_h.journal_id && now_h.next_usn > prev.next_usn {
-                if let Some(summary) = maint_win32::usn_journal::read_usn_dirty_parents(
-                    sys_drive,
-                    prev.next_usn,
-                    now_h.journal_id,
-                    512,
-                ) {
-                    dirty_prefixes = summary.dirty_paths;
-                    self.record_event(
-                        maint_win32::KernelEventKind::UsnDirtyTick,
-                        summary.records_read.min(u32::MAX as usize) as u32,
-                    );
+        let sys_head = maint_win32::usn_journal::query_ntfs_usn_head(sys_drive);
+        let fixed_ntfs: Vec<String> = {
+            let mut list: Vec<String> = maint_win32::filesystem_ntfs::query_fixed_volumes()
+                .into_iter()
+                .filter(|v| v.fs.eq_ignore_ascii_case("ntfs"))
+                .map(|v| v.drive)
+                .collect();
+            if list.is_empty() {
+                list.push(sys_drive.to_owned());
+            }
+            list
+        };
+        let mut newly_dirty: Vec<String> = Vec::new();
+        let mut any_wrap_or_dirty = false;
+        for drv in fixed_ntfs {
+            let cur = if drv.eq_ignore_ascii_case(sys_drive) {
+                sys_head
+            } else {
+                maint_win32::usn_journal::query_ntfs_usn_head(&drv)
+            };
+            let Some(mut now_h) = cur else {
+                continue;
+            };
+            if let Some(prev) = self.prev_heads.get(&drv).copied() {
+                if prev.journal_id != now_h.journal_id || now_h.lowest_valid_usn > prev.next_usn {
+                    // Journal reset or wrapped: keep root marked dirty so next zone pass rescans cleanly.
+                    any_wrap_or_dirty = true;
+                    newly_dirty.push(format!("{drv}\\"));
+                } else if now_h.next_usn > prev.next_usn {
+                    if let Some(summary) = maint_win32::usn_journal::read_usn_dirty_parents(
+                        &drv,
+                        prev.next_usn,
+                        now_h.journal_id,
+                        1024,
+                    ) {
+                        // Step monotonically only to `summary.next_usn` so unread records aren't skipped.
+                        now_h.next_usn = summary.next_usn.max(prev.next_usn);
+                        if summary.wrapped {
+                            any_wrap_or_dirty = true;
+                            newly_dirty.push(format!("{drv}\\"));
+                        }
+                        if !summary.dirty_paths.is_empty() {
+                            any_wrap_or_dirty = true;
+                            newly_dirty.extend(summary.dirty_paths);
+                        }
+                        self.record_event(
+                            maint_win32::KernelEventKind::UsnDirtyTick,
+                            summary.records_read.min(u32::MAX as usize) as u32,
+                        );
+                    }
                 }
             }
+            self.prev_heads.insert(drv, now_h);
         }
-        if cur.is_some() {
-            self.prev_head = cur;
+        if any_wrap_or_dirty {
+            for p in newly_dirty {
+                if !self
+                    .sticky_dirty_prefixes
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&p))
+                {
+                    if self.sticky_dirty_prefixes.len() >= 128 {
+                        self.sticky_dirty_prefixes.remove(0);
+                    }
+                    self.sticky_dirty_prefixes.push(p);
+                }
+            }
+            self.dirty_ttl_ticks = 6;
+        } else if self.dirty_ttl_ticks > 0 {
+            self.dirty_ttl_ticks -= 1;
+            if self.dirty_ttl_ticks == 0 {
+                self.sticky_dirty_prefixes.clear();
+            }
         }
         let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
+        let effective_head = self.prev_heads.get(sys_drive).copied().or(sys_head);
         UsnTelemetryBatch {
-            usn_journal: cur,
-            dirty_prefixes,
+            usn_journal: effective_head,
+            dirty_prefixes: self.sticky_dirty_prefixes.clone(),
             ring_drained,
             last_event_kind,
             last_event_qpc,
@@ -317,6 +377,7 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         hot_reload_lkg: snap.hot_reload_lkg,
         c_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
         c_next_usn: snap.telemetry.usn_journal.map(|u| u.next_usn),
+        c_lowest_valid_usn: snap.telemetry.usn_journal.map(|u| u.lowest_valid_usn),
         c_usn_dirty_prefixes: &snap.telemetry.dirty_prefixes,
         kernel_ring_drained: snap.telemetry.ring_drained,
         last_kernel_event_kind: snap.telemetry.last_event_kind,
@@ -527,8 +588,14 @@ fn main() {
         maint_core::config::catalog::EVENT_SYS_STOP_FALLBACK,
         false,
     );
-    let wake_ev = create_named_event_or_exit(
+    let doh_wake_ev = create_named_event_or_exit(
         wake_ev_name,
+        maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
+        false,
+    );
+    let power_wake_name = format!(r"Local\PCMaintSysPowerWake_{}", std::process::id());
+    let wake_ev = create_named_event_or_exit(
+        &power_wake_name,
         maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
         false,
     );
@@ -556,15 +623,17 @@ fn main() {
         let _ = apply_proxy_hardening_with(&policy.network_profile);
         optimize_tcp_stack_once(&policy.network_profile.supervisor_policy, &svc_log);
     }
-    if !args.skip_doh {
-        spawn_doh_guard_thread(
+    let doh_thread = if !args.skip_doh {
+        Some(spawn_doh_guard_thread(
             main_dir.clone(),
             setup_dir.clone(),
             archive_dir.clone(),
-            Arc::clone(&wake_ev),
+            Arc::clone(&doh_wake_ev),
             Arc::clone(&doh_wait_ms_cfg),
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
     let op_id = new_op_id("sysd");
     let _ = write_maint_event(MaintEvent {
@@ -693,12 +762,13 @@ fn main() {
 
     while !stop_requested() {
         let mut state_changed = false;
+        let explicit_reload = std::mem::take(&mut reload_requested);
         let reload_iv = policy.hot_reload.resolved_check_interval_sec();
-        if policy.hot_reload.enabled
-            && (reload_requested || last_cfg_poll.elapsed().as_secs() >= reload_iv)
+        if explicit_reload
+            || (policy.hot_reload.enabled && last_cfg_poll.elapsed().as_secs() >= reload_iv)
         {
             last_cfg_poll = Instant::now();
-            let snap_res = if reload_requested {
+            let snap_res = if explicit_reload {
                 global_policy_pool().force_reload(&main_dir)
             } else {
                 global_policy_pool().snapshot_for(&main_dir)
@@ -883,8 +953,46 @@ fn main() {
                     last_port_ready = Some(false);
                     port_down_streak = 0;
                     stable_hits = 0;
+                    state_changed = true;
                     append_svc_log(&svc_log, "INFO", "ProxyBridge stopped after Clash exit");
                 }
+            }
+            if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
+                let telem = usn_tracker.collect(&policy.resolved_system_drive());
+                write_sys_state_snapshot(
+                    &state_path,
+                    &SysStateSnap {
+                        uptime_sec: started_at.elapsed().as_secs(),
+                        status: "online",
+                        bridge_enabled,
+                        bridge_port,
+                        upstream_port,
+                        port_ready: last_port_ready,
+                        rapid_fails,
+                        fault_notified,
+                        boot_time_utc: &boot_time_utc,
+                        clean_shutdown: false,
+                        last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+                        last_wake_utc: last_wake_utc.as_deref(),
+                        last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
+                        mem_rescue_count,
+                        config_generation: cfg_generation,
+                        hot_reload_lkg,
+                        telemetry: &telem,
+                    },
+                );
+                last_snap = Instant::now();
+            }
+            if last_hb.elapsed().as_secs() >= hb_sec {
+                append_svc_log(
+                    &svc_log,
+                    "INFO",
+                    &format!(
+                        "event=heartbeat uptime_min={} bridge_port={bridge_port} upstream_gui_running=false",
+                        started_at.elapsed().as_secs() / 60,
+                    ),
+                );
+                last_hb = Instant::now();
             }
             (reload_requested, mem_rescue_requested) = wait_sys_events(
                 &stop_ev,
@@ -1111,7 +1219,11 @@ fn main() {
             wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_rescue_ev, next_wait_ms);
     }
 
+    let _ = doh_wake_ev.signal();
     let _ = wake_ev.signal();
+    if let Some(jh) = doh_thread {
+        let _ = jh.join();
+    }
     const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
     let final_pids = find_matching_process_pids_ci(
         &policy.network_profile.bridge_process_names,
@@ -1182,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_integrity_helper_rejects_tampered_binary() {
+    fn sha256_integrity_helper_rejects_tampered_or_empty_manifest_fail_closed() {
         let td = tempfile::tempdir().ok();
         assert!(td.is_some());
         if let Some(dir) = td {
@@ -1193,10 +1305,25 @@ mod tests {
             let exe = setup.join("ProxyBridge_CLI.exe");
             let log = root.join("service.log");
             let _ = write_atomic_utf8(&exe, "good-binary-bytes");
-            let _ = write_atomic_utf8(&arch.join("proxybridge-cli.sha256"), "deadbeef\n");
+            let sup = maint_core::config::SupervisorPolicyCfg {
+                bridge_exe_candidates: vec![exe.display().to_string()],
+                bridge_hash_rel_path: r"archive\proxybridge-cli.sha256".to_owned(),
+                ..Default::default()
+            };
+
+            let hash_file = arch.join("proxybridge-cli.sha256");
+            // Mismatched hash rejects
+            let _ = write_atomic_utf8(&hash_file, "deadbeef\n");
+            assert!(verify_bridge_integrity(root, &setup, &sup, &log).is_none());
+
+            // Empty manifest must Fail-Closed rather than bypass verification
+            let _ = write_atomic_utf8(&hash_file, "   \n");
+            assert!(verify_bridge_integrity(root, &setup, &sup, &log).is_none());
+
+            // Exact matching SHA-256 passes
             let actual = sha256_hex_file(&exe).map(|(h, _)| h).unwrap_or_default();
-            assert_ne!(actual, "deadbeef");
-            assert!(log.to_string_lossy().contains("service.log"));
+            let _ = write_atomic_utf8(&hash_file, &format!("{actual}\n"));
+            assert_eq!(verify_bridge_integrity(root, &setup, &sup, &log), Some(exe));
         }
     }
 

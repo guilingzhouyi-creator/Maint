@@ -5,8 +5,8 @@ pub use maint_core::math::round_n;
 use std::collections::HashMap;
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW,
-    PdhGetRawCounterValue, PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_RAW_COUNTER,
-    PDH_RAW_COUNTER_ITEM_W,
+    PdhGetRawCounterValue, PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_RAW_COUNTER, PDH_RAW_COUNTER_ITEM_W,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -109,6 +109,10 @@ pub struct PdhSampler {
     query: PDH_HQUERY,
     counters: Vec<(PdhCounterKey, PDH_HCOUNTER, bool)>,
 }
+
+// SAFETY: `PDH_HQUERY`/`PDH_HCOUNTER` handles are valid across threads when access is strictly
+// serialized behind a `Mutex` (caller synchronization guaranteed by `Mutex<Option<PdhSampler>>`).
+unsafe impl Send for PdhSampler {}
 
 impl PdhSampler {
     pub fn open_system_monitor(include_cpu_and_disk: bool) -> Result<Self> {
@@ -428,7 +432,7 @@ fn read_raw_scalar(ch: PDH_HCOUNTER) -> RawCounterSample {
     let mut raw: PDH_RAW_COUNTER = unsafe { std::mem::zeroed() };
     // SAFETY: `ch` is a valid counter handle belonging to active query.
     let rc = unsafe { PdhGetRawCounterValue(ch, &mut ctype, &mut raw) };
-    if rc != 0 {
+    if rc != 0 || (raw.CStatus != PDH_CSTATUS_VALID_DATA && raw.CStatus != PDH_CSTATUS_NEW_DATA) {
         return RawCounterSample::default();
     }
     let ts = ((raw.TimeStamp.dwHighDateTime as u64) << 32) | (raw.TimeStamp.dwLowDateTime as u64);

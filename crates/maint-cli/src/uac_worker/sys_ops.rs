@@ -89,11 +89,9 @@ pub(super) fn apply_task_and_msi_actions(
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let bak_dir = out_dir.join(r"backups\reg");
         for (idx, sub) in plan.prune_dead_hklm.iter().enumerate() {
-            if sub.starts_with(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\")
-                || sub.starts_with(
-                    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\",
-                )
-            {
+            let allow_u1 = format!(r"{}\", maint_win32::constants::REG_UNINSTALL_SUBKEY);
+            let allow_u2 = format!(r"{}\", maint_win32::constants::REG_UNINSTALL_WOW64_SUBKEY);
+            if sub.starts_with(&allow_u1) || sub.starts_with(&allow_u2) {
                 let safe_leaf = sub
                     .rsplit('\\')
                     .next()
@@ -241,7 +239,7 @@ pub(super) fn apply_system_tuning(
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let mut mm_reg_val = Value::Null;
         match hklm.open_subkey_with_flags(
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+            maint_win32::constants::REG_MEMORY_MGMT_SUBKEY,
             KEY_READ | KEY_WRITE,
         ) {
             Ok(mm) => {
@@ -262,7 +260,7 @@ pub(super) fn apply_system_tuning(
             Err(e) => errors.push(format!("Open Memory Management registry failed: {e}")),
         }
         match hklm.open_subkey_with_flags(
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+            maint_win32::constants::REG_SESSION_POWER_SUBKEY,
             KEY_READ | KEY_WRITE,
         ) {
             Ok(pwr) => {

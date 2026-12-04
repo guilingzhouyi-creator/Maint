@@ -1,11 +1,12 @@
-use crate::filesystem_ntfs::is_refs_volume_path;
+use crate::filesystem_ntfs::{is_refs_volume_path, to_extended_wide};
 use crate::os_env::{to_wide_nul, OwnedWinHandle as OwnedHandle};
 use maint_core::error::{MaintError, Result};
 use std::path::Path;
 use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_WRITE_DATA, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -105,26 +106,26 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
         ));
     }
 
-    let src_w = to_wide_nul(src);
-    // SAFETY: `src_w` is NUL-terminated UTF-16 path; opens read-only with permissive sharing.
+    let src_w = to_extended_wide(src);
+    // SAFETY: `src_w` is NUL-terminated extended UTF-16 path; opens read-only denying concurrent writers during extent cloning.
     let src_raw = unsafe {
         CreateFileW(
             src_w.as_ptr(),
             FILE_GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
             0,
             std::ptr::null_mut(),
         )
     };
-    if src_raw == INVALID_HANDLE_VALUE {
+    if src_raw == INVALID_HANDLE_VALUE || src_raw.is_null() {
         return Ok(RefsCloneOutcome::SkippedUnsupported("open_src_failed"));
     }
     let src_h = OwnedHandle(src_raw);
 
-    let dst_w = to_wide_nul(dst);
-    // SAFETY: `dst_w` is NUL-terminated UTF-16 path; requests write-data for extent remapping.
+    let dst_w = to_extended_wide(dst);
+    // SAFETY: `dst_w` is NUL-terminated extended UTF-16 path; requests write-data for extent remapping.
     let dst_raw = unsafe {
         CreateFileW(
             dst_w.as_ptr(),
@@ -136,41 +137,77 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
             std::ptr::null_mut(),
         )
     };
-    if dst_raw == INVALID_HANDLE_VALUE {
+    if dst_raw == INVALID_HANDLE_VALUE || dst_raw.is_null() {
         return Ok(RefsCloneOutcome::SkippedUnsupported("open_dst_failed"));
     }
     let dst_h = OwnedHandle(dst_raw);
 
-    let aligned_bytes = len.next_multiple_of(cluster_bytes);
-    let Ok(byte_count) = i64::try_from(aligned_bytes) else {
-        return Ok(RefsCloneOutcome::SkippedUnsupported("file_too_large"));
+    let mut src_info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut dst_info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: valid file handles and zero-initialized `BY_HANDLE_FILE_INFORMATION`.
+    let got_info = unsafe {
+        GetFileInformationByHandle(src_h.0, &mut src_info) != 0
+            && GetFileInformationByHandle(dst_h.0, &mut dst_info) != 0
     };
+    if !got_info {
+        return Ok(RefsCloneOutcome::SkippedUnsupported("handle_stat_failed"));
+    }
+    if src_info.dwVolumeSerialNumber != dst_info.dwVolumeSerialNumber {
+        return Ok(RefsCloneOutcome::SkippedUnsupported("cross_volume"));
+    }
+    let src_fid = ((src_info.nFileIndexHigh as u64) << 32) | (src_info.nFileIndexLow as u64);
+    let dst_fid = ((dst_info.nFileIndexHigh as u64) << 32) | (dst_info.nFileIndexLow as u64);
+    if src_fid != 0 && src_fid == dst_fid {
+        return Ok(RefsCloneOutcome::SkippedUnsupported(
+            "same_file_or_hardlink",
+        ));
+    }
+    let src_h_len = ((src_info.nFileSizeHigh as u64) << 32) | (src_info.nFileSizeLow as u64);
+    let dst_h_len = ((dst_info.nFileSizeHigh as u64) << 32) | (dst_info.nFileSizeLow as u64);
+    if src_h_len != len || dst_h_len != len {
+        return Ok(RefsCloneOutcome::SkippedUnsupported(
+            "concurrent_modification",
+        ));
+    }
 
-    let mut req = DUPLICATE_EXTENTS_DATA {
-        FileHandle: src_h.0,
-        SourceFileOffset: 0,
-        TargetFileOffset: 0,
-        ByteCount: byte_count,
-    };
-    let mut returned = 0u32;
-    // SAFETY: `dst_h` and `src_h` are open Win32 file handles on the same ReFS volume, and
-    // `req` matches the kernel `DUPLICATE_EXTENTS_DATA` ABI expected by `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
-    let ok = unsafe {
-        DeviceIoControl(
-            dst_h.0,
-            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-            (&raw mut req).cast(),
-            size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        // SAFETY: immediate Win32 GetLastError after DeviceIoControl failure.
-        let _err = unsafe { GetLastError() };
-        return Ok(RefsCloneOutcome::SkippedUnsupported("ioctl_rejected"));
+    let aligned_bytes = len.next_multiple_of(cluster_bytes);
+    let max_chunk_u64 = (4u64 * 1024 * 1024 * 1024).saturating_sub(cluster_bytes);
+    let mut offset = 0u64;
+    while offset < aligned_bytes {
+        let chunk = (aligned_bytes - offset).min(max_chunk_u64);
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            return Ok(RefsCloneOutcome::SkippedUnsupported("file_too_large"));
+        };
+        let Ok(chunk_i64) = i64::try_from(chunk) else {
+            return Ok(RefsCloneOutcome::SkippedUnsupported("file_too_large"));
+        };
+        let mut req = DUPLICATE_EXTENTS_DATA {
+            FileHandle: src_h.0,
+            SourceFileOffset: offset_i64,
+            TargetFileOffset: offset_i64,
+            ByteCount: chunk_i64,
+        };
+        let mut returned = 0u32;
+        // SAFETY: `dst_h` and `src_h` are open Win32 file handles on the same ReFS volume, and
+        // `req` respects the `< 4 GiB` per-IOCTL limit with cluster-aligned offsets.
+        let ok = unsafe {
+            DeviceIoControl(
+                dst_h.0,
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                (&raw mut req).cast(),
+                size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: immediate Win32 GetLastError after DeviceIoControl failure.
+            let _err = unsafe { GetLastError() };
+            return Ok(RefsCloneOutcome::SkippedUnsupported("ioctl_rejected"));
+        }
+        offset = offset.saturating_add(chunk);
     }
 
     Ok(RefsCloneOutcome::Cloned {

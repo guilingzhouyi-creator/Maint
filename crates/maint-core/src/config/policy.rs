@@ -46,6 +46,11 @@ pub const DEFAULT_M1_FULL_GB: f64 = 80.0;
 pub const DEFAULT_M2_HEALTHY_GB: f64 = 30.0;
 pub const DEFAULT_M3_HEALTHY_GB: f64 = 15.0;
 pub const DEFAULT_M4_HEALTHY_GB: f64 = 2.0;
+pub const DEFAULT_M6_CORE_WINDOW_MINUTES: f64 = 1.5;
+pub const DEFAULT_M6_CORE_BOOT_PRIV_HEALTHY_GB: f64 = 6.5;
+pub const DEFAULT_M6_NONPAGE_WARN_GB: f64 = 2.2;
+pub const DEFAULT_M6_NONPAGE_HIGH_GB: f64 = 3.0;
+pub const DEFAULT_M6_COMMIT_WARN_PCT: f64 = 80.0;
 pub const DEFAULT_M6_GHOST_COMMIT_MIN_MB: f64 = 300.0;
 pub const DEFAULT_M6_GHOST_COMMIT_RATIO: f64 = 3.2;
 pub const DEFAULT_M6_HANDLE_WARN_SYS: u32 = 15_000;
@@ -129,6 +134,49 @@ impl ThresholdsCfg {
     #[must_use]
     pub fn resolved_m1_full_gb(&self) -> f64 {
         or_pos_f64(self.m1_full_gb, DEFAULT_M1_FULL_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m2_healthy_gb(&self) -> f64 {
+        or_pos_f64(self.m2_healthy_gb, DEFAULT_M2_HEALTHY_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m3_healthy_gb(&self) -> f64 {
+        or_pos_f64(self.m3_healthy_gb, DEFAULT_M3_HEALTHY_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m4_healthy_gb(&self) -> f64 {
+        or_pos_f64(self.m4_healthy_gb, DEFAULT_M4_HEALTHY_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_core_window_minutes(&self) -> f64 {
+        or_pos_f64(self.m6_core_window_minutes, DEFAULT_M6_CORE_WINDOW_MINUTES)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_core_boot_priv_healthy_gb(&self) -> f64 {
+        or_pos_f64(
+            self.m6_core_boot_priv_healthy_gb,
+            DEFAULT_M6_CORE_BOOT_PRIV_HEALTHY_GB,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_m6_nonpaged_warn_gb(&self) -> f64 {
+        or_pos_f64(self.m6_nonpaged_warn_gb, DEFAULT_M6_NONPAGE_WARN_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_nonpaged_high_gb(&self) -> f64 {
+        or_pos_f64(self.m6_nonpaged_high_gb, DEFAULT_M6_NONPAGE_HIGH_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_commit_warn_pct(&self) -> f64 {
+        or_pos_f64(self.m6_commit_warn_pct, DEFAULT_M6_COMMIT_WARN_PCT)
     }
 
     #[must_use]

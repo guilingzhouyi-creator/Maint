@@ -199,16 +199,16 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     Ok(info)
 }
 
-fn query_ver_string(buf: &[u8], sub_block: &str) -> Option<String> {
+fn query_ver_string(buf: &[u32], sub_block: &str) -> Option<String> {
     let query_w = to_wide_nul(sub_block);
     let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut len: u32 = 0;
-    // SAFETY: `buf` is a valid buffer populated by `GetFileVersionInfoW` and `query_w` is NUL-terminated.
+    // SAFETY: `buf` is a 4-byte aligned buffer populated by `GetFileVersionInfoW` and `query_w` is NUL-terminated.
     let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), query_w.as_ptr(), &mut ptr, &mut len) };
     if ok == 0 || ptr.is_null() || len == 0 {
         return None;
     }
-    // SAFETY: `VerQueryValueW` points inside `buf` to a UTF-16 string of `len` WCHARs.
+    // SAFETY: `VerQueryValueW` points inside 4-byte aligned `buf` to a UTF-16 string of `len` WCHARs.
     let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize) };
     let trimmed = slice
         .iter()
@@ -228,8 +228,8 @@ pub fn read_pe_file_version(path: &Path) -> Option<String> {
     if sz == 0 {
         return None;
     }
-    let mut buf = vec![0u8; sz as usize];
-    // SAFETY: `buf` is sized to `sz` bytes as returned by `GetFileVersionInfoSizeW`.
+    let mut buf = vec![0u32; (sz as usize).div_ceil(4)];
+    // SAFETY: 4-byte aligned `buf` has byte capacity `>= sz` as required by `GetFileVersionInfoW`.
     let got = unsafe { GetFileVersionInfoW(path_w.as_ptr(), 0, sz, buf.as_mut_ptr().cast()) };
     if got == 0 {
         return None;
@@ -251,7 +251,7 @@ pub fn read_pe_file_version(path: &Path) -> Option<String> {
         && t_len >= 4
     {
         let pair_cnt = (t_len as usize) / 4;
-        // SAFETY: `VerQueryValueW` guarantees `pair_cnt` `(u16, u16)` translation pairs inside `buf`.
+        // SAFETY: `VerQueryValueW` guarantees `pair_cnt` `(u16, u16)` translation pairs inside 4-byte aligned `buf`.
         let pairs = unsafe { std::slice::from_raw_parts(t_ptr.cast::<u16>(), pair_cnt * 2) };
         for chunk in pairs.as_chunks::<2>().0 {
             let sub = format!(

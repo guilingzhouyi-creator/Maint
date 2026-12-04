@@ -574,21 +574,31 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     for b in bins {
         let bp = release_bin_dir.join(b);
         if !bp.is_file() {
-            anyhow::bail!("missing built release binary: {}", bp.display());
+            return Err(maint_core::MaintError::InvalidConfig(format!(
+                "missing built release binary: {}",
+                bp.display()
+            ))
+            .into());
         }
         let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
         let reported = probe_binary_version(&bp)?;
         if reported != next_ver {
-            anyhow::bail!("built binary {b} reported version {reported}, expected {next_ver}");
+            return Err(maint_core::MaintError::InvalidConfig(format!(
+                "built binary {b} reported version {reported}, expected {next_ver}"
+            ))
+            .into());
         }
     }
 
-    let help_out = hidden_command(release_bin_dir.join("maint.exe"))
+    let help_out = hidden_command(release_bin_dir.join(maint_core::config::catalog::BIN_MAINT_EXE))
         .arg("--help")
         .output()?;
     let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
     if help_txt.contains("self-test") || help_txt.contains("selftest") {
-        anyhow::bail!("release maint.exe unexpectedly exposes self-test route");
+        return Err(maint_core::MaintError::InvalidConfig(
+            "release maint.exe unexpectedly exposes self-test route".to_owned(),
+        )
+        .into());
     }
     gates.push(VerificationGateEntry {
         name: "PE32+ zero-debug & zero-test".to_owned(),
@@ -628,11 +638,12 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
                     )
                 })
                 .collect();
-            anyhow::bail!(
-                "release benchmark gate failed (failures={}): {}",
-                bench.fail_count,
-                failed_list.join("; ")
-            );
+            return Err(maint_core::MaintError::ExternalCommand {
+                cmd: "maint bench --sandbox-only".to_owned(),
+                exit_code: 1,
+                stderr: format!("failures={}: {}", bench.fail_count, failed_list.join("; ")),
+            }
+            .into());
         }
         gates.push(VerificationGateEntry {
             name: "maint bench (sandbox-only)".to_owned(),

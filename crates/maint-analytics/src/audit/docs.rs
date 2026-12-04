@@ -6,28 +6,26 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 struct DocsRegexes {
-    date: Regex,
-    placeholder: Regex,
-    md_link: Regex,
-    hist_ref: Regex,
-    hist_row: Regex,
+    date: &'static Regex,
+    placeholder: &'static Regex,
+    md_link: &'static Regex,
+    hist_ref: &'static Regex,
+    hist_row: &'static Regex,
 }
 
-fn docs_regexes() -> &'static DocsRegexes {
-    static CACHE: OnceLock<DocsRegexes> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    CACHE.get_or_init(|| DocsRegexes {
-        date: Regex::new(r"(?:最后验证|Last [Vv]erified)[^\n\r]*20\d{2}-\d{2}-\d{2}")
-            .expect("static regex"),
-        placeholder: Regex::new(r"\b(?:TODO|TBD|FIXME|XXX)\b|待补|占位").expect("static regex"),
-        md_link: Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").expect("static regex"),
-        hist_ref: Regex::new(r"§(H\d+)\b").expect("static regex"),
-        hist_row: Regex::new(r"^\|\s*(H\d+)\s*\|").expect("static regex"),
-    })
+fn docs_regexes() -> DocsRegexes {
+    DocsRegexes {
+        date: maint_core::static_regex!(
+            r"(?:最后验证|Last [Vv]erified)[^\n\r]*20\d{2}-\d{2}-\d{2}"
+        ),
+        placeholder: maint_core::static_regex!(r"\b(?:TODO|TBD|FIXME|XXX)\b|待补|占位"),
+        md_link: maint_core::static_regex!(r"!?\[[^\]]*\]\(([^)]+)\)"),
+        hist_ref: maint_core::static_regex!(r"§(H\d+)\b"),
+        hist_row: maint_core::static_regex!(r"^\|\s*(H\d+)\s*\|"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

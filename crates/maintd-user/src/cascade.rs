@@ -71,26 +71,34 @@ pub(crate) fn sync_wsl_timezone(
         last_live_tz.clear();
         return;
     };
-    let out = maint_win32::hidden_command("wsl.exe")
-        .args(["-l", "--running", "--quiet"])
-        .env("WSL_UTF8", "1")
-        .output();
-    let Ok(o) = out else {
+    let out = maint_win32::run_command_capture_bounded(
+        "wsl.exe",
+        &["-l", "--running", "--quiet"],
+        None,
+        std::time::Duration::from_secs(5),
+    );
+    let Some((ok_list, stdout)) = out else {
         return;
     };
-    let running = String::from_utf8_lossy(&o.stdout);
+    if !ok_list {
+        return;
+    }
+    let running = maint_win32::decode_win_cli_bytes(&stdout);
     let distro_up = running
         .lines()
         .any(|l| l.trim().eq_ignore_ascii_case(distro));
     if distro_up {
         if *last_live_tz != iana && !dry_run {
             let cmd_str = "[ -e \"/usr/share/zoneinfo/$1\" ] && ln -snf \"/usr/share/zoneinfo/$1\" /etc/localtime && printf \"%s\\n\" \"$1\" > /etc/timezone";
-            let ok = maint_win32::hidden_command("wsl.exe")
-                .args([
+            let ok = maint_win32::run_command_capture_bounded(
+                "wsl.exe",
+                &[
                     "-d", distro, "-u", "root", "-e", "bash", "-c", cmd_str, "_", iana,
-                ])
-                .status()
-                .is_ok_and(|s| s.success());
+                ],
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .is_some_and(|(s, _)| s);
             if ok {
                 *last_live_tz = iana.to_owned();
                 append_user_log(
@@ -186,7 +194,7 @@ pub(crate) fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
 
     let mut inet_changed = false;
     if let Ok(ie) = hkcu.open_subkey_with_flags(
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        maint_win32::constants::REG_INTERNET_SETTINGS_SUBKEY,
         KEY_READ | KEY_WRITE,
     ) {
         if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {

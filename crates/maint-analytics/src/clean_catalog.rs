@@ -35,16 +35,28 @@ pub fn build_host_path_env(policy: &Policy) -> HostPathEnv {
         .map(PathBuf::from)
         .or_else(|| resolve_known_folder_path(WinKnownFolder::ProgramData))
         .unwrap_or_else(|| PathBuf::from(format!(r"{sys_drv}\ProgramData")));
+    let home = resolve_env_or_known("USERPROFILE", WinKnownFolder::Profile);
+    let local_app_low = {
+        let env_or_kf = resolve_env_or_known("LOCALAPPDATALOW", WinKnownFolder::LocalAppDataLow);
+        if !env_or_kf.as_os_str().is_empty() {
+            env_or_kf
+        } else if !home.as_os_str().is_empty() {
+            home.join(r"AppData\LocalLow")
+        } else {
+            PathBuf::new()
+        }
+    };
     let mut env = HostPathEnv {
-        home: resolve_env_or_known("USERPROFILE", WinKnownFolder::Profile),
+        home,
         local_app: resolve_env_or_known("LOCALAPPDATA", WinKnownFolder::LocalAppData),
+        local_app_low,
         app_data: resolve_env_or_known("APPDATA", WinKnownFolder::RoamingAppData),
         program_data: prog_data,
         sys_root,
         sys_drive: sys_drv,
         dev_root: policy.resolved_dev_drive(),
         env_vars: BTreeMap::new(),
-        tool_cache_paths: BTreeMap::new(),
+        tool_cache_paths: crate::discovery::probe_tool_cache_paths(),
     };
     env.populate_tool_cache_from_env();
     env
@@ -277,21 +289,6 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
             &["code", "code.exe"],
         ),
         base_dir_rule(
-            "B4",
-            ZONE_AI_AGENTS,
-            r"工具缓存: .codex\cache",
-            PathOriginSpec::UserHome {
-                rel: r".codex\cache".to_owned(),
-            },
-            "按R1",
-            "T1_USER_AUTO_SAFE",
-            false,
-            false,
-            false,
-            "",
-            &[],
-        ),
-        base_dir_rule(
             "A4",
             ZONE_DEV_DRIVE,
             "npm-cache",
@@ -505,9 +502,9 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
         RegisteredRuleSpec {
             id: "A11".to_owned(),
             zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
-            name: "Unity 包与 UPM 缓存".to_owned(),
+            name: "Unity 包与 UPM 缓存 (npm)".to_owned(),
             origin: Some(PathOriginSpec::LocalAppData {
-                rel: r"Unity\cache".to_owned(),
+                rel: r"Unity\cache\npm".to_owned(),
             }),
             matcher: RuleMatcherSpec::DirSize,
             approval: "否".to_owned(),
@@ -515,7 +512,39 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
             cleanable: true,
             trigger_gb: Some(2.0),
             lock_procs: vec!["unity".to_owned(), "unity.exe".to_owned()],
-            note: ">2GB 仅清 packages/npm/upm，严禁碰 Editor/licenses".to_owned(),
+            note: ">2GB 仅清 Unity\\cache\\npm，严禁碰 Editor/licenses".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A11".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Unity 包与 UPM 缓存 (packages)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Unity\cache\packages".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            trigger_gb: Some(2.0),
+            lock_procs: vec!["unity".to_owned(), "unity.exe".to_owned()],
+            note: ">2GB 仅清 Unity\\cache\\packages，严禁碰 Editor/licenses".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A11".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Unity 包与 UPM 缓存 (upm)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Unity\cache\upm".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            trigger_gb: Some(2.0),
+            lock_procs: vec!["unity".to_owned(), "unity.exe".to_owned()],
+            note: ">2GB 仅清 Unity\\cache\\upm，严禁碰 Editor/licenses".to_owned(),
             ..Default::default()
         },
         RegisteredRuleSpec {
@@ -975,6 +1004,402 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
                 "unrealbuildtool.exe".to_owned(),
             ],
             note: "Winapp2 规则: >30 天 Unreal Engine 着色器/DDC 派生缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "NVIDIA LocalLow DXCache 着色器缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppDataLow {
+                rel: r"NVIDIA\PerDriverVersion\DXCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "现代驱动位于 AppData\\LocalLow 的 NVIDIA DXCache 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "NVIDIA LocalLow GLCache 着色器缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppDataLow {
+                rel: r"NVIDIA\PerDriverVersion\GLCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "现代驱动位于 AppData\\LocalLow 的 NVIDIA OpenGL/Vulkan 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "NVIDIA Corporation NV_Cache 着色器缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"NVIDIA Corporation\NV_Cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            note: ">14 天 NVIDIA NV_Cache 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Intel LocalLow ShaderCache / DXCache".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppDataLow {
+                rel: r"Intel\ShaderCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            note: ">14 天 Intel 核显/锐炫 LocalLow 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A2".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "AMD LocalLow DxCache / GLCache".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppDataLow {
+                rel: r"AMD\DxCache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            note: ">14 天 AMD 显卡 LocalLow DxCache 着色器缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "B4".to_owned(),
+            zone_id: ZONE_AI_AGENTS.to_owned(),
+            name: "HuggingFace 模型缓存 (HF_HOME)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "hf_home".to_owned(),
+                sub: "hub".to_owned(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r".cache\huggingface\hub".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 128 * 1024 * 1024,
+            note: "本地大模型权重缓存观测，不自动删除".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "B4".to_owned(),
+            zone_id: ZONE_AI_AGENTS.to_owned(),
+            name: "Ollama 模型 blobs (OLLAMA_MODELS)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "ollama_models".to_owned(),
+                sub: "blobs".to_owned(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r".ollama\models\blobs".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 128 * 1024 * 1024,
+            note: "Ollama 本地模型层权重体积观测，不自动删除".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "Yarn 包缓存 (YARN_CACHE_FOLDER)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "yarn_cache_folder".to_owned(),
+                sub: String::new(),
+                fallback: Some(Box::new(PathOriginSpec::LocalAppData {
+                    rel: r"Yarn\Cache".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            lock_procs: vec!["node.exe".to_owned(), "yarn.exe".to_owned()],
+            note: ">30 天 Yarn 离线缓存，可重新下载".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "Conda pkgs 缓存 (CONDA_PKGS_DIRS)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "conda_pkgs_dirs".to_owned(),
+                sub: String::new(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r".conda\pkgs".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            lock_procs: vec!["conda.exe".to_owned(), "python.exe".to_owned()],
+            note: ">30 天 Conda/Mamba 归档缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "vcpkg 二进制缓存 (VCPKG_DEFAULT_BINARY_CACHE)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "vcpkg_default_binary_cache".to_owned(),
+                sub: String::new(),
+                fallback: Some(Box::new(PathOriginSpec::LocalAppData {
+                    rel: r"vcpkg\archives".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            lock_procs: vec!["vcpkg.exe".to_owned()],
+            note: ">30 天 vcpkg C/C++ 二进制构建缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Gradle 构建缓存 (GRADLE_USER_HOME\\caches)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "gradle_user_home".to_owned(),
+                sub: "caches".to_owned(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r".gradle\caches".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            lock_procs: vec!["java.exe".to_owned(), "gradle.exe".to_owned()],
+            note: ">30 天 Gradle 依赖与编译缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Maven 本地仓库 (~\\.m2\\repository)".to_owned(),
+            origin: Some(PathOriginSpec::UserHome {
+                rel: r".m2\repository".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "Maven 本地构件仓库只读体积观测".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "Go 模块缓存 (GOMODCACHE)".to_owned(),
+            origin: Some(PathOriginSpec::ToolCache {
+                key: "go_mod_cache".to_owned(),
+                sub: String::new(),
+                fallback: Some(Box::new(PathOriginSpec::UserHome {
+                    rel: r"go\pkg\mod".to_owned(),
+                })),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "Go 模块下载缓存只读体积观测".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A13".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "WebView2 全局缓存 (Microsoft\\EdgeWebView)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\EdgeWebView".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "桌面应用共享 WebView2 EBWebView 缓存体积观测".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "内核小转储 (Windows\\Minidump)".to_owned(),
+            origin: Some(PathOriginSpec::WindowsDir {
+                rel: "Minidump".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 16 * 1024 * 1024,
+            note: ">14 天蓝屏内核 Minidump，需提权清理".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "实时内核转储 (Windows\\LiveKernelReports)".to_owned(),
+            origin: Some(PathOriginSpec::WindowsDir {
+                rel: "LiveKernelReports".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            note: ">14 天 LiveKernelReports 内核转储，需提权清理".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "Win11 传递优化缓存 (NetworkService\\DeliveryOptimization\\Cache)".to_owned(),
+            origin: Some(PathOriginSpec::WindowsDir {
+                rel: r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: ">7 天 Win11 实际传递优化 P2P 缓存，需提权清理".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "用户错误报告归档 (LocalAppData\\WER\\ReportArchive)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\Windows\WER\ReportArchive".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 16 * 1024 * 1024,
+            note: ">14 天用户态 WER 报告归档".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "用户错误报告队列 (LocalAppData\\WER\\ReportQueue)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\Windows\WER\ReportQueue".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 7,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 16 * 1024 * 1024,
+            note: ">7 天用户态 WER 待传队列".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A1".to_owned(),
+            zone_id: ZONE_OS_TEMP.to_owned(),
+            name: "系统错误报告队列 (ProgramData\\WER\\ReportQueue)".to_owned(),
+            origin: Some(PathOriginSpec::ProgramData {
+                rel: r"Microsoft\Windows\WER\ReportQueue".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T3_ELEVATED".to_owned(),
+            elevate: true,
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            note: ">14 天系统级 WER 待传队列，需提权清理".to_owned(),
             ..Default::default()
         },
     ]);

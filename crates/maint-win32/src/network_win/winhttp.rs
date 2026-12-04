@@ -317,7 +317,16 @@ pub fn winhttp_request_with_policy(
     loop {
         let mut avail = 0u32;
         // SAFETY: queries chunk byte size ready to read.
-        if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
+        if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+            // SAFETY: immediate error code lookup.
+            let code = unsafe { GetLastError() };
+            return Err(MaintError::Win32 {
+                api: "WinHttpQueryDataAvailable",
+                code,
+                detail: url.to_owned(),
+            });
+        }
+        if avail == 0 {
             break;
         }
         let to_read = (avail as usize)
@@ -337,7 +346,13 @@ pub fn winhttp_request_with_policy(
             )
         } == 0
         {
-            break;
+            // SAFETY: immediate error code lookup.
+            let code = unsafe { GetLastError() };
+            return Err(MaintError::Win32 {
+                api: "WinHttpReadData",
+                code,
+                detail: url.to_owned(),
+            });
         }
         let n = (downloaded as usize).min(to_read);
         if n == 0 {

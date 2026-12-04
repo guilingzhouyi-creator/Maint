@@ -435,33 +435,41 @@ pub struct DefenderTelemetry {
 #[must_use]
 pub fn query_defender_telemetry() -> DefenderTelemetry {
     let mut out = DefenderTelemetry::default();
+    let mut registry_denied = false;
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(rtp) = hklm.open_subkey(REG_DEFENDER_RTP_SUBKEY) {
-        let dis = rtp
-            .get_value::<u32, _>("DisableRealtimeMonitoring")
-            .unwrap_or(0);
-        out.rtp_enabled = Some(dis == 0);
-        if let Ok(dd) = rtp.get_value::<u32, _>("EnableDevDriveProtection") {
-            out.dev_drive_protection = Some(dd != 0);
+    match hklm.open_subkey(REG_DEFENDER_RTP_SUBKEY) {
+        Ok(rtp) => {
+            let dis = rtp
+                .get_value::<u32, _>("DisableRealtimeMonitoring")
+                .unwrap_or(0);
+            out.rtp_enabled = Some(dis == 0);
+            if let Ok(dd) = rtp.get_value::<u32, _>("EnableDevDriveProtection") {
+                out.dev_drive_protection = Some(dd != 0);
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => registry_denied = true,
+        Err(_) => {}
     }
-    if let Ok(sc) = hklm.open_subkey(REG_DEFENDER_SCAN_SUBKEY) {
-        if let Ok(v) = sc.get_value::<u32, _>("AvgCPULoadFactor") {
-            out.scan_avg_cpu_factor = Some(v);
+    match hklm.open_subkey(REG_DEFENDER_SCAN_SUBKEY) {
+        Ok(sc) => {
+            if let Ok(v) = sc.get_value::<u32, _>("AvgCPULoadFactor") {
+                out.scan_avg_cpu_factor = Some(v);
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => registry_denied = true,
+        Err(_) => {}
     }
-    if let Ok(ex) = hklm.open_subkey(REG_DEFENDER_EXCL_PATHS_SUBKEY) {
-        out.exclusion_paths_count = Some(ex.enum_values().count());
+    match hklm.open_subkey(REG_DEFENDER_EXCL_PATHS_SUBKEY) {
+        Ok(ex) => out.exclusion_paths_count = Some(ex.enum_values().count()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => registry_denied = true,
+        Err(_) => {}
     }
-    if let Ok(ep) = hklm.open_subkey(REG_DEFENDER_EXCL_PROCS_SUBKEY) {
-        out.exclusion_procs_count = Some(ep.enum_values().count());
+    match hklm.open_subkey(REG_DEFENDER_EXCL_PROCS_SUBKEY) {
+        Ok(ep) => out.exclusion_procs_count = Some(ep.enum_values().count()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => registry_denied = true,
+        Err(_) => {}
     }
-    if out.rtp_enabled.is_none()
-        || out.dev_drive_protection.is_none()
-        || out.scan_avg_cpu_factor.is_none()
-        || out.exclusion_paths_count.is_none()
-        || out.exclusion_procs_count.is_none()
-    {
+    if registry_denied {
         if let Some(wmi) = crate::wmi_storage::query_defender_preference_wmi() {
             if out.rtp_enabled.is_none() {
                 out.rtp_enabled = wmi.rtp_enabled;

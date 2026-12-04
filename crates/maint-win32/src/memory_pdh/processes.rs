@@ -8,7 +8,7 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -489,11 +489,13 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
             if h.is_null() {
                 continue;
             }
-            let mut io = IO_COUNTERS::default();
-            // SAFETY: `h` is open valid process handle, `io` is stack-allocated.
-            if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
-                p.io_read_bytes = io.ReadTransferCount;
-                p.io_write_bytes = io.WriteTransferCount;
+            if p.io_read_bytes == 0 && p.io_write_bytes == 0 {
+                let mut io = IO_COUNTERS::default();
+                // SAFETY: `h` is open valid process handle, `io` is stack-allocated.
+                if unsafe { GetProcessIoCounters(h, &mut io) } != 0 {
+                    p.io_read_bytes = io.ReadTransferCount;
+                    p.io_write_bytes = io.WriteTransferCount;
+                }
             }
             if let Some(exe) = query_exe_path_from_handle(h, &mut path_buf) {
                 p.exe_path = exe;
@@ -824,44 +826,62 @@ pub fn query_process_command_line(pid: u32) -> Option<String> {
     if h.is_null() {
         return None;
     }
-    let mut buf = maint_core::global_io_buffer_pool().acquire();
-    if buf.len() < 8192 {
-        buf.resize(8192, 0);
+    let mut aligned = maint_core::global_aligned_u64_pool().acquire();
+    const INIT_U64S: usize = 1024; // 8 KiB
+    if aligned.len() < INIT_U64S {
+        aligned.resize(INIT_U64S, 0);
     }
     let mut ret_len = 0u32;
-    let query_len = buf.len().min(65_536) as u32;
-    // SAFETY: `h` valid handle; `buf` large enough for `UNICODE_STRING` + command line.
-    let status = unsafe {
+    let query_len = (aligned.len() * 8).min(65_536) as u32;
+    // SAFETY: `h` valid handle; 8-byte aligned `aligned` buffer holds `UNICODE_STRING` + command line.
+    let mut status = unsafe {
         NtQueryInformationProcess(
             h,
             ProcessCommandLineInformation,
-            buf.as_mut_ptr().cast(),
+            aligned.as_mut_ptr().cast(),
             query_len,
             &mut ret_len,
         )
     };
-    // SAFETY: always close handle immediately.
+    const STATUS_INFO_LENGTH_MISMATCH_I32: i32 = 0xC000_0004_u32 as i32;
+    const STATUS_BUFFER_OVERFLOW_I32: i32 = 0x8000_0005_u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL_I32: i32 = 0xC000_0023_u32 as i32;
+    if matches!(
+        status,
+        STATUS_INFO_LENGTH_MISMATCH_I32 | STATUS_BUFFER_OVERFLOW_I32 | STATUS_BUFFER_TOO_SMALL_I32
+    ) && (ret_len as usize) > aligned.len() * 8
+        && ret_len <= 131_072
+    {
+        let need_u64s = ((ret_len as usize) + 64).div_ceil(8);
+        aligned.resize(need_u64s, 0);
+        let retry_len = (aligned.len() * 8) as u32;
+        // SAFETY: resized 8-byte aligned buffer for >8 KiB command lines.
+        status = unsafe {
+            NtQueryInformationProcess(
+                h,
+                ProcessCommandLineInformation,
+                aligned.as_mut_ptr().cast(),
+                retry_len,
+                &mut ret_len,
+            )
+        };
+    }
+    // SAFETY: always close handle after final query.
     unsafe {
         let _ = CloseHandle(h);
     }
-    if status != 0 || ret_len < 16 {
+    let min_hdr = std::mem::size_of::<UNICODE_STRING>() as u32;
+    if status != 0 || ret_len < min_hdr {
         return None;
     }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct UnicodeStrPrefix {
-        len: u16,
-        max_len: u16,
-        _pad: u32,
-        buf_ptr: usize,
-    }
-    // SAFETY: at least `size_of::<UnicodeStrPrefix>()` bytes validated via `ret_len >= 16`.
-    let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<UnicodeStrPrefix>()) };
-    let base = buf.as_ptr() as usize;
-    let wchars = (hdr.len as usize) / 2;
-    if hdr.buf_ptr >= base && hdr.buf_ptr + wchars * 2 <= base + buf.len() {
-        // SAFETY: validated `buf_ptr` lies entirely inside `buf`.
-        let slice = unsafe { std::slice::from_raw_parts(hdr.buf_ptr as *const u16, wchars) };
+    // SAFETY: `aligned` is 8-byte aligned and spans at least `size_of::<UNICODE_STRING>()` bytes.
+    let hdr = unsafe { std::ptr::read_unaligned(aligned.as_ptr().cast::<UNICODE_STRING>()) };
+    let base = aligned.as_ptr() as usize;
+    let buf_ptr = hdr.Buffer as usize;
+    let wchars = (hdr.Length as usize) / 2;
+    if buf_ptr >= base && buf_ptr.saturating_add(wchars * 2) <= base + aligned.len() * 8 {
+        // SAFETY: validated `hdr.Buffer` lies entirely inside `aligned`.
+        let slice = unsafe { std::slice::from_raw_parts(hdr.Buffer, wchars) };
         Some(String::from_utf16_lossy(slice))
     } else {
         None

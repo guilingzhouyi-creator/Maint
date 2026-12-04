@@ -106,9 +106,62 @@ fn is_safe_plan_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
-fn compute_steps_sha256(steps: &[PlanStep]) -> Result<String> {
-    let raw = serde_json::to_vec(steps)?;
+#[derive(Serialize)]
+struct PlanFingerprintPayload<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(rename = "planId")]
+    plan_id: &'a str,
+    #[serde(rename = "createdAtUtc")]
+    created_at_utc: &'a str,
+    #[serde(rename = "expiresAtUtc")]
+    expires_at_utc: &'a str,
+    #[serde(rename = "maintHome")]
+    maint_home: &'a str,
+    #[serde(rename = "outDir")]
+    out_dir: &'a str,
+    target: &'a str,
+    steps: &'a [PlanStep],
+}
+
+fn compute_plan_fingerprint_sha256(payload: &PlanFingerprintPayload<'_>) -> Result<String> {
+    let raw = serde_json::to_vec(payload)?;
     Ok(sha256_hex_bytes(&raw))
+}
+
+fn lexically_normalize_abs(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => out.push(comp),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+fn is_path_within_dir(candidate: &Path, root: &Path) -> bool {
+    let Ok(cand_abs) = lexically_normalize_abs(candidate) else {
+        return false;
+    };
+    let Ok(root_abs) = lexically_normalize_abs(root) else {
+        return false;
+    };
+    let cand_norm = maint_core::config::normalize_win_path(&cand_abs).to_ascii_lowercase();
+    let root_norm = maint_core::config::normalize_win_path(&root_abs).to_ascii_lowercase();
+    if cand_norm.is_empty() || root_norm.is_empty() {
+        return false;
+    }
+    if cand_norm == root_norm {
+        return false;
+    }
+    let prefix = format!("{}\\", root_norm.trim_end_matches('\\'));
+    cand_norm.starts_with(&prefix)
 }
 
 fn quarantine_root(out_dir: &Path, plan_id: &str) -> PathBuf {
@@ -116,13 +169,20 @@ fn quarantine_root(out_dir: &Path, plan_id: &str) -> PathBuf {
 }
 
 fn move_to_or_from_quarantine(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if maint_win32::metadata_is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing reparse point/symlink: {}", src.display()),
+        ));
+    }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    if src.is_dir() {
+    if meta.is_dir() {
         copy_dir_recursive(src, dst)?;
         fs::remove_dir_all(src)?;
     } else {
@@ -139,7 +199,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let p = ent.path();
         let target = dst.join(ent.file_name());
         let meta = fs::symlink_metadata(&p)?;
-        if meta.file_type().is_symlink() {
+        if maint_win32::metadata_is_reparse_or_symlink(&meta) {
             continue;
         }
         if meta.is_dir() {
@@ -199,7 +259,7 @@ pub(crate) fn build_plan_from_scan(
                 continue;
             }
             let p = Path::new(&act.target);
-            if policy.is_protected_path(p) {
+            if policy.ensure_safe_to_delete_tree(p).is_err() {
                 continue;
             }
             steps.push(PlanStep {
@@ -229,7 +289,7 @@ pub(crate) fn build_plan_from_scan(
                 continue;
             }
             let p = Path::new(&cand.path);
-            if policy.is_protected_path(p) {
+            if policy.ensure_safe_to_delete_tree(p).is_err() {
                 continue;
             }
             steps.push(PlanStep {
@@ -290,15 +350,29 @@ pub(crate) fn build_plan_from_scan(
         }
     }
 
-    let fingerprint_sha256 = compute_steps_sha256(&steps)?;
+    let created_at_utc = now.to_rfc3339();
+    let expires_at_utc = (now + Duration::minutes(DEFAULT_TTL_MINUTES)).to_rfc3339();
+    let maint_home_str = main_dir.display().to_string();
+    let out_dir_str = out_dir.display().to_string();
+    let target_str = target.as_str().to_owned();
+    let fingerprint_sha256 = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+        schema_version: PLAN_SCHEMA_VERSION,
+        plan_id: &plan_id,
+        created_at_utc: &created_at_utc,
+        expires_at_utc: &expires_at_utc,
+        maint_home: &maint_home_str,
+        out_dir: &out_dir_str,
+        target: &target_str,
+        steps: &steps,
+    })?;
     Ok(MaintPlan {
         schema_version: PLAN_SCHEMA_VERSION,
         plan_id,
-        created_at_utc: now.to_rfc3339(),
-        expires_at_utc: (now + Duration::minutes(DEFAULT_TTL_MINUTES)).to_rfc3339(),
-        maint_home: main_dir.display().to_string(),
-        out_dir: out_dir.display().to_string(),
-        target: target.as_str().to_owned(),
+        created_at_utc,
+        expires_at_utc,
+        maint_home: maint_home_str,
+        out_dir: out_dir_str,
+        target: target_str,
         steps,
         fingerprint_sha256,
     })
@@ -322,7 +396,16 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
             plan.plan_id
         )));
     }
-    let expected_fp = compute_steps_sha256(&plan.steps)?;
+    let expected_fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+        schema_version: plan.schema_version,
+        plan_id: &plan.plan_id,
+        created_at_utc: &plan.created_at_utc,
+        expires_at_utc: &plan.expires_at_utc,
+        maint_home: &plan.maint_home,
+        out_dir: &plan.out_dir,
+        target: &plan.target,
+        steps: &plan.steps,
+    })?;
     if !plan.fingerprint_sha256.eq_ignore_ascii_case(&expected_fp) {
         return Err(MaintError::InvalidConfig(
             "plan fingerprint mismatch (plan modified)".to_owned(),
@@ -379,10 +462,10 @@ pub(crate) fn apply_plan_file(
 
     for step in &plan.steps {
         let target = Path::new(&step.target_path);
-        if policy.is_protected_path(target) {
-            return Err(MaintError::ProtectedPath {
-                path: step.target_path.clone(),
-            });
+        if step.kind == PLAN_KIND_QUARANTINE_CLEAN {
+            policy.ensure_safe_to_delete_tree(target)?;
+        } else {
+            policy.ensure_unprotected(target)?;
         }
         if !target.exists() {
             step_results.push(json!({
@@ -510,21 +593,22 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
             "unsafe planId `{plan_id}`"
         )));
     }
-    let home_dir = val
+    let home_dir_str = val
         .get("maintHome")
         .and_then(Value::as_str)
-        .map(PathBuf::from);
-    let policy = home_dir
-        .as_deref()
-        .and_then(|h| {
-            maint_core::pool::global_policy_pool()
-                .snapshot_for(h)
-                .ok()
-                .map(|s| (*s.policy).clone())
-        })
-        .unwrap_or_default();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            MaintError::InvalidConfig("missing maintHome in rollback plan".to_owned())
+        })?;
+    let policy = (*maint_core::pool::global_policy_pool()
+        .snapshot_for(Path::new(home_dir_str))?
+        .policy)
+        .clone();
+    policy.require_mutation_safelist()?;
 
-    let receipt_path = quarantine_root(out_dir, plan_id).join("rollback.json");
+    let q_root = quarantine_root(out_dir, plan_id);
+    let receipt_path = q_root.join("rollback.json");
     if !receipt_path.is_file() {
         return Ok(json!({
             "ok": true,
@@ -542,14 +626,27 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
     for item in receipt.items {
         let orig = Path::new(&item.original_path);
         let quar = Path::new(&item.quarantined_path);
-        if policy.is_protected_path(orig) {
+        policy.ensure_safe_to_delete_tree(orig)?;
+        if !is_path_within_dir(quar, &q_root) {
             return Err(MaintError::ProtectedPath {
-                path: item.original_path,
+                path: format!(
+                    "quarantinedPath escapes plan quarantine root: {}",
+                    item.quarantined_path
+                ),
             });
         }
         if !quar.exists() {
             results.push(json!({ "stepId": item.step_id, "status": "MISSING_QUARANTINE" }));
             continue;
+        }
+        let quar_meta = fs::symlink_metadata(quar)?;
+        if maint_win32::metadata_is_reparse_or_symlink(&quar_meta) {
+            return Err(MaintError::ProtectedPath {
+                path: format!(
+                    "quarantinedPath is a reparse point/symlink: {}",
+                    item.quarantined_path
+                ),
+            });
         }
         if orig.exists() {
             results.push(json!({ "stepId": item.step_id, "status": "SKIPPED_TARGET_EXISTS" }));
@@ -686,14 +783,29 @@ mod tests {
             estimated_mb: 0.01,
             safe_auto: true,
         }];
-        let fp = compute_steps_sha256(&steps).ok().unwrap_or_default();
+        let created_str = now.to_rfc3339();
+        let expires_str = (now + Duration::minutes(15)).to_rfc3339();
+        let home_str = home.display().to_string();
+        let out_str = out_dir.display().to_string();
+        let fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-unit-test-1",
+            created_at_utc: &created_str,
+            expires_at_utc: &expires_str,
+            maint_home: &home_str,
+            out_dir: &out_str,
+            target: "clean",
+            steps: &steps,
+        })
+        .ok()
+        .unwrap_or_default();
         let plan = MaintPlan {
             schema_version: PLAN_SCHEMA_VERSION,
             plan_id: "plan-unit-test-1".to_owned(),
-            created_at_utc: now.to_rfc3339(),
-            expires_at_utc: (now + Duration::minutes(15)).to_rfc3339(),
-            maint_home: home.display().to_string(),
-            out_dir: out_dir.display().to_string(),
+            created_at_utc: created_str.clone(),
+            expires_at_utc: expires_str,
+            maint_home: home_str.clone(),
+            out_dir: out_str.clone(),
             target: "clean".to_owned(),
             steps: steps.clone(),
             fingerprint_sha256: fp.clone(),
@@ -721,8 +833,22 @@ mod tests {
         );
 
         // Expired plan fails cleanly with exit code 30 (InvalidConfig)
+        let exp_utc = (now - Duration::minutes(1)).to_rfc3339();
+        let exp_fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-unit-test-1",
+            created_at_utc: &created_str,
+            expires_at_utc: &exp_utc,
+            maint_home: &home_str,
+            out_dir: &out_str,
+            target: "clean",
+            steps: &steps,
+        })
+        .ok()
+        .unwrap_or_default();
         let expired = MaintPlan {
-            expires_at_utc: (now - Duration::minutes(1)).to_rfc3339(),
+            expires_at_utc: exp_utc,
+            fingerprint_sha256: exp_fp,
             ..plan
         };
         let exp_path = out_dir.join("expired.json");
@@ -744,14 +870,26 @@ mod tests {
             estimated_mb: 0.0,
             safe_auto: false,
         }];
-        let bad_fp = compute_steps_sha256(&bad_steps).ok().unwrap_or_default();
+        let bad_exp = (now + Duration::minutes(15)).to_rfc3339();
+        let bad_fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-unit-test-bad",
+            created_at_utc: &created_str,
+            expires_at_utc: &bad_exp,
+            maint_home: &home_str,
+            out_dir: &out_str,
+            target: "clean",
+            steps: &bad_steps,
+        })
+        .ok()
+        .unwrap_or_default();
         let bad_plan = MaintPlan {
             schema_version: PLAN_SCHEMA_VERSION,
             plan_id: "plan-unit-test-bad".to_owned(),
-            created_at_utc: now.to_rfc3339(),
-            expires_at_utc: (now + Duration::minutes(15)).to_rfc3339(),
-            maint_home: home.display().to_string(),
-            out_dir: out_dir.display().to_string(),
+            created_at_utc: created_str.clone(),
+            expires_at_utc: bad_exp.clone(),
+            maint_home: home_str.clone(),
+            out_dir: out_str.clone(),
             target: "clean".to_owned(),
             steps: bad_steps,
             fingerprint_sha256: bad_fp,
@@ -764,5 +902,39 @@ mod tests {
         .is_ok());
         let bad_err = apply_plan_file(&bad_path, &out_dir, false, true);
         assert_eq!(bad_err.err().map(|e| e.exit_code()), Some(30));
+
+        // Tampering maintHome invalidates fingerprint even when steps are unchanged
+        let mut forged_home_plan = bad_plan;
+        forged_home_plan.steps = vec![PlanStep {
+            step_id: "S001".to_owned(),
+            kind: PLAN_KIND_QUARANTINE_CLEAN.to_owned(),
+            tier: "T1_USER_AUTO_SAFE".to_owned(),
+            action_id: "A1".to_owned(),
+            target_path: target_file.display().to_string(),
+            estimated_mb: 0.01,
+            safe_auto: true,
+        }];
+        forged_home_plan.fingerprint_sha256 =
+            compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+                schema_version: PLAN_SCHEMA_VERSION,
+                plan_id: "plan-unit-test-bad",
+                created_at_utc: &created_str,
+                expires_at_utc: &bad_exp,
+                maint_home: &home_str,
+                out_dir: &out_str,
+                target: "clean",
+                steps: &forged_home_plan.steps,
+            })
+            .ok()
+            .unwrap_or_default();
+        forged_home_plan.maint_home = dir.path().join("other_home").display().to_string();
+        let forged_path = out_dir.join("forged.json");
+        assert!(write_atomic_utf8(
+            &forged_path,
+            &serde_json::to_string(&forged_home_plan).unwrap_or_default()
+        )
+        .is_ok());
+        let forged_err = apply_plan_file(&forged_path, &out_dir, false, true);
+        assert_eq!(forged_err.err().map(|e| e.exit_code()), Some(30));
     }
 }

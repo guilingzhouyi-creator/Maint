@@ -1,4 +1,24 @@
 pub mod arena;
+#[doc(hidden)]
+pub mod __macro_support {
+    pub use regex::Regex;
+}
+
+/// Lazily compile and cache a static regular expression validated at development/CI time.
+#[macro_export]
+macro_rules! static_regex {
+    ($pattern:expr $(,)?) => {{
+        static RX: ::std::sync::OnceLock<$crate::__macro_support::Regex> =
+            ::std::sync::OnceLock::new();
+        #[allow(clippy::expect_used)]
+        {
+            RX.get_or_init(|| {
+                $crate::__macro_support::Regex::new($pattern)
+                    .expect("static_regex! requires a valid regex pattern")
+            })
+        }
+    }};
+}
 pub mod capabilities;
 pub mod changelog;
 pub mod config;
@@ -44,14 +64,14 @@ pub use changelog::{
     rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
 pub use config::{
-    catalog, expand_env_vars, expand_home_and_env, normalize_win_path, AgentAdapterSpec,
-    CleanBehaviorCfg, ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec,
-    DeployPipelineCfg, DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg,
-    ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
-    InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
-    OrphanPruneRuleSpec, OutPaths, PathPrefixTrie, Policy, PortsConfig, RepoPaths, RuntimeMonCfg,
-    RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg, WslGovCfg, DEFAULT_OUT_DIR,
-    DEFAULT_PROXYPAIR_DIR,
+    catalog, expand_env_vars, expand_home_and_env, normalize_win_path, ActionTier,
+    AgentAdapterSpec, CleanBehaviorCfg, ContextGovCfg, CustomCommandMeasureSpec,
+    CustomProjectMarkerSpec, DeployPipelineCfg, DevMemorySyncCfg, DnsDohConfig, DnsHealthState,
+    DocsContractCfg, ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths,
+    HotReloadCfg, InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg,
+    MonitoredPluginSpec, OrphanPruneRuleSpec, OutPaths, PathPrefixTrie, Policy, PortsConfig,
+    RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
+    WslGovCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
