@@ -4,6 +4,7 @@ pub mod logging_cfg;
 pub mod network_cfg;
 pub mod policy;
 pub mod prefix_trie;
+pub mod session_cfg;
 
 pub use catalog::{HomePaths, OutPaths, RepoPaths};
 
@@ -50,6 +51,12 @@ pub use policy::{
     DEFAULT_WATERMARK_RED_PCT, DEFAULT_WATERMARK_YELLOW_GB, DEFAULT_WATERMARK_YELLOW_PCT,
 };
 pub use prefix_trie::PathPrefixTrie;
+pub use session_cfg::{
+    default_agent_catalog_doc, load_agent_catalog_doc, validate_readonly_select_sql,
+    AgentCatalogDoc, AgentParserSpec, AgentTierPolicySpec, ArchiveVaultCfg,
+    GatewayInteropProfileCfg, ProtobufWireMapSpec, SessionGovernanceCfg, SessionReclaimRuleSpec,
+    SqliteSessionQuerySpec,
+};
 
 #[inline]
 #[must_use]

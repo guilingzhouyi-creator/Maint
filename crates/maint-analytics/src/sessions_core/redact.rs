@@ -479,32 +479,69 @@ pub fn compact_dialogue_turns(
         combined
     };
 
-    let mut total_c: usize = kept
+    let mut char_lens: Vec<usize> = kept
         .iter()
-        .map(|k| k.text.as_deref().map_or(0, str::len))
-        .sum();
-    while kept.len() > 4 && total_c > max_total_chars {
-        let mid_range = 1..kept.len() - 1;
-        let Some(mid_idx) =
-            mid_range.max_by_key(|&idx| kept[idx].text.as_deref().map_or(0, str::len))
+        .map(|k| k.text.as_deref().map_or(0, |t| t.chars().count()))
+        .collect();
+    let mut total_c: usize = char_lens.iter().sum();
+    let mut dropped: Vec<bool> = vec![false; kept.len()];
+    // Single-pass budget enforcement using Unicode character counts (CJK-safe, avoids O(N^2) Vec::remove).
+    let mut alive_cnt = kept.len();
+    while alive_cnt > 4 && total_c > max_total_chars {
+        let mid_end = kept.len().saturating_sub(1);
+        let Some(mid_idx) = (1..mid_end)
+            .filter(|&i| !dropped[i] && char_lens[i] > 0)
+            .max_by_key(|&i| char_lens[i])
         else {
             break;
         };
-        let old_len = kept[mid_idx].text.as_deref().map_or(0, str::len);
-        if kept[mid_idx]
-            .text
-            .as_deref()
-            .is_none_or(|t| t.chars().count() <= 180)
-        {
-            kept.remove(mid_idx);
-            total_c = total_c.saturating_sub(old_len);
+        let old_chars = char_lens[mid_idx];
+        if old_chars <= 180 {
+            dropped[mid_idx] = true;
+            char_lens[mid_idx] = 0;
+            total_c = total_c.saturating_sub(old_chars);
+            alive_cnt -= 1;
         } else if let Some(ref mut t) = kept[mid_idx].text {
             let mut new_t: String = t.chars().take(157).collect();
             new_t.push_str("...");
-            let new_len = new_t.len();
+            let new_chars = 160;
             *t = new_t;
-            total_c = total_c.saturating_sub(old_len.saturating_sub(new_len));
+            char_lens[mid_idx] = new_chars;
+            total_c = total_c.saturating_sub(old_chars.saturating_sub(new_chars));
         }
     }
+    if dropped.iter().any(|&d| d) {
+        let mut idx = 0usize;
+        kept.retain(|_| {
+            let keep = !dropped[idx];
+            idx += 1;
+            keep
+        });
+    }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_dialogue_counts_unicode_chars_not_utf8_bytes() {
+        // 200 CJK chars = 600 UTF-8 bytes each; 10 distinct turns = 2,000 chars (< max_total_chars = 2500).
+        // Under the legacy byte counter, 10 * 600 = 6000 > 2500 would over-prune CJK turns.
+        let tail: String = std::iter::repeat_n('测', 199).collect();
+        let distinct_prefix = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+        let raw: Vec<RawTurn> = (0..10)
+            .map(|i| RawTurn {
+                role: if i % 2 == 0 { "user" } else { "agent" }.to_owned(),
+                text: format!("{}{tail}", distinct_prefix[i]),
+                ..Default::default()
+            })
+            .collect();
+        let out = compact_dialogue_turns(&raw, 48, 2500);
+        assert_eq!(out.len(), 10);
+        assert!(out
+            .iter()
+            .all(|t| t.text.as_deref().map_or(0, |s| s.chars().count()) == 200));
+    }
 }

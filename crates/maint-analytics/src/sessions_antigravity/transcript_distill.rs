@@ -36,6 +36,7 @@ pub(super) struct TranscriptDistillResult {
     pub signal_score: u32,
     pub kind_hint: String,
     pub ws_canonical: String,
+    pub digest: DistilledDigest,
 }
 
 /// Distill an Antigravity JSONL transcript together with DB metadata into compressed V3 digest storage.
@@ -237,6 +238,7 @@ pub(super) fn distill_antigravity_transcript(
         signal_score: art.signal_score,
         kind_hint: art.kind_hint,
         ws_canonical: ws_can,
+        digest,
     })
 }
 

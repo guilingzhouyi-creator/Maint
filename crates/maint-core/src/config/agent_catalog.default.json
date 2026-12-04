@@ -1,0 +1,427 @@
+{
+  "schemaVersion": 1,
+  "adapters": [
+    {
+      "id": "antigravity",
+      "kind": "antigravity",
+      "label": "Antigravity",
+      "store_paths": ["~/.gemini/antigravity"],
+      "bin_paths": ["~/.gemini/bin"],
+      "extra_cache_dirs": ["%APPDATA%\\Antigravity"],
+      "worktree_dirs": ["~/.gemini/antigravity/worktrees"],
+      "vendor_safelist_names": ["antigravity"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "protobuf_plus_jsonl",
+        "session_globs": ["conversations/*.db"],
+        "transcript_rel": "brain/<id>/.system_generated/logs/transcript.jsonl",
+        "transcript_full_rel": "brain/<id>/.system_generated/logs/transcript_full.jsonl",
+        "pb_spec": {
+          "step_outer_field": 4,
+          "step_kind_subfields": [2, 3],
+          "meta_outer_field": 9,
+          "meta_type_subfield": 2,
+          "meta_cmd_subfield": 3,
+          "meta_path_subfield": 5,
+          "pinned_field_tags": [21, 30]
+        }
+      },
+      "compression": {
+        "hot_days": 1,
+        "warm_sqlite_wof_algo": "Xpress4k",
+        "cold_seq_wof_algo": "Lzx",
+        "compact_min_days": 3,
+        "archive_seal_days": 90,
+        "require_no_wal": true,
+        "skip_if_locked": true,
+        "allow_ntfs_hardlink_dedup": false
+      },
+      "reclaim_rules": [
+        {
+          "id": "agy.old_bin",
+          "title": "Antigravity old binary remnants",
+          "scope": "bin_dir",
+          "rel_globs": ["language_server_*.old", "*.tmp"],
+          "min_age_days": 1,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        },
+        {
+          "id": "agy.scratch",
+          "title": "Antigravity scratch directories",
+          "scope": "store_root",
+          "rel_globs": ["scratch/*"],
+          "min_age_days": 3,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        },
+        {
+          "id": "agy.transcript_full",
+          "title": "Antigravity bloated transcript_full.jsonl backups",
+          "scope": "brain_session",
+          "rel_globs": [".system_generated/logs/transcript_full.jsonl"],
+          "min_age_days": 7,
+          "require_distilled_backup": true,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        },
+        {
+          "id": "agy.logs_chunks",
+          "title": "Antigravity cold log chunks",
+          "scope": "brain_session",
+          "rel_globs": [".system_generated/logs/chunks"],
+          "min_age_days": 3,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        },
+        {
+          "id": "agy.brain_media",
+          "title": "Antigravity cold non-uploaded screenshots/recordings",
+          "scope": "brain_session",
+          "rel_globs": ["*.png", "*.webp", "*.mp4", "*.webm"],
+          "exclude_globs": ["browser_evidence/*", "uploads/*"],
+          "min_age_days": 7,
+          "action_kind": "QuarantineClean",
+          "tier": "T2_USER_APPROVAL_GATED",
+          "safe_auto": false
+        },
+        {
+          "id": "agy.sysgen_shards",
+          "title": "Antigravity cold .system_generated shards",
+          "scope": "brain_session",
+          "rel_globs": [".system_generated/temp", ".system_generated/traces"],
+          "min_age_days": 14,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        },
+        {
+          "id": "agy.subagent_archived",
+          "title": "Antigravity cold subagent/archived session stores",
+          "scope": "session_subagent",
+          "rel_globs": ["conversations/<id>.db", "brain/<id>"],
+          "min_age_days": 7,
+          "require_distilled_backup": true,
+          "action_kind": "SealColdArchive",
+          "tier": "T2_USER_APPROVAL_GATED",
+          "safe_auto": false
+        }
+      ]
+    },
+    {
+      "id": "antigravity-ide",
+      "kind": "antigravity",
+      "label": "Antigravity IDE",
+      "store_paths": ["~/.gemini/antigravity-ide"],
+      "vendor_safelist_names": ["antigravity"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": { "driver": "protobuf_plus_jsonl", "session_globs": ["conversations/*.db"] }
+    },
+    {
+      "id": "antigravity-cli",
+      "kind": "antigravity",
+      "label": "Antigravity CLI",
+      "store_paths": ["~/.gemini/antigravity-cli"],
+      "vendor_safelist_names": ["antigravity"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": { "driver": "protobuf_plus_jsonl", "session_globs": ["conversations/*.db"] }
+    },
+    {
+      "id": "codex",
+      "kind": "codex",
+      "label": "Codex",
+      "store_paths": ["~/.codex"],
+      "auth_rel_paths": ["auth.json"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "codex",
+        "session_globs": ["sessions/**/*.jsonl", "sessions/**/*.jsonl.zst"]
+      },
+      "compression": {
+        "hot_days": 1,
+        "warm_sqlite_wof_algo": "Xpress4k",
+        "cold_seq_wof_algo": "Lzx",
+        "compact_min_days": 3,
+        "archive_seal_days": 90,
+        "require_no_wal": true,
+        "skip_if_locked": true
+      },
+      "reclaim_rules": [
+        {
+          "id": "codex.tmp_cache",
+          "title": "Codex .tmp & rebuildable cache",
+          "scope": "store_root",
+          "rel_globs": [".tmp/*", "cache/*"],
+          "min_age_days": 3,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        }
+      ]
+    },
+    {
+      "id": "codex-vscode",
+      "kind": "codex",
+      "label": "Codex VS Code",
+      "store_paths": ["~/.codex-vscode"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": { "driver": "codex", "session_globs": ["sessions/**/*.jsonl", "sessions/**/*.jsonl.zst"] }
+    },
+    {
+      "id": "opencode",
+      "kind": "sqlite",
+      "label": "OpenCode",
+      "store_paths": ["~/.local/share/opencode"],
+      "db_rel": "opencode.db",
+      "db_warn_mb": 256.0,
+      "auth_rel_paths": ["auth.json"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "sqlite_query",
+        "sqlite_spec": {
+          "db_rel_candidates": ["opencode.db"],
+          "session_table": "session",
+          "message_table": "message",
+          "part_table": "part"
+        }
+      },
+      "compression": {
+        "hot_days": 1,
+        "warm_sqlite_wof_algo": "Xpress4k",
+        "cold_seq_wof_algo": "Xpress4k",
+        "compact_min_days": 3,
+        "archive_seal_days": 120,
+        "require_no_wal": true,
+        "skip_if_locked": true
+      }
+    },
+    {
+      "id": "zcode",
+      "kind": "sqlite",
+      "label": "ZCode",
+      "store_paths": ["~/.zcode"],
+      "db_rel": "cli/db/db.sqlite|v2/db/db.sqlite",
+      "extra_cache_dirs": ["%APPDATA%\\ZCode"],
+      "rollout_rel": "cli/rollout",
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "sqlite_query",
+        "sqlite_spec": {
+          "db_rel_candidates": ["cli/db/db.sqlite", "v2/db/db.sqlite"],
+          "session_table": "session",
+          "message_table": "message",
+          "part_table": "part"
+        }
+      },
+      "reclaim_rules": [
+        {
+          "id": "zcode.rollout_old",
+          "title": "ZCode aged model-io rollout logs",
+          "scope": "store_root",
+          "rel_globs": ["cli/rollout/model-io-*.jsonl"],
+          "min_age_days": 14,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        }
+      ]
+    },
+    {
+      "id": "workbuddy",
+      "kind": "workbuddy",
+      "label": "WorkBuddy",
+      "store_paths": ["~/.workbuddy"],
+      "log_dirs": ["~/.workbuddy/logs"],
+      "log_prune_days": 14,
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "jsonl_turns",
+        "session_globs": ["projects/**/*.jsonl"]
+      },
+      "reclaim_rules": [
+        {
+          "id": "workbuddy.file_history_cold",
+          "title": "WorkBuddy cold file-history snapshots (WOF/CoW)",
+          "scope": "store_root",
+          "rel_globs": ["file-history/**/*"],
+          "min_age_days": 3,
+          "action_kind": "LzxCompress",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        }
+      ]
+    },
+    {
+      "id": "dsh",
+      "kind": "workbuddy",
+      "label": "DSH",
+      "store_paths": ["~/.dsh"],
+      "enabled": true,
+      "parser": { "driver": "jsonl_zst", "session_globs": ["sessions/**/*.jsonl.zstd", "sessions/**/*.jsonl.zst"] }
+    },
+    {
+      "id": "claude",
+      "kind": "jsonl_turns",
+      "label": "Claude Code",
+      "store_paths": ["~/.claude"],
+      "auth_rel_paths": ["settings.json"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "jsonl_turns",
+        "session_globs": ["projects/**/*.jsonl"]
+      },
+      "reclaim_rules": [
+        {
+          "id": "claude.debug_old",
+          "title": "Claude Code aged debug/file-history caches",
+          "scope": "store_root",
+          "rel_globs": ["debug/*", "file-history/**/*"],
+          "min_age_days": 14,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        }
+      ]
+    },
+    {
+      "id": "gemini-cli",
+      "kind": "jsonl_turns",
+      "label": "Gemini CLI",
+      "store_paths": ["~/.gemini/tmp", "%LOCALAPPDATA%\\gemini-cli"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "jsonl_turns",
+        "session_globs": ["**/chats/*.json", "**/*.jsonl"]
+      }
+    },
+    {
+      "id": "cursor",
+      "kind": "light",
+      "label": "Cursor",
+      "store_paths": ["~/.cursor"],
+      "extra_cache_dirs": ["%APPDATA%\\Cursor"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "inventory_only",
+        "session_globs": ["projects/**/*"]
+      }
+    },
+    {
+      "id": "windsurf",
+      "kind": "light",
+      "label": "Windsurf",
+      "store_paths": ["~/.windsurf"],
+      "extra_cache_dirs": ["%APPDATA%\\Windsurf"],
+      "lzx_compress_enabled": true,
+      "enabled": true
+    },
+    {
+      "id": "vscode-copilot",
+      "kind": "jsonl_turns",
+      "label": "VS Code Copilot Chat",
+      "store_paths": ["%APPDATA%\\Code\\User\\workspaceStorage"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "parser": {
+        "driver": "jsonl_turns",
+        "session_globs": ["*/chatSessions/*.json", "*/chatSessions/*.jsonl"]
+      }
+    },
+    {
+      "id": "pi",
+      "kind": "light",
+      "label": "Pi",
+      "store_paths": ["~/.pi"],
+      "enabled": true
+    },
+    {
+      "id": "copilot-cli",
+      "kind": "light",
+      "label": "GitHub Copilot CLI",
+      "store_paths": ["~/.copilot"],
+      "enabled": true
+    },
+    {
+      "id": "cc-switch",
+      "kind": "light",
+      "label": "CC Switch",
+      "store_paths": ["~/.cc-switch"],
+      "enabled": true
+    },
+    {
+      "id": "magpie",
+      "kind": "light",
+      "label": "Magpie",
+      "store_paths": ["~/.config/magpie"],
+      "extra_cache_dirs": ["~/.cache/magpie"],
+      "archive_dirs": ["~/.config/magpie/request-archive"],
+      "archive_compact_days": 3,
+      "archive_prune_days": 30,
+      "auth_rel_paths": ["logins.json"],
+      "vendor_safelist_names": ["magpie"],
+      "lzx_compress_enabled": true,
+      "enabled": true,
+      "reclaim_rules": [
+        {
+          "id": "magpie.request_archive_prune",
+          "title": "Magpie aged request-archive payloads",
+          "scope": "archive_dir",
+          "rel_globs": ["**/*"],
+          "min_age_days": 30,
+          "action_kind": "QuarantineClean",
+          "tier": "T1_USER_AUTO_SAFE",
+          "safe_auto": true
+        }
+      ]
+    }
+  ],
+  "gateways": [
+    {
+      "id": "magpie",
+      "label": "Magpie AI Gateway",
+      "enabled": true,
+      "executable": "magpie.com",
+      "fallback_executables": ["magpie"],
+      "usage_csv_args": ["usage", "--csv"],
+      "tracking_distill_json": "~/.config/magpie/distill.json",
+      "calls_cache_dir": "~/.cache/magpie/calls-v15",
+      "calls_cache_ext": ".gob",
+      "memory_index_json": "~/.config/magpie/memory/index.json",
+      "bili_stats_rel": "bili-saved.json",
+      "request_archive_dir": "~/.config/magpie/request-archive",
+      "bundled_mcp_servers": [
+        "fetch",
+        "magpie-artifacts",
+        "magpie-memory",
+        "magpie-plugin",
+        "sequential-thinking",
+        "time"
+      ],
+      "export_ir_enabled": true,
+      "export_ir_format": "jsonl"
+    }
+  ],
+  "default_noise_keywords": [],
+  "default_boilerplate_markers": [
+    "<user_information>",
+    "<system_instructions>",
+    "<additional_metadata>",
+    "the following is a <system_message>"
+  ],
+  "default_artifact_prefixes": ["CON-", "GUARD-", "FGT-"]
+}

@@ -23,6 +23,7 @@ pub const DIR_REPORTS: &str = "reports";
 pub const DIR_ANALYTICS: &str = "analytics";
 pub const DIR_CONTEXT: &str = "context";
 pub const DIR_SESSIONS: &str = "sessions";
+pub const DIR_SESSION_ARCHIVES: &str = "archives";
 pub const DIR_QUARANTINE: &str = "quarantine";
 pub const DIR_PLANS: &str = "plans";
 pub const DIR_INCIDENTS: &str = "incidents";
@@ -33,6 +34,7 @@ pub const DIR_DIST: &str = "dist";
 
 pub const FILE_POLICY_JSON: &str = "policy.json";
 pub const FILE_POLICY_LOCAL_JSON: &str = "policy.local.json";
+pub const FILE_AGENT_CATALOG_LOCAL_JSON: &str = "agent-catalog.local.json";
 pub const FILE_LOGGING_POLICY_JSON: &str = "logging-policy.json";
 pub const FILE_LOGGING_POLICY_LOCAL_JSON: &str = "logging-policy.local.json";
 pub const FILE_GOVERNANCE_MATRIX_JSON: &str = "governance-matrix.json";
@@ -68,6 +70,9 @@ pub const FILE_TOKEN_ANALYTICS_LATEST_MD: &str = "token-analytics-latest.md";
 pub const FILE_SESSIONS_ANALYTICS_LATEST_JSON: &str = "sessions-analytics-latest.json";
 pub const FILE_SESSIONS_ANALYTICS_LATEST_MD: &str = "sessions-analytics-latest.md";
 pub const FILE_SESSIONS_INDEX_JSONL: &str = "sessions-index.jsonl";
+pub const FILE_SESSIONS_CATALOG_SQLITE: &str = "sessions-catalog.sqlite";
+pub const FILE_SESSIONS_IR_JSONL: &str = "sessions-ir.jsonl";
+pub const FILE_SESSION_ZSTD_DICT: &str = "jsonl-v1.zdict";
 pub const FILE_EXTRACTION_CACHE_JSON: &str = "extraction-cache.json";
 pub const FILE_GC_LEDGER_JSONL: &str = "gc-ledger.jsonl";
 pub const FILE_GC_SYNC_STATE_JSON: &str = "gc-sync-state.json";
@@ -810,6 +815,27 @@ impl<'a> OutPaths<'a> {
     pub fn sessions_index(self) -> PathBuf {
         self.analytics_sessions_dir()
             .join(FILE_SESSIONS_INDEX_JSONL)
+    }
+
+    #[must_use]
+    pub fn sessions_catalog_sqlite(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_SESSIONS_CATALOG_SQLITE)
+    }
+
+    #[must_use]
+    pub fn sessions_ir_jsonl(self) -> PathBuf {
+        self.analytics_sessions_dir().join(FILE_SESSIONS_IR_JSONL)
+    }
+
+    #[must_use]
+    pub fn session_archives_dir(self) -> PathBuf {
+        self.analytics_sessions_dir().join(DIR_SESSION_ARCHIVES)
+    }
+
+    #[must_use]
+    pub fn session_zstd_dict(self) -> PathBuf {
+        self.session_archives_dir().join(FILE_SESSION_ZSTD_DICT)
     }
 
     #[must_use]

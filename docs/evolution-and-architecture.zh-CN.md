@@ -124,6 +124,8 @@ flowchart TB
    - 以纯 Win32 句柄接口重写 `query_volumes_devdrive_info` 摆脱 WMI 开销；统一为 WMI（`5_000 ms`）及 `reg.exe`/`netsh.exe`/`wsl.exe` 设硬上限；严格传递 WinHTTP 读取错与 UDP DNS 事务 ID/来源 IP 验证、SQLite `VACUUM` 前置 WAL 检查点、`QueryServiceStatusEx` 就地轮询、`s-1-1-0` 多账户 MSI 扩容枚举及 PDH `CStatus` 核验；合并 `audit` 与 `governor` 冗余遍历并持久化 `GOV_PDH_SAMPLER`，升级 `GetLogicalProcessorInformationEx`（>64 核）与单飞硬件/MFT 缓存。
 4. **工作区 SSOT 常量统一、强类型与语义错误体系（Stage 39）**：
    - 确立强类型 `ActionTier`（统一 `CON-DISK-01` 至 `T2_USER_APPROVAL_GATED`），收口 `REG_*`/`EXE_*`/`TASK_*` 与阈值/超时配置，消除 `runtime_trend_max_rows`/`CON-LOG-01`/`:3435`/`ThresholdsCfg` 分歧默认值，提供 `maint_core::static_regex!` 宏、强类型 `#[derive(Serialize)]` 报告与构建清单、语义 `MaintError` 部署异常映射（`20`/`30`），并扩充 `ssot_drift` 校验套件。
+5. **配置驱动四级无损 AI 会话压缩、全文目录与超冷存档（Stage 40 / Unreleased）**：
+   - 以声明式 SSOT `agent_catalog.default.json` 与 `SessionGovernanceCfg` 彻底消除助手目录与私人噪点硬编码；落地 L1（WAL 检查点避让 + `XPRESS4K`/`LZX` + 3 窗口熵采样）、L2（可回滚派生冗余隔离）、L3（`sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl` 网关规范化 IR 流）及 L4（`FastCDC` + 训练 Zstd 字典 `.maintpack` 超冷封存与 SHA-256 一键无损还原），全链路接入现有 MCP 工具与 `maint_plan` 计划引擎。
 
 ---
 

@@ -1,25 +1,33 @@
 pub mod adapters;
 pub mod report;
 
-pub use adapters::{default_agent_adapters, resolve_effective_adapters, MagpieRequestArchiveCands};
+pub use adapters::{
+    default_agent_adapters, resolve_effective_adapters, resolve_effective_adapters_for_home,
+    MagpieRequestArchiveCands, ReclaimCandidateItem,
+};
 
 use adapters::{
-    collect_by_adapter_specs, load_magpie_tracking, scan_agent_archive_dirs, AdapterCollectArgs,
+    collect_by_adapter_specs, collect_reclaim_candidates, load_gateway_tracking,
+    scan_agent_archive_dirs, AdapterCollectArgs,
 };
 use report::{build_unified_reports_and_summary, ReportBuildInput};
 
+use crate::sessions_catalog::{
+    export_normalized_ir_jsonl, list_cold_archives, load_parse_cache_lru, open_sessions_catalog,
+    save_parse_cache_lru, upsert_digest_fts, upsert_session_catalog_rows,
+};
 use crate::sessions_core::WorkspaceNormCfg;
 use crate::usage_ledger::{
     build_token_analytics, get_session_token_map, ingest_magpie_csv, now_unix_secs, open_ledger,
     pull_magpie_usage_incremental, upsert_session_rollups, usage_ledger_db_path, IngestStats,
     SessionRollupInput,
 };
-use maint_core::config::{GeminiGovCfg, Policy};
+use maint_core::config::{GeminiGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub struct UnifiedPipelineOpts<'a> {
@@ -80,6 +88,83 @@ pub struct UnifiedCliSummary {
     pub lzx_est_saved_mb: f64,
     #[serde(rename = "lzxPendingPaths")]
     pub lzx_pending_paths: Vec<String>,
+    #[serde(rename = "reclaimCandidates")]
+    pub reclaim_candidates: Vec<ReclaimCandidateItem>,
+    #[serde(rename = "reclaimExecutedCount")]
+    pub reclaim_executed_count: usize,
+    #[serde(rename = "reclaimExecutedMb")]
+    pub reclaim_executed_mb: f64,
+    #[serde(rename = "ftsIndexedCount")]
+    pub fts_indexed_count: usize,
+    #[serde(rename = "irExportedCount")]
+    pub ir_exported_count: usize,
+}
+
+fn quarantine_safe_reclaim_candidates(
+    out_dir: &Path,
+    policy: Option<&Policy>,
+    candidates: &[ReclaimCandidateItem],
+) -> (usize, f64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let run_id = format!(
+        "session-clean-{}",
+        chrono::Utc::now().format("%Y%m%d%H%M%S")
+    );
+    let q_root = OutPaths::new(out_dir).quarantine_dir().join(&run_id);
+    let mut receipt_items = Vec::new();
+    for (idx, item) in candidates.iter().enumerate() {
+        if !item.safe_auto || item.action_kind != "QuarantineClean" {
+            continue;
+        }
+        let src = Path::new(&item.path);
+        if !src.exists() {
+            continue;
+        }
+        if let Some(pol) = policy {
+            if pol.ensure_safe_to_delete_tree(src).is_err() {
+                continue;
+            }
+        }
+        if src.is_file() && maint_win32::is_file_locked(src) {
+            continue;
+        }
+        let q_sub = q_root.join("items").join(format!("R{idx:03}"));
+        if let Some(parent) = q_sub.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        let leaf_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("item_{idx}"));
+        let dst = q_sub.join(leaf_name);
+        if std::fs::create_dir_all(&q_sub).is_err() {
+            continue;
+        }
+        if std::fs::rename(src, &dst).is_ok() {
+            count += 1;
+            bytes = bytes.saturating_add(item.bytes);
+            receipt_items.push(serde_json::json!({
+                "stepId": format!("R{idx:03}"),
+                "originalPath": item.path,
+                "quarantinedPath": dst.display().to_string(),
+            }));
+        }
+    }
+    if !receipt_items.is_empty() {
+        let receipt = serde_json::json!({
+            "schemaVersion": 1,
+            "planId": run_id,
+            "appliedAtUtc": chrono::Utc::now().to_rfc3339(),
+            "items": receipt_items,
+        });
+        if let Ok(raw) = serde_json::to_string_pretty(&receipt) {
+            let _ = write_atomic_utf8(&q_root.join("rollback.json"), &raw);
+        }
+    }
+    (count, crate::charts::round_n(bytes as f64 / 1_048_576.0, 2))
 }
 
 /// Unified multi-agent session governance, V3 distillation, SQLite token ledger & report generator.
@@ -115,17 +200,24 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         .map(PathBuf::from)
         .unwrap_or_else(|_| opts.home.join("AppData").join("Roaming"));
 
-    let adapters = resolve_effective_adapters(opts.policy);
+    let adapters =
+        resolve_effective_adapters_for_home(opts.policy, opts.home, &roam_app, opts.main_dir);
+    let active_gw = opts
+        .policy
+        .and_then(|p| p.session_governance.active_gateway());
     let has_magpie_adapter = adapters
         .iter()
-        .any(|a| a.id.eq_ignore_ascii_case("magpie") && a.enabled);
-    let (mp_distill_ids, gob_stems) = load_magpie_tracking(&adapters, opts.home, &roam_app);
+        .any(|a| a.id.eq_ignore_ascii_case("magpie") && a.enabled)
+        || active_gw.is_some();
+    let (mp_distill_ids, gob_stems) =
+        load_gateway_tracking(&adapters, opts.home, &roam_app, opts.policy);
     let sess_dir = opts.out_dir.join("analytics").join("sessions");
     let distilled_root = sess_dir.join("distilled");
     std::fs::create_dir_all(&sess_dir)?;
 
     let ledger_path = usage_ledger_db_path(opts.out_dir);
     let ledger_con = open_ledger(&ledger_path)?;
+    let mut cat_con = open_sessions_catalog(opts.out_dir)?;
     let mut ingest_stats = IngestStats {
         total_csv_rows: 0,
         inserted_rows: 0,
@@ -139,11 +231,11 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
             sync_win = "file".to_owned();
         }
     } else if !opts.skip_magpie && has_magpie_adapter {
-        let (ct, w) = pull_magpie_usage_incremental(
-            &ledger_con,
-            maint_core::config::catalog::EXE_MAGPIE,
-            opts.full_ledger_sync,
-        );
+        let gw_exe = active_gw
+            .map(|g| g.executable.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(maint_core::config::catalog::EXE_MAGPIE);
+        let (ct, w) = pull_magpie_usage_incremental(&ledger_con, gw_exe, opts.full_ledger_sync);
         csv_text = ct;
         sync_win = w;
     }
@@ -156,15 +248,28 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
     }
     let ledger_sess_map = get_session_token_map(&ledger_con)?;
 
-    let cache_path = sess_dir.join("extraction-cache.json");
+    let parse_cache_cap = opts
+        .policy
+        .map_or(16_384, |p| p.session_governance.parse_cache_max_entries);
     let mut db_cache: HashMap<String, Value> =
-        maint_core::sync::read_json_no_bom(&cache_path).unwrap_or_default();
+        load_parse_cache_lru(&cat_con, opts.out_dir, parse_cache_cap).unwrap_or_default();
 
     let ws_norm = if let (Some(pol), Some(md)) = (opts.policy, opts.main_dir) {
         WorkspaceNormCfg::from_policy(pol, md, opts.out_dir)
     } else {
         WorkspaceNormCfg::default()
     };
+
+    let cfg_noise: &[String] = opts
+        .policy
+        .map(|p| {
+            if !p.session_governance.noise_keywords.is_empty() {
+                p.session_governance.noise_keywords.as_slice()
+            } else {
+                p.dev_memory_sync.noise_keywords.as_slice()
+            }
+        })
+        .unwrap_or(&[]);
 
     let mut collect_args = AdapterCollectArgs {
         home: opts.home,
@@ -173,10 +278,7 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         hot_days,
         comp_days,
         policy_cfg: cfg,
-        noise_keywords: opts
-            .policy
-            .map(|p| p.dev_memory_sync.noise_keywords.as_slice())
-            .unwrap_or(&[]),
+        noise_keywords: cfg_noise,
         gob_stems: &gob_stems,
         mp_distill_ids: &mp_distill_ids,
         distilled_root: &distilled_root,
@@ -187,16 +289,35 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
     };
     let (all_rows, agent_stats) = collect_by_adapter_specs(&adapters, &mut collect_args);
 
-    if db_cache.len() > 8192 {
-        let excess = db_cache.len() - 6144;
-        let stale: Vec<String> = db_cache.keys().take(excess).cloned().collect();
-        for k in stale {
-            db_cache.remove(&k);
+    let _ = save_parse_cache_lru(&mut cat_con, &db_cache, parse_cache_cap);
+    let idx_path = OutPaths::new(opts.out_dir).sessions_index();
+    let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
+
+    let mut extra_cat_meta: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut fts_indexed_count = 0usize;
+    for st in &agent_stats {
+        for (sid, spath) in &st.source_paths {
+            let algo_label = match maint_win32::query_wof_backing_state(Path::new(spath)) {
+                maint_win32::WofBackingState::WofBacked(alg) => alg.as_str().to_owned(),
+                _ => String::new(),
+            };
+            extra_cat_meta.insert((st.agent.clone(), sid.clone()), (spath.clone(), algo_label));
+        }
+        for dig in &st.new_digests {
+            if upsert_digest_fts(&cat_con, dig).is_ok() {
+                fts_indexed_count += 1;
+            }
         }
     }
-    write_atomic_utf8(&cache_path, &serde_json::to_string(&db_cache)?)?;
-    let idx_path = maint_core::OutPaths::new(opts.out_dir).sessions_index();
-    let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
+    let _ = upsert_session_catalog_rows(&mut cat_con, &all_rows, &extra_cat_meta);
+
+    let mut ir_exported_count = 0usize;
+    if active_gw.is_none_or(|g| g.export_ir_enabled) {
+        ir_exported_count =
+            export_normalized_ir_jsonl(&cat_con, &OutPaths::new(opts.out_dir).sessions_ir_jsonl())
+                .unwrap_or(0);
+    }
+    let cold_archives = list_cold_archives(&cat_con, 200).unwrap_or_default();
 
     let rollup_inputs: Vec<SessionRollupInput> = all_rows
         .iter()
@@ -227,6 +348,19 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         ra_prune_days,
         now_ts,
     );
+    let reclaim_candidates = collect_reclaim_candidates(
+        &adapters,
+        opts.home,
+        &roam_app,
+        now_ts,
+        &agent_stats,
+        &ra_cands,
+    );
+    let (reclaim_executed_count, reclaim_executed_mb) = if opts.mode == "clean" {
+        quarantine_safe_reclaim_candidates(opts.out_dir, opts.policy, &reclaim_candidates)
+    } else {
+        (0, 0.0)
+    };
 
     build_unified_reports_and_summary(ReportBuildInput {
         mode: opts.mode,
@@ -241,5 +375,11 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         all_rows: &all_rows,
         agent_stats: &agent_stats,
         tok_res: &tok_res,
+        reclaim_candidates,
+        reclaim_executed_count,
+        reclaim_executed_mb,
+        fts_indexed_count,
+        ir_exported_count,
+        cold_archive_count: cold_archives.iter().filter(|a| a.state == "sealed").count(),
     })
 }

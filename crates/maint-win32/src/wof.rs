@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crate::filesystem_ntfs::{is_ntfs_or_wof_compressed, is_refs_volume_path, to_extended_wide};
+use crate::filesystem_ntfs::{
+    is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path, to_extended_wide,
+};
 use crate::os_env::{cached_system_root, to_wide_nul, OwnedWinHandle};
 use maint_core::error::{MaintError, Result};
 use windows_sys::Win32::Foundation::{
@@ -63,6 +65,60 @@ impl WofAlgorithm {
             _ => Self::Lzx,
         }
     }
+
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            FILE_PROVIDER_COMPRESSION_XPRESS4K => Some(Self::Xpress4k),
+            FILE_PROVIDER_COMPRESSION_LZX => Some(Self::Lzx),
+            FILE_PROVIDER_COMPRESSION_XPRESS8K => Some(Self::Xpress8k),
+            FILE_PROVIDER_COMPRESSION_XPRESS16K => Some(Self::Xpress16k),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xpress4k => "Xpress4k",
+            Self::Xpress8k => "Xpress8k",
+            Self::Xpress16k => "Xpress16k",
+            Self::Lzx => "Lzx",
+        }
+    }
+}
+
+/// Real WOF / NTFS backing status returned by `FSCTL_GET_EXTERNAL_BACKING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WofBackingState {
+    Uncompressed,
+    WofBacked(WofAlgorithm),
+    OtherCompressedOrSparse,
+}
+
+/// True when `path` is a `.db` / `.sqlite` / `.sqlite3` database that has active `-wal`/`-shm`/`-journal`
+/// sidecars or an active OS handle lock (making in-place WOF compression unsafe or prone to thrashing).
+#[must_use]
+pub fn sqlite_has_active_sidecar(path: &Path) -> bool {
+    let is_db = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("db")
+                || ext.eq_ignore_ascii_case("sqlite")
+                || ext.eq_ignore_ascii_case("sqlite3")
+        });
+    if !is_db {
+        return false;
+    }
+    let raw = path.as_os_str().to_string_lossy();
+    for sfx in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{raw}{sfx}"));
+        if sidecar.exists() {
+            return true;
+        }
+    }
+    is_file_locked(path)
 }
 
 const LZX_SKIP_EXTENSIONS: &[&str] = &[
@@ -130,13 +186,33 @@ pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u
     false
 }
 
+fn window_shannon_entropy(slice: &[u8]) -> f64 {
+    if slice.is_empty() {
+        return 0.0;
+    }
+    let mut hist = [0u32; 256];
+    for &b in slice {
+        hist[usize::from(b)] += 1;
+    }
+    let inv = 1.0 / (slice.len() as f64);
+    let mut entropy = 0.0f64;
+    for &cnt in &hist {
+        if cnt > 0 {
+            let p = (cnt as f64) * inv;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
 /// Compute bounded zero-heap-allocation Shannon entropy (`0.0..=8.0` bits/byte) by sampling
-/// up to 4 KiB head + 4 KiB mid slices of `path`.
+/// up to 3 windows (`4 KiB` head + `4 KiB` mid + `4 KiB` tail) of `path`.
+/// Returns `(combined_entropy, max_window_entropy)`.
 #[must_use]
-pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
+pub fn sample_shannon_entropy_windows(path: &Path, len: u64) -> Option<(f64, f64)> {
     use std::io::{Read, Seek, SeekFrom};
     if len == 0 {
-        return Some(0.0);
+        return Some((0.0, 0.0));
     }
     let mut f = std::fs::File::open(path).ok()?;
     let mut hist = [0u32; 256];
@@ -148,6 +224,7 @@ pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
         hist[usize::from(b)] += 1;
     }
     total += n1;
+    let mut max_win = window_shannon_entropy(&buf[..n1]);
 
     if len >= 16_384 {
         let mid = (len / 2).saturating_sub(2048);
@@ -157,6 +234,19 @@ pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
                     hist[usize::from(b)] += 1;
                 }
                 total += n2;
+                max_win = max_win.max(window_shannon_entropy(&buf[..n2]));
+            }
+        }
+    }
+    if len >= 32_768 {
+        let tail = len.saturating_sub(4096);
+        if f.seek(SeekFrom::Start(tail)).is_ok() {
+            if let Ok(n3) = f.read(&mut buf) {
+                for &b in &buf[..n3] {
+                    hist[usize::from(b)] += 1;
+                }
+                total += n3;
+                max_win = max_win.max(window_shannon_entropy(&buf[..n3]));
             }
         }
     }
@@ -171,10 +261,16 @@ pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
             entropy -= p * p.log2();
         }
     }
-    Some(entropy)
+    Some((entropy, max_win))
 }
 
-/// CompactGUI-aligned prefilter augmented with bounded Shannon entropy skipping for high-entropy files `>= 64 KiB`.
+/// Compute bounded zero-heap-allocation combined Shannon entropy (`0.0..=8.0` bits/byte).
+#[must_use]
+pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
+    sample_shannon_entropy_windows(path, len).map(|(c, _)| c)
+}
+
+/// CompactGUI-aligned prefilter augmented with bounded 3-window Shannon entropy + SQLite WAL/lock safety checks.
 #[must_use]
 pub fn should_skip_wof_file_with_entropy(
     path: &Path,
@@ -183,13 +279,16 @@ pub fn should_skip_wof_file_with_entropy(
     min_bytes: u64,
     entropy_threshold: Option<f64>,
 ) -> bool {
-    if should_skip_lzx_file(path, len, file_attrs, min_bytes) {
+    if should_skip_lzx_file(path, len, file_attrs, min_bytes) || sqlite_has_active_sidecar(path) {
         return true;
     }
     if len >= 65_536 {
         if let Some(th) = entropy_threshold {
-            if sample_shannon_entropy(path, len).is_some_and(|h| h >= th) {
-                return true;
+            if let Some((combined, max_win)) = sample_shannon_entropy_windows(path, len) {
+                let strict_tail = (th + 0.2).min(7.92);
+                if combined >= th || (max_win >= strict_tail && combined >= th - 0.8) {
+                    return true;
+                }
             }
         }
     }
@@ -381,7 +480,7 @@ struct WofQueryCompressionInfoV1 {
     flags: u32,
 }
 
-fn is_handle_wof_backed(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
+fn query_handle_wof_algo(h: windows_sys::Win32::Foundation::HANDLE) -> Option<WofAlgorithm> {
     let mut out = WofBackingQueryOut::default();
     let mut ret = 0u32;
     // SAFETY: valid handle & output buffer for `FSCTL_GET_EXTERNAL_BACKING`.
@@ -397,14 +496,59 @@ fn is_handle_wof_backed(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
             std::ptr::null_mut(),
         ) != 0
     };
-    ok && ret >= 16
+    if ok && ret >= 16 && out.wof.Provider == WOF_PROVIDER_FILE {
+        WofAlgorithm::from_raw(out.file.algorithm)
+    } else {
+        None
+    }
+}
+
+fn is_handle_wof_backed(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    query_handle_wof_algo(h).is_some()
+}
+
+/// Query exact WOF/NTFS backing state of `path` using `FSCTL_GET_EXTERNAL_BACKING`.
+#[must_use]
+pub fn query_wof_backing_state(path: &Path) -> WofBackingState {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return WofBackingState::Uncompressed;
+    };
+    let attrs = meta.file_attributes();
+    if (attrs
+        & (crate::constants::FILE_ATTR_COMPRESSED_U32 | crate::constants::FILE_ATTR_SPARSE_U32))
+        != 0
+    {
+        return WofBackingState::OtherCompressedOrSparse;
+    }
+    let wide = to_extended_wide(path);
+    // SAFETY: read-attributes handle query without modifying file contents or triggering decompression.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return WofBackingState::Uncompressed;
+    }
+    let _guard = OwnedWinHandle(h);
+    query_handle_wof_algo(h).map_or(WofBackingState::Uncompressed, WofBackingState::WofBacked)
 }
 
 /// Apply native NTFS/WOF file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` using [`WofAlgorithm`].
 ///
-/// Returns `Ok(true)` when newly compressed, `Ok(false)` when already compressed, not beneficial, or
-/// unsupported on the underlying filesystem, and `Err(...)` on access/I/O failures.
+/// Returns `Ok(true)` when newly compressed, `Ok(false)` when already compressed, locked, active WAL SQLite,
+/// not beneficial, or unsupported on the underlying filesystem.
 pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
+    if path.exists() && (sqlite_has_active_sidecar(path) || is_file_locked(path)) {
+        return Ok(false);
+    }
     let wide = to_extended_wide(path);
     // SAFETY: `wide` is NUL-terminated extended path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
     let h = unsafe {
@@ -651,6 +795,20 @@ mod tests {
             Some(DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD)
         ));
         let _ = query_compact_os_status();
+
+        // Active WAL guard test
+        let db_file = dir.join("active.db");
+        let wal_file = dir.join("active.db-wal");
+        let _ = std::fs::write(&db_file, vec![b'B'; 64 * 1024]);
+        let _ = std::fs::write(&wal_file, vec![b'W'; 128]);
+        assert!(sqlite_has_active_sidecar(&db_file));
+        assert_eq!(
+            compress_file_wof(&db_file, WofAlgorithm::Xpress4k).ok(),
+            Some(false)
+        );
+        let _ = std::fs::remove_file(&wal_file);
+        assert!(!sqlite_has_active_sidecar(&db_file));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,5 @@
 use super::helpers::{
-    decompress_zst_utf8_lines, extract_content_text, extract_uuid_from_filename, read_utf8_lines,
-    sql_val_to_f64,
+    extract_content_text, extract_uuid_from_filename, for_each_session_line, sql_val_to_f64,
 };
 use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_antigravity::{
@@ -36,6 +35,7 @@ struct CodexThreadItems {
     a: Vec<String>,
     c: Vec<String>,
     paths: Vec<String>,
+    ordered_turns: Vec<(i64, i64, RawTurn)>,
     steps: usize,
 }
 
@@ -45,6 +45,7 @@ pub struct CodexCollectCtx<'a> {
     pub mode: &'a str,
     pub hot_days: i64,
     pub comp_days: i64,
+    pub noise_keywords: &'a [String],
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
@@ -60,13 +61,19 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     let mut compact_paths = Vec::new();
     let mut compact_logical = 0u64;
     let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
+    let mut new_digests = Vec::new();
+    let mut source_paths: HashMap<String, String> = HashMap::new();
 
     let tot_st = dir_stats_full(ctx.base_dir, false);
     for db_name in ["thread_history_1.sqlite", "logs_2.sqlite"] {
         let p = ctx.base_dir.join(db_name);
         if p.is_file() {
             let (l, _, c, mt) = stat_file_ntfs(&p);
-            if l >= 1_048_576 && !c && ((now_ts - mt) / 86_400.0) >= ctx.comp_days as f64 {
+            if l >= 1_048_576
+                && !c
+                && ((now_ts - mt) / 86_400.0) >= ctx.comp_days as f64
+                && !maint_win32::sqlite_has_active_sidecar(&p)
+            {
                 compact_paths.push(p.display().to_string());
                 compact_logical += l;
             }
@@ -262,7 +269,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             for batch in need_th_ids.chunks(400) {
                 let ph = vec!["?"; batch.len()].join(",");
                 let q = format!(
-                    "SELECT lower(thread_id), item_type, item_json FROM thread_items WHERE lower(thread_id) IN ({ph}) ORDER BY rollout_ordinal"
+                    "SELECT lower(thread_id), item_type, item_json, COALESCE(created_at_ms, 0), COALESCE(rollout_ordinal, 0) FROM thread_items WHERE lower(thread_id) IN ({ph}) ORDER BY created_at_ms ASC, rollout_ordinal ASC"
                 );
                 if let Ok(mut st) = con.prepare(&q) {
                     let params: Vec<&dyn rusqlite::ToSql> =
@@ -272,15 +279,20 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
                         ))
                     }) {
-                        for (t_s, itype, ijson) in iter.flatten() {
+                        for (t_s, itype, ijson, cts_ms, ord) in iter.flatten() {
                             let ent = th_items.entry(t_s).or_default();
                             ent.steps += 1;
                             let obj: Value = ijson
                                 .as_deref()
                                 .and_then(|s| serde_json::from_str(s).ok())
                                 .unwrap_or(Value::Null);
+                            let ts_iso = DateTime::<Utc>::from_timestamp_millis(cts_ms)
+                                .map(|d| d.to_rfc3339())
+                                .unwrap_or_default();
                             match itype.as_str() {
                                 "userMessage" => {
                                     let txt = strip_boilerplate(&extract_content_text(
@@ -288,6 +300,16 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                     ));
                                     if !txt.is_empty() {
                                         ent.u.push(redact_secret_text(&txt, 450, true));
+                                        ent.ordered_turns.push((
+                                            cts_ms,
+                                            ord,
+                                            RawTurn {
+                                                role: "user".to_owned(),
+                                                ts: ts_iso,
+                                                text: txt,
+                                                ..Default::default()
+                                            },
+                                        ));
                                     }
                                 }
                                 "agentMessage" => {
@@ -296,13 +318,41 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                     });
                                     let txt = strip_boilerplate(&raw_a);
                                     if !txt.is_empty() {
-                                        ent.a.push(txt);
+                                        ent.a.push(txt.clone());
+                                        ent.ordered_turns.push((
+                                            cts_ms,
+                                            ord,
+                                            RawTurn {
+                                                role: "agent".to_owned(),
+                                                ts: ts_iso,
+                                                text: txt,
+                                                ..Default::default()
+                                            },
+                                        ));
                                     }
                                 }
                                 "commandExecution" => {
                                     if let Some(cmd) = val_str(&obj, "command") {
-                                        if !cmd.is_empty() && ent.c.len() < 15 {
-                                            ent.c.push(cmd);
+                                        if !cmd.is_empty() {
+                                            if ent.c.len() < 15 {
+                                                ent.c.push(cmd.clone());
+                                            }
+                                            let tsum = summarize_tool_call(
+                                                "commandExecution",
+                                                Some(&Value::String(cmd)),
+                                                "",
+                                                "",
+                                            );
+                                            ent.ordered_turns.push((
+                                                cts_ms,
+                                                ord,
+                                                RawTurn {
+                                                    role: "agent".to_owned(),
+                                                    ts: ts_iso,
+                                                    tools: vec![tsum],
+                                                    ..Default::default()
+                                                },
+                                            ));
                                         }
                                     }
                                 }
@@ -328,8 +378,10 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     }
 
     for it in staged {
-        let thi = th_items.remove(&it.sid).unwrap_or_default();
-        let steps_eff = if thi.steps > 0 {
+        let mut thi = th_items.remove(&it.sid).unwrap_or_default();
+        thi.ordered_turns
+            .sort_by_key(|(ts_ms, ord, _)| (*ts_ms, *ord));
+        let mut steps_eff = if thi.steps > 0 {
             thi.steps
         } else {
             it.th_steps
@@ -338,145 +390,48 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
 
         let tok_ck = format!("ctok:{}:{}", ctx.agent_name, it.sid);
         let mt_round = round_n(it.mt, 2);
-        let mut raw_jsonl_lines: Option<Vec<String>> = None;
-        let (tok_in, tok_out, tok_cache, reqs_eff) = match ctx.db_cache.get(&tok_ck) {
+        let tok_cache_hit = match ctx.db_cache.get(&tok_ck) {
             Some(c)
                 if c.get("size").and_then(Value::as_u64) == Some(it.l)
                     && val_f64(c, "mtimeSec") == Some(mt_round) =>
             {
-                (
+                Some((
                     c.get("in").and_then(Value::as_i64).unwrap_or(0),
                     c.get("out").and_then(Value::as_i64).unwrap_or(0),
                     c.get("cache").and_then(Value::as_i64).unwrap_or(0),
                     c.get("reqs").and_then(Value::as_i64).unwrap_or(0),
-                )
+                ))
             }
-            _ => {
-                let is_zst = it
-                    .sf
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.ends_with(".jsonl.zst"));
-                let lines = if is_zst {
-                    decompress_zst_utf8_lines(&it.sf)
-                } else {
-                    read_utf8_lines(&it.sf)
-                };
-                let (mut t_in, mut t_out, mut t_cache, mut reqs) = (0i64, 0i64, 0i64, 0i64);
-                for ln in &lines {
-                    if !ln.contains("\"token_count\"") && !ln.contains("\"assistant\"") {
-                        continue;
-                    }
-                    let Ok(rec) = serde_json::from_str::<Value>(ln) else {
-                        continue;
-                    };
-                    let rt = val_str(&rec, "type").unwrap_or_default();
-                    let Some(pl) = rec.get("payload") else {
-                        continue;
-                    };
-                    if rt == "response_item"
-                        && val_str(pl, "type").as_deref() == Some("message")
-                        && val_str(pl, "role").as_deref() == Some("assistant")
-                    {
-                        reqs += 1;
-                    } else if rt == "event_msg"
-                        && val_str(pl, "type").as_deref() == Some("token_count")
-                    {
-                        if let Some(u) = pl.get("info").and_then(|i| i.get("total_token_usage")) {
-                            let raw_i = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                            let c_i = u
-                                .get("cached_input_tokens")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            let o_t = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
-                            t_in = t_in.max((raw_i - c_i).max(0));
-                            t_cache = t_cache.max(c_i);
-                            t_out = t_out.max(o_t);
-                        }
-                    }
-                }
-                raw_jsonl_lines = Some(lines);
-                ctx.db_cache.insert(
-                    tok_ck,
-                    json!({
-                        "size": it.l, "mtimeSec": mt_round,
-                        "in": t_in, "out": t_out, "cache": t_cache, "reqs": reqs
-                    }),
-                );
-                (t_in, t_out, t_cache, reqs)
-            }
+            _ => None,
         };
+        let is_zst = it
+            .sf
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".jsonl.zst") || n.ends_with(".jsonl.zstd"));
 
-        let mut eff_in = led_tok
-            .map(|t| t.in_tokens)
-            .filter(|&v| v > 0)
-            .unwrap_or(tok_in);
-        let eff_out = led_tok
-            .map(|t| t.out_tokens)
-            .filter(|&v| v > 0)
-            .unwrap_or(tok_out);
-        let eff_cache = led_tok
-            .map(|t| t.cache_read_tokens)
-            .filter(|&v| v > 0)
-            .unwrap_or(tok_cache);
-        let eff_reqs = led_tok
-            .map(|t| t.requests)
-            .filter(|&v| v > 0)
-            .unwrap_or(reqs_eff);
-        if eff_in == 0 && eff_out == 0 && it.sm.tokens > 0 {
-            eff_in = it.sm.tokens;
-        }
+        let mut u_msgs = thi.u;
+        let mut a_msgs = thi.a;
+        let mut cmds = thi.c;
+        let raw_p = thi.paths;
+        let mut exp_cwds = if it.sm.cwd.is_empty() {
+            Vec::new()
+        } else {
+            vec![it.sm.cwd.clone()]
+        };
+        let mut raw_turns: Vec<RawTurn> =
+            thi.ordered_turns.into_iter().map(|(_, _, t)| t).collect();
 
-        let ws_can: String;
-        if it.need_extract {
-            let mut u_msgs = thi.u.clone();
-            let mut a_msgs = thi.a.clone();
-            let mut cmds = thi.c.clone();
-            let raw_p = thi.paths.clone();
-            let mut exp_cwds = if it.sm.cwd.is_empty() {
-                Vec::new()
-            } else {
-                vec![it.sm.cwd.clone()]
-            };
-            let mut steps_n = steps_eff;
-            let mut raw_turns: Vec<RawTurn> = u_msgs
-                .iter()
-                .map(|um| RawTurn {
-                    role: "user".to_owned(),
-                    text: um.clone(),
-                    ..Default::default()
-                })
-                .collect();
-            for am in &a_msgs {
-                raw_turns.push(RawTurn {
-                    role: "agent".to_owned(),
-                    text: am.clone(),
-                    ..Default::default()
-                });
-            }
-            if raw_turns.is_empty() {
-                let raw_lines = match raw_jsonl_lines {
-                    Some(l) => l,
-                    None => {
-                        let is_zst = it
-                            .sf
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|n| n.ends_with(".jsonl.zst"));
-                        if is_zst {
-                            decompress_zst_utf8_lines(&it.sf)
-                        } else {
-                            read_utf8_lines(&it.sf)
-                        }
+        let (tok_in, tok_out, tok_cache, reqs_eff) = if let Some(hit) = tok_cache_hit {
+            if it.need_extract && raw_turns.is_empty() {
+                for_each_session_line(&it.sf, is_zst, |ln| {
+                    let t = ln.trim();
+                    if t.is_empty() {
+                        return;
                     }
-                };
-                for ln in raw_lines {
-                    if ln.trim().is_empty() {
-                        continue;
-                    }
-                    steps_n += 1;
-                    let Ok(rec) = serde_json::from_str::<Value>(&ln) else {
-                        continue;
+                    steps_eff += 1;
+                    let Ok(rec) = serde_json::from_str::<Value>(t) else {
+                        return;
                     };
                     let rt = val_str(&rec, "type").unwrap_or_default();
                     let pl = rec.get("payload").unwrap_or(&Value::Null);
@@ -493,7 +448,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                             let role = val_str(pl, "role").unwrap_or_default();
                             let txt = strip_boilerplate(&extract_content_text(pl.get("content")));
                             if txt.is_empty() {
-                                continue;
+                                return;
                             }
                             if role == "user" {
                                 u_msgs.push(redact_secret_text(&txt, 450, true));
@@ -540,8 +495,142 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                             }
                         }
                     }
-                }
+                });
             }
+            hit
+        } else {
+            let (mut t_in, mut t_out, mut t_cache, mut reqs) = (0i64, 0i64, 0i64, 0i64);
+            let want_turns = it.need_extract && raw_turns.is_empty();
+            for_each_session_line(&it.sf, is_zst, |ln| {
+                let t = ln.trim();
+                if t.is_empty() {
+                    return;
+                }
+                if want_turns {
+                    steps_eff += 1;
+                }
+                if !want_turns && !t.contains("\"token_count\"") && !t.contains("\"assistant\"") {
+                    return;
+                }
+                let Ok(rec) = serde_json::from_str::<Value>(t) else {
+                    return;
+                };
+                let rt = val_str(&rec, "type").unwrap_or_default();
+                let Some(pl) = rec.get("payload") else {
+                    return;
+                };
+                if rt == "event_msg" && val_str(pl, "type").as_deref() == Some("token_count") {
+                    if let Some(u) = pl.get("info").and_then(|i| i.get("total_token_usage")) {
+                        let raw_i = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        let c_i = u
+                            .get("cached_input_tokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let o_t = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        t_in = t_in.max((raw_i - c_i).max(0));
+                        t_cache = t_cache.max(c_i);
+                        t_out = t_out.max(o_t);
+                    }
+                } else if rt == "session_meta" && want_turns {
+                    if let Some(c) = val_str(pl, "cwd") {
+                        if !c.is_empty() {
+                            exp_cwds.push(c);
+                        }
+                    }
+                } else if rt == "response_item" {
+                    let pt = val_str(pl, "type").unwrap_or_default();
+                    let ts_r = val_str(&rec, "timestamp").unwrap_or_default();
+                    if pt == "message" {
+                        let role = val_str(pl, "role").unwrap_or_default();
+                        if role == "assistant" {
+                            reqs += 1;
+                        }
+                        if want_turns {
+                            let txt = strip_boilerplate(&extract_content_text(pl.get("content")));
+                            if !txt.is_empty() {
+                                if role == "user" {
+                                    u_msgs.push(redact_secret_text(&txt, 450, true));
+                                    raw_turns.push(RawTurn {
+                                        role: "user".to_owned(),
+                                        ts: ts_r,
+                                        text: txt,
+                                        ..Default::default()
+                                    });
+                                } else if role == "assistant" {
+                                    a_msgs.push(txt.clone());
+                                    raw_turns.push(RawTurn {
+                                        role: "agent".to_owned(),
+                                        ts: ts_r,
+                                        text: txt,
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    } else if want_turns
+                        && matches!(pt.as_str(), "function_call" | "custom_tool_call")
+                    {
+                        let raw_arg = val_str(pl, "arguments")
+                            .or_else(|| val_str(pl, "input"))
+                            .unwrap_or_default();
+                        let ts_cmd: String = raw_arg.chars().take(200).collect();
+                        if cmds.len() < 20 && !ts_cmd.is_empty() {
+                            cmds.push(ts_cmd.clone());
+                        }
+                        let tsum = summarize_tool_call(
+                            &val_str(pl, "name").unwrap_or_else(|| pt.clone()),
+                            Some(&Value::String(ts_cmd)),
+                            "",
+                            "",
+                        );
+                        if raw_turns.last().is_some_and(|l| l.role == "agent") {
+                            if let Some(last) = raw_turns.last_mut() {
+                                last.tools.push(tsum);
+                            }
+                        } else {
+                            raw_turns.push(RawTurn {
+                                role: "agent".to_owned(),
+                                ts: ts_r,
+                                tools: vec![tsum],
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            });
+            ctx.db_cache.insert(
+                tok_ck,
+                json!({
+                    "size": it.l, "mtimeSec": mt_round,
+                    "in": t_in, "out": t_out, "cache": t_cache, "reqs": reqs
+                }),
+            );
+            (t_in, t_out, t_cache, reqs)
+        };
+
+        let mut eff_in = led_tok
+            .map(|t| t.in_tokens)
+            .filter(|&v| v > 0)
+            .unwrap_or(tok_in);
+        let eff_out = led_tok
+            .map(|t| t.out_tokens)
+            .filter(|&v| v > 0)
+            .unwrap_or(tok_out);
+        let eff_cache = led_tok
+            .map(|t| t.cache_read_tokens)
+            .filter(|&v| v > 0)
+            .unwrap_or(tok_cache);
+        let eff_reqs = led_tok
+            .map(|t| t.requests)
+            .filter(|&v| v > 0)
+            .unwrap_or(reqs_eff);
+        if eff_in == 0 && eff_out == 0 && it.sm.tokens > 0 {
+            eff_in = it.sm.tokens;
+        }
+
+        let ws_can: String;
+        if it.need_extract {
+            let steps_n = steps_eff;
             let mut txts = u_msgs.clone();
             let a_t = a_msgs.len().saturating_sub(6);
             txts.extend(a_msgs[a_t..].iter().cloned());
@@ -559,7 +648,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 workspace: &ws_inferred,
                 title: &it.sm.title,
                 errors: &[],
-                noise_keywords: &[],
+                noise_keywords: ctx.noise_keywords,
             });
             let title_eff = {
                 let t = redact_secret_text(&it.sm.title, 160, true);
@@ -603,6 +692,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 errors_sample: Vec::new(),
             };
             if write_distilled_gz(&digest, &it.distill_gz).is_ok() {
+                new_digests.push(digest);
                 ctx.db_cache.insert(
                     it.ck.clone(),
                     json!({
@@ -624,7 +714,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             } else {
                 vec![it.sm.cwd.clone()]
             };
-            ws_can = infer_workspace_from_texts_with(&thi.c, &exp, ctx.workspace_norm).0;
+            ws_can = infer_workspace_from_texts_with(&cmds, &exp, ctx.workspace_norm).0;
         }
 
         let has_dist = it.distill_gz.is_file();
@@ -638,6 +728,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             it.sm.first_msg.as_str()
         };
         let has_mp_dist = ctx.mp_distill_ids.contains(&it.sid);
+        source_paths.insert(it.sid.clone(), it.sf.display().to_string());
         rows.push(SessionIndexRow {
             agent: ctx.agent_name.to_owned(),
             id: it.sid,
@@ -696,6 +787,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             compact_logical,
             ..Default::default()
         },
+        new_digests,
+        source_paths,
     };
     (rows, stats)
 }

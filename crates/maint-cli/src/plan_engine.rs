@@ -4,12 +4,22 @@ use clap::ValueEnum;
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
 use maint_analytics::dedup::{run_dedup, DedupOpts};
+use maint_analytics::sessions_archive::{
+    restore_cold_session, seal_cold_session, SealedArchiveReceipt,
+};
+use maint_analytics::sessions_catalog::{
+    export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog,
+    resolve_session_source_paths, search_sessions_fts,
+};
+use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sha256_hex_bytes;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
-use maint_win32::wof::{compress_file_lzx, compress_path_tree_lzx};
+use maint_win32::wof::{
+    compress_file_lzx, compress_file_wof, compress_path_tree_lzx, WofAlgorithm,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -19,13 +29,16 @@ const PLAN_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_TTL_MINUTES: i64 = 30;
 const PLAN_KIND_QUARANTINE_CLEAN: &str = "QuarantineClean";
 const PLAN_KIND_LZX_COMPRESS: &str = "LzxCompress";
+const PLAN_KIND_XPRESS4K_COMPRESS: &str = "Xpress4kCompress";
 const PLAN_KIND_REFS_CLONE_DEDUP: &str = "RefsCloneDedup";
+const PLAN_KIND_SEAL_COLD_ARCHIVE: &str = "SealColdArchive";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliPlanTarget {
     Clean,
     Autogc,
     Dedup,
+    Sessions,
     All,
 }
 
@@ -36,6 +49,7 @@ impl CliPlanTarget {
             Self::Clean => "clean",
             Self::Autogc => "autogc",
             Self::Dedup => "dedup",
+            Self::Sessions => "sessions",
             Self::All => "all",
         }
     }
@@ -77,14 +91,26 @@ pub(crate) struct MaintPlan {
     pub fingerprint_sha256: String,
 }
 
+fn default_rollback_kind() -> String {
+    "quarantine".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RollbackItem {
     #[serde(rename = "stepId")]
     pub step_id: String,
+    #[serde(rename = "itemKind", default = "default_rollback_kind")]
+    pub item_kind: String,
     #[serde(rename = "originalPath")]
     pub original_path: String,
-    #[serde(rename = "quarantinedPath")]
+    #[serde(rename = "quarantinedPath", default)]
     pub quarantined_path: String,
+    #[serde(
+        rename = "archiveId",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub archive_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +237,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Optional filters for building remediation and session lifecycle plans.
+pub(crate) struct PlanBuildOpts<'a> {
+    pub main_dir: &'a Path,
+    pub out_dir: &'a Path,
+    pub target: CliPlanTarget,
+    pub categories: &'a [String],
+    pub max_temp_days: i64,
+    pub include_cold_seal: Option<bool>,
+    pub reclaim_categories: &'a [String],
+}
+
 /// Build an immutable, fingerprinted, short-TTL remediation plan without side effects.
 pub(crate) fn build_plan_from_scan(
     main_dir: &Path,
@@ -219,6 +256,24 @@ pub(crate) fn build_plan_from_scan(
     categories: &[String],
     max_temp_days: i64,
 ) -> Result<MaintPlan> {
+    build_plan_from_scan_opts(&PlanBuildOpts {
+        main_dir,
+        out_dir,
+        target,
+        categories,
+        max_temp_days,
+        include_cold_seal: None,
+        reclaim_categories: &[],
+    })
+}
+
+/// Build an immutable remediation plan with full session/tier options.
+pub(crate) fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> {
+    let main_dir = opts.main_dir;
+    let out_dir = opts.out_dir;
+    let target = opts.target;
+    let categories = opts.categories;
+    let max_temp_days = opts.max_temp_days;
     let policy = maint_core::global_policy_pool()
         .snapshot_for(main_dir)?
         .policy;
@@ -350,6 +405,18 @@ pub(crate) fn build_plan_from_scan(
         }
     }
 
+    if matches!(target, CliPlanTarget::Sessions | CliPlanTarget::All) {
+        append_session_plan_steps(
+            main_dir,
+            out_dir,
+            &policy,
+            opts.include_cold_seal,
+            opts.reclaim_categories,
+            &mut steps,
+            &mut next_idx,
+        );
+    }
+
     let created_at_utc = now.to_rfc3339();
     let expires_at_utc = (now + Duration::minutes(DEFAULT_TTL_MINUTES)).to_rfc3339();
     let maint_home_str = main_dir.display().to_string();
@@ -423,7 +490,11 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
     for s in &plan.steps {
         if !matches!(
             s.kind.as_str(),
-            PLAN_KIND_QUARANTINE_CLEAN | PLAN_KIND_LZX_COMPRESS | PLAN_KIND_REFS_CLONE_DEDUP
+            PLAN_KIND_QUARANTINE_CLEAN
+                | PLAN_KIND_LZX_COMPRESS
+                | PLAN_KIND_XPRESS4K_COMPRESS
+                | PLAN_KIND_REFS_CLONE_DEDUP
+                | PLAN_KIND_SEAL_COLD_ARCHIVE
         ) {
             return Err(MaintError::InvalidConfig(format!(
                 "disallowed plan step kind `{}`",
@@ -490,8 +561,10 @@ pub(crate) fn apply_plan_file(
                 move_to_or_from_quarantine(target, &dst)?;
                 rollback_items.push(RollbackItem {
                     step_id: step.step_id.clone(),
+                    item_kind: "quarantine".to_owned(),
                     original_path: step.target_path.clone(),
                     quarantined_path: dst.display().to_string(),
+                    archive_id: String::new(),
                 });
                 step_results.push(json!({
                     "stepId": step.step_id,
@@ -515,6 +588,48 @@ pub(crate) fn apply_plan_file(
                         "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
                     }));
                 }
+            }
+            PLAN_KIND_XPRESS4K_COMPRESS => {
+                if target.is_file() {
+                    let ok = compress_file_wof(target, WofAlgorithm::Xpress4k)?;
+                    step_results.push(json!({
+                        "stepId": step.step_id,
+                        "status": if ok { "COMPRESSED_XPRESS4K" } else { "SKIPPED_WOF" },
+                    }));
+                } else {
+                    step_results.push(json!({
+                        "stepId": step.step_id,
+                        "status": "SKIPPED_NON_FILE",
+                    }));
+                }
+            }
+            PLAN_KIND_SEAL_COLD_ARCHIVE => {
+                let (agent, session_id) = parse_seal_action_id(&step.action_id, &step.step_id);
+                let receipt = seal_cold_session(
+                    out_dir,
+                    agent,
+                    session_id,
+                    &[target.to_path_buf()],
+                    &policy.session_governance.archive_vault,
+                    true,
+                    |p| policy.is_protected_path(p),
+                )?;
+                rollback_items.push(RollbackItem {
+                    step_id: step.step_id.clone(),
+                    item_kind: "sealed_archive".to_owned(),
+                    original_path: step.target_path.clone(),
+                    quarantined_path: String::new(),
+                    archive_id: receipt.archive_id.clone(),
+                });
+                step_results.push(json!({
+                    "stepId": step.step_id,
+                    "status": "SEALED",
+                    "archiveId": receipt.archive_id,
+                    "packPath": receipt.pack_path,
+                    "rawBytes": receipt.raw_bytes,
+                    "packedBytes": receipt.packed_bytes,
+                    "dedupSavedBytes": receipt.dedup_saved_bytes,
+                }));
             }
             PLAN_KIND_REFS_CLONE_DEDUP => {
                 let src = Path::new(&step.action_id);
@@ -624,6 +739,35 @@ pub(crate) fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool
     let mut remaining = Vec::new();
 
     for item in receipt.items {
+        if item.item_kind == "sealed_archive" {
+            if item.archive_id.is_empty() {
+                results.push(json!({ "stepId": item.step_id, "status": "MISSING_ARCHIVE_ID" }));
+                continue;
+            }
+            let rec = restore_cold_session(out_dir, &item.archive_id, dry_run, true, |p| {
+                policy.is_protected_path(p)
+            })?;
+            if dry_run {
+                results.push(json!({
+                    "stepId": item.step_id,
+                    "status": "DRYRUN_RESTORE_ARCHIVE",
+                    "archiveId": rec.archive_id,
+                    "restoredPaths": rec.restored_paths,
+                }));
+                remaining.push(item);
+            } else {
+                restored_cnt += rec.files_restored.max(1);
+                results.push(json!({
+                    "stepId": item.step_id,
+                    "status": "RESTORED_ARCHIVE",
+                    "archiveId": rec.archive_id,
+                    "filesRestored": rec.files_restored,
+                    "verifiedSha256": rec.verified_sha256,
+                    "restoredPaths": rec.restored_paths,
+                }));
+            }
+            continue;
+        }
         let orig = Path::new(&item.original_path);
         let quar = Path::new(&item.quarantined_path);
         policy.ensure_safe_to_delete_tree(orig)?;
@@ -747,6 +891,289 @@ pub(crate) fn cmd_rollback_plan(
     let val = rollback_plan_file(plan_path, out_dir, dry_run)?;
     print_value(&val, format, agent_summary)?;
     Ok(0)
+}
+
+pub(crate) struct SessionLifecycleOpts<'a> {
+    pub out_dir: &'a Path,
+    pub policy: &'a Policy,
+    pub mode: &'a str,
+    pub agent: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub archive_id: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub sources: &'a [PathBuf],
+    pub allow_mut: bool,
+}
+
+fn parse_seal_action_id<'a>(action_id: &'a str, fallback_id: &'a str) -> (&'a str, &'a str) {
+    let trimmed = action_id.strip_prefix("seal:").unwrap_or(action_id);
+    if let Some((agent, sid)) = trimmed.split_once(':') {
+        let a = if agent.trim().is_empty() {
+            "unknown"
+        } else {
+            agent.trim()
+        };
+        let s = if sid.trim().is_empty() {
+            fallback_id
+        } else {
+            sid.trim()
+        };
+        (a, s)
+    } else {
+        ("unknown", fallback_id)
+    }
+}
+
+fn append_session_plan_steps(
+    main_dir: &Path,
+    out_dir: &Path,
+    policy: &Policy,
+    include_cold_seal: Option<bool>,
+    reclaim_categories: &[String],
+    steps: &mut Vec<PlanStep>,
+    next_idx: &mut usize,
+) {
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let Ok(summary) = run_unified_pipeline(&UnifiedPipelineOpts {
+        mode: "audit",
+        home: &home,
+        out_dir,
+        policy_cfg: &policy.gemini_governance,
+        main_dir: Some(main_dir),
+        policy: Some(policy),
+        skip_magpie: true,
+        magpie_csv_file: None,
+        full_ledger_sync: false,
+    }) else {
+        return;
+    };
+
+    let cat_match = |cat: &str| -> bool {
+        reclaim_categories.is_empty()
+            || reclaim_categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(cat))
+    };
+    let already_targeted = |existing: &[PlanStep], path: &str| -> bool {
+        existing
+            .iter()
+            .any(|s| s.target_path.eq_ignore_ascii_case(path))
+    };
+
+    for cand in &summary.reclaim_candidates {
+        if !cat_match(&cand.rule_id) || already_targeted(steps, &cand.path) {
+            continue;
+        }
+        let p = Path::new(&cand.path);
+        if cand.action_kind == "QuarantineClean" && cand.safe_auto {
+            if policy.ensure_safe_to_delete_tree(p).is_err() {
+                continue;
+            }
+            steps.push(PlanStep {
+                step_id: format!("S{:03}", *next_idx),
+                kind: PLAN_KIND_QUARANTINE_CLEAN.to_owned(),
+                tier: "T1_USER_AUTO_SAFE".to_owned(),
+                action_id: cand.rule_id.clone(),
+                target_path: cand.path.clone(),
+                estimated_mb: cand.mb.max(0.01),
+                safe_auto: true,
+            });
+            *next_idx += 1;
+        } else if cand.action_kind == "SealColdArchive"
+            && include_cold_seal.unwrap_or(policy.session_governance.archive_vault.enabled)
+            && policy.ensure_unprotected(p).is_ok()
+        {
+            let sid = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("cand-{}", *next_idx));
+            steps.push(PlanStep {
+                step_id: format!("S{:03}", *next_idx),
+                kind: PLAN_KIND_SEAL_COLD_ARCHIVE.to_owned(),
+                tier: "T2_USER_APPROVAL_GATED".to_owned(),
+                action_id: format!("seal:{}:{sid}", cand.agent),
+                target_path: cand.path.clone(),
+                estimated_mb: cand.mb.max(0.01),
+                safe_auto: false,
+            });
+            *next_idx += 1;
+        }
+    }
+
+    if reclaim_categories.is_empty() || cat_match("wof") {
+        for path_str in &summary.lzx_pending_paths {
+            if already_targeted(steps, path_str) {
+                continue;
+            }
+            let p = Path::new(path_str);
+            if policy.ensure_unprotected(p).is_err() || !p.is_file() {
+                continue;
+            }
+            let is_sqlite = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(e.to_ascii_lowercase().as_str(), "db" | "sqlite" | "sqlite3")
+            });
+            let logical_mb = fs::metadata(p)
+                .map(|m| ((m.len() as f64 * 0.45 / 1_048_576.0) * 100.0).round() / 100.0)
+                .unwrap_or(0.01)
+                .max(0.01);
+            steps.push(PlanStep {
+                step_id: format!("S{:03}", *next_idx),
+                kind: if is_sqlite {
+                    PLAN_KIND_XPRESS4K_COMPRESS.to_owned()
+                } else {
+                    PLAN_KIND_LZX_COMPRESS.to_owned()
+                },
+                tier: "T1_USER_AUTO_SAFE".to_owned(),
+                action_id: if is_sqlite {
+                    "wof.sqlite.xpress4k".to_owned()
+                } else {
+                    "wof.session.lzx".to_owned()
+                },
+                target_path: path_str.clone(),
+                estimated_mb: logical_mb,
+                safe_auto: true,
+            });
+            *next_idx += 1;
+        }
+    }
+
+    if include_cold_seal.unwrap_or(policy.session_governance.archive_vault.enabled) {
+        let min_cold_secs =
+            i64::from(policy.session_governance.archive_vault.min_cold_days.max(7)) * 86_400;
+        let cutoff_ts = Utc::now().timestamp().saturating_sub(min_cold_secs);
+        if let Ok(con) = open_sessions_catalog(out_dir) {
+            if let Ok(rows) = list_active_cold_candidates(&con, 64) {
+                for row in rows {
+                    if already_targeted(steps, &row.source_path) {
+                        continue;
+                    }
+                    let parsed_ts = row
+                        .last_modified_ts
+                        .parse::<i64>()
+                        .ok()
+                        .or_else(|| {
+                            DateTime::parse_from_rfc3339(&row.last_modified_ts)
+                                .ok()
+                                .map(|dt| dt.timestamp())
+                        })
+                        .unwrap_or(i64::MAX);
+                    if parsed_ts > cutoff_ts {
+                        continue;
+                    }
+                    let p = Path::new(&row.source_path);
+                    if !p.exists() || policy.ensure_unprotected(p).is_err() {
+                        continue;
+                    }
+                    steps.push(PlanStep {
+                        step_id: format!("S{:03}", *next_idx),
+                        kind: PLAN_KIND_SEAL_COLD_ARCHIVE.to_owned(),
+                        tier: "T2_USER_APPROVAL_GATED".to_owned(),
+                        action_id: format!("seal:{}:{}", row.agent, row.session_id),
+                        target_path: row.source_path,
+                        estimated_mb: row.logical_mb.max(0.01),
+                        safe_auto: false,
+                    });
+                    *next_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Shared CLI & MCP dispatcher for session catalog FTS5 search, IR export, Level 4 seal, and lossless restore.
+pub(crate) fn run_session_lifecycle_op(opts: &SessionLifecycleOpts<'_>) -> Result<Value> {
+    if let Some(q) = opts.query.map(str::trim).filter(|s| !s.is_empty()) {
+        let con = open_sessions_catalog(opts.out_dir)?;
+        let hits = search_sessions_fts(&con, q, opts.agent, 50)?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "search",
+            "query": q,
+            "agent": opts.agent,
+            "count": hits.len(),
+            "hits": hits,
+        }));
+    }
+    match opts.mode {
+        "export-ir" => {
+            let con = open_sessions_catalog(opts.out_dir)?;
+            let ir_path = maint_core::config::OutPaths::new(opts.out_dir).sessions_ir_jsonl();
+            let count = export_normalized_ir_jsonl(&con, &ir_path)?;
+            Ok(json!({
+                "ok": true,
+                "mode": "export-ir",
+                "irPath": ir_path.display().to_string(),
+                "exportedRows": count,
+            }))
+        }
+        "seal" => {
+            let sid = opts
+                .session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MaintError::InvalidConfig("seal mode requires `sessionId`".to_owned())
+                })?;
+            let (resolved_agent, resolved_sources) = if opts.sources.is_empty() {
+                let con = open_sessions_catalog(opts.out_dir)?;
+                resolve_session_source_paths(&con, sid, opts.agent)?
+            } else {
+                (
+                    opts.agent.unwrap_or("unknown").to_owned(),
+                    opts.sources.to_vec(),
+                )
+            };
+            if resolved_sources.is_empty() {
+                return Err(MaintError::InvalidConfig(format!(
+                    "no existing source files resolved for session `{sid}`"
+                )));
+            }
+            for p in &resolved_sources {
+                opts.policy.ensure_unprotected(p)?;
+            }
+            if !opts.allow_mut {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "seal",
+                    "dryRun": true,
+                    "status": "REQUIRES_APPROVE_AND_NO_DRYRUN",
+                    "agent": resolved_agent,
+                    "sessionId": sid,
+                    "sources": resolved_sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                }));
+            }
+            opts.policy.require_mutation_safelist()?;
+            let receipt: SealedArchiveReceipt = seal_cold_session(
+                opts.out_dir,
+                &resolved_agent,
+                sid,
+                &resolved_sources,
+                &opts.policy.session_governance.archive_vault,
+                true,
+                |p| opts.policy.is_protected_path(p),
+            )?;
+            Ok(serde_json::to_value(receipt)?)
+        }
+        "restore" => {
+            let aid = opts
+                .archive_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MaintError::InvalidConfig("restore mode requires `archiveId`".to_owned())
+                })?;
+            if opts.allow_mut {
+                opts.policy.require_mutation_safelist()?;
+            }
+            let receipt = restore_cold_session(opts.out_dir, aid, !opts.allow_mut, true, |p| {
+                opts.policy.is_protected_path(p)
+            })?;
+            Ok(serde_json::to_value(receipt)?)
+        }
+        other => Err(MaintError::InvalidConfig(format!(
+            "unsupported session lifecycle mode `{other}`"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -936,5 +1363,83 @@ mod tests {
         .is_ok());
         let forged_err = apply_plan_file(&forged_path, &out_dir, false, true);
         assert_eq!(forged_err.err().map(|e| e.exit_code()), Some(30));
+    }
+
+    #[test]
+    fn seal_cold_archive_plan_apply_and_lossless_rollback_succeeds() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        let Some(dir) = td else { return };
+        let home = dir.path().join("home");
+        let out_dir = dir.path().join("out");
+        let cold_session_file = dir.path().join("cold-session-1.jsonl");
+        let payload = br#"{"role":"user","text":"Explain lossless cold session sealing"}
+{"role":"agent","text":"FastCDC chunks + trained Zstd dictionary with SHA-256 verification."}
+"#;
+        assert!(fs::write(&cold_session_file, payload).is_ok());
+
+        let reg = build_capability_registry(ProbeSnapshot {
+            maint_home: home.clone(),
+            home_source: "test".to_owned(),
+            out_dir: out_dir.clone(),
+            system_drive: "C:".to_owned(),
+            ..Default::default()
+        });
+        assert!(init_maint_home(&home, &reg, true).is_ok());
+
+        let now = Utc::now();
+        let steps = vec![PlanStep {
+            step_id: "S001".to_owned(),
+            kind: PLAN_KIND_SEAL_COLD_ARCHIVE.to_owned(),
+            tier: "T2_USER_APPROVAL_GATED".to_owned(),
+            action_id: "seal:codex:sess-cold-001".to_owned(),
+            target_path: cold_session_file.display().to_string(),
+            estimated_mb: 0.01,
+            safe_auto: false,
+        }];
+        let created_str = now.to_rfc3339();
+        let expires_str = (now + Duration::minutes(15)).to_rfc3339();
+        let home_str = home.display().to_string();
+        let out_str = out_dir.display().to_string();
+        let fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-seal-test-1",
+            created_at_utc: &created_str,
+            expires_at_utc: &expires_str,
+            maint_home: &home_str,
+            out_dir: &out_str,
+            target: "sessions",
+            steps: &steps,
+        })
+        .ok()
+        .unwrap_or_default();
+        let plan = MaintPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-seal-test-1".to_owned(),
+            created_at_utc: created_str,
+            expires_at_utc: expires_str,
+            maint_home: home_str,
+            out_dir: out_str,
+            target: "sessions".to_owned(),
+            steps,
+            fingerprint_sha256: fp,
+        };
+        let plan_path = out_dir.join("seal-plan.json");
+        assert!(write_atomic_utf8(
+            &plan_path,
+            &serde_json::to_string_pretty(&plan).unwrap_or_default()
+        )
+        .is_ok());
+
+        let applied = apply_plan_file(&plan_path, &out_dir, false, true);
+        assert!(applied.is_ok());
+        assert!(!cold_session_file.exists());
+
+        let rolled_back = rollback_plan_file(&plan_path, &out_dir, false);
+        assert!(rolled_back.is_ok());
+        assert_eq!(
+            fs::read(&cold_session_file).ok().as_deref(),
+            Some(payload.as_slice())
+        );
     }
 }

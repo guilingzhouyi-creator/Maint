@@ -345,12 +345,17 @@ fn compact_paths_lzx_detailed(
                         };
                     }
                     let algo = if wof_mode == "adaptive" {
-                        if matches!(
-                            src.as_str(),
-                            "antigravity" | "magpieRequestArchive" | "codex" | "claude"
-                        ) {
+                        let is_db = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                            e.eq_ignore_ascii_case("db")
+                                || e.eq_ignore_ascii_case("sqlite")
+                                || e.eq_ignore_ascii_case("sqlite3")
+                        });
+                        if is_db {
+                            WofAlgorithm::Xpress4k
+                        } else if !p.is_dir() {
                             WofAlgorithm::Lzx
                         } else {
+                            let _ = src;
                             WofAlgorithm::Xpress8k
                         }
                     } else {
@@ -695,7 +700,7 @@ pub(super) fn execute_candidates_and_lzx(
             || opts.auto_safe_tier1
             || policy.autogc.auto_safe_tier1);
     let pipe_mode = if allow_session_exec && !opts.compact_only {
-        "clean"
+        policy.session_governance.resolved_autogc_distill_mode()
     } else {
         "audit-only"
     };

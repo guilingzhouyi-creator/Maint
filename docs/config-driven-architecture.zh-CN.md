@@ -18,6 +18,7 @@
 | `policy.local.json` | Dev Drive 盘符（`dev_drive_root`）、附加保护前缀、自定义 Zone/Rule/AutoGC 路径、预设覆盖 | **本机私有**（升级永不覆盖） | 对 `policy.json` 执行深合并 |
 | `logging-policy.json` (+ `.local.json`) | 日志轮转、保留天数、脱敏策略 | 通用 + 本机局部覆盖 | `cached_logging_policy(home)`（`GLOBAL_LOGGING_POLICY_CACHE`） |
 | `governance-matrix.json` | 全部 `22` 条 `CON-*` 规则元数据 | 通用 SSOT（`ssot_drift` 测试保障） | `cached_governance_matrix` |
+| `agent_catalog.default.json`（+ `session_governance`） | 声明式多助手解析规则、L1–L4 回收规则、FastCDC/Zstd 归档金库与网关互操作配置 | 通用 SSOT + 本机局部覆盖 | `load_agent_catalog_doc`（`SessionGovernanceCfg`） |
 | `elevation-registry.json` | 基于本机能力动态派生的受控管理员任务表 | 由宿主能力推导 | `ElevationRegistry::load` |
 | `ports.json` (+ `dns-doh-config.json`) | 可选规范化端口段、客户端绑定与 DoH 模板 | **仅显式启用后生成** | `cached_ports_config`、`cached_doh_config` |
 
@@ -85,6 +86,8 @@ flowchart LR
 - **CLI**：`maint init --discover`（自动探测本机可选工具/助手存储并迁移至 `policy.local.json`）、`maint zones list`、`maint zones probe --path <DIR>`、`maint zones discover-autogc`、`maint zones register-autogc --json-file <SPEC>`、`maint zones unregister-autogc --id <ID>`。
 - **MCP（`maint_zones` + 按需暴露的 `maint_extensions`）**：
   - `maint_zones` 提供 `validate`、`probe_candidate`、`discover_autogc_paths`、`register_zone`、`register_rule`、`register_autogc_path` 与 `set_wsl_policy` / `set_autogc_policy`。
-  - `maint_extensions` 在已启用扩展、`mcp.extensions_exposure="always"` 或 `Full` 模式下动态露出（且默认提供只读 `maint_inspect(target="extensions")`），支持 `discover_optional`、`apply_discovered`、`upsert_adapter`/`toggle_adapter`、`upsert_custom_measure`（严格拒绝 `cmd`/`powershell`/`pwsh` 与 Shell 元字符）及 `set_component_policy`——全部默认 `dryRun: true`，受 `Policy::validate()` 与 `PathPrefixTrie` 双重保护。
+  - `maint_extensions` 在已启用扩展、`mcp.extensions_exposure="always"` 或 `Full` 模式下动态露出（且默认提供只读 `maint_inspect(target="extensions")`），支持 `discover_optional`、`apply_discovered`、`upsert_adapter`/`toggle_adapter`、`upsert_custom_measure`（严格拒绝 `cmd`/`powershell`/`pwsh` 与 Shell 元字符）及 `set_component_policy`（含 `session_governance`）——全部默认 `dryRun: true`，受只读 SQL `SELECT` 校验（`validate_readonly_select_sql`）、`Policy::validate()` 与 `PathPrefixTrie` 三重保护。
+- **四级无损优先 AI 会话全生命周期治理（`agent_catalog.default.json` + `session_governance`）**：
+  - 源码核心彻底剥离固定 Agent 名称、私人课程噪点词与第三方网关硬编码：当 `adapter_discovery_mode = "auto_present_readonly"` 时自动以只读模式接管本机存在的多助手目录，驱动 L1（面向 SQLite 的 WAL 检查+`XPRESS4K` 与顺序文件 `LZX` 无损透明压缩）、L2（可回滚 `QuarantineClean` 派生冗余清理）、L3（`sessions-catalog.sqlite` FTS5 全文检索 + `sessions-ir.jsonl` 开放规范化 IR 导出）及 L4（`FastCDC` + 训练 Zstd 字典 `.maintpack` 超冷封存与 SHA-256 一键无损还原）。
 - **可选内存与 WSL 分级回收覆盖配置（`policy.local.json`）**：
   - 源码默认保持 `wsl_governor.enable_gentle_drop_caches`、`runtime_monitoring.enable_idle_ws_trim`、`runtime_monitoring.enable_low_priority_standby_rescue` 与 `wsl_governor.ignored_daemon_args_patterns` 处于中立关闭态；本机可在 `policy.local.json` 中显式开启（配合 `maint init --discover` 自动发现运行中 WSL 常驻垫片及 `runtime_monitoring.extra_orphan_rules`），实现无硬编码的分级自动回收。

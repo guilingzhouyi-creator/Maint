@@ -206,7 +206,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         kind: ReportCmd,
     },
-    /// Run unified AI assistant session distillation, SQLite token ledger sync, and cleanup pipeline
+    /// Run unified AI assistant session distillation, catalog FTS5 search/seal/restore/IR export, and cleanup pipeline
     Distill {
         #[arg(long, default_value = "clean")]
         mode: String,
@@ -216,6 +216,18 @@ pub(crate) enum Cmd {
         full_ledger_sync: bool,
         #[arg(long)]
         json_only: bool,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long)]
+        export_ir: bool,
+        #[arg(long)]
+        seal_session: Option<String>,
+        #[arg(long)]
+        restore_archive: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        sources: Vec<PathBuf>,
     },
     /// Collect multi-assistant context telemetry and write `context-audit-latest.{json,md}`
     Context {

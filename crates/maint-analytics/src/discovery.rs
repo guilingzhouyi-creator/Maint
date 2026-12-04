@@ -4,8 +4,8 @@ use maint_core::capabilities::{
     WindowsOptimizationCapability,
 };
 use maint_core::config::{
-    expand_env_vars, AgentAdapterSpec, ContextGovCfg, InferenceGovCfg, MemoryBridgeCfg,
-    MonitoredPluginSpec, Policy, WslGovCfg,
+    default_agent_catalog_doc, expand_env_vars, load_agent_catalog_doc, AgentAdapterSpec,
+    ContextGovCfg, InferenceGovCfg, MemoryBridgeCfg, MonitoredPluginSpec, Policy, WslGovCfg,
 };
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
@@ -285,28 +285,23 @@ pub fn probe_capabilities(
     };
 
     let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let localapp = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default());
-    let store_candidates = [
-        ("antigravity", home_dir.join(r".gemini\antigravity")),
-        ("antigravity-ide", home_dir.join(r".gemini\antigravity-ide")),
-        ("codex", home_dir.join(".codex")),
-        ("codex-vscode", home_dir.join(".codex-vscode")),
-        ("opencode", home_dir.join(r".local\share\opencode")),
-        ("zcode", home_dir.join(".zcode")),
-        ("workbuddy", home_dir.join(".workbuddy")),
-        ("dsh", home_dir.join(".dsh")),
-        ("claude", home_dir.join(".claude")),
-        ("gemini-cli", localapp.join("gemini-cli")),
-        ("cursor", home_dir.join(".cursor")),
-        ("windsurf", home_dir.join(".windsurf")),
-        ("vscode", home_dir.join(".vscode")),
-    ];
-    let mut agent_stores: Vec<DiscoveredAgentStore> = store_candidates
-        .into_iter()
-        .map(|(id, p)| DiscoveredAgentStore {
-            id: id.to_owned(),
-            present: p.is_dir(),
-            path: p.display().to_string(),
+    let cat_doc = load_agent_catalog_doc(Some(&res.main_dir))
+        .unwrap_or_else(|_| default_agent_catalog_doc().clone());
+    let mut agent_stores: Vec<DiscoveredAgentStore> = cat_doc
+        .adapters
+        .iter()
+        .filter_map(|ad| {
+            let first_raw = ad.store_paths.first()?;
+            let expanded = expand_home_rel_probe(first_raw, &home_dir);
+            let present = ad
+                .store_paths
+                .iter()
+                .any(|raw| expand_home_rel_probe(raw, &home_dir).is_dir());
+            Some(DiscoveredAgentStore {
+                id: ad.id.clone(),
+                present,
+                path: expanded.display().to_string(),
+            })
         })
         .collect();
     if let Some(pol) = policy.as_ref() {
@@ -408,35 +403,10 @@ pub struct ExtensionDiscoveryReport {
     pub notes: Vec<String>,
 }
 
-fn known_discoverable_adapters() -> Vec<AgentAdapterSpec> {
-    maint_core::config::catalog::KNOWN_AGENT_STORE_SPECS
-        .iter()
-        .map(|s| AgentAdapterSpec {
-            id: s.id.to_owned(),
-            kind: s.kind.to_owned(),
-            label: s.label.to_owned(),
-            store_paths: s.store_paths.iter().map(|p| (*p).to_owned()).collect(),
-            bin_paths: s.bin_paths.iter().map(|p| (*p).to_owned()).collect(),
-            extra_cache_dirs: s.extra_cache_dirs.iter().map(|p| (*p).to_owned()).collect(),
-            worktree_dirs: s.worktree_dirs.iter().map(|p| (*p).to_owned()).collect(),
-            archive_dirs: s.archive_dirs.iter().map(|p| (*p).to_owned()).collect(),
-            log_dirs: s.log_dirs.iter().map(|p| (*p).to_owned()).collect(),
-            auth_rel_paths: s.auth_rel_paths.iter().map(|p| (*p).to_owned()).collect(),
-            vendor_safelist_names: s
-                .vendor_safelist_names
-                .iter()
-                .map(|p| (*p).to_owned())
-                .collect(),
-            db_rel: s.db_rel.to_owned(),
-            rollout_rel: s.rollout_rel.to_owned(),
-            db_warn_mb: s.db_warn_mb,
-            log_prune_days: s.log_prune_days,
-            archive_compact_days: s.archive_compact_days,
-            archive_prune_days: s.archive_prune_days,
-            lzx_compress_enabled: s.lzx_compress_enabled,
-            enabled: true,
-        })
-        .collect()
+fn known_discoverable_adapters(main_dir: &Path) -> Vec<AgentAdapterSpec> {
+    load_agent_catalog_doc(Some(main_dir))
+        .map(|d| d.adapters)
+        .unwrap_or_else(|_| default_agent_catalog_doc().adapters.clone())
 }
 
 #[inline]
@@ -459,7 +429,7 @@ pub fn discover_suggested_extensions(
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join(r"AppData\Roaming"));
 
-    for ad in known_discoverable_adapters() {
+    for ad in known_discoverable_adapters(main_dir) {
         let present = ad
             .store_paths
             .iter()

@@ -328,6 +328,8 @@ pub fn collect_antigravity_family(
     let (mut distilled_cnt, mut newly_distilled, mut gob_matched, mut exec_meta_tot) =
         (0usize, 0usize, 0usize, 0u64);
     let mut tf_seen: HashSet<String> = HashSet::new();
+    let mut new_digests = Vec::new();
+    let mut source_paths: HashMap<String, String> = HashMap::new();
     let mut rows: Vec<SessionIndexRow> = Vec::with_capacity(scanned.len());
 
     for sc in scanned {
@@ -452,6 +454,7 @@ pub fn collect_antigravity_family(
                 signal_score = d_out.signal_score;
                 kind_hint = d_out.kind_hint;
                 ws_canonical = d_out.ws_canonical;
+                new_digests.push(d_out.digest);
                 ctx.db_cache.insert(
                     sig_key,
                     serde_json::json!({
@@ -532,7 +535,8 @@ pub fn collect_antigravity_family(
 
         if age_days >= comp_days && !is_hot {
             if let Some(ref dp) = sc.db_path {
-                if sc.db_l >= 524_288 && !sc.db_comp {
+                if sc.db_l >= 524_288 && !sc.db_comp && !maint_win32::sqlite_has_active_sidecar(dp)
+                {
                     cands.compact_paths.push(dp.display().to_string());
                     cands.compact_logical += sc.db_l;
                 }
@@ -555,6 +559,9 @@ pub fn collect_antigravity_family(
             ws_canonical
         };
         let _ = roots_flag;
+        if let Some(sp) = sc.db_path.as_ref().or(sc.b_path.as_ref()) {
+            source_paths.insert(sc.uid.clone(), sp.display().to_string());
+        }
         rows.push(SessionIndexRow {
             agent: ctx.agent_name.to_owned(),
             id: sc.uid,
@@ -611,6 +618,8 @@ pub fn collect_antigravity_family(
         magpie_gob_matched: gob_matched,
         exec_meta_bytes: exec_meta_tot,
         candidates: cands,
+        new_digests,
+        source_paths,
     };
     (rows, stats)
 }

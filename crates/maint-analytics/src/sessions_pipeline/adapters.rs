@@ -9,12 +9,29 @@ use crate::sessions_other::{
     collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
 };
 use crate::usage_ledger::LedgerSessionTokens;
-use maint_core::config::{AgentAdapterSpec, GeminiGovCfg, Policy};
+use maint_core::config::{
+    default_agent_catalog_doc, load_agent_catalog_doc, ActionTier, AgentAdapterSpec, GeminiGovCfg,
+    Policy,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimCandidateItem {
+    pub rule_id: String,
+    pub agent: String,
+    pub title: String,
+    pub path: String,
+    pub bytes: u64,
+    pub mb: f64,
+    pub action_kind: String,
+    pub tier: String,
+    pub safe_auto: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MagpieRequestArchiveCands {
@@ -143,40 +160,83 @@ pub(super) fn scan_agent_archive_dirs(
     }
 }
 
-pub(super) fn load_magpie_tracking(
+pub(super) fn load_gateway_tracking(
     adapters: &[AgentAdapterSpec],
     home: &Path,
     roam_app: &Path,
+    policy: Option<&Policy>,
 ) -> (HashSet<String>, HashSet<String>) {
     let mut distill_ids = HashSet::new();
     let mut gob_stems = HashSet::new();
-    let Some(mp) = adapters
-        .iter()
-        .find(|a| a.enabled && a.id.eq_ignore_ascii_case("magpie"))
-    else {
-        return (distill_ids, gob_stems);
-    };
-    for raw in &mp.store_paths {
-        let base = expand_adapter_path(raw, home, roam_app);
-        let dp = base.join("distill.json");
-        if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
-            if let Some(done) = obj.get("done").and_then(Value::as_object) {
-                for k in done.keys() {
-                    if let Some((_, tail)) = k.split_once('/') {
-                        distill_ids.insert(tail.to_owned());
+    let mut loaded_from_cfg = false;
+
+    if let Some(pol) = policy {
+        for gw in &pol.session_governance.gateway_interop {
+            if !gw.enabled {
+                continue;
+            }
+            loaded_from_cfg = true;
+            if !gw.tracking_distill_json.trim().is_empty() {
+                let dp = expand_adapter_path(&gw.tracking_distill_json, home, roam_app);
+                if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
+                    if let Some(done) = obj.get("done").and_then(Value::as_object) {
+                        for k in done.keys() {
+                            if let Some((_, tail)) = k.split_once('/') {
+                                distill_ids.insert(tail.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if !gw.calls_cache_dir.trim().is_empty() {
+                let cdir = expand_adapter_path(&gw.calls_cache_dir, home, roam_app);
+                let ext_want = gw.calls_cache_ext.trim().trim_start_matches('.');
+                if let Ok(rd) = std::fs::read_dir(&cdir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let ext_ok = ext_want.is_empty()
+                            || p.extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case(ext_want));
+                        if ext_ok {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                gob_stems.insert(stem.to_owned());
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    for raw in &mp.extra_cache_dirs {
-        let c15 = expand_adapter_path(raw, home, roam_app).join("calls-v15");
-        if let Ok(rd) = std::fs::read_dir(&c15) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("gob") {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        gob_stems.insert(stem.to_owned());
+
+    if !loaded_from_cfg {
+        if let Some(mp) = adapters
+            .iter()
+            .find(|a| a.enabled && a.id.eq_ignore_ascii_case("magpie"))
+        {
+            for raw in &mp.store_paths {
+                let base = expand_adapter_path(raw, home, roam_app);
+                let dp = base.join("distill.json");
+                if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
+                    if let Some(done) = obj.get("done").and_then(Value::as_object) {
+                        for k in done.keys() {
+                            if let Some((_, tail)) = k.split_once('/') {
+                                distill_ids.insert(tail.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            for raw in &mp.extra_cache_dirs {
+                let c15 = expand_adapter_path(raw, home, roam_app).join("calls-v15");
+                if let Ok(rd) = std::fs::read_dir(&c15) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.extension().and_then(|s| s.to_str()) == Some("gob") {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                gob_stems.insert(stem.to_owned());
+                            }
+                        }
                     }
                 }
             }
@@ -214,16 +274,73 @@ pub fn default_agent_adapters() -> Vec<AgentAdapterSpec> {
     Vec::new()
 }
 
-/// Resolve active agent adapters strictly from `policy.agent_adapters`.
+/// Resolve active agent adapters strictly from `policy.agent_adapters` when non-empty,
+/// or automatically discover present built-in catalog adapters under `session_governance.adapter_discovery_mode = "auto_present_readonly"`.
+#[must_use]
+pub fn resolve_effective_adapters_for_home(
+    policy: Option<&Policy>,
+    home: &Path,
+    roam_app: &Path,
+    main_dir: Option<&Path>,
+) -> Vec<AgentAdapterSpec> {
+    let cat_doc = main_dir
+        .and_then(|d| load_agent_catalog_doc(Some(d)).ok())
+        .unwrap_or_else(|| default_agent_catalog_doc().clone());
+    let configured = policy.map(|p| p.agent_adapters.as_slice()).unwrap_or(&[]);
+    if !configured.is_empty() {
+        return configured
+            .iter()
+            .filter(|a| a.enabled)
+            .cloned()
+            .map(|mut a| {
+                if let Some(base) = cat_doc
+                    .adapters
+                    .iter()
+                    .find(|d| d.id.eq_ignore_ascii_case(&a.id))
+                {
+                    if a.parser.is_none() {
+                        a.parser = base.parser.clone();
+                    }
+                    if a.compression.is_none() {
+                        a.compression = base.compression.clone();
+                    }
+                    if a.reclaim_rules.is_empty() {
+                        a.reclaim_rules = base.reclaim_rules.clone();
+                    }
+                }
+                a
+            })
+            .collect();
+    }
+
+    let auto_present = policy.is_none_or(|p| p.session_governance.is_auto_present_readonly());
+    if !auto_present || home.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    cat_doc
+        .adapters
+        .into_iter()
+        .filter(|ad| {
+            ad.enabled
+                && ad
+                    .store_paths
+                    .iter()
+                    .chain(ad.archive_dirs.iter())
+                    .any(|raw| expand_adapter_path(raw, home, roam_app).exists())
+        })
+        .collect()
+}
+
+/// Resolve active agent adapters from `policy.agent_adapters` (or auto-present host catalog when configured).
 #[must_use]
 pub fn resolve_effective_adapters(policy: Option<&Policy>) -> Vec<AgentAdapterSpec> {
-    policy
-        .map(|p| p.agent_adapters.as_slice())
-        .unwrap_or(&[])
-        .iter()
-        .filter(|a| a.enabled)
-        .cloned()
-        .collect()
+    let home = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let roam = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+    resolve_effective_adapters_for_home(policy, &home, &roam, None)
 }
 
 pub(super) fn expand_adapter_path(raw: &str, home: &Path, roam_app: &Path) -> PathBuf {
@@ -276,8 +393,16 @@ pub(super) fn collect_by_adapter_specs(
             .map(|p| expand_adapter_path(p, args.home, args.roam_app))
             .find(|p| p.exists());
 
-        match spec.kind.to_ascii_lowercase().as_str() {
-            "antigravity" => {
+        let driver = spec
+            .parser
+            .as_ref()
+            .map(|p| p.driver.as_str())
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or(spec.kind.as_str())
+            .to_ascii_lowercase();
+
+        match driver.as_str() {
+            "antigravity" | "protobuf_plus_jsonl" => {
                 let mut ctx = AntigravityCollectCtx {
                     agent_name: &spec.id,
                     base_dir: &base_dir,
@@ -305,6 +430,7 @@ pub(super) fn collect_by_adapter_specs(
                     mode: args.mode,
                     hot_days: args.hot_days,
                     comp_days: args.comp_days,
+                    noise_keywords: args.noise_keywords,
                     gob_stems: args.gob_stems,
                     mp_distill_ids: args.mp_distill_ids,
                     distilled_root: args.distilled_root,
@@ -316,13 +442,14 @@ pub(super) fn collect_by_adapter_specs(
                 all_rows.extend(r);
                 agent_stats.push(s);
             }
-            "workbuddy" | "dsh" | "codex_compact" => {
+            "workbuddy" | "dsh" | "codex_compact" | "jsonl_turns" | "jsonl_zst" => {
                 let mut ctx = CodexCollectCtx {
                     agent_name: &spec.id,
                     base_dir: &base_dir,
                     mode: args.mode,
                     hot_days: args.hot_days,
                     comp_days: args.comp_days,
+                    noise_keywords: args.noise_keywords,
                     gob_stems: args.gob_stems,
                     mp_distill_ids: args.mp_distill_ids,
                     distilled_root: args.distilled_root,
@@ -334,7 +461,7 @@ pub(super) fn collect_by_adapter_specs(
                 all_rows.extend(r);
                 agent_stats.push(s);
             }
-            "sqlite" => {
+            "sqlite" | "sqlite_query" => {
                 let db_cands: Vec<&str> = spec
                     .db_rel
                     .split(['|', ','])
@@ -363,6 +490,7 @@ pub(super) fn collect_by_adapter_specs(
                     mode: args.mode,
                     hot_days: args.hot_days,
                     comp_days: args.comp_days,
+                    noise_keywords: args.noise_keywords,
                     gob_stems: args.gob_stems,
                     mp_distill_ids: args.mp_distill_ids,
                     distilled_root: args.distilled_root,
@@ -384,6 +512,313 @@ pub(super) fn collect_by_adapter_specs(
     }
 
     (all_rows, agent_stats)
+}
+
+/// Match simple `*`, `**`, and `?` globs case-insensitively against slash-normalized relative paths.
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p_norm = pattern.trim().replace('\\', "/").to_ascii_lowercase();
+    let t_norm = text.trim().replace('\\', "/").to_ascii_lowercase();
+    if p_norm.is_empty() {
+        return false;
+    }
+    let pb: Vec<char> = p_norm.chars().collect();
+    let tb: Vec<char> = t_norm.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == '?' || pb[pi] == tb[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pb.len() && pb[pi] == '*' {
+            while pi < pb.len() && pb[pi] == '*' {
+                pi += 1;
+            }
+            if pi < pb.len() && pb[pi] == '/' {
+                // Allow `**/` to match zero or more directories cleanly.
+                star_p = Some(pi);
+                star_t = ti;
+                pi += 1;
+            } else {
+                star_p = Some(pi);
+                star_t = ti;
+            }
+        } else if let Some(sp) = star_p {
+            pi = sp;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && (pb[pi] == '*' || pb[pi] == '/') {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+/// Convert legacy structured per-agent reclaim buckets + archive prune files + declarative
+/// `AgentAdapterSpec::reclaim_rules` into unified `ReclaimCandidateItem`s cleanly.
+pub(super) fn collect_reclaim_candidates(
+    adapters: &[AgentAdapterSpec],
+    home: &Path,
+    roam_app: &Path,
+    now_ts: f64,
+    agent_stats: &[AgentStats],
+    ra_cands: &MagpieRequestArchiveCands,
+) -> Vec<ReclaimCandidateItem> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_item = |rule_id: &str,
+                         agent: &str,
+                         title: &str,
+                         path: String,
+                         bytes: u64,
+                         action_kind: &str,
+                         tier: ActionTier,
+                         safe_auto: bool| {
+        if path.is_empty() || !seen.insert(path.to_ascii_lowercase()) {
+            return;
+        }
+        let eff_bytes = if bytes > 0 {
+            bytes
+        } else {
+            maint_win32::filesystem_ntfs::get_dir_stats_fast(Path::new(&path), true).physical_bytes
+        };
+        if eff_bytes == 0 {
+            return;
+        }
+        out.push(ReclaimCandidateItem {
+            rule_id: rule_id.to_owned(),
+            agent: agent.to_owned(),
+            title: title.to_owned(),
+            path,
+            bytes: eff_bytes,
+            mb: mb_f(eff_bytes),
+            action_kind: action_kind.to_owned(),
+            tier: tier.as_str().to_owned(),
+            safe_auto,
+        });
+    };
+
+    for s in agent_stats {
+        let c = &s.candidates;
+        for p in &c.old_bin_files {
+            push_item(
+                "session.old_bin",
+                &s.agent,
+                "Old language-server binary remnants",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.scratch_dirs {
+            push_item(
+                "session.scratch_targets",
+                &s.agent,
+                "Stale scratch directories",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.tf_files {
+            push_item(
+                "session.transcript_full",
+                &s.agent,
+                "Redundant transcript_full.jsonl backup",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.logs_chunks_dirs {
+            push_item(
+                "session.logs_chunks",
+                &s.agent,
+                "Cold transcript log chunks",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.brain_media_files {
+            push_item(
+                "session.brain_media",
+                &s.agent,
+                "Aged non-uploaded screenshots/recordings",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T2UserApprovalGated,
+                false,
+            );
+        }
+        for p in &c.shard_dirs {
+            push_item(
+                "session.sysgen_shards",
+                &s.agent,
+                "Aged .system_generated temp shards",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.zcode_cache_dirs {
+            push_item(
+                "session.electron_cache",
+                &s.agent,
+                "Rebuildable Electron GPU/Code caches",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.zcode_rollout_files {
+            push_item(
+                "session.rollout_logs",
+                &s.agent,
+                "Aged model-io rollout logs",
+                p.clone(),
+                0,
+                "QuarantineClean",
+                ActionTier::T1UserAutoSafe,
+                true,
+            );
+        }
+        for p in &c.sub_arch_paths {
+            push_item(
+                "session.subagent_cold",
+                &s.agent,
+                "Cold subagent/archived session store",
+                p.clone(),
+                0,
+                "SealColdArchive",
+                ActionTier::T2UserApprovalGated,
+                false,
+            );
+        }
+    }
+
+    for p in &ra_cands.prune_files {
+        push_item(
+            "gateway.request_archive_prune",
+            "magpie",
+            "Aged gateway request-archive payloads",
+            p.clone(),
+            0,
+            "QuarantineClean",
+            ActionTier::T1UserAutoSafe,
+            true,
+        );
+    }
+
+    // Declarative generic reclaim rule evaluator across configured `AgentAdapterSpec::reclaim_rules`.
+    for ad in adapters {
+        if !ad.enabled || ad.reclaim_rules.is_empty() {
+            continue;
+        }
+        for rule in &ad.reclaim_rules {
+            let is_clean_or_seal = matches!(
+                rule.action_kind.as_str(),
+                "QuarantineClean" | "SealColdArchive"
+            );
+            if !is_clean_or_seal || rule.rel_globs.is_empty() {
+                continue;
+            }
+            if !rule.lock_procs.is_empty()
+                && maint_win32::any_process_matches_ci(&rule.lock_procs, &[])
+            {
+                continue;
+            }
+            let roots: Vec<PathBuf> = match rule.scope.as_str() {
+                "bin_dir" => ad
+                    .bin_paths
+                    .iter()
+                    .map(|p| expand_adapter_path(p, home, roam_app))
+                    .collect(),
+                "archive_dir" => ad
+                    .archive_dirs
+                    .iter()
+                    .map(|p| expand_adapter_path(p, home, roam_app))
+                    .collect(),
+                "extra_cache" => ad
+                    .extra_cache_dirs
+                    .iter()
+                    .map(|p| expand_adapter_path(p, home, roam_app))
+                    .collect(),
+                "store_root" => ad
+                    .store_paths
+                    .iter()
+                    .map(|p| expand_adapter_path(p, home, roam_app))
+                    .collect(),
+                _ => continue,
+            };
+            for root in roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                for ent in walkdir::WalkDir::new(&root)
+                    .max_depth(4)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                {
+                    let p = ent.path();
+                    if p == root {
+                        continue;
+                    }
+                    let Ok(rel) = p.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    if !rule.rel_globs.iter().any(|g| glob_match_ci(g, &rel_s)) {
+                        continue;
+                    }
+                    if rule.exclude_globs.iter().any(|g| glob_match_ci(g, &rel_s)) {
+                        continue;
+                    }
+                    let (l, p_sz, _c, mt) = stat_file_ntfs(p);
+                    let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
+                    if age_d < f64::from(rule.min_age_days) {
+                        continue;
+                    }
+                    let sz = p_sz.max(l);
+                    if sz < rule.min_bytes {
+                        continue;
+                    }
+                    if p.is_file() && maint_win32::is_file_locked(p) {
+                        continue;
+                    }
+                    push_item(
+                        &rule.id,
+                        &ad.id,
+                        &rule.title,
+                        p.display().to_string(),
+                        sz,
+                        &rule.action_kind,
+                        rule.tier,
+                        rule.safe_auto,
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = BTreeMap::<String, u64>::new();
+    out
 }
 
 #[cfg(test)]
@@ -448,5 +883,28 @@ mod tests {
         let (_rows, stats) = collect_by_adapter_specs(&effective, &mut args);
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].agent, "my-agent");
+    }
+
+    #[test]
+    fn auto_present_readonly_discovers_present_store_and_explicit_only_skips() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let home = td.path();
+        let claude_proj = home.join(".claude").join("projects").join("demo");
+        assert!(std::fs::create_dir_all(&claude_proj).is_ok());
+        assert!(std::fs::write(
+            claude_proj.join("c1.jsonl"),
+            r#"{"type":"user","cwd":"R:/CODE/demo","message":{"role":"user","content":"Fix WAL sidecar WOF check"}}"#
+        )
+        .is_ok());
+
+        let roam = home.join("Roaming");
+        let pol_auto = Policy::default();
+        let discovered = resolve_effective_adapters_for_home(Some(&pol_auto), home, &roam, None);
+        assert!(discovered.iter().any(|a| a.id == "claude"));
+
+        let mut pol_explicit = Policy::default();
+        pol_explicit.session_governance.adapter_discovery_mode = "explicit_only".to_owned();
+        let skipped = resolve_effective_adapters_for_home(Some(&pol_explicit), home, &roam, None);
+        assert!(skipped.is_empty());
     }
 }

@@ -3,7 +3,8 @@ use crate::dispatch_admin::resolve_setup_dir;
 use crate::ops_tasks::run_tasks_status;
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::plan_engine::{
-    apply_plan_file, build_plan_from_scan, rollback_plan_file, CliPlanTarget,
+    apply_plan_file, build_plan_from_scan_opts, rollback_plan_file, run_session_lifecycle_op,
+    CliPlanTarget, PlanBuildOpts, SessionLifecycleOpts,
 };
 use crate::protocol::build_cli_schema;
 use maint_analytics::audit::{run_audit, AuditOpts, AuditScope};
@@ -21,11 +22,15 @@ use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
+use maint_analytics::sessions_catalog::{
+    export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog, search_sessions_fts,
+};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::config::{
     expand_env_vars, local_overlay_path, AgentAdapterSpec, AutoGcCfg, ContextGovCfg,
     CustomCommandMeasureSpec, CustomProjectMarkerSpec, DevMemorySyncCfg, DnsDohConfig,
-    InferenceGovCfg, MemoryBridgeCfg, NetworkProfileCfg, Policy, PortsConfig, WslCleanCfg,
+    InferenceGovCfg, MemoryBridgeCfg, NetworkProfileCfg, OutPaths, Policy, PortsConfig,
+    SessionGovernanceCfg, WslCleanCfg,
 };
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::rules::{
@@ -275,13 +280,31 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
         }),
         json!({
             "name": "maint_reports",
-            "description": "Inspect structured reports (`gc`, `memcache`, `logs`, `sessions`) with section filtering and pagination (T0 read-only).",
+            "description": "Inspect structured reports (`gc`, `memcache`, `logs`, `sessions`) including FTS5 session search, L1-L4 storage tiers, cold archives, and gateway IR (T0 read-only).",
             "annotations": annotations_ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": { "type": "string", "enum": ["logs", "memcache", "gc", "sessions"] },
-                    "section": { "type": "string", "enum": ["summary", "categories", "daily", "recent", "insights", "all"], "default": "summary" },
+                    "section": {
+                        "type": "string",
+                        "enum": [
+                            "summary",
+                            "categories",
+                            "daily",
+                            "recent",
+                            "insights",
+                            "all",
+                            "tiers",
+                            "reclaim",
+                            "search",
+                            "archives",
+                            "gateway"
+                        ],
+                        "default": "summary"
+                    },
+                    "query": { "type": "string" },
+                    "agent": { "type": "string" },
                     "limit": { "type": "integer", "default": 20 },
                     "hours": { "type": "integer", "default": 24 }
                 },
@@ -290,13 +313,15 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
         }),
         json!({
             "name": "maint_plan",
-            "description": "Build a fingerprinted, 30m-TTL remediation plan JSON file from dry-run scans (T0 read-only; summaryOnly=true avoids context bloat).",
+            "description": "Build a fingerprinted, 30m-TTL remediation plan JSON file from dry-run scans including L1-L4 session governance steps (`sessions` target) (T0 read-only).",
             "annotations": annotations_ro(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "enum": ["clean", "autogc", "dedup", "all"], "default": "clean" },
+                    "target": { "type": "string", "enum": ["clean", "autogc", "dedup", "sessions", "all"], "default": "clean" },
                     "categories": { "type": "array", "items": { "type": "string" } },
+                    "reclaimCategories": { "type": "array", "items": { "type": "string" } },
+                    "includeColdSeal": { "type": "boolean" },
                     "summaryOnly": { "type": "boolean", "default": ctx.summary_only_plans },
                     "maxSteps": { "type": "integer", "default": 25 }
                 }
@@ -326,7 +351,16 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "redGb": { "type": "number" },
                         "yellowPct": { "type": "number" },
                         "redPct": { "type": "number" },
-                        "mode": { "type": "string", "enum": ["audit", "audit-only", "distill", "clean"], "default": "audit" },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["audit", "audit-only", "distill", "clean", "seal", "restore", "export-ir"],
+                            "default": "audit"
+                        },
+                        "agent": { "type": "string" },
+                        "sessionId": { "type": "string" },
+                        "archiveId": { "type": "string" },
+                        "query": { "type": "string" },
+                        "sources": { "type": "array", "items": { "type": "string" } },
                         "reason": { "type": "string", "default": "mcp" }
                     },
                     "required": ["action"]
@@ -442,7 +476,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
         if ctx.should_expose_extensions() {
             tools.push(json!({
                 "name": "maint_extensions",
-                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync), and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance), and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
                 "annotations": annotations_mut(false, true),
                 "inputSchema": {
                     "type": "object",
@@ -475,6 +509,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                                 "context_governance",
                                 "inference_governance",
                                 "dev_memory_sync",
+                                "session_governance",
                                 "extras"
                             ]
                         },
@@ -601,6 +636,8 @@ fn resource_defs(ctx: &McpExposureContext) -> Value {
         json!({ "uri": "maint://reports/audit-latest", "name": "Latest Host Audit Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/autogc-latest", "name": "Latest Auto-GC Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://analytics/sessions", "name": "AI Assistant Sessions & Token Analytics", "mimeType": "text/markdown" }),
+        json!({ "uri": "maint://analytics/sessions-ir", "name": "Normalized AI Session IR Stream (JSONL)", "mimeType": "application/x-ndjson" }),
+        json!({ "uri": "maint://config/gateway-interop", "name": "Session Governance & Gateway Interop Profile", "mimeType": "application/json" }),
     ];
     if ctx.prod_initialized {
         res.push(json!({
@@ -675,6 +712,7 @@ fn read_mcp_resource(
                     "contextGovernance": pol.context_governance,
                     "inferenceGovernance": pol.inference_governance,
                     "devMemorySync": pol.dev_memory_sync,
+                    "sessionGovernance": pol.session_governance,
                 }
             });
             let txt = serde_json::to_string_pretty(&payload)
@@ -710,6 +748,34 @@ fn read_mcp_resource(
                 )
             })?;
             Ok(("text/markdown".to_owned(), txt))
+        }
+        "maint://analytics/sessions-ir" => {
+            let paths = OutPaths::new(out_dir);
+            let ir_path = paths.sessions_ir_jsonl();
+            if !ir_path.is_file() {
+                if let Ok(con) = open_sessions_catalog(out_dir) {
+                    let _ = export_normalized_ir_jsonl(&con, &ir_path);
+                }
+            }
+            let txt = if ir_path.is_file() {
+                read_mcp_resource_bounded(&ir_path).map_err(|e| (-32002, e.to_string()))?
+            } else {
+                String::new()
+            };
+            Ok(("application/x-ndjson".to_owned(), txt))
+        }
+        "maint://config/gateway-interop" => {
+            let paths = OutPaths::new(out_dir);
+            let payload = json!({
+                "ok": true,
+                "sessionGovernance": pol.session_governance,
+                "catalogPath": paths.sessions_catalog_sqlite().display().to_string(),
+                "sessionsIrPath": paths.sessions_ir_jsonl().display().to_string(),
+                "archivesDir": paths.session_archives_dir().display().to_string(),
+            });
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize gateway-interop error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
         }
         "maint://releases/deployments" => {
             let mut entries = crate::ops_deploy::run_releases_list(main_dir, out_dir)
@@ -1197,6 +1263,7 @@ fn handle_maint_extensions(
                 "contextGovernance": current_pol.context_governance,
                 "inferenceGovernance": current_pol.inference_governance,
                 "devMemorySync": current_pol.dev_memory_sync,
+                "sessionGovernance": current_pol.session_governance,
             }
         })),
         "discover_optional" => {
@@ -1434,6 +1501,17 @@ fn handle_maint_extensions(
                             overlay_patches.push((
                                 "dev_memory_sync",
                                 serde_json::to_value(&simulated.dev_memory_sync)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
+                        "session_governance" => {
+                            let parsed: SessionGovernanceCfg =
+                                serde_json::from_value(cfg_val.clone())
+                                    .map_err(MaintError::from)?;
+                            simulated.session_governance = parsed;
+                            overlay_patches.push((
+                                "session_governance",
+                                serde_json::to_value(&simulated.session_governance)
                                     .map_err(MaintError::from)?,
                             ));
                         }
@@ -1934,6 +2012,37 @@ fn handle_maint_maintain(
         }
         "distill" => {
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("audit");
+            let policy = maint_core::pool::global_policy_pool()
+                .snapshot_for(main_dir)?
+                .policy;
+            if matches!(mode, "export-ir" | "seal" | "restore") {
+                let agent = args.get("agent").and_then(Value::as_str);
+                let session_id = args.get("sessionId").and_then(Value::as_str);
+                let archive_id = args.get("archiveId").and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let sources: Vec<PathBuf> = args
+                    .get("sources")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let res = run_session_lifecycle_op(&SessionLifecycleOpts {
+                    out_dir,
+                    policy: &policy,
+                    mode,
+                    agent,
+                    session_id,
+                    archive_id,
+                    query,
+                    sources: &sources,
+                    allow_mut,
+                })?;
+                return Ok(res);
+            }
             let eff_mode = match mode {
                 "audit" | "audit-only" => mode,
                 "distill" | "clean" => {
@@ -1951,9 +2060,6 @@ fn handle_maint_maintain(
                 }
             };
             let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-            let policy = maint_core::pool::global_policy_pool()
-                .snapshot_for(main_dir)?
-                .policy;
             let rep = run_unified_pipeline(&UnifiedPipelineOpts {
                 mode: eff_mode,
                 home: &home,
@@ -1998,7 +2104,17 @@ fn handle_maint_reports(
         .unwrap_or("summary");
     if !matches!(
         section,
-        "summary" | "categories" | "daily" | "recent" | "insights" | "all"
+        "summary"
+            | "categories"
+            | "daily"
+            | "recent"
+            | "insights"
+            | "all"
+            | "tiers"
+            | "reclaim"
+            | "search"
+            | "archives"
+            | "gateway"
     ) {
         return Err(DispatchErr::Protocol(
             -32602,
@@ -2077,19 +2193,101 @@ fn handle_maint_reports(
             }
         }
         "sessions" => {
-            let p = maint_core::OutPaths::new(out_dir).sessions_analytics_latest();
-            let v: Value = read_json_no_bom(&p)?;
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let agent_filter = args
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             match section {
-                "all" => Ok(v),
-                _ => {
-                    let agents = v
-                        .get("agents")
+                "search" => {
+                    let con = open_sessions_catalog(out_dir)?;
+                    let hits = search_sessions_fts(&con, query, agent_filter, limit.max(1))?;
+                    Ok(json!({
+                        "ok": true,
+                        "query": query,
+                        "agent": agent_filter,
+                        "count": hits.len(),
+                        "hits": hits,
+                    }))
+                }
+                "archives" => {
+                    let con = open_sessions_catalog(out_dir)?;
+                    let archives = list_cold_archives(&con, limit.max(1))?;
+                    Ok(json!({
+                        "ok": true,
+                        "count": archives.len(),
+                        "archives": archives,
+                    }))
+                }
+                "gateway" => {
+                    let pol = cached_policy_or_default(main_dir);
+                    let paths = OutPaths::new(out_dir);
+                    let ir_path = paths.sessions_ir_jsonl();
+                    Ok(json!({
+                        "ok": true,
+                        "activeGateway": pol.session_governance.active_gateway(),
+                        "gateways": pol.session_governance.gateway_interop,
+                        "sessionsCatalogPath": paths.sessions_catalog_sqlite().display().to_string(),
+                        "sessionsIrPath": ir_path.display().to_string(),
+                        "sessionsIrExists": ir_path.is_file(),
+                    }))
+                }
+                "tiers" | "reclaim" => {
+                    let p = OutPaths::new(out_dir).sessions_analytics_latest();
+                    let v: Value = read_json_no_bom(&p)?;
+                    let cands: Vec<Value> = v
+                        .get("reclaimCandidates")
                         .and_then(Value::as_array)
-                        .map(|arr| Value::Array(arr.iter().take(limit).cloned().collect()));
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|item| {
+                                    agent_filter.is_none_or(|af| {
+                                        item.get("agent")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|a| a.eq_ignore_ascii_case(af))
+                                    })
+                                })
+                                .take(limit)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(json!({
+                        "ok": true,
+                        "generatedAt": v.get("generatedAt"),
+                        "tiers": v.get("tiers"),
+                        "reclaimSummary": v.get("reclaimSummary"),
+                        "reclaimCandidates": cands,
+                    }))
+                }
+                _ => {
+                    let p = OutPaths::new(out_dir).sessions_analytics_latest();
+                    let v: Value = read_json_no_bom(&p)?;
+                    if section == "all" {
+                        return Ok(v);
+                    }
+                    let agents = v.get("agents").and_then(Value::as_array).map(|arr| {
+                        Value::Array(
+                            arr.iter()
+                                .filter(|item| {
+                                    agent_filter.is_none_or(|af| {
+                                        item.get("agent")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|a| a.eq_ignore_ascii_case(af))
+                                    })
+                                })
+                                .take(limit)
+                                .cloned()
+                                .collect(),
+                        )
+                    });
                     Ok(json!({
                         "ok": true,
                         "generatedAt": v.get("generatedAt"),
                         "totals": v.get("totals"),
+                        "tiers": v.get("tiers"),
+                        "reclaimSummary": v.get("reclaimSummary"),
                         "agents": agents.unwrap_or_else(|| v.get("agents").cloned().unwrap_or(Value::Null)),
                     }))
                 }
@@ -2423,6 +2621,7 @@ fn dispatch_tool_call_inner(
                 "clean" => CliPlanTarget::Clean,
                 "autogc" => CliPlanTarget::Autogc,
                 "dedup" => CliPlanTarget::Dedup,
+                "sessions" => CliPlanTarget::Sessions,
                 "all" => CliPlanTarget::All,
                 other => {
                     return Err(DispatchErr::Protocol(
@@ -2441,12 +2640,31 @@ fn dispatch_tool_call_inner(
                         .collect()
                 })
                 .unwrap_or_default();
+            let reclaim_cats: Vec<String> = args
+                .get("reclaimCategories")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let include_cold_seal = args.get("includeColdSeal").and_then(Value::as_bool);
             let summary_only = args
                 .get("summaryOnly")
                 .and_then(Value::as_bool)
                 .unwrap_or(ctx.summary_only_plans);
             let max_steps = args.get("maxSteps").and_then(Value::as_u64).unwrap_or(25) as usize;
-            let plan = build_plan_from_scan(main_dir, out_dir, tgt, &cats, 7)?;
+            let plan = build_plan_from_scan_opts(&PlanBuildOpts {
+                main_dir,
+                out_dir,
+                target: tgt,
+                categories: &cats,
+                max_temp_days: 7,
+                include_cold_seal,
+                reclaim_categories: &reclaim_cats,
+            })?;
             let saved = out_dir.join("plans").join(format!("{}.json", plan.plan_id));
             let text = serde_json::to_string_pretty(&plan)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
@@ -3377,5 +3595,160 @@ mod tests {
             &out_dir,
         );
         assert!(null_id_ping.is_some());
+
+        // Session governance component policy persisted cleanly via maint_extensions
+        let sg_res = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_extensions",
+                    "arguments": {
+                        "action": "set_component_policy",
+                        "component": "session_governance",
+                        "dryRun": false,
+                        "approve": true,
+                        "config": {
+                            "enabled": true,
+                            "adapter_discovery_mode": "auto_present_readonly",
+                            "autogc_distill_mode": "distill",
+                            "parse_cache_max_entries": 4096,
+                            "archive_vault": {
+                                "enabled": true,
+                                "min_cold_days": 30,
+                                "zstd_level": 9
+                            }
+                        }
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            sg_res
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Seal a sample file via maint_maintain(action="distill", mode="seal"), inspect archives & IR, and restore
+        let seal_src = dir.path().join("cold-chat.jsonl");
+        let seal_bytes = br#"{"role":"user","text":"Check session catalog search"}
+{"role":"agent","text":"FTS5 unicode61 index and FastCDC archive ready."}
+"#;
+        assert!(std::fs::write(&seal_src, seal_bytes).is_ok());
+
+        let dry_seal = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_maintain",
+                    "arguments": {
+                        "action": "distill",
+                        "mode": "seal",
+                        "agent": "codex",
+                        "sessionId": "mcp-sess-1",
+                        "sources": [seal_src.display().to_string()]
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            dry_seal
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/dryRun"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(seal_src.is_file());
+
+        let real_seal = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_maintain",
+                    "arguments": {
+                        "action": "distill",
+                        "mode": "seal",
+                        "dryRun": false,
+                        "approve": true,
+                        "agent": "codex",
+                        "sessionId": "mcp-sess-1",
+                        "sources": [seal_src.display().to_string()]
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        let archive_id = real_seal
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/archiveId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        assert!(!archive_id.is_empty());
+        assert!(!seal_src.exists());
+
+        let rep_arch = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 53,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_reports",
+                    "arguments": { "kind": "sessions", "section": "archives", "limit": 10 }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            rep_arch
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/count"))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+
+        let restore_res = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 54,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_maintain",
+                    "arguments": {
+                        "action": "distill",
+                        "mode": "restore",
+                        "dryRun": false,
+                        "approve": true,
+                        "archiveId": archive_id
+                    }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            restore_res
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/verifiedSha256"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            std::fs::read(&seal_src).ok().as_deref(),
+            Some(seal_bytes.as_slice())
+        );
     }
 }

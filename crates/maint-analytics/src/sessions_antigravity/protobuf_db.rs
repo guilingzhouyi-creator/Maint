@@ -255,6 +255,8 @@ pub struct AgentStats {
     pub magpie_gob_matched: usize,
     pub exec_meta_bytes: u64,
     pub candidates: AgentCandidates,
+    pub new_digests: Vec<crate::sessions_core::DistilledDigest>,
+    pub source_paths: HashMap<String, String>,
 }
 
 pub(super) enum PbWireValue<'a> {

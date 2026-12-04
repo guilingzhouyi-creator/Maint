@@ -124,6 +124,8 @@ flowchart TB
    - Replaced `MSFT_Volume` WMI queries with pure Win32 volume flags, bounded WMI (`5_000 ms`) & `reg.exe`/`netsh.exe`/`wsl.exe` timeouts, added WinHTTP error propagation, UDP DNS TXID+peer checks, pre-`VACUUM` SQLite WAL checkpoints, `QueryServiceStatusEx` service polling, `s-1-1-0` MSI dynamic buffer sizing, PDH `CStatus` checks, audit crawl deduplication, persistent `GOV_PDH_SAMPLER`, >64-core `GetLogicalProcessorInformationEx`, and single-flight/OnceLock hardware caches.
 4. **Workspace SSOT Convergence & Semantic Errors (Stage 39)**:
    - Introduced typed `ActionTier`, converged `REG_*`/`EXE_*`/`TASK_*`/timeout constants, unified dual defaults (`runtime_trend_max_rows`, `CON-LOG-01`, `ThresholdsCfg::resolved_*`), added `maint_core::static_regex!`, converted manifest/report builders to typed `#[derive(Serialize)]`, mapped deploy/release config failures onto semantic `MaintError` exit codes (`20`/`30`), and expanded `ssot_drift` parity tests.
+5. **Config-Driven 4-Tier Lossless AI Session Storage & Catalog Architecture (Stage 40 / Unreleased)**:
+   - Replaced hardcoded assistant store probing and personal noise filters with SSOT `agent_catalog.default.json` + `SessionGovernanceCfg`; added SQLite WAL-safe `XPRESS4K` / `LZX` WOF tiering + `FSCTL_GET_EXTERNAL_BACKING` + 3-window entropy, reversible quarantine reclamation, `sessions-catalog.sqlite` (LRU parse cache + FTS5 `unicode61` search + `v_normalized_sessions`), `sessions-ir.jsonl` gateway IR export, FastCDC + trained Zstd `.maintpack` cold vault with lossless SHA-256 rollback, and end-to-end MCP/CLI integration.
 
 ---
 

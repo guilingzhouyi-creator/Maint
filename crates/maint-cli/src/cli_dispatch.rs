@@ -453,13 +453,47 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             skip_magpie,
             full_ledger_sync,
             json_only,
+            agent,
+            search,
+            export_ir,
+            seal_session,
+            restore_archive,
+            sources,
         } => {
             let policy = maint_core::global_policy_pool()
                 .snapshot_for(main_dir)?
                 .policy;
-            let eff_mode = if g_dry { "dry-run" } else { mode.as_str() };
+            let eff_mode = if restore_archive.is_some() {
+                "restore"
+            } else if seal_session.is_some() {
+                "seal"
+            } else if export_ir {
+                "export-ir"
+            } else {
+                mode.as_str()
+            };
+            if search.is_some() || matches!(eff_mode, "export-ir" | "seal" | "restore") {
+                let res = crate::plan_engine::run_session_lifecycle_op(
+                    &crate::plan_engine::SessionLifecycleOpts {
+                        out_dir: &out_dir,
+                        policy: &policy,
+                        mode: eff_mode,
+                        agent: agent.as_deref(),
+                        session_id: seal_session.as_deref(),
+                        archive_id: restore_archive.as_deref(),
+                        query: search.as_deref(),
+                        sources: &sources,
+                        allow_mut: !g_dry && g_approve,
+                    },
+                )?;
+                if !g_quiet {
+                    print_value(&res, g_fmt, json_only || g_agent)?;
+                }
+                return Ok(0);
+            }
+            let run_mode = if g_dry { "dry-run" } else { eff_mode };
             let res = run_unified_pipeline(&UnifiedPipelineOpts {
-                mode: eff_mode,
+                mode: run_mode,
                 home: &home,
                 out_dir: &out_dir,
                 policy_cfg: &policy.gemini_governance,

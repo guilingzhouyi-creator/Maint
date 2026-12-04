@@ -1,0 +1,634 @@
+//! Persistent SQLite FTS5 catalog, LRU parse cache migration, WOF skip ledger,
+//! and normalized Intermediate Representation (`sessions-ir.jsonl`) exporter.
+
+pub mod schema;
+
+pub use schema::{
+    open_sessions_catalog, sessions_catalog_db_path, SESSIONS_CATALOG_SCHEMA_VERSION,
+};
+
+use crate::sessions_antigravity::protobuf_db::SessionIndexRow;
+use crate::sessions_core::DistilledDigest;
+use crate::usage_ledger::now_unix_secs;
+use maint_core::config::OutPaths;
+use maint_core::error::Result;
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    pub agent: String,
+    pub session_id: String,
+    pub workspace: String,
+    pub title: String,
+    pub archive_state: String,
+    pub archive_id: String,
+    pub signal_score: u32,
+    pub logical_mb: f64,
+    pub physical_mb: f64,
+    pub snippet: String,
+    pub distilled_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ColdArchiveRecord {
+    pub archive_id: String,
+    pub agent: String,
+    pub session_id: String,
+    pub pack_path: String,
+    pub file_count: usize,
+    pub raw_bytes: u64,
+    pub packed_bytes: u64,
+    pub dedup_saved_bytes: u64,
+    pub created_utc: String,
+    pub restored_utc: Option<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedSessionIrRow {
+    pub schema_version: u32,
+    pub agent: String,
+    pub session_id: String,
+    pub role: String,
+    pub parent_id: String,
+    pub workspace: String,
+    pub title: String,
+    pub last_modified_ts: f64,
+    pub steps: usize,
+    pub requests: i64,
+    pub logical_mb: f64,
+    pub physical_mb: f64,
+    pub in_tokens: i64,
+    pub out_tokens: i64,
+    pub cache_tokens: i64,
+    pub signal_score: u32,
+    pub kind_hint: String,
+    pub gateway_matched: bool,
+    pub gateway_distilled: bool,
+    pub archive_state: String,
+    pub archive_id: String,
+    pub wof_algo: String,
+    pub source_path: String,
+    pub distilled_path: String,
+}
+
+/// Load parse cache entries from `sessions-catalog.sqlite`, performing a one-time lossless
+/// migration from legacy `extraction-cache.json` when the SQLite cache is still empty.
+pub fn load_parse_cache_lru(
+    con: &Connection,
+    out_dir: &Path,
+    max_entries: usize,
+) -> Result<HashMap<String, Value>> {
+    let mut map = HashMap::new();
+    let count: i64 = con.query_row("SELECT COUNT(*) FROM session_parse_cache", [], |r| r.get(0))?;
+    if count == 0 {
+        let legacy_path = OutPaths::new(out_dir).extraction_cache();
+        if legacy_path.is_file() {
+            if let Ok(legacy_map) = read_json_no_bom::<HashMap<String, Value>>(&legacy_path) {
+                let now = now_unix_secs();
+                let tx = con.unchecked_transaction()?;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO session_parse_cache(cache_key, payload_json, last_access_epoch) VALUES (?1, ?2, ?3)",
+                    )?;
+                    for (k, v) in legacy_map.into_iter().take(max_entries.max(2048)) {
+                        if let Ok(s) = serde_json::to_string(&v) {
+                            let _ = stmt.execute(params![k, s, now]);
+                            map.insert(k, v);
+                        }
+                    }
+                }
+                tx.commit()?;
+                return Ok(map);
+            }
+        }
+    }
+
+    let limit = max_entries.clamp(512, 100_000) as i64;
+    let mut stmt = con.prepare(
+        "SELECT cache_key, payload_json FROM session_parse_cache ORDER BY last_access_epoch DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows.flatten() {
+        if let Ok(val) = serde_json::from_str::<Value>(&row.1) {
+            map.insert(row.0, val);
+        }
+    }
+    Ok(map)
+}
+
+/// Persist updated parse cache entries atomically in SQLite and evict excess rows via strict LRU.
+pub fn save_parse_cache_lru(
+    con: &mut Connection,
+    cache: &HashMap<String, Value>,
+    max_entries: usize,
+) -> Result<usize> {
+    let now = now_unix_secs();
+    let tx = con.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO session_parse_cache(cache_key, payload_json, last_access_epoch)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 payload_json=excluded.payload_json,
+                 last_access_epoch=excluded.last_access_epoch",
+        )?;
+        for (k, v) in cache {
+            if let Ok(raw) = serde_json::to_string(v) {
+                let _ = stmt.execute(params![k, raw, now]);
+            }
+        }
+    }
+    let cap = max_entries.clamp(512, 100_000) as i64;
+    let total: i64 = tx.query_row("SELECT COUNT(*) FROM session_parse_cache", [], |r| r.get(0))?;
+    if total > cap {
+        let excess = total - cap;
+        tx.execute(
+            "DELETE FROM session_parse_cache WHERE cache_key IN (
+                SELECT cache_key FROM session_parse_cache ORDER BY last_access_epoch ASC LIMIT ?1
+            )",
+            [excess],
+        )?;
+    }
+    tx.commit()?;
+    Ok(cache.len().min(cap as usize))
+}
+
+/// Record a path skipped by WOF (`NOT_BENEFICIAL`, active lock, etc.) so unmodified files are not re-queued endlessly.
+pub fn record_wof_skip(
+    con: &Connection,
+    path: &Path,
+    mtime_ns: i64,
+    size_bytes: i64,
+    reason: &str,
+) {
+    let key = path.display().to_string().to_ascii_lowercase();
+    let now = now_unix_secs();
+    let _ = con.execute(
+        "INSERT OR REPLACE INTO wof_skip_cache(path_key, mtime_ns, size_bytes, reason, checked_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![key, mtime_ns, size_bytes, reason, now],
+    );
+}
+
+/// True when `path` was previously recorded as skipped at the exact same `(mtime_ns, size_bytes)`.
+#[must_use]
+pub fn is_wof_skip_cached(con: &Connection, path: &Path, mtime_ns: i64, size_bytes: i64) -> bool {
+    let key = path.display().to_string().to_ascii_lowercase();
+    con.query_row(
+        "SELECT 1 FROM wof_skip_cache WHERE path_key = ?1 AND mtime_ns = ?2 AND size_bytes = ?3 LIMIT 1",
+        params![key, mtime_ns, size_bytes],
+        |_r| Ok(()),
+    )
+    .is_ok()
+}
+
+/// Upsert collected `SessionIndexRow` items into `agent_sessions` cleanly while preserving existing `sealed` archive links.
+pub fn upsert_session_catalog_rows(
+    con: &mut Connection,
+    rows: &[SessionIndexRow],
+    extra_meta: &BTreeMap<(String, String), (String, String)>,
+) -> Result<usize> {
+    let now = now_unix_secs();
+    let tx = con.transaction()?;
+    let mut written = 0usize;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO agent_sessions(
+                agent, session_id, role, parent_id, archived, pinned, hot,
+                age_days, last_modified_ts, workspace, title, steps, requests,
+                logical_mb, physical_mb, exec_meta_mb, in_tokens, out_tokens, cache_tokens,
+                signal_score, kind_hint, gateway_matched, gateway_distilled,
+                source_path, wof_algo, distilled_path, updated_epoch
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26, ?27
+            )
+            ON CONFLICT(agent, session_id) DO UPDATE SET
+                role=excluded.role,
+                parent_id=excluded.parent_id,
+                archived=excluded.archived,
+                pinned=excluded.pinned,
+                hot=excluded.hot,
+                age_days=excluded.age_days,
+                last_modified_ts=excluded.last_modified_ts,
+                workspace=CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE agent_sessions.workspace END,
+                title=CASE WHEN excluded.title != '' THEN excluded.title ELSE agent_sessions.title END,
+                steps=MAX(agent_sessions.steps, excluded.steps),
+                requests=MAX(agent_sessions.requests, excluded.requests),
+                logical_mb=excluded.logical_mb,
+                physical_mb=excluded.physical_mb,
+                exec_meta_mb=excluded.exec_meta_mb,
+                in_tokens=MAX(agent_sessions.in_tokens, excluded.in_tokens),
+                out_tokens=MAX(agent_sessions.out_tokens, excluded.out_tokens),
+                cache_tokens=MAX(agent_sessions.cache_tokens, excluded.cache_tokens),
+                signal_score=MAX(agent_sessions.signal_score, excluded.signal_score),
+                kind_hint=CASE WHEN excluded.kind_hint != '' THEN excluded.kind_hint ELSE agent_sessions.kind_hint END,
+                gateway_matched=MAX(agent_sessions.gateway_matched, excluded.gateway_matched),
+                gateway_distilled=MAX(agent_sessions.gateway_distilled, excluded.gateway_distilled),
+                source_path=CASE WHEN excluded.source_path != '' THEN excluded.source_path ELSE agent_sessions.source_path END,
+                wof_algo=CASE WHEN excluded.wof_algo != '' THEN excluded.wof_algo ELSE agent_sessions.wof_algo END,
+                distilled_path=CASE WHEN excluded.distilled_path != '' THEN excluded.distilled_path ELSE agent_sessions.distilled_path END,
+                updated_epoch=excluded.updated_epoch",
+        )?;
+        for r in rows {
+            let (src_path, wof_algo) = extra_meta
+                .get(&(r.agent.clone(), r.id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let _ = stmt.execute(params![
+                r.agent,
+                r.id,
+                r.role,
+                r.parent_id,
+                i32::from(r.archived),
+                i32::from(r.pinned),
+                i32::from(r.hot),
+                r.age_days,
+                r.last_modified_ts,
+                r.workspace,
+                r.title,
+                r.steps as i64,
+                r.requests,
+                r.logical_mb,
+                r.physical_mb,
+                r.exec_meta_mb,
+                r.in_tokens,
+                r.out_tokens,
+                r.cache_tokens,
+                i64::from(r.signal_score),
+                r.kind_hint,
+                i32::from(r.magpie_gob),
+                i32::from(r.magpie_distilled),
+                src_path,
+                wof_algo,
+                r.distilled_path,
+                now,
+            ]);
+            written += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(written)
+}
+
+/// Upsert a distilled `DistilledDigest` into `session_capsules_fts` for instant full-text search
+/// even after the raw files are WOF-compressed or Level 4 sealed.
+pub fn upsert_digest_fts(con: &Connection, digest: &DistilledDigest) -> Result<()> {
+    let headings = digest.headings.join(" | ");
+    let file_paths = digest.file_paths.join(" ");
+    let symbols = digest.symbols.join(" ");
+    let commands = digest.commands.join(" | ");
+    let conclusions = digest.conclusions.join("\n");
+    let user_head = digest.user_head.join("\n");
+    let body_compact: String = digest
+        .dialogue
+        .iter()
+        .filter_map(|t| t.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let _ = con.execute(
+        "DELETE FROM session_capsules_fts WHERE agent = ?1 AND session_id = ?2",
+        params![digest.agent, digest.id],
+    );
+    let _ = con.execute(
+        "INSERT INTO session_capsules_fts(
+            agent, session_id, workspace, title, headings,
+            file_paths, symbols, commands, conclusions, user_head, body_compact
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            digest.agent,
+            digest.id,
+            digest.workspace,
+            digest.title,
+            headings,
+            file_paths,
+            symbols,
+            commands,
+            conclusions,
+            user_head,
+            body_compact,
+        ],
+    );
+    Ok(())
+}
+
+/// Build an FTS5 MATCH string safely from freeform user query words (quotes tokens to prevent syntax injection).
+#[must_use]
+pub fn sanitize_fts5_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|w| w.trim_matches('"').trim())
+        .filter(|w| !w.is_empty())
+        .take(12)
+        .map(|w| format!("\"{}\"", w.replace('"', "")))
+        .collect();
+    tokens.join(" AND ")
+}
+
+/// Full-text search across distilled sessions (active, WOF-compressed, quarantined, or Level 4 sealed).
+pub fn search_sessions_fts(
+    con: &Connection,
+    query: &str,
+    agent_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SessionSearchHit>> {
+    let safe_q = sanitize_fts5_query(query);
+    if safe_q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lim = limit.clamp(1, 200) as i64;
+    let mut hits = Vec::new();
+    let sql = "SELECT
+            f.agent,
+            f.session_id,
+            COALESCE(NULLIF(s.workspace, ''), f.workspace),
+            COALESCE(NULLIF(s.title, ''), f.title),
+            COALESCE(s.archive_state, 'active'),
+            COALESCE(s.archive_id, ''),
+            COALESCE(s.signal_score, 0),
+            COALESCE(s.logical_mb, 0.0),
+            COALESCE(s.physical_mb, 0.0),
+            snippet(session_capsules_fts, -1, '[', ']', ' ... ', 24),
+            COALESCE(s.distilled_path, '')
+        FROM session_capsules_fts f
+        LEFT JOIN agent_sessions s
+          ON s.agent = f.agent AND s.session_id = f.session_id
+        WHERE session_capsules_fts MATCH ?1
+          AND (?2 = '' OR LOWER(f.agent) = LOWER(?2))
+        ORDER BY bm25(session_capsules_fts)
+        LIMIT ?3";
+    let mut stmt = con.prepare(sql)?;
+    let ag = agent_filter.unwrap_or("");
+    let rows = stmt.query_map(params![safe_q, ag, lim], |r| {
+        Ok(SessionSearchHit {
+            agent: r.get(0)?,
+            session_id: r.get(1)?,
+            workspace: r.get(2)?,
+            title: r.get(3)?,
+            archive_state: r.get(4)?,
+            archive_id: r.get(5)?,
+            signal_score: r.get::<_, i64>(6)?.max(0) as u32,
+            logical_mb: r.get(7)?,
+            physical_mb: r.get(8)?,
+            snippet: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+            distilled_path: r.get(10)?,
+        })
+    })?;
+    for row in rows.flatten() {
+        hits.push(row);
+    }
+    Ok(hits)
+}
+
+/// List cold archives recorded in `sessions-catalog.sqlite`.
+pub fn list_cold_archives(con: &Connection, limit: usize) -> Result<Vec<ColdArchiveRecord>> {
+    let lim = limit.clamp(1, 500) as i64;
+    let mut stmt = con.prepare(
+        "SELECT archive_id, agent, session_id, pack_path, file_count,
+                raw_bytes, packed_bytes, dedup_saved_bytes, created_utc, restored_utc, state
+         FROM cold_archives
+         ORDER BY created_utc DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([lim], |r| {
+        Ok(ColdArchiveRecord {
+            archive_id: r.get(0)?,
+            agent: r.get(1)?,
+            session_id: r.get(2)?,
+            pack_path: r.get(3)?,
+            file_count: r.get::<_, i64>(4)?.max(0) as usize,
+            raw_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+            packed_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+            dedup_saved_bytes: r.get::<_, i64>(7)?.max(0) as u64,
+            created_utc: r.get(8)?,
+            restored_utc: r.get(9)?,
+            state: r.get(10)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+/// Export open normalized Session IR (`sessions-ir.jsonl`) for Magpie / DuckDB / downstream gateways.
+pub fn export_normalized_ir_jsonl(con: &Connection, dest: &Path) -> Result<usize> {
+    let mut stmt = con.prepare(
+        "SELECT agent, session_id, role, parent_id, workspace, title, last_modified_ts,
+                steps, requests, logical_mb, physical_mb, in_tokens, out_tokens, cache_tokens,
+                signal_score, kind_hint, gateway_matched, gateway_distilled, archive_state,
+                archive_id, wof_algo, source_path, distilled_path
+         FROM v_normalized_sessions
+         ORDER BY last_modified_ts DESC",
+    )?;
+    let mut out = String::with_capacity(64 * 1024);
+    let mut count = 0usize;
+    let rows = stmt.query_map([], |r| {
+        Ok(NormalizedSessionIrRow {
+            schema_version: SESSIONS_CATALOG_SCHEMA_VERSION,
+            agent: r.get(0)?,
+            session_id: r.get(1)?,
+            role: r.get(2)?,
+            parent_id: r.get(3)?,
+            workspace: r.get(4)?,
+            title: r.get(5)?,
+            last_modified_ts: r.get(6)?,
+            steps: r.get::<_, i64>(7)?.max(0) as usize,
+            requests: r.get(8)?,
+            logical_mb: r.get(9)?,
+            physical_mb: r.get(10)?,
+            in_tokens: r.get(11)?,
+            out_tokens: r.get(12)?,
+            cache_tokens: r.get(13)?,
+            signal_score: r.get::<_, i64>(14)?.max(0) as u32,
+            kind_hint: r.get(15)?,
+            gateway_matched: r.get::<_, i64>(16)? != 0,
+            gateway_distilled: r.get::<_, i64>(17)? != 0,
+            archive_state: r.get(18)?,
+            archive_id: r.get(19)?,
+            wof_algo: r.get(20)?,
+            source_path: r.get(21)?,
+            distilled_path: r.get(22)?,
+        })
+    })?;
+    for row in rows.flatten() {
+        if let Ok(line) = serde_json::to_string(&row) {
+            out.push_str(&line);
+            out.push('\n');
+            count += 1;
+        }
+    }
+    write_atomic_utf8(dest, &out)?;
+    Ok(count)
+}
+
+#[derive(Debug, Clone)]
+pub struct ColdSessionCandidateRow {
+    pub agent: String,
+    pub session_id: String,
+    pub source_path: String,
+    pub logical_mb: f64,
+    pub last_modified_ts: String,
+}
+
+/// Query top active session files from `agent_sessions` for cold-seal planning.
+pub fn list_active_cold_candidates(
+    con: &Connection,
+    limit: usize,
+) -> Result<Vec<ColdSessionCandidateRow>> {
+    let lim = limit.clamp(1, 200) as i64;
+    let mut stmt = con.prepare(
+        "SELECT agent, session_id, source_path, logical_mb, last_modified_ts
+         FROM agent_sessions
+         WHERE archive_state = 'active' AND source_path != ''
+         ORDER BY logical_mb DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([lim], |r| {
+        Ok(ColdSessionCandidateRow {
+            agent: r.get(0)?,
+            session_id: r.get(1)?,
+            source_path: r.get(2)?,
+            logical_mb: r.get(3)?,
+            last_modified_ts: r.get(4)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+/// Resolve existing on-disk source paths for a session recorded in `agent_sessions`.
+pub fn resolve_session_source_paths(
+    con: &Connection,
+    session_id: &str,
+    agent_filter: Option<&str>,
+) -> Result<(String, Vec<std::path::PathBuf>)> {
+    let mut stmt = con.prepare(
+        "SELECT agent, source_path FROM agent_sessions
+         WHERE LOWER(session_id) = LOWER(?1)
+           AND (?2 = '' OR LOWER(agent) = LOWER(?2))
+           AND source_path != ''
+         LIMIT 8",
+    )?;
+    let ag_param = agent_filter.unwrap_or("");
+    let mut resolved_agent = agent_filter.unwrap_or("unknown").to_owned();
+    let mut paths = Vec::new();
+    let rows = stmt.query_map(params![session_id, ag_param], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for (ag, sp) in rows.flatten() {
+        if !ag.is_empty() {
+            resolved_agent = ag;
+        }
+        let p = std::path::PathBuf::from(sp);
+        if p.exists() {
+            paths.push(p);
+        }
+    }
+    Ok((resolved_agent, paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions_core::DistilledTokens;
+    use maint_core::sync::write_atomic_utf8;
+    use tempfile::tempdir;
+
+    #[test]
+    fn catalog_migrates_legacy_cache_runs_lru_fts5_and_exports_ir() {
+        let Ok(td) = tempdir() else { return };
+        let out = td.path();
+        let legacy = OutPaths::new(out).extraction_cache();
+        if let Some(p) = legacy.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = write_atomic_utf8(&legacy, r#"{"k1":{"ver":3},"k2":{"ver":3},"k3":{"ver":3}}"#);
+        let Ok(mut con) = open_sessions_catalog(out) else {
+            return;
+        };
+        let Ok(mut cache) = load_parse_cache_lru(&con, out, 100) else {
+            return;
+        };
+        assert_eq!(cache.len(), 3);
+        cache.insert("k4".to_owned(), serde_json::json!({"ver": 3}));
+        assert!(save_parse_cache_lru(&mut con, &cache, 600).is_ok());
+
+        let row = SessionIndexRow {
+            agent: "codex".to_owned(),
+            id: "sess-fts-01".to_owned(),
+            role: "root".to_owned(),
+            workspace: r"R:\CODE\demo".to_owned(),
+            title: "Fix NTFS WOF WAL thrashing bug".to_owned(),
+            logical_mb: 12.5,
+            physical_mb: 4.2,
+            signal_score: 92,
+            ..Default::default()
+        };
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            ("codex".to_owned(), "sess-fts-01".to_owned()),
+            (
+                r"C:\Users\u\.codex\sessions\s.jsonl".to_owned(),
+                "Lzx".to_owned(),
+            ),
+        );
+        assert_eq!(
+            upsert_session_catalog_rows(&mut con, &[row], &extra).ok(),
+            Some(1)
+        );
+        let digest = DistilledDigest {
+            schema: 3,
+            agent: "codex".to_owned(),
+            id: "sess-fts-01".to_owned(),
+            role: "root".to_owned(),
+            parent_id: String::new(),
+            workspace: r"R:\CODE\demo".to_owned(),
+            title: "Fix NTFS WOF WAL thrashing bug".to_owned(),
+            last_modified_ts: 1_764_800_000.0,
+            step_count: 10,
+            transcript_lines: 20,
+            requests: 5,
+            models: vec![],
+            tokens: DistilledTokens {
+                in_tok: 1000,
+                out_tok: 200,
+                cache: 500,
+            },
+            top_tools: BTreeMap::new(),
+            headings: vec!["WAL guard".to_owned()],
+            file_paths: vec!["crates/maint-win32/src/wof.rs".to_owned()],
+            symbols: vec!["sqlite_has_active_sidecar".to_owned()],
+            commands: vec!["cargo test".to_owned()],
+            kind_hint: "bugfix".to_owned(),
+            signal_score: 92,
+            user_head: vec!["Stop WOF from locking active WAL DBs".to_owned()],
+            conclusions: vec!["Added FSCTL_GET_EXTERNAL_BACKING and WAL guard".to_owned()],
+            dialogue: vec![],
+            errors_count: 0,
+            errors_sample: vec![],
+        };
+        assert!(upsert_digest_fts(&con, &digest).is_ok());
+
+        let hits =
+            search_sessions_fts(&con, "sqlite_has_active_sidecar", None, 10).unwrap_or_default();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "sess-fts-01");
+        assert_eq!(hits[0].workspace, r"R:\CODE\demo");
+
+        let ir_path = OutPaths::new(out).sessions_ir_jsonl();
+        assert_eq!(export_normalized_ir_jsonl(&con, &ir_path).ok(), Some(1));
+        assert!(ir_path.is_file());
+    }
+}

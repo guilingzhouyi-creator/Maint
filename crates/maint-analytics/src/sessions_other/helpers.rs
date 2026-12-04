@@ -1,12 +1,24 @@
 use crate::charts::val_str;
 use crate::sessions_core::parse_ts_flex;
 use regex::Regex;
-use ruzstd::decoding::StreamingDecoder;
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::OnceLock;
+
+fn read_lines_buffered<R: Read, F: FnMut(&str)>(reader: R, on_line: &mut F) {
+    let mut rdr = BufReader::with_capacity(64 * 1024, reader);
+    let mut buf = Vec::with_capacity(4096);
+    while let Ok(n) = rdr.read_until(b'\n', &mut buf) {
+        if n == 0 {
+            break;
+        }
+        let s = String::from_utf8_lossy(&buf);
+        on_line(s.trim_end_matches(['\r', '\n']));
+        buf.clear();
+    }
+}
 
 /// Stream UTF-8 lines cleanly with a single reusable line buffer (handles plain text and `.zst`/`.zstd`).
 pub(super) fn for_each_session_line<F>(path: &Path, is_zst: bool, mut on_line: F)
@@ -17,43 +29,13 @@ where
         return;
     };
     if is_zst {
-        let Ok(dec) = StreamingDecoder::new(f) else {
+        let Ok(dec) = zstd::stream::read::Decoder::new(f) else {
             return;
         };
-        let mut rdr = BufReader::with_capacity(64 * 1024, dec);
-        let mut buf = Vec::with_capacity(4096);
-        while let Ok(n) = rdr.read_until(b'\n', &mut buf) {
-            if n == 0 {
-                break;
-            }
-            let s = String::from_utf8_lossy(&buf);
-            on_line(s.trim_end_matches(['\r', '\n']));
-            buf.clear();
-        }
+        read_lines_buffered(dec, &mut on_line);
     } else {
-        let mut rdr = BufReader::with_capacity(64 * 1024, f);
-        let mut buf = Vec::with_capacity(4096);
-        while let Ok(n) = rdr.read_until(b'\n', &mut buf) {
-            if n == 0 {
-                break;
-            }
-            let s = String::from_utf8_lossy(&buf);
-            on_line(s.trim_end_matches(['\r', '\n']));
-            buf.clear();
-        }
+        read_lines_buffered(f, &mut on_line);
     }
-}
-
-pub(super) fn decompress_zst_utf8_lines(path: &Path) -> Vec<String> {
-    let mut lines = Vec::new();
-    for_each_session_line(path, true, |ln| lines.push(ln.to_owned()));
-    lines
-}
-
-pub(super) fn read_utf8_lines(path: &Path) -> Vec<String> {
-    let mut lines = Vec::new();
-    for_each_session_line(path, false, |ln| lines.push(ln.to_owned()));
-    lines
 }
 
 pub(super) fn extract_content_text(v: Option<&Value>) -> String {

@@ -1776,6 +1776,10 @@ pub struct AgentAdapterSpec {
     pub lzx_compress_enabled: bool,
     pub rollout_rel: String,
     pub enabled: bool,
+    pub parser: Option<super::session_cfg::AgentParserSpec>,
+    pub compression: Option<super::session_cfg::AgentTierPolicySpec>,
+    #[serde(alias = "reclaimRules")]
+    pub reclaim_rules: Vec<super::session_cfg::SessionReclaimRuleSpec>,
 }
 
 /// Config-driven external diagnostic probe or user-authorized cleanup measure (`policy.custom_measures`).
@@ -2277,6 +2281,7 @@ pub struct Policy {
     pub dev_drive_root: String,
     pub thresholds: ThresholdsCfg,
     pub gemini_governance: GeminiGovCfg,
+    pub session_governance: super::session_cfg::SessionGovernanceCfg,
     pub context_governance: ContextGovCfg,
     pub dev_memory_sync: DevMemorySyncCfg,
     pub a1_temp_exclude_regex: String,
@@ -2346,6 +2351,7 @@ impl Policy {
         let t = &self.thresholds;
         self.autogc.validate()?;
         self.hardware_guard.validate()?;
+        self.session_governance.validate()?;
         for (name, v) in [
             ("thresholds.m1_healthy_gb", t.m1_healthy_gb),
             ("thresholds.m1_full_gb", t.m1_full_gb),
@@ -2512,6 +2518,9 @@ impl Policy {
                     "duplicate agent_adapters[].id `{}`",
                     ad.id
                 )));
+            }
+            if let Some(sqlite_spec) = ad.parser.as_ref().and_then(|p| p.sqlite_spec.as_ref()) {
+                sqlite_spec.validate()?;
             }
         }
         let mut seen_plugins = BTreeSet::new();

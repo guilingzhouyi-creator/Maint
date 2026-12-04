@@ -17,6 +17,10 @@ pub mod probe_engine;
 pub mod scan_zones;
 #[cfg(feature = "sqlite-sessions")]
 pub mod sessions_antigravity;
+#[cfg(feature = "sqlite-sessions")]
+pub mod sessions_archive;
+#[cfg(feature = "sqlite-sessions")]
+pub mod sessions_catalog;
 pub mod sessions_core;
 #[cfg(feature = "sqlite-sessions")]
 pub mod sessions_other;

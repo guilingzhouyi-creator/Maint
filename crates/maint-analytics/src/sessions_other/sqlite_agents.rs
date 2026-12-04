@@ -25,6 +25,7 @@ pub struct SqliteAgentCtx<'a> {
     pub mode: &'a str,
     pub hot_days: i64,
     pub comp_days: i64,
+    pub noise_keywords: &'a [String],
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
@@ -40,6 +41,8 @@ pub fn collect_sqlite_opencode_or_zcode(
     let now_ts = now_unix_secs();
     let mut rows = Vec::new();
     let mut cands = AgentCandidates::default();
+    let mut new_digests = Vec::new();
+    let mut source_paths: HashMap<String, String> = HashMap::new();
     let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
 
     let mut tot_st = dir_stats_full(ctx.base_dir, false);
@@ -50,30 +53,28 @@ pub fn collect_sqlite_opencode_or_zcode(
             tot_st.physical += cst.physical;
             tot_st.files += cst.files;
             tot_st.compressed_files += cst.compressed_files;
-            if ctx.agent_name == "zcode" {
-                let mut stack = vec![cd.clone()];
-                while let Some(cur) = stack.pop() {
-                    let Ok(rd) = std::fs::read_dir(&cur) else {
+            let mut stack = vec![cd.clone()];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !p.is_dir() {
                         continue;
-                    };
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if !p.is_dir() {
-                            continue;
+                    }
+                    let nm = ent.file_name().to_string_lossy().into_owned();
+                    if matches!(
+                        nm.as_str(),
+                        "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache"
+                    ) {
+                        let hs = dir_stats_full(&p, false);
+                        if hs.physical > 1_048_576 {
+                            cands.zcode_cache_dirs.push(p.display().to_string());
+                            cands.zcode_cache_bytes += hs.physical;
                         }
-                        let nm = ent.file_name().to_string_lossy().into_owned();
-                        if matches!(
-                            nm.as_str(),
-                            "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache"
-                        ) {
-                            let hs = dir_stats_full(&p, false);
-                            if hs.physical > 1_048_576 {
-                                cands.zcode_cache_dirs.push(p.display().to_string());
-                                cands.zcode_cache_bytes += hs.physical;
-                            }
-                        } else {
-                            stack.push(p);
-                        }
+                    } else {
+                        stack.push(p);
                     }
                 }
             }
@@ -83,7 +84,11 @@ pub fn collect_sqlite_opencode_or_zcode(
     let db_path = join_native_rel(ctx.base_dir, ctx.db_rel);
     if db_path.is_file() {
         let (dl, dphy, dc, dmt) = stat_file_ntfs(&db_path);
-        if !dc && dl >= 524_288 && ((now_ts - dmt) / 86_400.0) >= ctx.comp_days as f64 {
+        if !dc
+            && dl >= 524_288
+            && ((now_ts - dmt) / 86_400.0) >= ctx.comp_days as f64
+            && !maint_win32::sqlite_has_active_sidecar(&db_path)
+        {
             cands.compact_paths.push(db_path.display().to_string());
             cands.compact_logical += dl;
         }
@@ -317,7 +322,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                         workspace: &ws_inf,
                         title: &title_str,
                         errors: &[],
-                        noise_keywords: &[],
+                        noise_keywords: ctx.noise_keywords,
                     });
                     let m_len = msg_roles.len();
                     let digest = DistilledDigest {
@@ -352,6 +357,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                         errors_sample: Vec::new(),
                     };
                     if write_distilled_gz(&digest, &distill_gz).is_ok() {
+                        new_digests.push(digest);
                         ctx.db_cache.insert(
                             ck.clone(),
                             json!({
@@ -360,6 +366,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                                 "signalScore": art.signal_score,
                                 "kindHint": art.kind_hint,
                                 "workspace": ws_inf,
+                                "steps": m_len,
                             }),
                         );
                         newly_distilled += 1;
@@ -387,6 +394,10 @@ pub fn collect_sqlite_opencode_or_zcode(
                 }
                 let has_mp_dist = ctx.mp_distill_ids.contains(&sid_s);
                 let is_archived = !matches!(t_arch, rusqlite::types::Value::Null);
+                let steps_val = cd_now
+                    .and_then(|c| c.get("steps").and_then(Value::as_u64))
+                    .unwrap_or(0) as usize;
+                source_paths.insert(sid_s.clone(), db_path.display().to_string());
                 rows.push(SessionIndexRow {
                     agent: ctx.agent_name.to_owned(),
                     id: sid_s,
@@ -403,7 +414,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                         ws_can
                     },
                     title: redact_secret_text(&title_str, 140, true),
-                    steps: 0,
+                    steps: steps_val,
                     requests: eff_reqs,
                     logical_mb: mb_f(avg_db_per_sess),
                     physical_mb: mb_f(avg_phy_per_sess),
@@ -465,6 +476,8 @@ pub fn collect_sqlite_opencode_or_zcode(
         magpie_gob_matched: gob_matched,
         exec_meta_bytes: 0,
         candidates: cands,
+        new_digests,
+        source_paths,
     };
     (rows, stats)
 }
@@ -511,6 +524,7 @@ mod tests {
             mode: "audit",
             hot_days: 3,
             comp_days: 3,
+            noise_keywords: &[],
             gob_stems: &gob_stems,
             mp_distill_ids: &mp_ids,
             distilled_root: &dist,

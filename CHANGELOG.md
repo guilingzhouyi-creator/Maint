@@ -7,6 +7,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **4-Tier Lossless-First AI Session Storage Lifecycle & SQLite FTS5 Catalog (`sessions_catalog`, `sessions_archive`)**: Added declarative SSOT catalog (`agent_catalog.default.json`) and `SessionGovernanceCfg` (`policy.local.json` overridable), replacing monolithic `extraction-cache.json` with `sessions-catalog.sqlite` (LRU parse cache with automatic 1-time migration, `agent_sessions`, `v_normalized_sessions` view, `session_capsules_fts` FTS5 `unicode61` search, `wof_skip_cache`, and `cold_archives`), exporting normalized `sessions-ir.jsonl` for statistical gateways, and adding FastCDC + trained Zstd dictionary `.maintpack` cold vault sealing (`seal_cold_session`) with SHA-256-verified 1-click lossless `restore_cold_session`.
+- **Win32 SQLite-Aware WOF Compression & Immutable NTFS Dedup (`maint-win32`)**: Added `FSCTL_GET_EXTERNAL_BACKING` algorithm inspection (`query_wof_backing_state`), active `-wal`/`-shm`/`-journal` + lock pre-checks (`sqlite_has_active_sidecar`), 3-window Shannon entropy sampling (`head+mid+tail 4 KiB`), `XPRESS4K` for SQLite DBs vs `LZX` for sequential logs/JSONL, and opt-in read-only NTFS duplicate hardlink consolidation (`link_immutable_duplicate_ntfs`).
+- **Integrated PlanEngine, MCP Tools & CLI Controls**: Extended `maint_plan(target="sessions")` / `maint plan --target sessions` (generating `QuarantineClean`, `Xpress4kCompress`, `LzxCompress`, and gated `SealColdArchive` with full `rollback.json` restore), `maint_reports(kind="sessions", section="tiers|reclaim|search|archives|gateway")`, `maint_maintain(action="distill", mode="seal|restore|export-ir")`, `maint_extensions(component="session_governance")`, `maint distill` CLI flags (`--search`, `--export-ir`, `--seal-session`, `--restore-archive`), and MCP resources `maint://analytics/sessions-ir` & `maint://config/gateway-interop`.
+
+### Fixed & Changed
+- **Zero-Hardcoding Session Parsers, UTF-8 CJK Safety & Live Host Blindspot**: Switched `adapter_discovery_mode` default to `"auto_present_readonly"` (recovering live host discovery from `0` to all present assistant stores while respecting native `/resume` & external gateways), fixed `compact_dialogue_turns` to count Unicode characters instead of UTF-8 bytes, ordered Codex SQLite items chronologically, converted JSONL parsers to line-streaming without full-file buffering, and stripped all hardcoded personal courseware noise keywords and Magpie paths/servers from Rust core.
+- **AutoGC Distill Policy Convergence**: Routed `autogc` distill execution through `policy.session_governance.resolved_autogc_distill_mode()` with adaptive `XPRESS4K`/`LZX` WOF tiering instead of hardcoded `"clean"`.
+
 ## [0.16.0] - 2026-12-04
 
 > **Release Highlights / 版本核心亮点 (`v0.16.0`)**:

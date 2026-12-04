@@ -471,16 +471,11 @@ pub fn audit_magpie_and_mcp_with_cfg(
             }
         }
     }
-    if active_mcp.contains("magpie") {
-        for bundled in [
-            "fetch",
-            "magpie-artifacts",
-            "magpie-memory",
-            "magpie-plugin",
-            "sequential-thinking",
-            "time",
-        ] {
-            active_mcp.insert(bundled.to_owned());
+    for gw in &maint_core::config::default_agent_catalog_doc().gateways {
+        if gw.enabled && active_mcp.contains(&gw.id) {
+            for bundled in &gw.bundled_mcp_servers {
+                active_mcp.insert(bundled.clone());
+            }
         }
     }
     if let Some(ref cdir) = cfg_dir {

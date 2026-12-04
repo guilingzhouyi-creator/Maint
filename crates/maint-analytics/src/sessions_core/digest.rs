@@ -552,32 +552,24 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     } else if !headings.is_empty() {
         score += 5;
     }
-    const DEFAULT_NOISE: &[&str] = &[
-        "超星",
-        "学习通",
-        "chaoxing.com",
-        "student(sno",
-        "期末作业",
-        "adb操作手机",
-        "discord plugins",
-    ];
-    let hit_noise = if noise_keywords.is_empty() {
-        static NOISE_AC: OnceLock<maint_core::AcPatternMatcher<()>> = OnceLock::new();
-        let ac = NOISE_AC.get_or_init(|| {
-            #[allow(clippy::expect_used)]
-            maint_core::AcPatternMatcher::build_ascii_ci(DEFAULT_NOISE.iter().map(|s| (*s, ())))
-                .expect("static default noise AC")
-        });
-        ac.is_match(all_text.as_bytes())
+    let effective_noise: Vec<&str> = if noise_keywords.is_empty() {
+        maint_core::config::default_agent_catalog_doc()
+            .default_noise_keywords
+            .iter()
+            .map(String::as_str)
+            .collect()
     } else {
-        maint_core::AcPatternMatcher::build_ascii_ci(
-            noise_keywords
-                .iter()
-                .map(|k| k.trim())
-                .filter(|k| !k.is_empty())
-                .map(|k| (k, ())),
-        )
-        .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
+        noise_keywords
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .collect()
+    };
+    let hit_noise = if effective_noise.is_empty() {
+        false
+    } else {
+        maint_core::AcPatternMatcher::build_ascii_ci(effective_noise.into_iter().map(|k| (k, ())))
+            .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
     };
     if hit_noise {
         score = (score - 60).max(0);

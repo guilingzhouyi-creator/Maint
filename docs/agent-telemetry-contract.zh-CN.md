@@ -71,12 +71,12 @@
 ### 各 Profile 暴露工具列表
 - **核心只读集（`Core`，始终暴露）**：
   - `maint_audit`：执行指定 scope 体检并输出结论与 `triage.nextActions`。
-  - `maint_reports`：分页查阅 `logs`、`memcache`、`gc`、`sessions` 结构化报告。
-  - `maint_plan`：只读生成 30m TTL SHA-256 计划（支持 `summaryOnly` 防上下文膨胀）。
+  - `maint_reports`：分页查阅 `logs`、`memcache`、`gc`、`sessions`（含 `tiers`/`reclaim`/`search`/`archives`/`gateway` 分段与 `query`/`agent` 过滤）结构化报告。
+  - `maint_plan`：只读生成 30m TTL SHA-256 计划，覆盖 `clean|autogc|dedup|sessions|all`（支持 `summaryOnly`、`includeColdSeal` 与 `reclaimCategories`）。
 - **变更与配置扩展（受 `expose_mutation_tools` 控制；默认 `dryRun=true`，写入须显式 `approve=true`）**：
-  - `maint_maintain`：统一驱动 `autogc` / `clean` / `governor` / `distill`。
+  - `maint_maintain`：统一驱动 `autogc` / `clean` / `governor` / `distill`（支持 `audit|audit-only|distill|clean|seal|restore|export-ir`）。
   - `maint_zones`：动态查询、校验、试探并增删自定义 Zone、规则、AutoGC 路径、`wsl_clean` 与水位政策。
-  - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync`）及禁用 Shell 包装器的 `custom_measures`。
+  - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync` / `session_governance`）及禁用 Shell 包装器的 `custom_measures`。
   - `maint_apply_plan` 与 `maint_rollback_plan`（`Standard`/`Full`）。
   - `maint_net_config`（`Standard`/`Full`，严格受 `expose_mutation_tools = true` 门控）：支持 `get`、`list_presets`（`neutral`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config`，内置 LKG 备份与热更新通知。
 - **Standard 聚合巡检器（`Standard` + `Full`）**：
@@ -85,7 +85,7 @@
   - 额外独立注册 `maint_capabilities`、`maint_daemon_status`、`maint_dedup`、`maint_context`、`maint_tasks_status`，并按宿主环境条件附加 `maint_net_verify`、`maint_verify_prod`、`maint_releases`、`maint_changelog_preview`。
 
 ### MCP Resources 与 Prompts
-- **Resources**：`maint://config/{capabilities,zones,rules,extensions,schema}`、`maint://reports/{audit-latest,autogc-latest}`、`maint://analytics/sessions`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点。
+- **Resources**：`maint://config/{capabilities,zones,rules,extensions,schema,gateway-interop}`、`maint://reports/{audit-latest,autogc-latest}`、`maint://analytics/{sessions,sessions-ir}`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点。
 - **Prompts**：`maint_routine_checkup`、`maint_disk_triage`。
 
 ---
@@ -104,4 +104,4 @@
 | **安全与提权卫生（`2`）** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`)、`CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **日志、助手、推理、WSL 与上下文（`7`）** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-02` (`T0_READONLY`)、`CON-INF-01` (`T1_USER_AUTO_SAFE`)、`CON-WSL-01` (`T1_USER_AUTO_SAFE`)、`CON-CTX-01` (`T0_READONLY`)、`CON-CTX-02` (`T0_READONLY`) |
 
-- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`、`analytics\sessions\sessions-index.jsonl`）、`logs\incidents`、`state\scan-zones-cache.json`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json` 与 `analytics\sessions\usage-ledger.sqlite`（WAL 模式 + 覆盖索引 + 无锁 `wal_checkpoint(TRUNCATE)` / `VACUUM`）；部署审计日志同步经 `RollingStore` 写入 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。
+- **运行态唯一根目录（`%LOCALAPPDATA%\PC-Maintenance\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`、`analytics\sessions\sessions-index.jsonl`、`analytics\sessions\sessions-ir.jsonl`）、`logs\incidents`、`state\scan-zones-cache.json`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json`、`analytics\sessions\archives\*.maintpack`（L4 FastCDC + 训练 Zstd 字典冷存档库）、`analytics\sessions\sessions-catalog.sqlite`（LRU 解析缓存 + FTS5 `unicode61` 检索 + `v_normalized_sessions` 视图 + `cold_archives`）与 `analytics\sessions\usage-ledger.sqlite`（WAL 模式 + 覆盖索引 + 无锁 `wal_checkpoint(TRUNCATE)` / `VACUUM`）；部署审计日志同步经 `RollingStore` 写入 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。

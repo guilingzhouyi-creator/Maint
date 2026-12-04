@@ -71,12 +71,12 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 ### Tools by Exposure Profile
 - **Core Read-Only (`Core`, always registered)**:
   - `maint_audit`: Run scoped telemetry & zoned health check (`Quick|Full|Security|Network|Context`).
-  - `maint_reports`: Paginated inspection of `logs`, `memcache`, `gc`, or `sessions`.
-  - `maint_plan`: Generate fingerprinted 30m-TTL dry-run remediation plans (`summaryOnly` supported).
+  - `maint_reports`: Paginated inspection of `logs`, `memcache`, `gc`, or `sessions` (`sections`: `summary|categories|daily|recent|insights|all|tiers|reclaim|search|archives|gateway`, optional `query`/`agent`).
+  - `maint_plan`: Generate fingerprinted 30m-TTL dry-run remediation plans across `clean|autogc|dedup|sessions|all` (`summaryOnly`, `includeColdSeal`, and `reclaimCategories` supported).
 - **Mutating & Policy Extensions (when `expose_mutation_tools = true`; default `dryRun = true`, require explicit `approve = true` to mutate)**:
-  - `maint_maintain`: Unified action router (`autogc`, `clean`, `governor`, `distill`).
+  - `maint_maintain`: Unified action router (`autogc`, `clean`, `governor`, `distill` — supporting `audit|audit-only|distill|clean|seal|restore|export-ir`).
   - `maint_zones`: Manage custom zones, audit rules, AutoGC path rules, `wsl_clean`, and watermarks (`discover_autogc_paths`, `probe_candidate`, `register_*`).
-  - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
+  - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`, `session_governance`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
   - `maint_apply_plan` & `maint_rollback_plan` (`Standard`/`Full`).
   - `maint_net_config` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`): `get`, `list_presets` (`neutral`, `local_ports`, `proxypair_doh`), `apply_preset`, and `set_config` with LKG validation + daemon hot-reload.
 - **Standard Dynamic Consolidated Inspector (`Standard` + `Full`)**:
@@ -85,7 +85,7 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
   - `maint_capabilities`, `maint_daemon_status`, `maint_dedup`, `maint_context`, `maint_tasks_status`, and (when active) `maint_net_verify`, `maint_verify_prod`, `maint_releases`, `maint_changelog_preview`.
 
 ### MCP Resources & Prompts
-- **Resources**: `maint://config/{capabilities,zones,rules,extensions,schema}`, `maint://reports/{audit-latest,autogc-latest}`, `maint://analytics/sessions`, plus optional `maint://releases/deployments` and host manual anchor when configured.
+- **Resources**: `maint://config/{capabilities,zones,rules,extensions,schema,gateway-interop}`, `maint://reports/{audit-latest,autogc-latest}`, `maint://analytics/{sessions,sessions-ir}`, plus optional `maint://releases/deployments` and host manual anchor when configured.
 - **Prompts**: `maint_routine_checkup`, `maint_disk_triage`.
 
 ---
@@ -104,4 +104,4 @@ Thresholds resolve cleanly from `ThresholdsCfg::resolved_*` and `LoggingPolicy::
 | **Security & Elevation (`2`)** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`), `CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **Logs, Agents, Inference, WSL & Context (`7`)** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-01` (`T1_USER_AUTO_SAFE`), `CON-AGENT-02` (`T0_READONLY`), `CON-INF-01` (`T1_USER_AUTO_SAFE`), `CON-WSL-01` (`T1_USER_AUTO_SAFE`), `CON-CTX-01` (`T0_READONLY`), `CON-CTX-02` (`T0_READONLY`) |
 
-- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`reports/history-metrics.jsonl`, `reports/runtime-trend.jsonl`, `logs/boot-snapshots.jsonl`, `logs/gc-ledger.jsonl`, `logs/incidents/*.json`, `analytics/sessions/sessions-index.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, and `analytics/sessions/usage-ledger.sqlite` (WAL mode with covering indexes + unlocked `wal_checkpoint(TRUNCATE)` / `VACUUM`); `<MAINT_HOME>\logs\deploy-audit.jsonl` records rollouts via `RollingStore` alongside `<MAINT_HOME>\releases\deployments.jsonl`.
+- **State & Telemetry Root (`%LOCALAPPDATA%\PC-Maintenance\`)**: Bounded atomic JSONL `RollingStore<T>` files (`reports/history-metrics.jsonl`, `reports/runtime-trend.jsonl`, `logs/boot-snapshots.jsonl`, `logs/gc-ledger.jsonl`, `logs/incidents/*.json`, `analytics/sessions/sessions-index.jsonl`, `analytics/sessions/sessions-ir.jsonl`), `state/scan-zones-cache.json`, `state/daemon-{sys,user}-state.json`, `quarantine/<planId>/rollback.json`, `analytics/sessions/archives/*.maintpack` (Level 4 FastCDC + trained Zstd dictionary vault), `analytics/sessions/sessions-catalog.sqlite` (LRU parse cache + FTS5 `unicode61` capsules + `v_normalized_sessions` + `cold_archives`), and `analytics/sessions/usage-ledger.sqlite` (WAL mode with covering indexes + unlocked `wal_checkpoint(TRUNCATE)` / `VACUUM`); `<MAINT_HOME>\logs\deploy-audit.jsonl` records rollouts via `RollingStore` alongside `<MAINT_HOME>\releases\deployments.jsonl`.

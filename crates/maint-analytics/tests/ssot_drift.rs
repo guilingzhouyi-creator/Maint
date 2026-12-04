@@ -249,3 +249,46 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     assert_eq!(ag_mask, 4);
     assert_eq!(blind_mask, 8);
 }
+
+#[test]
+fn agent_catalog_ssot_and_session_governance_stay_declarative_and_generic() {
+    use maint_core::config::{
+        default_agent_catalog_doc, validate_readonly_select_sql, Policy, SessionGovernanceCfg,
+    };
+
+    let cat = default_agent_catalog_doc();
+    assert!(!cat.adapters.is_empty());
+    assert!(!cat.gateways.is_empty());
+    assert!(cat.default_noise_keywords.is_empty());
+
+    let mut seen_ids = BTreeSet::new();
+    for ad in &cat.adapters {
+        assert!(!ad.id.trim().is_empty());
+        assert!(seen_ids.insert(ad.id.to_ascii_lowercase()));
+        if let Some(parser) = &ad.parser {
+            if let Some(sq) = &parser.sqlite_spec {
+                assert!(sq.validate().is_ok());
+            }
+        }
+    }
+
+    assert!(validate_readonly_select_sql("test", "DELETE FROM sessions").is_err());
+    assert!(validate_readonly_select_sql("test", "SELECT 1; DROP TABLE t").is_err());
+
+    let sg = SessionGovernanceCfg::default();
+    assert!(sg.is_auto_present_readonly());
+    assert_eq!(sg.resolved_autogc_distill_mode(), "distill");
+    assert!(Policy::default().validate().is_ok());
+
+    let digest_src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("sessions_core")
+            .join("digest.rs"),
+    )
+    .ok()
+    .unwrap_or_default();
+    assert!(!digest_src.is_empty());
+    assert!(!digest_src.contains("超星"));
+    assert!(!digest_src.contains("学习通"));
+}

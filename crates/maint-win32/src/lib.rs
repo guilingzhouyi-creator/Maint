@@ -8,6 +8,7 @@ pub mod hw_guard;
 pub mod lock_probe;
 pub mod memory_pdh;
 pub mod network_win;
+pub mod ntfs_dedup;
 pub mod nvml;
 pub mod os_env;
 pub mod pe_audit;
@@ -77,6 +78,7 @@ pub use network_win::{
     NetworkAdapterInfo, ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow,
     WinServiceState,
 };
+pub use ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
     decode_win_cli_bytes, decode_win_cli_bytes_with_codepages, enable_utf8_console, hidden_command,
@@ -135,8 +137,10 @@ pub use wmi_storage::{
 pub use wof::{
     compress_file_lzx, compress_file_wof, compress_path_tree_lzx, compress_path_tree_lzx_filtered,
     compress_path_tree_wof, query_compact_os_status, query_volume_fs_flags_by_handle,
-    sample_shannon_entropy, should_skip_lzx_file, should_skip_wof_file_with_entropy,
-    LzxCompressSummary, WofAlgorithm, DEFAULT_LZX_MIN_BYTES, DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
+    query_wof_backing_state, sample_shannon_entropy, sample_shannon_entropy_windows,
+    should_skip_lzx_file, should_skip_wof_file_with_entropy, sqlite_has_active_sidecar,
+    LzxCompressSummary, WofAlgorithm, WofBackingState, DEFAULT_LZX_MIN_BYTES,
+    DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
 };
 
 #[cfg(test)]

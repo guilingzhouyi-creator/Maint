@@ -1,4 +1,4 @@
-use super::adapters::MagpieRequestArchiveCands;
+use super::adapters::{MagpieRequestArchiveCands, ReclaimCandidateItem};
 use super::UnifiedCliSummary;
 use crate::charts::{fmt_commas_u64, fmt_commas_usd, round_n};
 use crate::sessions_antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
@@ -36,6 +36,12 @@ pub(super) struct ReportBuildInput<'a> {
     pub all_rows: &'a [SessionIndexRow],
     pub agent_stats: &'a [AgentStats],
     pub tok_res: &'a BuiltTokenAnalytics,
+    pub reclaim_candidates: Vec<ReclaimCandidateItem>,
+    pub reclaim_executed_count: usize,
+    pub reclaim_executed_mb: f64,
+    pub fts_indexed_count: usize,
+    pub ir_exported_count: usize,
+    pub cold_archive_count: usize,
 }
 
 struct DevMemSummary {
@@ -214,7 +220,8 @@ pub(super) fn build_unified_reports_and_summary(
 
     let top_ws = aggregate_top_workspaces(inp.all_rows);
     let devmem = collect_devmem_summary(inp.policy);
-    let (mp_mem_total, mp_mem_global, mp_mem_project) = collect_magpie_memory_counts(inp.home);
+    let (mp_mem_total, mp_mem_global, mp_mem_project) =
+        collect_gateway_memory_counts(inp.home, inp.policy);
     let high_sig_total = inp
         .all_rows
         .iter()
@@ -274,6 +281,15 @@ pub(super) fn build_unified_reports_and_summary(
         .chain(other_compact_paths.iter())
         .chain(inp.ra_cands.compact_paths.iter())
     {
+        let pp = Path::new(path_str);
+        if maint_win32::sqlite_has_active_sidecar(pp)
+            || !matches!(
+                maint_win32::query_wof_backing_state(pp),
+                maint_win32::WofBackingState::Uncompressed
+            )
+        {
+            continue;
+        }
         if lzx_seen.insert(path_str.clone()) {
             lzx_pending_paths.push(path_str.clone());
         }
@@ -353,6 +369,20 @@ pub(super) fn build_unified_reports_and_summary(
             "globalCount": mp_mem_global,
             "projectCount": mp_mem_project,
         },
+        "tiers": {
+            "l1WofPendingCount": lzx_pending_paths.len(),
+            "l1WofEstSavedMb": lzx_est_saved_mb,
+            "l1AlreadySavedGb": gb_f(tot_l.saturating_sub(tot_p)),
+            "l2SafeReclaimCount": inp.reclaim_candidates.len(),
+            "l2SafeReclaimMb": safe_reclaim_mb,
+            "l2ExecutedCount": inp.reclaim_executed_count,
+            "l2ExecutedMb": inp.reclaim_executed_mb,
+            "l3DistilledTotal": tot_dist,
+            "l3FtsIndexedNew": inp.fts_indexed_count,
+            "l4ColdSealedCount": inp.cold_archive_count,
+            "irExportedCount": inp.ir_exported_count,
+        },
+        "reclaimCandidates": inp.reclaim_candidates,
         "topWorkspaces": top_ws,
     });
 
@@ -510,16 +540,36 @@ pub(super) fn build_unified_reports_and_summary(
         uncompressed_cold_mb,
         lzx_est_saved_mb,
         lzx_pending_paths,
+        reclaim_candidates: inp.reclaim_candidates,
+        reclaim_executed_count: inp.reclaim_executed_count,
+        reclaim_executed_mb: inp.reclaim_executed_mb,
+        fts_indexed_count: inp.fts_indexed_count,
+        ir_exported_count: inp.ir_exported_count,
     })
 }
 
+fn collect_gateway_memory_counts(home: &Path, policy: Option<&Policy>) -> (usize, usize, usize) {
+    let mem_rel = policy
+        .and_then(|p| p.session_governance.active_gateway())
+        .map(|g| g.memory_index_json.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("~/.config/magpie/memory/index.json");
+    let idx_p = maint_core::expand_home_and_env(mem_rel, home);
+    collect_memory_index_file_counts(&idx_p)
+}
+
+#[cfg(test)]
 fn collect_magpie_memory_counts(home: &Path) -> (usize, usize, usize) {
     let idx_p = home
         .join(".config")
         .join("magpie")
         .join("memory")
         .join("index.json");
-    let Ok(raw) = std::fs::read_to_string(&idx_p) else {
+    collect_memory_index_file_counts(&idx_p)
+}
+
+fn collect_memory_index_file_counts(idx_p: &Path) -> (usize, usize, usize) {
+    let Ok(raw) = std::fs::read_to_string(idx_p) else {
         return (0, 0, 0);
     };
     let Ok(val) = serde_json::from_str::<Value>(maint_core::strip_utf8_bom(&raw)) else {
