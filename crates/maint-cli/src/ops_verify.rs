@@ -202,29 +202,29 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 .is_ok_and(|(c, t)| *c == 0 && !contains_self_test(t)),
             "Production maint doh --help leaked selftest command".to_owned(),
         );
-        let st_probe = run_cmd_capture(&maint_exe, &["self-test"]);
-        check(
-            st_probe.as_ref().is_ok_and(|(c, _)| *c == 2),
-            format!(
-                "Production maint self-test should exit 2, got {:?}",
-                st_probe.map(|(c, _)| c)
+        // Production CLI normalizes clap parse/unknown-subcommand failures to exit code 30 (E_INVALID_ARGS).
+        for (args, label) in [
+            (&["self-test"][..], "self-test"),
+            (&["doh", "selftest"][..], "doh selftest"),
+            (
+                &["release", "--help"][..],
+                "release --help (stripped dev-ops domain)",
             ),
-        );
-        let doh_st = run_cmd_capture(&maint_exe, &["doh", "selftest"]);
-        check(
-            doh_st.as_ref().is_ok_and(|(c, _)| *c == 2),
-            format!(
-                "Production maint doh selftest should exit 2, got {:?}",
-                doh_st.map(|(c, _)| c)
+            (
+                &["bench", "--help"][..],
+                "bench --help (stripped dev-ops domain)",
             ),
-        );
-        for dev_sub in ["release", "bench", "changelog"] {
-            let dev_probe = run_cmd_capture(&maint_exe, &[dev_sub, "--help"]);
+            (
+                &["changelog", "--help"][..],
+                "changelog --help (stripped dev-ops domain)",
+            ),
+        ] {
+            let probe = run_cmd_capture(&maint_exe, args);
             check(
-                dev_probe.as_ref().is_ok_and(|(c, _)| *c == 2),
+                probe.as_ref().is_ok_and(|(c, _)| *c == 30),
                 format!(
-                    "Production maint {dev_sub} --help should exit 2 (stripped dev-ops domain), got {:?}",
-                    dev_probe.map(|(c, _)| c)
+                    "Production maint {label} should exit 30, got {:?}",
+                    probe.map(|(c, _)| c)
                 ),
             );
         }
