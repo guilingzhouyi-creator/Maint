@@ -645,17 +645,28 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     // 6. Resident daemons, MCP serve, and log report compactness
     if opts.expect_daemons {
         let dmn = run_cmd_capture(&maint_exe, &["--home", &home_str, "daemon", "status"]);
+        let pol_net_enabled = maint_core::config::Policy::load_from_main_dir(home)
+            .is_ok_and(|p| p.network_profile.enabled);
+        let expect_sys = opts.expect_network_proxy || pol_net_enabled;
         let dmn_ok = dmn.as_ref().is_ok_and(|(c, txt)| {
             *c == 0
                 && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
-                    v.pointer("/sysDaemon/mutexAlive").and_then(Value::as_bool) == Some(true)
-                        && v.pointer("/userDaemon/mutexAlive").and_then(Value::as_bool)
-                            == Some(true)
+                    let user_ok =
+                        v.pointer("/userDaemon/mutexAlive").and_then(Value::as_bool) == Some(true);
+                    let sys_ok = !expect_sys
+                        || v.pointer("/sysDaemon/mutexAlive").and_then(Value::as_bool)
+                            == Some(true);
+                    user_ok && sys_ok
                 })
         });
         check(
             dmn_ok,
-            "Expected both sysDaemon and userDaemon mutexAlive=true".to_owned(),
+            if expect_sys {
+                "Expected both sysDaemon and userDaemon mutexAlive=true".to_owned()
+            } else {
+                "Expected userDaemon mutexAlive=true (sysDaemon optional while network_profile disabled)"
+                    .to_owned()
+            },
         );
     }
 
