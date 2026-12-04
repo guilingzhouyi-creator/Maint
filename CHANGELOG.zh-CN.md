@@ -6,8 +6,21 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-04
+
 ### 新增能力（Added）
 - **跨代理 `O(1)` 内置端口规范化映射表与首次安装协议/端口段公示**：在 `maint-core` / `maint-analytics` 新增声明式代理客户端清单 `KNOWN_PROXY_STACK_SPECS`（统一识别 `v2rayN`/`Xray`、`sing-box`、`Nekoray`、`FlClash`、`Shadowsocks`、`Hysteria`/`Surge`、`Clash Verge`/`Mihomo` 与 `ProxyBridge`）及应用分类规则 `KNOWN_PORT_APP_RULES`；新增 65,536 槽位 `O(1)` `NormalizedPortMap`，无论用户处于中立探测模式还是自定义 `ports.json` 模式（在 `PortRole` / `BandPlanEntry` / `RegisteredService` 新增可选 `protocol` 字段），均可将外部散乱混杂的监听端口映射为“散而不乱”的规范域分类与端口视图；同步升级 `PortsConfig::build_neutral_managed_template`、`NetworkManagementDisclosure`、`maint_net_config("get")`（`normalizedPortMap`）与网络审计输出（`normalizedPorts`）。
+
+- **network,audit,daemon**: add O(1) NormalizedPortMap and fix cascade/DoH/PortProxy/audit bugs (`2cc8c87`)
+  - Fix #12: preserve custom .curlrc/_curlrc on Cascade UP, eliminate duplicate WM_SETTINGCHANGE/WinINET broadcasts, log curlrc removal, clean stale old upstream_port on hot-reload, and share SSOT defaults.
+  - Fix #13: converge maint doh restore onto cleanup_cascade_proxy_artifacts, preserve all static IPv6 DNS servers, stop re-enforcing browser policies during restore, clean only dead loopback WinINET on non-full restore, and reset cascade-proxy-state.json on CLI --full.
+  - Fix #14: add remove_wsl_portproxy_with + firewall teardown across maintd-sys, restore_dns_baseline_with, and maint_net_config neutral transitions.
+  - Fix #15: align CON-PORT-04 SSOT metadata and triage remediation (doh restore --full), extend audit --scope Quick with lightweight proxyHygiene probing, and update telemetry contracts.
+  - Add KNOWN_PROXY_STACK_SPECS (proxy-agnostic discovery), KNOWN_PORT_APP_RULES, optional protocol fields in PortsConfig, and O(1) 65,536-slot NormalizedPortMap surfacing scattered ports cleanly.
+  - Closes #12
+  - Closes #13
+  - Closes #14
+  - Closes #15
 
 ### 问题修复（Fixed）
 - **修复 `maintd-user` 级联启停不对称、自定义 `.curlrc` 覆写与旧端口漏清（`#12`）**：`Cascade UP` 写入 `.curlrc` / `_curlrc` 前先校验是否为单行托管格式，保护用户自定义多行配置不被覆盖；消除 `Cascade DOWN` 对 `WM_SETTINGCHANGE` / `WinINET` 的重复广播并补全 `removed_curlrc_files` 日志条件；热重载切换 `upstream_port` 时按持久化的旧端口先行退场并收敛至 `maint-core` SSOT 常量。

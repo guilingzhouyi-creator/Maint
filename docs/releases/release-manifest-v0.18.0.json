@@ -1,0 +1,466 @@
+{
+  "schema": 1,
+  "version": "0.18.0",
+  "previousVersion": "0.17.1",
+  "releaseDate": "2026-12-04",
+  "generatedAtUtc": "2026-12-04T17:09:28Z",
+  "sourceRange": "v0.17.1..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **Proxy-Agnostic O(1) Internal Port Normalization Map & First-Install Protocol/Band Disclosure**: Added declarative `KNOWN_PROXY_STACK_SPECS` (supporting `v2rayN`/`Xray`, `sing-box`, `Nekoray`, `FlClash`, `Shadowsocks`, `Hysteria`/`Surge`, `Clash Verge`/`Mihomo`, `ProxyBridge`) and `KNOWN_PORT_APP_RULES`, an O(1) 65,536-slot `NormalizedPortMap` unifying configured `ports.json` entries (with `protocol` metadata on `PortRole`/`BandPlanEntry`/`RegisteredService`) and live listener probes in neutral mode, categorized `PortsConfig::build_neutral_managed_template` generation preserving scattered user ports cleanly without `bandPlan` overlap, and enriched `NetworkManagementDisclosure` / `maint_net_config(\"get\")` / `audit` reports (`normalizedPorts`, `normalizedPortMap`).\n\n### Fixed\n- **Symmetric Cascade Lifecycle & `.curlrc` Preservation (`#12`)**: Preserved custom/multi-line `%USERPROFILE%\\.curlrc` / `_curlrc` files on `Cascade UP`, eliminated redundant `WM_SETTINGCHANGE`/`WinINET` broadcasts on `Cascade DOWN`, added missing `removed_curlrc_files` logging, tore down stale persisted `upstream_port` bindings across hot-reloads, and converged hardcoded WSL/NO_PROXY literals onto `maint-core` SSOT constants.\n- **Safe `maint doh restore` & Full Static IPv6/Proxy Convergence (`#13`)**: Switched `restore_dns_baseline_with --full` to `cleanup_cascade_proxy_artifacts` (preserving non-loopback corporate proxies while cleaning `NO_PROXY`, `WSLENV(BASH_ENV)`, managed `.curlrc`/`_curlrc`, and loopback PAC overrides), switched non-`--full` restore to dead/loopback-only `cleanup_dead_wininet_entries`, preserved all static `DnsBaseline.ipv6` addresses instead of only `.first()`, removed browser policy re-enforcement during restore, and synchronized `state\\cascade-proxy-state.json` on CLI `--full`.\n- **High-IL WSL `PortProxy` & Firewall Teardown on Neutral Switch (`#14`)**: Added `remove_wsl_portproxy_with` + `delete_firewall_rule` teardown across `maintd-sys` (startup/hot-reload/shutdown when disabled), `restore_dns_baseline_with --full`, and `maint_net_config` neutral transitions.\n- **`CON-PORT-04` SSOT Parity, `Quick`-Scope Hygiene Coverage & Remediation Triage (`#15`)**: Aligned `CON-PORT-04` descriptions across `GovernanceMatrix::default_baseline()` and `ssot_drift`, extended default `maint audit --scope Quick` with lightweight `probe_proxy_hygiene` checks emitting `CON-PORT-04`, routed dirty `proxyHygiene` failures in `triage` to `maint doh restore --full`, and updated bilingual telemetry contract docs.",
+  "commits": [
+    {
+      "shortHash": "2cc8c87",
+      "kind": "feat",
+      "scope": "network,audit,daemon",
+      "description": "add O(1) NormalizedPortMap and fix cascade/DoH/PortProxy/audit bugs",
+      "details": [
+        "Fix #12: preserve custom .curlrc/_curlrc on Cascade UP, eliminate duplicate WM_SETTINGCHANGE/WinINET broadcasts, log curlrc removal, clean stale old upstream_port on hot-reload, and share SSOT defaults.",
+        "Fix #13: converge maint doh restore onto cleanup_cascade_proxy_artifacts, preserve all static IPv6 DNS servers, stop re-enforcing browser policies during restore, clean only dead loopback WinINET on non-full restore, and reset cascade-proxy-state.json on CLI --full.",
+        "Fix #14: add remove_wsl_portproxy_with + firewall teardown across maintd-sys, restore_dns_baseline_with, and maint_net_config neutral transitions.",
+        "Fix #15: align CON-PORT-04 SSOT metadata and triage remediation (doh restore --full), extend audit --scope Quick with lightweight proxyHygiene probing, and update telemetry contracts.",
+        "Add KNOWN_PROXY_STACK_SPECS (proxy-agnostic discovery), KNOWN_PORT_APP_RULES, optional protocol fields in PortsConfig, and O(1) 65,536-slot NormalizedPortMap surfacing scattered ports cleanly.",
+        "Closes #12",
+        "Closes #13",
+        "Closes #14",
+        "Closes #15"
+      ],
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.17.1",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 29,
+    "insertions": 1445,
+    "deletions": 191,
+    "areas": [
+      {
+        "area": "maint-core",
+        "files": 7,
+        "insertions": 784,
+        "deletions": 33,
+        "samplePaths": [
+          "crates/maint-core/src/capabilities.rs",
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/governance_cfg.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/network_cfg.rs",
+          "crates/maint-core/src/config/policy.rs"
+        ],
+        "allPaths": [
+          "crates/maint-core/src/capabilities.rs",
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/governance_cfg.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/network_cfg.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/lib.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 6,
+        "insertions": 211,
+        "deletions": 94,
+        "samplePaths": [
+          "crates/maint-win32/src/doh/common.rs",
+          "crates/maint-win32/src/doh/mod.rs",
+          "crates/maint-win32/src/doh/resolver.rs",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/network_win/mod.rs",
+          "crates/maint-win32/src/network_win/proxy_hygiene.rs"
+        ],
+        "allPaths": [
+          "crates/maint-win32/src/doh/common.rs",
+          "crates/maint-win32/src/doh/mod.rs",
+          "crates/maint-win32/src/doh/resolver.rs",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/network_win/mod.rs",
+          "crates/maint-win32/src/network_win/proxy_hygiene.rs"
+        ]
+      },
+      {
+        "area": "maint-analytics",
+        "files": 7,
+        "insertions": 217,
+        "deletions": 48,
+        "samplePaths": [
+          "crates/maint-analytics/src/audit/evaluator.rs",
+          "crates/maint-analytics/src/audit/mod.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit/runner.rs",
+          "crates/maint-analytics/src/audit/triage.rs",
+          "crates/maint-analytics/src/discovery.rs"
+        ],
+        "allPaths": [
+          "crates/maint-analytics/src/audit/evaluator.rs",
+          "crates/maint-analytics/src/audit/mod.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit/runner.rs",
+          "crates/maint-analytics/src/audit/triage.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/tests/ssot_drift.rs"
+        ]
+      },
+      {
+        "area": "maintd-user",
+        "files": 2,
+        "insertions": 128,
+        "deletions": 13,
+        "samplePaths": [
+          "crates/maintd-user/src/cascade.rs",
+          "crates/maintd-user/src/main.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-user/src/cascade.rs",
+          "crates/maintd-user/src/main.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 2,
+        "insertions": 43,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/mcp_server.rs"
+        ],
+        "allPaths": [
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/mcp_server.rs"
+        ]
+      },
+      {
+        "area": "maintd-sys",
+        "files": 1,
+        "insertions": 42,
+        "deletions": 1,
+        "samplePaths": [
+          "crates/maintd-sys/src/main.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-sys/src/main.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 4,
+        "insertions": 20,
+        "deletions": 2,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/agent-telemetry-contract.zh-CN.md"
+        ],
+        "allPaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/agent-telemetry-contract.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 10681344,
+      "sha256": "5fb51966cf64d2159b201dd6ff123556cadb09f40a9677a8afd24b0325f374bf",
+      "prevBytes": 10619904,
+      "prevSource": "v0.17.1",
+      "deltaBytes": 61440,
+      "deltaPct": 0.58
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2935296,
+      "sha256": "e1ef1aea3a537af38d2564af4b945ab82751e97a6905128972fface68a99c747",
+      "prevBytes": 2907648,
+      "prevSource": "v0.17.1",
+      "deltaBytes": 27648,
+      "deltaPct": 0.95
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4466688,
+      "sha256": "bbb082906e63ea81bec79c6d300e9b5e447a636ec54bf27d7aaef27eefc8e5f7",
+      "prevBytes": 4461056,
+      "prevSource": "v0.17.1",
+      "deltaBytes": 5632,
+      "deltaPct": 0.13
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 2,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 8788480.0,
+        "current": 10681344.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 21.5,
+        "status": "WARN"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2343424.0,
+        "current": 2935296.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 25.3,
+        "status": "WARN"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 3865600.0,
+        "current": 4466688.0,
+        "maxSla": 9000000.0,
+        "deltaPct": 15.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "anomaly_signature_1k_lines",
+        "unit": "us",
+        "baseline": 4123.2,
+        "current": 2970.0,
+        "maxSla": 15000.0,
+        "deltaPct": -28.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "boot_snapshot_envelope_merge",
+        "unit": "us",
+        "baseline": 7027.6,
+        "current": 6176.4,
+        "maxSla": 35000.0,
+        "deltaPct": -12.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "memcache_3072_report_build",
+        "unit": "us",
+        "baseline": 9806.3,
+        "current": 8075.1,
+        "maxSla": 90000.0,
+        "deltaPct": -17.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 6582.6,
+        "current": 3228.1,
+        "maxSla": 25000.0,
+        "deltaPct": -51.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_os_memory_quick",
+        "unit": "us",
+        "baseline": 36.99,
+        "current": 24.41,
+        "maxSla": 500.0,
+        "deltaPct": -34.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_power_and_idle_status",
+        "unit": "us",
+        "baseline": 1.0,
+        "current": 0.68,
+        "maxSla": 250.0,
+        "deltaPct": -32.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "rolling_store_3072_append_capped",
+        "unit": "us",
+        "baseline": 10325.65,
+        "current": 8823.1,
+        "maxSla": 45000.0,
+        "deltaPct": -14.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "sessions_extract_artifacts",
+        "unit": "us",
+        "baseline": 23.34,
+        "current": 12.31,
+        "maxSla": 250.0,
+        "deltaPct": -47.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_nt",
+        "unit": "us",
+        "baseline": 5620.75,
+        "current": 2540.75,
+        "maxSla": 50000.0,
+        "deltaPct": -54.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_idempotent_reingest_1k",
+        "unit": "us",
+        "baseline": 2252.8,
+        "current": 1464.65,
+        "maxSla": 15000.0,
+        "deltaPct": -35.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 200.31,
+        "current": 155.08,
+        "maxSla": 300.0,
+        "deltaPct": -22.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 37.85,
+        "current": 28.26,
+        "maxSla": 200.0,
+        "deltaPct": -25.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 37.01,
+        "current": 31.52,
+        "maxSla": 200.0,
+        "deltaPct": -14.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "mcp_serve_init_list",
+        "unit": "ms",
+        "baseline": 40.04,
+        "current": 30.83,
+        "maxSla": 300.0,
+        "deltaPct": -23.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 1101.85,
+        "current": 928.55,
+        "maxSla": 2500.0,
+        "deltaPct": -15.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 202.01,
+        "current": 191.51,
+        "maxSla": 2500.0,
+        "deltaPct": -5.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_memcache_3072_report",
+        "unit": "ms",
+        "baseline": 48.88,
+        "current": 40.27,
+        "maxSla": 750.0,
+        "deltaPct": -17.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 858.53,
+        "current": 428.72,
+        "maxSla": 2000.0,
+        "deltaPct": -50.1,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1242
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 21729
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 257
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "206 passed, 0 failed, 0 ignored across 8 active suites (13 total test targets)",
+      "durationMs": 74833
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 210687
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.18.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=2)",
+      "durationMs": 57318
+    }
+  ]
+}

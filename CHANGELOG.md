@@ -7,8 +7,21 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-04
+
 ### Added
 - **Proxy-Agnostic O(1) Internal Port Normalization Map & First-Install Protocol/Band Disclosure**: Added declarative `KNOWN_PROXY_STACK_SPECS` (supporting `v2rayN`/`Xray`, `sing-box`, `Nekoray`, `FlClash`, `Shadowsocks`, `Hysteria`/`Surge`, `Clash Verge`/`Mihomo`, `ProxyBridge`) and `KNOWN_PORT_APP_RULES`, an O(1) 65,536-slot `NormalizedPortMap` unifying configured `ports.json` entries (with `protocol` metadata on `PortRole`/`BandPlanEntry`/`RegisteredService`) and live listener probes in neutral mode, categorized `PortsConfig::build_neutral_managed_template` generation preserving scattered user ports cleanly without `bandPlan` overlap, and enriched `NetworkManagementDisclosure` / `maint_net_config("get")` / `audit` reports (`normalizedPorts`, `normalizedPortMap`).
+
+- **network,audit,daemon**: add O(1) NormalizedPortMap and fix cascade/DoH/PortProxy/audit bugs (`2cc8c87`)
+  - Fix #12: preserve custom .curlrc/_curlrc on Cascade UP, eliminate duplicate WM_SETTINGCHANGE/WinINET broadcasts, log curlrc removal, clean stale old upstream_port on hot-reload, and share SSOT defaults.
+  - Fix #13: converge maint doh restore onto cleanup_cascade_proxy_artifacts, preserve all static IPv6 DNS servers, stop re-enforcing browser policies during restore, clean only dead loopback WinINET on non-full restore, and reset cascade-proxy-state.json on CLI --full.
+  - Fix #14: add remove_wsl_portproxy_with + firewall teardown across maintd-sys, restore_dns_baseline_with, and maint_net_config neutral transitions.
+  - Fix #15: align CON-PORT-04 SSOT metadata and triage remediation (doh restore --full), extend audit --scope Quick with lightweight proxyHygiene probing, and update telemetry contracts.
+  - Add KNOWN_PROXY_STACK_SPECS (proxy-agnostic discovery), KNOWN_PORT_APP_RULES, optional protocol fields in PortsConfig, and O(1) 65,536-slot NormalizedPortMap surfacing scattered ports cleanly.
+  - Closes #12
+  - Closes #13
+  - Closes #14
+  - Closes #15
 
 ### Fixed
 - **Symmetric Cascade Lifecycle & `.curlrc` Preservation (`#12`)**: Preserved custom/multi-line `%USERPROFILE%\.curlrc` / `_curlrc` files on `Cascade UP`, eliminated redundant `WM_SETTINGCHANGE`/`WinINET` broadcasts on `Cascade DOWN`, added missing `removed_curlrc_files` logging, tore down stale persisted `upstream_port` bindings across hot-reloads, and converged hardcoded WSL/NO_PROXY literals onto `maint-core` SSOT constants.
