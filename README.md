@@ -2,7 +2,7 @@
 
 > **Fast, Reversible, Zero-Panic Windows 10/11 Maintenance Kernel, Silent Background Governor & Native AI Agent (MCP 2.0) Control Plane.**
 >
-> Last Verified: 2026-12-04 (`v0.15.1` / Stages 33–35)
+> Last Verified: 2026-12-04 (`v0.16.0` / Stages 36–39)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
@@ -50,7 +50,7 @@ Keeping a Windows developer workstation healthy usually falls back on brittle Po
 
 ---
 
-## Key Engineering Highlights (`v0.15.0` / Stages 27–35)
+## Key Engineering Highlights (`v0.16.0` / Stages 27–39)
 
 - **Dual-Integrity Level (Dual-IL) Daemons & Shared Runtime (`daemon_rt`)**:
   - `maintd-user.exe` (Medium IL): windowless (`#![windows_subsystem = "windows"]`) dual-speed (`3s` active / `9s` idle) guardian, fixed-anchor `RuntimeGovernor` (`60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle), `0..15m` boot spike envelope, `WM_QUERYENDSESSION`/`PBT_APMSUSPEND` shutdown persistence, and `ProcessEcoQosGuard`.
@@ -62,8 +62,11 @@ Keeping a Windows developer workstation healthy usually falls back on brittle Po
 - **Mechanical Sympathy Kernel, Containers & SQLite Analytics**:
   - Direct `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]` per-process read/write I/O byte extraction inside `ProcessTableSoA` (`spi_io_transfer_bytes`) eliminates per-tick `GetProcessIoCounters` handles and background thread spawns, paired with O(1) `OpenProcess` + `GetExitCodeProcess` liveness checks.
   - Runtime-capped `AVX2`/`SSE2` + 64-bit SWAR UTF-16 helpers (`simd_utf16`, stack `with_wide_nul`), streaming `Aho-Corasick` path/boilerplate filters (`AcPatternMatcher` + `PathPrefixTrie`), `memchr` slack-compacting `RollingStore<T>`, zero-syscall `KUSER_SHARED_DATA` clock, `NtQuerySystemInformation(80)` Standby `0..=7` telemetry, amortized-O(1) `BoundedLruCache<K, V>`, `BoundedRing<T, N>`, `BoundedTopK<T>`, `RunningStats`, typed `#[derive(Serialize)]` hotpaths, and indexed SQLite WAL session/token analytics (`analytics\sessions\usage-ledger.sqlite` with WAL-safe unlocked `wal_checkpoint(TRUNCATE)` / `VACUUM`).
-- **Hardened Agent-Native CLI & Cold-Start MCP 2.0**:
-  - Semantic exit codes (`0`, `1`, `10`, `20`, `30`), `MaintErrorEnvelope`, dynamic `capabilities`/`schema`, cached `maint mcp-serve` tool surfaces (`Core` / `Standard` / `Full`) with capability-gated `maint_inspect` targets, strict `expose_mutation_tools` enforcement across `maint_net_config`/`maint_extensions`/`maint_maintain`, `-32602` validation, and clean JSON-RPC 2.0 notification handling.
+- **Hardened Kernel Concurrency, >64-Core Topology & Zero-Stall Win32 IO**:
+  - Splits `LockFreeRing` into `!Sync` SPSC `(RingProducer, RingConsumer)` halves, enforces `< 4 GiB` chunked ReFS cloning, TOCTOU-free `punch_zero_ranges_sparse`, mounted Dev Drive resolution (`GetVolumePathNameW`), locally pinned OneDrive vs NTFS Junction differentiation (`FSCTL_GET_REPARSE_POINT`), sticky multi-volume USN cursors, multi-distro WSL pruning, and `LocalAppDataLow` / AI model / multi-profile browser / crash dump hygiene.
+  - Queries Dev Drives cleanly via pure Win32 volume handles (zero WMI overhead), bounds all WMI/`reg.exe`/`netsh.exe`/`wsl.exe` calls with hard timeouts, validates UDP DNS TXID+peer and PDH `CStatus`, deduplicates single-audit crawls, caches `GetLogicalProcessorInformationEx` (>64 cores) & NVML/rotational/cluster state under `OnceLock`, and persists `RuntimeGovernor` PDH samplers.
+- **Hardened Agent-Native CLI, Unified SSOT & Cold-Start MCP 2.0**:
+  - Enforces typed `ActionTier` across all `22` `CON-*` constraints (`CON-DISK-01` unified onto `T2_USER_APPROVAL_GATED`), single-source `REG_*`/`EXE_*`/`TASK_*` & timeout constants, `maint_core::static_regex!`, typed `#[derive(Serialize)]` hotpaths, semantic exit codes (`0`, `1`, `10`, `20`, `30`), dynamic `capabilities`/`schema`, cached `maint mcp-serve` tool surfaces (`Core` / `Standard` / `Full`) with strict mutation gates, and automated bilingual changelog lints.
 
 ---
 

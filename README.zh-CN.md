@@ -2,7 +2,7 @@
 
 > **极速、可回滚、零 Panic 的纯 Rust Windows 10/11 系统维护内核、静默后台调速守护进程与 Agent 原生 MCP 2.0 控制面。**
 >
-> 最后验证：2026-12-04（`v0.15.1` / Stages 33–35）
+> 最后验证：2026-12-04（`v0.16.0` / Stages 36–39）
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 
@@ -50,7 +50,7 @@
 
 ---
 
-## 核心工程能力（`v0.15.0` / Stages 27–35）
+## 核心工程能力（`v0.16.0` / Stages 27–39）
 
 - **双完整性级别（Dual-IL）守护与共享运行时（`daemon_rt`）**：
   - `maintd-user.exe`（Medium IL）：`windows` 无窗口子系统、双速退避（活跃 `3s` / 闲置 `9s`）守护、固定锚点 `RuntimeGovernor`（开机窗口 `60s–180s`、高压 `120s`、常态 `300s`、电池/全屏闲置 `600s`）、`0..15m` 开机峰值包络、`WM_QUERYENDSESSION`/`PBT_APMSUSPEND` 关机落盘与 `ProcessEcoQosGuard`。
@@ -62,8 +62,11 @@
 - **机械亲和内核、有界容器与高性能 SQLite 分析**：
   - 直接从 `ProcessTableSoA` 的 `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]` 提取进程累计 I/O 读写字节（`spi_io_transfer_bytes`），消除每拍 `GetProcessIoCounters` 句柄打开与 4 个临时线程开销，辅以 $O(1)$ `OpenProcess` + `GetExitCodeProcess` 存活判定。
   - 集成运行时 `AVX2`/`SSE2` + 64-bit SWAR UTF-16 原语、流式 `Aho-Corasick` 路径与模板剥离过滤（`AcPatternMatcher` + `PathPrefixTrie`）、`memchr` 惰性压缩 `RollingStore<T>`、零系统调用 `KUSER_SHARED_DATA` 时钟、`NtQuerySystemInformation(80)` Standby `0..=7` 剖析、平摊 $O(1)$ `BoundedLruCache<K, V>`、`BoundedRing<T, N>`、`BoundedTopK<T>`、`RunningStats`、强类型 `#[derive(Serialize)]` 热路径以及带覆盖索引 + 零拷贝 BLOB 扫描的 SQLite WAL 台账（`usage-ledger.sqlite`，支持 WAL-only 无锁 `wal_checkpoint(TRUNCATE)` / `VACUUM`）。
-- **安全加固的 Agent CLI 与冷启动 MCP 2.0**：
-  - 确定性退出码（`0`/`1`/`10`/`20`/`30`）、统一 `MaintErrorEnvelope`、动态 `capabilities`/`schema` 内省、支持 `Core | Standard | Full` 缓存工具面的 `maint mcp-serve`，完整执行能力感知的 `maint_inspect` target 裁剪、`expose_mutation_tools` 强门控（涵盖 `maint_net_config`、`maint_extensions`、`maint_maintain`）、`-32602` 参数校验以及规范 JSON-RPC 2.0 通知处理。
+- **内核并发安全、>64 核拓扑感知与全无界阻塞消除**：
+  - 将 `LockFreeRing` 拆分为 `!Sync` `(RingProducer, RingConsumer)`，补全 `< 4 GiB` 分块 ReFS 克隆、无 TOCTOU 的 `punch_zero_ranges_sparse`、基于 `GetVolumePathNameW` 的挂载 Dev Drive 探测、`FSCTL_GET_REPARSE_POINT` 区分本地 OneDrive 与 Junction、多卷粘性 USN 游标、多 WSL 发行版清理，以及 `LocalAppDataLow` / AI 模型 / 多配置浏览器 / 系统转储全盘覆盖。
+  - 以纯 Win32 卷句柄重写 Dev Drive 探测摆脱 WMI 开销，统一为 WMI / `reg.exe` / `netsh.exe` / `wsl.exe` 设定硬超时，校验 UDP DNS 事务 ID/来源 IP 与 PDH `CStatus`，合并审计冗余遍历并持久化 `RuntimeGovernor` PDH 采样器，同时基于 `OnceLock` 缓存 `GetLogicalProcessorInformationEx`（>64 核）/ NVML / 旋转盘 / 簇大小与单飞刷新。
+- **SSOT 常量唯一真源、Agent CLI 与冷启动 MCP 2.0**：
+  - 上线强类型 `ActionTier` 覆盖全部 `22` 条 `CON-*` 规则，统一 `REG_*`/`EXE_*`/`TASK_*`、超时与阈值常量并引入 `maint_core::static_regex!`，热路径采用强类型 `#[derive(Serialize)]`，配合确定性退出码（`0`/`1`/`10`/`20`/`30`）、统一 `MaintErrorEnvelope`、动态 `capabilities`/`schema` 内省、支持 `Core | Standard | Full` 裁剪的 `maint mcp-serve` 及双语更新日志一致性检查。
 
 ---
 

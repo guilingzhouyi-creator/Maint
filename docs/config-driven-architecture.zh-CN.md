@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-04（`v0.15.0`）
+> 最后验证：2026-12-04（`v0.16.0`）
 
 `pc-maintenance-rs` 能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 
@@ -25,7 +25,7 @@
 - **核心默认绝对中立（`Policy::default()`）**：出厂不含特定盘符（`dev_drive_root: ""`）、不含个人说明路径（`manual_path: ""`），且默认 `network_profile.enabled = false`。
 - **升级覆盖安全**：`maint deploy` 更新版本时自动跳过已存在的 `policy.json`、`policy.local.json` 与 `logging-policy.local.json`。
 - **闭环路径防线（`PathPrefixTrie`）**：任何破坏性或块克隆动作要求 `protected_prefixes` 非空，并在 `crates/maint-core/src/config/prefix_trie.rs` 中完成时间复杂度 $O(\text{depth})$ 的组件级大小写无关前缀拦截。
-- **统一路径展开、SSOT 默认阈值与动态 Schema 内省**：全部扩展/规则与工具链探针路径统一经 `maint_core::expand_home_and_env` 及 `catalog::{TOOLCHAIN_PROBES, TOOLCHAIN_CACHE_ENV_KEYS}` 解析，健康/峰值/趋势默认阈值收归 `ThresholdsCfg`/`RuntimeMonCfg`/`Policy::resolved_*` 唯一真相源，`maint schema` 通过 `clap::CommandFactory` 实时派生 CLI Schema。
+- **统一路径展开、SSOT 常量矩阵、`ActionTier` 与动态 Schema 内省**：全部扩展/规则与工具链探针路径统一经 `maint_core::expand_home_and_env`、`PathOriginSpec::LocalAppDataLow` 及 `catalog::{TOOLCHAIN_PROBES, TOOLCHAIN_CACHE_ENV_KEYS}` 解析；强类型 `ActionTier` 与 `REG_*`/`EXE_*`/`TASK_*`/超时/阈值配置全面收敛双重默认值（`runtime_trend_max_rows = 3072`、`LoggingPolicy::resolved_uncompressed_log_warn_days`、`ThresholdsCfg::resolved_*`），`maint schema` 通过 `clap::CommandFactory` 实时派生 CLI Schema。
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
 - `U16ScratchPool`：提供栈快速路径（`with_wide_nul`）及 Win32 UTF-16 `\\?\` 长路径临时缓冲（`to_extended_wide_into`）。
 - `ByteBufferPool` 与 `RollingStore<T>`：复用 WinHTTP 与流式读取缓冲，高水位惰性压缩采用零 `Vec<String>` `memchr` 反向切片减少 SSD 写放大。
 - `BoundedRing<T, N>`、`BoundedTopK<T>`、`BoundedLruCache<K, V>` 与 `RunningStats`：提供定长可序列化 PID/告警环、O(N) 堆选截断、平摊 O(1) 有界 LRU 会话池与无哨兵流式统计累加器。
-- `RegexPool`：统一去重编译清理规则、`LoggingPolicy::validate`、`logs/helpers` 与脱敏规则中的正则表达式。
+- `RegexPool` 与 `maint_core::static_regex!`：分别统筹动态规则正则去重以及分析器静态正则一次编译复用。
 
 ### 类型状态防呆与紧凑驻留（`arena.rs`）
 - **Typestate 包装（`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`）**：在类型层面强制未校验外部输入必须穿过 `PathPrefixTrie` 检查才能转换为可执行目标。
@@ -73,7 +73,7 @@ flowchart LR
 ### 声明式探测中间表示与泛型投影（`probe_ir.rs`）
 全部目录发现、审计规则与自定义 AutoGC 共享统一无状态 IR：
 
-- **`PathOriginSpec`**：支持 `WindowsDir`、`LocalAppData`、`AppData`、`UserHome`、`ProgramData`、`DevRoot`、`ToolCache`、`Absolute`（配合 `detectPaths` 实现类似 `winapp2` 的多锚点存在性门控）。
+- **`PathOriginSpec`**：支持 `WindowsDir`、`LocalAppData`、`LocalAppDataLow`、`AppData`、`UserHome`、`ProgramData`、`DevRoot`、`ToolCache`、`Absolute`（配合 `detectPaths` 实现类似 `winapp2` 的多锚点存在性门控）。
 - **`RuleMatcherSpec`**：`DirSize`、`AgedEntries`、`KeepNewestSubdirs`、`VersionedSubdirs`、`ZombieEmptyDirs`、`AgedLogsAndBackups`、`GlobFiles`（零堆 `glob_match_ci`）、`RecycleBinQuery`、`SqliteTablePrune`、`SqliteHealth`。
 - **`RuleEvalOpts` 与 `ProbeProjection<Ctx>`**：纯算法可通过 `evaluate_rule_matcher_pure_with_opts` 注入 `pal::testing` 离线验证，而宿主机由 `HostRuleEvaluator`（接入 Win32 内核遍历与 `FileId` 去重）产出 `ProbeEvaluation` 并通过泛型 trait 投影为 `AuditFinding` 或 `AutoGcCandidate`。
 

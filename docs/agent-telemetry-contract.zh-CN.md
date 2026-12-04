@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 `pc-maintenance-rs`（`v0.15.0`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 `pc-maintenance-rs`（`v0.16.0`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-04（`v0.15.0`）
+> 最后验证：2026-12-04（`v0.16.0`）
 
 ---
 
@@ -92,7 +92,8 @@
 
 ## 4. `22` 条 `CON-*` 治理规则与状态存储清单
 
-`CONSTRAINT_SPECS`（`crates/maint-analytics/src/audit/rules.rs`）与 `governance-matrix.json` 通过 `ssot_drift` 测试强制保持 1:1 双向同步：
+强类型枚举 `ActionTier`（`CONSTRAINT_SPECS`，位于 `audit/rules.rs`）与 `governance-matrix.json` 通过 `ssot_drift` 强制双向同步。
+所有阈值统一收敛于 `ThresholdsCfg::resolved_*` 与 `LoggingPolicy::resolved_uncompressed_log_warn_days`：
 
 | 域分类 | 规则编号与默认行动层级 |
 | :--- | :--- |

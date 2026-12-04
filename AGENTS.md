@@ -2,7 +2,7 @@
 
 [Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.15.0`)
+> Last Verified: 2026-12-04 (`v0.16.0`)
 
 This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
 
@@ -51,7 +51,7 @@ pc-maintenance-rs/
 ├── benches/baseline.json # 32-metric 3-layer regression baseline (Binary / Micro / SandboxCLI / LiveHost)
 ├── docs/
 │   ├── agent-guide.{md,zh-CN.md}               # Agent operating playbook & repository semantics
-│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 35 chronicle & design trade-offs
+│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 39 chronicle & design trade-offs
 │   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, presets, overlays, ProbeIR & pools
 │   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL & SIMD deep dive
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs

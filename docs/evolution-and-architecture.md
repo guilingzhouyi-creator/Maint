@@ -1,8 +1,8 @@
-# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 35 / v0.15.0`)
+# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 39 / v0.16.0`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-04 (`v0.15.0`)
+> Last Verified: 2026-12-04 (`v0.16.0`)
 >
 > How `pc-maintenance-rs` evolved from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel powered by native NT/IOCTL primitives, AVX2/SoA telemetry pipelines, and a cold-start MCP 2.0 control plane.
 
@@ -17,8 +17,9 @@ flowchart TB
     P14["Era 3 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>Pure ProbeIR/PrefixTrie Kernel + FileId Dedup + Shadow UAC<br/>Runtime AVX2/SSE2 SIMD, Aho-Corasick, Typed SoA & ComputeGuard"]
     P20["Era 4 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub Cleaner Synthesis + USN Cursor + Monorepo Cargo Attribution<br/>maint-dev Isolation (-48% PE Diet) + Neutral Config-Driven Network + LockFreeRing"]
     P26["Era 5 · Stages 26–35 (v0.13.0 – v0.15.0)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + Slack RollingStore + Reserved7 I/O + Hardened MCP 2.0 + Indexed WAL SQLite"]
+    P36["Era 6 · Stages 36–39 (v0.16.0)<br/>SPSC LockFreeRing + <4GiB ReFS + Fail-Closed Plans & Daemons<br/>Sticky Multi-Vol USN + Pure-Win32 DevDrive + >64-Core CPU + Unified SSOT & ActionTier"]
 
-    P0 --> P3 --> P14 --> P20 --> P26
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36
 ```
 
 ### 6-Crate Workspace Boundary
@@ -113,6 +114,19 @@ flowchart TB
 
 ---
 
+### Era 6 · Stages 36–39 (`v0.16.0`): Kernel Concurrency Safety, Whole-Host Probes & Complete SSOT
+
+1. **Kernel Safety, Atomic I/O & Signal Isolation (Stage 36)**:
+   - Split `LockFreeRing` into `!Sync` SPSC `(RingProducer, RingConsumer)` halves, enforced `!Send + !Sync` thread affinity on `NamedMutex` and `BackgroundThreadPriorityGuard`, captured `GetLastError()` before `LocalFree`, fixed `punch_zero_ranges_sparse` TOCTOU and `< 4 GiB` chunked `FSCTL_DUPLICATE_EXTENTS_TO_FILE` ReFS cloning, unified `write_atomic_bytes`, enforced canonical SHA-256 plan fingerprinting + Fail-Closed UAC/bridge validation, and isolated `doh_wake_ev` / `power_resumed_wake`.
+2. **Whole-Host Storage Coverage & Sticky Multi-Volume USN (Stage 37)**:
+   - Differentiated OneDrive local pins vs NTFS Junctions via `FSCTL_GET_REPARSE_POINT`, resolved mounted Dev Drives via `GetVolumePathNameW`, unified `LocalAppDataLow` GPU/WebView2/AI/toolchain caches + pan-drive A7 Recycle Bin + multi-distro WSL pruning + DISM byte parsing, upgraded `dedup` with 8 KiB `known_full` + `250_000` edge eviction, and added sticky multi-volume USN incremental cursors (`lowestValidUsn`, `wrapped`, `incomplete`, `usn_watch_prefixes`).
+3. **Pure-Win32 Dev Drive Probe, Bounded I/O & Hotpath Caching (Stage 38)**:
+   - Replaced `MSFT_Volume` WMI queries with pure Win32 volume flags, bounded WMI (`5_000 ms`) & `reg.exe`/`netsh.exe`/`wsl.exe` timeouts, added WinHTTP error propagation, UDP DNS TXID+peer checks, pre-`VACUUM` SQLite WAL checkpoints, `QueryServiceStatusEx` service polling, `s-1-1-0` MSI dynamic buffer sizing, PDH `CStatus` checks, audit crawl deduplication, persistent `GOV_PDH_SAMPLER`, >64-core `GetLogicalProcessorInformationEx`, and single-flight/OnceLock hardware caches.
+4. **Workspace SSOT Convergence & Semantic Errors (Stage 39)**:
+   - Introduced typed `ActionTier`, converged `REG_*`/`EXE_*`/`TASK_*`/timeout constants, unified dual defaults (`runtime_trend_max_rows`, `CON-LOG-01`, `ThresholdsCfg::resolved_*`), added `maint_core::static_regex!`, converted manifest/report builders to typed `#[derive(Serialize)]`, mapped deploy/release config failures onto semantic `MaintError` exit codes (`20`/`30`), and expanded `ssot_drift` parity tests.
+
+---
+
 ## Milestone Summary Table
 
 | Era | Stages | Version | Key Architectural Leap | Measured Impact |
@@ -122,6 +136,7 @@ flowchart TB
 | Era 3 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`, `ProbeIR`, `AVX2`, `Aho-Corasick`, Typed SoA | `memcache` `20.41ms -> 6.5ms`; `0` allocations |
 | Era 4 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` split, neutral network preset, USN cursor, `LockFreeRing` | `maintd-user` `-47.8%`; `snapshot_processes` `-66%` |
 | Era 5 | Stages 26–35 | `v0.13.0–0.15.0` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, `Reserved7` I/O, hardened MCP 2.0, O(1) LRU & SQLite indexes | `os_temp` `18.9x`; zero per-tick I/O thread spawns; `sandbox_plan_clean` `-56.6%` |
+| Era 6 | Stages 36–39 | `v0.16.0` | SPSC `LockFreeRing`, `<4GiB` ReFS clone, sticky multi-vol USN, pure-Win32 DevDrive, >64-core CPU, SSOT `ActionTier` & `static_regex!` | Zero unbounded WMI/CLI hangs; single-pass audit crawls; `190` workspace tests passing |
 
 ## Core Design Invariants (Do Not Regress)
 

@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-04（`v0.15.0`）
+> 最后验证：2026-12-04（`v0.16.0`）
 >
 > 项目中全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk 与 x86_64 SIMD 指令集。
 
@@ -29,14 +29,12 @@
   - 跨 IL 双分型 Standby 救援门控（`evaluate_low_priority_standby_rescue`）：Medium-IL `maintd-user` 在排除 Type-A `Free+Zero` 暴涨后发出零载荷 `NamedEvent` 信号，High-IL `maintd-sys`（`ML;;NW;;;ME` SACL）独立复核 `NtQuerySystemInformation(80)` 才执行 `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)`；受保护 `trim_process_working_set_measured`（`EmptyWorkingSet`）跳过前台窗口 PID、`vmmem*`、高 CPU/IO 活跃进程及核心守护名单。
 - **用户态系统级指标（`PdhAddEnglishCounterW` & `query_os_memory_quick`）**：
   - 读取系统句柄/进程/线程数、提交峰值、非分页/分页池、写时复制速率、CPU 中断/DPC 占比以及磁盘队列与延时，并根据宿主实际总物理内存按比例缩放可用内存状态阈值；局部计数器缺失自动安全降级。
-  - 多屏全屏前台判定采用 `MonitorFromWindow` + `GetMonitorInfoW`，`query_nvidia_nvml()` 动态遍历物理 GPU 并选取活跃独显。
+  - 多屏全屏前台判定采用 `MonitorFromWindow` + `GetMonitorInfoW`，`query_cpu_hardware_info()` 通过 `GetLogicalProcessorInformationEx` 缓存 >64 逻辑核跨组拓扑，`query_nvidia_nvml()` 在 `OnceLock` 中永久缓存 NVML 函数指针，`RuntimeGovernor` 持久化复用 `GOV_PDH_SAMPLER` 并核验 `PDH_CSTATUS_{VALID,NEW}_DATA` 有效性。
 - **`0..15m` 开机峰值包络**：
   - 连续捕获并按 `bootTimeUtc ±60s` 归并开机多帧峰值写入 `boot-snapshots.jsonl`，保证系统进入稳态后仍能回溯开机期瞬间内存/池高压。
-- **DXGI / IOCTL / NVML 与 PDH 窗口并发重叠**：
+- **DXGI / IOCTL / 纯 Win32 Dev Drive 与有界 WMI**：
   - `query_video_adapters_fast()` 通过 DXGI 1.1 (`IDXGIFactory1`) 与注册表显示驱动类在 `< 2 ms` 内获取精确 64-bit 显存与驱动版本号，仅在 DXGI 无硬件适配器时降级回 WMI `Win32_VideoController`。
-  - `query_max_nvme_temp_c_cached()` 优先使用 `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty = 49`) 亚毫秒探针，失败时降级至 WMI。
-  - `query_nvidia_nvml()` 通过 `libloading` 动态加载 `nvml.dll`（非 NVIDIA 环境自动跳过）。
-  - 在 `audit/hw_probe.rs`、`audit/net_sec.rs` 与 `governor/runner.rs` 中，利用 `std::thread::scope` 将 WMI（`MSFT_PhysicalDisk`、`MSFT_Volume`）、COM 计划任务、EventLog 与进程枚举完美重叠进 `500 ms` PDH 采样窗口。
+  - `query_volumes_devdrive_info()` 已重写为纯 Win32 句柄与卷标志探针彻底免除 `MSFT_Volume` WMI；Defender WMI 严格在注册表 `ERROR_ACCESS_DENIED` 时触发；其余 WMI 查询全部加装 `5_000 ms` `WMI_NEXT_TIMEOUT_MS` 与单飞锁 `NVME_REFRESH_LOCK`。
 
 ---
 
@@ -48,14 +46,14 @@
 3. **无锁工作窃取树遍历（`walk_kernel_worksteal_inner`）**：基于 `crossbeam_deque::{Injector, Worker}` LIFO 队列与 `spin_loop -> yield_now -> 50 us` 三段退避驱动 `2–8` 工作线程扫描超大目录树。
 
 ### `< 0.1 ms` USN 游标与单遍 MFT FRN 全卷索引
-- **零读 USN 增量判断（`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`）**：秒内读取 `(volume_serial, journal_id, next_usn)` 并结合 `cUsnDirtyPrefixes` 生成脏区位掩码，未发生文件变动的 Zone 直接复用缓存。
-- **单遍 MFT FRN 全卷索引与共享快照缓存（`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`）**：在高权限 NTFS 卷流式枚举 `MFT_ENUM_DATA_V0` 并使用目录 FRN 路径记忆化加速构建，按驱动器缓存跨阶段复用，遇 ReFS（带无锁盘符缓存）或 Medium IL 自动回落 `walk_files_worksteal`。
-- **顺序预读与簇大小计算（`open_file_sequential_read`、`query_volume_cluster_bytes`）**：`maint dedup` 通过 `FILE_FLAG_SEQUENTIAL_SCAN` 触发 Windows 缓存管理器顺序预读，在旋转机械盘上限制并发并按 LCN 排序；同时提供 `GetDiskFreeSpaceW` 簇对齐函数。
+- **`< 0.1 ms` 多卷粘性 USN 增量游标（`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`）**：持续追踪每卷 `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` 与自定义 `usn_watch_prefixes`，安全应对卷回卷与扩容缩容变化并零读跳过干净 Zone。
+- **单遍 MFT FRN 全卷索引与单飞缓存（`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`）**：在高权限 NTFS 卷最多流式枚举 `1_500_000` 条 `MFT_ENUM_DATA_V0` 记录并加入单飞锁与目录 FRN 路径记忆化，遇 ReFS（带 O(1) 无锁盘符缓存）或 Medium IL 自动回落 `walk_files_worksteal`。
+- **挂载 Dev Drive、云盘钉选识别与簇缓存**：基于 `GetVolumePathNameW` 识别目录挂载点 Dev Drive，`FSCTL_GET_REPARSE_POINT` 放行本地固定的 OneDrive 目录而拦截联接点；同时采用 `OnceLock` A–Z 定长数组 O(1) 缓存 `is_rotational_disk` 与 `query_volume_cluster_bytes`。
 
 ### 无损压缩、稀疏打孔、CoW 去重与原生 VHDX
-- **泛化 WOF 与香农熵预跳（`wof.rs`）**：通过 `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` 统管 `Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx` 与只读 `CompactOS` 状态探测。压缩前执行零堆 4 KiB 首段香农熵采样（$H = -\sum p_i \log_2 p_i$），高于阈值（默认 `7.6 bits/byte`，如 `.zip`/`.zst`/`.pack`/音视频）直接预跳，避免无意义的压缩 CPU/磁盘开销。
-- **稀疏零区打孔（`punch_zero_ranges_sparse`）**：基于 `FSCTL_SET_SPARSE`、`FSCTL_QUERY_ALLOCATED_RANGES` 与 `FSCTL_SET_ZERO_DATA` 原地回收大文件中的零页块。
-- **ReFS 块级 CoW 克隆去重（`refs_clone.rs`）**：`maint dedup` 经「精确体积 -> 首尾 4 KiB 边缘校验 -> 全量 `blake3|sha256`」三级漏斗精确筛重（自动豁免 `.git/`、受保护前缀、重解析点及同 `FileId` 硬链接）；在 ReFS Dev Drive 上启用 `--refs-clone --approve` 后调用 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 零拷贝共享物理簇。
+- **泛化 WOF、ReFS 短路与香农熵预跳（`wof.rs`）**：通过 `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` 统管 `Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx` 与只读 `CompactOS` 状态探测，支持 O(1) ReFS 短路与已压缩预跳过；压缩前执行零堆 4 KiB 香农熵采样（默认阈值 `7.6 bits/byte`）跳过高熵文件。
+- **无 TOCTOU 稀疏零区打孔（`punch_zero_ranges_sparse`）**：单独占句柄贯穿 `FSCTL_QUERY_ALLOCATED_RANGES`（含 `ERROR_MORE_DATA` 分页）与 `FSCTL_SET_ZERO_DATA`，仅存在有效零洞时才设置 `FSCTL_SET_SPARSE`。
+- **分块 ReFS 块级 CoW 去重（`refs_clone.rs`）**：`maint dedup` 经「精确体积 -> 4 KiB 首尾边缘 -> 8 KiB `known_full` -> 全量 `blake3|sha256`」（配合 `250_000` 上限边缘缓存淘汰）精确筛重；`FSCTL_DUPLICATE_EXTENTS_TO_FILE` 按 `< 4 GiB` 分块校验卷序列号与唯一 `FileId` 安全共享物理簇。
 - **原生 `virtdisk.dll` 离线 VHDX 压缩（`vhd_compact.rs`）**：直接绑定 `OpenVirtualDisk` + `CompactVirtualDisk`，在不生成任何 `diskpart` 脚本的情况下安全压紧 WSL2 / Docker 虚拟磁盘空洞。
 
 ---
@@ -63,7 +61,7 @@
 ## 4. 锁源归因、系统服务协同与底层商店审计
 
 - **Restart Manager 文件锁溯源（`lock_probe.rs`）**：通过 `rstrtmgr.dll`（`RmStartSession` / `RmRegisterResources` / `RmGetList` / `RmEndSession`）在清理遇阻时精确汇报占用进程的 `PID`、名称与 `RM_APP_TYPE`，告别盲目重试。
-- **白名单服务 RAII 暂停守卫（`ScopedServicePauseGuard`）**：在执行受控系统级清理（如传递优化/更新缓存）时仅安全暂停白名单服务（`wuauserv` / `DoSvc` / `bits`），`Drop` 时自动恢复。
+- **原地服务暂停轮询与多账户 MSI 扩容（`services.rs`、`sys_store_audit.rs`）**：`ScopedServicePauseGuard` 在已持有的句柄上直接轮询 `QueryServiceStatusEx`，`collect_registered_msi_packages` 使用 `"s-1-1-0"`（Everyone）与 `ERROR_MORE_DATA` 动态缓冲并复用 `scan_task_script_orphans` 免除重复 COM 遍历与 UNC 卡死。
 - **EcoQoS 与备用内存救援（`hw_guard.rs`、`os_cpu.rs`）**：`ProcessEcoQosGuard` 通过 `SetProcessInformation(ProcessPowerThrottling)` 将后台守护巡检置入高能效调度；当内存提交率触及可配置紧急阈值（默认 `90%`）且显式开启开关时，可执行低优先级 Standby List 救援（`NtSetSystemInformation`）。
 - **DriverStore & MSI 孤立包审计（`sys_store_audit.rs`）**：联合比对 `msi.dll`（`MsiEnumProductsExW`/`MsiEnumPatchesExW`）与 `%WINDIR%\Installer`，并原生解析 `%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` 交叉比对注册表活跃硬件 `InfPath`（免去 `pnputil.exe` 子进程，仅空结果时降级回退），提供只读 `A16`/`A17` 审计及可回滚 T3 隔离归档。
 - **多源残留核验与失效重解析点审计**：`list_installed_app_footprints()` 综合比对 `Uninstall`（`DisplayName`/`Publisher`/`InstallLocation`）、`App Paths` 与服务注册表项以消除误报；`find_dangling_reparse_points()` 在 T0 `Full` 巡检中检测损坏的 NTFS 符号链接与联接点。
@@ -73,7 +71,7 @@
 ## 5. 运行时 SIMD 分发、`LockFreeRing` 与硬件防过热守卫
 
 - **稳健 AVX2 / SSE2 调度（`simd_utf16.rs`）**：依据运行时 CPU 特性在 256-bit `AVX2`（刻意封顶不碰 `AVX-512` 以防全核降频）与 `SSE2` / 标量实现间切换，加速 Win32 UTF-16 解码与大小写折算。
-- **无锁内核事件环（`event_ring.rs`）**：`LockFreeRing` 配合高精度 `QPC` 时间戳（`query_qpc_ticks`）记录高频内核/生命周期事件并由 `maintd-sys` 异步汇总。
+- **SPSC 无锁事件环（`event_ring.rs`）与线程亲和守卫**：`LockFreeRing::split()` 提供 `!Sync` `(RingProducer, RingConsumer)` 双端并搭配 QPC 时间戳与 `!Send + !Sync` `NamedMutex` / `BackgroundThreadPriorityGuard`。
 - **硬件感知防抖调度（`compute_guard.rs`）**：基于电池/AC 状态、全屏前景应用检测及带 TTL 缓存的 NVMe SMART 温度（`query_max_nvme_temp_c_cached`）动态限制 Rayon 并行度与后台 I/O 优先级。
 
 ---

@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for `pc-maintenance-rs` (`v0.15.0`).
+Canonical protocol specification for `pc-maintenance-rs` (`v0.16.0`).
 
-> Last Verified: 2026-12-04 (`v0.15.0`)
+> Last Verified: 2026-12-04 (`v0.16.0`)
 
 ---
 
@@ -92,7 +92,8 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 
 ## 4. `22` Governance Constraints (`CON-*`) & Persistence Stores
 
-Bidirectional SSOT parity is enforced between `CONSTRAINT_SPECS` (`crates/maint-analytics/src/audit/rules.rs`) and `governance-matrix.json`:
+Bidirectional SSOT parity is enforced between `ActionTier` specs (`CONSTRAINT_SPECS` in `crates/maint-analytics/src/audit/rules.rs`) and `governance-matrix.json`.
+Thresholds resolve cleanly from `ThresholdsCfg::resolved_*` and `LoggingPolicy::resolved_uncompressed_log_warn_days`:
 
 | Domain | Rule IDs & Default Tier |
 | :--- | :--- |

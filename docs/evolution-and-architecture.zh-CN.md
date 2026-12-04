@@ -1,8 +1,8 @@
-# 架构与工程演进编年史（`Phase 0 → Stage 35 / v0.15.0`）
+# 架构与工程演进编年史（`Phase 0 → Stage 39 / v0.16.0`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-04（`v0.15.0`）
+> 最后验证：2026-12-04（`v0.16.0`）
 >
 > 讲述 `pc-maintenance-rs` 如何从早期散落的 PowerShell 维护脚本，经由五个大型演进时代，一步步重构为零外部 Shim、双完整性级别隔离、可跨机器通用部署、直接驱动 NT/IOCTL 与 SIMD/SoA 原语的 Rust 系统内核与 Agent 遥测底座。
 
@@ -17,8 +17,9 @@ flowchart TB
     P14["第三纪元 · Stages 14–19 (v0.3.0 – v0.8.0)<br/>纯 ProbeIR 泛型/PrefixTrie + FileId 去重 + Shadow UAC<br/>运行时 AVX2/SSE2、Aho-Corasick、Typed SoA 与 ComputeGuard"]
     P20["第四纪元 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub 清理算法融汇 + USN 游标 + Monorepo Cargo 归因<br/>maint-dev 隔离（-48% 瘦身）+ 中立网络栈公示 + LockFreeRing"]
     P26["第五纪元 · Stages 26–35 (v0.13.0 – v0.15.0)<br/>WOF 香农熵预跳 + Restart Manager + 原生 VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + 惰性 RollingStore + Reserved7 I/O + 加固 MCP 2.0 + 索引 WAL SQLite"]
+    P36["第六纪元 · Stages 36–39 (v0.16.0)<br/>SPSC 无锁环 + <4GiB ReFS + Fail-Closed 计划与桥接<br/>多卷粘性 USN + 纯 Win32 DevDrive + >64 核拓扑 + ActionTier 与 SSOT 收口"]
 
-    P0 --> P3 --> P14 --> P20 --> P26
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36
 ```
 
 ### 六大 Workspace Crate 边界分层
@@ -113,6 +114,19 @@ flowchart TB
 
 ---
 
+### 第六纪元 · Stages 36–39（`v0.16.0`）：内核并发安全、整机感知与 SSOT 彻底收口
+
+1. **内核并发隔离、原子落盘与 Fail-Closed 门禁（Stage 36）**：
+   - 将 `LockFreeRing` 拆分为 `!Sync` SPSC `(RingProducer, RingConsumer)`，为 `NamedMutex` 与 `BackgroundThreadPriorityGuard` 绑定 `!Send + !Sync` 线程亲和约束，确保 `LocalFree` 前捕获 `GetLastError()`；根除 `punch_zero_ranges_sparse` TOCTOU 与密实文件误标，实现 `< 4 GiB` 分块 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` ReFS 克隆；统一二进制 `write_atomic_bytes`，并补齐全量计划字段 SHA-256 指纹、Junction/桥接 Fail-Closed 验证及 `doh_wake_ev` / `power_resumed_wake` 信号隔离。
+2. **全盘存储感知、多发行版 WSL 与多卷粘性 USN（Stage 37）**：
+   - 基于 `FSCTL_GET_REPARSE_POINT` 准确区分 OneDrive 本地固定目录与危险 Junction，引入 `GetVolumePathNameW` 探测目录级挂载 Dev Drive，补充 `LocalAppDataLow` GPU/WebView2/`HF_HOME`/`OLLAMA_MODELS`/包缓存/全盘 A7 回收站与 `Minidump`/`LiveKernelReports` 覆盖；扩展多 WSL 发行版清理、DISM 字节解析、8 KiB `dedup` 特征短路径以及追踪 `lowestValidUsn`/`wrapped`/`usn_watch_prefixes` 的多卷粘性 USN 游标。
+3. **纯 Win32 Dev Drive 探测、有界 I/O 与热路径缓存（Stage 38）**：
+   - 以纯 Win32 句柄接口重写 `query_volumes_devdrive_info` 摆脱 WMI 开销；统一为 WMI（`5_000 ms`）及 `reg.exe`/`netsh.exe`/`wsl.exe` 设硬上限；严格传递 WinHTTP 读取错与 UDP DNS 事务 ID/来源 IP 验证、SQLite `VACUUM` 前置 WAL 检查点、`QueryServiceStatusEx` 就地轮询、`s-1-1-0` 多账户 MSI 扩容枚举及 PDH `CStatus` 核验；合并 `audit` 与 `governor` 冗余遍历并持久化 `GOV_PDH_SAMPLER`，升级 `GetLogicalProcessorInformationEx`（>64 核）与单飞硬件/MFT 缓存。
+4. **工作区 SSOT 常量统一、强类型与语义错误体系（Stage 39）**：
+   - 确立强类型 `ActionTier`（统一 `CON-DISK-01` 至 `T2_USER_APPROVAL_GATED`），收口 `REG_*`/`EXE_*`/`TASK_*` 与阈值/超时配置，消除 `runtime_trend_max_rows`/`CON-LOG-01`/`:3435`/`ThresholdsCfg` 分歧默认值，提供 `maint_core::static_regex!` 宏、强类型 `#[derive(Serialize)]` 报告与构建清单、语义 `MaintError` 部署异常映射（`20`/`30`），并扩充 `ssot_drift` 校验套件。
+
+---
+
 ## 演进里程碑总览表
 
 | 演进纪元 | 阶段范围 | 版本区间 | 核心架构跨越 | 实测收益与变化 |
@@ -122,6 +136,7 @@ flowchart TB
 | 第三纪元 | Stages 14–19 | `v0.3.0–0.8.0` | `PathPrefixTrie`、`ProbeIR`、`AVX2`、`Aho-Corasick`、Typed SoA | `memcache` `20.41ms -> 6.5ms` |
 | 第四纪元 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` 剥离、中立网络栈公示、USN 游标、`LockFreeRing` | `maintd-user` `-47.8%`；进程快照 `-66%` |
 | 第五纪元 | Stages 26–35 | `v0.13.0–0.15.0` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、`Reserved7` I/O、MCP 加固、O(1) LRU 与 SQLite 索引 | `os_temp` `18.9x`；零额外 I/O 采集线程；`sandbox_plan_clean` 降 `56.6%` |
+| 第六纪元 | Stages 36–39 | `v0.16.0` | SPSC 无锁环、分块 ReFS、粘性多卷 USN、纯 Win32 DevDrive、>64 核拓扑、`ActionTier` 与 SSOT 收口 | 全 WMI/子进程零无限阻塞；单遍审计去重；全工作区 190 项测试通过 |
 
 ## 不可退化的五大核心架构不变式
 

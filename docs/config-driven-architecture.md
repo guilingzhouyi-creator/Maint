@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.15.0`)
+> Last Verified: 2026-12-04 (`v0.16.0`)
 >
 > `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -25,7 +25,7 @@ Every `<MAINT_HOME>\config\` directory separates **portable baseline defaults** 
 - **Machine-Agnostic Core (`Policy::default()`)**: Ships with empty host-specific paths (`dev_drive_root: ""`, `manual_path: ""`) and `network_profile.enabled = false`.
 - **Upgrades Preserve User State**: `maint deploy` never overwrites existing `config\policy.json`, `config\policy.local.json`, or `config\logging-policy.local.json`.
 - **Fail-Closed Path Guard (`PathPrefixTrie`)**: Mutations require `protected_prefixes` to be non-empty; every target resolves and checks `O(depth)` component-wise case-insensitive prefix matching inside `PathPrefixTrie` (`crates/maint-core/src/config/prefix_trie.rs`) before any deletion or extent clone.
-- **Unified Expansion, SSOT Thresholds & Dynamic CLI Schema**: All adapter/rule paths resolve through `expand_home_and_env` (`maint-core`), health/spike/trend defaults live canonically in `ThresholdsCfg`/`RuntimeMonCfg`/`Policy::resolved_*`, and MCP/agent CLI schema introspection derives dynamically via `clap::CommandFactory`.
+- **Unified Expansion, SSOT Constants, `ActionTier` & Dynamic CLI Schema**: All adapter/rule paths resolve through `expand_home_and_env` (`maint-core`) + `PathOriginSpec::LocalAppDataLow`, `REG_*`/`EXE_*`/`TASK_*`/timeout constants and `ActionTier` (`T0_READONLY`..`T3_ELEVATED_BATCH`) eliminate dual defaults (`runtime_trend_max_rows = 3072`, `LoggingPolicy::resolved_uncompressed_log_warn_days`, `ThresholdsCfg::resolved_*`), and MCP/agent CLI schema introspection derives dynamically via `clap::CommandFactory`.
 
 ---
 
@@ -64,7 +64,7 @@ Hot paths reuse pre-allocated heap buffers, bounded containers, and amortized st
 - `U16ScratchPool`: wide UTF-16 path scratch buffers (`with_wide_nul` stack fast path + `to_extended_wide_into`).
 - `ByteBufferPool` & `RollingStore<T>`: WinHTTP/log streaming chunks paired with high-watermark slack compaction using zero-`Vec<String>` `memchr` reverse byte-slicing.
 - `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, & `RunningStats`: constant-memory PID leak tracking rings, $O(N)$ top-K selection across process/finding pipelines, amortized-$O(1)$ indexed HTTP session LRU, and sentinel-free trend statistics.
-- `RegexPool`: compiled regex deduplication across catalog rules, `LoggingPolicy::validate`, `logs/helpers`, and redaction rules.
+- `RegexPool` & `maint_core::static_regex!`: dynamic regex deduplication across catalog rules and `LoggingPolicy::validate`, paired with compile-time static regex caching across analytics extractors.
 
 ### Typed Guarded Paths & Compact Interning (`arena.rs`)
 - **Typestate Wrappers (`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`)**: Enforces compile-time separation between unverified user/config paths and paths cleared by `PathPrefixTrie`.
@@ -73,7 +73,7 @@ Hot paths reuse pre-allocated heap buffers, bounded containers, and amortized st
 ### Declarative Probe IR & Projections (`probe_ir.rs`)
 All filesystem discovery and cleanup rules share a pure intermediate representation decoupled from Win32 I/O:
 
-- **`PathOriginSpec`**: `WindowsDir`, `LocalAppData`, `AppData`, `UserHome`, `ProgramData`, `DevRoot`, `ToolCache`, `Absolute` (`detectPaths` supports multi-anchor `winapp2`-style existence checks).
+- **`PathOriginSpec`**: `WindowsDir`, `LocalAppData`, `LocalAppDataLow`, `AppData`, `UserHome`, `ProgramData`, `DevRoot`, `ToolCache`, `Absolute` (`detectPaths` supports multi-anchor `winapp2`-style existence checks).
 - **`RuleMatcherSpec`**: `DirSize`, `AgedEntries`, `KeepNewestSubdirs`, `VersionedSubdirs`, `ZombieEmptyDirs`, `AgedLogsAndBackups`, `GlobFiles` (zero-heap `glob_match_ci`), `RecycleBinQuery`, `SqliteTablePrune`, `SqliteHealth`.
 - **`RuleEvalOpts` & `ProbeProjection<Ctx>`**: `evaluate_rule_matcher_pure_with_opts` executes purely against `FileSystemPort` + `ClockPort` in unit tests (`pal::testing`), while production injects `HostRuleEvaluator` (backed by Win32 `get_dir_stats_kernel` + `FileId` dedup) and projects a single `ProbeEvaluation` generically into either `AuditFinding` or `AutoGcCandidate`.
 
