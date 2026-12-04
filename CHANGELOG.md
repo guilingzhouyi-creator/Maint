@@ -5,6 +5,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-04
+
+### Performance
+- **workspace**: optimize kernel hotpaths, generalize host probes, and converge SSOT/RAII abstractions (`74ca9aa`)
+
 ## [0.14.3] - 2026-12-04
 
 ### Added
