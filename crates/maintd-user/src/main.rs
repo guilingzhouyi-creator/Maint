@@ -7,8 +7,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod cascade;
 
 use cascade::{
-    append_user_log_cfg, apply_user_proxy_state, is_configured_upstream_proc, probe_exit_geoip,
-    sync_wsl_timezone, ProxyStateCtx,
+    append_user_log_cfg, apply_user_proxy_state, probe_exit_geoip, sync_wsl_timezone, ProxyStateCtx,
 };
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
@@ -18,12 +17,12 @@ use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
 use maint_core::pool::global_policy_pool;
 use maint_core::sync::write_atomic_utf8;
+use maint_win32::is_pid_alive_fast;
 use maint_win32::network_win::{
     invalidate_winhttp_sessions, set_winhttp_session_pool_max_entries, tcp_connect_probe,
     test_socks5_upstream,
 };
 use maint_win32::os_env::write_maint_event;
-use maint_win32::snapshot_process_names;
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
@@ -406,10 +405,7 @@ fn main() {
         if active_gc_lock.is_file() {
             let lock_meta: AutoGcActiveLockMeta =
                 maint_core::sync::read_json_no_bom(&active_gc_lock).unwrap_or_default();
-            let alive = lock_meta.pid > 4
-                && snapshot_process_names()
-                    .iter()
-                    .any(|p| p.pid == lock_meta.pid);
+            let alive = lock_meta.pid > 4 && is_pid_alive_fast(lock_meta.pid);
             if !alive {
                 let _ = std::fs::remove_file(&active_gc_lock);
             }
@@ -610,12 +606,12 @@ fn main() {
             next_gov_at = Instant::now() + std::time::Duration::from_secs(15);
         }
         let port_alive = if proxy_active {
-            let clash_proc = snapshot_process_names().iter().any(|p| {
-                is_configured_upstream_proc(
-                    &p.name_lower,
-                    &policy.network_profile.upstream_process_names,
-                )
-            });
+            const DEFAULT_UPSTREAM_FALLBACK: &[&str] =
+                &["clash-verge", "clash-verge.exe", "clash.exe"];
+            let clash_proc = maint_win32::memory_pdh::any_process_matches_ci(
+                &policy.network_profile.upstream_process_names,
+                DEFAULT_UPSTREAM_FALLBACK,
+            );
             let probe_ms = policy.network_profile.resolved_probe_timeout_ms();
             let alive_now =
                 clash_proc && test_socks5_upstream("127.0.0.1", upstream_port, probe_ms);

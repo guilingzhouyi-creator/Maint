@@ -118,7 +118,8 @@ pub fn probe_nvme_temp_ioctl() -> Option<i64> {
     };
     let mut max_temp: Option<i64> = None;
 
-    for idx in 0..8u32 {
+    let mut consecutive_absent = 0u32;
+    for idx in 0..64u32 {
         let dev = format!(r"\\.\PhysicalDrive{idx}");
         let w = to_wide_nul(std::path::Path::new(&dev));
         // SAFETY: NUL-terminated physical drive path opened metadata-only (`dwDesiredAccess = 0`) for read-only storage property query.
@@ -134,8 +135,13 @@ pub fn probe_nvme_temp_ioctl() -> Option<i64> {
             )
         };
         if h == INVALID_HANDLE_VALUE || h.is_null() {
+            consecutive_absent += 1;
+            if idx >= 4 && consecutive_absent >= 4 {
+                break;
+            }
             continue;
         }
+        consecutive_absent = 0;
         let mut buf = [0u8; 512];
         let mut ret = 0u32;
         // SAFETY: valid query & output byte buffer matching `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`.

@@ -407,18 +407,9 @@ fn known_discoverable_adapters() -> Vec<AgentAdapterSpec> {
         .collect()
 }
 
+#[inline]
 fn expand_home_rel_probe(raw: &str, home: &Path) -> PathBuf {
-    let expanded = expand_env_vars(raw.trim());
-    if let Some(rest) = expanded
-        .strip_prefix("~/")
-        .or_else(|| expanded.strip_prefix(r"~\"))
-    {
-        return rest
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty())
-            .fold(home.to_path_buf(), |acc, seg| acc.join(seg));
-    }
-    PathBuf::from(expanded)
+    maint_core::expand_home_and_env(raw, home)
 }
 
 /// Probe locally installed optional agent stores, context plugins, RTK, and memory bridges without modifying files.

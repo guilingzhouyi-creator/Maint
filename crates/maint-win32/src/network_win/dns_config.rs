@@ -1,3 +1,4 @@
+use crate::os_env::ScHandleGuard;
 use std::net::IpAddr;
 
 use maint_core::error::{MaintError, Result};
@@ -8,24 +9,13 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
 };
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_HANDLE,
-    SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+    ChangeServiceConfigW, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
 };
 
 #[link(name = "dnsapi", kind = "raw-dylib")]
 unsafe extern "system" {
     fn DnsFlushResolverCache() -> i32;
-}
-
-struct ScHandleGuard(SC_HANDLE);
-
-impl Drop for ScHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: owns valid Service Control Manager or service handle.
-            unsafe { CloseServiceHandle(self.0) };
-        }
-    }
 }
 
 fn to_wide_z(s: &str) -> Vec<u16> {

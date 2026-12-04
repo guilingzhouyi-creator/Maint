@@ -3,7 +3,6 @@ use chrono::{Duration, Utc};
 use maint_core::config::{expand_env_vars, ContextGovCfg};
 use maint_core::sha256_hex_bytes;
 use maint_win32::run_command_capture_bounded;
-use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -147,10 +146,7 @@ pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLea
 
     let (mut elisions_tot, mut recalls_tot) = (0i64, 0i64);
     if recall_path.is_file() {
-        if let Ok(rcon) = Connection::open_with_flags(
-            &recall_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
+        if let Ok(rcon) = crate::sessions_core::open_readonly_sqlite(&recall_path, 400) {
             if let Ok((el, rc)) = rcon.query_row(
                 "SELECT COALESCE(SUM(elisions),0), COALESCE(SUM(recalls),0) FROM recall_stats",
                 [],
@@ -191,10 +187,7 @@ pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLea
     let (mut tot_cmd, mut tot_in, mut tot_out, mut tot_sav, mut parse_fail_30d) =
         (0i64, 0i64, 0i64, 0i64, 0i64);
     let mut leaks = Vec::new();
-    if let Ok(con) = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&db_path, 400) {
         if let Ok((c, i, o, s)) = con.query_row(
             "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(saved_tokens),0) \
              FROM commands WHERE timestamp >= ?1",

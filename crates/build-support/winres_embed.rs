@@ -41,24 +41,33 @@ fn find_tool(candidates: &[&str], fixed_fallbacks: &[&str]) -> Option<PathBuf> {
 }
 
 fn try_compile_gnu(out_dir: &Path) -> bool {
+    let mut fallbacks: Vec<String> = Vec::new();
+    if let Ok(prefix) = env::var("MINGW_PREFIX") {
+        let p = PathBuf::from(prefix).join("bin");
+        fallbacks.push(
+            p.join("x86_64-w64-mingw32-windres.exe")
+                .display()
+                .to_string(),
+        );
+        fallbacks.push(p.join("windres.exe").display().to_string());
+    }
+    fallbacks.push(r"C:\Program Files\mingw64\bin\windres.exe".to_owned());
+    let fallback_refs: Vec<&str> = fallbacks.iter().map(String::as_str).collect();
     let Some(windres) = find_tool(
         &["x86_64-w64-mingw32-windres.exe", "windres.exe"],
-        &[r"C:\Program Files\mingw64\bin\windres.exe"],
+        &fallback_refs,
     ) else {
         return false;
+    };
+    let target_flag = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") => "--target=pe-i386",
+        Ok("aarch64") => "--target=pe-aarch64",
+        _ => "--target=pe-x86-64",
     };
     let obj_path = out_dir.join("app_res.o");
     let status = Command::new(&windres)
         .current_dir(out_dir)
-        .args([
-            "--target=pe-x86-64",
-            "-O",
-            "coff",
-            "-i",
-            "app.rc",
-            "-o",
-            "app_res.o",
-        ])
+        .args([target_flag, "-O", "coff", "-i", "app.rc", "-o", "app_res.o"])
         .status();
     if status.is_ok_and(|s| s.success()) && obj_path.is_file() {
         println!("cargo:rustc-link-arg-bins={}", obj_path.display());
@@ -144,6 +153,9 @@ pub fn emit(original_filename: &str, file_description: &str, require_admin_in_re
     let ver_esc = escape_rc_str(&ver_str);
     let orig_esc = escape_rc_str(original_filename);
 
+    let company_esc = escape_rc_str(
+        &env::var("MAINT_COMPANY_NAME").unwrap_or_else(|_| "Maint Project".to_owned()),
+    );
     let rc_content = format!(
         "#pragma code_page(65001)\r\n\
          \r\n\
@@ -162,7 +174,7 @@ pub fn emit(original_filename: &str, file_description: &str, require_admin_in_re
              BEGIN\r\n\
                  BLOCK \"040904b0\"\r\n\
                  BEGIN\r\n\
-                     VALUE \"CompanyName\", \"guiling\\0\"\r\n\
+                     VALUE \"CompanyName\", \"{company_esc}\\0\"\r\n\
                      VALUE \"FileDescription\", \"{desc_esc}\\0\"\r\n\
                      VALUE \"FileVersion\", \"{ver_esc}\\0\"\r\n\
                      VALUE \"InternalName\", \"{orig_esc}\\0\"\r\n\

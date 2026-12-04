@@ -33,8 +33,7 @@ fn wide_z_to_compact(buf: &[u16]) -> CompactName {
     if end == 0 {
         return CompactName::default();
     }
-    let (s, _) = crate::simd_utf16::utf16_decode_with_lower(&buf[..end]);
-    CompactName::from(s)
+    crate::simd_utf16::utf16_decode_compact(&buf[..end])
 }
 
 /// Query active processes/services locking `path` via Windows Restart Manager (`RmGetList`).

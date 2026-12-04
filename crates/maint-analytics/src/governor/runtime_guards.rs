@@ -9,7 +9,6 @@ use maint_win32::filesystem_ntfs::{
 use maint_win32::memory_pdh::{
     query_pid_exe_path, query_process_command_line, round_n, terminate_process_pid,
     trim_process_working_set_measured, MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
-    WinProcessInfo,
 };
 use maint_win32::network_win::winhttp_request;
 use maint_win32::os_env::decode_win_cli_bytes;
@@ -248,7 +247,7 @@ pub(super) fn govern_inference_daemon(
     let unload_lim = if ig.auto_unload_on_idle_sec > 0.0 {
         ig.auto_unload_on_idle_sec
     } else {
-        maint_core::config::or_pos_f64(ig.max_idle_unload_sec, 300.0)
+        ig.resolved_max_idle_unload_sec()
     };
     if loaded_cnt > 0
         && (idle_sec >= unload_lim
@@ -332,74 +331,122 @@ fn is_mcp_worker_python(pid: u32) -> bool {
         || cl.contains("rag")
 }
 
-pub(super) fn is_protected_process_name(name_lower: &str, policy: &Policy) -> bool {
-    let stem = name_lower.trim_end_matches(".exe");
-    let matches_any = |pat: &str| {
-        let p = pat.trim().to_ascii_lowercase();
-        let p_stem = p.trim_end_matches(".exe");
-        !p_stem.is_empty() && (stem == p_stem || name_lower == p)
-    };
-    DEFAULT_WS_TRIM_PROTECTED_NAMES
-        .iter()
-        .any(|&p| matches_any(p))
-        || policy
+struct ProtectedProcSet {
+    stems: maint_core::FastHashSet<maint_core::CompactName>,
+}
+
+impl ProtectedProcSet {
+    fn new(policy: &Policy) -> Self {
+        let mut stems = maint_core::FastHashSet::default();
+        for &p in DEFAULT_WS_TRIM_PROTECTED_NAMES {
+            Self::insert_raw(&mut stems, p);
+        }
+        for p in policy
             .runtime_monitoring
             .ws_trim_protected_names
             .iter()
-            .any(|p| matches_any(p))
-        || policy
-            .network_profile
-            .bridge_process_names
-            .iter()
-            .any(|p| matches_any(p))
-        || policy
-            .network_profile
-            .upstream_process_names
-            .iter()
-            .any(|p| matches_any(p))
+            .chain(policy.network_profile.bridge_process_names.iter())
+            .chain(policy.network_profile.upstream_process_names.iter())
+        {
+            Self::insert_raw(&mut stems, p);
+        }
+        Self { stems }
+    }
+
+    fn insert_raw(stems: &mut maint_core::FastHashSet<maint_core::CompactName>, pat: &str) {
+        let clean = pat.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let low = clean.to_ascii_lowercase();
+        let stem = low.trim_end_matches(".exe");
+        if !stem.is_empty() {
+            stems.insert(maint_core::CompactName::from_str_slice(stem));
+        }
+    }
+
+    #[inline]
+    fn matches(&self, name_lower: &str) -> bool {
+        let stem = name_lower.trim_end_matches(".exe");
+        !stem.is_empty() && self.stems.contains(stem)
+    }
 }
 
-fn matches_extra_orphan_rule(
-    pid: u32,
-    name_lower: &str,
-    orphan_parent: bool,
-    age: f64,
-    private_mb: f64,
-    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
-    rule: &maint_core::OrphanPruneRuleSpec,
-) -> bool {
-    if !rule.enabled || rule.process_names.is_empty() {
-        return false;
+struct CompiledOrphanRule {
+    require_orphan_parent: bool,
+    min_age_minutes: f64,
+    min_priv_mb: f64,
+    max_cpu_pct: f64,
+    process_stems: Vec<maint_core::CompactName>,
+    cmdline_subs_low: Vec<String>,
+}
+
+impl CompiledOrphanRule {
+    fn from_spec(rule: &maint_core::OrphanPruneRuleSpec) -> Option<Self> {
+        if !rule.enabled || rule.process_names.is_empty() {
+            return None;
+        }
+        let process_stems: Vec<maint_core::CompactName> = rule
+            .process_names
+            .iter()
+            .filter_map(|n| {
+                let nl = n.trim().to_ascii_lowercase();
+                let stem = nl.trim_end_matches(".exe");
+                (!stem.is_empty()).then(|| maint_core::CompactName::from_str_slice(stem))
+            })
+            .collect();
+        if process_stems.is_empty() {
+            return None;
+        }
+        let cmdline_subs_low = rule
+            .cmdline_contains_any
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Some(Self {
+            require_orphan_parent: rule.require_orphan_parent,
+            min_age_minutes: rule.min_age_minutes,
+            min_priv_mb: rule.min_priv_mb,
+            max_cpu_pct: rule.max_cpu_pct,
+            process_stems,
+            cmdline_subs_low,
+        })
     }
-    if rule.require_orphan_parent && !orphan_parent {
-        return false;
+
+    fn matches(
+        &self,
+        pid: u32,
+        name_lower: &str,
+        orphan_parent: bool,
+        age: f64,
+        private_mb: f64,
+        proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    ) -> bool {
+        if self.require_orphan_parent && !orphan_parent {
+            return false;
+        }
+        let stem = name_lower.trim_end_matches(".exe");
+        let name_hit = self.process_stems.iter().any(|s| s.as_str() == stem);
+        if !name_hit || age < self.min_age_minutes || private_mb < self.min_priv_mb {
+            return false;
+        }
+        if self.max_cpu_pct > 0.0
+            && !proc_activity
+                .get(&pid)
+                .is_some_and(|a| a.cpu_pct <= self.max_cpu_pct)
+        {
+            return false;
+        }
+        if self.cmdline_subs_low.is_empty() {
+            return true;
+        }
+        let Some(cmd) = query_process_command_line(pid) else {
+            return false;
+        };
+        let cl = cmd.to_ascii_lowercase();
+        self.cmdline_subs_low.iter().any(|sub| cl.contains(sub))
     }
-    let stem = name_lower.trim_end_matches(".exe");
-    let name_hit = rule.process_names.iter().any(|n| {
-        let nl = n.trim().to_ascii_lowercase();
-        !nl.is_empty() && (stem == nl.trim_end_matches(".exe") || name_lower == nl)
-    });
-    if !name_hit || age < rule.min_age_minutes || private_mb < rule.min_priv_mb {
-        return false;
-    }
-    if rule.max_cpu_pct > 0.0
-        && !proc_activity
-            .get(&pid)
-            .is_some_and(|a| a.cpu_pct <= rule.max_cpu_pct)
-    {
-        return false;
-    }
-    if rule.cmdline_contains_any.is_empty() {
-        return true;
-    }
-    let Some(cmd) = query_process_command_line(pid) else {
-        return false;
-    };
-    let cl = cmd.to_ascii_lowercase();
-    rule.cmdline_contains_any.iter().any(|sub| {
-        let s = sub.trim().to_ascii_lowercase();
-        !s.is_empty() && cl.contains(&s)
-    })
 }
 
 pub(super) fn prune_orphans_and_idle_daemons(
@@ -409,7 +456,14 @@ pub(super) fn prune_orphans_and_idle_daemons(
     foreground_pid: Option<u32>,
     dry_run: bool,
 ) -> (usize, f64) {
-    let live_pids: HashSet<u32> = procs.pids.iter().copied().collect();
+    let live_pids: maint_core::FastHashSet<u32> = procs.pids.iter().copied().collect();
+    let protected = ProtectedProcSet::new(policy);
+    let extra_rules: Vec<CompiledOrphanRule> = policy
+        .runtime_monitoring
+        .extra_orphan_rules
+        .iter()
+        .filter_map(CompiledOrphanRule::from_spec)
+        .collect();
     let self_pid = std::process::id();
     let max_mcp_priv = if policy.inference_governance.max_python_mcp_priv_mb > 0.0 {
         policy.inference_governance.max_python_mcp_priv_mb
@@ -437,7 +491,7 @@ pub(super) fn prune_orphans_and_idle_daemons(
         }
         let ppid = procs.ppids[i];
         let name_lower = procs.names_lower[i].as_str();
-        if is_protected_process_name(name_lower, policy) {
+        if protected.matches(name_lower) {
             continue;
         }
         let private_mb = f64::from(procs.private_kb[i]) / 1024.0;
@@ -472,22 +526,16 @@ pub(super) fn prune_orphans_and_idle_daemons(
             }
             continue;
         }
-        if policy
-            .runtime_monitoring
-            .extra_orphan_rules
-            .iter()
-            .any(|r| {
-                matches_extra_orphan_rule(
-                    pid,
-                    name_lower,
-                    orphan_parent,
-                    age,
-                    private_mb,
-                    proc_activity,
-                    r,
-                )
-            })
-        {
+        if extra_rules.iter().any(|r| {
+            r.matches(
+                pid,
+                name_lower,
+                orphan_parent,
+                age,
+                private_mb,
+                proc_activity,
+            )
+        }) {
             if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;
                 freed_mb += private_mb;
@@ -515,6 +563,7 @@ pub(super) fn select_ws_trim_candidates(
     state: &GovernorState,
 ) -> Vec<WsTrimCandidate> {
     let self_pid = std::process::id();
+    let protected = ProtectedProcSet::new(policy);
     let min_age_m = policy
         .runtime_monitoring
         .resolved_ws_trim_min_idle_minutes();
@@ -532,7 +581,7 @@ pub(super) fn select_ws_trim_candidates(
             continue;
         }
         let name_lower = procs.names_lower[i].as_str();
-        if name_lower.contains("vmmem") || is_protected_process_name(name_lower, policy) {
+        if name_lower.contains("vmmem") || protected.matches(name_lower) {
             continue;
         }
         let priv_mb = f64::from(procs.private_kb[i]) / 1024.0;
@@ -585,12 +634,14 @@ pub(super) fn reclaim_idle_working_sets(
     state: &mut GovernorState,
     ctx: WsTrimExecCtx<'_>,
 ) -> (usize, f64, Vec<String>) {
-    let live_keys: HashSet<String> = (0..procs.len())
-        .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
-        .collect();
-    state.ws_trim_cooldowns.retain(|k, _| live_keys.contains(k));
     if !policy.runtime_monitoring.enable_idle_ws_trim || !ctx.pressure_active {
         return (0, 0.0, Vec::new());
+    }
+    if !state.ws_trim_cooldowns.is_empty() {
+        let live_keys: HashSet<String> = (0..procs.len())
+            .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
+            .collect();
+        state.ws_trim_cooldowns.retain(|k, _| live_keys.contains(k));
     }
     let cands = select_ws_trim_candidates(policy, procs, proc_activity, ctx.foreground_pid, state);
     if cands.is_empty() {
@@ -645,11 +696,8 @@ pub(super) fn run_temp_micro_hygiene(
     } else {
         120.0
     };
-    const UNIX_EPOCH_IN_FILETIME_SECS: i64 = 11_644_473_600;
     let cut = Utc::now() - Duration::minutes(min_age_m as i64);
-    let cut_ft = u64::try_from(cut.timestamp().saturating_add(UNIX_EPOCH_IN_FILETIME_SECS))
-        .unwrap_or(0)
-        .saturating_mul(10_000_000);
+    let cut_ft = maint_core::unix_secs_to_filetime_100ns(cut.timestamp());
     let temp = std::env::temp_dir();
     let mut freed_bytes = 0u64;
     if !ra_busy {
@@ -685,7 +733,8 @@ pub(super) struct GovernorSpikeInput<'a> {
     pub(super) delta: &'a MemCacheDelta,
     pub(super) comp_mb: f64,
     pub(super) pf_used_mb: u64,
-    pub(super) by_priv_desc: &'a [&'a WinProcessInfo],
+    pub(super) procs: &'a ProcessTableSoA,
+    pub(super) by_priv_desc_idx: &'a [usize],
     pub(super) top_fam3: &'a [String],
     pub(super) top_io3: &'a [String],
     pub(super) spike_free_gb: f64,
@@ -693,17 +742,24 @@ pub(super) struct GovernorSpikeInput<'a> {
 
 pub(super) fn build_governor_spike_record(inp: &GovernorSpikeInput<'_>) -> Value {
     let top_runtime: Vec<Value> = inp
-        .by_priv_desc
+        .by_priv_desc_idx
         .iter()
-        .filter(|p| p.pid > 4 && !matches!(p.name_lower.as_str(), "idle" | "system" | "registry"))
+        .copied()
+        .filter(|&i| {
+            let pid = inp.procs.pids[i];
+            let nl = inp.procs.names_lower[i].as_str();
+            pid > 4 && !matches!(nl, "idle" | "system" | "registry")
+        })
         .take(4)
-        .map(|p| {
+        .map(|i| {
+            let priv_mb = f64::from(inp.procs.private_kb[i]) / 1024.0;
+            let ws_mb = f64::from(inp.procs.working_set_kb[i]) / 1024.0;
             json!({
-                "family": p.name.trim_end_matches(".exe"),
+                "family": inp.procs.names[i].as_str().trim_end_matches(".exe"),
                 "cnt": 1,
-                "pid": p.pid,
-                "privMb": round_n(p.private_mb, 1),
-                "wsMb": round_n(p.working_set_mb, 1),
+                "pid": inp.procs.pids[i],
+                "privMb": round_n(priv_mb, 1),
+                "wsMb": round_n(ws_mb, 1),
             })
         })
         .collect();
@@ -912,6 +968,12 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
     let mut in_procs = false;
     let mut compute_workers = 0u32;
     let busy_cpu = cfg.resolved_busy_proc_cpu_pct();
+    let ignored_pats_low: Vec<String> = cfg
+        .ignored_daemon_args_patterns
+        .iter()
+        .map(|pat| pat.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
 
     for line in raw.lines() {
         let tr = line.trim();
@@ -966,10 +1028,9 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
         if is_wsl_probe_or_kernel_noise(&comm_lower, &rest_args) {
             continue;
         }
-        let shim_ignored = cfg.ignored_daemon_args_patterns.iter().any(|pat| {
-            let p = pat.trim().to_ascii_lowercase();
-            !p.is_empty() && rest_args.contains(&p)
-        });
+        let shim_ignored = ignored_pats_low
+            .iter()
+            .any(|p| rest_args.contains(p.as_str()));
         if shim_ignored && cpu_pct < busy_cpu {
             continue;
         }

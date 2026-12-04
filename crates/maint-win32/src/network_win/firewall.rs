@@ -1,31 +1,15 @@
-use windows::core::{BSTR, HRESULT};
+use crate::os_env::ComGuard;
+use windows::core::BSTR;
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, NetFwPolicy2};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
-
-const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106u32 as i32);
-
-struct ComGuard(bool);
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: balances successful `CoInitializeEx` on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 fn with_fw_policy2<F>(f: F) -> bool
 where
     F: FnOnce(&INetFwPolicy2) -> windows::core::Result<()>,
 {
-    // SAFETY: initializes COM apartment safely and frees when guard drops.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if hr.is_err() && hr != RPC_E_CHANGED_MODE_HR {
+    let Ok(_guard) = ComGuard::init_multithreaded() else {
         return false;
-    }
-    let _guard = ComGuard(hr.is_ok());
+    };
     // SAFETY: creates local `NetFwPolicy2` COM instance to inspect/update Windows Firewall rules.
     let Ok(policy) = (unsafe {
         CoCreateInstance::<_, INetFwPolicy2>(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)

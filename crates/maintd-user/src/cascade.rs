@@ -3,7 +3,7 @@ use maint_core::logging::rotate_log_file;
 use maint_core::now_iso_utc;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::network_win::{
-    broadcast_setting_change, is_clash_gui_proc, notify_wininet_proxy_changed, winhttp_request,
+    broadcast_setting_change, notify_wininet_proxy_changed, winhttp_request,
 };
 use maint_win32::reg_helpers::{reg_del_if_present, reg_set_str_if_diff};
 use maint_win32::tz_lookup::{iana_to_windows_tz, query_current_windows_tz, set_windows_tz};
@@ -41,24 +41,14 @@ pub(crate) fn append_user_log_cfg(
 }
 
 pub(crate) fn dedup_semicolon_list(raw: &str) -> String {
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
     for part in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        if seen.insert(part.to_owned()) {
+        if seen.insert(part) {
             out.push(part);
         }
     }
     out.join(";")
-}
-
-pub(crate) fn is_configured_upstream_proc(name_lower: &str, names: &[String]) -> bool {
-    if names.is_empty() {
-        is_clash_gui_proc(name_lower)
-    } else {
-        names
-            .iter()
-            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
-    }
 }
 
 pub(crate) fn sync_wsl_timezone(

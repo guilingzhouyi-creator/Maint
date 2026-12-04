@@ -9,7 +9,7 @@ use crate::sessions_other::{
     collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
 };
 use crate::usage_ledger::LedgerSessionTokens;
-use maint_core::config::{expand_env_vars, AgentAdapterSpec, GeminiGovCfg, Policy};
+use maint_core::config::{AgentAdapterSpec, GeminiGovCfg, Policy};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
@@ -228,24 +228,13 @@ pub fn resolve_effective_adapters(policy: Option<&Policy>) -> Vec<AgentAdapterSp
 
 pub(super) fn expand_adapter_path(raw: &str, home: &Path, roam_app: &Path) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-        .or_else(|| trimmed.strip_prefix("$HOME/"))
-        .or_else(|| trimmed.strip_prefix("$HOME\\"))
-    {
-        return rest
-            .split(['/', '\\'])
-            .filter(|p| !p.is_empty())
-            .fold(home.to_path_buf(), |acc, seg| acc.join(seg));
-    }
     if trimmed.contains("%APPDATA%") || trimmed.contains("%appdata%") {
         let rep = trimmed
             .replace("%APPDATA%", &roam_app.to_string_lossy())
             .replace("%appdata%", &roam_app.to_string_lossy());
-        return PathBuf::from(expand_env_vars(&rep));
+        return maint_core::expand_home_and_env(&rep, home);
     }
-    PathBuf::from(expand_env_vars(trimmed))
+    maint_core::expand_home_and_env(trimmed, home)
 }
 
 pub(super) struct AdapterCollectArgs<'a> {

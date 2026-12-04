@@ -176,6 +176,17 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
     let listeners: Vec<_> = tcp_rows.into_iter().filter(|r| r.state == 2).collect();
     let mut exp_violations = Vec::new();
 
+    let mut non_loopback_by_port: std::collections::HashMap<u16, Vec<&str>> =
+        std::collections::HashMap::new();
+    for c in &listeners {
+        if c.local_addr != "127.0.0.1" && c.local_addr != "::1" {
+            non_loopback_by_port
+                .entry(c.local_port)
+                .or_default()
+                .push(c.local_addr.as_str());
+        }
+    }
+
     for (rk, rv) in &cfg.roles {
         let in_ex = excl_tcp
             .iter()
@@ -186,9 +197,9 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
             format!("port {} tcpExcl={}", rv.port, excl_tcp.len()),
         );
         if rv.exposure_policy == "LoopbackOnly" {
-            for c in listeners.iter().filter(|r| r.local_port == rv.port) {
-                if c.local_addr != "127.0.0.1" && c.local_addr != "::1" {
-                    exp_violations.push(format!("{rk}:{} on {}", rv.port, c.local_addr));
+            if let Some(addrs) = non_loopback_by_port.get(&rv.port) {
+                for addr in addrs {
+                    exp_violations.push(format!("{rk}:{} on {addr}", rv.port));
                 }
             }
         }
@@ -197,9 +208,9 @@ pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
         for svc in &band.registered_services {
             if svc.exposure_policy == "LoopbackOnly" {
                 for &sp in &svc.ports {
-                    for c in listeners.iter().filter(|r| r.local_port == sp) {
-                        if c.local_addr != "127.0.0.1" && c.local_addr != "::1" {
-                            exp_violations.push(format!("{}:{sp} on {}", svc.name, c.local_addr));
+                    if let Some(addrs) = non_loopback_by_port.get(&sp) {
+                        for addr in addrs {
+                            exp_violations.push(format!("{}:{sp} on {addr}", svc.name));
                         }
                     }
                 }

@@ -164,7 +164,7 @@ pub fn get_maint_mem_cache_analytics(
     };
 
     #[derive(Default)]
-    struct ScalarAcc {
+    pub(super) struct ScalarAcc {
         sum: f64,
         min: f64,
         max: f64,
@@ -172,7 +172,7 @@ pub fn get_maint_mem_cache_analytics(
     }
     impl ScalarAcc {
         #[inline]
-        fn push(&mut self, v: f64) {
+        pub(super) fn push(&mut self, v: f64) {
             if self.cnt == 0 {
                 self.min = v;
                 self.max = v;
@@ -184,15 +184,15 @@ pub fn get_maint_mem_cache_analytics(
             self.cnt += 1;
         }
         #[inline]
-        fn avg_opt(&self, digits: i32) -> Option<f64> {
+        pub(super) fn avg_opt(&self, digits: i32) -> Option<f64> {
             (self.cnt > 0).then(|| round_n(self.sum / self.cnt as f64, digits))
         }
         #[inline]
-        fn min_opt(&self, digits: i32) -> Option<f64> {
+        pub(super) fn min_opt(&self, digits: i32) -> Option<f64> {
             (self.cnt > 0).then(|| round_n(self.min, digits))
         }
         #[inline]
-        fn max_opt(&self, digits: i32) -> Option<f64> {
+        pub(super) fn max_opt(&self, digits: i32) -> Option<f64> {
             (self.cnt > 0).then(|| round_n(self.max, digits))
         }
     }

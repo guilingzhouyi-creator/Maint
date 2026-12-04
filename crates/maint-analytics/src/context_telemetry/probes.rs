@@ -1,5 +1,5 @@
 use crate::charts::{round_n, val_f64, val_i64, val_str};
-use maint_core::config::{expand_env_vars, AgentAdapterSpec, ContextGovCfg};
+use maint_core::config::{AgentAdapterSpec, ContextGovCfg};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -9,18 +9,9 @@ use std::sync::OnceLock;
 
 pub const CONTEXT_SCHEMA_VERSION: u32 = 4;
 
+#[inline]
 pub(super) fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
-    let expanded = expand_env_vars(raw);
-    if let Some(rest) = expanded
-        .strip_prefix("~/")
-        .or_else(|| expanded.strip_prefix(r"~\"))
-    {
-        return home.join(rest);
-    }
-    if expanded == "~" {
-        return home.to_path_buf();
-    }
-    PathBuf::from(expanded)
+    maint_core::expand_home_and_env(raw, home)
 }
 
 pub(super) struct CtxRegexes {
@@ -154,7 +145,7 @@ pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> 
     let mut devmem_rule_bytes = 0u64;
     let mut drifted = false;
 
-    for (idx, pl) in cg.monitored_plugins.iter().enumerate() {
+    for pl in &cg.monitored_plugins {
         if !pl.enabled || pl.dir.trim().is_empty() {
             continue;
         }
@@ -181,7 +172,12 @@ pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> 
         {
             drifted = true;
         }
-        if idx == 0 {
+        let id_low = pl.id.trim().to_ascii_lowercase();
+        let is_devmem = id_low == "dev-memory" || id_low == "devmem";
+        if is_devmem {
+            devmem_eager_tools = eager;
+            devmem_rule_bytes = rb;
+        } else if version.is_none() || id_low == "agy-fast" {
             version = maint_core::sync::read_json_no_bom::<Value>(&pdir.join("plugin.json"))
                 .ok()
                 .and_then(|v| val_str(&v, "version"));
@@ -208,9 +204,6 @@ pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> 
             }
             eager_tools = eager;
             rule_bytes = rb;
-        } else if idx == 1 {
-            devmem_eager_tools = eager;
-            devmem_rule_bytes = rb;
         }
     }
 

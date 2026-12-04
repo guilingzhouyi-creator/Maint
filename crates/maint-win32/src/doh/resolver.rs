@@ -60,7 +60,7 @@ pub fn set_doh_resolver_with(
 ) -> Result<i32> {
     let baseline_file = archive_dir.join("dns-baseline.json");
     let applied_file = archive_dir.join("dns-applied.json");
-    let config_file = archive_dir.join("dns-doh-config.json");
+    let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
     let flag_file = archive_dir.join("dns-doh-disabled.flag");
     let log_file = archive_dir.join("dns-switch.log");
     let _ = fs::create_dir_all(archive_dir);
@@ -295,7 +295,7 @@ pub fn restore_dns_baseline_with(
 ) -> Result<i32> {
     let baseline_file = archive_dir.join("dns-baseline.json");
     let applied_file = archive_dir.join("dns-applied.json");
-    let config_file = archive_dir.join("dns-doh-config.json");
+    let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
     let flag_file = archive_dir.join("dns-doh-disabled.flag");
     let wsl_flag_name = if net_cfg
         .supervisor_policy

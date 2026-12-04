@@ -17,10 +17,9 @@ use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::{
-    compute_mem_cache_delta, compute_proc_perf_deltas, evaluate_low_priority_standby_rescue,
+    compute_mem_cache_delta, compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists, round_n,
     snapshot_proc_perf_baseline, snapshot_process_io_bytes, snapshot_processes_soa, PdhSampler,
-    WinProcessInfo,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{with_named_mutex, NamedEvent};
@@ -29,8 +28,7 @@ use maint_win32::sys_info::{
 };
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -206,8 +204,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         };
 
-        let procs = procs_soa.to_win_process_infos_with_io(&io_t1);
-        let perf_rates = compute_proc_perf_deltas(&perf_pre, &procs, io_elapsed_sec, logical_cores);
+        let perf_rates = compute_proc_perf_deltas_soa(
+            &perf_pre,
+            &procs_soa,
+            &io_t1,
+            io_elapsed_sec,
+            logical_cores,
+        );
 
         let now_iso = maint_core::now_iso_utc();
         let (inf_action, vram_recl_mb, inf_vram_res_mb) = govern_inference_daemon(
@@ -381,37 +384,48 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let r_free = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
         let (data_free_gb, data_watermark) =
             crate::autogc::evaluate_watched_data_drives(&fixed_vols, &policy.autogc);
-        let comp_mb = procs
-            .iter()
-            .find(|p| p.name_lower.starts_with("memory compression"))
-            .map(|p| round_n(p.working_set_mb, 1))
-            .unwrap_or(0.0);
-        let msmp_priv_mb = procs
-            .iter()
-            .filter(|p| p.name_lower.starts_with("msmpeng"))
-            .map(|p| p.private_mb)
-            .fold(0.0_f64, f64::max);
-        let mut by_priv_desc: Vec<&WinProcessInfo> = procs.iter().collect();
-        maint_core::sort_by_f64_key(&mut by_priv_desc, true, |p| p.private_mb);
-        let top3: Vec<String> = by_priv_desc
+        let mut comp_mb = 0.0_f64;
+        let mut msmp_priv_mb = 0.0_f64;
+        let mut static_cnt = 0usize;
+        let mut fam_map: BTreeMap<String, f64> = BTreeMap::new();
+        for i in 0..procs_soa.len() {
+            let nl = procs_soa.names_lower[i].as_str();
+            let priv_mb = f64::from(procs_soa.private_kb[i]) / 1024.0;
+            if comp_mb == 0.0 && nl.starts_with("memory compression") {
+                comp_mb = round_n(f64::from(procs_soa.working_set_kb[i]) / 1024.0, 1);
+            }
+            if nl.starts_with("msmpeng") && priv_mb > msmp_priv_mb {
+                msmp_priv_mb = priv_mb;
+            }
+            let cft = procs_soa.create_filetime_100ns[i];
+            if cft != 0 && process_age_minutes(cft) >= up_min * 0.9 {
+                static_cnt += 1;
+            }
+            let fam = crate::shared::classify_process_family_with(
+                procs_soa.names[i].as_str(),
+                &policy.process_families,
+            )
+            .to_owned();
+            *fam_map.entry(fam).or_insert(0.0) += priv_mb;
+        }
+        let mut by_priv_desc_idx: Vec<usize> = (0..procs_soa.len()).collect();
+        by_priv_desc_idx.sort_unstable_by(|&a, &b| {
+            procs_soa.private_kb[b]
+                .cmp(&procs_soa.private_kb[a])
+                .then_with(|| procs_soa.pids[a].cmp(&procs_soa.pids[b]))
+        });
+        let top3: Vec<String> = by_priv_desc_idx
             .iter()
             .take(3)
-            .map(|p| {
+            .map(|&i| {
                 format!(
                     "{}#{}:{}M",
-                    p.name.trim_end_matches(".exe"),
-                    p.pid,
-                    round_n(p.private_mb, 1)
+                    procs_soa.names[i].as_str().trim_end_matches(".exe"),
+                    procs_soa.pids[i],
+                    round_n(f64::from(procs_soa.private_kb[i]) / 1024.0, 1)
                 )
             })
             .collect();
-        let mut fam_map: BTreeMap<String, f64> = BTreeMap::new();
-        for p in &procs {
-            let fam =
-                crate::shared::classify_process_family_with(&p.name, &policy.process_families)
-                    .to_owned();
-            *fam_map.entry(fam).or_insert(0.0) += p.private_mb;
-        }
         let mut fam_vec: Vec<(String, f64)> = fam_map.into_iter().collect();
         maint_core::sort_by_f64_key(&mut fam_vec, true, |x| x.1);
         let top_fam3: Vec<String> = fam_vec
@@ -421,13 +435,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .collect();
 
         let top_io3 = perf_rates.top_io3;
-        let static_cnt = procs
-            .iter()
-            .filter(|p| {
-                p.create_filetime_100ns != 0
-                    && process_age_minutes(p.create_filetime_100ns) >= up_min * 0.9
-            })
-            .count();
 
         let boot_win_max = policy.daemon_schedule.boot_spike_window_min as f64;
         if !opts.dry_run && in_boot_spike_window(boot_win_max, up_min) {
@@ -436,7 +443,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             let boot_payload =
                 crate::shared::build_boot_snapshot_payload(&crate::shared::BootSnapshotInput {
                     policy: &policy,
-                    procs: &procs,
+                    procs: &procs_soa,
                     os_mem: &os_mem,
                     mc_delta: &delta,
                     boot_utc,
@@ -449,11 +456,12 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     cpu_pct: delta.cpu_util_pct,
                     boot_win_max_min: boot_win_max,
                 });
+            let lp = maint_core::cached_logging_policy(opts.main_dir);
             let _ = save_maint_boot_snapshot_entry(
                 &outp.boot_snapshots(),
                 Some(&boot_payload),
-                120,
-                90,
+                lp.boot_snapshots_max_rows.max(1),
+                lp.boot_snapshot_keep_days.max(1),
             );
         }
 
@@ -532,16 +540,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let trend_entry = serde_json::Value::Object(trend_map);
 
         let trend_rows = if !opts.dry_run {
-            let max_r = if policy.runtime_monitoring.trend_max_rows > 0 {
-                policy.runtime_monitoring.trend_max_rows
-            } else {
-                2000
-            };
-            let min_iv = if policy.runtime_monitoring.trend_min_interval_sec > 0.0 {
-                policy.runtime_monitoring.trend_min_interval_sec
-            } else {
-                240.0
-            };
+            let max_r = policy.runtime_monitoring.resolved_trend_max_rows();
+            let min_iv = policy.runtime_monitoring.resolved_trend_min_interval_sec();
             save_maint_runtime_trend_entry(&outp.runtime_trend(), &trend_entry, max_r, min_iv)
                 .map(|r| r.rows)
                 .unwrap_or(0)
@@ -565,22 +565,19 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     delta: &delta,
                     comp_mb,
                     pf_used_mb,
-                    by_priv_desc: &by_priv_desc,
+                    procs: &procs_soa,
+                    by_priv_desc_idx: &by_priv_desc_idx,
                     top_fam3: &top_fam3,
                     top_io3: &top_io3,
                     spike_free_gb: policy.inference_governance.governor_spike_free_gb,
                 });
-                if let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(outp.resource_spikes())
-                {
-                    let _ = writeln!(
-                        f,
-                        "{}",
-                        serde_json::to_string(&spike_rec).unwrap_or_default()
-                    );
-                }
+                let lp = maint_core::cached_logging_policy(opts.main_dir);
+                let spike_store = maint_core::store::RollingStore::new(
+                    outp.resource_spikes(),
+                    lp.resource_spikes_max_rows.max(1),
+                );
+                let lock_key = spike_store.lock_key();
+                let _ = with_named_mutex(&lock_key, 1500, || spike_store.append_capped(&spike_rec));
                 let spike_msg = format!(
                     "triggers=[{}] commit={}% used={}G standby={}G regime={}",
                     spike_triggers.join(","),
@@ -742,7 +739,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 _ => false,
             };
             let r_trig = r_below_yellow || r_burn_projected;
-            let c_trig = c_free_val < or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
+            let c_trig = c_free_val < policy.thresholds.resolved_m1_healthy_gb();
             let data_trig = data_watermark != "GREEN";
             let cool_h = if r_trig || data_trig {
                 policy.autogc.resolved_gov_r_yellow_cooldown_hours()

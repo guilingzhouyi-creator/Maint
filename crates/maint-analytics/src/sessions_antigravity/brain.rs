@@ -1,6 +1,5 @@
-use super::protobuf_db::{read_varint, stat_file_ntfs};
+use super::protobuf_db::stat_file_ntfs;
 use crate::sessions_core::{decode_uri_or_path, parse_ts_flex};
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -218,49 +217,9 @@ pub(super) struct AgySummaryMeta {
 }
 
 pub(super) fn check_pb_pinned(raw_blob: &[u8]) -> bool {
-    let mut idx = 0usize;
-    let n = raw_blob.len();
-    while idx < n {
-        let (tag, nxt) = read_varint(raw_blob, idx);
-        idx = nxt;
-        if tag == 0 {
-            break;
-        }
-        let fnum = tag >> 3;
-        let wtype = tag & 7;
-        match wtype {
-            0 => {
-                let (val, nxt2) = read_varint(raw_blob, idx);
-                idx = nxt2;
-                if matches!(fnum, 21 | 30) && val == 1 {
-                    return true;
-                }
-            }
-            1 => {
-                if idx + 8 > n {
-                    break;
-                }
-                idx += 8;
-            }
-            5 => {
-                if idx + 4 > n {
-                    break;
-                }
-                idx += 4;
-            }
-            2 => {
-                let (ln_u, nxt2) = read_varint(raw_blob, idx);
-                idx = nxt2;
-                let ln = ln_u as usize;
-                if idx.saturating_add(ln) > n {
-                    break;
-                }
-                idx += ln;
-            }
-            _ => break,
-        }
-    }
-    false
+    super::protobuf_db::PbFieldIter::new(raw_blob).any(|(fnum, val)| {
+        matches!(val, super::protobuf_db::PbWireValue::Varint(1)) && matches!(fnum, 21 | 30)
+    })
 }
 
 pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySummaryMeta> {
@@ -268,13 +227,9 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
     if !summaries_db.is_file() {
         return res;
     }
-    let Ok(con) = Connection::open_with_flags(
-        summaries_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let Ok(con) = crate::sessions_core::open_readonly_sqlite(summaries_db, 1500) else {
         return res;
     };
-    let _ = con.busy_timeout(std::time::Duration::from_millis(1500));
 
     let mut cols: HashSet<String> = HashSet::new();
     if let Ok(mut st) = con.prepare("PRAGMA table_info('conversation_summaries')") {

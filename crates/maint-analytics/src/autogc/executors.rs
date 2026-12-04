@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
@@ -40,85 +40,129 @@ pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec
     }
 }
 
-pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Path) -> bool {
-    let norm = maint_core::config::normalize_win_path(path).to_ascii_lowercase();
-    if norm.is_empty() {
-        return true;
-    }
-    let home_low = maint_core::config::normalize_win_path(home).to_ascii_lowercase();
-    let blocked_sys = [
-        r":\windows\",
-        r":\programdata\package cache",
-        r":\program files",
-        r"\appdata\local\packages\",
-        r"\node_modules\",
-        r"\.git\",
-        r"\.cargo\bin\",
-        r"\.rustup\toolchains\",
-    ];
-    if blocked_sys.iter().any(|b| norm.contains(b)) {
-        return true;
-    }
-    if policy.network_profile.enabled {
-        let proxy_setup =
-            maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir())
+struct LzxPolicyMatcher<'a> {
+    policy: &'a Policy,
+    home_low: String,
+    proxy_setup_low: Option<String>,
+    extra_blocked_low: Vec<String>,
+    adapter_paths: Vec<(String, String)>,
+}
+
+impl<'a> LzxPolicyMatcher<'a> {
+    fn new(policy: &'a Policy, home: &Path) -> Self {
+        let home_low = maint_core::config::normalize_win_path(home).to_ascii_lowercase();
+        let proxy_setup_low = if policy.network_profile.enabled {
+            let s = maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir())
                 .to_ascii_lowercase();
-        if !proxy_setup.is_empty()
-            && (norm == proxy_setup || norm.starts_with(&format!("{proxy_setup}\\")))
-        {
-            return true;
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+        let extra_blocked_low = policy
+            .autogc
+            .lzx_blocked_substrings_extra
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut adapter_paths = Vec::new();
+        for ad in &policy.agent_adapters {
+            if !ad.enabled {
+                continue;
+            }
+            for sp_raw in ad.archive_dirs.iter().chain(ad.store_paths.iter()) {
+                let resolved = maint_core::expand_home_and_env(sp_raw, home);
+                let sp = maint_core::config::normalize_win_path(&resolved).to_ascii_lowercase();
+                if !sp.is_empty() {
+                    adapter_paths.push((sp, ad.id.clone()));
+                }
+            }
+        }
+        Self {
+            policy,
+            home_low,
+            proxy_setup_low,
+            extra_blocked_low,
+            adapter_paths,
         }
     }
-    if policy
-        .autogc
-        .lzx_blocked_substrings_extra
-        .iter()
-        .any(|s| !s.trim().is_empty() && norm.contains(&s.trim().to_ascii_lowercase()))
-    {
-        return true;
+
+    fn matches_dir_prefix(norm_low: &str, dir_low: &str) -> bool {
+        norm_low == dir_low
+            || (norm_low.len() > dir_low.len()
+                && norm_low.starts_with(dir_low)
+                && norm_low.as_bytes()[dir_low.len()] == b'\\')
     }
-    if matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("exe" | "dll" | "sys")
-    ) {
-        return true;
-    }
-    let in_adapter_store = policy.agent_adapters.iter().any(|ad| {
-        ad.store_paths
+
+    fn is_blocked(&self, path: &Path) -> bool {
+        let norm = maint_core::config::normalize_win_path(path).to_ascii_lowercase();
+        if norm.is_empty() {
+            return true;
+        }
+        const BLOCKED_SYS: [&str; 8] = [
+            r":\windows\",
+            r":\programdata\package cache",
+            r":\program files",
+            r"\appdata\local\packages\",
+            r"\node_modules\",
+            r"\.git\",
+            r"\.cargo\bin\",
+            r"\.rustup\toolchains\",
+        ];
+        if BLOCKED_SYS.iter().any(|b| norm.contains(b)) {
+            return true;
+        }
+        if let Some(ref ps) = self.proxy_setup_low {
+            if Self::matches_dir_prefix(&norm, ps) {
+                return true;
+            }
+        }
+        if self.extra_blocked_low.iter().any(|s| norm.contains(s)) {
+            return true;
+        }
+        if path.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("exe")
+                || e.eq_ignore_ascii_case("dll")
+                || e.eq_ignore_ascii_case("sys")
+        }) {
+            return true;
+        }
+        let in_adapter_store = self
+            .adapter_paths
             .iter()
-            .chain(ad.archive_dirs.iter())
-            .any(|raw_sp| {
-                let exp = maint_core::config::expand_env_vars(raw_sp.trim());
-                let resolved = if let Some(rest) =
-                    exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\"))
-                {
-                    home.join(rest.replace('/', r"\"))
-                } else {
-                    PathBuf::from(exp)
-                };
-                let sp = maint_core::config::normalize_win_path(&resolved).to_ascii_lowercase();
-                !sp.is_empty() && (norm == sp || norm.starts_with(&format!("{sp}\\")))
-            })
-    });
-    let in_agent_session_store = in_adapter_store
-        || [
-            r"\.gemini\",
-            r"\.codex\",
-            r"\.claude\",
-            r"\.cursor\",
-            r"\.windsurf\",
-        ]
-        .iter()
-        .any(|seg| norm.contains(seg));
-    if in_agent_session_store {
-        return !home_low.is_empty()
-            && !norm.starts_with(&home_low)
-            && policy.is_protected_path(path);
+            .any(|(sp, _)| Self::matches_dir_prefix(&norm, sp));
+        let in_agent_session_store = in_adapter_store
+            || [
+                r"\.gemini\",
+                r"\.codex\",
+                r"\.claude\",
+                r"\.cursor\",
+                r"\.windsurf\",
+            ]
+            .iter()
+            .any(|seg| norm.contains(seg));
+        if in_agent_session_store {
+            return !self.home_low.is_empty()
+                && !norm.starts_with(&self.home_low)
+                && self.policy.is_protected_path(path);
+        }
+        self.policy.is_protected_path(path)
     }
-    policy.is_protected_path(path)
+
+    fn classify_source(&self, raw: &str) -> String {
+        let norm = maint_core::config::normalize_win_path(Path::new(raw)).to_ascii_lowercase();
+        for (sp, id) in &self.adapter_paths {
+            if Self::matches_dir_prefix(&norm, sp) {
+                return id.clone();
+            }
+        }
+        classify_lzx_source(raw).to_owned()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Path) -> bool {
+    LzxPolicyMatcher::new(policy, home).is_blocked(path)
 }
 
 #[derive(Debug, Default)]
@@ -143,27 +187,9 @@ pub(super) fn classify_lzx_source(raw: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(super) fn classify_lzx_source_with_policy(policy: &Policy, home: &Path, raw: &str) -> String {
-    let norm = maint_core::config::normalize_win_path(Path::new(raw)).to_ascii_lowercase();
-    for ad in &policy.agent_adapters {
-        if !ad.enabled {
-            continue;
-        }
-        for sp_raw in ad.archive_dirs.iter().chain(ad.store_paths.iter()) {
-            let exp = maint_core::config::expand_env_vars(sp_raw.trim());
-            let resolved =
-                if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
-                    home.join(rest.replace('/', r"\"))
-                } else {
-                    PathBuf::from(exp)
-                };
-            let sp = maint_core::config::normalize_win_path(&resolved).to_ascii_lowercase();
-            if !sp.is_empty() && (norm == sp || norm.starts_with(&format!("{sp}\\"))) {
-                return ad.id.clone();
-            }
-        }
-    }
-    classify_lzx_source(raw).to_owned()
+    LzxPolicyMatcher::new(policy, home).classify_source(raw)
 }
 
 fn compact_paths_lzx_detailed(
@@ -176,11 +202,13 @@ fn compact_paths_lzx_detailed(
     if paths.is_empty() {
         return stats;
     }
-    for raw in paths {
-        *stats
-            .by_source
-            .entry(classify_lzx_source_with_policy(policy, home, raw))
-            .or_insert(0) += 1;
+    let matcher = LzxPolicyMatcher::new(policy, home);
+    let sources: Vec<String> = paths
+        .iter()
+        .map(|raw| matcher.classify_source(raw))
+        .collect();
+    for src in &sources {
+        *stats.by_source.entry(src.clone()).or_insert(0) += 1;
     }
     struct PerPathOut {
         compressed: u64,
@@ -192,80 +220,89 @@ fn compact_paths_lzx_detailed(
     }
     let wof_mode = policy.autogc.resolved_wof_algorithm();
     let entropy_th = policy.autogc.resolved_wof_entropy_threshold();
-    let per_path: Vec<PerPathOut> = paths
-        .par_iter()
-        .map(|raw| {
-            let p = Path::new(raw);
-            if !p.exists() {
-                return PerPathOut {
-                    compressed: 0,
-                    skipped: 1,
-                    protected: 0,
-                    before: 0,
-                    after: 0,
-                    log_line: None,
-                };
-            }
-            if is_system_blocked_for_lzx(policy, home, p) {
-                return PerPathOut {
-                    compressed: 0,
-                    skipped: 0,
-                    protected: 1,
-                    before: 0,
-                    after: 0,
-                    log_line: None,
-                };
-            }
-            let algo = if wof_mode == "adaptive" {
-                let src = classify_lzx_source(raw);
-                if matches!(
-                    src,
-                    "antigravity" | "magpieRequestArchive" | "codex" | "claude"
-                ) {
-                    WofAlgorithm::Lzx
-                } else {
-                    WofAlgorithm::Xpress8k
-                }
-            } else {
-                WofAlgorithm::from_name(wof_mode)
-            };
-            let b = get_dir_stats_fast(p, true).physical_bytes;
-            let (mut compressed, mut skipped, mut log_line) = (0u64, 0u64, None);
-            if p.is_dir() {
-                let sum =
-                    compress_path_tree_wof(p, DEFAULT_LZX_MIN_BYTES, algo, true, Some(entropy_th));
-                compressed = sum.files_compressed;
-                skipped = sum.files_skipped;
-                log_line = Some(format!(
-                    "compact_wof algo={algo:?} dir={raw} compressed={} skipped={}",
-                    sum.files_compressed, sum.files_skipped
-                ));
-            } else if p.is_file() {
-                let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                if len >= DEFAULT_LZX_MIN_BYTES {
-                    match compress_file_wof(p, algo) {
-                        Ok(true) => compressed = 1,
-                        Ok(false) => skipped = 1,
-                        Err(e) => {
+    let (max_threads, bg_prio) = crate::compute_guard::active_guard_pool_hints();
+    let per_path: Vec<PerPathOut> =
+        crate::compute_guard::run_in_bounded_pool(max_threads, bg_prio, || {
+            paths
+                .par_iter()
+                .zip(sources.par_iter())
+                .map(|(raw, src)| {
+                    let p = Path::new(raw);
+                    if !p.exists() {
+                        return PerPathOut {
+                            compressed: 0,
+                            skipped: 1,
+                            protected: 0,
+                            before: 0,
+                            after: 0,
+                            log_line: None,
+                        };
+                    }
+                    if matcher.is_blocked(p) {
+                        return PerPathOut {
+                            compressed: 0,
+                            skipped: 0,
+                            protected: 1,
+                            before: 0,
+                            after: 0,
+                            log_line: None,
+                        };
+                    }
+                    let algo = if wof_mode == "adaptive" {
+                        if matches!(
+                            src.as_str(),
+                            "antigravity" | "magpieRequestArchive" | "codex" | "claude"
+                        ) {
+                            WofAlgorithm::Lzx
+                        } else {
+                            WofAlgorithm::Xpress8k
+                        }
+                    } else {
+                        WofAlgorithm::from_name(wof_mode)
+                    };
+                    let b = get_dir_stats_fast(p, true).physical_bytes;
+                    let (mut compressed, mut skipped, mut log_line) = (0u64, 0u64, None);
+                    if p.is_dir() {
+                        let sum = compress_path_tree_wof(
+                            p,
+                            DEFAULT_LZX_MIN_BYTES,
+                            algo,
+                            true,
+                            Some(entropy_th),
+                        );
+                        compressed = sum.files_compressed;
+                        skipped = sum.files_skipped;
+                        log_line = Some(format!(
+                            "compact_wof algo={algo:?} dir={raw} compressed={} skipped={}",
+                            sum.files_compressed, sum.files_skipped
+                        ));
+                    } else if p.is_file() {
+                        let len = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                        if len >= DEFAULT_LZX_MIN_BYTES {
+                            match compress_file_wof(p, algo) {
+                                Ok(true) => compressed = 1,
+                                Ok(false) => skipped = 1,
+                                Err(e) => {
+                                    skipped = 1;
+                                    log_line = Some(format!("WARN compact_wof path={raw} err={e}"));
+                                }
+                            }
+                        } else {
                             skipped = 1;
-                            log_line = Some(format!("WARN compact_wof path={raw} err={e}"));
                         }
                     }
-                } else {
-                    skipped = 1;
-                }
-            }
-            let a = get_dir_stats_fast(p, true).physical_bytes;
-            PerPathOut {
-                compressed,
-                skipped,
-                protected: 0,
-                before: b,
-                after: a,
-                log_line,
-            }
-        })
-        .collect();
+                    let a = get_dir_stats_fast(p, true).physical_bytes;
+                    PerPathOut {
+                        compressed,
+                        skipped,
+                        protected: 0,
+                        before: b,
+                        after: a,
+                        log_line,
+                    }
+                })
+                .collect()
+        });
 
     for r in per_path {
         stats.compressed_files += r.compressed;
@@ -577,12 +614,6 @@ pub(super) fn execute_candidates_and_lzx(
                 let mut ex = false;
                 let mut saved_mb = 0.0;
                 let mut lzx_stats = LzxCompactStats::default();
-                for p_raw in &paths {
-                    *lzx_stats
-                        .by_source
-                        .entry(classify_lzx_source_with_policy(policy, home, p_raw))
-                        .or_insert(0) += 1;
-                }
                 if allow_session_exec {
                     let lzx_sw = std::time::Instant::now();
                     lzx_stats = compact_paths_lzx_detailed(policy, home, &paths, log_file);
@@ -604,16 +635,26 @@ pub(super) fn execute_candidates_and_lzx(
                         ),
                     );
                     if saved_mb > 0.0 {
+                        let drv =
+                            gc_drive_key(paths.first().map(String::as_str).unwrap_or(""), "C");
                         total_reclaimed_mb += saved_mb;
-                        *by_drive.entry("C".to_owned()).or_insert(0.0) += saved_mb;
+                        *by_drive.entry(drv.clone()).or_insert(0.0) += saved_mb;
                         *by_cat.entry("AgentNtfsCompact".to_owned()).or_insert(0.0) += saved_mb;
                         ledger_items.push(GcLedgerItem {
                             id: id.clone(),
                             cat: "AgentNtfsCompact".to_owned(),
-                            drive: "C".to_owned(),
+                            drive: drv,
                             mb: saved_mb,
                             target: paths.first().cloned().unwrap_or_default(),
                         });
+                    }
+                } else {
+                    let matcher = LzxPolicyMatcher::new(policy, home);
+                    for p_raw in &paths {
+                        *lzx_stats
+                            .by_source
+                            .entry(matcher.classify_source(p_raw))
+                            .or_insert(0) += 1;
                     }
                 }
                 let dominant_path = paths

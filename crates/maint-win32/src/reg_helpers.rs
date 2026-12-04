@@ -1,5 +1,6 @@
 use crate::constants::{
-    REG_APP_PATHS_SUBKEY, REG_SERVICES_SUBKEY, REG_UNINSTALL_SUBKEY, REG_UNINSTALL_WOW64_SUBKEY,
+    NT_DEVICE_PREFIX, REG_APP_PATHS_SUBKEY, REG_RUNONCE_SUBKEY, REG_RUN_SUBKEY,
+    REG_SERVICES_SUBKEY, REG_SESSION_ENV_SUBKEY, REG_UNINSTALL_SUBKEY, REG_UNINSTALL_WOW64_SUBKEY,
 };
 use maint_core::config::expand_env_vars;
 use serde::Serialize;
@@ -339,7 +340,8 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
         }
     }
 
-    if let Ok(svcs) = hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services", KEY_READ) {
+    let sys_root_low = sys_root.to_ascii_lowercase();
+    if let Ok(svcs) = hklm.open_subkey_with_flags(REG_SERVICES_SUBKEY, KEY_READ) {
         for svc_name in svcs.enum_keys().flatten() {
             let Ok(sk) = svcs.open_subkey_with_flags(&svc_name, KEY_READ) else {
                 continue;
@@ -353,15 +355,12 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             if looks_like_system_relative_exe(&raw_exe) {
                 continue;
             }
-            let resolved = if let Some(rest) = raw_exe.strip_prefix(r"\??\") {
+            let resolved = if let Some(rest) = raw_exe.strip_prefix(NT_DEVICE_PREFIX) {
                 rest.to_owned()
             } else {
                 raw_exe.clone()
             };
-            if resolved
-                .to_ascii_lowercase()
-                .starts_with(&sys_root.to_ascii_lowercase())
-            {
+            if resolved.to_ascii_lowercase().starts_with(&sys_root_low) {
                 continue;
             }
             if Path::new(&resolved).is_absolute() && !Path::new(&resolved).exists() {
@@ -371,7 +370,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
                         kind: "service".to_owned(),
                         name: svc_name.clone(),
                         missing_target: resolved,
-                        source: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc_name}"),
+                        source: format!(r"HKLM\{REG_SERVICES_SUBKEY}\{svc_name}"),
                     });
                 }
             }
@@ -379,11 +378,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
     }
 
     for (root, sub_path, hive) in [
-        (
-            &hklm,
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            "MachinePATH",
-        ),
+        (&hklm, REG_SESSION_ENV_SUBKEY, "MachinePATH"),
         (&hkcu, "Environment", "UserPATH"),
     ] {
         let Ok(env_k) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
@@ -413,26 +408,10 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
     }
 
     for (root, sub_path, hive) in [
-        (
-            &hklm,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
-            r"HKLM\Run",
-        ),
-        (
-            &hklm,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
-            r"HKLM\RunOnce",
-        ),
-        (
-            &hkcu,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            r"HKCU\Run",
-        ),
-        (
-            &hkcu,
-            r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
-            r"HKCU\RunOnce",
-        ),
+        (&hklm, REG_RUN_SUBKEY, r"HKLM\Run"),
+        (&hklm, REG_RUNONCE_SUBKEY, r"HKLM\RunOnce"),
+        (&hkcu, REG_RUN_SUBKEY, r"HKCU\Run"),
+        (&hkcu, REG_RUNONCE_SUBKEY, r"HKCU\RunOnce"),
     ] {
         let Ok(rk) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
             continue;

@@ -410,8 +410,7 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
                             wchar_cnt,
                         )
                     };
-                    let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(wslice);
-                    let cname = maint_core::CompactName::from(nm);
+                    let cname = crate::simd_utf16::utf16_decode_compact(wslice);
                     let frn = rec.FileReferenceNumber;
                     let pfrn = rec.ParentFileReferenceNumber;
                     if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -488,6 +487,12 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
 type MftSnapshotCache = RwLock<HashMap<(char, usize), (Instant, Arc<Vec<MftFrnFileEntry>>)>>;
 static MFT_SNAPSHOT_CACHE: OnceLock<MftSnapshotCache> = OnceLock::new();
 
+fn path_prefix_eq_ignore_ascii_case(full: &std::path::Path, prefix_low: &str) -> bool {
+    let fb = full.as_os_str().as_encoded_bytes();
+    let pb = prefix_low.as_bytes();
+    fb.len() > pb.len() && fb[pb.len()] == b'\\' && fb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
 fn filter_mft_entries_for_root(
     all: &[MftFrnFileEntry],
     root_norm_low: &str,
@@ -495,12 +500,8 @@ fn filter_mft_entries_for_root(
     if root_norm_low.len() == 2 {
         return all.to_vec();
     }
-    let prefix_len = root_norm_low.len();
     all.iter()
-        .filter(|e| {
-            let low = e.path.to_string_lossy().to_ascii_lowercase();
-            low.starts_with(root_norm_low) && low.as_bytes().get(prefix_len).copied() == Some(b'\\')
-        })
+        .filter(|e| path_prefix_eq_ignore_ascii_case(&e.path, root_norm_low))
         .cloned()
         .collect()
 }

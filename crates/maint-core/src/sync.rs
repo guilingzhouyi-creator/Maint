@@ -45,13 +45,17 @@ pub fn strip_utf8_bom(s: &str) -> &str {
     s.strip_prefix('\u{FEFF}').unwrap_or(s)
 }
 
-/// Read UTF-8 file text while stripping an optional leading BOM.
+/// Read UTF-8 file text while stripping an optional leading BOM without cloning on the common no-BOM path.
 pub fn read_utf8_no_bom(path: &Path) -> Result<String> {
     let raw = std::fs::read_to_string(path).map_err(|source| MaintError::IoPath {
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(strip_utf8_bom(&raw).to_owned())
+    if raw.starts_with('\u{FEFF}') {
+        Ok(raw['\u{FEFF}'.len_utf8()..].to_owned())
+    } else {
+        Ok(raw)
+    }
 }
 
 /// Compute raw 32-byte SHA-256 digest of an in-memory byte slice.

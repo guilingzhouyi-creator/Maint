@@ -1,3 +1,4 @@
+use crate::os_env::{to_wide_nul as to_wide_null, ScHandleGuard};
 use crate::sync::NamedEvent;
 use maint_core::error::{MaintError, Result};
 use std::ffi::c_void;
@@ -8,17 +9,11 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinServiceState {
@@ -40,18 +35,6 @@ impl WinServiceState {
             Self::StopPending => "StopPending",
             Self::Missing => "Missing",
             Self::Other(_) => "Unknown",
-        }
-    }
-}
-
-struct ScHandleGuard(SC_HANDLE);
-impl Drop for ScHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: valid SCM or service handle.
-            unsafe {
-                let _ = CloseServiceHandle(self.0);
-            }
         }
     }
 }

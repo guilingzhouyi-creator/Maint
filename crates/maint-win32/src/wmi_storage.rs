@@ -1,9 +1,10 @@
+use crate::os_env::ComGuard;
 use maint_core::error::{MaintError, Result};
 use std::path::Path;
 use windows::core::{Interface, BSTR, PCWSTR};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{
@@ -81,20 +82,8 @@ impl Drop for VariantGuard {
     }
 }
 
-struct ComGuard(bool);
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: matches successful `CoInitializeEx` on the current thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-fn init_com_security_guard() -> ComGuard {
-    // SAFETY: thread-safe COM init; handles RPC_E_CHANGED_MODE gracefully without uninitializing foreign init.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    ComGuard(hr.is_ok())
+fn init_com_security_guard() -> Option<ComGuard> {
+    ComGuard::init_multithreaded().ok()
 }
 
 fn bstr_or_empty(v: &VARIANT) -> String {

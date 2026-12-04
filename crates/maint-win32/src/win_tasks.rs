@@ -1,26 +1,13 @@
+use crate::os_env::ComGuard;
 use maint_core::error::{MaintError, Result};
-use windows::core::{BSTR, HRESULT};
+use windows::core::BSTR;
 use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::TaskScheduler::{
     IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE,
     TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
 };
 use windows::Win32::System::Variant::VARIANT;
-
-const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106u32 as i32);
-
-struct ComGuard(bool);
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: balances successful `CoInitializeEx` on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct ScheduledTaskInfo {
@@ -51,17 +38,11 @@ fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn connect_task_service() -> Result<(ComGuard, ITaskService)> {
-    // SAFETY: STA/MTA compatible initialization on thread.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let need_uninit = hr.is_ok();
-    if hr.is_err() && hr != RPC_E_CHANGED_MODE_HR {
-        return Err(MaintError::Win32 {
-            api: "CoInitializeEx",
-            code: hr.0 as u32,
-            detail: "TaskScheduler COM init failed".to_owned(),
-        });
-    }
-    let guard = ComGuard(need_uninit);
+    let guard = ComGuard::init_multithreaded().map_err(|e| MaintError::Win32 {
+        api: "CoInitializeEx",
+        code: e.code().0 as u32,
+        detail: "TaskScheduler COM init failed".to_owned(),
+    })?;
     // SAFETY: local in-proc COM creation for `TaskScheduler`.
     let svc: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
         .map_err(|e| MaintError::Win32 {
@@ -312,13 +293,15 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
         }
         MaintTaskTrigger::Daily { time_hms } => {
             trig_xml.push_str(&format!(
-                "<CalendarTrigger><StartBoundary>2026-01-01T{}</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                "<CalendarTrigger><StartBoundary>{}T{}</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                crate::constants::DEFAULT_TASK_START_DATE,
                 xml_escape(time_hms)
             ));
         }
         MaintTaskTrigger::Weekly { time_hms, day_elem } => {
             trig_xml.push_str(&format!(
-                "<CalendarTrigger><StartBoundary>2026-01-01T{}</StartBoundary><Enabled>true</Enabled><ScheduleByWeek><DaysOfWeek><{day_elem}/></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek></CalendarTrigger>",
+                "<CalendarTrigger><StartBoundary>{}T{}</StartBoundary><Enabled>true</Enabled><ScheduleByWeek><DaysOfWeek><{day_elem}/></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek></CalendarTrigger>",
+                crate::constants::DEFAULT_TASK_START_DATE,
                 xml_escape(time_hms)
             ));
         }

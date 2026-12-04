@@ -100,10 +100,12 @@ const LZX_SKIP_EXTENSIONS: &[&str] = &[
 /// CompactGUI-aligned prefilter: skip `< min_bytes`, compressed/sparse/reparse files, and high-entropy extensions.
 #[must_use]
 pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u64) -> bool {
-    const ATTR_COMPRESSED: u32 = 0x0000_0800;
-    const ATTR_SPARSE: u32 = 0x0000_0200;
     if len < min_bytes
-        || (file_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | ATTR_COMPRESSED | ATTR_SPARSE)) != 0
+        || (file_attrs
+            & (FILE_ATTRIBUTE_REPARSE_POINT
+                | crate::constants::FILE_ATTR_COMPRESSED_U32
+                | crate::constants::FILE_ATTR_SPARSE_U32))
+            != 0
     {
         return true;
     }
@@ -116,8 +118,10 @@ pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u
         }
     }
     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-        let low_suffix_check = fname.ends_with("-wal") || fname.ends_with("-shm");
-        if low_suffix_check {
+        if maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES
+            .iter()
+            .any(|sfx| fname.ends_with(sfx))
+        {
             return true;
         }
     }
@@ -200,7 +204,14 @@ pub fn query_compact_os_status() -> Option<bool> {
             return Some(v != 0);
         }
     }
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            crate::os_env::resolve_known_folder_path(crate::os_env::WinKnownFolder::Windows)
+                .map(|p| p.display().to_string())
+        })
+        .unwrap_or_else(|| crate::constants::DEFAULT_SYSTEM_ROOT.to_owned());
     let probe_bin = Path::new(&sys_root).join(r"System32\notepad.exe");
     probe_bin
         .exists()

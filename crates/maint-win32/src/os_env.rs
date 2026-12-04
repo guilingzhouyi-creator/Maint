@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const CREATE_NO_WINDOW_FLAG: u32 = WIN_CREATE_NO_WINDOW_FLAG;
 
@@ -66,6 +66,60 @@ pub fn resolve_known_folder_path(folder: WinKnownFolder) -> Option<PathBuf> {
     }
 }
 
+/// Owned Win32 `HANDLE` RAII guard calling `CloseHandle` when non-null and not `INVALID_HANDLE_VALUE`.
+pub(crate) struct OwnedWinHandle(pub(crate) windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if self.0 != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE && !self.0.is_null() {
+            // SAFETY: owns valid Win32 handle.
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Owned Service Control Manager (`SC_HANDLE`) RAII guard calling `CloseServiceHandle` on drop.
+pub(crate) struct ScHandleGuard(pub(crate) windows_sys::Win32::System::Services::SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owns valid Service Control Manager or service handle.
+            unsafe {
+                let _ = windows_sys::Win32::System::Services::CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Multithreaded COM apartment RAII guard calling `CoUninitialize` only when initialized by this guard.
+pub(crate) struct ComGuard(pub(crate) bool);
+
+impl ComGuard {
+    pub(crate) fn init_multithreaded() -> windows::core::Result<Self> {
+        use windows::core::HRESULT;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106u32 as i32);
+        // SAFETY: thread-safe COM apartment init; paired with `CoUninitialize` only when `hr.is_ok()`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE_HR {
+            return Err(windows::core::Error::from(hr));
+        }
+        Ok(Self(hr.is_ok()))
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances successful `CoInitializeEx` on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// Encode any OS string as NUL-terminated UTF-16LE for Win32 `*W` APIs.
 #[must_use]
 pub fn to_wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -114,24 +168,19 @@ pub fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> std::io::Res
 }
 
 fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => return st.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                return false;
-            }
-        }
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: `child.as_raw_handle()` returns a valid Win32 process handle owned by `Child`.
+    let rc = unsafe { WaitForSingleObject(child.as_raw_handle() as _, ms) };
+    if rc == WAIT_OBJECT_0 {
+        return child.wait().map(|s| s.success()).unwrap_or(false);
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// Run a non-windowed external command with optional `cwd`, stdin bytes, and bounded wall-clock timeout,
@@ -386,39 +435,42 @@ pub fn decode_win_cli_bytes(bytes: &[u8]) -> String {
     )
 }
 
-/// Check whether current process token holds builtin Administrators membership (`IsInRole`).
+/// Check whether current process token holds builtin Administrators membership (`IsInRole`, cached once per process).
 #[must_use]
 pub fn is_current_process_admin() -> bool {
-    let nt_auth = SID_IDENTIFIER_AUTHORITY {
-        Value: [0, 0, 0, 0, 0, 5],
-    };
-    let mut admin_sid: *mut std::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: valid SECURITY_NT_AUTHORITY `[0,0,0,0,0,5]` and two subauthorities (`SECURITY_BUILTIN_DOMAIN_RID`, `DOMAIN_ALIAS_RID_ADMINS`).
-    let alloc_ok = unsafe {
-        AllocateAndInitializeSid(
-            &nt_auth,
-            2,
-            SECURITY_BUILTIN_DOMAIN_RID_U32,
-            DOMAIN_ALIAS_RID_ADMINS,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            &mut admin_sid,
-        ) != 0
-    };
-    if !alloc_ok || admin_sid.is_null() {
-        return false;
-    }
-    let mut is_member: i32 = 0;
-    // SAFETY: `admin_sid` was initialized above; `FreeSid` matches `AllocateAndInitializeSid`.
-    unsafe {
-        let ok = CheckTokenMembership(std::ptr::null_mut(), admin_sid, &mut is_member) != 0;
-        FreeSid(admin_sid);
-        ok && is_member != 0
-    }
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let nt_auth = SID_IDENTIFIER_AUTHORITY {
+            Value: [0, 0, 0, 0, 0, 5],
+        };
+        let mut admin_sid: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: valid SECURITY_NT_AUTHORITY `[0,0,0,0,0,5]` and two subauthorities (`SECURITY_BUILTIN_DOMAIN_RID`, `DOMAIN_ALIAS_RID_ADMINS`).
+        let alloc_ok = unsafe {
+            AllocateAndInitializeSid(
+                &nt_auth,
+                2,
+                SECURITY_BUILTIN_DOMAIN_RID_U32,
+                DOMAIN_ALIAS_RID_ADMINS,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut admin_sid,
+            ) != 0
+        };
+        if !alloc_ok || admin_sid.is_null() {
+            return false;
+        }
+        let mut is_member: i32 = 0;
+        // SAFETY: `admin_sid` was initialized above; `FreeSid` matches `AllocateAndInitializeSid`.
+        unsafe {
+            let ok = CheckTokenMembership(std::ptr::null_mut(), admin_sid, &mut is_member) != 0;
+            FreeSid(admin_sid);
+            ok && is_member != 0
+        }
+    })
 }
 
 /// Win32 [`PrivilegePort`] checking Administrators SID membership.

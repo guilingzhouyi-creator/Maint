@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 
 const PLAN_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_TTL_MINUTES: i64 = 30;
+const PLAN_KIND_QUARANTINE_CLEAN: &str = "QuarantineClean";
+const PLAN_KIND_LZX_COMPRESS: &str = "LzxCompress";
+const PLAN_KIND_REFS_CLONE_DEDUP: &str = "RefsCloneDedup";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliPlanTarget {
@@ -199,7 +202,7 @@ pub(crate) fn build_plan_from_scan(
             }
             steps.push(PlanStep {
                 step_id: format!("S{next_idx:03}"),
-                kind: "QuarantineClean".to_owned(),
+                kind: PLAN_KIND_QUARANTINE_CLEAN.to_owned(),
                 tier: "T1_USER_AUTO_SAFE".to_owned(),
                 action_id: act.category,
                 target_path: act.target,
@@ -229,7 +232,7 @@ pub(crate) fn build_plan_from_scan(
             }
             steps.push(PlanStep {
                 step_id: format!("S{next_idx:03}"),
-                kind: "QuarantineClean".to_owned(),
+                kind: PLAN_KIND_QUARANTINE_CLEAN.to_owned(),
                 tier: "T1_USER_AUTO_SAFE".to_owned(),
                 action_id: cand.id,
                 target_path: cand.path,
@@ -270,7 +273,7 @@ pub(crate) fn build_plan_from_scan(
                             }
                             steps.push(PlanStep {
                                 step_id: format!("S{next_idx:03}"),
-                                kind: "RefsCloneDedup".to_owned(),
+                                kind: PLAN_KIND_REFS_CLONE_DEDUP.to_owned(),
                                 tier: "T1_USER_AUTO_SAFE".to_owned(),
                                 action_id: src_path.clone(),
                                 target_path: dup_path.clone(),
@@ -333,7 +336,10 @@ fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
         )));
     }
     for s in &plan.steps {
-        if !matches!(s.kind.as_str(), "QuarantineClean" | "LzxCompress") {
+        if !matches!(
+            s.kind.as_str(),
+            PLAN_KIND_QUARANTINE_CLEAN | PLAN_KIND_LZX_COMPRESS | PLAN_KIND_REFS_CLONE_DEDUP
+        ) {
             return Err(MaintError::InvalidConfig(format!(
                 "disallowed plan step kind `{}`",
                 s.kind
@@ -391,7 +397,7 @@ pub(crate) fn apply_plan_file(
             continue;
         }
         match step.kind.as_str() {
-            "QuarantineClean" => {
+            PLAN_KIND_QUARANTINE_CLEAN => {
                 let dst = q_dir.join("items").join(&step.step_id);
                 move_to_or_from_quarantine(target, &dst)?;
                 rollback_items.push(RollbackItem {
@@ -406,7 +412,7 @@ pub(crate) fn apply_plan_file(
                     "quarantinedPath": dst.display().to_string(),
                 }));
             }
-            "LzxCompress" => {
+            PLAN_KIND_LZX_COMPRESS => {
                 if target.is_dir() {
                     let sum = compress_path_tree_lzx(target, 4096);
                     step_results.push(json!({
@@ -422,7 +428,7 @@ pub(crate) fn apply_plan_file(
                     }));
                 }
             }
-            "RefsCloneDedup" => {
+            PLAN_KIND_REFS_CLONE_DEDUP => {
                 let src = Path::new(&step.action_id);
                 if policy.is_protected_path(src) {
                     return Err(MaintError::ProtectedPath {

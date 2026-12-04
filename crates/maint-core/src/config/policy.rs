@@ -41,6 +41,18 @@ pub const DEFAULT_SQLITE_VACUUM_MIN_WAL_MB: u64 = 4;
 pub const DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB: u64 = 500;
 pub const DEFAULT_A6_MIN_REPORT_MB: u64 = 20;
 pub const DEFAULT_RULE_MIN_MB: u64 = 250;
+pub const DEFAULT_M1_HEALTHY_GB: f64 = 100.0;
+pub const DEFAULT_M1_FULL_GB: f64 = 80.0;
+pub const DEFAULT_M2_HEALTHY_GB: f64 = 30.0;
+pub const DEFAULT_M3_HEALTHY_GB: f64 = 15.0;
+pub const DEFAULT_M4_HEALTHY_GB: f64 = 2.0;
+pub const DEFAULT_M6_GHOST_COMMIT_MIN_MB: f64 = 300.0;
+pub const DEFAULT_M6_GHOST_COMMIT_RATIO: f64 = 3.2;
+pub const DEFAULT_M6_HANDLE_WARN_SYS: u32 = 15_000;
+pub const DEFAULT_M6_HANDLE_WARN_USER: u32 = 8_000;
+pub const DEFAULT_MAX_IDLE_UNLOAD_SEC: f64 = 600.0;
+pub const DEFAULT_TREND_MAX_ROWS: usize = 3072;
+pub const DEFAULT_TREND_MIN_INTERVAL_SEC: f64 = 240.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -107,6 +119,36 @@ impl ThresholdsCfg {
     #[must_use]
     pub fn resolved_rule_default_min_mb(&self) -> u64 {
         or_pos_u64(self.rule_default_min_mb, DEFAULT_RULE_MIN_MB)
+    }
+
+    #[must_use]
+    pub fn resolved_m1_healthy_gb(&self) -> f64 {
+        or_pos_f64(self.m1_healthy_gb, DEFAULT_M1_HEALTHY_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m1_full_gb(&self) -> f64 {
+        or_pos_f64(self.m1_full_gb, DEFAULT_M1_FULL_GB)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_ghost_commit_min_mb(&self) -> f64 {
+        or_pos_f64(self.m6_ghost_commit_min_mb, DEFAULT_M6_GHOST_COMMIT_MIN_MB)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_ghost_commit_ratio(&self) -> f64 {
+        or_pos_f64(self.m6_ghost_commit_ratio, DEFAULT_M6_GHOST_COMMIT_RATIO)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_handle_warn_sys(&self) -> u32 {
+        or_pos_u32(self.m6_handle_warn_sys, DEFAULT_M6_HANDLE_WARN_SYS)
+    }
+
+    #[must_use]
+    pub fn resolved_m6_handle_warn_user(&self) -> u32 {
+        or_pos_u32(self.m6_handle_warn_user, DEFAULT_M6_HANDLE_WARN_USER)
     }
 }
 
@@ -220,6 +262,13 @@ pub struct InferenceGovCfg {
     pub max_inference_priv_mb: f64,
     pub max_inference_vram_reserved_mb: f64,
     pub governor_spike_free_gb: f64,
+}
+
+impl InferenceGovCfg {
+    #[must_use]
+    pub fn resolved_max_idle_unload_sec(&self) -> f64 {
+        or_pos_f64(self.max_idle_unload_sec, DEFAULT_MAX_IDLE_UNLOAD_SEC)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -426,6 +475,16 @@ impl RuntimeMonCfg {
     #[must_use]
     pub fn resolved_ws_trim_cooldown_minutes(&self) -> f64 {
         or_pos_f64(self.ws_trim_cooldown_minutes, 15.0).clamp(1.0, 240.0)
+    }
+
+    #[must_use]
+    pub fn resolved_trend_max_rows(&self) -> usize {
+        or_pos_usize(self.trend_max_rows, DEFAULT_TREND_MAX_ROWS)
+    }
+
+    #[must_use]
+    pub fn resolved_trend_min_interval_sec(&self) -> f64 {
+        or_pos_f64(self.trend_min_interval_sec, DEFAULT_TREND_MIN_INTERVAL_SEC)
     }
 }
 

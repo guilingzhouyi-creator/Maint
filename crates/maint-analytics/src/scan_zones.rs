@@ -223,15 +223,19 @@ pub struct ZoneProbeInput<'a> {
     pub c_usn_head: Option<UsnJournalHead>,
 }
 
-/// Read live NTFS USN journal cursor if elevated, falling back to High-IL `maintd-sys-state.json`.
+fn read_sys_daemon_state_val(out_dir: &Path) -> Option<serde_json::Value> {
+    let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
+    let raw = fs::read_to_string(state_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Read live NTFS USN journal cursor if elevated, falling back to High-IL `daemon-sys-state.json`.
 #[must_use]
 pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalHead> {
     if let Some(live) = query_ntfs_usn_head(sys_drive) {
         return Some(live);
     }
-    let state_path = out_dir.join("state").join("maintd-sys-state.json");
-    let raw = fs::read_to_string(state_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let val = read_sys_daemon_state_val(out_dir)?;
     let journal_id = val.get("cUsnJournalId")?.as_u64()?;
     let next_usn = val.get("cNextUsn")?.as_i64()?;
     Some(UsnJournalHead {
@@ -244,11 +248,7 @@ pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalH
 /// Read recent USN dirty parent directory prefixes published by High-IL `maintd-sys` (`cUsnDirtyPrefixes`).
 #[must_use]
 pub fn resolve_c_usn_dirty_prefixes(out_dir: &Path) -> Vec<String> {
-    let state_path = out_dir.join("state").join("maintd-sys-state.json");
-    let Ok(raw) = fs::read_to_string(state_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Some(val) = read_sys_daemon_state_val(out_dir) else {
         return Vec::new();
     };
     val.get("cUsnDirtyPrefixes")

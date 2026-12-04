@@ -168,6 +168,7 @@ pub(super) fn scan_cargo_buckets_into(
                     total_bytes: b_stats.physical_bytes,
                     locked,
                     inc_res,
+                    inc_window_h,
                 },
                 candidates,
                 sidecar,
@@ -256,6 +257,7 @@ pub(super) fn scan_cargo_buckets_into(
                         total_bytes: b_stats.physical_bytes,
                         locked,
                         inc_res,
+                        inc_window_h,
                     },
                     candidates,
                     sidecar,
@@ -276,6 +278,7 @@ struct IncrementalPruneInput<'a> {
     total_bytes: u64,
     locked: bool,
     inc_res: (u64, Vec<PathBuf>),
+    inc_window_h: f64,
 }
 
 fn push_incremental_prune_candidate(
@@ -290,6 +293,7 @@ fn push_incremental_prune_candidate(
         total_bytes,
         locked,
         inc_res,
+        inc_window_h,
     } = spec;
     let (inc_recl, inc_victims) = inc_res;
     if inc_recl < 64 * 1024 * 1024 || inc_victims.is_empty() {
@@ -318,7 +322,7 @@ fn push_incremental_prune_candidate(
         safe_auto: !locked,
         locked,
         reason: format!(
-            "保留每crate最新增量会话及<6h活跃分片，安全裁枝 {} 个历史副本",
+            "保留每crate最新增量会话及<{inc_window_h:.0}h活跃分片，安全裁枝 {} 个历史副本",
             inc_victims.len()
         ),
         action_kind: "RemovePathsSidecar",

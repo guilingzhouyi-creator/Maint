@@ -12,7 +12,6 @@ use crate::sessions_core::{
 };
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -88,11 +87,7 @@ pub fn collect_sqlite_opencode_or_zcode(
             cands.compact_paths.push(db_path.display().to_string());
             cands.compact_logical += dl;
         }
-        if let Ok(con) = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            let _ = con.busy_timeout(std::time::Duration::from_millis(800));
+        if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&db_path, 800) {
             let mut cols: HashSet<String> = HashSet::new();
             if let Ok(mut st) = con.prepare("PRAGMA table_info('session')") {
                 if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(1)) {
@@ -486,7 +481,7 @@ mod tests {
         let db_dir = base.join("cli").join("db");
         assert!(std::fs::create_dir_all(&db_dir).is_ok());
         let dbp = db_dir.join("db.sqlite");
-        let Ok(con) = Connection::open(&dbp) else {
+        let Ok(con) = rusqlite::Connection::open(&dbp) else {
             return;
         };
         assert!(con

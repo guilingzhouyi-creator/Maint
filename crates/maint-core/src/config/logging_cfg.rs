@@ -193,8 +193,10 @@ impl LoggingPolicy {
     }
 
     #[must_use]
-    pub fn load_or_default(main_dir: &Path) -> Self {
-        let pol_p = main_dir.join("config").join("policy.json");
+    pub fn resolve_policy_candidate_path(main_dir: &Path) -> PathBuf {
+        let pol_p = main_dir
+            .join(super::catalog::DIR_CONFIG)
+            .join(super::catalog::FILE_POLICY_JSON);
         let cfg_rel = super::load_json_with_local_overlay(&pol_p)
             .ok()
             .and_then(|v| {
@@ -204,7 +206,7 @@ impl LoggingPolicy {
             })
             .filter(|s| !s.trim().is_empty());
 
-        let candidate = cfg_rel
+        cfg_rel
             .map(|r| {
                 let exp = expand_env_vars(&r);
                 let p = PathBuf::from(&exp);
@@ -215,8 +217,16 @@ impl LoggingPolicy {
                 }
             })
             .filter(|p| p.is_file())
-            .unwrap_or_else(|| main_dir.join("config").join("logging-policy.json"));
+            .unwrap_or_else(|| {
+                main_dir
+                    .join(super::catalog::DIR_CONFIG)
+                    .join(super::catalog::FILE_LOGGING_POLICY_JSON)
+            })
+    }
 
+    #[must_use]
+    pub fn load_or_default(main_dir: &Path) -> Self {
+        let candidate = Self::resolve_policy_candidate_path(main_dir);
         Self::load_from_path(&candidate).unwrap_or_default()
     }
 
@@ -229,14 +239,19 @@ impl LoggingPolicy {
                 &self.distill.external_noise_regex,
             ),
         ] {
-            if !rx.trim().is_empty() && regex::Regex::new(rx).is_err() {
+            if !rx.trim().is_empty() && crate::pool::global_regex_pool().get_or_compile(rx).is_err()
+            {
                 return Err(MaintError::InvalidConfig(format!(
                     "invalid regex in {label}: {rx}"
                 )));
             }
         }
         for pat in &self.lifecycle.protected_patterns {
-            if !pat.trim().is_empty() && regex::Regex::new(pat).is_err() {
+            if !pat.trim().is_empty()
+                && crate::pool::global_regex_pool()
+                    .get_or_compile(pat)
+                    .is_err()
+            {
                 return Err(MaintError::InvalidConfig(format!(
                     "invalid regex in lifecycle.protectedPatterns: {pat}"
                 )));

@@ -1,5 +1,6 @@
 use libloading::{Library, Symbol};
 use std::ffi::{c_char, c_int, c_uint, CStr};
+use std::sync::OnceLock;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -34,8 +35,11 @@ pub struct NvidiaTelemetry {
 /// Dynamically probe NVIDIA GPU via `nvml.dll` without spawning `nvidia-smi.exe`.
 #[must_use]
 pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
-    // SAFETY: `nvml.dll` is standard driver DLL on Windows System32/NVSMI; failure returns Err cleanly.
-    let lib = unsafe { Library::new("nvml.dll") }.ok()?;
+    static NVML_LIB: OnceLock<Option<Library>> = OnceLock::new();
+    // SAFETY: `nvml.dll` is cached for process lifetime once loaded; failures return None cleanly.
+    let lib = NVML_LIB
+        .get_or_init(|| unsafe { Library::new("nvml.dll") }.ok())
+        .as_ref()?;
 
     type FnInit = unsafe extern "C" fn() -> c_int;
     type FnShutdown = unsafe extern "C" fn() -> c_int;
@@ -73,74 +77,95 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
             return None;
         }
         let get_handle: Symbol<'_, FnHandle> = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
-        let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
-        if get_handle(0, &mut dev) != 0 || dev.is_null() {
-            return None;
-        }
+        let get_name = lib.get::<FnName>(b"nvmlDeviceGetName\0").ok();
+        let get_temp = lib.get::<FnTemp>(b"nvmlDeviceGetTemperature\0").ok();
+        let get_util = lib.get::<FnUtil>(b"nvmlDeviceGetUtilizationRates\0").ok();
+        let get_mem = lib.get::<FnMem>(b"nvmlDeviceGetMemoryInfo\0").ok();
+        let get_pwr = lib.get::<FnPower>(b"nvmlDeviceGetPowerUsage\0").ok();
+        let get_clk = lib.get::<FnClock>(b"nvmlDeviceGetClockInfo\0").ok();
+        let get_ps = lib.get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0").ok();
 
-        let mut name_buf = [0 as c_char; 96];
-        let name = if let Ok(get_name) = lib.get::<FnName>(b"nvmlDeviceGetName\0") {
-            if get_name(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0 {
-                CStr::from_ptr(name_buf.as_ptr())
-                    .to_string_lossy()
-                    .trim()
-                    .to_owned()
+        let mut best: Option<NvidiaTelemetry> = None;
+        for idx in 0..count.min(16) {
+            let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
+            if get_handle(idx, &mut dev) != 0 || dev.is_null() {
+                continue;
+            }
+            let mut name_buf = [0 as c_char; 96];
+            let name = if let Some(ref gn) = get_name {
+                if gn(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0 {
+                    CStr::from_ptr(name_buf.as_ptr())
+                        .to_string_lossy()
+                        .trim()
+                        .to_owned()
+                } else {
+                    "NVIDIA GPU".to_owned()
+                }
             } else {
                 "NVIDIA GPU".to_owned()
+            };
+
+            let mut temp_c = 0u32;
+            if let Some(ref gt) = get_temp {
+                let _ = gt(dev, 0, &mut temp_c);
             }
-        } else {
-            "NVIDIA GPU".to_owned()
-        };
+            let mut util = NvmlUtilization::default();
+            if let Some(ref gu) = get_util {
+                let _ = gu(dev, &mut util);
+            }
+            let mut mem = NvmlMemory::default();
+            if let Some(ref gm) = get_mem {
+                let _ = gm(dev, &mut mem);
+            }
+            let mut power_mw = 0u32;
+            if let Some(ref gp) = get_pwr {
+                let _ = gp(dev, &mut power_mw);
+            }
+            let mut sm_clk = 0u32;
+            if let Some(ref gc) = get_clk {
+                // NVML_CLOCK_SM = 1
+                let _ = gc(dev, 1, &mut sm_clk);
+            }
+            let mut pstate = String::from("P?");
+            if let Some(ref gps) = get_ps {
+                let mut ps_num = -1i32;
+                if gps(dev, &mut ps_num) == 0 && ps_num >= 0 {
+                    pstate = format!("P{ps_num}");
+                }
+            }
 
-        let mut temp_c = 0u32;
-        if let Ok(get_temp) = lib.get::<FnTemp>(b"nvmlDeviceGetTemperature\0") {
-            let _ = get_temp(dev, 0, &mut temp_c);
-        }
-        let mut util = NvmlUtilization::default();
-        if let Ok(get_util) = lib.get::<FnUtil>(b"nvmlDeviceGetUtilizationRates\0") {
-            let _ = get_util(dev, &mut util);
-        }
-        let mut mem = NvmlMemory::default();
-        if let Ok(get_mem) = lib.get::<FnMem>(b"nvmlDeviceGetMemoryInfo\0") {
-            let _ = get_mem(dev, &mut mem);
-        }
-        let mut power_mw = 0u32;
-        if let Ok(get_pwr) = lib.get::<FnPower>(b"nvmlDeviceGetPowerUsage\0") {
-            let _ = get_pwr(dev, &mut power_mw);
-        }
-        let mut sm_clk = 0u32;
-        if let Ok(get_clk) = lib.get::<FnClock>(b"nvmlDeviceGetClockInfo\0") {
-            // NVML_CLOCK_SM = 1
-            let _ = get_clk(dev, 1, &mut sm_clk);
-        }
-        let mut pstate = String::from("P?");
-        if let Ok(get_ps) = lib.get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0") {
-            let mut ps_num = -1i32;
-            if get_ps(dev, &mut ps_num) == 0 && ps_num >= 0 {
-                pstate = format!("P{ps_num}");
+            let used_mb = (mem.used as f64 / 1_048_576.0).round() as u64;
+            let total_mb = (mem.total as f64 / 1_048_576.0).round() as u64;
+            let used_pct = if mem.total > 0 {
+                ((mem.used as f64 / mem.total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+
+            let candidate = NvidiaTelemetry {
+                index: idx,
+                name,
+                temp_c,
+                gpu_util_pct: util.gpu,
+                mem_ctrl_pct: util.memory,
+                vram_used_mb: used_mb,
+                vram_total_mb: total_mb,
+                vram_used_pct: used_pct,
+                power_w: (power_mw as f64 / 100.0).round() / 10.0,
+                sm_clock_mhz: sm_clk,
+                pstate,
+            };
+            let take_candidate = best.as_ref().is_none_or(|cur| {
+                (
+                    candidate.gpu_util_pct,
+                    candidate.vram_used_mb,
+                    candidate.vram_total_mb,
+                ) > (cur.gpu_util_pct, cur.vram_used_mb, cur.vram_total_mb)
+            });
+            if take_candidate {
+                best = Some(candidate);
             }
         }
-
-        let used_mb = (mem.used as f64 / 1_048_576.0).round() as u64;
-        let total_mb = (mem.total as f64 / 1_048_576.0).round() as u64;
-        let used_pct = if mem.total > 0 {
-            ((mem.used as f64 / mem.total as f64) * 1000.0).round() / 10.0
-        } else {
-            0.0
-        };
-
-        Some(NvidiaTelemetry {
-            index: 0,
-            name,
-            temp_c,
-            gpu_util_pct: util.gpu,
-            mem_ctrl_pct: util.memory,
-            vram_used_mb: used_mb,
-            vram_total_mb: total_mb,
-            vram_used_pct: used_pct,
-            power_w: (power_mw as f64 / 100.0).round() / 10.0,
-            sm_clock_mhz: sm_clk,
-            pstate,
-        })
+        best
     }
 }

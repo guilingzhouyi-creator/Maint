@@ -782,6 +782,16 @@ pub fn scan_path_executable_collisions_with(
 
     let focus_set: HashSet<String> = focus_cmds.iter().map(|s| s.to_ascii_lowercase()).collect();
 
+    let win_dir_low = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            crate::os_env::resolve_known_folder_path(crate::os_env::WinKnownFolder::Windows)
+                .map(|p| p.display().to_string())
+        })
+        .unwrap_or_else(|| crate::constants::DEFAULT_SYSTEM_ROOT.to_owned())
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
     let mut by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for dir in &dirs {
         let dir_low = dir.to_ascii_lowercase();
@@ -807,7 +817,7 @@ pub fn scan_path_executable_collisions_with(
                 continue;
             };
             let stem_low = stem.to_ascii_lowercase();
-            let in_win = dir_low.starts_with(r"c:\windows");
+            let in_win = dir_low.starts_with(&win_dir_low);
             if in_win && !focus_set.contains(stem_low.as_str()) {
                 continue;
             }

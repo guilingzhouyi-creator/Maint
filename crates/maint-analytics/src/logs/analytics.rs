@@ -6,7 +6,7 @@ use super::types::{
 };
 use crate::charts::{val_f64, val_str, val_str_arr};
 use chrono::{DateTime, Duration, Utc};
-use maint_core::config::{expand_env_vars, LoggingPolicy};
+use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::{get_line_utc, read_any_log_lines};
 use maint_core::redaction::{
@@ -22,7 +22,7 @@ pub fn get_maint_log_analytics(
     main_dir: &Path,
     opts: &LogFilterOpts,
 ) -> Result<LogAnalyticsReport> {
-    let cfg = LoggingPolicy::load_or_default(main_dir);
+    let cfg = maint_core::cached_logging_policy(main_dir);
     let (log_dir, _rep_dir, inc_dir) = resolve_log_dirs(out_dir, &cfg);
     let jsonl_path = log_dir.join(&cfg.central_jsonl);
     let s_idx_path = inc_dir.join("incidents-index.json");

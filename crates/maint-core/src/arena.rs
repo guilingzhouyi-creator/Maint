@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::marker::PhantomData;
@@ -81,6 +81,13 @@ impl<const N: usize> Deref for InlineText<N> {
 impl<const N: usize> AsRef<str> for InlineText<N> {
     #[inline]
     fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<const N: usize> std::borrow::Borrow<str> for InlineText<N> {
+    #[inline]
+    fn borrow(&self) -> &str {
         self.as_str()
     }
 }
@@ -216,6 +223,49 @@ impl Hasher for U64PassHasher {
 }
 
 type U64PassBuild = BuildHasherDefault<U64PassHasher>;
+
+/// Fast, zero-dependency non-cryptographic hasher tuned for PIDs, FileIds, and short keys in internal hash tables.
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^ (x >> 27)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ 0x517c_c1b7_2722_0a95_u64;
+        for &b in bytes {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.rotate_left(5).wrapping_add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.rotate_left(7) ^ i;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastHashSet<K> = HashSet<K, FastBuildHasher>;
 
 /// Zero-unsafe contiguous arena string interner backed by a single backing `String` slab.
 #[derive(Debug, Default)]

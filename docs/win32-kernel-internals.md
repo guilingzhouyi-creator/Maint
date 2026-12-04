@@ -2,7 +2,7 @@
 
 [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.3+`)
 >
 > All OS-specific Windows code lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, and x86_64 SIMD intrinsics.
 
@@ -24,11 +24,12 @@
 ## 2. NT Memory, Process SoA & Hardware Telemetry (`memory_pdh`, `nvml`, `wmi_storage`)
 
 - **Zero-Allocation Single-Pass Process Snapshot (`ProcessTableSoA`)**:
-  - `snapshot_processes_soa` queries `NtQuerySystemInformation(SystemProcessInformation)` into shared `global_aligned_u64_pool()` slabs with `utf16_ascii_lower_to_stack` (`64-bit` SWAR ASCII check + zero-heap stack fold), plus O(1) `build_pid_index()` and lazy per-PID `query_pid_exe_path` / `query_process_command_line`.
-  - Standby Priority `0..=7` and Modified/Zero page breakdown via `query_system_memory_lists` (`NtQuerySystemInformation(80)`) alongside zero-syscall `read_kuser_interrupt_time_ms` (`KUSER_SHARED_DATA + 0x08`).
+  - `snapshot_processes_soa` queries `NtQuerySystemInformation(SystemProcessInformation)` into shared `global_aligned_u64_pool()` slabs with `utf16_ascii_lower_to_stack` (`64-bit` SWAR ASCII check + zero-heap stack fold), plus O(1) `build_pid_index()`, end-to-end SoA consumption in `BootSnapshotInput`/`GovernorSpikeInput` (zero AoS round-trip), zero-alloc ToolHelp matching (`any_process_matches_ci` / `find_matching_process_pids_ci` / `match_process_names_dual_ci`), and lazy per-PID `query_pid_exe_path` / `query_process_command_line`.
+  - Standby Priority `0..=7` and Modified/Zero page breakdown via `query_system_memory_lists` (`NtQuerySystemInformation(80)`) normalized via live `system_page_size_bytes()` (`GetSystemInfo`) alongside zero-syscall `read_kuser_interrupt_time_ms` (`KUSER_SHARED_DATA + 0x08`).
   - Cross-IL Type-A vs Type-B Standby gating (`evaluate_low_priority_standby_rescue`): Medium-IL `maintd-user` sends zero-payload `NamedEvent` wake signal when `Free+Zero` is dry, and High-IL `maintd-sys` (`ML;;NW;;;ME` SACL) independently verifies `NtQuerySystemInformation(80)` before executing `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)`; gated `trim_process_working_set_measured` (`EmptyWorkingSet`) skips foreground PID, `vmmem*`, active CPU/IO PIDs, and protected names.
 - **Medium-IL Kernel Counters (`PdhAddEnglishCounterW` & `query_os_memory_quick`)**:
-  - Reads `\Memory\Available Bytes`, `\Memory\Committed Bytes`, `\Memory\Standby Cache *`, `Write Copies/sec`, `\Processor(_Total)\% Interrupt Time`, `% DPC Time`, `\PhysicalDisk(*)\Current Disk Queue Length` & `Avg. Disk sec/Transfer`.
+  - Reads `\Memory\Available Bytes`, `\Memory\Committed Bytes`, `\Memory\Standby Cache *`, `Write Copies/sec`, `\Processor(_Total)\% Interrupt Time`, `% DPC Time`, `\PhysicalDisk(*)\Current Disk Queue Length` & `Avg. Disk sec/Transfer`, dynamically scaling free-RAM standby thresholds proportionally to host installed RAM.
+  - Multi-monitor foreground fullscreen detection uses `MonitorFromWindow` + `GetMonitorInfoW` (`MONITOR_DEFAULTTONEAREST`) and `query_nvidia_nvml()` scans all GPUs to pick the active discrete device.
   - Localized reads tolerate missing counters without failing the run.
 - **0..15m Boot Peak Envelope**:
   - Captures multi-frame peak RSS/commit snapshots (`boot-snapshots.jsonl`) synchronized across wakes/boots (`±60s` `bootTimeUtc` deduplication) so transient boot memory spikes remain visible even after services settle.

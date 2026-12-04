@@ -2,7 +2,7 @@ use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::{
     group_sorted_collisions, partition_duplicates_by, sha256_bytes_raw, sha256_reader_raw,
-    GuardedTarget, PathNodeId, PathTrieArena, SymId,
+    FastHashMap, FastHashSet, GuardedTarget, PathNodeId, PathTrieArena, SymId,
 };
 use maint_win32::filesystem_ntfs::{
     is_file_locked, is_refs_volume_path, is_rotational_disk, open_file_sequential_read,
@@ -13,7 +13,7 @@ use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::{enum_ntfs_mft_frn_index_cached, is_current_process_admin, VolumeScanBackend};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -156,7 +156,7 @@ struct EdgeCacheEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct EdgeCacheStore {
     schema: u32,
-    entries: HashMap<String, EdgeCacheEntry>,
+    entries: FastHashMap<String, EdgeCacheEntry>,
 }
 
 fn hex_to_hash32(hex: &str) -> Option<[u8; 32]> {
@@ -171,25 +171,32 @@ fn hex_to_hash32(hex: &str) -> Option<[u8; 32]> {
 }
 
 fn hash32_to_hex(h: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in h {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0u8; 64];
+    for (i, &b) in h.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0xF) as usize];
     }
-    s
+    String::from_utf8(out).unwrap_or_default()
 }
 
 #[allow(clippy::type_complexity)]
-fn load_edge_cache(dir: Option<&Path>, algo: DedupAlgo) -> HashMap<String, (u64, i64, [u8; 32])> {
+fn load_edge_cache(
+    dir: Option<&Path>,
+    algo: DedupAlgo,
+) -> FastHashMap<String, (u64, i64, [u8; 32])> {
     let Some(d) = dir else {
-        return HashMap::new();
+        return FastHashMap::default();
     };
     for fname in [edge_cache_file_name(algo), LEGACY_EDGE_CACHE_BIN] {
         let bin_p = d.join(fname);
         if let Ok(raw) = std::fs::read(&bin_p) {
             if raw.len() >= 11 && &raw[..6] == EDGE_CACHE_MAGIC && raw[6] == algo.tag() {
                 let count = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]) as usize;
-                let mut map = HashMap::with_capacity(count.min(EDGE_CACHE_MAX_ENTRIES));
+                let mut map = FastHashMap::with_capacity_and_hasher(
+                    count.min(EDGE_CACHE_MAX_ENTRIES),
+                    Default::default(),
+                );
                 let mut off = 11usize;
                 while off + 52 <= raw.len() && map.len() < EDGE_CACHE_MAX_ENTRIES {
                     let len = u64::from_le_bytes([
@@ -238,7 +245,8 @@ fn load_edge_cache(dir: Option<&Path>, algo: DedupAlgo) -> HashMap<String, (u64,
         let json_p = d.join(LEGACY_EDGE_CACHE_JSON);
         if let Ok(raw) = std::fs::read_to_string(&json_p) {
             if let Ok(store) = serde_json::from_str::<EdgeCacheStore>(&raw) {
-                let mut map = HashMap::with_capacity(store.entries.len());
+                let mut map =
+                    FastHashMap::with_capacity_and_hasher(store.entries.len(), Default::default());
                 for (k, v) in store.entries {
                     if let Some(digest) = hex_to_hash32(&v.hash_hex) {
                         map.insert(k, (v.len, v.mtime_ns, digest));
@@ -248,13 +256,13 @@ fn load_edge_cache(dir: Option<&Path>, algo: DedupAlgo) -> HashMap<String, (u64,
             }
         }
     }
-    HashMap::new()
+    FastHashMap::default()
 }
 
 fn save_edge_cache(
     dir: Option<&Path>,
     algo: DedupAlgo,
-    map: &HashMap<String, (u64, i64, [u8; 32])>,
+    map: &FastHashMap<String, (u64, i64, [u8; 32])>,
 ) {
     let Some(d) = dir else {
         return;
@@ -391,7 +399,10 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                         .map_or(0, |d| {
                             d.as_nanos()
                                 .saturating_div(100)
-                                .saturating_add(116_444_736_000_000_000)
+                                .saturating_add(
+                                    (maint_core::UNIX_EPOCH_IN_FILETIME_SECS as u128)
+                                        * u128::from(maint_core::FILETIME_TICKS_PER_SEC),
+                                )
                                 .min(u64::MAX as u128) as u64
                         });
                     Some(WalkFileMeta {
@@ -418,7 +429,8 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
 
     let mut arena = PathTrieArena::with_capacity(walked.len().max(16));
     let mut candidates: Vec<FileCandidate> = Vec::with_capacity(walked.len());
-    let mut seen_file_ids: HashSet<u64> = HashSet::with_capacity(walked.len().min(65_536));
+    let mut seen_file_ids: FastHashSet<u64> =
+        FastHashSet::with_capacity_and_hasher(walked.len().min(65_536), Default::default());
     let mut scanned_files = 0usize;
     let mut hardlinks_skipped = 0usize;
     let mut cloud_placeholders_skipped = 0usize;

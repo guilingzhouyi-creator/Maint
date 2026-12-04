@@ -323,11 +323,11 @@ pub fn init_maint_home_with_network(
             r"%USERPROFILE%\Downloads".to_owned(),
         ],
         thresholds: ThresholdsCfg {
-            m1_healthy_gb: 60.0,
-            m1_full_gb: 30.0,
-            m2_healthy_gb: 30.0,
-            m3_healthy_gb: 15.0,
-            m4_healthy_gb: 2.0,
+            m1_healthy_gb: crate::config::DEFAULT_M1_HEALTHY_GB,
+            m1_full_gb: crate::config::DEFAULT_M1_FULL_GB,
+            m2_healthy_gb: crate::config::DEFAULT_M2_HEALTHY_GB,
+            m3_healthy_gb: crate::config::DEFAULT_M3_HEALTHY_GB,
+            m4_healthy_gb: crate::config::DEFAULT_M4_HEALTHY_GB,
             m6_core_window_minutes: 1.5,
             m6_boot_window_minutes: 5.0,
             m6_core_boot_priv_healthy_gb: 6.5,
@@ -400,8 +400,9 @@ pub fn init_maint_home_with_network(
         watermark_red_gb: crate::config::DEFAULT_WATERMARK_RED_GB,
         ..Default::default()
     };
-    policy.runtime_monitoring.trend_max_rows = 3072;
-    policy.runtime_monitoring.trend_min_interval_sec = 120.0;
+    policy.runtime_monitoring.trend_max_rows = crate::config::DEFAULT_TREND_MAX_ROWS;
+    policy.runtime_monitoring.trend_min_interval_sec =
+        crate::config::DEFAULT_TREND_MIN_INTERVAL_SEC;
     policy.validate()?;
 
     let mut files: Vec<(&str, String)> = vec![

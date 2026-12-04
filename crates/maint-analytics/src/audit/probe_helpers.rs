@@ -13,15 +13,16 @@ use crate::scan_zones::{
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Utc};
-use maint_core::config::{or_pos_f64, Policy};
+use maint_core::config::Policy;
 use maint_core::math::round_n;
-use maint_core::sync::{read_json_no_bom, strip_utf8_bom};
+use maint_core::store::RollingStore;
+use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, VolumeSpaceInfo};
 use maint_win32::memory_pdh::{query_power_and_idle_status, WinProcessInfo};
+use maint_win32::sync::with_named_mutex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -60,15 +61,9 @@ pub(super) fn compute_drive_space(
     (c_free, c_used, r_free, r_used)
 }
 
+#[inline]
 fn expand_adapter_store_path(raw: &str, home: &Path) -> PathBuf {
-    let exp = maint_core::config::expand_env_vars(raw.trim());
-    if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
-        return rest
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty())
-            .fold(home.to_path_buf(), |acc, seg| acc.join(seg));
-    }
-    PathBuf::from(exp)
+    maint_core::expand_home_and_env(raw, home)
 }
 
 pub(super) fn measure_agent_sqlite_db_mb(
@@ -226,7 +221,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     };
     let dev_red = dev_drv_prefix.is_some()
         && crate::autogc::evaluate_dev_watermark(Some(r_free), r_size_opt, &policy.autogc) == "RED";
-    let c_full = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
+    let c_full = policy.thresholds.resolved_m1_full_gb();
     let emergency = c_free < c_full || dev_red;
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
     let zones = effective_recognition_zones(policy);
@@ -318,6 +313,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
 pub(super) struct AuditHistoryInput<'a> {
     pub hist_path: &'a Path,
     pub log_dir: &'a Path,
+    pub main_dir: &'a Path,
     pub scope: AuditScope,
     pub policy: &'a Policy,
     pub hw: &'a HardwareSample,
@@ -341,6 +337,7 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
     let AuditHistoryInput {
         hist_path,
         log_dir,
+        main_dir,
         scope,
         policy,
         hw,
@@ -359,13 +356,10 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         warn_error_count,
         is_focused_domain,
     } = *input;
-    let prev_hist: Option<Value> = fs::read_to_string(hist_path).ok().and_then(|s| {
-        strip_utf8_bom(&s)
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .and_then(|l| serde_json::from_str(l).ok())
-    });
+    let lp = maint_core::cached_logging_policy(main_dir);
+    let hist_store: RollingStore<Value> =
+        RollingStore::new(hist_path, lp.history_metrics_max_rows.max(1));
+    let prev_hist: Option<Value> = hist_store.read_tail(1).pop();
     let delta_since = prev_hist.as_ref().map(|p| {
         let prev_at = val_str(p, "ts").unwrap_or_default();
         let hrs = parse_utc_flex(&prev_at)
@@ -406,19 +400,14 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         "conTot": tot_cnt,
         "warnErr24h": warn_error_count,
     });
-    if let Ok(mut hf) = OpenOptions::new().create(true).append(true).open(hist_path) {
-        let _ = writeln!(
-            hf,
-            "{}",
-            serde_json::to_string(&hist_row).unwrap_or_default()
-        );
-    }
+    let hist_lock = hist_store.lock_key();
+    let _ = with_named_mutex(&hist_lock, 1500, || hist_store.append_capped(&hist_row));
 
     if !is_focused_domain {
         let boot_payload =
             crate::shared::build_boot_snapshot_payload(&crate::shared::BootSnapshotInput {
                 policy,
-                procs: &hw.procs,
+                procs: &hw.procs_soa,
                 os_mem: &hw.os_mem,
                 mc_delta: &hw.mc_delta,
                 boot_utc: hw.boot_utc,
@@ -434,8 +423,8 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         let _ = save_maint_boot_snapshot_entry(
             &log_dir.join(maint_core::config::catalog::FILE_BOOT_SNAPSHOTS_JSONL),
             Some(&boot_payload),
-            120,
-            90,
+            lp.boot_snapshots_max_rows.max(1),
+            lp.boot_snapshot_keep_days.max(1),
         );
     }
     delta_since

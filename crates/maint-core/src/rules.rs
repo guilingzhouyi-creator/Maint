@@ -243,14 +243,14 @@ fn is_shallow_system_root(path: &Path) -> bool {
     if stripped.is_empty() || (stripped.len() == 2 && stripped.as_bytes()[1] == b':') {
         return true;
     }
-    matches!(
-        stripped.as_str(),
-        r"c:\windows"
-            | r"c:\program files"
-            | r"c:\program files (x86)"
-            | r"c:\programdata"
-            | r"c:\users"
-    )
+    if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+        let rest = &stripped[2..];
+        return matches!(
+            rest,
+            r"\windows" | r"\program files" | r"\program files (x86)" | r"\programdata" | r"\users"
+        );
+    }
+    false
 }
 
 /// Unified declarative probe + safe remediation rule specification.

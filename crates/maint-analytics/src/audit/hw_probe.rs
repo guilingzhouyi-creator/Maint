@@ -441,8 +441,8 @@ pub(super) fn summarize_process_telemetry(
             || base_lower.contains("pf-serve")
             || base_lower.contains("dwm");
         if !is_static
-            && private_mb >= policy.thresholds.m6_ghost_commit_min_mb.max(300.0)
-            && ratio >= policy.thresholds.m6_ghost_commit_ratio.max(3.2)
+            && private_mb >= policy.thresholds.resolved_m6_ghost_commit_min_mb()
+            && ratio >= policy.thresholds.resolved_m6_ghost_commit_ratio()
         {
             let (parent_name, root_host, cmd_sum) = summarize_proc_attr(i);
             ghost_commits.push(json!({
@@ -468,9 +468,9 @@ pub(super) fn summarize_process_telemetry(
         }
         let is_sys = name_lower == "system" || name_lower == "svchost" || name_lower == "explorer";
         let h_lim = if is_sys {
-            policy.thresholds.m6_handle_warn_sys.max(15000)
+            policy.thresholds.resolved_m6_handle_warn_sys()
         } else {
-            policy.thresholds.m6_handle_warn_user.max(8000)
+            policy.thresholds.resolved_m6_handle_warn_user()
         };
         if handle_count >= h_lim {
             handle_leaks.push(json!({ "pid": pid, "name": name, "handles": handle_count }));

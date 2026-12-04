@@ -4,6 +4,32 @@ pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 pub const NT_EXTENDED_PREFIX: &str = r"\\?\";
 pub const NT_DEVICE_PREFIX: &str = r"\??\";
 
+/// Common Win32 / HRESULT error codes shared across filesystem, service, and IPC wrappers.
+pub const ERROR_INVALID_FUNCTION_U32: u32 = 1;
+pub const ERROR_ACCESS_DENIED_U32: u32 = 5;
+pub const ERROR_SHARING_VIOLATION_U32: u32 = 32;
+pub const ERROR_NOT_SUPPORTED_U32: u32 = 50;
+pub const ERROR_BUFFER_OVERFLOW_U32: u32 = 111;
+pub const ERROR_MOD_NOT_FOUND_U32: u32 = 126;
+pub const ERROR_PROC_NOT_FOUND_U32: u32 = 127;
+pub const ERROR_SERVICE_ALREADY_RUNNING_U32: u32 = 1056;
+pub const HRESULT_E_UNEXPECTED_I32: i32 = -2_147_418_113_i32;
+pub const CP_UTF8_U32: u32 = 65001;
+pub const MAXIMUM_WAIT_OBJECTS_USIZE: usize = 64;
+
+/// `iphlpapi` MIB TCP connection states & Windows WOF algorithms.
+pub const TCP_STATE_LISTEN: u32 = 2;
+pub const TCP_STATE_ESTABLISHED: u32 = 5;
+pub const TCP_STATE_CLOSE_WAIT: u32 = 8;
+pub const TCP_STATE_TIME_WAIT: u32 = 11;
+pub const WOF_COMPRESSION_LZX_U32: u32 = 1;
+pub const STORAGE_PROPERTY_STANDARD_QUERY: u32 = 0;
+pub const STORAGE_DEVICE_SEEK_PENALTY_PROP_ID: u32 = 7;
+
+/// Medium-IL-signallable auto-reset NamedEvent SDDL (`SY/BA/OW = GA`, `IU = SYNCHRONIZE|EVENT_MODIFY_STATE`, SACL `ML;;NW;;;ME`).
+pub const DEFAULT_SYSTEM_MEM_RESCUE_SDDL: &str =
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)";
+
 /// NT Native status codes consolidated from `phnt` / WDK headers.
 pub const NT_STATUS_SUCCESS: i32 = 0;
 pub const NT_STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
@@ -71,3 +97,15 @@ pub const REG_TCPIP_INTERFACES_PREFIX: &str =
     r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\";
 pub const REG_TCPIP6_INTERFACES_PREFIX: &str =
     r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\";
+pub const REG_PORTPROXY_V4TOV4_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\PortProxy\v4tov4\tcp";
+pub const REG_DOH_WELL_KNOWN_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers";
+pub const REG_INTERNET_SETTINGS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+pub const REG_SESSION_ENV_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+pub const REG_RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+pub const REG_RUNONCE_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
+/// Neutral past calendar anchor date used in Task Scheduler `<StartBoundary>` triggers.
+pub const DEFAULT_TASK_START_DATE: &str = "2025-01-01";

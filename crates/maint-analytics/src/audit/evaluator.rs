@@ -143,8 +143,8 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         scope,
         AuditScope::Network | AuditScope::Security | AuditScope::Context
     ) {
-        let m1_healthy = or_pos_f64(policy.thresholds.m1_healthy_gb, 100.0);
-        let m1_full = or_pos_f64(policy.thresholds.m1_full_gb, 80.0);
+        let m1_healthy = policy.thresholds.resolved_m1_healthy_gb();
+        let m1_full = policy.thresholds.resolved_m1_full_gb();
         let m1_ok = c_free >= m1_healthy;
         let m1_esc = (c_free < m1_full).then_some("S3_HIGH");
         let drv_tag = sys_drv.trim_end_matches(':');
@@ -401,7 +401,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .and_then(|pf| fs::read_to_string(pf).ok())
             .and_then(|s| s.trim().parse::<u32>().ok())
             .is_some_and(|pid| !procs.iter().any(|p| p.pid == pid) && inf_health.is_none());
-        let unload_ttl = or_pos_f64(policy.inference_governance.max_idle_unload_sec, 600.0);
+        let unload_ttl = policy.inference_governance.resolved_max_idle_unload_sec();
         let inf_stalled = inf_health.as_ref().is_some_and(|hv| {
             let active = hv
                 .get("active_requests")

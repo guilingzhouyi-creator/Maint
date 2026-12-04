@@ -132,13 +132,23 @@ pub(super) fn sync_file_pair_with_purgatory(
     if let Some(par) = dst.parent() {
         fs::create_dir_all(par)?;
     }
+    fn normalized_volume_key(path: &Path) -> Option<String> {
+        if let Some(std::path::Component::Prefix(pfx)) = path.components().next() {
+            let s = pfx.as_os_str().to_string_lossy();
+            let stripped = s
+                .strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned());
+            return Some(stripped.to_ascii_lowercase());
+        }
+        None
+    }
+
     let old = dst.with_extension("old-sync");
     let mut old_target = if let Some(pdir) = purgatory_dir {
-        let same_drive = pdir
-            .to_string_lossy()
-            .get(..2)
-            .zip(dst.to_string_lossy().get(..2))
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        let same_drive = normalized_volume_key(pdir)
+            .zip(normalized_volume_key(dst))
+            .is_some_and(|(a, b)| a == b);
         if same_drive && fs::create_dir_all(pdir).is_ok() {
             let leaf = dst
                 .file_name()

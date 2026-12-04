@@ -290,9 +290,9 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     let mut manifest_git_commit: Option<String> = None;
     let mut manifest_shas: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
-    if let Ok(mv) =
-        maint_core::sync::read_json_no_bom::<Value>(&bin_dir.join("maint-build-manifest.json"))
-    {
+    if let Ok(mv) = maint_core::sync::read_json_no_bom::<Value>(
+        &bin_dir.join(maint_core::config::catalog::FILE_BUILD_MANIFEST_JSON),
+    ) {
         check(
             mv.get("sourceWorkspace").is_none() || mv.get("sourceWorkspace") == Some(&Value::Null),
             "maint-build-manifest.json must omit dev sourceWorkspace".to_owned(),
@@ -322,9 +322,21 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     if let Some(expected_ver) = manifest_version {
         let expected_str = expected_ver.to_string();
         for (label, bin, is_admin_only) in [
-            ("maint.exe", &maint_exe, false),
-            ("maintd-user.exe", &user_exe, false),
-            ("maintd-sys.exe", &sys_exe, true),
+            (
+                maint_core::config::catalog::BIN_MAINT_EXE,
+                &maint_exe,
+                false,
+            ),
+            (
+                maint_core::config::catalog::BIN_MAINTD_USER_EXE,
+                &user_exe,
+                false,
+            ),
+            (
+                maint_core::config::catalog::BIN_MAINTD_SYS_EXE,
+                &sys_exe,
+                true,
+            ),
         ] {
             if !bin.is_file() {
                 continue;

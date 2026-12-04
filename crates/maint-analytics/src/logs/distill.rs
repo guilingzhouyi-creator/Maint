@@ -8,7 +8,7 @@ use super::types::{
 };
 use crate::charts::val_str_arr;
 use chrono::{DateTime, Duration, TimeZone, Utc};
-use maint_core::config::{expand_env_vars, LoggingPolicy};
+use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::get_line_utc;
 use maint_core::redaction::{anomaly_domain, anomaly_signature, redact_text};
@@ -25,7 +25,7 @@ pub fn invoke_maint_log_distill(
     main_dir: &Path,
     skip_external: bool,
 ) -> Result<DistillSummary> {
-    let cfg = LoggingPolicy::load_or_default(main_dir);
+    let cfg = maint_core::cached_logging_policy(main_dir);
     if !cfg.distill.enabled {
         return Ok(DistillSummary {
             bundles_created: 0,

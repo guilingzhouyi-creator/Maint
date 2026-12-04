@@ -1,4 +1,4 @@
-use clap::ValueEnum;
+use clap::{CommandFactory, ValueEnum};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -113,7 +113,54 @@ pub(crate) fn emit_parse_error(msg: &str, wants_json: bool) -> i32 {
     30
 }
 
-/// Return machine-readable schema metadata for all CLI commands or a targeted command.
+fn command_tier(name: &str) -> &'static str {
+    match name {
+        "apply" | "clean" | "daemon" | "governor" | "autogc" | "init" | "manual" | "rollback"
+        | "tasks" | "zones" | "distill" => "T1_USER_AUTO_SAFE",
+        "deploy" | "uac-batch" | "doh" | "harden" => "T3_ELEVATED_BATCH",
+        _ => "T0_READONLY",
+    }
+}
+
+fn format_clap_arg_spec(arg: &clap::Arg) -> Option<String> {
+    if arg.get_id().as_str() == "help" || arg.get_id().as_str() == "version" {
+        return None;
+    }
+    if let Some(long) = arg.get_long() {
+        let pvals: Vec<String> = arg
+            .get_possible_values()
+            .into_iter()
+            .map(|p| p.get_name().to_owned())
+            .collect();
+        if !pvals.is_empty() {
+            return Some(format!("--{long} <{}>", pvals.join("|")));
+        }
+        if arg.get_action().takes_values() {
+            let vhint = arg
+                .get_value_names()
+                .and_then(|v| v.first())
+                .map(|s| s.as_str())
+                .unwrap_or("VAL");
+            return Some(format!("--{long} <{vhint}>"));
+        }
+        return Some(format!("--{long}"));
+    }
+    if arg.is_positional() {
+        let nm = arg
+            .get_value_names()
+            .and_then(|v| v.first())
+            .map(|s| s.as_str())
+            .unwrap_or_else(|| arg.get_id().as_str());
+        return Some(if arg.is_required_set() {
+            format!("<{nm}>")
+        } else {
+            format!("[{nm}]")
+        });
+    }
+    None
+}
+
+/// Return machine-readable schema metadata derived directly from `clap::CommandFactory` (zero drift).
 #[must_use]
 pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
     let exit_codes = json!({
@@ -123,40 +170,39 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "20": "Missing Administrator privilege or protected path blocked (`E_REQUIRES_ADMIN` / `E_PROTECTED_PATH`)",
         "30": "Invalid CLI argument, expired/tampered plan, or config schema violation (`E_INVALID_CONFIG`)"
     });
-    let global_flags = json!([
-        "--home <DIR>",
-        "--out-dir <DIR>",
-        "--format <json|jsonl|md|human>",
-        "--agent-summary",
-        "--dry-run",
-        "--approve",
-        "--quiet"
-    ]);
-    let all_commands = vec![
-        json!({ "name": "init", "tier": "T1_USER_AUTO_SAFE", "args": ["--discover", "--force"], "summary": "Bootstrap standalone config and discover host capabilities" }),
-        json!({ "name": "audit", "tier": "T0_READONLY", "args": ["--scope <Quick|Full|Security|Network|Context>", "--no-wsl", "--json-only", "--include-context"], "summary": "Read-only hardware, memory, port, security, agent, and context audit" }),
-        json!({ "name": "governor", "tier": "T1_USER_AUTO_SAFE", "args": ["--once", "--reason <STR>", "--force-memcache-report", "--force-log-distill", "--skip-wsl", "--wsl-only", "--inference-only", "--immediate-if-idle"], "summary": "Single-tick memory/cache/WSL/inference governor" }),
-        json!({ "name": "autogc", "tier": "T1_USER_AUTO_SAFE", "args": ["--all-safe", "--auto-safe-tier1", "--include-dormant-scan", "--force-cargo-sweep", "--auto-compact-cold", "--compact-only", "--include-soft-locked", "--include-wsl", "--skip-context-audit", "--ids <CSV>", "--categories <CSV>", "--watermark-mode <gb|pct>", "--yellow-gb <N>", "--red-gb <N>", "--yellow-pct <N>", "--red-pct <N>"], "summary": "DevDrive/toolchain/session GC & NTFS LZX compaction" }),
-        json!({ "name": "clean", "tier": "T1_USER_AUTO_SAFE", "args": ["--categories <CSV>", "--paths <PATH>...", "--max-temp-days <N>", "--wsl"], "summary": "Declarative Tier-1 safe cache cleanup (respects protected_prefixes)" }),
-        json!({ "name": "manual", "tier": "T1_USER_AUTO_SAFE", "args": ["<log|snapshot|archive>", "--note <STR>", "--keep-latest <N>"], "summary": "Safely append §D logs, refresh §2 snapshot, or archive older manual history (§G/R13)" }),
-        json!({ "name": "capabilities", "tier": "T0_READONLY", "args": [], "summary": "Discover volumes, GPU/NVML, WSL distros, proxy stack, agent stores, and rule catalogs" }),
-        json!({ "name": "schema", "tier": "T0_READONLY", "args": ["[COMMAND]"], "summary": "Emit machine-readable CLI schema and exit code contract" }),
-        json!({ "name": "plan", "tier": "T0_READONLY", "args": ["--target <clean|autogc|dedup|all>", "--categories <CSV>", "--out <FILE>", "--max-temp-days <N>"], "summary": "Generate SHA-256 fingerprinted, short-TTL remediation plan JSON" }),
-        json!({ "name": "apply", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Validate TTL/fingerprint and execute reversible quarantined plan steps (requires --approve)" }),
-        json!({ "name": "rollback", "tier": "T1_USER_AUTO_SAFE", "args": ["--plan <FILE>"], "summary": "Restore quarantined items from an applied plan rollback manifest" }),
-        json!({ "name": "daemon", "tier": "T1_USER_AUTO_SAFE", "args": ["<status|reload>"], "summary": "Read live mutex status or trigger zero-downtime hot-reload across High/Medium daemons" }),
-        json!({ "name": "zones", "tier": "T1_USER_AUTO_SAFE", "args": ["<list|probe|discover-autogc|register-autogc|unregister-autogc>", "--path <DIR>", "--json-file <FILE>", "--id <STR>"], "summary": "Inspect recognition zones, preview dry-run probe accuracy, discover AutoGC candidates, or manage custom AutoGC paths" }),
-        json!({ "name": "tasks", "tier": "T1_USER_AUTO_SAFE", "args": ["<status|install|uninstall>", "--include-elevated"], "summary": "Manage windowless Windows Scheduled Tasks via native COM" }),
-        json!({ "name": "verify-prod", "tier": "T0_READONLY", "args": ["--expect-daemons", "--expect-network-proxy", "--allow-legacy-shims"], "summary": "Validate stripped PE32+ headers, SSOT purity, and sandbox E2E deployment" }),
-        json!({ "name": "deploy", "tier": "T3_ELEVATED_BATCH", "args": ["--source-bin-dir <DIR>", "--target <DIR>", "--cleanup-legacy-shims", "--install-tasks", "--run-bench", "--rollback", "--force-restart-daemons", "--no-auto-rollback"], "summary": "Stage, verify, and atomically deploy (L1 hot-reload / L2 restart) or rollback via shadow single-UAC batch" }),
-        json!({ "name": "release", "tier": "T1_USER_AUTO_SAFE", "args": ["--bump-patch", "--bump-minor", "--bump-major --confirm-major", "--set-minor <N>", "--set-major <N> --confirm-major", "--set-version <X.Y.Z>", "--follow-commits", "--allow-empty-changelog", "--keep-version", "--dist-dir <DIR>", "--deploy-target <DIR>", "--run-bench", "--git-commit", "--git-tag"], "summary": "Advance SemVer (auto PATCH or --follow-commits), synthesize CHANGELOG.md, verify/build stripped binaries, and package ZIP + SHA256SUMS + RELEASE-NOTES" }),
-        json!({ "name": "changelog", "tier": "T0_READONLY", "args": ["<preview|sync|lint|lint-commit|notes|report>"], "summary": "Parse Conventional Commits, sync [Unreleased], lint CHANGELOG.md, validate commit headers, extract notes, and synthesize objective release dossiers" }),
-        json!({ "name": "releases", "tier": "T0_READONLY", "args": ["<list|show>", "--version <X.Y.Z>"], "summary": "Inspect deployed rollout ledger (`deployments.jsonl`) and per-release change & optimization reports" }),
-        json!({ "name": "bench", "tier": "T0_READONLY", "args": ["--record", "--sandbox-only", "--include-live-host-readonly", "--skip-micro", "--iterations <N>"], "summary": "Execute 3-layer zero-regression binary, microbench, and CLI SLA verification" }),
-        json!({ "name": "uac-batch", "tier": "T3_ELEVATED_BATCH", "args": ["--plan <FILE>", "--sys-temp", "--win-update", "--nvidia-cache", "--vss-check", "--proxy-hardening", "--git-commit-msg <MSG>"], "summary": "Execute allowlisted elevated tasks in a single UAC prompt" }),
-        json!({ "name": "dedup", "tier": "T0_READONLY", "args": ["--path <DIR>", "--min-kb <N>", "--refs-clone"], "summary": "Staged 3-tier duplicate file finder with optional ReFS CoW block clone (--approve)" }),
-        json!({ "name": "mcp-serve", "tier": "T0_READONLY", "args": ["--profile <core|standard|full>"], "summary": "Cold-start synchronous stdio JSON-RPC 2.0 MCP v2 server (dynamic capability-gated tools, resources/*, prompts/*, structured MaintErrorEnvelope)" }),
-    ];
+    let root = crate::cli_args::Cli::command();
+    let global_flags: Vec<String> = root
+        .get_arguments()
+        .filter(|a| a.is_global_set())
+        .filter_map(format_clap_arg_spec)
+        .collect();
+    let all_commands: Vec<Value> = root
+        .get_subcommands()
+        .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
+        .map(|sc| {
+            let mut args = Vec::new();
+            let sub_names: Vec<&str> = sc
+                .get_subcommands()
+                .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+                .map(|c| c.get_name())
+                .collect();
+            if !sub_names.is_empty() {
+                args.push(format!("<{}>", sub_names.join("|")));
+            }
+            for a in sc.get_arguments().filter(|a| !a.is_global_set()) {
+                if let Some(spec) = format_clap_arg_spec(a) {
+                    args.push(spec);
+                }
+            }
+            let summary = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
+            json!({
+                "name": sc.get_name(),
+                "tier": command_tier(sc.get_name()),
+                "args": args,
+                "summary": summary,
+            })
+        })
+        .collect();
 
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();

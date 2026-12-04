@@ -81,33 +81,21 @@ impl HostRuleEvaluator {
             return eval;
         }
         let matched = if let Some(sql_txt) = count_sql.filter(|s| !s.trim().is_empty()) {
-            rusqlite::Connection::open_with_flags(
-                resolved,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()
-            .and_then(|con| {
-                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
-                con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok()
-            })
-            .unwrap_or(0)
+            crate::sessions_core::open_readonly_sqlite(resolved, 400)
+                .ok()
+                .and_then(|con| con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok())
+                .unwrap_or(0)
                 > 0
         } else if let Some(tbl) = table.filter(|s| !s.trim().is_empty()) {
-            rusqlite::Connection::open_with_flags(
-                resolved,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()
-            .and_then(|con| {
-                let _ = con.busy_timeout(std::time::Duration::from_millis(400));
-                con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
-                    r.get::<_, i64>(0)
-                })
+            crate::sessions_core::open_readonly_sqlite(resolved, 400)
                 .ok()
-            })
-            .unwrap_or(0)
+                .and_then(|con| {
+                    con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .ok()
+                })
+                .unwrap_or(0)
                 > 0
         } else {
             true

@@ -15,7 +15,6 @@ use crate::sessions_core::{
 };
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -77,11 +76,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     let mut state_meta: HashMap<String, CodexStateMeta> = HashMap::new();
     let s5 = ctx.base_dir.join("state_5.sqlite");
     if s5.is_file() {
-        if let Ok(con) = Connection::open_with_flags(
-            &s5,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            let _ = con.busy_timeout(std::time::Duration::from_millis(600));
+        if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&s5, 600) {
             if let Ok(mut st) = con.prepare(
                 "SELECT id, cwd, title, updated_at, tokens_used, archived, is_pinned, first_user_message FROM threads",
             ) {
@@ -119,11 +114,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     let mut th_meta: HashMap<String, (f64, usize)> = HashMap::new();
     let th = ctx.base_dir.join("thread_history_1.sqlite");
     if th.is_file() {
-        if let Ok(con) = Connection::open_with_flags(
-            &th,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            let _ = con.busy_timeout(std::time::Duration::from_millis(800));
+        if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&th, 800) {
             if let Ok(mut st) = con.prepare(
                 "SELECT lower(thread_id), COALESCE(MAX(created_at_ms), 0), COUNT(*) FROM thread_items GROUP BY thread_id",
             ) {
@@ -267,11 +258,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     if !need_th_ids.is_empty() && th.is_file() {
         need_th_ids.sort();
         need_th_ids.dedup();
-        if let Ok(con) = Connection::open_with_flags(
-            &th,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            let _ = con.busy_timeout(std::time::Duration::from_millis(800));
+        if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&th, 800) {
             for batch in need_th_ids.chunks(400) {
                 let ph = vec!["?"; batch.len()].join(",");
                 let q = format!(

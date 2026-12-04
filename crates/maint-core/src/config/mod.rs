@@ -37,10 +37,14 @@ pub use policy::{
     DEFAULT_CARGO_INCREMENTAL_WINDOW_H, DEFAULT_CARGO_SWEEP_DAYS_GREEN,
     DEFAULT_CARGO_SWEEP_DAYS_PRESSURE, DEFAULT_DORMANT_ARTIFACT_MIN_MB,
     DEFAULT_DORMANT_MIN_AGE_DAYS, DEFAULT_DORMANT_TOOL_MIN_MB, DEFAULT_GOV_C_LOW_COOLDOWN_H,
-    DEFAULT_GOV_R_YELLOW_COOLDOWN_H, DEFAULT_RULE_MIN_MB, DEFAULT_SCCACHE_CAP_GREEN_GB,
-    DEFAULT_SCCACHE_CAP_RED_GB, DEFAULT_SCCACHE_CAP_YELLOW_GB, DEFAULT_SCCACHE_MIN_AGE_H,
-    DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT, DEFAULT_SQLITE_VACUUM_MIN_WAL_MB,
-    DEFAULT_TIER1_MAX_ITEM_GB, DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB, DEFAULT_WATERMARK_RED_GB,
+    DEFAULT_GOV_R_YELLOW_COOLDOWN_H, DEFAULT_M1_FULL_GB, DEFAULT_M1_HEALTHY_GB,
+    DEFAULT_M2_HEALTHY_GB, DEFAULT_M3_HEALTHY_GB, DEFAULT_M4_HEALTHY_GB,
+    DEFAULT_M6_GHOST_COMMIT_MIN_MB, DEFAULT_M6_GHOST_COMMIT_RATIO, DEFAULT_M6_HANDLE_WARN_SYS,
+    DEFAULT_M6_HANDLE_WARN_USER, DEFAULT_MAX_IDLE_UNLOAD_SEC, DEFAULT_RULE_MIN_MB,
+    DEFAULT_SCCACHE_CAP_GREEN_GB, DEFAULT_SCCACHE_CAP_RED_GB, DEFAULT_SCCACHE_CAP_YELLOW_GB,
+    DEFAULT_SCCACHE_MIN_AGE_H, DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT,
+    DEFAULT_SQLITE_VACUUM_MIN_WAL_MB, DEFAULT_TIER1_MAX_ITEM_GB, DEFAULT_TREND_MAX_ROWS,
+    DEFAULT_TREND_MIN_INTERVAL_SEC, DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB, DEFAULT_WATERMARK_RED_GB,
     DEFAULT_WATERMARK_RED_PCT, DEFAULT_WATERMARK_YELLOW_GB, DEFAULT_WATERMARK_YELLOW_PCT,
 };
 pub use prefix_trie::PathPrefixTrie;
@@ -130,6 +134,38 @@ fn lookup_env_ci(target: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Expand leading `~/`, `~\`, `$HOME`, `%USERPROFILE%`, and `%VAR%` environment placeholders into a normalized `PathBuf`.
+#[must_use]
+pub fn expand_home_and_env(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        let expanded = expand_env_vars(rest);
+        return home.join(expanded.replace('/', "\\"));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("$HOME/")
+        .or_else(|| trimmed.strip_prefix(r"$HOME\"))
+    {
+        let expanded = expand_env_vars(rest);
+        return home.join(expanded.replace('/', "\\"));
+    }
+    if trimmed == "$HOME" {
+        return home.to_path_buf();
+    }
+    let home_str = home.to_string_lossy();
+    let expanded_home = trimmed.replace("$HOME", &home_str);
+    PathBuf::from(expand_env_vars(&expanded_home).replace('/', "\\"))
 }
 
 /// Normalize Windows path for case-insensitive prefix comparisons (strips trailing slash except `X:\`).

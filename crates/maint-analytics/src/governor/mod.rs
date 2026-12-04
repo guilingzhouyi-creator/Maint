@@ -10,7 +10,7 @@ mod tests {
         build_governor_spike_record, evaluate_pid_leak_growth, GovernorSpikeInput,
     };
     use super::{run_runtime_governor, GovernorOpts};
-    use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, WinProcessInfo};
+    use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
     use serde_json::json;
 
     #[test]
@@ -64,21 +64,23 @@ mod tests {
 
     #[test]
     fn governor_spike_record_uses_sorted_runtime_and_mem_wrapper() {
-        let idle = WinProcessInfo {
-            pid: 0,
-            name: "Idle".to_owned(),
-            name_lower: "idle".to_owned(),
-            private_mb: 0.1,
-            ..Default::default()
-        };
-        let heavy = WinProcessInfo {
-            pid: 4242,
-            name: "Antigravity".to_owned(),
-            name_lower: "antigravity".to_owned(),
-            private_mb: 1850.5,
-            working_set_mb: 1920.0,
-            ..Default::default()
-        };
+        let mut procs = ProcessTableSoA::with_capacity(2);
+        procs.pids.push(0);
+        procs.names.push(maint_core::CompactName::from("Idle"));
+        procs
+            .names_lower
+            .push(maint_core::CompactName::from("idle"));
+        procs.private_kb.push(100);
+        procs.working_set_kb.push(100);
+        procs.pids.push(4242);
+        procs
+            .names
+            .push(maint_core::CompactName::from("Antigravity"));
+        procs
+            .names_lower
+            .push(maint_core::CompactName::from("antigravity"));
+        procs.private_kb.push((1850.5 * 1024.0) as u32);
+        procs.working_set_kb.push((1920.0 * 1024.0) as u32);
         let os_mem = OsMemoryQuick {
             used_gb: 20.0,
             available_gb: 11.8,
@@ -90,7 +92,7 @@ mod tests {
             cache_regime: "HEALTHY_WARM".to_owned(),
             ..Default::default()
         };
-        let ranked = vec![&heavy, &idle];
+        let ranked = vec![1usize, 0usize];
         let rec = build_governor_spike_record(&GovernorSpikeInput {
             now_iso: "2026-11-30T10:00:00Z",
             triggers: &["PID_GROWTH(1)".to_owned()],
@@ -98,7 +100,8 @@ mod tests {
             delta: &delta,
             comp_mb: 400.0,
             pf_used_mb: 64,
-            by_priv_desc: &ranked,
+            procs: &procs,
+            by_priv_desc_idx: &ranked,
             top_fam3: &["Antigravity:1850.5M".to_owned()],
             top_io3: &["rustc#4242:120.5MBs".to_owned()],
             spike_free_gb: 3.0,

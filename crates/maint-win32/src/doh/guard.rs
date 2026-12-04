@@ -24,18 +24,21 @@ pub fn ensure_doh_tick_with(
     quiet: bool,
     enforce_policies: bool,
 ) -> Result<DohGuardReport> {
-    let config_file = archive_dir.join("dns-doh-config.json");
+    let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
     let flag_file = archive_dir.join("dns-doh-disabled.flag");
-    let health_file = archive_dir.join("dns-health.json");
+    let health_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_HEALTH_JSON);
     let log_file = archive_dir.join("dns-guard.log");
     let root_dir = setup_dir.parent().unwrap_or(setup_dir);
     let mut logs = Vec::new();
     let doh_pol = &net_cfg.doh_policy;
     let sup_pol = &net_cfg.supervisor_policy;
 
+    let mut synced_policies: usize = 0;
+
     if enforce_policies {
         let mut policy_msgs = Vec::new();
-        let n = enforce_browser_policies_with(doh_pol, &mut |m| policy_msgs.push(m.to_owned()));
+        synced_policies =
+            enforce_browser_policies_with(doh_pol, &mut |m| policy_msgs.push(m.to_owned()));
         for pm in &policy_msgs {
             append_dns_log(&log_file, "DNS", "dns_guard", "browser_guard", pm, "INFO");
             logs.push(pm.clone());
@@ -64,7 +67,6 @@ pub fn ensure_doh_tick_with(
                 );
             }
         }
-        let _ = n;
     }
 
     let up_role = if net_cfg.upstream_role.trim().is_empty() {
@@ -72,24 +74,25 @@ pub fn ensure_doh_tick_with(
     } else {
         net_cfg.upstream_role.trim()
     };
-    let pp_aligned = if let Some((wsl_p, up_p)) =
-        maint_core::cached_ports_config(&setup_dir.join("ports.json"))
-            .ok()
-            .and_then(|pc| {
-                let wpp = pc.bridges.wsl_port_proxy.as_ref()?;
-                let w = Some(wpp.port).filter(|&p| p > 0)?;
-                let target_role = if wpp.target_port_role.trim().is_empty() {
-                    up_role
-                } else {
-                    wpp.target_port_role.trim()
-                };
-                let u = pc
-                    .roles
-                    .get(target_role)
-                    .map(|r| r.port)
-                    .filter(|&p| p > 0)?;
-                Some((w, u))
-            }) {
+    let pp_aligned = if let Some((wsl_p, up_p)) = maint_core::cached_ports_config(
+        &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+    )
+    .ok()
+    .and_then(|pc| {
+        let wpp = pc.bridges.wsl_port_proxy.as_ref()?;
+        let w = Some(wpp.port).filter(|&p| p > 0)?;
+        let target_role = if wpp.target_port_role.trim().is_empty() {
+            up_role
+        } else {
+            wpp.target_port_role.trim()
+        };
+        let u = pc
+            .roles
+            .get(target_role)
+            .map(|r| r.port)
+            .filter(|&p| p > 0)?;
+        Some((w, u))
+    }) {
         let (aligned, pp_changed) = ensure_wsl_portproxy_with(wsl_p, up_p, sup_pol);
         if pp_changed {
             let msg = format!("portproxy 0.0.0.0:{wsl_p} -> 127.0.0.1:{up_p} aligned");
@@ -116,7 +119,7 @@ pub fn ensure_doh_tick_with(
             on_doh: false,
             cooling: false,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: -1,
             logs,
         });
@@ -130,7 +133,7 @@ pub fn ensure_doh_tick_with(
             on_doh: false,
             cooling: false,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: -1,
             logs,
         });
@@ -161,7 +164,7 @@ pub fn ensure_doh_tick_with(
                 on_doh: false,
                 cooling: false,
                 port_proxy_aligned: pp_aligned,
-                browser_policies_synced: 0,
+                browser_policies_synced: synced_policies,
                 set_index: -1,
                 logs,
             });
@@ -175,7 +178,7 @@ pub fn ensure_doh_tick_with(
             on_doh: false,
             cooling: false,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: set_idx,
             logs,
         });
@@ -241,7 +244,7 @@ pub fn ensure_doh_tick_with(
             on_doh,
             cooling,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: set_idx,
             logs,
         });
@@ -262,7 +265,7 @@ pub fn ensure_doh_tick_with(
             on_doh,
             cooling,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: set_idx,
             logs,
         });
@@ -315,7 +318,7 @@ pub fn ensure_doh_tick_with(
             on_doh,
             cooling: true,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: set_idx,
             logs,
         });
@@ -335,7 +338,7 @@ pub fn ensure_doh_tick_with(
             on_doh,
             cooling,
             port_proxy_aligned: pp_aligned,
-            browser_policies_synced: 0,
+            browser_policies_synced: synced_policies,
             set_index: set_idx,
             logs,
         });
@@ -390,7 +393,7 @@ pub fn ensure_doh_tick_with(
         on_doh: true,
         cooling: false,
         port_proxy_aligned: pp_aligned,
-        browser_policies_synced: 0,
+        browser_policies_synced: synced_policies,
         set_index: set_idx,
         logs,
     })

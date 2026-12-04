@@ -4,33 +4,56 @@ use regex::Regex;
 use ruzstd::decoding::StreamingDecoder;
 use serde_json::Value;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub(super) fn decompress_zst_utf8_lines(path: &Path) -> Vec<String> {
+/// Stream UTF-8 lines cleanly with a single reusable line buffer (handles plain text and `.zst`/`.zstd`).
+pub(super) fn for_each_session_line<F>(path: &Path, is_zst: bool, mut on_line: F)
+where
+    F: FnMut(&str),
+{
     let Ok(f) = File::open(path) else {
-        return Vec::new();
+        return;
     };
-    let Ok(mut dec) = StreamingDecoder::new(f) else {
-        return Vec::new();
-    };
-    let mut raw = Vec::new();
-    if dec.read_to_end(&mut raw).is_err() {
-        return Vec::new();
+    if is_zst {
+        let Ok(dec) = StreamingDecoder::new(f) else {
+            return;
+        };
+        let mut rdr = BufReader::with_capacity(64 * 1024, dec);
+        let mut buf = Vec::with_capacity(4096);
+        while let Ok(n) = rdr.read_until(b'\n', &mut buf) {
+            if n == 0 {
+                break;
+            }
+            let s = String::from_utf8_lossy(&buf);
+            on_line(s.trim_end_matches(['\r', '\n']));
+            buf.clear();
+        }
+    } else {
+        let mut rdr = BufReader::with_capacity(64 * 1024, f);
+        let mut buf = Vec::with_capacity(4096);
+        while let Ok(n) = rdr.read_until(b'\n', &mut buf) {
+            if n == 0 {
+                break;
+            }
+            let s = String::from_utf8_lossy(&buf);
+            on_line(s.trim_end_matches(['\r', '\n']));
+            buf.clear();
+        }
     }
-    String::from_utf8_lossy(&raw)
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect()
+}
+
+pub(super) fn decompress_zst_utf8_lines(path: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    for_each_session_line(path, true, |ln| lines.push(ln.to_owned()));
+    lines
 }
 
 pub(super) fn read_utf8_lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect()
+    let mut lines = Vec::new();
+    for_each_session_line(path, false, |ln| lines.push(ln.to_owned()));
+    lines
 }
 
 pub(super) fn extract_content_text(v: Option<&Value>) -> String {

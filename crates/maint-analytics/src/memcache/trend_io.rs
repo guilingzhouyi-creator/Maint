@@ -141,6 +141,94 @@ pub(super) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendP
     out
 }
 
+struct TrendClassInput<'a> {
+    used_gb: f64,
+    commit_pct: f64,
+    standby_gb: Option<f64>,
+    free_gb: Option<f64>,
+    free_zero_gb: Option<f64>,
+    pages_in_sec: f64,
+    repurposed_sec: Option<f64>,
+    copy_active: Option<bool>,
+    copy_hit_pct: Option<f64>,
+    copy_ops_sec: Option<f64>,
+    regime_raw: &'a str,
+}
+
+struct TrendClassification {
+    is_cold_empty: bool,
+    is_sb_squeezed: bool,
+    regime: String,
+    likely_active_copy: bool,
+    high_ops_copy: bool,
+}
+
+fn classify_trend_pt(inp: &TrendClassInput<'_>, cfg: &McThresholds) -> TrendClassification {
+    let is_cold_empty = inp.standby_gb.is_some_and(|sb| sb < cfg.sb_warn_gb)
+        && (inp.free_zero_gb.is_some_and(|fz| fz >= cfg.sb_max_fz_gb)
+            || inp.free_gb.is_some_and(|fr| fr >= cfg.sb_max_av_gb)
+            || (inp.free_zero_gb.is_none() && inp.free_gb.is_none() && inp.used_gb < 12.0));
+    let is_cold_no_pressure = inp.free_gb.is_some_and(|fr| fr >= 12.0)
+        && inp.commit_pct < 55.0
+        && inp.free_zero_gb.is_none_or(|fz| fz >= 6.0);
+    let is_sb_squeezed = inp.standby_gb.is_some_and(|sb| sb < cfg.sb_warn_gb) && !is_cold_empty;
+    let ample_standby = inp.standby_gb.is_some_and(|sb| sb >= cfg.cold_sb_min_gb)
+        && inp.free_gb.is_none_or(|fr| fr >= cfg.cold_sb_min_gb)
+        && inp.commit_pct < cfg.commit_warn_pct;
+
+    let mut reg = inp.regime_raw.to_owned();
+    if reg == "STANDBY_SQUEEZE" && is_cold_empty {
+        reg.clear();
+    } else if reg == "REPURPOSE_THRASH" && ample_standby && !is_sb_squeezed {
+        reg = "WORKLOAD_ALLOC_BURST".to_owned();
+    } else if reg == "HARD_FAULT_BURST"
+        && ample_standby
+        && inp.repurposed_sec.is_none_or(|r| r < cfg.rep_thrash_lim)
+    {
+        reg = "COLD_MEDIA_LOAD".to_owned();
+    }
+    if reg.is_empty() {
+        reg = if inp.pages_in_sec >= cfg.cm_pages_warn
+            && (is_sb_squeezed
+                || inp.commit_pct >= cfg.commit_warn_pct
+                || (!is_cold_no_pressure
+                    && !ample_standby
+                    && inp.copy_hit_pct.is_some_and(|h| h <= 5.0)))
+        {
+            "HARD_FAULT_BURST"
+        } else if is_sb_squeezed && inp.pages_in_sec >= 500.0 {
+            "STANDBY_SQUEEZE"
+        } else if inp.pages_in_sec >= cfg.cm_pages_warn && ample_standby {
+            "COLD_MEDIA_LOAD"
+        } else if inp.copy_hit_pct.is_some_and(|h| h < cfg.copy_warn_pct) {
+            "COLD_SCAN_LOW_HIT"
+        } else if inp.copy_active.is_none()
+            && inp.copy_hit_pct == Some(100.0)
+            && inp.pages_in_sec < 100.0
+        {
+            "IDLE_OR_LEGACY_WARM"
+        } else {
+            "HEALTHY_WARM"
+        }
+        .to_owned();
+    }
+
+    let likely_active_copy = inp
+        .copy_active
+        .unwrap_or_else(|| inp.copy_hit_pct.is_some_and(|h| h < 99.9) || inp.pages_in_sec >= 200.0);
+    let high_ops_copy = inp.copy_active == Some(true)
+        && inp.copy_hit_pct.is_some()
+        && inp.copy_ops_sec.is_none_or(|ops| ops >= cfg.copy_min_ops);
+
+    TrendClassification {
+        is_cold_empty,
+        is_sb_squeezed,
+        regime: reg,
+        likely_active_copy,
+        high_ops_copy,
+    }
+}
+
 fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<TrendPt> {
     let ts_raw = raw.ts?;
     let (dt, exact_iso_z) = parse_iso_utc_z_fast(ts_raw)?;
@@ -156,55 +244,22 @@ fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<
     let row_sb = raw.standby_gb;
     let row_commit = raw.commit_pct.unwrap_or(0.0);
 
-    let is_cold_empty = row_sb.is_some_and(|sb| sb < cfg.sb_warn_gb)
-        && (row_fz.is_some_and(|fz| fz >= cfg.sb_max_fz_gb)
-            || row_free.is_some_and(|fr| fr >= cfg.sb_max_av_gb)
-            || (row_fz.is_none() && row_free.is_none() && row_used < 12.0));
-    let is_cold_no_pressure = row_free.is_some_and(|fr| fr >= 12.0)
-        && row_commit < 55.0
-        && row_fz.is_none_or(|fz| fz >= 6.0);
-    let is_sb_squeezed = row_sb.is_some_and(|sb| sb < cfg.sb_warn_gb) && !is_cold_empty;
-    let ample_standby = row_sb.is_some_and(|sb| sb >= cfg.cold_sb_min_gb)
-        && row_free.is_none_or(|fr| fr >= cfg.cold_sb_min_gb)
-        && row_commit < cfg.commit_warn_pct;
-
-    let mut reg = raw.regime.unwrap_or_default().to_owned();
-    if reg == "STANDBY_SQUEEZE" && is_cold_empty {
-        reg.clear();
-    } else if reg == "REPURPOSE_THRASH" && ample_standby && !is_sb_squeezed {
-        reg = "WORKLOAD_ALLOC_BURST".to_owned();
-    } else if reg == "HARD_FAULT_BURST"
-        && ample_standby
-        && rep_s.is_none_or(|r| r < cfg.rep_thrash_lim)
-    {
-        reg = "COLD_MEDIA_LOAD".to_owned();
-    }
-    if reg.is_empty() {
-        reg = if pin >= cfg.cm_pages_warn
-            && (is_sb_squeezed
-                || row_commit >= cfg.commit_warn_pct
-                || (!is_cold_no_pressure && !ample_standby && c_hit.is_some_and(|h| h <= 5.0)))
-        {
-            "HARD_FAULT_BURST"
-        } else if is_sb_squeezed && pin >= 500.0 {
-            "STANDBY_SQUEEZE"
-        } else if pin >= cfg.cm_pages_warn && ample_standby {
-            "COLD_MEDIA_LOAD"
-        } else if c_hit.is_some_and(|h| h < cfg.copy_warn_pct) {
-            "COLD_SCAN_LOW_HIT"
-        } else if copy_act.is_none() && c_hit == Some(100.0) && pin < 100.0 {
-            "IDLE_OR_LEGACY_WARM"
-        } else {
-            "HEALTHY_WARM"
-        }
-        .to_owned();
-    }
-
-    let likely_active_copy =
-        copy_act.unwrap_or_else(|| c_hit.is_some_and(|h| h < 99.9) || pin >= 200.0);
-    let high_ops_copy = copy_act == Some(true)
-        && c_hit.is_some()
-        && c_ops.is_none_or(|ops| ops >= cfg.copy_min_ops);
+    let cls = classify_trend_pt(
+        &TrendClassInput {
+            used_gb: row_used,
+            commit_pct: row_commit,
+            standby_gb: row_sb,
+            free_gb: row_free,
+            free_zero_gb: row_fz,
+            pages_in_sec: pin,
+            repurposed_sec: rep_s,
+            copy_active: copy_act,
+            copy_hit_pct: c_hit,
+            copy_ops_sec: c_ops,
+            regime_raw: raw.regime.unwrap_or_default(),
+        },
+        cfg,
+    );
 
     let (ts, day, hour_key, hour_label) = if exact_iso_z {
         (
@@ -230,21 +285,21 @@ fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<
         used_gb: row_used,
         commit_pct: row_commit,
         standby_gb: row_sb,
-        is_cold_empty,
-        is_sb_squeezed,
+        is_cold_empty: cls.is_cold_empty,
+        is_sb_squeezed: cls.is_sb_squeezed,
         free_zero_gb: row_fz,
         comp_mb: raw.comp_mb.unwrap_or(0.0),
         sys_cache_mb: raw.sys_cache_mb,
         pages_in_sec: pin,
         repurposed_sec: rep_s,
         copy_active: copy_act,
-        likely_active_copy,
-        high_ops_copy,
+        likely_active_copy: cls.likely_active_copy,
+        high_ops_copy: cls.high_ops_copy,
         copy_hit_pct: c_hit,
         copy_boot_pct: raw.copy_boot_pct,
         soft_hit_pct: soft_h,
         soft_boot_pct: raw.soft_boot_pct,
-        regime: reg,
+        regime: cls.regime,
         top3: raw.top3.unwrap_or_default(),
         top_fam3: raw.top_fam3.unwrap_or_default(),
     })
@@ -314,12 +369,12 @@ pub fn save_maint_runtime_trend_entry(
                     if !dedup_fast && ends_with_lf {
                         let _ = f.seek(SeekFrom::Start(0));
                         let mut lf_count = 0usize;
-                        let mut buf = [0u8; 65_536];
+                        let mut buf = maint_core::global_io_buffer_pool().acquire();
                         while let Ok(n) = f.read(&mut buf) {
                             if n == 0 {
                                 break;
                             }
-                            lf_count += buf[..n].iter().filter(|&&b| b == b'\n').count();
+                            lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
                         }
                         if lf_count > 0 && (max_rows == 0 || lf_count < max_rows) {
                             drop(f);
@@ -458,55 +513,23 @@ pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt>
     let row_sb = val_f64(tr, "standbyGb");
     let row_commit = val_f64(tr, "commitPct").unwrap_or(0.0);
 
-    let is_cold_empty = row_sb.is_some_and(|sb| sb < cfg.sb_warn_gb)
-        && (row_fz.is_some_and(|fz| fz >= cfg.sb_max_fz_gb)
-            || row_free.is_some_and(|fr| fr >= cfg.sb_max_av_gb)
-            || (row_fz.is_none() && row_free.is_none() && row_used < 12.0));
-    let is_cold_no_pressure = row_free.is_some_and(|fr| fr >= 12.0)
-        && row_commit < 55.0
-        && row_fz.is_none_or(|fz| fz >= 6.0);
-    let is_sb_squeezed = row_sb.is_some_and(|sb| sb < cfg.sb_warn_gb) && !is_cold_empty;
-    let ample_standby = row_sb.is_some_and(|sb| sb >= cfg.cold_sb_min_gb)
-        && row_free.is_none_or(|fr| fr >= cfg.cold_sb_min_gb)
-        && row_commit < cfg.commit_warn_pct;
-
-    let mut reg = val_str(tr, "regime").unwrap_or_default();
-    if reg == "STANDBY_SQUEEZE" && is_cold_empty {
-        reg.clear();
-    } else if reg == "REPURPOSE_THRASH" && ample_standby && !is_sb_squeezed {
-        reg = "WORKLOAD_ALLOC_BURST".to_owned();
-    } else if reg == "HARD_FAULT_BURST"
-        && ample_standby
-        && rep_s.is_none_or(|r| r < cfg.rep_thrash_lim)
-    {
-        reg = "COLD_MEDIA_LOAD".to_owned();
-    }
-    if reg.is_empty() {
-        reg = if pin >= cfg.cm_pages_warn
-            && (is_sb_squeezed
-                || row_commit >= cfg.commit_warn_pct
-                || (!is_cold_no_pressure && !ample_standby && c_hit.is_some_and(|h| h <= 5.0)))
-        {
-            "HARD_FAULT_BURST"
-        } else if is_sb_squeezed && pin >= 500.0 {
-            "STANDBY_SQUEEZE"
-        } else if pin >= cfg.cm_pages_warn && ample_standby {
-            "COLD_MEDIA_LOAD"
-        } else if c_hit.is_some_and(|h| h < cfg.copy_warn_pct) {
-            "COLD_SCAN_LOW_HIT"
-        } else if copy_act.is_none() && c_hit == Some(100.0) && pin < 100.0 {
-            "IDLE_OR_LEGACY_WARM"
-        } else {
-            "HEALTHY_WARM"
-        }
-        .to_owned();
-    }
-
-    let likely_active_copy =
-        copy_act.unwrap_or_else(|| c_hit.is_some_and(|h| h < 99.9) || pin >= 200.0);
-    let high_ops_copy = copy_act == Some(true)
-        && c_hit.is_some()
-        && c_ops.is_none_or(|ops| ops >= cfg.copy_min_ops);
+    let raw_reg = val_str(tr, "regime").unwrap_or_default();
+    let cls = classify_trend_pt(
+        &TrendClassInput {
+            used_gb: row_used,
+            commit_pct: row_commit,
+            standby_gb: row_sb,
+            free_gb: row_free,
+            free_zero_gb: row_fz,
+            pages_in_sec: pin,
+            repurposed_sec: rep_s,
+            copy_active: copy_act,
+            copy_hit_pct: c_hit,
+            copy_ops_sec: c_ops,
+            regime_raw: &raw_reg,
+        },
+        cfg,
+    );
 
     Some(TrendPt {
         ts: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -517,21 +540,21 @@ pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt>
         used_gb: row_used,
         commit_pct: row_commit,
         standby_gb: row_sb,
-        is_cold_empty,
-        is_sb_squeezed,
+        is_cold_empty: cls.is_cold_empty,
+        is_sb_squeezed: cls.is_sb_squeezed,
         free_zero_gb: row_fz,
         comp_mb: val_f64(tr, "compMb").unwrap_or(0.0),
         sys_cache_mb: val_f64(tr, "sysCacheMb"),
         pages_in_sec: pin,
         repurposed_sec: rep_s,
         copy_active: copy_act,
-        likely_active_copy,
-        high_ops_copy,
+        likely_active_copy: cls.likely_active_copy,
+        high_ops_copy: cls.high_ops_copy,
         copy_hit_pct: c_hit,
         copy_boot_pct: val_f64(tr, "copyBootPct"),
         soft_hit_pct: soft_h,
         soft_boot_pct: val_f64(tr, "softBootPct"),
-        regime: reg,
+        regime: cls.regime,
         top3: val_str_arr(tr, "top3"),
         top_fam3: val_str_arr(tr, "topFam3"),
     })
@@ -552,12 +575,5 @@ pub(super) fn min_opt(vals: &[f64], digits: i32) -> Option<f64> {
     vals.iter()
         .copied()
         .reduce(f64::min)
-        .map(|v| round_n(v, digits))
-}
-
-pub(super) fn max_opt(vals: &[f64], digits: i32) -> Option<f64> {
-    vals.iter()
-        .copied()
-        .reduce(f64::max)
         .map(|v| round_n(v, digits))
 }

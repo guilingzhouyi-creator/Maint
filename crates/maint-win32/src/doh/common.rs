@@ -401,9 +401,7 @@ pub(super) fn delete_doh_well_known_server(ip: &str) {
         return;
     }
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let sub = format!(
-        r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers\{trimmed}"
-    );
+    let sub = format!(r"{}\{trimmed}", crate::constants::REG_DOH_WELL_KNOWN_SUBKEY);
     let _ = hklm.delete_subkey_all(sub);
 }
 
@@ -420,9 +418,7 @@ pub(super) fn save_doh_health(path: &Path, st: &DnsHealthState) {
 pub(super) fn read_doh_registered_servers() -> HashSet<String> {
     let mut out = HashSet::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(wk) = hklm
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers")
-    {
+    if let Ok(wk) = hklm.open_subkey(crate::constants::REG_DOH_WELL_KNOWN_SUBKEY) {
         for sub in wk.enum_keys().flatten() {
             out.insert(sub);
         }
@@ -431,12 +427,12 @@ pub(super) fn read_doh_registered_servers() -> HashSet<String> {
 }
 
 pub(super) fn ensure_doh_template(ip: &str, tpl: &str, log_path: &Path, action_ev: &str) {
+    const DOH_FLAG_AUTO_UPGRADE: u64 = 8;
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let sub =
-        format!(r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers\{ip}");
+    let sub = format!(r"{}\{ip}", crate::constants::REG_DOH_WELL_KNOWN_SUBKEY);
     if let Ok((k, _)) = hklm.create_subkey(&sub) {
         let chg_t = reg_set_str_if_diff(&k, "Template", tpl);
-        let chg_f = reg_set_u64_if_diff(&k, "Flags", 8u64);
+        let chg_f = reg_set_u64_if_diff(&k, "Flags", DOH_FLAG_AUTO_UPGRADE);
         if !chg_t && !chg_f {
             return;
         }

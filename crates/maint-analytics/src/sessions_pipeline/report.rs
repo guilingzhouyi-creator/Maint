@@ -8,7 +8,6 @@ use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -83,11 +82,7 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> DevMemSummary {
             db_files.sort();
             for db_f in db_files {
                 let db_name = db_f.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if let Ok(con) = Connection::open_with_flags(
-                    &db_f,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) {
-                    let _ = con.busy_timeout(std::time::Duration::from_millis(300));
+                if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&db_f, 300) {
                     if let Ok(act_cnt) = con.query_row(
                         "SELECT COUNT(*) FROM memories WHERE status='active'",
                         [],

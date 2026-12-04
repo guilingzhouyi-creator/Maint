@@ -72,10 +72,47 @@ pub struct PerfSnapshot {
     pub disks: HashMap<String, DiskRawSample>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdhCounterKey {
+    Avail,
+    SbNorm,
+    SbRes,
+    SbCore,
+    ModList,
+    FreeZero,
+    SysCache,
+    PoolNp,
+    PoolPg,
+    Pin,
+    Pout,
+    Pread,
+    Trans,
+    Cfault,
+    Dzfault,
+    Repurp,
+    Wcopy,
+    CopyHit,
+    CpuTime,
+    CpuPriv,
+    CpuInt,
+    CpuDpc,
+    CpuPerf,
+    QLen,
+    CtxSw,
+    GpuDed,
+    GpuShr,
+    DiskIdle,
+    DiskReadBytes,
+    DiskWriteBytes,
+    DiskReadLat,
+    DiskWriteLat,
+    DiskQueueLen,
+}
+
 /// RAII PDH Query wrapper calling `PdhOpenQueryW` + `PdhAddEnglishCounterW` (locale-independent).
 pub struct PdhSampler {
     query: PDH_HQUERY,
-    counters: Vec<(&'static str, PDH_HCOUNTER, bool)>,
+    counters: Vec<(PdhCounterKey, PDH_HCOUNTER, bool)>,
 }
 
 impl PdhSampler {
@@ -90,68 +127,132 @@ impl PdhSampler {
                 detail: "failed to open PDH query".to_owned(),
             });
         }
-        let mut paths: Vec<(&'static str, &'static str, bool)> = vec![
-            ("avail", r"\Memory\Available Bytes", false),
+        let mut paths: Vec<(PdhCounterKey, &'static str, bool)> = vec![
+            (PdhCounterKey::Avail, r"\Memory\Available Bytes", false),
             (
-                "sb_norm",
+                PdhCounterKey::SbNorm,
                 r"\Memory\Standby Cache Normal Priority Bytes",
                 false,
             ),
-            ("sb_res", r"\Memory\Standby Cache Reserve Bytes", false),
-            ("sb_core", r"\Memory\Standby Cache Core Bytes", false),
-            ("mod_list", r"\Memory\Modified Page List Bytes", false),
-            ("free_zero", r"\Memory\Free & Zero Page List Bytes", false),
-            ("sys_cache", r"\Memory\System Cache Resident Bytes", false),
-            ("pool_np", r"\Memory\Pool Nonpaged Bytes", false),
-            ("pool_pg", r"\Memory\Pool Paged Bytes", false),
-            ("pin", r"\Memory\Pages Input/sec", false),
-            ("pout", r"\Memory\Pages Output/sec", false),
-            ("pread", r"\Memory\Page Reads/sec", false),
-            ("trans", r"\Memory\Transition Faults/sec", false),
-            ("cfault", r"\Memory\Cache Faults/sec", false),
-            ("dzfault", r"\Memory\Demand Zero Faults/sec", false),
-            ("repurp", r"\Memory\Transition Pages RePurposed/sec", false),
-            ("wcopy", r"\Memory\Write Copies/sec", false),
-            ("copy_hit", r"\Cache\Copy Read Hits %", false),
             (
-                "cpu_time",
+                PdhCounterKey::SbRes,
+                r"\Memory\Standby Cache Reserve Bytes",
+                false,
+            ),
+            (
+                PdhCounterKey::SbCore,
+                r"\Memory\Standby Cache Core Bytes",
+                false,
+            ),
+            (
+                PdhCounterKey::ModList,
+                r"\Memory\Modified Page List Bytes",
+                false,
+            ),
+            (
+                PdhCounterKey::FreeZero,
+                r"\Memory\Free & Zero Page List Bytes",
+                false,
+            ),
+            (
+                PdhCounterKey::SysCache,
+                r"\Memory\System Cache Resident Bytes",
+                false,
+            ),
+            (PdhCounterKey::PoolNp, r"\Memory\Pool Nonpaged Bytes", false),
+            (PdhCounterKey::PoolPg, r"\Memory\Pool Paged Bytes", false),
+            (PdhCounterKey::Pin, r"\Memory\Pages Input/sec", false),
+            (PdhCounterKey::Pout, r"\Memory\Pages Output/sec", false),
+            (PdhCounterKey::Pread, r"\Memory\Page Reads/sec", false),
+            (
+                PdhCounterKey::Trans,
+                r"\Memory\Transition Faults/sec",
+                false,
+            ),
+            (PdhCounterKey::Cfault, r"\Memory\Cache Faults/sec", false),
+            (
+                PdhCounterKey::Dzfault,
+                r"\Memory\Demand Zero Faults/sec",
+                false,
+            ),
+            (
+                PdhCounterKey::Repurp,
+                r"\Memory\Transition Pages RePurposed/sec",
+                false,
+            ),
+            (PdhCounterKey::Wcopy, r"\Memory\Write Copies/sec", false),
+            (PdhCounterKey::CopyHit, r"\Cache\Copy Read Hits %", false),
+            (
+                PdhCounterKey::CpuTime,
                 r"\Processor Information(_Total)\% Processor Time",
                 false,
             ),
-            ("gpu_ded", r"\GPU Adapter Memory(*)\Dedicated Usage", true),
-            ("gpu_shr", r"\GPU Adapter Memory(*)\Shared Usage", true),
+            (
+                PdhCounterKey::GpuDed,
+                r"\GPU Adapter Memory(*)\Dedicated Usage",
+                true,
+            ),
+            (
+                PdhCounterKey::GpuShr,
+                r"\GPU Adapter Memory(*)\Shared Usage",
+                true,
+            ),
         ];
         if include_cpu_and_disk {
             paths.extend_from_slice(&[
                 (
-                    "cpu_priv",
+                    PdhCounterKey::CpuPriv,
                     r"\Processor Information(_Total)\% Privileged Time",
                     false,
                 ),
                 (
-                    "cpu_int",
+                    PdhCounterKey::CpuInt,
                     r"\Processor Information(_Total)\% Interrupt Time",
                     false,
                 ),
                 (
-                    "cpu_dpc",
+                    PdhCounterKey::CpuDpc,
                     r"\Processor Information(_Total)\% DPC Time",
                     false,
                 ),
                 (
-                    "cpu_perf",
+                    PdhCounterKey::CpuPerf,
                     r"\Processor Information(_Total)\% Processor Performance",
                     false,
                 ),
-                ("q_len", r"\System\Processor Queue Length", false),
-                ("ctx_sw", r"\System\Context Switches/sec", false),
-                ("d_idle", r"\PhysicalDisk(*)\% Idle Time", true),
-                ("d_rbytes", r"\PhysicalDisk(*)\Disk Read Bytes/sec", true),
-                ("d_wbytes", r"\PhysicalDisk(*)\Disk Write Bytes/sec", true),
-                ("d_rlat", r"\PhysicalDisk(*)\Avg. Disk sec/Read", true),
-                ("d_wlat", r"\PhysicalDisk(*)\Avg. Disk sec/Write", true),
                 (
-                    "d_qlen",
+                    PdhCounterKey::QLen,
+                    r"\System\Processor Queue Length",
+                    false,
+                ),
+                (PdhCounterKey::CtxSw, r"\System\Context Switches/sec", false),
+                (
+                    PdhCounterKey::DiskIdle,
+                    r"\PhysicalDisk(*)\% Idle Time",
+                    true,
+                ),
+                (
+                    PdhCounterKey::DiskReadBytes,
+                    r"\PhysicalDisk(*)\Disk Read Bytes/sec",
+                    true,
+                ),
+                (
+                    PdhCounterKey::DiskWriteBytes,
+                    r"\PhysicalDisk(*)\Disk Write Bytes/sec",
+                    true,
+                ),
+                (
+                    PdhCounterKey::DiskReadLat,
+                    r"\PhysicalDisk(*)\Avg. Disk sec/Read",
+                    true,
+                ),
+                (
+                    PdhCounterKey::DiskWriteLat,
+                    r"\PhysicalDisk(*)\Avg. Disk sec/Write",
+                    true,
+                ),
+                (
+                    PdhCounterKey::DiskQueueLen,
                     r"\PhysicalDisk(*)\Current Disk Queue Length",
                     true,
                 ),
@@ -182,12 +283,17 @@ impl PdhSampler {
             });
         }
         let mut snap = PerfSnapshot::default();
+        let mut scratch = maint_core::global_aligned_u64_pool().acquire();
         for &(key, ch, is_arr) in &self.counters {
             if is_arr {
                 match key {
-                    "gpu_ded" => snap.gpu_dedicated_bytes = collect_sum_array(ch),
-                    "gpu_shr" => snap.gpu_shared_bytes = collect_sum_array(ch),
-                    _ => collect_disk_array(key, ch, &mut snap.disks),
+                    PdhCounterKey::GpuDed => {
+                        snap.gpu_dedicated_bytes = collect_sum_array(ch, &mut scratch)
+                    }
+                    PdhCounterKey::GpuShr => {
+                        snap.gpu_shared_bytes = collect_sum_array(ch, &mut scratch)
+                    }
+                    _ => collect_disk_array(key, ch, &mut scratch, &mut snap.disks),
                 }
                 continue;
             }
@@ -196,43 +302,43 @@ impl PdhSampler {
                 continue;
             }
             match key {
-                "avail" => {
+                PdhCounterKey::Avail => {
                     snap.avail_bytes = r.first as f64;
                     snap.mem_ts_100ns = r.ts_100ns;
                 }
-                "sb_norm" => snap.standby_norm_bytes = r.first as f64,
-                "sb_res" => snap.standby_res_bytes = r.first as f64,
-                "sb_core" => snap.standby_core_bytes = r.first as f64,
-                "mod_list" => snap.modified_bytes = r.first as f64,
-                "free_zero" => snap.free_zero_bytes = r.first as f64,
-                "sys_cache" => snap.sys_cache_res_bytes = r.first as f64,
-                "pool_np" => snap.pool_nonpaged_bytes = r.first as f64,
-                "pool_pg" => snap.pool_paged_bytes = r.first as f64,
-                "pin" => snap.pages_input = r.first,
-                "pout" => snap.pages_output = r.first,
-                "pread" => snap.page_reads = r.first,
-                "trans" => snap.transition_faults = r.first,
-                "cfault" => snap.cache_faults = r.first,
-                "dzfault" => snap.demand_zero_faults = r.first,
-                "repurp" => snap.repurposed_pages = r.first,
-                "wcopy" => snap.write_copies = r.first,
-                "copy_hit" => {
+                PdhCounterKey::SbNorm => snap.standby_norm_bytes = r.first as f64,
+                PdhCounterKey::SbRes => snap.standby_res_bytes = r.first as f64,
+                PdhCounterKey::SbCore => snap.standby_core_bytes = r.first as f64,
+                PdhCounterKey::ModList => snap.modified_bytes = r.first as f64,
+                PdhCounterKey::FreeZero => snap.free_zero_bytes = r.first as f64,
+                PdhCounterKey::SysCache => snap.sys_cache_res_bytes = r.first as f64,
+                PdhCounterKey::PoolNp => snap.pool_nonpaged_bytes = r.first as f64,
+                PdhCounterKey::PoolPg => snap.pool_paged_bytes = r.first as f64,
+                PdhCounterKey::Pin => snap.pages_input = r.first,
+                PdhCounterKey::Pout => snap.pages_output = r.first,
+                PdhCounterKey::Pread => snap.page_reads = r.first,
+                PdhCounterKey::Trans => snap.transition_faults = r.first,
+                PdhCounterKey::Cfault => snap.cache_faults = r.first,
+                PdhCounterKey::Dzfault => snap.demand_zero_faults = r.first,
+                PdhCounterKey::Repurp => snap.repurposed_pages = r.first,
+                PdhCounterKey::Wcopy => snap.write_copies = r.first,
+                PdhCounterKey::CopyHit => {
                     snap.copy_read_hits = r.first;
                     snap.copy_read_base = r.second;
                 }
-                "cpu_time" => {
+                PdhCounterKey::CpuTime => {
                     snap.proc_time = r.first;
                     snap.cpu_ts_100ns = r.ts_100ns;
                 }
-                "cpu_priv" => snap.priv_time = r.first,
-                "cpu_int" => snap.int_time = r.first,
-                "cpu_dpc" => snap.dpc_time = r.first,
-                "cpu_perf" => {
+                PdhCounterKey::CpuPriv => snap.priv_time = r.first,
+                PdhCounterKey::CpuInt => snap.int_time = r.first,
+                PdhCounterKey::CpuDpc => snap.dpc_time = r.first,
+                PdhCounterKey::CpuPerf => {
                     snap.proc_perf = r.first;
                     snap.proc_perf_base = r.second;
                 }
-                "q_len" => snap.proc_queue_len = r.first,
-                "ctx_sw" => snap.ctx_switches = r.first,
+                PdhCounterKey::QLen => snap.proc_queue_len = r.first,
+                PdhCounterKey::CtxSw => snap.ctx_switches = r.first,
                 _ => {}
             }
         }
@@ -240,36 +346,71 @@ impl PdhSampler {
     }
 }
 
-fn collect_sum_array(ch: PDH_HCOUNTER) -> i64 {
-    let mut buf_sz = 0u32;
+fn fetch_pdh_array_into(ch: PDH_HCOUNTER, scratch: &mut Vec<u64>) -> &[PDH_RAW_COUNTER_ITEM_W] {
+    let mut buf_sz = (scratch.len() * std::mem::size_of::<u64>()) as u32;
     let mut item_cnt = 0u32;
-    // SAFETY: probe buffer size for wildcard PDH counter array.
-    let rc =
-        unsafe { PdhGetRawCounterArrayW(ch, &mut buf_sz, &mut item_cnt, std::ptr::null_mut()) };
-    if rc != PDH_MORE_DATA || buf_sz == 0 {
-        return 0;
+    if buf_sz > 0 {
+        // SAFETY: `scratch` is 8-byte aligned and sized for `buf_sz` bytes.
+        let rc = unsafe {
+            PdhGetRawCounterArrayW(
+                ch,
+                &mut buf_sz,
+                &mut item_cnt,
+                scratch.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(),
+            )
+        };
+        if rc == 0 {
+            if item_cnt == 0 {
+                return &[];
+            }
+            let max_items = (scratch.len() * std::mem::size_of::<u64>())
+                / std::mem::size_of::<PDH_RAW_COUNTER_ITEM_W>().max(1);
+            let n = (item_cnt as usize).min(max_items);
+            // SAFETY: `PdhGetRawCounterArrayW` populated `n` valid items inside `scratch`.
+            return unsafe {
+                std::slice::from_raw_parts(scratch.as_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(), n)
+            };
+        }
+        if rc != PDH_MORE_DATA || buf_sz == 0 {
+            return &[];
+        }
+    } else {
+        // SAFETY: probe buffer size for wildcard PDH counter array.
+        let rc =
+            unsafe { PdhGetRawCounterArrayW(ch, &mut buf_sz, &mut item_cnt, std::ptr::null_mut()) };
+        if rc != PDH_MORE_DATA || buf_sz == 0 {
+            return &[];
+        }
     }
-    let elem_sz = std::mem::size_of::<PDH_RAW_COUNTER_ITEM_W>().max(1);
-    let len = (buf_sz as usize) / elem_sz + 8;
-    let mut raw_bytes: Vec<u8> = vec![0u8; len * elem_sz];
-    let mut act_sz = raw_bytes.len() as u32;
-    // SAFETY: `raw_bytes` buffer is sized generously >= requested `buf_sz`.
+
+    let need_u64 = (buf_sz as usize).div_ceil(8) + 32;
+    if scratch.len() < need_u64 {
+        scratch.resize(need_u64, 0);
+    }
+    let mut act_sz = (scratch.len() * std::mem::size_of::<u64>()) as u32;
+    item_cnt = 0;
+    // SAFETY: `scratch` is 8-byte aligned and resized >= requested `buf_sz`.
     let rc2 = unsafe {
         PdhGetRawCounterArrayW(
             ch,
             &mut act_sz,
             &mut item_cnt,
-            raw_bytes.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(),
+            scratch.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(),
         )
     };
     if rc2 != 0 || item_cnt == 0 {
-        return 0;
+        return &[];
     }
-    let items_ptr = raw_bytes.as_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>();
-    // SAFETY: `PdhGetRawCounterArrayW` populated `item_cnt` valid items inside `raw_bytes`.
-    let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_cnt as usize) };
+    let max_items = (scratch.len() * std::mem::size_of::<u64>())
+        / std::mem::size_of::<PDH_RAW_COUNTER_ITEM_W>().max(1);
+    let n = (item_cnt as usize).min(max_items);
+    // SAFETY: `PdhGetRawCounterArrayW` populated `n` valid items inside `scratch`.
+    unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(), n) }
+}
+
+fn collect_sum_array(ch: PDH_HCOUNTER, scratch: &mut Vec<u64>) -> i64 {
     let mut sum = 0i64;
-    for it in slice {
+    for it in fetch_pdh_array_into(ch, scratch) {
         sum = sum.saturating_add(it.RawValue.FirstValue.max(0));
     }
     sum
@@ -303,63 +444,46 @@ fn read_raw_scalar(ch: PDH_HCOUNTER) -> RawCounterSample {
     }
 }
 
-fn collect_disk_array(key: &str, ch: PDH_HCOUNTER, disks: &mut HashMap<String, DiskRawSample>) {
-    let mut buf_sz = 0u32;
-    let mut item_cnt = 0u32;
-    // SAFETY: probe buffer size for wildcard PDH counter array.
-    let rc =
-        unsafe { PdhGetRawCounterArrayW(ch, &mut buf_sz, &mut item_cnt, std::ptr::null_mut()) };
-    if rc != PDH_MORE_DATA || buf_sz == 0 {
-        return;
-    }
-    let elem_sz = std::mem::size_of::<PDH_RAW_COUNTER_ITEM_W>().max(1);
-    let len = (buf_sz as usize) / elem_sz + 8;
-    let mut raw_bytes: Vec<u8> = vec![0u8; len * elem_sz];
-    let mut act_sz = raw_bytes.len() as u32;
-    // SAFETY: `raw_bytes` buffer is aligned/sized generously >= requested `buf_sz`.
-    let rc2 = unsafe {
-        PdhGetRawCounterArrayW(
-            ch,
-            &mut act_sz,
-            &mut item_cnt,
-            raw_bytes.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>(),
-        )
-    };
-    if rc2 != 0 || item_cnt == 0 {
-        return;
-    }
-    let items_ptr = raw_bytes.as_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>();
-    // SAFETY: `PdhGetRawCounterArrayW` populated `item_cnt` valid items inside `raw_bytes`.
-    let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_cnt as usize) };
-    for it in slice {
+fn collect_disk_array(
+    key: PdhCounterKey,
+    ch: PDH_HCOUNTER,
+    scratch: &mut Vec<u64>,
+    disks: &mut HashMap<String, DiskRawSample>,
+) {
+    for it in fetch_pdh_array_into(ch, scratch) {
         if it.szName.is_null() {
             continue;
         }
-        // SAFETY: `szName` points to NUL-terminated UTF-16 string stored inside `raw_bytes`.
+        // SAFETY: `szName` points to NUL-terminated UTF-16 string stored inside `scratch`.
         let name = unsafe { wide_ptr_to_string(it.szName) };
         if name.is_empty() || name == "_Total" {
             continue;
         }
         let ts = ((it.RawValue.TimeStamp.dwHighDateTime as u64) << 32)
             | (it.RawValue.TimeStamp.dwLowDateTime as u64);
-        let entry = disks.entry(name.clone()).or_insert_with(|| DiskRawSample {
-            name,
-            ..Default::default()
-        });
+        let entry = if let Some(existing) = disks.get_mut(&name) {
+            existing
+        } else {
+            let key_clone = name.clone();
+            disks.entry(key_clone).or_insert_with(|| DiskRawSample {
+                name,
+                ..Default::default()
+            })
+        };
         entry.ts_100ns = ts;
         match key {
-            "d_idle" => entry.idle_100ns = it.RawValue.FirstValue,
-            "d_rbytes" => entry.read_bytes = it.RawValue.FirstValue,
-            "d_wbytes" => entry.write_bytes = it.RawValue.FirstValue,
-            "d_rlat" => {
+            PdhCounterKey::DiskIdle => entry.idle_100ns = it.RawValue.FirstValue,
+            PdhCounterKey::DiskReadBytes => entry.read_bytes = it.RawValue.FirstValue,
+            PdhCounterKey::DiskWriteBytes => entry.write_bytes = it.RawValue.FirstValue,
+            PdhCounterKey::DiskReadLat => {
                 entry.avg_read_ticks = it.RawValue.FirstValue;
                 entry.avg_read_base = it.RawValue.SecondValue;
             }
-            "d_wlat" => {
+            PdhCounterKey::DiskWriteLat => {
                 entry.avg_write_ticks = it.RawValue.FirstValue;
                 entry.avg_write_base = it.RawValue.SecondValue;
             }
-            "d_qlen" => entry.queue_len = it.RawValue.FirstValue,
+            PdhCounterKey::DiskQueueLen => entry.queue_len = it.RawValue.FirstValue,
             _ => {}
         }
     }
@@ -544,11 +668,28 @@ pub fn compute_mem_cache_delta(
     let sb_pin = nz(cfg.standby_pages_in_warn, 500.0);
     let copy_warn = nz(cfg.copy_hit_warn_pct, 70.0);
 
+    let tot_gb = {
+        static TOTAL_GB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *TOTAL_GB.get_or_init(|| {
+            if let Ok(mem) = super::os_cpu::query_os_memory_quick() {
+                if mem.total_gb > 0.5 {
+                    return mem.total_gb;
+                }
+            }
+            32.0
+        })
+    };
+    let press_free_lim = (tot_gb * 0.12).clamp(1.5, 6.0);
+    let tight_free_lim = (tot_gb * 0.20).clamp(2.5, 10.0);
+    let cold_free_lim = (tot_gb * 0.24).clamp(3.0, 12.0);
+    let cold_fz_lim = (tot_gb * 0.12).clamp(1.5, 6.0);
+
     let sb_squeezed = standby_gb < sb_warn && free_zero_gb < sb_max_fz && free_gb < sb_max_av;
-    let under_pressure = free_gb < 6.0 || commit_pct >= 80.0 || sb_squeezed;
-    let standby_tight = standby_gb < cold_sb_min && free_gb < 10.0;
+    let under_pressure = free_gb < press_free_lim || commit_pct >= 80.0 || sb_squeezed;
+    let standby_tight = standby_gb < cold_sb_min && free_gb < tight_free_lim;
     let ample_standby = standby_gb >= cold_sb_min && free_gb >= cold_sb_min && commit_pct < 80.0;
-    let cold_no_pressure = free_gb >= 12.0 && commit_pct < 55.0 && free_zero_gb >= 6.0;
+    let cold_no_pressure =
+        free_gb >= cold_free_lim && commit_pct < 55.0 && free_zero_gb >= cold_fz_lim;
     let severe_copy_miss = !cold_no_pressure
         && !ample_standby
         && copy_read_active

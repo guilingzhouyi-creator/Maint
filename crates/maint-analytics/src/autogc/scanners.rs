@@ -371,13 +371,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             continue;
         }
         for raw_wt in &ad.worktree_dirs {
-            let exp = expand_env_vars(raw_wt.trim());
-            let wt_p =
-                if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
-                    home.join(rest.replace('/', r"\"))
-                } else {
-                    PathBuf::from(exp)
-                };
+            let wt_p = maint_core::expand_home_and_env(raw_wt, home);
             if wt_p.is_dir() && !scan_roots.iter().any(|(existing, _)| existing == &wt_p) {
                 scan_roots.push((wt_p, 6usize));
             }

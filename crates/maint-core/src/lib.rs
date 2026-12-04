@@ -18,8 +18,9 @@ pub mod sync;
 pub mod version;
 
 pub use arena::{
-    group_sorted_collisions, partition_duplicates_by, CompactName, GuardedTarget, InlineText,
-    PathNodeId, PathTrieArena, StringInterner, SymId, Unchecked, Validated,
+    group_sorted_collisions, partition_duplicates_by, CompactName, FastBuildHasher, FastHashMap,
+    FastHashSet, GuardedTarget, InlineText, PathNodeId, PathTrieArena, StringInterner, SymId,
+    Unchecked, Validated,
 };
 pub use capabilities::{
     build_capability_registry, init_maint_home, init_maint_home_with_network, CapabilityRegistry,
@@ -38,13 +39,14 @@ pub use changelog::{
     rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
 pub use config::{
-    catalog, expand_env_vars, normalize_win_path, AgentAdapterSpec, CleanBehaviorCfg,
-    ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
-    DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry,
-    GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg, InferenceGovCfg, LocaleTriplet,
-    LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec, OrphanPruneRuleSpec, OutPaths,
-    PathPrefixTrie, Policy, PortsConfig, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg,
-    ScheduledTaskTemplateSpec, TasksCatalogCfg, WslGovCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    catalog, expand_env_vars, expand_home_and_env, normalize_win_path, AgentAdapterSpec,
+    CleanBehaviorCfg, ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec,
+    DeployPipelineCfg, DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg,
+    ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
+    InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
+    OrphanPruneRuleSpec, OutPaths, PathPrefixTrie, Policy, PortsConfig, RepoPaths, RuntimeMonCfg,
+    RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg, WslGovCfg, DEFAULT_OUT_DIR,
+    DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -61,6 +63,8 @@ pub use manual::{
 };
 pub use math::{
     format_utc_iso, now_iso_utc, percent_decode, round_n, sort_by_f64_key, sort_f64_by_total,
+    unix_secs_to_filetime_100ns, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB,
+    FILETIME_TICKS_PER_SEC, UNIX_EPOCH_IN_FILETIME_SECS,
 };
 pub use pal::{
     with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
@@ -68,12 +72,12 @@ pub use pal::{
     UnprivilegedPort,
 };
 pub use pool::{
-    all_core_pool_stats, cached_doh_config, cached_governance_matrix, cached_ports_config,
-    global_aligned_u64_pool, global_doh_cache, global_governance_cache, global_io_buffer_pool,
-    global_path_vec_pool, global_policy_pool, global_ports_cache, global_regex_pool,
-    global_u16_scratch_pool, AlignedU64Pool, ByteBufferPool, CachedSnapshot, ConfigSnapshotCache,
-    ConfigSnapshotPool, CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats,
-    PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
+    all_core_pool_stats, cached_doh_config, cached_governance_matrix, cached_logging_policy,
+    cached_ports_config, global_aligned_u64_pool, global_doh_cache, global_governance_cache,
+    global_io_buffer_pool, global_logging_policy_cache, global_path_vec_pool, global_policy_pool,
+    global_ports_cache, global_regex_pool, global_u16_scratch_pool, AlignedU64Pool, ByteBufferPool,
+    CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool, CorePoolsSummary, ObjectPool,
+    PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
 };
 pub use probe_ir::{
     evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, project_target, MatchedLeaf,

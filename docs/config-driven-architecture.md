@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-03 (`v0.14.0+`)
+> Last Verified: 2026-12-04 (`v0.14.3+`)
 >
 > `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -16,7 +16,7 @@ Every `<MAINT_HOME>\config\` directory separates **portable baseline defaults** 
 | :--- | :--- | :--- | :--- |
 | `policy.json` | Thresholds, schedules, AutoGC, `network_profile`, adapters | Portable SSOT baseline | `global_policy_pool().snapshot_for(home)` |
 | `policy.local.json` | Dev Drive root (`dev_drive_root`), extra protected paths, custom zones/rules/AutoGC paths, preset overrides | **Host-local** (preserved on upgrades) | Deep JSON merge over `policy.json` |
-| `logging-policy.json` (+ `.local.json`) | Log rotation, retention, sensitive redaction | Portable + host overlay | Merged alongside policy |
+| `logging-policy.json` (+ `.local.json`) | Log rotation, retention, sensitive redaction | Portable + host overlay | `cached_logging_policy(home)` (`GLOBAL_LOGGING_POLICY_CACHE`) |
 | `governance-matrix.json` | Canonical metadata for all `22` `CON-*` rules | Portable SSOT (`ssot_drift` tested) | `cached_governance_matrix` |
 | `elevation-registry.json` | Capability-derived registered elevated tasks | Host capability derived | `ElevationRegistry::load` |
 | `ports.json` (+ `dns-doh-config.json`) | Optional normalized port roles, bindings, DoH templates | **Created only when opted in** | `cached_ports_config`, `cached_doh_config` |
@@ -25,6 +25,7 @@ Every `<MAINT_HOME>\config\` directory separates **portable baseline defaults** 
 - **Machine-Agnostic Core (`Policy::default()`)**: Ships with empty host-specific paths (`dev_drive_root: ""`, `manual_path: ""`) and `network_profile.enabled = false`.
 - **Upgrades Preserve User State**: `maint deploy` never overwrites existing `config\policy.json`, `config\policy.local.json`, or `config\logging-policy.local.json`.
 - **Fail-Closed Path Guard (`PathPrefixTrie`)**: Mutations require `protected_prefixes` to be non-empty; every target resolves and checks `O(depth)` component-wise case-insensitive prefix matching inside `PathPrefixTrie` (`crates/maint-core/src/config/prefix_trie.rs`) before any deletion or extent clone.
+- **Unified Expansion, SSOT Thresholds & Dynamic CLI Schema**: All adapter/rule paths resolve through `expand_home_and_env` (`maint-core`), health/spike/trend defaults live canonically in `ThresholdsCfg`/`RuntimeMonCfg`/`Policy::resolved_*`, and MCP/agent CLI schema introspection derives dynamically via `clap::CommandFactory`.
 
 ---
 
@@ -55,18 +56,18 @@ To guarantee zero-copy hot reads, thread safety, and testability across platform
 
 ### Bounded Config Caching (`ConfigSnapshotCache<T>`)
 - `crates/maint-core/src/pool.rs` provides a generic `Arc<T>` snapshot cache indexed by home path and guarded by mtime/size/content checks (`PoolStats` tracks hits, misses, and bounded evictions).
-- `Policy`, `PortsConfig`, `DnsDohConfig`, and `GovernanceMatrix` share this primitive, calling `.invalidate(...)` whenever `maint_net_config`, `maint_zones`, or `maint_extensions` commits an atomic config update.
+- `Policy`, `LoggingPolicy`, `PortsConfig`, `DnsDohConfig`, and `GovernanceMatrix` share this primitive, while `update_policy_local_overlay` guarantees atomic `policy.local.json` writes followed by `.force_reload(...)` across `maint_zones`, `maint_extensions`, `maint_net_config`, and `maint zones`.
 
 ### Lock-Safe Typed Buffer & Regex Pools (`ObjectPool<T>`)
 Hot paths reuse pre-allocated heap buffers instead of reallocating per syscall or rule:
 - `AlignedU64Pool`: 8-byte aligned `Vec<u64>` slabs for Win32 `FileIdBothDirectoryInfo` and `NtQuerySystemInformation`.
 - `U16ScratchPool`: wide UTF-16 path scratch buffers (`to_extended_wide_into`).
 - `ByteBufferPool`: WinHTTP & log streaming chunks.
-- `RegexPool`: compiled regex deduplication across catalog rules and redaction rules.
+- `RegexPool`: compiled regex deduplication across catalog rules, `LoggingPolicy::validate`, and redaction rules.
 
 ### Typed Guarded Paths & Compact Interning (`arena.rs`)
 - **Typestate Wrappers (`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`)**: Enforces compile-time separation between unverified user/config paths and paths cleared by `PathPrefixTrie`.
-- **Stack Strings (`InlineText<N>`) & Zero-SipHash Tables (`U64PassBuild`)**: Avoid heap churn during high-frequency process/path lookups.
+- **Stack Strings (`InlineText<N>` with `Borrow<str>`) & Fast Non-Cryptographic Hasher (`FastHashMap` / `FastHashSet`)**: Eliminate heap churn and SipHash overhead during MFT `FileId` dedup, edge-hash maps, and high-frequency process/path lookups.
 
 ### Declarative Probe IR & Projections (`probe_ir.rs`)
 All filesystem discovery and cleanup rules share a pure intermediate representation decoupled from Win32 I/O:

@@ -28,16 +28,7 @@ pub fn query_current_windows_tz() -> String {
     String::from_utf16_lossy(&dtzi.StandardName[..std_len])
 }
 
-struct TokenHandleGuard(windows_sys::Win32::Foundation::HANDLE);
-
-impl Drop for TokenHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: owns token handle opened by `OpenProcessToken`.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
-        }
-    }
-}
+use crate::os_env::OwnedWinHandle as TokenHandleGuard;
 
 fn enable_time_zone_privilege() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, LUID};

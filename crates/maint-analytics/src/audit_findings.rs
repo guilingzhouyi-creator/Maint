@@ -97,11 +97,8 @@ fn make_finding(f: FindingInput<'_>) -> AuditFinding {
 }
 
 fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
-    const UNIX_EPOCH_IN_FILETIME_SECS: i64 = 11_644_473_600;
     let cut = chrono::Utc::now() - chrono::Duration::days(days.max(1));
-    let cut_ft = u64::try_from(cut.timestamp().saturating_add(UNIX_EPOCH_IN_FILETIME_SECS))
-        .unwrap_or(0)
-        .saturating_mul(10_000_000);
+    let cut_ft = maint_core::unix_secs_to_filetime_100ns(cut.timestamp());
     let entries = list_top_level_entries_win32(temp_dir);
     let mut tot = 0u64;
     let mut old_cnt = 0usize;
@@ -255,7 +252,10 @@ fn scan_blind_spot_dirs(
     appdata: &str,
     known_skip: &HashSet<&str>,
 ) -> Vec<AuditFinding> {
-    let min_bytes: u64 = 250 * 1024 * 1024;
+    let min_bytes: u64 = policy
+        .thresholds
+        .resolved_rule_default_min_mb()
+        .saturating_mul(1_048_576);
     let installed_cell: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let get_installed = || {
         installed_cell.get_or_init(|| {
@@ -577,7 +577,11 @@ pub fn scan_audit_findings_dynamic(
                         return None;
                     }
                     if let Some(trig_gb) = r.trigger_gb {
-                        if (b as f64 / 1_073_741_824.0) < trig_gb && r.approval != "只报告" {
+                        let b_gb = b as f64 / maint_core::math::BYTES_PER_GIB;
+                        if b_gb < trig_gb
+                            && !r.approval.eq_ignore_ascii_case("report-only")
+                            && r.approval != "只报告"
+                        {
                             // Below trigger_gb -> keep informational only if >= configured min, else skip noise
                             if b < rule_default_min_bytes {
                                 return None;
@@ -592,7 +596,7 @@ pub fn scan_audit_findings_dynamic(
                         && b > 0
                         && !ev.is_protected
                         && r.trigger_gb
-                            .is_none_or(|tg| (b as f64 / 1_073_741_824.0) >= tg);
+                            .is_none_or(|tg| (b as f64 / maint_core::math::BYTES_PER_GIB) >= tg);
                     Some((
                         r.zone_id.clone(),
                         r.project(
@@ -646,14 +650,7 @@ pub fn scan_audit_findings_dynamic(
                 continue;
             }
             for raw_sp in &ad.store_paths {
-                let exp = maint_core::config::expand_env_vars(raw_sp.trim());
-                let base = if let Some(rest) =
-                    exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\"))
-                {
-                    env.home.join(rest.replace('/', r"\"))
-                } else {
-                    PathBuf::from(exp)
-                };
+                let base = maint_core::expand_home_and_env(raw_sp, &env.home);
                 for rel in ad.db_rel.split('|') {
                     let r = rel.trim();
                     if r.is_empty() {

@@ -326,6 +326,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let delta_since = record_audit_history(&AuditHistoryInput {
         hist_path: &hist_path,
         log_dir: &log_dir,
+        main_dir: opts.main_dir,
         scope: opts.scope,
         policy: &policy,
         hw: &hw,

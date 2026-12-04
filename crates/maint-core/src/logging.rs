@@ -1,4 +1,4 @@
-use crate::config::{expand_env_vars, LoggingPolicy};
+use crate::config::expand_env_vars;
 use crate::error::{MaintError, Result};
 use crate::pal::LockPort;
 use crate::redaction::{redact_json_value, redact_text};
@@ -46,7 +46,7 @@ impl LogLevel {
 
 #[derive(Serialize)]
 struct MaintEventRecord<'a> {
-    ts: String,
+    ts: &'a str,
     level: &'static str,
     component: &'a str,
     event: &'a str,
@@ -54,7 +54,7 @@ struct MaintEventRecord<'a> {
     op_id: &'a str,
     pid: u32,
     elevated: bool,
-    message: String,
+    message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<&'a Value>,
 }
@@ -78,9 +78,9 @@ pub fn write_maint_event_with(
     lock: &dyn LockPort,
     elevated: bool,
 ) -> Result<()> {
-    let cfg = LoggingPolicy::load_or_default(ev.main_dir);
+    let cfg = crate::cached_logging_policy(ev.main_dir);
     let log_dir = match ev.out_dir {
-        Some(d) => d.join("logs"),
+        Some(d) => d.join(crate::config::catalog::DIR_LOGS),
         None => PathBuf::from(expand_env_vars(&cfg.log_dir)),
     };
     if !log_dir.exists() {
@@ -97,14 +97,14 @@ pub fn write_maint_event_with(
         val
     });
     let rec = MaintEventRecord {
-        ts: now_iso.clone(),
+        ts: &now_iso,
         level: ev.level.as_str(),
         component: ev.component,
         event: ev.event,
         op_id: ev.op_id,
         pid: std::process::id(),
         elevated,
-        message: clean_msg.clone(),
+        message: &clean_msg,
         data: clean_data.as_ref(),
     };
     let mut json_line = serde_json::to_string(&rec)?;
@@ -253,7 +253,7 @@ pub fn rotate_log_file(
         regex::escape(&stem),
         regex::escape(&ext)
     );
-    if let Ok(rx) = Regex::new(&arch_rx_str) {
+    if let Ok(rx) = crate::global_regex_pool().get_or_compile(&arch_rx_str) {
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut matched: Vec<(std::time::SystemTime, PathBuf)> = entries
                 .filter_map(|e| e.ok())

@@ -275,6 +275,153 @@ pub fn snapshot_process_names() -> Vec<WinProcessName> {
     out
 }
 
+fn compile_ascii_ci_patterns(cfg_names: &[String], exact_fallback: &[&str]) -> (Vec<String>, bool) {
+    if cfg_names.is_empty() {
+        return (
+            exact_fallback
+                .iter()
+                .map(|s| (*s).to_ascii_lowercase())
+                .collect(),
+            true,
+        );
+    }
+    let pats = cfg_names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (pats, false)
+}
+
+#[inline]
+fn exe_matches_ci(name_lower: &str, pats: &[String], exact_only: bool) -> bool {
+    if exact_only {
+        pats.iter().any(|p| name_lower == p)
+    } else {
+        pats.iter().any(|p| name_lower.contains(p.as_str()))
+    }
+}
+
+fn for_each_toolhelp_exe_lower(mut visitor: impl FnMut(u32, &str) -> bool) {
+    // SAFETY: read-only ToolHelp snapshot closed before return.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == (-1isize as HANDLE) {
+        return;
+    }
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut raw_stack = [0u8; 260];
+    let mut lower_stack = [0u8; 260];
+    // SAFETY: `pe.dwSize` initialized; `snap` valid.
+    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+        loop {
+            let end = pe
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(pe.szExeFile.len());
+            let wslice = &pe.szExeFile[..end];
+            let keep_going = if let Some(n) = crate::simd_utf16::utf16_ascii_lower_to_stack(
+                wslice,
+                &mut raw_stack,
+                &mut lower_stack,
+            ) {
+                std::str::from_utf8(&lower_stack[..n])
+                    .map_or(true, |low| visitor(pe.th32ProcessID, low))
+            } else {
+                let low = String::from_utf16_lossy(wslice).to_ascii_lowercase();
+                visitor(pe.th32ProcessID, &low)
+            };
+            if !keep_going || unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+}
+
+/// Zero-heap-per-process ToolHelp matcher checking two process-name pattern groups in one OS snapshot.
+/// Returns `(any_first_matched, second_group_pids)`.
+#[must_use]
+pub fn match_process_names_dual_ci(
+    first_cfg: &[String],
+    first_exact_fallback: &[&str],
+    second_cfg: &[String],
+    second_exact_fallback: &[&str],
+) -> (bool, Vec<u32>) {
+    let (first_pats, first_exact) = compile_ascii_ci_patterns(first_cfg, first_exact_fallback);
+    let (second_pats, second_exact) = compile_ascii_ci_patterns(second_cfg, second_exact_fallback);
+    let mut first_hit = false;
+    let mut second_pids = Vec::new();
+    for_each_toolhelp_exe_lower(|pid, low_str| {
+        if !first_hit && exe_matches_ci(low_str, &first_pats, first_exact) {
+            first_hit = true;
+        }
+        if exe_matches_ci(low_str, &second_pats, second_exact) {
+            second_pids.push(pid);
+        }
+        true
+    });
+    (first_hit, second_pids)
+}
+
+/// Zero-heap-per-process ToolHelp matcher returning PIDs whose executable matches `cfg_names` (or `exact_fallback`).
+#[must_use]
+pub fn find_matching_process_pids_ci(cfg_names: &[String], exact_fallback: &[&str]) -> Vec<u32> {
+    let (pats, exact_only) = compile_ascii_ci_patterns(cfg_names, exact_fallback);
+    if pats.is_empty() {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    for_each_toolhelp_exe_lower(|pid, low_str| {
+        if exe_matches_ci(low_str, &pats, exact_only) {
+            pids.push(pid);
+        }
+        true
+    });
+    pids
+}
+
+/// Zero-heap ToolHelp liveness check for a single `pid`.
+#[must_use]
+pub fn is_pid_alive_fast(target_pid: u32) -> bool {
+    if target_pid <= 4 {
+        return false;
+    }
+    let mut alive = false;
+    for_each_toolhelp_exe_lower(|pid, _| {
+        if pid == target_pid {
+            alive = true;
+            return false;
+        }
+        true
+    });
+    alive
+}
+
+/// Zero-heap-per-process ToolHelp predicate returning whether any process matches `cfg_names` (or `exact_fallback`).
+#[must_use]
+pub fn any_process_matches_ci(cfg_names: &[String], exact_fallback: &[&str]) -> bool {
+    let (pats, exact_only) = compile_ascii_ci_patterns(cfg_names, exact_fallback);
+    if pats.is_empty() {
+        return false;
+    }
+    let mut hit = false;
+    for_each_toolhelp_exe_lower(|_pid, low_str| {
+        if exe_matches_ci(low_str, &pats, exact_only) {
+            hit = true;
+            return false;
+        }
+        true
+    });
+    hit
+}
+
 /// Fast single-pass kernel (primary) + ToolHelp (fallback) snapshot covering Protected/System processes plus I/O & paths.
 pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
     let mut out = query_nt_processes(None);
@@ -819,30 +966,40 @@ pub struct ProcPerfRates {
 /// Single-pass user-mode baseline for CPU ms, page faults, and cumulative I/O transfer bytes.
 #[must_use]
 pub fn snapshot_proc_perf_baseline() -> HashMap<u32, ProcPerfBaseline> {
-    let mut cur = snapshot_processes(false);
+    let soa = snapshot_processes_soa();
     let io_map = snapshot_process_io_bytes();
-    let mut out = HashMap::with_capacity(cur.len());
-    for p in cur.drain(..) {
-        if p.pid <= 4 {
+    let mut out = HashMap::with_capacity(soa.len());
+    for i in 0..soa.len() {
+        let pid = soa.pids[i];
+        if pid <= 4 {
             continue;
         }
         out.insert(
-            p.pid,
+            pid,
             ProcPerfBaseline {
-                cpu_total_ms: p.cpu_total_ms,
-                page_faults: p.page_faults,
-                io_bytes: io_map.get(&p.pid).copied().unwrap_or(0),
+                cpu_total_ms: f64::from(soa.cpu_total_ms[i]),
+                page_faults: soa.page_faults[i],
+                io_bytes: io_map.get(&pid).copied().unwrap_or(0),
             },
         );
     }
     out
 }
 
-/// Compute top CPU%, page-faults/sec, I/O MB/s, and GUI (GDI+USER) object holders from two snapshots.
-#[must_use]
-pub fn compute_proc_perf_deltas(
+struct PerfSampleRow<'a> {
+    pid: u32,
+    name: &'a str,
+    cpu_total_ms: f64,
+    page_faults: u32,
+    io_total_bytes: u64,
+    gdi_objects: u32,
+    user_objects: u32,
+}
+
+fn compute_proc_perf_deltas_iter<'a>(
     pre: &HashMap<u32, ProcPerfBaseline>,
-    procs: &[WinProcessInfo],
+    rows: impl Iterator<Item = PerfSampleRow<'a>>,
+    procs_len: usize,
     elapsed_sec: f64,
     logical_cores: u32,
 ) -> ProcPerfRates {
@@ -853,13 +1010,13 @@ pub fn compute_proc_perf_deltas(
     let mut fault_rates: Vec<(f64, u32, &str)> = Vec::new();
     let mut gui_ranks: Vec<(u32, u32, u32, u32, &str)> = Vec::new();
     let mut io_bytes_map = HashMap::with_capacity(pre.len());
-    let mut activity_by_pid = HashMap::with_capacity(procs.len());
+    let mut activity_by_pid = HashMap::with_capacity(procs_len);
 
     for (&pid, b) in pre {
         io_bytes_map.insert(pid, b.io_bytes);
     }
 
-    for p in procs {
+    for p in rows {
         if p.pid <= 4 {
             continue;
         }
@@ -871,8 +1028,7 @@ pub fn compute_proc_perf_deltas(
         let Some(prev) = pre.get(&p.pid) else {
             continue;
         };
-        let cur_io = p.io_read_bytes.saturating_add(p.io_write_bytes);
-        let d_io = cur_io.saturating_sub(prev.io_bytes);
+        let d_io = p.io_total_bytes.saturating_sub(prev.io_bytes);
         let mb_sec = round_n((d_io as f64 / 1_048_576.0) / dt, 1);
         if mb_sec >= 0.1 {
             io_rates.push((mb_sec, p.pid, stem));
@@ -938,6 +1094,50 @@ pub fn compute_proc_perf_deltas(
         io_bytes_map,
         activity_by_pid,
     }
+}
+
+/// Compute top CPU%, page-faults/sec, I/O MB/s directly from [`ProcessTableSoA`] without AoS conversion.
+#[must_use]
+pub fn compute_proc_perf_deltas_soa(
+    pre: &HashMap<u32, ProcPerfBaseline>,
+    procs: &ProcessTableSoA,
+    io_t1: &HashMap<u32, u64>,
+    elapsed_sec: f64,
+    logical_cores: u32,
+) -> ProcPerfRates {
+    let rows = (0..procs.len()).map(|i| {
+        let pid = procs.pids[i];
+        PerfSampleRow {
+            pid,
+            name: procs.names[i].as_str(),
+            cpu_total_ms: f64::from(procs.cpu_total_ms[i]),
+            page_faults: procs.page_faults[i],
+            io_total_bytes: io_t1.get(&pid).copied().unwrap_or(0),
+            gdi_objects: 0,
+            user_objects: 0,
+        }
+    });
+    compute_proc_perf_deltas_iter(pre, rows, procs.len(), elapsed_sec, logical_cores)
+}
+
+/// Compute top CPU%, page-faults/sec, I/O MB/s, and GUI (GDI+USER) object holders from two snapshots.
+#[must_use]
+pub fn compute_proc_perf_deltas(
+    pre: &HashMap<u32, ProcPerfBaseline>,
+    procs: &[WinProcessInfo],
+    elapsed_sec: f64,
+    logical_cores: u32,
+) -> ProcPerfRates {
+    let rows = procs.iter().map(|p| PerfSampleRow {
+        pid: p.pid,
+        name: &p.name,
+        cpu_total_ms: p.cpu_total_ms,
+        page_faults: p.page_faults,
+        io_total_bytes: p.io_read_bytes.saturating_add(p.io_write_bytes),
+        gdi_objects: p.gdi_objects,
+        user_objects: p.user_objects,
+    });
+    compute_proc_perf_deltas_iter(pre, rows, procs.len(), elapsed_sec, logical_cores)
 }
 
 #[cfg(test)]

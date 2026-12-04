@@ -213,11 +213,15 @@ pub fn run_wsl_safe_clean(
     dry_run: bool,
     only_if_running: bool,
 ) -> Result<WslCleanReport> {
-    let distro = if policy.wsl_governor.distro.trim().is_empty() {
-        "Ubuntu"
-    } else {
-        policy.wsl_governor.distro.trim()
+    let Some(resolved_distro) = crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro)
+    else {
+        return Ok(WslCleanReport {
+            skipped: true,
+            skip_reason: "no_wsl_distro_installed".to_owned(),
+            ..Default::default()
+        });
     };
+    let distro = resolved_distro.as_str();
     if only_if_running && !is_wsl_distro_running(distro) {
         return Ok(WslCleanReport {
             skipped: true,

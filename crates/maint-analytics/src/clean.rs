@@ -547,15 +547,9 @@ pub fn prune_sqlite_event_table(_db_path: &Path, _dry_run: bool) -> Result<(u64,
     Ok((0, 0, 0, true))
 }
 
+#[inline]
 fn expand_clean_adapter_path(raw: &str, home: &str) -> PathBuf {
-    let exp = expand_env_vars(raw.trim());
-    if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
-        return rest
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty())
-            .fold(PathBuf::from(home), |acc, seg| acc.join(seg));
-    }
-    PathBuf::from(exp)
+    maint_core::expand_home_and_env(raw, Path::new(home))
 }
 
 fn clean_a5_agent_sqlite_events(ctx: &mut CleanRunCtx<'_>) {

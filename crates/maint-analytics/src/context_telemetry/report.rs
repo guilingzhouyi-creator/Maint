@@ -168,7 +168,7 @@ pub fn invoke_context_audit(
         .unwrap_or_default();
 
     let compact = json!({
-        "schemaVersion": 4,
+        "schemaVersion": super::probes::CONTEXT_SCHEMA_VERSION,
         "generatedAt": gen_at,
         "verdict": verdict,
         "constraints": [con01, con02, con03, con04],

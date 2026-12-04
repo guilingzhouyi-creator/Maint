@@ -1,4 +1,4 @@
-use super::trend_io::{avg_opt, max_opt, min_opt};
+use super::trend_io::avg_opt;
 use super::types::{
     DailyMcPoint, HourlyMcPoint, McBootBaseline, McDriver, McSpikeRecord, McThresholds, TrendPt,
 };
@@ -31,14 +31,15 @@ pub(super) fn build_series_and_drivers(
         sum_mb: f64,
         max_mb: f64,
     }
-    let mut drv_acc: HashMap<String, DrvAcc> = HashMap::new();
+    let mut drv_acc: maint_core::FastHashMap<String, DrvAcc> = maint_core::FastHashMap::default();
+    let mut row_fam_sum: maint_core::FastHashMap<&str, f64> = maint_core::FastHashMap::default();
     for pt in win_trend {
-        let mut row_fam_sum: HashMap<String, f64> = HashMap::new();
+        row_fam_sum.clear();
         for tok in &pt.top3 {
             if let Some((head, mb_s)) = tok.rsplit_once(':') {
                 if let Some((fam, _)) = head.split_once('#') {
                     if let Ok(mv) = mb_s.trim_end_matches('M').parse::<f64>() {
-                        *row_fam_sum.entry(fam.to_owned()).or_insert(0.0) += mv;
+                        *row_fam_sum.entry(fam).or_insert(0.0) += mv;
                     }
                 }
             }
@@ -47,7 +48,7 @@ pub(super) fn build_series_and_drivers(
             if let Some((fam, mb_s)) = ftok.split_once(':') {
                 if !fam.contains('#') {
                     if let Ok(mv) = mb_s.trim_end_matches('M').parse::<f64>() {
-                        let e = row_fam_sum.entry(fam.to_owned()).or_insert(0.0);
+                        let e = row_fam_sum.entry(fam).or_insert(0.0);
                         if mv > *e {
                             *e = mv;
                         }
@@ -57,15 +58,19 @@ pub(super) fn build_series_and_drivers(
         }
         let active_low = (pt.high_ops_copy || (pt.copy_active.is_none() && pt.likely_active_copy))
             && pt.copy_hit_pct.is_some_and(|h| h < cfg.copy_warn_pct);
-        for (fk, val_mb) in row_fam_sum {
-            let da = drv_acc.entry(fk.clone()).or_insert_with(|| DrvAcc {
-                family: fk,
-                trend_hits: 0,
-                spike_hits: 0,
-                low_hit_hits: 0,
-                sum_mb: 0.0,
-                max_mb: 0.0,
-            });
+        for (&fk, &val_mb) in &row_fam_sum {
+            let da = if let Some(existing) = drv_acc.get_mut(fk) {
+                existing
+            } else {
+                drv_acc.entry(fk.to_owned()).or_insert_with(|| DrvAcc {
+                    family: fk.to_owned(),
+                    trend_hits: 0,
+                    spike_hits: 0,
+                    low_hit_hits: 0,
+                    sum_mb: 0.0,
+                    max_mb: 0.0,
+                })
+            };
             da.trend_hits += 1;
             da.sum_mb += val_mb;
             if val_mb > da.max_mb {
@@ -149,52 +154,82 @@ pub(super) fn build_series_and_drivers(
     let mut hourly_series = Vec::new();
     for hk in hourly_keys.into_iter().skip(skip_h) {
         let grp = &hourly_map[&hk];
-        let high_ops_h: Vec<f64> = grp
-            .iter()
-            .filter(|p| p.high_ops_copy)
-            .filter_map(|p| p.copy_hit_pct)
-            .collect();
-        let exact_act_h: Vec<f64> = grp
-            .iter()
-            .filter(|p| {
-                (p.copy_active == Some(true) || (p.copy_active.is_none() && p.likely_active_copy))
-                    && p.copy_hit_pct.is_some()
-            })
-            .filter_map(|p| p.copy_hit_pct)
-            .collect();
-        let act_h = if !high_ops_h.is_empty() {
-            &high_ops_h
-        } else {
-            &exact_act_h
-        };
-        let act_h_cnt = if active_basis == "ops_gated_delta" {
-            high_ops_h.len()
-        } else {
-            exact_act_h.len()
-        };
-        let all_h: Vec<f64> = grp.iter().filter_map(|p| p.copy_hit_pct).collect();
-        let h_copy_avg = avg_opt(act_h, 1).or_else(|| avg_opt(&all_h, 1));
-        let h_copy_p10 = if !act_h.is_empty() {
-            quantile(act_h, 0.10)
-        } else {
-            h_copy_avg
-        };
-        let h_soft: Vec<f64> = grp.iter().filter_map(|p| p.soft_hit_pct).collect();
-        let h_sb: Vec<f64> = grp.iter().filter_map(|p| p.standby_gb).collect();
-        let h_sb_real: Vec<f64> = grp
-            .iter()
-            .filter(|p| !p.is_cold_empty)
-            .filter_map(|p| p.standby_gb)
-            .collect();
-        let h_fz: Vec<f64> = grp.iter().filter_map(|p| p.free_zero_gb).collect();
-        let h_u: Vec<f64> = grp.iter().map(|p| p.used_gb).collect();
-        let h_c: Vec<f64> = grp.iter().map(|p| p.commit_pct).collect();
-        let h_pin: Vec<f64> = grp.iter().map(|p| p.pages_in_sec).collect();
-        let h_comp: Vec<f64> = grp.iter().map(|p| p.comp_mb).collect();
+        #[derive(Default)]
+        struct HrAcc {
+            sum: f64,
+            min: f64,
+            max: f64,
+            cnt: usize,
+        }
+        impl HrAcc {
+            #[inline]
+            fn push(&mut self, v: f64) {
+                if self.cnt == 0 {
+                    self.min = v;
+                    self.max = v;
+                } else {
+                    self.min = self.min.min(v);
+                    self.max = self.max.max(v);
+                }
+                self.sum += v;
+                self.cnt += 1;
+            }
+            #[inline]
+            fn avg(&self, d: i32) -> Option<f64> {
+                (self.cnt > 0).then(|| round_n(self.sum / self.cnt as f64, d))
+            }
+            #[inline]
+            fn min(&self, d: i32) -> Option<f64> {
+                (self.cnt > 0).then(|| round_n(self.min, d))
+            }
+            #[inline]
+            fn max(&self, d: i32) -> Option<f64> {
+                (self.cnt > 0).then(|| round_n(self.max, d))
+            }
+        }
 
+        let mut high_ops_h: Vec<f64> = Vec::with_capacity(grp.len());
+        let mut exact_act_h: Vec<f64> = Vec::with_capacity(grp.len());
+        let mut all_copy = HrAcc::default();
+        let mut soft = HrAcc::default();
+        let mut sb = HrAcc::default();
+        let mut sb_real = HrAcc::default();
+        let mut fz = HrAcc::default();
+        let mut used = HrAcc::default();
+        let mut commit = HrAcc::default();
+        let mut pin = HrAcc::default();
+        let mut comp = HrAcc::default();
         let mut reg_cnts: HashMap<&str, usize> = HashMap::new();
         let mut drv_cnts: HashMap<&str, usize> = HashMap::new();
+
         for p in grp {
+            if let Some(ch) = p.copy_hit_pct {
+                all_copy.push(ch);
+                if p.high_ops_copy {
+                    high_ops_h.push(ch);
+                }
+                if p.copy_active == Some(true) || (p.copy_active.is_none() && p.likely_active_copy)
+                {
+                    exact_act_h.push(ch);
+                }
+            }
+            if let Some(v) = p.soft_hit_pct {
+                soft.push(v);
+            }
+            if let Some(v) = p.standby_gb {
+                sb.push(v);
+                if !p.is_cold_empty {
+                    sb_real.push(v);
+                }
+            }
+            if let Some(v) = p.free_zero_gb {
+                fz.push(v);
+            }
+            used.push(p.used_gb);
+            commit.push(p.commit_pct);
+            pin.push(p.pages_in_sec);
+            comp.push(p.comp_mb);
+
             *reg_cnts.entry(p.regime.as_str()).or_insert(0) += 1;
             if let Some(first_f) = p.top_fam3.first().and_then(|s| s.split(':').next()) {
                 if !first_f.contains('#') {
@@ -206,6 +241,22 @@ pub(super) fn build_series_and_drivers(
                 *drv_cnts.entry(first_p).or_insert(0) += 1;
             }
         }
+        let act_h = if !high_ops_h.is_empty() {
+            &high_ops_h
+        } else {
+            &exact_act_h
+        };
+        let act_h_cnt = if active_basis == "ops_gated_delta" {
+            high_ops_h.len()
+        } else {
+            exact_act_h.len()
+        };
+        let h_copy_avg = avg_opt(act_h, 1).or_else(|| all_copy.avg(1));
+        let h_copy_p10 = if !act_h.is_empty() {
+            quantile(act_h, 0.10)
+        } else {
+            h_copy_avg
+        };
         let dom_reg = reg_cnts
             .into_iter()
             .max_by_key(|kv| kv.1)
@@ -224,15 +275,15 @@ pub(super) fn build_series_and_drivers(
             active_copy_cnt: act_h_cnt,
             avg_copy_hit_pct: h_copy_avg,
             p10_copy_hit_pct: h_copy_p10,
-            avg_soft_hit_pct: avg_opt(&h_soft, 1),
-            avg_used_gb: avg_opt(&h_u, 2).unwrap_or(0.0),
-            max_used_gb: max_opt(&h_u, 2).unwrap_or(0.0),
-            avg_commit_pct: avg_opt(&h_c, 1).unwrap_or(0.0),
-            avg_standby_gb: avg_opt(&h_sb, 2),
-            min_standby_gb: min_opt(&h_sb_real, 2).or_else(|| min_opt(&h_sb, 2)),
-            min_free_zero_gb: min_opt(&h_fz, 2),
-            max_pages_in_sec: max_opt(&h_pin, 1).unwrap_or(0.0),
-            avg_comp_mb: avg_opt(&h_comp, 0).unwrap_or(0.0),
+            avg_soft_hit_pct: soft.avg(1),
+            avg_used_gb: used.avg(2).unwrap_or(0.0),
+            max_used_gb: used.max(2).unwrap_or(0.0),
+            avg_commit_pct: commit.avg(1).unwrap_or(0.0),
+            avg_standby_gb: sb.avg(2),
+            min_standby_gb: sb_real.min(2).or_else(|| sb.min(2)),
+            min_free_zero_gb: fz.min(2),
+            max_pages_in_sec: pin.max(1).unwrap_or(0.0),
+            avg_comp_mb: comp.avg(0).unwrap_or(0.0),
             spike_cnt: *spike_by_hour.get(&grp[0].hour_key).unwrap_or(&0),
             dominant_regime: dom_reg,
             top_driver: top_drv,

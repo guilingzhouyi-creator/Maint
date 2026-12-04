@@ -249,28 +249,18 @@ fn persist_autogc_paths_if_approved(
     approve: bool,
 ) -> anyhow::Result<Value> {
     use maint_core::config::local_overlay_path;
-    use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 
     let mutated = !dry_run && approve;
     let base_p = main_dir.join(catalog::REL_POLICY_JSON);
-    let local_p = local_overlay_path(&base_p)
-        .unwrap_or_else(|| main_dir.join(catalog::REL_POLICY_LOCAL_JSON));
+    let local_p = if mutated {
+        maint_core::pool::update_policy_local_overlay(
+            main_dir,
+            &[("registered_autogc_paths", serde_json::to_value(next_ag)?)],
+        )?
+    } else {
+        local_overlay_path(&base_p).unwrap_or_else(|| main_dir.join(catalog::REL_POLICY_LOCAL_JSON))
+    };
     if mutated {
-        let mut local_v: Value = if local_p.is_file() {
-            read_json_no_bom(&local_p)?
-        } else {
-            json!({})
-        };
-        if let Some(obj) = local_v.as_object_mut() {
-            obj.insert(
-                "registered_autogc_paths".to_owned(),
-                serde_json::to_value(next_ag)?,
-            );
-        }
-        write_atomic_utf8(
-            &local_p,
-            &format!("{}\n", serde_json::to_string_pretty(&local_v)?),
-        )?;
         let _ = NamedEvent::signal_existing(pol.hot_reload.resolved_user_reload_event());
         let _ = NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
     }

@@ -1,6 +1,8 @@
 //! Bounded kernel object, regex, buffer, and hot-reload configuration snapshot pools.
 
-use crate::config::{local_overlay_path, DnsDohConfig, GovernanceMatrix, Policy, PortsConfig};
+use crate::config::{
+    local_overlay_path, DnsDohConfig, GovernanceMatrix, LoggingPolicy, Policy, PortsConfig,
+};
 use crate::error::{MaintError, Result};
 use crate::sync::sha256_hex_file;
 use regex::Regex;
@@ -657,6 +659,7 @@ static GLOBAL_POLICY_POOL: OnceLock<ConfigSnapshotPool> = OnceLock::new();
 static GLOBAL_PORTS_CACHE: OnceLock<ConfigSnapshotCache<PortsConfig>> = OnceLock::new();
 static GLOBAL_DOH_CACHE: OnceLock<ConfigSnapshotCache<DnsDohConfig>> = OnceLock::new();
 static GLOBAL_GOVERNANCE_CACHE: OnceLock<ConfigSnapshotCache<GovernanceMatrix>> = OnceLock::new();
+static GLOBAL_LOGGING_POLICY_CACHE: OnceLock<ConfigSnapshotCache<LoggingPolicy>> = OnceLock::new();
 
 #[must_use]
 pub fn global_policy_pool() -> &'static ConfigSnapshotPool {
@@ -676,6 +679,42 @@ pub fn global_doh_cache() -> &'static ConfigSnapshotCache<DnsDohConfig> {
 #[must_use]
 pub fn global_governance_cache() -> &'static ConfigSnapshotCache<GovernanceMatrix> {
     GLOBAL_GOVERNANCE_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+#[must_use]
+pub fn global_logging_policy_cache() -> &'static ConfigSnapshotCache<LoggingPolicy> {
+    GLOBAL_LOGGING_POLICY_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+/// Stat+SHA256 cached loader for [`LoggingPolicy`], invalidating on `policy(.local).json` or `logging-policy(.local).json` changes.
+#[must_use]
+#[inline(never)]
+pub fn cached_logging_policy(main_dir: &Path) -> Arc<LoggingPolicy> {
+    let pol_base = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
+    let pol_local = local_overlay_path(&pol_base)
+        .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
+    let lp_base = main_dir
+        .join(crate::config::catalog::DIR_CONFIG)
+        .join(crate::config::catalog::FILE_LOGGING_POLICY_JSON);
+    let lp_local = local_overlay_path(&lp_base).unwrap_or_else(|| {
+        main_dir
+            .join(crate::config::catalog::DIR_CONFIG)
+            .join(crate::config::catalog::FILE_LOGGING_POLICY_LOCAL_JSON)
+    });
+    global_logging_policy_cache()
+        .get_or_load_with(
+            main_dir,
+            &[
+                pol_base.as_path(),
+                pol_local.as_path(),
+                lp_base.as_path(),
+                lp_local.as_path(),
+            ],
+            false,
+            || Ok(LoggingPolicy::load_or_default(main_dir)),
+        )
+        .map(|s| s.value)
+        .unwrap_or_else(|_| Arc::new(LoggingPolicy::default()))
 }
 
 /// Thin non-generic convenience loader for `ports.json` using [`global_ports_cache`].
@@ -708,6 +747,40 @@ pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatr
         .map(|s| s.value)
 }
 
+/// Atomically upsert top-level keys into `config/policy.local.json`, then force-reload [`global_policy_pool`].
+pub fn update_policy_local_overlay(
+    main_dir: &Path,
+    patches: &[(&str, serde_json::Value)],
+) -> Result<std::path::PathBuf> {
+    let pol_path = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
+    let local_path = crate::config::local_overlay_path(&pol_path)
+        .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
+    if let Some(parent) = local_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let mut local_val: serde_json::Value = if local_path.is_file() {
+        crate::sync::read_json_no_bom(&local_path).unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    if !local_val.is_object() {
+        local_val = serde_json::json!({});
+    }
+    if let Some(obj) = local_val.as_object_mut() {
+        for (k, v) in patches {
+            obj.insert((*k).to_owned(), v.clone());
+        }
+    }
+    let mut rendered = serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+    rendered.push('\n');
+    crate::sync::write_atomic_utf8(&local_path, &rendered)?;
+    let _ = global_policy_pool().force_reload(main_dir);
+    Ok(local_path)
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorePoolsSummary {
@@ -720,6 +793,7 @@ pub struct CorePoolsSummary {
     pub ports: PoolStats,
     pub doh: PoolStats,
     pub governance: PoolStats,
+    pub logging_policy: PoolStats,
 }
 
 #[must_use]
@@ -734,6 +808,7 @@ pub fn all_core_pool_stats() -> CorePoolsSummary {
         ports: global_ports_cache().stats(),
         doh: global_doh_cache().stats(),
         governance: global_governance_cache().stats(),
+        logging_policy: global_logging_policy_cache().stats(),
     }
 }
 

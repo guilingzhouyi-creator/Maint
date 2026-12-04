@@ -134,11 +134,17 @@ struct SigJsonHead<'a> {
 /// Exact parity with `ConvertTo-MaintRedactedText`, unified with API token patterns.
 #[must_use]
 pub fn redact_text(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
+    redact_text_cow(text).into_owned()
+}
+
+/// Mask secret tokens/credentials in `input` while borrowing cleanly when no secret pattern hits.
+#[must_use]
+pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
+    if input.is_empty() {
+        return Cow::Borrowed(input);
     }
     let mut mask = 0u32;
-    for mat in redact_ac().find_iter(text.as_bytes()) {
+    for mat in redact_ac().find_iter(input.as_bytes()) {
         let bit = match mat.pattern().as_usize() {
             0 => 1 << 0,
             1 => 1 << 1,
@@ -153,10 +159,10 @@ pub fn redact_text(text: &str) -> String {
         }
     }
     if mask == 0 {
-        return text.to_owned();
+        return Cow::Borrowed(input);
     }
     let p = patterns();
-    let mut cur: Cow<'_, str> = Cow::Borrowed(text);
+    let mut cur: Cow<'_, str> = Cow::Borrowed(input);
     if (mask & (1 << 0)) != 0 && memchr::memchr(b'@', cur.as_bytes()).is_some() {
         if let Cow::Owned(next) = p.url_creds.replace_all(&cur, "://***@") {
             cur = Cow::Owned(next);
@@ -187,7 +193,7 @@ pub fn redact_text(text: &str) -> String {
             cur = Cow::Owned(next);
         }
     }
-    cur.into_owned()
+    cur
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
@@ -215,7 +221,9 @@ fn is_sensitive_json_key(key: &str) -> bool {
 pub fn redact_json_value(v: &mut Value) {
     match v {
         Value::String(s) => {
-            *s = redact_text(s);
+            if let Cow::Owned(clean) = redact_text_cow(s) {
+                *s = clean;
+            }
         }
         Value::Array(arr) => {
             for item in arr {

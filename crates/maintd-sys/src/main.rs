@@ -27,8 +27,9 @@ use maint_win32::sys_info::{
     query_os_boot_and_uptime, query_power_transition, stop_requested, take_wake_requested,
 };
 use maint_win32::{
-    evaluate_low_priority_standby_rescue, purge_low_priority_standby_list, query_os_memory_quick,
-    query_system_memory_lists, snapshot_process_names, terminate_process_pid,
+    evaluate_low_priority_standby_rescue, find_matching_process_pids_ci,
+    purge_low_priority_standby_list, query_os_memory_quick, query_system_memory_lists,
+    terminate_process_pid,
 };
 use serde::Deserialize;
 #[cfg(feature = "testing")]
@@ -45,8 +46,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use supervisor::resolve_bridge_exe;
 use supervisor::{
     append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
-    is_configured_bridge, is_configured_upstream, optimize_tcp_stack_once, resolve_bridge_profile,
-    spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, verify_bridge_integrity,
+    optimize_tcp_stack_once, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
+    stop_all_bridges, verify_bridge_integrity,
 };
 
 fn ports_file_sig(setup_dir: &Path) -> u128 {
@@ -742,16 +743,12 @@ fn main() {
                         || prev_br != bridge_port
                         || (prev_en && !bridge_enabled)
                     {
-                        let cur_pids: Vec<u32> = snapshot_process_names()
-                            .iter()
-                            .filter(|p| {
-                                is_configured_bridge(
-                                    &p.name_lower,
-                                    &policy.network_profile.bridge_process_names,
-                                )
-                            })
-                            .map(|p| p.pid)
-                            .collect();
+                        const DEFAULT_BRIDGE_FALLBACK: &[&str] =
+                            &["proxybridge_cli", "proxybridge_cli.exe"];
+                        let cur_pids = find_matching_process_pids_ci(
+                            &policy.network_profile.bridge_process_names,
+                            DEFAULT_BRIDGE_FALLBACK,
+                        );
                         stop_all_bridges(&mut child, &cur_pids);
                         last_port_ready = None;
                         port_down_streak = 0;
@@ -836,46 +833,30 @@ fn main() {
             );
             continue;
         }
-        let procs = snapshot_process_names();
-        let clash_gui_running = procs.iter().any(|p| {
-            is_configured_upstream(
-                &p.name_lower,
-                &policy.network_profile.upstream_process_names,
-            )
-        });
-        let bridge_pids: Vec<u32> = procs
-            .iter()
-            .filter(|p| {
-                is_configured_bridge(&p.name_lower, &policy.network_profile.bridge_process_names)
-            })
-            .map(|p| p.pid)
-            .collect();
+        const DEFAULT_UPSTREAM_FALLBACK: &[&str] = &["clash-verge", "clash-verge.exe", "clash.exe"];
+        const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
+        let (clash_gui_running, bridge_pids) = maint_win32::memory_pdh::match_process_names_dual_ci(
+            &policy.network_profile.upstream_process_names,
+            DEFAULT_UPSTREAM_FALLBACK,
+            &policy.network_profile.bridge_process_names,
+            DEFAULT_BRIDGE_FALLBACK,
+        );
 
         if !clash_gui_running {
             if !bridge_pids.is_empty() || child.is_some() {
                 append_svc_log(
                     &svc_log,
                     "INFO",
-                    "Clash GUI exited; waiting grace before stopping ProxyBridge",
+                    "Upstream proxy GUI exited; waiting grace before stopping bridge",
                 );
                 let _ = stop_ev.wait(policy.daemon_schedule.resolved_clash_exit_grace_ms());
-                let still_up = snapshot_process_names().iter().any(|p| {
-                    is_configured_upstream(
-                        &p.name_lower,
-                        &policy.network_profile.upstream_process_names,
-                    )
-                });
+                let (still_up, cur_pids) = maint_win32::memory_pdh::match_process_names_dual_ci(
+                    &policy.network_profile.upstream_process_names,
+                    DEFAULT_UPSTREAM_FALLBACK,
+                    &policy.network_profile.bridge_process_names,
+                    DEFAULT_BRIDGE_FALLBACK,
+                );
                 if !still_up {
-                    let cur_pids: Vec<u32> = snapshot_process_names()
-                        .iter()
-                        .filter(|p| {
-                            is_configured_bridge(
-                                &p.name_lower,
-                                &policy.network_profile.bridge_process_names,
-                            )
-                        })
-                        .map(|p| p.pid)
-                        .collect();
                     stop_all_bridges(&mut child, &cur_pids);
                     last_port_ready = Some(false);
                     port_down_streak = 0;
@@ -1109,13 +1090,11 @@ fn main() {
     }
 
     let _ = wake_ev.signal();
-    let final_pids: Vec<u32> = snapshot_process_names()
-        .iter()
-        .filter(|p| {
-            is_configured_bridge(&p.name_lower, &policy.network_profile.bridge_process_names)
-        })
-        .map(|p| p.pid)
-        .collect();
+    const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
+    let final_pids = find_matching_process_pids_ci(
+        &policy.network_profile.bridge_process_names,
+        DEFAULT_BRIDGE_FALLBACK,
+    );
     stop_all_bridges(&mut child, &final_pids);
     let clean_ts = now_iso_utc();
     let telem = usn_tracker.collect(&policy.resolved_system_drive());

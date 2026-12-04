@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
-use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, WinProcessInfo};
+use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA, WinProcessInfo};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use maint_win32::os_env::run_command_capture_in_cwd_bounded;
 use serde::Serialize;
@@ -117,7 +117,7 @@ pub fn reclaim_tree_measured(
 
 pub(crate) struct BootSnapshotInput<'a> {
     pub policy: &'a Policy,
-    pub procs: &'a [WinProcessInfo],
+    pub procs: &'a ProcessTableSoA,
     pub os_mem: &'a OsMemoryQuick,
     pub mc_delta: &'a MemCacheDelta,
     pub boot_utc: DateTime<Utc>,
@@ -172,45 +172,54 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
     let mut early_fams: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
     let mut offenders: Vec<(f64, String)> = Vec::new();
 
-    for p in inp.procs {
-        if p.name_lower.starts_with("memory compression") {
-            comp_mb = round_n(p.working_set_mb, 1);
+    for i in 0..inp.procs.len() {
+        let name = inp.procs.names[i].as_str();
+        let name_lower = inp.procs.names_lower[i].as_str();
+        let ws_mb = f64::from(inp.procs.working_set_kb[i]) / 1024.0;
+        let priv_mb = f64::from(inp.procs.private_kb[i]) / 1024.0;
+        let peak_ws_mb = f64::from(inp.procs.peak_ws_kb[i]) / 1024.0;
+        let create_ft = inp.procs.create_filetime_100ns[i];
+        let handles = inp.procs.handle_counts[i];
+        let pid = inp.procs.pids[i];
+
+        if name_lower.starts_with("memory compression") {
+            comp_mb = round_n(ws_mb, 1);
         }
-        if p.create_filetime_100ns == 0 {
+        if create_ft == 0 {
             continue;
         }
-        let dt = crate::charts::filetime_to_utc(p.create_filetime_100ns);
+        let dt = crate::charts::filetime_to_utc(create_ft);
         let off_min = (dt - inp.boot_utc).num_seconds() as f64 / 60.0;
         if !(-1.0..=startup_win).contains(&off_min) {
             continue;
         }
-        let fam = classify_process_family_with(&p.name, &inp.policy.process_families).to_owned();
+        let fam = classify_process_family_with(name, &inp.policy.process_families).to_owned();
         if off_min <= boot_win {
             boot_cnt += 1;
-            boot_ws += p.working_set_mb;
+            boot_ws += ws_mb;
             let target_map = if off_min <= core_win {
-                core_priv += p.private_mb;
+                core_priv += priv_mb;
                 &mut core_fams
             } else {
-                early_priv += p.private_mb;
+                early_priv += priv_mb;
                 &mut early_fams
             };
             let ent = target_map
                 .entry(fam.clone())
                 .or_insert((0, 0.0, 0.0, off_min, 0));
             ent.0 += 1;
-            ent.1 += p.private_mb;
-            ent.2 += p.working_set_mb;
+            ent.1 += priv_mb;
+            ent.2 += ws_mb;
             ent.3 = ent.3.max(off_min);
-            ent.4 = ent.4.saturating_add(p.handle_count);
+            ent.4 = ent.4.saturating_add(handles);
         }
-        if p.pid > 4 && p.peak_ws_mb.max(p.private_mb) >= 120.0 {
+        if pid > 4 && peak_ws_mb.max(priv_mb) >= 120.0 {
             let off_sec = (dt - inp.boot_utc).num_seconds().max(0);
-            let peak_m = round_n(p.peak_ws_mb.max(p.private_mb), 1);
+            let peak_m = round_n(peak_ws_mb.max(priv_mb), 1);
             let label = format!(
                 "{}#{}({}s):{}M",
-                p.name.trim_end_matches(".exe"),
-                p.pid,
+                name.trim_end_matches(".exe"),
+                pid,
                 off_sec,
                 peak_m.round() as u64
             );

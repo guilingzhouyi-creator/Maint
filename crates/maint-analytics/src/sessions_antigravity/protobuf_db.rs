@@ -2,7 +2,6 @@ use crate::charts::{filetime_to_utc, round_n, val_f64, val_str};
 use maint_core::sha256_hex_bytes;
 use maint_win32::filesystem_ntfs::{get_dir_stats_fast, stat_file_physical};
 use regex::Regex;
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -258,6 +257,85 @@ pub struct AgentStats {
     pub candidates: AgentCandidates,
 }
 
+pub(super) enum PbWireValue<'a> {
+    Varint(u64),
+    Fixed64,
+    Fixed32,
+    Bytes(&'a [u8]),
+}
+
+pub(super) struct PbFieldIter<'a> {
+    buf: &'a [u8],
+    idx: usize,
+}
+
+impl<'a> PbFieldIter<'a> {
+    #[inline]
+    pub(super) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, idx: 0 }
+    }
+}
+
+impl<'a> Iterator for PbFieldIter<'a> {
+    type Item = (u64, PbWireValue<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.buf.len() {
+            return None;
+        }
+        let (tag, nxt) = read_varint(self.buf, self.idx);
+        self.idx = nxt;
+        if tag == 0 {
+            self.idx = self.buf.len();
+            return None;
+        }
+        let fnum = tag >> 3;
+        match tag & 7 {
+            0 => {
+                let (val, nxt2) = read_varint(self.buf, self.idx);
+                self.idx = nxt2;
+                Some((fnum, PbWireValue::Varint(val)))
+            }
+            1 => {
+                let end = self.idx.checked_add(8)?;
+                if end > self.buf.len() {
+                    self.idx = self.buf.len();
+                    return None;
+                }
+                self.idx = end;
+                Some((fnum, PbWireValue::Fixed64))
+            }
+            5 => {
+                let end = self.idx.checked_add(4)?;
+                if end > self.buf.len() {
+                    self.idx = self.buf.len();
+                    return None;
+                }
+                self.idx = end;
+                Some((fnum, PbWireValue::Fixed32))
+            }
+            2 => {
+                let (ln_u64, nxt2) = read_varint(self.buf, self.idx);
+                self.idx = nxt2;
+                let ln = usize::try_from(ln_u64).ok()?;
+                let end = self.idx.checked_add(ln)?;
+                if end > self.buf.len() {
+                    self.idx = self.buf.len();
+                    return None;
+                }
+                let slice = &self.buf[self.idx..end];
+                self.idx = end;
+                Some((fnum, PbWireValue::Bytes(slice)))
+            }
+            _ => {
+                self.idx = self.buf.len();
+                None
+            }
+        }
+    }
+}
+
 pub(super) fn read_varint(buf: &[u8], mut idx: usize) -> (u64, usize) {
     let mut val = 0u64;
     let mut shift = 0u32;
@@ -276,153 +354,48 @@ pub(super) fn read_varint(buf: &[u8], mut idx: usize) -> (u64, usize) {
 pub(super) fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String, String) {
     let (mut in_tok, mut out_tok, mut cache_tok) = (0i64, 0i64, 0i64);
     let (mut tool, mut cmd) = (String::new(), String::new());
-    let mut idx = 0usize;
-    let n = meta.len();
-    while idx < n {
-        let (tag, nxt) = read_varint(meta, idx);
-        idx = nxt;
-        if tag == 0 {
-            break;
-        }
-        let fnum = tag >> 3;
-        let wtype = tag & 7;
-        match wtype {
-            0 => {
-                let (_, nxt2) = read_varint(meta, idx);
-                idx = nxt2;
-            }
-            1 => {
-                if idx + 8 > n {
-                    break;
-                }
-                idx += 8;
-            }
-            5 => {
-                if idx + 4 > n {
-                    break;
-                }
-                idx += 4;
-            }
-            2 => {
-                let (ln_u64, nxt2) = read_varint(meta, idx);
-                idx = nxt2;
-                let ln = ln_u64 as usize;
-                if idx.saturating_add(ln) > n {
-                    break;
-                }
-                let end = idx + ln;
-                if fnum == 4 {
-                    let mut si = idx;
-                    while si < end {
-                        let (stag, sn1) = read_varint(meta, si);
-                        si = sn1;
-                        if stag == 0 {
-                            break;
-                        }
-                        let sf = stag >> 3;
-                        let sw = stag & 7;
-                        match sw {
-                            0 => {
-                                let (_, sn2) = read_varint(meta, si);
-                                si = sn2;
-                            }
-                            1 => {
-                                if si + 8 > end {
+    for (fnum, val) in PbFieldIter::new(meta) {
+        let PbWireValue::Bytes(sub) = val else {
+            continue;
+        };
+        if fnum == 4 {
+            for (sf, sval) in PbFieldIter::new(sub) {
+                let PbWireValue::Bytes(sb) = sval else {
+                    continue;
+                };
+                if sf == 2 {
+                    tool = String::from_utf8_lossy(sb).into_owned();
+                } else if sf == 3 && need_cmd && cmd.is_empty() {
+                    if let Ok(args_v) = serde_json::from_slice::<Value>(sb) {
+                        for k in [
+                            "CommandLine",
+                            "Path",
+                            "AbsolutePath",
+                            "Cwd",
+                            "TargetFile",
+                            "SearchPath",
+                        ] {
+                            if let Some(s) = val_str(&args_v, k) {
+                                if !s.is_empty() {
+                                    cmd = s;
                                     break;
                                 }
-                                si += 8;
                             }
-                            5 => {
-                                if si + 4 > end {
-                                    break;
-                                }
-                                si += 4;
-                            }
-                            2 => {
-                                let (sln_u, sn2) = read_varint(meta, si);
-                                si = sn2;
-                                let sln = sln_u as usize;
-                                if si.saturating_add(sln) > end {
-                                    break;
-                                }
-                                if sf == 2 {
-                                    tool =
-                                        String::from_utf8_lossy(&meta[si..si + sln]).into_owned();
-                                } else if sf == 3 && need_cmd && cmd.is_empty() {
-                                    if let Ok(args_v) =
-                                        serde_json::from_slice::<Value>(&meta[si..si + sln])
-                                    {
-                                        for k in [
-                                            "CommandLine",
-                                            "Path",
-                                            "AbsolutePath",
-                                            "Cwd",
-                                            "TargetFile",
-                                            "SearchPath",
-                                        ] {
-                                            if let Some(s) = val_str(&args_v, k) {
-                                                if !s.is_empty() {
-                                                    cmd = s;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                si += sln;
-                            }
-                            _ => break,
-                        }
-                    }
-                } else if fnum == 9 {
-                    let mut si = idx;
-                    while si < end {
-                        let (stag, sn1) = read_varint(meta, si);
-                        si = sn1;
-                        if stag == 0 {
-                            break;
-                        }
-                        let sf = stag >> 3;
-                        let sw = stag & 7;
-                        match sw {
-                            0 => {
-                                let (sv, sn2) = read_varint(meta, si);
-                                si = sn2;
-                                match sf {
-                                    2 => in_tok = sv as i64,
-                                    3 => out_tok = sv as i64,
-                                    5 => cache_tok = sv as i64,
-                                    _ => {}
-                                }
-                            }
-                            1 => {
-                                if si + 8 > end {
-                                    break;
-                                }
-                                si += 8;
-                            }
-                            5 => {
-                                if si + 4 > end {
-                                    break;
-                                }
-                                si += 4;
-                            }
-                            2 => {
-                                let (sln_u, sn2) = read_varint(meta, si);
-                                si = sn2;
-                                let sln = sln_u as usize;
-                                if si.saturating_add(sln) > end {
-                                    break;
-                                }
-                                si += sln;
-                            }
-                            _ => break,
                         }
                     }
                 }
-                idx = end;
             }
-            _ => break,
+        } else if fnum == 9 {
+            for (sf, sval) in PbFieldIter::new(sub) {
+                if let PbWireValue::Varint(sv) = sval {
+                    match sf {
+                        2 => in_tok = sv as i64,
+                        3 => out_tok = sv as i64,
+                        5 => cache_tok = sv as i64,
+                        _ => {}
+                    }
+                }
+            }
         }
     }
     (in_tok, out_tok, cache_tok, tool, cmd)
@@ -453,13 +426,9 @@ pub(super) fn inspect_agy_db(db_path: &Path, mtime_ns: u64, logical_sz: u64) -> 
         size: logical_sz,
         ..Default::default()
     };
-    let Ok(con) = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let Ok(con) = crate::sessions_core::open_readonly_sqlite(db_path, 400) else {
         return info;
     };
-    let _ = con.busy_timeout(std::time::Duration::from_millis(400));
     let mut tools: HashMap<String, usize> = HashMap::new();
     let mut cmds: Vec<String> = Vec::new();
     if let Ok(mut st) = con.prepare("SELECT metadata FROM steps") {

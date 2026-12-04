@@ -15,7 +15,6 @@ use crate::sessions_core::{
 };
 use crate::usage_ledger::now_unix_secs;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -105,11 +104,7 @@ pub fn collect_workbuddy_or_dsh(
     let mut wb_meta: HashMap<String, (String, String, f64)> = HashMap::new();
     if ctx.agent_name == "workbuddy" {
         for wdb in wb_dbs {
-            if let Ok(con) = Connection::open_with_flags(
-                &wdb,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) {
-                let _ = con.busy_timeout(std::time::Duration::from_millis(500));
+            if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&wdb, 500) {
                 if let Ok(mut st) = con.prepare(
                     "SELECT id, cwd, COALESCE(custom_title, title, ''), updated_at FROM sessions",
                 ) {

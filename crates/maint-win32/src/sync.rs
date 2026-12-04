@@ -100,7 +100,7 @@ impl NamedMutex {
         }
         // ERROR_ACCESS_DENIED (5) means elevated process owns Global mutex and medium-IL opened probe -> exists!
         // SAFETY: read immediate Win32 GetLastError.
-        unsafe { GetLastError() == 5 }
+        unsafe { GetLastError() == crate::constants::ERROR_ACCESS_DENIED_U32 }
     }
 
     #[must_use]
@@ -153,9 +153,7 @@ impl NamedEvent {
     /// Create a High-IL-owned auto-reset NamedEvent whose SACL (`ML;;NW;;;ME`) and DACL permit
     /// Medium-IL processes in the interactive session to signal `EVENT_MODIFY_STATE` without exposing state.
     pub fn create_auto_reset_medium_signallable(name: &str) -> Result<Self> {
-        let sddl_w = to_wide_null(
-            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)",
-        );
+        let sddl_w = to_wide_null(crate::constants::DEFAULT_SYSTEM_MEM_RESCUE_SDDL);
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: valid NUL-terminated SDDL string and initialized stack pointer; `sd` freed with `LocalFree`.
         let conv_ok = unsafe {
@@ -219,16 +217,19 @@ impl NamedEvent {
     /// Wait up to `timeout_ms` for any event in `events` to become signaled; returns its 0-based index.
     #[must_use]
     pub fn wait_any(events: &[&NamedEvent], timeout_ms: u32) -> Option<usize> {
-        if events.is_empty() || events.len() > 64 {
+        const MAX_WAIT: usize = crate::constants::MAXIMUM_WAIT_OBJECTS_USIZE;
+        if events.is_empty() || events.len() > MAX_WAIT {
             return None;
         }
-        let handles: Vec<HANDLE> = events.iter().map(|e| e.handle).collect();
-        // SAFETY: `handles` holds `1..=64` live Win32 event handles owned by callers.
-        let rc = unsafe {
-            WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout_ms)
-        };
+        let mut handles = [INVALID_HANDLE_VALUE; MAX_WAIT];
+        for (dst, ev) in handles[..events.len()].iter_mut().zip(events.iter()) {
+            *dst = ev.handle;
+        }
+        // SAFETY: `handles[..events.len()]` holds `1..=64` live Win32 event handles owned by callers.
+        let rc =
+            unsafe { WaitForMultipleObjects(events.len() as u32, handles.as_ptr(), 0, timeout_ms) };
         rc.checked_sub(WAIT_OBJECT_0)
-            .filter(|&idx| idx < handles.len() as u32)
+            .filter(|&idx| idx < events.len() as u32)
             .map(|idx| idx as usize)
     }
 

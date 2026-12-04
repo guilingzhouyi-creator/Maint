@@ -1,5 +1,22 @@
 use chrono::{DateTime, Utc};
 
+pub const BYTES_PER_KIB: f64 = 1024.0;
+pub const BYTES_PER_MIB: f64 = 1_048_576.0;
+pub const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+/// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+pub const UNIX_EPOCH_IN_FILETIME_SECS: i64 = 11_644_473_600;
+/// 100-nanosecond ticks per second for Win32 `FILETIME`.
+pub const FILETIME_TICKS_PER_SEC: u64 = 10_000_000;
+
+/// Convert a signed Unix epoch second timestamp into Windows `FILETIME` (100ns ticks since 1601-01-01).
+#[inline]
+#[must_use]
+pub fn unix_secs_to_filetime_100ns(unix_secs: i64) -> u64 {
+    u64::try_from(unix_secs.saturating_add(UNIX_EPOCH_IN_FILETIME_SECS))
+        .unwrap_or(0)
+        .saturating_mul(FILETIME_TICKS_PER_SEC)
+}
+
 /// Format a UTC timestamp as compact ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 #[inline]
 #[must_use]

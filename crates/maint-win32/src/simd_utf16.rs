@@ -111,7 +111,7 @@ mod x86 {
         _mm256_cmpgt_epi16, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_packus_epi16,
         _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_testz_si256, _mm_add_epi16,
         _mm_and_si128, _mm_cmpeq_epi16, _mm_cmpgt_epi16, _mm_loadu_si128, _mm_movemask_epi8,
-        _mm_packus_epi16, _mm_set1_epi16, _mm_storel_epi64, _mm_testc_si128,
+        _mm_packus_epi16, _mm_set1_epi16, _mm_storel_epi64,
     };
 
     #[target_feature(enable = "sse2")]
@@ -244,7 +244,7 @@ mod x86 {
                 );
                 let ref16 = std::arch::x86_64::_mm_unpacklo_epi8(raw8, zero);
                 let eq = _mm_cmpeq_epi16(v_low, ref16);
-                if _mm_testc_si128(eq, _mm_set1_epi16(-1)) == 0 {
+                if _mm_movemask_epi8(eq) != 0xFFFF {
                     return false;
                 }
                 i += 8;
@@ -379,8 +379,12 @@ pub fn utf16_push_lower_lossy(units: &[u16], dst: &mut String) {
     }
 }
 
-/// Convert a UTF-16 slice to `String` (preserving exact original casing) and populate `lower_out` simultaneously when ASCII.
-pub fn utf16_decode_with_lower(units: &[u16]) -> (String, String) {
+/// Decode a UTF-16 slice to `String` (preserving original casing) with a zero-extra-pass pure-ASCII fast path.
+#[must_use]
+pub fn utf16_decode_orig_lossy(units: &[u16]) -> String {
+    if units.is_empty() {
+        return String::new();
+    }
     if utf16_is_ascii(units) {
         let mut orig = String::with_capacity(units.len());
         // SAFETY: `utf16_is_ascii(units)` guarantees every code unit `< 0x0080`.
@@ -390,11 +394,38 @@ pub fn utf16_decode_with_lower(units: &[u16]) -> (String, String) {
                 v.push(u as u8);
             }
         }
+        return orig;
+    }
+    String::from_utf16_lossy(units)
+}
+
+/// Decode a UTF-16 slice straight into `CompactName`, using a stack buffer when pure ASCII and `<= 22` bytes.
+#[must_use]
+pub fn utf16_decode_compact(units: &[u16]) -> maint_core::CompactName {
+    if units.is_empty() {
+        return maint_core::CompactName::default();
+    }
+    if units.len() <= 22 && utf16_is_ascii(units) {
+        let mut buf = [0u8; 22];
+        for (dst, &u) in buf[..units.len()].iter_mut().zip(units.iter()) {
+            *dst = u as u8;
+        }
+        // SAFETY: `utf16_is_ascii` checked above, so `&buf[..units.len()]` is valid ASCII UTF-8.
+        if let Ok(s) = std::str::from_utf8(&buf[..units.len()]) {
+            return maint_core::CompactName::from_str_slice(s);
+        }
+    }
+    maint_core::CompactName::from(utf16_decode_orig_lossy(units))
+}
+
+/// Convert a UTF-16 slice to `String` (preserving exact original casing) and populate `lower_out` simultaneously when ASCII.
+pub fn utf16_decode_with_lower(units: &[u16]) -> (String, String) {
+    let orig = utf16_decode_orig_lossy(units);
+    if utf16_is_ascii(units) {
         let mut lower = String::with_capacity(units.len());
         utf16_push_lower_lossy(units, &mut lower);
         return (orig, lower);
     }
-    let orig = String::from_utf16_lossy(units);
     let lower = orig.to_ascii_lowercase();
     (orig, lower)
 }

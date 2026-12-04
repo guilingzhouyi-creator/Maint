@@ -1,25 +1,14 @@
 use crate::filesystem_ntfs::is_refs_volume_path;
-use crate::os_env::to_wide_nul;
+use crate::os_env::{to_wide_nul, OwnedWinHandle as OwnedHandle};
 use maint_core::error::{MaintError, Result};
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
 use windows_sys::Win32::System::IO::DeviceIoControl;
-
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
-            // SAFETY: closes a valid Win32 handle obtained from `CreateFileW`.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-}
 
 /// Outcome of attempting a ReFS Copy-on-Write block clone (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

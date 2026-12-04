@@ -1,27 +1,14 @@
 use crate::filesystem_ntfs::{get_physical_file_size, is_file_locked};
-use crate::os_env::to_wide_nul;
+use crate::os_env::{to_wide_nul, OwnedWinHandle as VhdHandleGuard};
 use maint_core::error::{MaintError, Result};
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::Vhd::{
     CompactVirtualDisk, OpenVirtualDisk, COMPACT_VIRTUAL_DISK_FLAG_NONE,
     COMPACT_VIRTUAL_DISK_PARAMETERS, COMPACT_VIRTUAL_DISK_VERSION_1, OPEN_VIRTUAL_DISK_FLAG_NONE,
     VIRTUAL_DISK_ACCESS_ATTACH_RO, VIRTUAL_DISK_ACCESS_METAOPS, VIRTUAL_STORAGE_TYPE,
     VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
 };
-
-struct VhdHandleGuard(HANDLE);
-
-impl Drop for VhdHandleGuard {
-    fn drop(&mut self) {
-        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
-            // SAFETY: owns valid virtual disk handle returned by `OpenVirtualDisk`.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 /// Outcome of an in-process Win32 `virtdisk.dll` offline VHDX compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

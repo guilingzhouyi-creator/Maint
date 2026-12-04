@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -65,16 +65,20 @@ pub fn is_clash_gui_proc(name_lower: &str) -> bool {
     matches!(name_lower, "clash-verge" | "clash-verge.exe" | "clash.exe")
 }
 
+#[inline]
+fn parse_host_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    clean
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, port))
+}
+
 /// Synchronous TCP connect reachability probe returning `(ok, elapsed_ms)`.
 #[must_use]
 pub fn tcp_connect_probe(host: &str, port: u16, timeout_ms: u64) -> (bool, u64) {
     let sw = Instant::now();
-    let addr = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let Ok(sock_addr) = addr.parse::<SocketAddr>() else {
+    let Some(sock_addr) = parse_host_socket_addr(host, port) else {
         return (false, sw.elapsed().as_millis() as u64);
     };
     let ok = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(timeout_ms)).is_ok();
@@ -85,7 +89,7 @@ pub fn tcp_connect_probe(host: &str, port: u16, timeout_ms: u64) -> (bool, u64) 
 #[must_use]
 pub fn test_socks5_upstream(host: &str, port: u16, timeout_ms: u64) -> bool {
     use std::io::{Read, Write};
-    let Ok(addr) = format!("{host}:{port}").parse::<SocketAddr>() else {
+    let Some(addr) = parse_host_socket_addr(host, port) else {
         return false;
     };
     let dur = Duration::from_millis(timeout_ms);
@@ -231,11 +235,79 @@ pub fn query_tcp_table() -> (Vec<TcpRow>, TcpStatsSummary) {
 
 #[must_use]
 pub fn query_listening_port_set() -> HashSet<u16> {
-    let (rows, _) = query_tcp_table();
-    rows.into_iter()
-        .filter(|r| r.state == 2)
-        .map(|r| r.local_port)
-        .collect()
+    let mut ports = HashSet::new();
+    let mut buf = maint_core::global_io_buffer_pool().acquire();
+    for af in [AF_INET as u32, AF_INET6 as u32] {
+        let mut sz = 0u32;
+        // SAFETY: probe buffer size for extended TCP table.
+        unsafe {
+            let _ = GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut sz,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+        }
+        if sz < 4 {
+            continue;
+        }
+        let need = sz as usize + 4096;
+        if buf.len() < need {
+            buf.resize(need, 0);
+        }
+        let mut act_sz = buf.len() as u32;
+        // SAFETY: `buf` sized cleanly for `GetExtendedTcpTable`.
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut act_sz,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if rc != 0 || (act_sz as usize) < 4 {
+            continue;
+        }
+        let num = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if af == AF_INET as u32 {
+            let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let avail = (buf.len().saturating_sub(4)) / row_sz;
+            for i in 0..num.min(avail) {
+                // SAFETY: bounded read_unaligned within initialized table buffer.
+                let row = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr()
+                            .add(4 + i * row_sz)
+                            .cast::<MIB_TCPROW_OWNER_PID>(),
+                    )
+                };
+                if row.dwState == crate::constants::TCP_STATE_LISTEN {
+                    ports.insert(u16::from_be((row.dwLocalPort & 0xFFFF) as u16));
+                }
+            }
+        } else {
+            let row_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let avail = (buf.len().saturating_sub(4)) / row_sz;
+            for i in 0..num.min(avail) {
+                // SAFETY: bounded read_unaligned within initialized table buffer.
+                let row = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr()
+                            .add(4 + i * row_sz)
+                            .cast::<MIB_TCP6ROW_OWNER_PID>(),
+                    )
+                };
+                if row.dwState == crate::constants::TCP_STATE_LISTEN {
+                    ports.insert(u16::from_be((row.dwLocalPort & 0xFFFF) as u16));
+                }
+            }
+        }
+    }
+    ports
 }
 
 fn query_tcp_v4(out: &mut Vec<TcpRow>) {
@@ -254,7 +326,11 @@ fn query_tcp_v4(out: &mut Vec<TcpRow>) {
     if sz < 4 {
         return;
     }
-    let mut buf = vec![0u8; sz as usize + 4096];
+    let mut buf = maint_core::global_io_buffer_pool().acquire();
+    let need = sz as usize + 4096;
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
     let mut act_sz = buf.len() as u32;
     // SAFETY: `buf` is generously sized for full IPv4 TCP owner table.
     let rc = unsafe {
@@ -310,7 +386,11 @@ fn query_tcp_v6(out: &mut Vec<TcpRow>) {
     if sz < 4 {
         return;
     }
-    let mut buf = vec![0u8; sz as usize + 4096];
+    let mut buf = maint_core::global_io_buffer_pool().acquire();
+    let need = sz as usize + 4096;
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
     let mut act_sz = buf.len() as u32;
     // SAFETY: `buf` fits full table cleanly.
     let rc = unsafe {
@@ -368,7 +448,11 @@ pub fn query_udp_v4_table() -> Vec<UdpEndpointRow> {
     if sz < 4 {
         return Vec::new();
     }
-    let mut buf = vec![0u8; sz as usize + 2048];
+    let mut buf = maint_core::global_io_buffer_pool().acquire();
+    let need = sz as usize + 2048;
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
     let mut act_sz = buf.len() as u32;
     // SAFETY: valid writable buffer for `GetExtendedUdpTable`.
     let rc = unsafe {

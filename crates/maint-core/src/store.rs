@@ -71,18 +71,75 @@ where
             .collect()
     }
 
-    /// Read up to the most recent `limit` parsed entries.
+    /// Read up to the most recent `limit` parsed entries, reverse-seeking from EOF on large files.
     #[must_use]
     pub fn read_tail(&self, limit: usize) -> Vec<T> {
-        let mut all = self.read_all();
         if limit == 0 {
-            all.clear();
+            return Vec::new();
+        }
+        let Ok(mut f) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if file_len <= 65_536 {
+            let mut all = self.read_all();
+            if all.len() > limit {
+                all = all.split_off(all.len() - limit);
+            }
             return all;
         }
-        if all.len() > limit {
-            all = all.split_off(all.len() - limit);
+        // Scan backwards in 16 KiB chunks to find at least `limit + 1` newlines so we avoid parsing old rows.
+        const CHUNK_SZ: u64 = 16_384;
+        let mut pos = file_len;
+        let mut target_start = 0u64;
+        let mut seen_lf = 0usize;
+        let mut buf = [0u8; 16_384];
+        let mut skip_trailing_lf = true;
+        'scan: while pos > 0 {
+            let read_len = pos.min(CHUNK_SZ) as usize;
+            let chunk_start = pos - read_len as u64;
+            if f.seek(SeekFrom::Start(chunk_start)).is_err()
+                || f.read_exact(&mut buf[..read_len]).is_err()
+            {
+                break;
+            }
+            for idx in memchr::memchr_iter(b'\n', &buf[..read_len]).rev() {
+                if skip_trailing_lf && chunk_start + (idx as u64) + 1 == file_len {
+                    skip_trailing_lf = false;
+                    continue;
+                }
+                skip_trailing_lf = false;
+                seen_lf += 1;
+                if seen_lf >= limit {
+                    target_start = chunk_start + (idx as u64) + 1;
+                    break 'scan;
+                }
+            }
+            pos = chunk_start;
         }
-        all
+        if target_start == 0 {
+            let mut all = self.read_all();
+            if all.len() > limit {
+                all = all.split_off(all.len() - limit);
+            }
+            return all;
+        }
+        if f.seek(SeekFrom::Start(target_start)).is_err() {
+            return Vec::new();
+        }
+        let mut tail_raw = String::new();
+        if f.read_to_string(&mut tail_raw).is_err() {
+            return Vec::new();
+        }
+        let mut parsed: Vec<T> = crate::sync::strip_utf8_bom(&tail_raw)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<T>(l).ok())
+            .collect();
+        if parsed.len() > limit {
+            parsed = parsed.split_off(parsed.len() - limit);
+        }
+        parsed
     }
 
     /// Atomically replace file contents with `items`, retaining only the newest `max_rows`.
@@ -125,7 +182,7 @@ where
                         if n == 0 {
                             break;
                         }
-                        lf_count += buf[..n].iter().filter(|&&b| b == b'\n').count();
+                        lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
                     }
                     if lf_count > 0 && (self.max_rows == 0 || lf_count < self.max_rows) {
                         drop(f);

@@ -1,7 +1,6 @@
 use super::types::GcLedgerEvent;
 use crate::charts::{parse_utc_flex, round_n};
 use chrono::{DateTime, Utc};
-use maint_core::config::LoggingPolicy;
 use maint_core::error::Result;
 use maint_core::logging::read_any_log_lines;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
@@ -238,7 +237,7 @@ pub fn write_maint_gc_event(
         }
     }
 
-    let max_rows = LoggingPolicy::load_or_default(main_dir)
+    let max_rows = maint_core::cached_logging_policy(main_dir)
         .gc_ledger_max_rows
         .max(100);
     let log_base = log_base_name(&ev.log_ref);

@@ -437,13 +437,11 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         if trimmed.is_empty() {
             continue;
         }
-        let exp = maint_core::expand_env_vars(trimmed);
-        let p = if let Some(rest) = exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\")) {
-            home_dir.join(rest.replace('/', r"\"))
-        } else if Path::new(&exp).is_absolute() {
-            PathBuf::from(exp)
+        let p_raw = maint_core::expand_home_and_env(trimmed, &home_dir);
+        let p = if p_raw.is_absolute() {
+            p_raw
         } else {
-            home_dir.join(exp)
+            home_dir.join(p_raw)
         };
         if !cred_candidates.contains(&p) {
             cred_candidates.push(p);
@@ -454,15 +452,7 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
             continue;
         }
         for raw_sp in &spec.store_paths {
-            let exp_sp = maint_core::expand_env_vars(raw_sp.trim());
-            let base = if let Some(rest) = exp_sp
-                .strip_prefix("~/")
-                .or_else(|| exp_sp.strip_prefix(r"~\"))
-            {
-                home_dir.join(rest.replace('/', r"\"))
-            } else {
-                PathBuf::from(exp_sp)
-            };
+            let base = maint_core::expand_home_and_env(raw_sp, &home_dir);
             let leaves: Vec<&str> = if spec.auth_rel_paths.is_empty() {
                 vec!["auth.json", "settings.json", "credentials.json"]
             } else {

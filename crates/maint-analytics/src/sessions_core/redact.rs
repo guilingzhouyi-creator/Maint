@@ -141,27 +141,62 @@ const BOILERPLATE_TAGS: &[&str] = &[
     "CONTEXT_SUMMARY",
 ];
 
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let limit = haystack.len() - needle.len();
+    for i in 0..=limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn strip_boilerplate_tags(input: &str) -> String {
+    if memchr::memchr(b'<', input.as_bytes()).is_none() {
+        return input.to_owned();
+    }
     let mut out = input.to_owned();
+    let mut open_buf = [0u8; 48];
+    let mut close_buf = [0u8; 48];
     for tag in BOILERPLATE_TAGS {
-        let open_pfx = format!("<{tag}");
-        let close_tok = format!("</{tag}>");
-        loop {
-            let low = out.to_ascii_lowercase();
-            let Some(start) = low.find(&open_pfx.to_ascii_lowercase()) else {
-                break;
-            };
+        let tb = tag.as_bytes();
+        if tb.len() + 3 > close_buf.len() {
+            continue;
+        }
+        open_buf[0] = b'<';
+        open_buf[1..1 + tb.len()].copy_from_slice(tb);
+        let open_pfx = &open_buf[..1 + tb.len()];
+
+        close_buf[0] = b'<';
+        close_buf[1] = b'/';
+        close_buf[2..2 + tb.len()].copy_from_slice(tb);
+        close_buf[2 + tb.len()] = b'>';
+        let close_tok = &close_buf[..3 + tb.len()];
+
+        let mut scan_from = 0usize;
+        while let Some(rel_start) = find_ascii_ci(&out.as_bytes()[scan_from..], open_pfx) {
+            let start = scan_from + rel_start;
             let rest = &out[start + open_pfx.len()..];
             let valid_tag_boundary = rest
                 .chars()
                 .next()
                 .is_none_or(|c| c == '>' || c.is_whitespace());
             if !valid_tag_boundary {
-                break;
+                scan_from = start + 1;
+                continue;
             }
-            if let Some(end_rel) = low[start..].find(&close_tok.to_ascii_lowercase()) {
+            if let Some(end_rel) = find_ascii_ci(&out.as_bytes()[start..], close_tok) {
                 let end = start + end_rel + close_tok.len();
                 out.replace_range(start..end, " ");
+                scan_from = start + 1;
             } else {
                 break;
             }

@@ -3,7 +3,6 @@ use super::helpers::{junk_legacy_rx, resolve_log_dirs};
 use super::types::{BootSnapshotSaveResult, RetentionSummary};
 use crate::charts::{parse_utc_flex, val_f64};
 use chrono::{DateTime, Duration, Utc};
-use maint_core::config::LoggingPolicy;
 use maint_core::error::Result;
 use maint_core::logging::{compress_file_to_gz, get_line_utc, read_any_log_lines, rotate_log_file};
 use maint_core::store::RollingStore;
@@ -277,7 +276,7 @@ pub fn invoke_maint_log_retention(
     main_dir: &Path,
     skip_external: bool,
 ) -> Result<RetentionSummary> {
-    let cfg = LoggingPolicy::load_or_default(main_dir);
+    let cfg = maint_core::cached_logging_policy(main_dir);
     let (log_dir, rep_dir, _) = resolve_log_dirs(out_dir, &cfg);
     let arch_sub_dir = log_dir.join("archive");
 

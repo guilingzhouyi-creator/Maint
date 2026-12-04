@@ -6,12 +6,11 @@ use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::doh::ensure_doh_tick_with;
 use maint_win32::network_win::{
-    is_clash_gui_proc, query_service_state, start_service_by_name, IpInterfaceWatcher,
-    WinServiceState,
+    query_service_state, start_service_by_name, IpInterfaceWatcher, WinServiceState,
 };
 use maint_win32::sync::NamedEvent;
 use maint_win32::sys_info::stop_requested;
-use maint_win32::{snapshot_process_names, terminate_process_pid};
+use maint_win32::{any_process_matches_ci, terminate_process_pid};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -33,26 +32,6 @@ pub(crate) fn append_svc_log(log_path: &Path, level: &str, msg: &str) {
             now_iso_utc().replace('T', " "),
             std::process::id()
         );
-    }
-}
-
-pub(crate) fn is_configured_upstream(name_lower: &str, cfg_names: &[String]) -> bool {
-    if cfg_names.is_empty() {
-        is_clash_gui_proc(name_lower)
-    } else {
-        cfg_names
-            .iter()
-            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
-    }
-}
-
-pub(crate) fn is_configured_bridge(name_lower: &str, cfg_names: &[String]) -> bool {
-    if cfg_names.is_empty() {
-        is_proxybridge_proc(name_lower)
-    } else {
-        cfg_names
-            .iter()
-            .any(|n| name_lower.contains(&n.trim().to_ascii_lowercase()))
     }
 }
 
@@ -290,13 +269,7 @@ pub(crate) fn forward_engine_errors(
 }
 
 pub(crate) fn detect_huorong_active() -> bool {
-    snapshot_process_names()
-        .iter()
-        .any(|p| p.name_lower.contains("hipsmain") || p.name_lower.contains("sysdiag"))
-}
-
-pub(crate) fn is_proxybridge_proc(name_lower: &str) -> bool {
-    matches!(name_lower, "proxybridge_cli" | "proxybridge_cli.exe")
+    any_process_matches_ci(&[String::from("hipsmain"), String::from("sysdiag")], &[])
 }
 
 pub(crate) fn spawn_doh_guard_thread(

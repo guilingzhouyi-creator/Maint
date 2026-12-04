@@ -1,7 +1,11 @@
 use maint_core::error::{MaintError, Result};
 pub use maint_core::math::round_n;
+use std::sync::OnceLock;
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -12,8 +16,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformation, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    GetLogicalProcessorInformation, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
+    MEMORYSTATUSEX, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -212,15 +216,33 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
             let mut rc = RECT::default();
             // SAFETY: `rc` is stack-allocated `RECT`.
             if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
-                // SAFETY: metric indices are standard constants.
-                let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-                let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                if sw > 0
-                    && sh > 0
-                    && rc.left <= 0
-                    && rc.top <= 0
-                    && rc.right >= sw
-                    && rc.bottom >= sh
+                let (mon_left, mon_top, mon_right, mon_bottom) = {
+                    // SAFETY: `hwnd` is a foreground HWND; `MONITORINFO` cbSize is properly set.
+                    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                        (
+                            mi.rcMonitor.left,
+                            mi.rcMonitor.top,
+                            mi.rcMonitor.right,
+                            mi.rcMonitor.bottom,
+                        )
+                    } else {
+                        // SAFETY: metric indices are standard constants.
+                        (0, 0, unsafe { GetSystemMetrics(SM_CXSCREEN) }, unsafe {
+                            GetSystemMetrics(SM_CYSCREEN)
+                        })
+                    }
+                };
+                if (mon_right - mon_left) > 0
+                    && (mon_bottom - mon_top) > 0
+                    && rc.left <= mon_left
+                    && rc.top <= mon_top
+                    && rc.right >= mon_right
+                    && rc.bottom >= mon_bottom
                 {
                     foreground_fullscreen = true;
                 }
@@ -360,49 +382,56 @@ pub fn trim_process_working_set(pid: u32) -> bool {
 }
 
 fn enable_profile_single_process_privilege() -> bool {
-    let mut tok: HANDLE = std::ptr::null_mut();
-    // SAFETY: opens current process token with privilege adjust access.
-    if unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut tok,
-        )
-    } == 0
-        || tok.is_null()
-    {
-        return false;
-    }
-    let priv_w: Vec<u16> = "SeProfileSingleProcessPrivilege\0".encode_utf16().collect();
-    let mut luid = LUID::default();
-    // SAFETY: valid NUL-terminated privilege name and mutable `LUID`.
-    let ok_lookup =
-        unsafe { LookupPrivilegeValueW(std::ptr::null(), priv_w.as_ptr(), &mut luid) != 0 };
-    if ok_lookup {
-        let tp = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        // SAFETY: `tok` valid, `tp` sized to single `LUID_AND_ATTRIBUTES`.
-        unsafe {
-            let _ = AdjustTokenPrivileges(
-                tok,
-                0,
-                &tp,
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        // SAFETY: opens current process token with privilege adjust access.
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut tok,
+            )
+        } == 0
+            || tok.is_null()
+        {
+            return false;
         }
-    }
-    // SAFETY: closes token handle.
-    unsafe {
-        let _ = CloseHandle(tok);
-    }
-    ok_lookup
+        let priv_w: Vec<u16> = "SeProfileSingleProcessPrivilege\0".encode_utf16().collect();
+        let mut luid = LUID::default();
+        // SAFETY: valid NUL-terminated privilege name and mutable `LUID`.
+        let ok_lookup =
+            unsafe { LookupPrivilegeValueW(std::ptr::null(), priv_w.as_ptr(), &mut luid) != 0 };
+        let mut ok_adjust = false;
+        if ok_lookup {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: `tok` valid, `tp` sized to single `LUID_AND_ATTRIBUTES`.
+            unsafe {
+                if AdjustTokenPrivileges(
+                    tok,
+                    0,
+                    &tp,
+                    std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    ok_adjust = GetLastError() == 0;
+                }
+            }
+        }
+        // SAFETY: closes token handle.
+        unsafe {
+            let _ = CloseHandle(tok);
+        }
+        ok_lookup && ok_adjust
+    })
 }
 
 /// Purge only the **Low-Priority** Standby page list (`MemoryPurgeLowPriorityStandbyList = 5`) via `NtSetSystemInformation`.
@@ -412,15 +441,21 @@ pub fn purge_low_priority_standby_list() -> Result<bool> {
         MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST, NT_STATUS_ACCESS_DENIED,
         NT_STATUS_PRIVILEGE_NOT_HELD, NT_STATUS_SUCCESS, SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
     };
+    static NTDLL: OnceLock<std::result::Result<libloading::Library, (u32, String)>> =
+        OnceLock::new();
     if !enable_profile_single_process_privilege() {
         return Ok(false);
     }
-    // SAFETY: `ntdll.dll` is always loaded in Win32 user processes; resolves `NtSetSystemInformation`.
-    let ntdll =
-        unsafe { libloading::Library::new("ntdll.dll") }.map_err(|e| MaintError::Win32 {
+    let ntdll = NTDLL
+        .get_or_init(|| {
+            // SAFETY: `ntdll.dll` is always loaded in Win32 user processes; resolves `NtSetSystemInformation`.
+            unsafe { libloading::Library::new("ntdll.dll") }.map_err(|e| (126u32, e.to_string()))
+        })
+        .as_ref()
+        .map_err(|(code, detail)| MaintError::Win32 {
             api: "LoadLibrary(ntdll.dll)",
-            code: 126,
-            detail: e.to_string(),
+            code: *code,
+            detail: detail.clone(),
         })?;
     type NtSetSysInfoFn = unsafe extern "system" fn(i32, *const i32, u32) -> i32;
     // SAFETY: symbol matches Win32 native `NtSetSystemInformation(SYSTEM_INFORMATION_CLASS, PVOID, ULONG)`.
@@ -472,6 +507,23 @@ pub struct StandbyRescueDecision {
     pub free_zero_gb: f64,
 }
 
+/// Host virtual memory page size queried once via `GetSystemInfo` (fallback 4096 bytes).
+#[must_use]
+pub fn system_page_size_bytes() -> u64 {
+    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `SYSTEM_INFO` is POD zero-initialized and populated by `GetSystemInfo`.
+        let mut info = unsafe { std::mem::zeroed::<SYSTEM_INFO>() };
+        // SAFETY: `info` points to writable `SYSTEM_INFO` storage.
+        unsafe { GetSystemInfo(&mut info) };
+        if info.dwPageSize > 0 {
+            u64::from(info.dwPageSize)
+        } else {
+            4096
+        }
+    })
+}
+
 /// Evaluate whether `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)` should run
 /// (distinguishing Type-B cold Standby bloat from Type-A working-set spikes).
 #[must_use]
@@ -482,9 +534,9 @@ pub fn evaluate_low_priority_standby_rescue(
     last_rescue_age_min: Option<f64>,
     since_wake_sec: Option<f64>,
 ) -> StandbyRescueDecision {
-    const PAGE_TO_GB: f64 = 4096.0 / 1_073_741_824.0;
+    let page_to_gb = system_page_size_bytes() as f64 / maint_core::math::BYTES_PER_GIB;
     let free_zero_gb = round_n(
-        (lists.zero_page_count.saturating_add(lists.free_page_count)) as f64 * PAGE_TO_GB,
+        (lists.zero_page_count.saturating_add(lists.free_page_count)) as f64 * page_to_gb,
         2,
     );
     let low_prio_gb = lists.low_priority_standby_gb;
@@ -628,9 +680,9 @@ pub fn query_system_memory_lists() -> Option<SystemMemoryListStats> {
     // SAFETY: first `size_of::<RawSystemMemoryListInfoV1>()` bytes populated by `NtQuerySystemInformation`.
     let raw =
         unsafe { std::ptr::read_unaligned(raw_u64.as_ptr().cast::<RawSystemMemoryListInfoV1>()) };
-    const PAGE_BYTES: f64 = 4096.0;
-    const TO_MB: f64 = PAGE_BYTES / 1_048_576.0;
-    const TO_GB: f64 = PAGE_BYTES / 1_073_741_824.0;
+    let page_bytes = system_page_size_bytes() as f64;
+    let to_mb = page_bytes / maint_core::math::BYTES_PER_MIB;
+    let to_gb = page_bytes / maint_core::math::BYTES_PER_GIB;
     let mut standby_pages = [0u64; 8];
     let mut repurposed_pages = [0u64; 8];
     let mut standby_mb = [0.0f64; 8];
@@ -640,7 +692,7 @@ pub fn query_system_memory_lists() -> Option<SystemMemoryListStats> {
         let sp = raw.page_count_by_priority[i] as u64;
         standby_pages[i] = sp;
         repurposed_pages[i] = raw.repurposed_pages_by_priority[i] as u64;
-        standby_mb[i] = round_n(sp as f64 * TO_MB, 1);
+        standby_mb[i] = round_n(sp as f64 * to_mb, 1);
         if i <= 4 {
             low_pages = low_pages.saturating_add(sp);
         } else {
@@ -657,10 +709,10 @@ pub fn query_system_memory_lists() -> Option<SystemMemoryListStats> {
         standby_priority_pages: standby_pages,
         repurposed_priority_pages: repurposed_pages,
         standby_priority_mb: standby_mb,
-        low_priority_standby_gb: round_n(low_pages as f64 * TO_GB, 3),
-        high_priority_standby_gb: round_n(high_pages as f64 * TO_GB, 3),
-        standby_total_gb: round_n(total_standby_pages as f64 * TO_GB, 3),
-        modified_gb: round_n(raw.modified_page_count as f64 * TO_GB, 3),
+        low_priority_standby_gb: round_n(low_pages as f64 * to_gb, 3),
+        high_priority_standby_gb: round_n(high_pages as f64 * to_gb, 3),
+        standby_total_gb: round_n(total_standby_pages as f64 * to_gb, 3),
+        modified_gb: round_n(raw.modified_page_count as f64 * to_gb, 3),
     })
 }
 

@@ -930,6 +930,7 @@ fn handle_maint_zones(
                 write_atomic_utf8(&local_path, &rendered)?;
             }
             let hot_reload = if mutated {
+                let _ = maint_core::global_policy_pool().force_reload(main_dir);
                 signal_hot_reload(main_dir)
             } else {
                 json!({ "user": false, "sys": false })
@@ -965,27 +966,11 @@ fn handle_maint_zones(
 
             let mutated = !dry_run && approve;
             if mutated {
-                if let Some(parent) = local_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
-                        path: parent.to_path_buf(),
-                        source: e,
-                    })?;
-                }
-                let mut local_val: Value = if local_path.is_file() {
-                    read_json_no_bom(&local_path)?
-                } else {
-                    json!({})
-                };
-                if let Some(obj) = local_val.as_object_mut() {
-                    obj.insert(
-                        "wsl_clean".to_owned(),
-                        serde_json::to_value(&wsl_cfg).map_err(MaintError::from)?,
-                    );
-                }
-                let mut rendered =
-                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
-                rendered.push('\n');
-                write_atomic_utf8(&local_path, &rendered)?;
+                let patches = [(
+                    "wsl_clean",
+                    serde_json::to_value(&wsl_cfg).map_err(MaintError::from)?,
+                )];
+                let _ = maint_core::pool::update_policy_local_overlay(main_dir, &patches)?;
             }
             let hot_reload = if mutated {
                 signal_hot_reload(main_dir)
@@ -1033,11 +1018,6 @@ fn handle_maint_zones(
                 .get("approve")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut local_val: Value = if local_path.is_file() {
-                read_json_no_bom(&local_path)?
-            } else {
-                json!({})
-            };
             let mut next_zones = current_pol.registered_zones.clone();
             let mut next_rules = current_pol.registered_rules.clone();
             let mut next_autogc = current_pol.registered_autogc_paths.clone();
@@ -1117,30 +1097,21 @@ fn handle_maint_zones(
 
             let mutated = !dry_run && approve;
             if mutated {
-                if let Some(parent) = local_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
-                        path: parent.to_path_buf(),
-                        source: e,
-                    })?;
-                }
-                if let Some(obj) = local_val.as_object_mut() {
-                    obj.insert(
-                        "registered_zones".to_owned(),
+                let patches = [
+                    (
+                        "registered_zones",
                         serde_json::to_value(&next_zones).map_err(MaintError::from)?,
-                    );
-                    obj.insert(
-                        "registered_rules".to_owned(),
+                    ),
+                    (
+                        "registered_rules",
                         serde_json::to_value(&next_rules).map_err(MaintError::from)?,
-                    );
-                    obj.insert(
-                        "registered_autogc_paths".to_owned(),
+                    ),
+                    (
+                        "registered_autogc_paths",
                         serde_json::to_value(&next_autogc).map_err(MaintError::from)?,
-                    );
-                }
-                let mut rendered =
-                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
-                rendered.push('\n');
-                write_atomic_utf8(&local_path, &rendered)?;
+                    ),
+                ];
+                let _ = maint_core::pool::update_policy_local_overlay(main_dir, &patches)?;
             }
 
             let hot_reload = if mutated {
@@ -1235,6 +1206,7 @@ fn handle_maint_extensions(
                 false
             };
             let hot_reload = if mutated {
+                let _ = maint_core::global_policy_pool().force_reload(main_dir);
                 signal_hot_reload(main_dir)
             } else {
                 json!({ "user": false, "sys": false })
@@ -1264,11 +1236,6 @@ fn handle_maint_extensions(
                 .get("approve")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut local_val: Value = if local_path.is_file() {
-                read_json_no_bom(&local_path)?
-            } else {
-                json!({})
-            };
             let mut simulated = (*current_pol).clone();
             let mut overlay_patches: Vec<(&str, Value)> = Vec::new();
 
@@ -1498,22 +1465,7 @@ fn handle_maint_extensions(
             simulated.validate()?;
             let mutated = !dry_run && approve;
             if mutated {
-                if let Some(parent) = local_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
-                        path: parent.to_path_buf(),
-                        source: e,
-                    })?;
-                }
-                if let Some(obj) = local_val.as_object_mut() {
-                    for (k, v) in overlay_patches {
-                        obj.insert(k.to_owned(), v);
-                    }
-                }
-                let mut rendered =
-                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
-                rendered.push('\n');
-                write_atomic_utf8(&local_path, &rendered)?;
-                let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+                let _ = maint_core::pool::update_policy_local_overlay(main_dir, &overlay_patches)?;
             }
 
             let hot_reload = if mutated {
@@ -1617,11 +1569,6 @@ fn handle_maint_net_config(
             let local_p = local_overlay_path(&base_policy_p).unwrap_or_else(|| {
                 main_dir.join(maint_core::config::catalog::REL_POLICY_LOCAL_JSON)
             });
-            let mut local_val: Value = if local_p.is_file() {
-                read_json_no_bom(&local_p).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
             let mut simulated = current_policy.clone();
             let mut next_ports_opt: Option<PortsConfig> = None;
             let mut next_doh_opt: Option<DnsDohConfig> = None;
@@ -1726,36 +1673,22 @@ fn handle_maint_net_config(
             let doh_path = sdir.join(r"archive\dns-doh-config.json");
 
             if mutated {
-                if let Some(parent) = local_p.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
-                        path: parent.to_path_buf(),
-                        source: e,
-                    })?;
-                }
-                if let Some(obj) = local_val.as_object_mut() {
-                    obj.insert(
-                        "network_ssot_path".to_owned(),
-                        json!(simulated.network_ssot_path),
-                    );
-                    obj.insert(
-                        "network_profile".to_owned(),
+                let mut patches = vec![
+                    ("network_ssot_path", json!(simulated.network_ssot_path)),
+                    (
+                        "network_profile",
                         serde_json::to_value(&simulated.network_profile)
                             .map_err(MaintError::from)?,
-                    );
-                    if !simulated.process_families.is_empty()
-                        || args.get("processFamilies").is_some()
-                    {
-                        obj.insert(
-                            "process_families".to_owned(),
-                            serde_json::to_value(&simulated.process_families)
-                                .map_err(MaintError::from)?,
-                        );
-                    }
+                    ),
+                ];
+                if !simulated.process_families.is_empty() || args.get("processFamilies").is_some() {
+                    patches.push((
+                        "process_families",
+                        serde_json::to_value(&simulated.process_families)
+                            .map_err(MaintError::from)?,
+                    ));
                 }
-                let mut rendered =
-                    serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
-                rendered.push('\n');
-                write_atomic_utf8(&local_p, &rendered)?;
+                let _ = maint_core::pool::update_policy_local_overlay(main_dir, &patches)?;
 
                 if let Some(ref pc) = next_ports_opt {
                     if let Some(p_parent) = ports_path.parent() {
@@ -1781,7 +1714,6 @@ fn handle_maint_net_config(
                     write_atomic_utf8(&doh_path, &d_txt)?;
                     maint_core::global_doh_cache().invalidate(&doh_path);
                 }
-                let _ = maint_core::global_policy_pool().force_reload(main_dir);
             }
 
             let hot_reload = if mutated {

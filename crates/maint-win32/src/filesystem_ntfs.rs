@@ -369,7 +369,7 @@ pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
 /// Kernel directory scanner using `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with optional hardlink `FileId` deduplication and automatic fallback to `FindFirstFileExW`.
 #[must_use]
 pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
-    use std::collections::HashSet;
+    use maint_core::FastHashSet;
     use std::os::windows::fs::MetadataExt;
 
     let is_refs = (opts.compute_physical || opts.probe_wof_physical) && is_refs_volume_path(root);
@@ -408,10 +408,10 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
         return stats;
     }
 
-    let mut seen_file_ids: HashSet<u64> = if opts.dedup_hardlinks {
-        HashSet::with_capacity(256)
+    let mut seen_file_ids: FastHashSet<u64> = if opts.dedup_hardlinks {
+        FastHashSet::with_capacity_and_hasher(256, Default::default())
     } else {
-        HashSet::new()
+        FastHashSet::default()
     };
     const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64; // 64 KiB strictly 8-byte aligned for `FILE_ID_FULL_DIR_INFORMATION`
     let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
@@ -488,7 +488,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                         || (u16_count == 2 && u16_slice[0] == 0x2e && u16_slice[1] == 0x2e);
                     if !is_dot && (entry.file_attributes & FILE_ATTR_REPARSE_POINT_U32) == 0 {
                         if (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(u16_slice);
+                            let nm = crate::simd_utf16::utf16_decode_orig_lossy(u16_slice);
                             stack.push(cur.join(nm));
                         } else {
                             let sz = u64::try_from(entry.end_of_file).unwrap_or(0);
@@ -684,7 +684,7 @@ fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool
                                     || sz >= WOF_PROBE_MIN_BYTES
                             };
                             let phys = if need_phys {
-                                let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
+                                let nm = crate::simd_utf16::utf16_decode_orig_lossy(nm_slice);
                                 let fpath = cur.join(nm);
                                 get_physical_file_size(&fpath).unwrap_or(sz)
                             } else {
@@ -773,7 +773,7 @@ fn enumerate_single_dir_findfirst_fallback(
             || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
         if !is_dot && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
+                let nm = crate::simd_utf16::utf16_decode_orig_lossy(nm_slice);
                 let child_p = cur.join(&nm);
                 if dir_filter.is_none_or(|f| f(&nm, &child_p)) {
                     pend.fetch_add(1, Ordering::AcqRel);
@@ -800,7 +800,7 @@ fn enumerate_single_dir_findfirst_fallback(
                                 || sz >= WOF_PROBE_MIN_BYTES
                         };
                         let phys = if need_phys {
-                            let (nm, _) = crate::simd_utf16::utf16_decode_with_lower(nm_slice);
+                            let nm = crate::simd_utf16::utf16_decode_orig_lossy(nm_slice);
                             let p = cur.join(&nm);
                             decoded_nm = Some(nm);
                             get_physical_file_size(&p).unwrap_or(sz)
@@ -812,7 +812,7 @@ fn enumerate_single_dir_findfirst_fallback(
                 }
                 if collect_files {
                     let nm = decoded_nm
-                        .unwrap_or_else(|| crate::simd_utf16::utf16_decode_with_lower(nm_slice).0);
+                        .unwrap_or_else(|| crate::simd_utf16::utf16_decode_orig_lossy(nm_slice));
                     out_files.push(WalkFileMeta {
                         path: cur.join(nm),
                         len: sz,
@@ -1021,10 +1021,9 @@ fn walk_kernel_worksteal_inner(
                                             == 0
                                     {
                                         if (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                                            let (nm, _) =
-                                                crate::simd_utf16::utf16_decode_with_lower(
-                                                    u16_slice,
-                                                );
+                                            let nm = crate::simd_utf16::utf16_decode_orig_lossy(
+                                                u16_slice,
+                                            );
                                             let child_p = cur.join(&nm);
                                             let allow = dir_filter.is_none_or(|f| f(&nm, &child_p));
                                             if allow {
@@ -1060,10 +1059,9 @@ fn walk_kernel_worksteal_inner(
                                                     acc.physical_bytes.saturating_add(eff_phys);
                                             }
                                             if collect_files {
-                                                let (nm, _) =
-                                                    crate::simd_utf16::utf16_decode_with_lower(
-                                                        u16_slice,
-                                                    );
+                                                let nm = crate::simd_utf16::utf16_decode_orig_lossy(
+                                                    u16_slice,
+                                                );
                                                 let fid = u64::try_from(entry.file_id).unwrap_or(0);
                                                 out_files.push(WalkFileMeta {
                                                     path: cur.join(nm),

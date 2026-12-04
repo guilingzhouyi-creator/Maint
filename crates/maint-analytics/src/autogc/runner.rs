@@ -772,14 +772,7 @@ fn run_auto_gc_inner(
                 14
             });
             for raw_dir in &ad.log_dirs {
-                let exp = maint_core::config::expand_env_vars(raw_dir.trim());
-                let log_dir = if let Some(rest) =
-                    exp.strip_prefix("~/").or_else(|| exp.strip_prefix(r"~\"))
-                {
-                    home.join(rest.replace('/', r"\"))
-                } else {
-                    PathBuf::from(exp)
-                };
+                let log_dir = maint_core::expand_home_and_env(raw_dir, &home);
                 if !log_dir.is_dir() {
                     continue;
                 }
