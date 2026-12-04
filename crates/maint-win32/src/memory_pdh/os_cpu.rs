@@ -8,7 +8,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::ProcessStatus::{
-    EmptyWorkingSet, GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    EmptyWorkingSet, GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+    PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetLogicalProcessorInformation, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -20,7 +21,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    SM_CXSCREEN, SM_CYSCREEN,
 };
 use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
@@ -151,6 +153,7 @@ pub struct PowerAndIdleStatus {
     pub power_saver: bool,
     pub user_idle_sec: Option<u64>,
     pub foreground_fullscreen: bool,
+    pub foreground_pid: Option<u32>,
 }
 
 /// Query AC/battery state, user keyboard/mouse idle seconds, and non-desktop fullscreen foreground activity.
@@ -182,9 +185,15 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
     };
 
     let mut foreground_fullscreen = false;
+    let mut foreground_pid = None;
     // SAFETY: read-only window & screen metrics queries.
     let hwnd = unsafe { GetForegroundWindow() };
     if !hwnd.is_null() {
+        let mut fg_pid = 0u32;
+        // SAFETY: `hwnd` non-null; `fg_pid` is initialized stack out pointer.
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, &mut fg_pid);
+        }
         let mut cls = [0u16; 64];
         // SAFETY: `cls` buffer holds 64 UTF-16 code units.
         let clen = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
@@ -197,6 +206,9 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
             cname.as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
         ) {
+            if fg_pid > 4 {
+                foreground_pid = Some(fg_pid);
+            }
             let mut rc = RECT::default();
             // SAFETY: `rc` is stack-allocated `RECT`.
             if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
@@ -222,6 +234,7 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
         power_saver,
         user_idle_sec,
         foreground_fullscreen,
+        foreground_pid,
     }
 }
 
@@ -290,12 +303,13 @@ pub fn query_cpu_hardware_info() -> CpuHwInfo {
     }
 }
 
-/// Gently trim working set pages of an idle non-system user process (`EmptyWorkingSet`).
-/// Never targets `pid <= 4` and degrades gracefully (`false`) on protected processes.
+/// Gently trim working set pages of an idle non-system user process (`EmptyWorkingSet`) and
+/// return the measured working-set reduction in MiB when successful.
+/// Never targets `pid <= 4` and degrades gracefully (`None`) on protected processes.
 #[must_use]
-pub fn trim_process_working_set(pid: u32) -> bool {
+pub fn trim_process_working_set_measured(pid: u32) -> Option<f64> {
     if pid <= 4 {
-        return false;
+        return None;
     }
     // SAFETY: requests only quota-trim + limited query rights.
     let h = unsafe {
@@ -306,15 +320,43 @@ pub fn trim_process_working_set(pid: u32) -> bool {
         )
     };
     if h.is_null() {
-        return false;
+        return None;
     }
+    let read_ws_bytes = |proc_h: HANDLE| -> Option<usize> {
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `proc_h` valid handle with `PROCESS_QUERY_LIMITED_INFORMATION`; `pmc.cb` initialized.
+        if unsafe { GetProcessMemoryInfo(proc_h, &raw mut pmc, pmc.cb) } != 0 {
+            Some(pmc.WorkingSetSize)
+        } else {
+            None
+        }
+    };
+    let before_ws = read_ws_bytes(h);
     // SAFETY: valid process handle with `PROCESS_SET_QUOTA`.
     let ok = unsafe { EmptyWorkingSet(h) != 0 };
+    let after_ws = if ok { read_ws_bytes(h) } else { None };
     // SAFETY: closes handle returned by `OpenProcess`.
     unsafe {
         let _ = CloseHandle(h);
     }
-    ok
+    if !ok {
+        return None;
+    }
+    let freed_mb = match (before_ws, after_ws) {
+        (Some(b), Some(a)) => round_n(b.saturating_sub(a) as f64 / 1_048_576.0, 1),
+        _ => 0.0,
+    };
+    Some(freed_mb)
+}
+
+/// Gently trim working set pages of an idle non-system user process (`EmptyWorkingSet`).
+/// Never targets `pid <= 4` and degrades gracefully (`false`) on protected processes.
+#[must_use]
+pub fn trim_process_working_set(pid: u32) -> bool {
+    trim_process_working_set_measured(pid).is_some()
 }
 
 fn enable_profile_single_process_privilege() -> bool {
@@ -408,6 +450,97 @@ pub fn purge_low_priority_standby_list() -> Result<bool> {
             detail: "kernel returned non-zero NTSTATUS".to_owned(),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyRescueSkipReason {
+    Disabled,
+    PostWakeGrace,
+    CooldownActive,
+    TypeAFreeZeroSpike,
+    HighCommitOrStandbyHealthy,
+    InsufficientLowPriorityStandby,
+    LowPriorityShareTooSmall,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StandbyRescueDecision {
+    pub should_purge: bool,
+    pub skip_reason: Option<StandbyRescueSkipReason>,
+    pub low_prio_gb: f64,
+    pub high_prio_gb: f64,
+    pub free_zero_gb: f64,
+}
+
+/// Evaluate whether `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)` should run
+/// (distinguishing Type-B cold Standby bloat from Type-A working-set spikes).
+#[must_use]
+pub fn evaluate_low_priority_standby_rescue(
+    lists: &SystemMemoryListStats,
+    commit_pct: f64,
+    cfg: &maint_core::RuntimeMonCfg,
+    last_rescue_age_min: Option<f64>,
+    since_wake_sec: Option<f64>,
+) -> StandbyRescueDecision {
+    const PAGE_TO_GB: f64 = 4096.0 / 1_073_741_824.0;
+    let free_zero_gb = round_n(
+        (lists.zero_page_count.saturating_add(lists.free_page_count)) as f64 * PAGE_TO_GB,
+        2,
+    );
+    let low_prio_gb = lists.low_priority_standby_gb;
+    let high_prio_gb = lists.high_priority_standby_gb;
+    let mk = |should_purge, skip_reason| StandbyRescueDecision {
+        should_purge,
+        skip_reason,
+        low_prio_gb,
+        high_prio_gb,
+        free_zero_gb,
+    };
+    if !cfg.enable_low_priority_standby_rescue {
+        return mk(false, Some(StandbyRescueSkipReason::Disabled));
+    }
+    if since_wake_sec.is_some_and(|s| s < 90.0) {
+        return mk(false, Some(StandbyRescueSkipReason::PostWakeGrace));
+    }
+    let cooldown_m = cfg.resolved_standby_rescue_cooldown_minutes();
+    if last_rescue_age_min.is_some_and(|m| m < cooldown_m) {
+        return mk(false, Some(StandbyRescueSkipReason::CooldownActive));
+    }
+    let max_fz = if cfg.standby_squeeze_max_free_zero_gb > 0.0 {
+        cfg.standby_squeeze_max_free_zero_gb
+    } else {
+        2.0
+    };
+    if free_zero_gb >= max_fz {
+        return mk(false, Some(StandbyRescueSkipReason::TypeAFreeZeroSpike));
+    }
+    let sb_warn = if cfg.standby_warn_gb > 0.0 {
+        cfg.standby_warn_gb
+    } else {
+        4.0
+    };
+    let commit_trigger = commit_pct >= cfg.resolved_standby_rescue_commit_pct();
+    let standby_tight = lists.standby_total_gb < sb_warn || commit_trigger;
+    if !standby_tight {
+        return mk(
+            false,
+            Some(StandbyRescueSkipReason::HighCommitOrStandbyHealthy),
+        );
+    }
+    if low_prio_gb < cfg.resolved_standby_rescue_min_low_prio_gb() {
+        return mk(
+            false,
+            Some(StandbyRescueSkipReason::InsufficientLowPriorityStandby),
+        );
+    }
+    let total_sb = (low_prio_gb + high_prio_gb).max(0.01);
+    if (low_prio_gb / total_sb) < 0.60 {
+        return mk(
+            false,
+            Some(StandbyRescueSkipReason::LowPriorityShareTooSmall),
+        );
+    }
+    mk(true, None)
 }
 
 /// Kernel physical memory page-list breakdown across Standby Priorities `0..=7` (`NtQuerySystemInformation(80)`).

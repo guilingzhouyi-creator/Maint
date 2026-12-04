@@ -5,7 +5,7 @@ use maint_core::capabilities::{
 };
 use maint_core::config::{
     expand_env_vars, AgentAdapterSpec, ContextGovCfg, InferenceGovCfg, MemoryBridgeCfg,
-    MonitoredPluginSpec, Policy,
+    MonitoredPluginSpec, Policy, WslGovCfg,
 };
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
@@ -372,6 +372,7 @@ pub struct ExtensionDiscoveryReport {
     pub dev_memory_projects_dir: Option<String>,
     pub inference_cache_db: Option<String>,
     pub process_families: BTreeMap<String, String>,
+    pub wsl_ignored_daemon_args: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -533,12 +534,40 @@ pub fn discover_suggested_extensions(
             }
         }
     }
+    if maint_win32::snapshot_process_names()
+        .iter()
+        .any(|p| p.name_lower.contains("vmmem"))
+    {
+        if let Some(distro) = resolve_wsl_distro("auto") {
+            if let Ok(out) = run_hidden_capture(
+                "wsl.exe",
+                &["-d", &distro, "--", "ps", "-eo", "args="],
+                None,
+            ) {
+                if out.status.success() {
+                    let ps_txt = decode_win_cli_bytes(&out.stdout).to_ascii_lowercase();
+                    for marker in [
+                        "/root/wsl-relay.mjs",
+                        "/root/docker-shim.mjs",
+                        "unattended-upgrade-shutdown",
+                    ] {
+                        if ps_txt.contains(marker)
+                            && !rep.wsl_ignored_daemon_args.iter().any(|x| x == marker)
+                        {
+                            rep.wsl_ignored_daemon_args.push(marker.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
     rep.notes.push(format!(
-        "discovered {} agent adapter(s), {} monitored plugin(s), rtk={}, memory_bridge={}",
+        "discovered {} agent adapter(s), {} monitored plugin(s), rtk={}, memory_bridge={}, wsl_shims={}",
         rep.discovered_adapters.len(),
         rep.discovered_monitored_plugins.len(),
         rep.rtk_detected,
-        rep.memory_bridge_script.is_some()
+        rep.memory_bridge_script.is_some(),
+        rep.wsl_ignored_daemon_args.len()
     ));
     rep
 }
@@ -671,6 +700,28 @@ pub fn apply_discovered_extensions_to_local_overlay(
         if force || ig.cache_db_path.trim().is_empty() {
             ig.cache_db_path = cdb.clone();
             root_obj.insert("inference_governance".to_owned(), serde_json::to_value(ig)?);
+            changed = true;
+        }
+    }
+
+    if !rep.wsl_ignored_daemon_args.is_empty() {
+        let mut wg: WslGovCfg = root_obj
+            .get("wsl_governor")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| current_pol.wsl_governor.clone());
+        let before_len = wg.ignored_daemon_args_patterns.len();
+        let mut seen: BTreeSet<String> = wg
+            .ignored_daemon_args_patterns
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        for pat in &rep.wsl_ignored_daemon_args {
+            if seen.insert(pat.to_ascii_lowercase()) {
+                wg.ignored_daemon_args_patterns.push(pat.clone());
+            }
+        }
+        if force || wg.ignored_daemon_args_patterns.len() > before_len {
+            root_obj.insert("wsl_governor".to_owned(), serde_json::to_value(wg)?);
             changed = true;
         }
     }

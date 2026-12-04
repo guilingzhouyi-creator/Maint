@@ -1,7 +1,8 @@
 use super::runtime_guards::{
     build_governor_spike_record, govern_inference_daemon, govern_wsl_idle, hours_since, load_state,
-    minutes_since, process_age_minutes, prune_orphans_and_idle_daemons, run_temp_micro_hygiene,
-    update_pid_trackers, GovernorOpts, GovernorSpikeInput, GovernorTickReport,
+    minutes_since, process_age_minutes, prune_orphans_and_idle_daemons, reclaim_idle_working_sets,
+    run_temp_micro_hygiene, update_pid_trackers, GovernorOpts, GovernorSpikeInput,
+    GovernorTickReport, WsTrimExecCtx, WslHostContext,
 };
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
@@ -16,12 +17,13 @@ use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::{
-    compute_mem_cache_delta, compute_proc_perf_deltas, query_os_memory_quick,
-    query_power_and_idle_status, round_n, snapshot_proc_perf_baseline, snapshot_processes_soa,
-    PdhSampler, WinProcessInfo,
+    compute_mem_cache_delta, compute_proc_perf_deltas, evaluate_low_priority_standby_rescue,
+    query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists, round_n,
+    snapshot_proc_perf_baseline, snapshot_process_io_bytes, snapshot_processes_soa, PdhSampler,
+    WinProcessInfo,
 };
-use maint_win32::os_env::write_maint_event;
-use maint_win32::sync::with_named_mutex;
+use maint_win32::os_env::{is_current_process_admin, write_maint_event};
+use maint_win32::sync::{with_named_mutex, NamedEvent};
 use maint_win32::sys_info::{
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
 };
@@ -74,9 +76,19 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                         or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
                     state.wsl_last_active_utc = None;
                 }
-                govern_wsl_idle(&policy, &procs_soa, &mut state, &now_iso, opts.dry_run)
+                govern_wsl_idle(
+                    &policy,
+                    &procs_soa,
+                    WslHostContext {
+                        standby_pressured: false,
+                        host_commit_pct: os_mem.commit_pct,
+                    },
+                    &mut state,
+                    &now_iso,
+                    opts.dry_run,
+                )
             } else {
-                "skipped".to_owned()
+                ("skipped".to_owned(), 0.0)
             };
             state.last_checked_utc = Some(now_iso.clone());
             if !opts.dry_run {
@@ -96,8 +108,12 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 soft_hit_pct: None,
                 cache_regime: "TARGETED_TICK".to_owned(),
                 inf_action,
-                wsl_action,
+                wsl_action: wsl_action.0,
                 orphans_pruned: 0,
+                ws_trimmed_count: 0,
+                ws_trimmed_mb: 0.0,
+                wsl_reclaimed_mb: wsl_action.1,
+                mem_rescue_signaled: false,
                 temp_hygiene_mb: 0.0,
                 leak_alerts: Vec::new(),
                 spike_triggers: Vec::new(),
@@ -116,10 +132,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let io_t0 = Instant::now();
         let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
         let win_start = Instant::now();
-        // Overlap process table, memory, boot, pagefile, and power transition probes with the 500ms PDH delta window.
+        // Overlap t0 baseline, memory, boot, pagefile, and power transition probes with the 500ms PDH delta window.
         let (
             perf_pre,
-            procs_soa,
             os_mem_res,
             pwr_idle,
             (boot_utc, up_min, up_hr),
@@ -127,7 +142,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             post_wake,
         ) = std::thread::scope(|s| {
             let h_perf = s.spawn(snapshot_proc_perf_baseline);
-            let h_procs = s.spawn(snapshot_processes_soa);
             let h_mem = s.spawn(query_os_memory_quick);
             let h_pwr = s.spawn(query_power_and_idle_status);
             let h_boot = s.spawn(query_os_boot_and_uptime);
@@ -139,7 +153,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             });
             (
                 h_perf.join().unwrap_or_default(),
-                h_procs.join().unwrap_or_default(),
                 h_mem.join().unwrap_or_else(|_| {
                     Err(maint_core::error::MaintError::Io(std::io::Error::other(
                         "query_os_memory_quick thread panicked",
@@ -159,11 +172,19 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 std::thread::sleep(target - elapsed);
             }
         }
-        let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
         let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
-        let t1 = sampler.as_ref().and_then(|s| s.collect().ok());
+        let (procs_soa, io_t1) = std::thread::scope(|s| {
+            let h_procs = s.spawn(snapshot_processes_soa);
+            let h_io = s.spawn(snapshot_process_io_bytes);
+            (
+                h_procs.join().unwrap_or_default(),
+                h_io.join().unwrap_or_default(),
+            )
+        });
+        let t1 = sampler.as_ref().and_then(|smp| smp.collect().ok());
+        let io_elapsed_sec = io_t0.elapsed().as_secs_f64();
 
         let delta = match (&t0, &t1) {
             (Some(s0), Some(s1)) => compute_mem_cache_delta(
@@ -185,6 +206,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         };
 
+        let procs = procs_soa.to_win_process_infos_with_io(&io_t1);
+        let perf_rates = compute_proc_perf_deltas(&perf_pre, &procs, io_elapsed_sec, logical_cores);
+
         let now_iso = maint_core::now_iso_utc();
         let (inf_action, vram_recl_mb, inf_vram_res_mb) = govern_inference_daemon(
             &policy,
@@ -193,12 +217,51 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             &mut state,
             opts.dry_run,
         );
-        let (orphans_pruned, mem_recl_mb) =
-            prune_orphans_and_idle_daemons(&policy, &procs_soa, opts.dry_run);
+        let (orphans_pruned, mem_recl_mb) = prune_orphans_and_idle_daemons(
+            &policy,
+            &procs_soa,
+            &perf_rates.activity_by_pid,
+            pwr_idle.foreground_pid,
+            opts.dry_run,
+        );
+        let sb_warn_gb = or_pos_f64(policy.runtime_monitoring.standby_warn_gb, 4.0);
+        let standby_pressured = delta.standby_squeezed || delta.standby_gb < sb_warn_gb;
+        let ws_pressure = standby_pressured
+            || os_mem.commit_pct >= policy.runtime_monitoring.resolved_ws_trim_commit_pct();
+        let (ws_trimmed_count, ws_trimmed_mb, ws_trim_labels) = reclaim_idle_working_sets(
+            &policy,
+            &procs_soa,
+            &perf_rates.activity_by_pid,
+            &mut state,
+            WsTrimExecCtx {
+                foreground_pid: pwr_idle.foreground_pid,
+                now_iso: &now_iso,
+                pressure_active: ws_pressure,
+                dry_run: opts.dry_run,
+            },
+        );
+        if !opts.dry_run && ws_trimmed_count > 0 {
+            let trim_msg = format!(
+                "trimmed={} freedMb={} targets=[{}]",
+                ws_trimmed_count,
+                ws_trimmed_mb,
+                ws_trim_labels.join(", ")
+            );
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(&out_dir),
+                main_dir: opts.main_dir,
+                component: "governor",
+                event: "ws_trim_applied",
+                message: &trim_msg,
+                level: LogLevel::Info,
+                op_id: &op_id,
+                data: None,
+            });
+        }
         let temp_hyg_mb = run_temp_micro_hygiene(&policy, &procs_soa, &mut state, opts.dry_run);
         let leak_alerts = update_pid_trackers(&policy, &procs_soa, &mut state, &now_iso);
-        let wsl_action = if opts.skip_wsl {
-            "skipped".to_owned()
+        let (wsl_action, wsl_reclaimed_mb) = if opts.skip_wsl {
+            ("skipped".to_owned(), 0.0)
         } else {
             if opts.immediate_if_idle {
                 state.wsl_idle_streak = state.wsl_idle_streak.max(or_pos_u32(
@@ -207,24 +270,83 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 ));
                 state.wsl_last_active_utc = None;
             }
-            govern_wsl_idle(&policy, &procs_soa, &mut state, &now_iso, opts.dry_run)
+            govern_wsl_idle(
+                &policy,
+                &procs_soa,
+                WslHostContext {
+                    standby_pressured,
+                    host_commit_pct: os_mem.commit_pct,
+                },
+                &mut state,
+                &now_iso,
+                opts.dry_run,
+            )
         };
-        let procs = procs_soa.to_win_process_infos();
+        if !opts.dry_run && wsl_reclaimed_mb > 0.0 {
+            let wsl_msg = format!("action={wsl_action} reclaimedMb={wsl_reclaimed_mb}");
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(&out_dir),
+                main_dir: opts.main_dir,
+                component: "governor",
+                event: "wsl_drop_caches",
+                message: &wsl_msg,
+                level: LogLevel::Info,
+                op_id: &op_id,
+                data: None,
+            });
+        }
 
         let mut spike_triggers: Vec<String> = Vec::new();
         let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);
         if os_mem.commit_pct >= commit_warn {
             spike_triggers.push(format!("HIGH_COMMIT({}%)", os_mem.commit_pct));
         }
+        let mut mem_rescue_signaled = false;
+        let max_fz = or_pos_f64(
+            policy.runtime_monitoring.standby_squeeze_max_free_zero_gb,
+            2.0,
+        );
+        let rescue_cool_m = policy
+            .runtime_monitoring
+            .resolved_standby_rescue_cooldown_minutes();
+        let rescue_cooled = minutes_since(state.last_mem_rescue_signal_utc.as_deref())
+            .is_none_or(|m| m >= rescue_cool_m);
         if !opts.dry_run
+            && !post_wake
             && policy.runtime_monitoring.enable_low_priority_standby_rescue
-            && os_mem.commit_pct
+            && rescue_cooled
+            && delta.free_zero_gb < max_fz
+            && (os_mem.commit_pct
                 >= policy
                     .runtime_monitoring
                     .resolved_standby_rescue_commit_pct()
+                || delta.standby_squeezed)
         {
-            if let Ok(true) = maint_win32::purge_low_priority_standby_list() {
-                spike_triggers.push("STANDBY_LOW_PRIO_PURGE".to_owned());
+            if is_current_process_admin() {
+                if let Some(lists) = query_system_memory_lists() {
+                    let dec = evaluate_low_priority_standby_rescue(
+                        &lists,
+                        os_mem.commit_pct,
+                        &policy.runtime_monitoring,
+                        None,
+                        None,
+                    );
+                    if dec.should_purge
+                        && matches!(maint_win32::purge_low_priority_standby_list(), Ok(true))
+                    {
+                        mem_rescue_signaled = true;
+                        state.last_mem_rescue_signal_utc = Some(now_iso.clone());
+                        spike_triggers.push("STANDBY_LOW_PRIO_PURGE".to_owned());
+                    }
+                }
+            } else if NamedEvent::signal_existing(
+                policy.runtime_monitoring.resolved_sys_mem_rescue_event(),
+            ) || NamedEvent::signal_existing(
+                maint_core::config::catalog::EVENT_SYS_MEM_RESCUE_FALLBACK,
+            ) {
+                mem_rescue_signaled = true;
+                state.last_mem_rescue_signal_utc = Some(now_iso.clone());
+                spike_triggers.push("MEM_RESCUE_SIGNALED".to_owned());
             }
         }
         if delta.standby_squeezed && !post_wake {
@@ -298,7 +420,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             .map(|(f, m)| format!("{f}:{}M", round_n(m, 1)))
             .collect();
 
-        let perf_rates = compute_proc_perf_deltas(&perf_pre, &procs, io_elapsed_sec, logical_cores);
         let top_io3 = perf_rates.top_io3;
         let static_cnt = procs
             .iter()
@@ -482,8 +603,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         }
 
+        let total_mem_recl_mb = round_n(mem_recl_mb + ws_trimmed_mb + wsl_reclaimed_mb, 1);
         if !opts.dry_run
-            && (mem_recl_mb > 0.0 || vram_recl_mb > 0.0 || orphans_pruned > 0 || temp_hyg_mb >= 0.1)
+            && (total_mem_recl_mb > 0.0
+                || vram_recl_mb > 0.0
+                || orphans_pruned > 0
+                || ws_trimmed_count > 0
+                || temp_hyg_mb >= 0.1)
         {
             let _ = write_maint_gc_event(
                 &out_dir,
@@ -497,13 +623,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     mode: "AUTO".to_owned(),
                     op_id: op_id.clone(),
                     log_ref: r"logs\maintenance.jsonl".to_owned(),
-                    realm: if temp_hyg_mb >= 0.1 && mem_recl_mb == 0.0 {
+                    realm: if temp_hyg_mb >= 0.1 && total_mem_recl_mb == 0.0 {
                         "DISK".to_owned()
                     } else {
                         "MEM".to_owned()
                     },
                     disk_reclaimed_mb: temp_hyg_mb,
-                    mem_reclaimed_mb: mem_recl_mb,
+                    mem_reclaimed_mb: total_mem_recl_mb,
                     vram_reclaimed_mb: vram_recl_mb,
                     orphans_pruned: orphans_pruned as i64,
                     ..Default::default()
@@ -652,7 +778,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         }
 
         let summary_msg = format!(
-            "reason={} dryRun={} commit={}% used={}G standby={}G regime={} inf={} wsl={}",
+            "reason={} dryRun={} commit={}% used={}G standby={}G regime={} inf={} wsl={} wsTrim={}/{}M rescue={}",
             opts.reason,
             opts.dry_run,
             os_mem.commit_pct,
@@ -660,7 +786,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             delta.standby_gb,
             delta.cache_regime,
             inf_action,
-            wsl_action
+            wsl_action,
+            ws_trimmed_count,
+            ws_trimmed_mb,
+            mem_rescue_signaled
         );
         if !opts.dry_run {
             let _ = write_maint_event(MaintEvent {
@@ -717,6 +846,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             inf_action,
             wsl_action,
             orphans_pruned,
+            ws_trimmed_count,
+            ws_trimmed_mb,
+            wsl_reclaimed_mb,
+            mem_rescue_signaled,
             temp_hygiene_mb: temp_hyg_mb,
             leak_alerts,
             spike_triggers,

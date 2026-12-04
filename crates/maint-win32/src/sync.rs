@@ -1,9 +1,13 @@
 use maint_core::error::{MaintError, Result};
 use maint_core::pal::LockPort;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED,
-    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
     WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -134,6 +138,49 @@ impl NamedEvent {
         let wide = to_wide_null(name);
         // SAFETY: `wide` is NUL-terminated; creates an auto-reset non-signaled event.
         let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            // SAFETY: immediate error code after CreateEventW.
+            let code = unsafe { GetLastError() };
+            return Err(MaintError::Win32 {
+                api: "CreateEventW",
+                code,
+                detail: name.to_owned(),
+            });
+        }
+        Ok(Self { handle: h })
+    }
+
+    /// Create a High-IL-owned auto-reset NamedEvent whose SACL (`ML;;NW;;;ME`) and DACL permit
+    /// Medium-IL processes in the interactive session to signal `EVENT_MODIFY_STATE` without exposing state.
+    pub fn create_auto_reset_medium_signallable(name: &str) -> Result<Self> {
+        let sddl_w = to_wide_null(
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)",
+        );
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid NUL-terminated SDDL string and initialized stack pointer; `sd` freed with `LocalFree`.
+        let conv_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) != 0
+        };
+        if !conv_ok || sd.is_null() {
+            return Self::create_auto_reset(name);
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide = to_wide_null(name);
+        // SAFETY: `sa` points to valid SD until after `CreateEventW`; freed immediately below.
+        let h = unsafe { CreateEventW(&raw const sa, 0, 0, wide.as_ptr()) };
+        // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+        unsafe {
+            let _ = LocalFree(sd);
+        }
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             // SAFETY: immediate error code after CreateEventW.
             let code = unsafe { GetLastError() };

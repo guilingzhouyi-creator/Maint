@@ -12,8 +12,8 @@
 
 | 组件 | 完整性级别 | 子系统与入口 | 核心职责与信任边界 |
 | :--- | :--- | :--- | :--- |
-| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | 常驻用户态守护（`3s/9s` 退避、`RuntimeGovernor`、开机峰值包络、`--bg-exec` 计划任务跳板） |
-| `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | 可选网络监管、事件驱动 DoH 守卫（`NotifyIpInterfaceChange`）、`LockFreeRing` 遥测排空、`--bg-doh-nudge` |
+| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | 常驻用户态守护（`3s/9s` 退避、`RuntimeGovernor`、开机峰值包络、WSL 三态探针与闲置工作集修剪、`--bg-exec` 计划任务跳板） |
+| `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | 可选网络监管、事件驱动 DoH 守卫（`NotifyIpInterfaceChange`）、零参数 `Global\MaintSysMemRescue` 独立验权低优 Standby 清理、`LockFreeRing` 排空、`--bg-doh-nudge` |
 | `maint.exe uac-batch` | **High IL**（单次 UAC） | 提权白名单批处理 | 仅运行静态白名单验证的 `UacPlan` 动作（`sys_ops.rs` / `fs_ops.rs`），伴随影子同步与备份 |
 
 - **彻底消除闪窗**：任何守护进程子命令统一通过 `maint_win32::os_env::hidden_command()` 创建（注入 `CREATE_NO_WINDOW = 0x0800_0000`），且 COM 计划任务统一设置 `<Hidden>true</Hidden>`。
@@ -26,6 +26,7 @@
 - **单遍无分配进程快照（`ProcessTableSoA`）**：
   - `snapshot_processes_soa` 调用 `NtQuerySystemInformation(SystemProcessInformation)` 复用 `global_aligned_u64_pool()` 8 字节对齐缓冲区，配合 64-bit SWAR `utf16_ascii_lower_to_stack` 零堆折算文件名，并提供 $O(1)$ `build_pid_index()` 与按需惰性 `query_pid_exe_path` / `query_process_command_line`。
   - 通过 `query_system_memory_lists`（`NtQuerySystemInformation(80)`）提取 Standby Priority `0..=7` 与 Modified/Zero 页分布，并通过 `KUSER_SHARED_DATA + 0x08` 实现零系统调用 `read_kuser_interrupt_time_ms()`。
+  - 跨 IL 双分型 Standby 救援门控（`evaluate_low_priority_standby_rescue`）：Medium-IL `maintd-user` 在排除 Type-A `Free+Zero` 暴涨后发出零载荷 `NamedEvent` 信号，High-IL `maintd-sys`（`ML;;NW;;;ME` SACL）独立复核 `NtQuerySystemInformation(80)` 才执行 `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)`；受保护 `trim_process_working_set_measured`（`EmptyWorkingSet`）跳过前台窗口 PID、`vmmem*`、高 CPU/IO 活跃进程及核心守护名单。
 - **用户态系统级指标（`PdhAddEnglishCounterW` & `query_os_memory_quick`）**：
   - 读取系统句柄/进程/线程数、提交峰值、非分页/分页池、写时复制速率、CPU 中断/DPC 占比以及磁盘队列与延时；局部计数器缺失自动安全降级。
 - **`0..15m` 开机峰值包络**：

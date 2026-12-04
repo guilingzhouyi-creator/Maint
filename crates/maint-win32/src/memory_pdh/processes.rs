@@ -188,6 +188,21 @@ impl ProcessTableSoA {
         }
         out
     }
+
+    /// Convert SoA table into `WinProcessInfo` records attaching cumulative I/O transfer bytes from `io_bytes_t1`.
+    #[must_use]
+    pub fn to_win_process_infos_with_io(
+        &self,
+        io_bytes_t1: &HashMap<u32, u64>,
+    ) -> Vec<WinProcessInfo> {
+        let mut out = self.to_win_process_infos();
+        for p in &mut out {
+            if let Some(&tot) = io_bytes_t1.get(&p.pid) {
+                p.io_read_bytes = tot;
+            }
+        }
+        out
+    }
 }
 
 #[inline]
@@ -784,6 +799,13 @@ pub struct ProcPerfBaseline {
     pub io_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcActivity {
+    pub cpu_pct: f64,
+    pub io_mb_sec: f64,
+    pub faults_per_sec: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProcPerfRates {
     pub top_io3: Vec<String>,
@@ -791,6 +813,7 @@ pub struct ProcPerfRates {
     pub top_faults3: Vec<String>,
     pub top_gui3: Vec<String>,
     pub io_bytes_map: HashMap<u32, u64>,
+    pub activity_by_pid: HashMap<u32, ProcActivity>,
 }
 
 /// Single-pass user-mode baseline for CPU ms, page faults, and cumulative I/O transfer bytes.
@@ -830,6 +853,7 @@ pub fn compute_proc_perf_deltas(
     let mut fault_rates: Vec<(f64, u32, &str)> = Vec::new();
     let mut gui_ranks: Vec<(u32, u32, u32, u32, &str)> = Vec::new();
     let mut io_bytes_map = HashMap::with_capacity(pre.len());
+    let mut activity_by_pid = HashMap::with_capacity(procs.len());
 
     for (&pid, b) in pre {
         io_bytes_map.insert(pid, b.io_bytes);
@@ -853,22 +877,36 @@ pub fn compute_proc_perf_deltas(
         if mb_sec >= 0.1 {
             io_rates.push((mb_sec, p.pid, stem));
         }
-        if p.cpu_total_ms > prev.cpu_total_ms {
-            let cpu_pct = round_n(
+        let cpu_pct = if p.cpu_total_ms > prev.cpu_total_ms {
+            let pct = round_n(
                 ((p.cpu_total_ms - prev.cpu_total_ms) / (dt * 1000.0 * cores) * 100.0)
                     .clamp(0.0, 100.0),
                 1,
             );
-            if cpu_pct >= 0.5 {
-                cpu_rates.push((cpu_pct, p.pid, stem));
+            if pct >= 0.5 {
+                cpu_rates.push((pct, p.pid, stem));
             }
-        }
-        if p.page_faults > prev.page_faults {
-            let fps = round_n(f64::from(p.page_faults - prev.page_faults) / dt, 0);
-            if fps >= 100.0 {
-                fault_rates.push((fps, p.pid, stem));
+            pct
+        } else {
+            0.0
+        };
+        let fps = if p.page_faults > prev.page_faults {
+            let f = round_n(f64::from(p.page_faults - prev.page_faults) / dt, 0);
+            if f >= 100.0 {
+                fault_rates.push((f, p.pid, stem));
             }
-        }
+            f
+        } else {
+            0.0
+        };
+        activity_by_pid.insert(
+            p.pid,
+            ProcActivity {
+                cpu_pct,
+                io_mb_sec: mb_sec,
+                faults_per_sec: fps,
+            },
+        );
     }
 
     io_rates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -898,6 +936,7 @@ pub fn compute_proc_perf_deltas(
             .map(|(_, gdi, usr, pid, nm)| format!("{nm}#{pid}:G{gdi}+U{usr}"))
             .collect(),
         io_bytes_map,
+        activity_by_pid,
     }
 }
 

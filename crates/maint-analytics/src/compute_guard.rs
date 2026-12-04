@@ -248,6 +248,7 @@ mod tests {
             power_saver: false,
             user_idle_sec: Some(30),
             foreground_fullscreen: false,
+            foreground_pid: None,
         };
         let eval_ac = decide_guard_from_inputs(&cfg, &ac_ok, Some(42), 32, false, false);
         assert_eq!(eval_ac.effective_threads, 4);

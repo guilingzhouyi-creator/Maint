@@ -12,8 +12,8 @@
 
 | Component | Integrity Level | Entry / Subsystem | Responsibility & Boundary |
 | :--- | :--- | :--- | :--- |
-| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | Always-on user guardian (`3s/9s` backoff, `RuntimeGovernor`, boot spike envelope, `--bg-exec` Scheduled Task host) |
-| `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | Opt-in network supervisor, event-driven DoH guard (`NotifyIpInterfaceChange`), `LockFreeRing` drainer, `--bg-doh-nudge` |
+| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | Always-on user guardian (`3s/9s` backoff, `RuntimeGovernor`, boot spike envelope, WSL 3-state probe + idle working-set trim, `--bg-exec` Scheduled Task host) |
+| `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | Opt-in network supervisor, event-driven DoH guard (`NotifyIpInterfaceChange`), zero-arg `Global\MaintSysMemRescue` self-verified Low-Prio Standby purge, `LockFreeRing` drainer, `--bg-doh-nudge` |
 | `maint.exe uac-batch` | **High IL** (single UAC) | Console invoked elevated | Allowlisted `UacPlan` executor (`sys_ops.rs`, `fs_ops.rs`) writing into shadow staging with backup |
 
 - **Zero Console Flashes**: Every background child process runs via `maint_win32::os_env::hidden_command()` (`CREATE_NO_WINDOW = 0x0800_0000`) and COM Scheduled Task XML specifies `<Hidden>true</Hidden>`.
@@ -26,6 +26,7 @@
 - **Zero-Allocation Single-Pass Process Snapshot (`ProcessTableSoA`)**:
   - `snapshot_processes_soa` queries `NtQuerySystemInformation(SystemProcessInformation)` into shared `global_aligned_u64_pool()` slabs with `utf16_ascii_lower_to_stack` (`64-bit` SWAR ASCII check + zero-heap stack fold), plus O(1) `build_pid_index()` and lazy per-PID `query_pid_exe_path` / `query_process_command_line`.
   - Standby Priority `0..=7` and Modified/Zero page breakdown via `query_system_memory_lists` (`NtQuerySystemInformation(80)`) alongside zero-syscall `read_kuser_interrupt_time_ms` (`KUSER_SHARED_DATA + 0x08`).
+  - Cross-IL Type-A vs Type-B Standby gating (`evaluate_low_priority_standby_rescue`): Medium-IL `maintd-user` sends zero-payload `NamedEvent` wake signal when `Free+Zero` is dry, and High-IL `maintd-sys` (`ML;;NW;;;ME` SACL) independently verifies `NtQuerySystemInformation(80)` before executing `NtSetSystemInformation(MemoryPurgeLowPriorityStandbyList)`; gated `trim_process_working_set_measured` (`EmptyWorkingSet`) skips foreground PID, `vmmem*`, active CPU/IO PIDs, and protected names.
 - **Medium-IL Kernel Counters (`PdhAddEnglishCounterW` & `query_os_memory_quick`)**:
   - Reads `\Memory\Available Bytes`, `\Memory\Committed Bytes`, `\Memory\Standby Cache *`, `Write Copies/sec`, `\Processor(_Total)\% Interrupt Time`, `% DPC Time`, `\PhysicalDisk(*)\Current Disk Queue Length` & `Avg. Disk sec/Transfer`.
   - Localized reads tolerate missing counters without failing the run.

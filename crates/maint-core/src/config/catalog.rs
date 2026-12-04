@@ -150,6 +150,34 @@ pub const EVENT_USER_RELOAD_FALLBACK: &str = r"Local\PCMaintReloadFallback";
 pub const EVENT_SYS_STOP_FALLBACK: &str = r"Local\MaintSysStopFallback";
 pub const EVENT_SYS_DOH_FALLBACK: &str = r"Local\MaintSysDohFallback";
 pub const EVENT_SYS_RELOAD_FALLBACK: &str = r"Local\MaintSysReloadFallback";
+pub const EVENT_SYS_MEM_RESCUE_FALLBACK: &str = r"Local\MaintSysMemRescueFallback";
+pub const DEFAULT_SYS_MEM_RESCUE_EVENT: &str = r"Global\MaintSysMemRescue";
+
+/// Base OS, virtualization, and maintenance processes never targeted by idle working-set trimming.
+pub const DEFAULT_WS_TRIM_PROTECTED_NAMES: &[&str] = &[
+    "system",
+    "idle",
+    "registry",
+    "smss",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "lsass",
+    "svchost",
+    "dwm",
+    "memory compression",
+    "msmpeng",
+    "nissrv",
+    "securityhealthservice",
+    "audiodg",
+    "vmmem",
+    "vmmemwsl",
+    "maint",
+    "maint-dev",
+    "maintd-user",
+    "maintd-sys",
+];
 
 pub const DEFAULT_ELEVATED_TEMP_PATHS: &[&str] = &[r"%SystemRoot%\Temp"];
 pub const DEFAULT_ELEVATED_UPDATE_PATHS: &[&str] = &[r"%SystemRoot%\SoftwareDistribution\Download"];

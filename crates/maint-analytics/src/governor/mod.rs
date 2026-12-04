@@ -108,4 +108,216 @@ mod tests {
         assert_eq!(rec["mem"]["topRuntime"][0]["pid"], 4242);
         assert_eq!(rec["mem"]["topIo3"][0], "rustc#4242:120.5MBs");
     }
+
+    #[test]
+    fn wsl_three_state_telemetry_ignores_configured_shims_and_plans_gentle_drop_caches() {
+        let mut cfg = maint_core::WslGovCfg {
+            distro: "Ubuntu".to_owned(),
+            idle_shutdown_minutes: 15.0,
+            min_consecutive_idle_probes: 3,
+            enable_gentle_drop_caches: true,
+            ignored_daemon_args_patterns: vec![
+                "/root/wsl-relay.mjs".to_owned(),
+                "/root/docker-shim.mjs".to_owned(),
+                "unattended-upgrade-shutdown".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let idle_raw = "\
+LOAD:0.08 0.05 0.02 1/180 1234
+MEM:Buffers=210000 Cached=2150000 SReclaimable=180000
+DOCKER:0
+CONNS:0
+PROCS_BEGIN
+ 0.0 /sbin/init
+ 0.0 /usr/bin/dockerd -H fd://
+ 0.0 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal
+ 0.0 /usr/local/bin/node /root/docker-shim.mjs
+ 0.0 /usr/local/bin/node /root/wsl-relay.mjs
+ 0.0 -zsh
+";
+        let sample = super::runtime_guards::parse_wsl_telemetry_output(idle_raw, &cfg);
+        assert!(sample.is_some());
+        if let Some(ref s) = sample {
+            assert_eq!(s.activity, super::runtime_guards::WslActivityKind::TrueIdle);
+            assert_eq!(s.compute_workers, 0);
+            assert!(s.linux_reclaimable_cache_mb > 2400.0);
+        }
+        let drop_plan = super::runtime_guards::evaluate_wsl_action_plan(
+            sample.as_ref(),
+            &cfg,
+            3500.0,
+            super::runtime_guards::WslHostContext {
+                standby_pressured: true,
+                host_commit_pct: 62.0,
+            },
+            0,
+            super::runtime_guards::WslTimingWindows {
+                last_active_m: Some(5.0),
+                last_spike_m: Some(4.0),
+                drop_cooldown_m: None,
+            },
+        );
+        assert_eq!(
+            drop_plan,
+            super::runtime_guards::WslActionDecision::GentleDropCaches {
+                service_alive: false
+            }
+        );
+
+        let svc_raw = idle_raw.replace("DOCKER:0", "DOCKER:1");
+        let svc_sample = super::runtime_guards::parse_wsl_telemetry_output(&svc_raw, &cfg);
+        assert_eq!(
+            svc_sample.as_ref().map(|s| s.activity),
+            Some(super::runtime_guards::WslActivityKind::ActiveService)
+        );
+        let svc_drop = super::runtime_guards::evaluate_wsl_action_plan(
+            svc_sample.as_ref(),
+            &cfg,
+            3500.0,
+            super::runtime_guards::WslHostContext {
+                standby_pressured: false,
+                host_commit_pct: 55.0,
+            },
+            0,
+            super::runtime_guards::WslTimingWindows {
+                last_active_m: Some(20.0),
+                last_spike_m: Some(2.0),
+                drop_cooldown_m: None,
+            },
+        );
+        assert_eq!(
+            svc_drop,
+            super::runtime_guards::WslActionDecision::GentleDropCaches {
+                service_alive: true
+            }
+        );
+
+        let busy_raw = format!("{idle_raw} 92.4 /home/guiling/.cargo/bin/cbmc prove_flat.out\n");
+        let busy_sample = super::runtime_guards::parse_wsl_telemetry_output(&busy_raw, &cfg);
+        assert_eq!(
+            busy_sample.as_ref().map(|s| s.activity),
+            Some(super::runtime_guards::WslActivityKind::ActiveCompute)
+        );
+
+        cfg.enable_gentle_drop_caches = false;
+        let shut_plan = super::runtime_guards::evaluate_wsl_action_plan(
+            sample.as_ref(),
+            &cfg,
+            1200.0,
+            super::runtime_guards::WslHostContext::default(),
+            2,
+            super::runtime_guards::WslTimingWindows {
+                last_active_m: Some(20.0),
+                last_spike_m: None,
+                drop_cooldown_m: None,
+            },
+        );
+        assert_eq!(
+            shut_plan,
+            super::runtime_guards::WslActionDecision::ShutdownIdle
+        );
+    }
+
+    #[test]
+    fn ws_trim_candidates_respect_foreground_protected_and_cooldowns() {
+        let mut pol = maint_core::Policy::default();
+        pol.runtime_monitoring.enable_idle_ws_trim = true;
+        pol.runtime_monitoring.ws_trim_min_priv_mb = 200.0;
+        pol.runtime_monitoring.ws_trim_min_idle_minutes = 10.0;
+
+        let now_ft = 135_000_000_000_000_000_u64; // > 60m old relative to current FILETIME
+        let old_ft = 130_000_000_000_000_000_u64;
+        let mut soa = maint_win32::ProcessTableSoA::with_capacity(8);
+        let push = |t: &mut maint_win32::ProcessTableSoA, pid: u32, nm: &str, mb: u32| {
+            t.pids.push(pid);
+            t.ppids.push(100);
+            t.names.push(maint_core::CompactName::from(nm));
+            t.names_lower
+                .push(maint_core::CompactName::from(nm.to_ascii_lowercase()));
+            t.private_kb.push(mb * 1024);
+            t.working_set_kb.push(mb * 1024);
+            t.peak_ws_kb.push(mb * 1024);
+            t.handle_counts.push(100);
+            t.threads.push(4);
+            t.page_faults.push(100);
+            t.create_filetime_100ns.push(old_ft);
+            t.cpu_total_ms.push(10.0);
+        };
+        let _ = now_ft;
+        push(&mut soa, 1000, "MsMpEng.exe", 900);
+        push(&mut soa, 2000, "vmmemWSL", 4096);
+        push(&mut soa, 3000, "Code.exe", 1200); // foreground PID -> skipped
+        push(&mut soa, 4000, "msedgewebview2.exe", 800); // busy CPU -> skipped
+        push(&mut soa, 5000, "msedge.exe", 750); // cooldown -> skipped
+        push(&mut soa, 6000, "node.exe", 500); // eligible!
+
+        let mut act = std::collections::HashMap::new();
+        for pid in [1000, 2000, 3000, 5000, 6000] {
+            act.insert(pid, maint_win32::ProcActivity::default());
+        }
+        act.insert(
+            4000,
+            maint_win32::ProcActivity {
+                cpu_pct: 1.5,
+                io_mb_sec: 0.0,
+                faults_per_sec: 0.0,
+            },
+        );
+        let mut st = super::GovernorState::default();
+        st.ws_trim_cooldowns
+            .insert(format!("5000|{old_ft}"), chrono::Utc::now().to_rfc3339());
+        let cands =
+            super::runtime_guards::select_ws_trim_candidates(&pol, &soa, &act, Some(3000), &st);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].pid, 6000);
+    }
+
+    #[test]
+    fn standby_rescue_gate_blocks_type_a_spike_and_allows_type_b_bloat() {
+        let cfg = maint_core::RuntimeMonCfg {
+            enable_low_priority_standby_rescue: true,
+            standby_rescue_commit_pct: 88.0,
+            standby_warn_gb: 4.0,
+            ..Default::default()
+        };
+        let lists_type_a = maint_win32::SystemMemoryListStats {
+            zero_page_count: 1_048_576, // 4 GB Zero pages from freed VM
+            free_page_count: 262_144,   // 1 GB Free pages
+            low_priority_standby_gb: 3.2,
+            high_priority_standby_gb: 0.8,
+            standby_total_gb: 4.0,
+            ..Default::default()
+        };
+        let dec_a = maint_win32::evaluate_low_priority_standby_rescue(
+            &lists_type_a,
+            91.0,
+            &cfg,
+            None,
+            None,
+        );
+        assert!(!dec_a.should_purge);
+        assert_eq!(
+            dec_a.skip_reason,
+            Some(maint_win32::StandbyRescueSkipReason::TypeAFreeZeroSpike)
+        );
+
+        let lists_type_b = maint_win32::SystemMemoryListStats {
+            zero_page_count: 65_536, // 0.25 GB
+            free_page_count: 32_768, // 0.125 GB
+            low_priority_standby_gb: 5.5,
+            high_priority_standby_gb: 1.0,
+            standby_total_gb: 6.5,
+            ..Default::default()
+        };
+        let dec_b = maint_win32::evaluate_low_priority_standby_rescue(
+            &lists_type_b,
+            91.0,
+            &cfg,
+            None,
+            None,
+        );
+        assert!(dec_b.should_purge);
+        assert_eq!(dec_b.skip_reason, None);
+    }
 }

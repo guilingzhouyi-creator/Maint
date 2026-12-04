@@ -24,9 +24,12 @@ use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
-    query_os_boot_and_uptime, stop_requested, take_wake_requested,
+    query_os_boot_and_uptime, query_power_transition, stop_requested, take_wake_requested,
 };
-use maint_win32::{snapshot_process_names, terminate_process_pid};
+use maint_win32::{
+    evaluate_low_priority_standby_rescue, purge_low_priority_standby_list, query_os_memory_quick,
+    query_system_memory_lists, snapshot_process_names, terminate_process_pid,
+};
 use serde::Deserialize;
 #[cfg(feature = "testing")]
 use serde::Serialize;
@@ -171,6 +174,8 @@ struct SysStateSnap<'a> {
     clean_shutdown: bool,
     last_clean_shutdown_utc: Option<&'a str>,
     last_wake_utc: Option<&'a str>,
+    last_mem_rescue_utc: Option<&'a str>,
+    mem_rescue_count: u32,
     config_generation: u64,
     hot_reload_lkg: bool,
     telemetry: &'a UsnTelemetryBatch,
@@ -269,6 +274,8 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         "cleanShutdown": snap.clean_shutdown,
         "lastCleanShutdownUtc": snap.last_clean_shutdown_utc,
         "lastWakeUtc": snap.last_wake_utc,
+        "lastMemRescueUtc": snap.last_mem_rescue_utc,
+        "memRescueCount": snap.mem_rescue_count,
         "configGeneration": snap.config_generation,
         "hotReloadLkg": snap.hot_reload_lkg,
         "cUsnJournalId": snap.telemetry.usn_journal.map(|u| u.journal_id),
@@ -280,6 +287,97 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     });
     if let Ok(js) = serde_json::to_string_pretty(&val) {
         let _ = write_atomic_utf8(path, &format!("{js}\n"));
+    }
+}
+
+fn wait_sys_events(
+    stop_ev: &NamedEvent,
+    wake_ev: &NamedEvent,
+    reload_ev: &NamedEvent,
+    mem_rescue_ev: &NamedEvent,
+    timeout_ms: u32,
+) -> (bool, bool) {
+    match NamedEvent::wait_any(&[stop_ev, wake_ev, reload_ev, mem_rescue_ev], timeout_ms) {
+        Some(2) => (true, false),
+        Some(3) => (false, true),
+        _ => (false, false),
+    }
+}
+
+fn maybe_handle_standby_rescue(
+    policy: &Policy,
+    main_dir: &Path,
+    svc_log: &Path,
+    last_rescue_at: &mut Option<Instant>,
+    last_rescue_utc: &mut Option<String>,
+    rescue_count: &mut u32,
+) -> bool {
+    let age_min = last_rescue_at.map(|inst| inst.elapsed().as_secs_f64() / 60.0);
+    let since_wake_sec = query_power_transition().since_wake_sec;
+    let (Some(lists), Ok(mem)) = (query_system_memory_lists(), query_os_memory_quick()) else {
+        append_svc_log(
+            svc_log,
+            "WARN",
+            "[MEM_RESCUE_SKIP] reason=kernel_query_unavailable",
+        );
+        return false;
+    };
+    let dec = evaluate_low_priority_standby_rescue(
+        &lists,
+        mem.commit_pct,
+        &policy.runtime_monitoring,
+        age_min,
+        since_wake_sec,
+    );
+    if !dec.should_purge {
+        append_svc_log(
+            svc_log,
+            "INFO",
+            &format!(
+                "[MEM_RESCUE_SKIP] reason={:?} commit={}% lowPrio={}G highPrio={}G freeZero={}G",
+                dec.skip_reason,
+                mem.commit_pct,
+                dec.low_prio_gb,
+                dec.high_prio_gb,
+                dec.free_zero_gb
+            ),
+        );
+        return false;
+    }
+    match purge_low_priority_standby_list() {
+        Ok(true) => {
+            *last_rescue_at = Some(Instant::now());
+            *rescue_count = rescue_count.saturating_add(1);
+            let ts = now_iso_utc();
+            *last_rescue_utc = Some(ts);
+            let after_low_gb = query_system_memory_lists()
+                .map_or(dec.low_prio_gb, |after| after.low_priority_standby_gb);
+            let msg = format!(
+                "commit={}% lowPrioBefore={}G lowPrioAfter={}G highPrio={}G freeZero={}G",
+                mem.commit_pct, dec.low_prio_gb, after_low_gb, dec.high_prio_gb, dec.free_zero_gb
+            );
+            append_svc_log(svc_log, "INFO", &format!("[MEM_RESCUE] {msg}"));
+            let op_id = new_op_id("rescue");
+            let _ = write_maint_event(MaintEvent {
+                out_dir: None,
+                main_dir,
+                component: "maintd-sys",
+                event: "standby_low_prio_purge",
+                message: &msg,
+                level: LogLevel::Info,
+                op_id: &op_id,
+                data: None,
+            });
+            true
+        }
+        Ok(false) => {
+            append_svc_log(svc_log, "WARN", "[MEM_RESCUE_SKIP] reason=privilege_denied");
+            false
+        }
+        Err(e) => {
+            append_svc_log(svc_log, "WARN", &format!("[MEM_RESCUE_ERR] {e}"));
+            false
+        }
     }
 }
 
@@ -408,14 +506,28 @@ fn main() {
     );
     let reload_ev_name = policy.hot_reload.resolved_sys_reload_event().to_owned();
     let reload_ev = Arc::new(
-        NamedEvent::create_auto_reset(&reload_ev_name).unwrap_or_else(|_| {
-            match NamedEvent::create_auto_reset(
+        NamedEvent::create_auto_reset_medium_signallable(&reload_ev_name).unwrap_or_else(|_| {
+            match NamedEvent::create_auto_reset_medium_signallable(
                 maint_core::config::catalog::EVENT_SYS_RELOAD_FALLBACK,
             ) {
                 Ok(e) => e,
                 Err(_) => std::process::exit(3),
             }
         }),
+    );
+    let mem_rescue_ev_name = policy
+        .runtime_monitoring
+        .resolved_sys_mem_rescue_event()
+        .to_owned();
+    let mem_rescue_ev = Arc::new(
+        NamedEvent::create_auto_reset_medium_signallable(&mem_rescue_ev_name).unwrap_or_else(
+            |_| match NamedEvent::create_auto_reset_medium_signallable(
+                maint_core::config::catalog::EVENT_SYS_MEM_RESCUE_FALLBACK,
+            ) {
+                Ok(e) => e,
+                Err(_) => std::process::exit(3),
+            },
+        ),
     );
     let doh_wait_ms_cfg = Arc::new(AtomicU32::new(
         policy.daemon_schedule.resolved_doh_guard_wait_ms(),
@@ -505,6 +617,10 @@ fn main() {
     let mut last_snap = Instant::now();
     let mut last_cfg_poll = Instant::now();
     let mut reload_requested = false;
+    let mut mem_rescue_requested = false;
+    let mut last_mem_rescue_at: Option<Instant> = None;
+    let mut last_mem_rescue_utc: Option<String> = None;
+    let mut mem_rescue_count = 0u32;
     let mut last_reload_err: Option<String> = None;
     let started_at = Instant::now();
     let state_path = resolve_out_dir_from_home(&main_dir, None)
@@ -547,6 +663,8 @@ fn main() {
             clean_shutdown: false,
             last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
             last_wake_utc: None,
+            last_mem_rescue_utc: None,
+            mem_rescue_count: 0,
             config_generation: cfg_generation,
             hot_reload_lkg,
             telemetry: &init_telem,
@@ -659,6 +777,18 @@ fn main() {
             last_wake_utc = Some(w_iso.clone());
             append_svc_log(&svc_log, "INFO", &format!("power_resume wake_ts={w_iso}"));
         }
+        if std::mem::take(&mut mem_rescue_requested)
+            && maybe_handle_standby_rescue(
+                &policy,
+                &main_dir,
+                &svc_log,
+                &mut last_mem_rescue_at,
+                &mut last_mem_rescue_utc,
+                &mut mem_rescue_count,
+            )
+        {
+            state_changed = true;
+        }
         if !bridge_enabled {
             if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
                 let telem = usn_tracker.collect(&policy.resolved_system_drive());
@@ -677,6 +807,8 @@ fn main() {
                         clean_shutdown: false,
                         last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
                         last_wake_utc: last_wake_utc.as_deref(),
+                        last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
+                        mem_rescue_count,
                         config_generation: cfg_generation,
                         hot_reload_lkg,
                         telemetry: &telem,
@@ -695,8 +827,13 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            reload_requested =
-                NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], stable_poll_ms) == Some(2);
+            (reload_requested, mem_rescue_requested) = wait_sys_events(
+                &stop_ev,
+                &wake_ev,
+                &reload_ev,
+                &mem_rescue_ev,
+                stable_poll_ms,
+            );
             continue;
         }
         let procs = snapshot_process_names();
@@ -746,8 +883,13 @@ fn main() {
                     append_svc_log(&svc_log, "INFO", "ProxyBridge stopped after Clash exit");
                 }
             }
-            reload_requested =
-                NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], stable_poll_ms) == Some(2);
+            (reload_requested, mem_rescue_requested) = wait_sys_events(
+                &stop_ev,
+                &wake_ev,
+                &reload_ev,
+                &mem_rescue_ev,
+                stable_poll_ms,
+            );
             continue;
         }
 
@@ -939,6 +1081,8 @@ fn main() {
                     clean_shutdown: false,
                     last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
                     last_wake_utc: last_wake_utc.as_deref(),
+                    last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
+                    mem_rescue_count,
                     config_generation: cfg_generation,
                     hot_reload_lkg,
                     telemetry: &telem,
@@ -960,8 +1104,8 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        reload_requested =
-            NamedEvent::wait_any(&[&stop_ev, &wake_ev, &reload_ev], next_wait_ms) == Some(2);
+        (reload_requested, mem_rescue_requested) =
+            wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_rescue_ev, next_wait_ms);
     }
 
     let _ = wake_ev.signal();
@@ -990,6 +1134,8 @@ fn main() {
             clean_shutdown: true,
             last_clean_shutdown_utc: Some(&clean_ts),
             last_wake_utc: last_wake_utc.as_deref(),
+            last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
+            mem_rescue_count,
             config_generation: cfg_generation,
             hot_reload_lkg,
             telemetry: &telem,
@@ -1066,5 +1212,37 @@ mod tests {
         assert_eq!(drained2, 0);
         assert_eq!(last_kind2, None);
         assert_eq!(last_qpc2, 0);
+    }
+
+    #[test]
+    fn medium_signallable_named_event_accepts_signal_and_wakes_wait_sys_events() {
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let mk = |tag: &str| {
+            NamedEvent::create_auto_reset_medium_signallable(&format!(
+                r"Local\MaintSysTest_{tag}_{suffix}"
+            ))
+        };
+        let r_stop = mk("stop");
+        let r_wake = mk("wake");
+        let r_reload = mk("reload");
+        let r_rescue = mk("rescue");
+        assert!(r_stop.is_ok() && r_wake.is_ok() && r_reload.is_ok() && r_rescue.is_ok());
+        if let (Ok(stop_ev), Ok(wake_ev), Ok(reload_ev), Ok(mem_rescue_ev)) =
+            (r_stop, r_wake, r_reload, r_rescue)
+        {
+            assert!(NamedEvent::signal_existing(&format!(
+                r"Local\MaintSysTest_rescue_{suffix}"
+            )));
+            assert_eq!(
+                wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_rescue_ev, 50),
+                (false, true)
+            );
+        }
     }
 }

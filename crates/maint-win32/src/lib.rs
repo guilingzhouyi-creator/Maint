@@ -46,14 +46,15 @@ pub use hw_guard::{
 pub use lock_probe::{query_locking_processes, LockingProcessInfo};
 pub use memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas, compute_top_io_rates,
-    purge_low_priority_standby_list, query_cpu_hardware_info, query_os_memory_quick,
-    query_pid_exe_path, query_power_and_idle_status, query_process_command_line,
-    query_system_memory_lists, query_visible_window_pids, read_kuser_interrupt_time_ms, round_n,
-    snapshot_proc_perf_baseline, snapshot_process_io_bytes, snapshot_process_names,
-    snapshot_processes, snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
-    CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot,
-    PowerAndIdleStatus, ProcPerfBaseline, ProcPerfRates, ProcessTableSoA, SystemMemoryListStats,
-    WinProcessInfo, WinProcessName,
+    evaluate_low_priority_standby_rescue, purge_low_priority_standby_list, query_cpu_hardware_info,
+    query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
+    query_process_command_line, query_system_memory_lists, query_visible_window_pids,
+    read_kuser_interrupt_time_ms, round_n, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
+    snapshot_process_names, snapshot_processes, snapshot_processes_soa, terminate_process_pid,
+    trim_process_working_set, trim_process_working_set_measured, CpuHwInfo, DiskRawSample,
+    MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity,
+    ProcPerfBaseline, ProcPerfRates, ProcessTableSoA, StandbyRescueDecision,
+    StandbyRescueSkipReason, SystemMemoryListStats, WinProcessInfo, WinProcessName,
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,

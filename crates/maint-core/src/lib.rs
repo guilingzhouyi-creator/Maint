@@ -42,9 +42,9 @@ pub use config::{
     ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
     DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry,
     GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg, InferenceGovCfg, LocaleTriplet,
-    LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec, OutPaths, PathPrefixTrie, Policy,
-    PortsConfig, RepoPaths, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
-    DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec, OrphanPruneRuleSpec, OutPaths,
+    PathPrefixTrie, Policy, PortsConfig, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg,
+    ScheduledTaskTemplateSpec, TasksCatalogCfg, WslGovCfg, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,

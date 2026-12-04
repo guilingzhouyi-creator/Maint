@@ -229,6 +229,54 @@ pub struct WslGovCfg {
     pub idle_shutdown_minutes: f64,
     pub min_consecutive_idle_probes: u32,
     pub audit_restore_if_was_stopped: bool,
+    pub ignored_daemon_args_patterns: Vec<String>,
+    pub busy_load_1m_threshold: f64,
+    pub busy_proc_cpu_pct: f64,
+    pub enable_gentle_drop_caches: bool,
+    pub drop_caches_min_vmmem_mb: f64,
+    pub drop_caches_min_linux_cache_mb: f64,
+    pub drop_caches_cooldown_minutes: f64,
+}
+
+impl WslGovCfg {
+    #[must_use]
+    pub fn resolved_busy_load_1m_threshold(&self) -> f64 {
+        or_pos_f64(self.busy_load_1m_threshold, 0.35).clamp(0.05, 32.0)
+    }
+
+    #[must_use]
+    pub fn resolved_busy_proc_cpu_pct(&self) -> f64 {
+        or_pos_f64(self.busy_proc_cpu_pct, 2.0).clamp(0.2, 100.0)
+    }
+
+    #[must_use]
+    pub fn resolved_drop_caches_min_vmmem_mb(&self) -> f64 {
+        or_pos_f64(self.drop_caches_min_vmmem_mb, 3072.0).clamp(256.0, 131_072.0)
+    }
+
+    #[must_use]
+    pub fn resolved_drop_caches_min_linux_cache_mb(&self) -> f64 {
+        or_pos_f64(self.drop_caches_min_linux_cache_mb, 1024.0).clamp(128.0, 65_536.0)
+    }
+
+    #[must_use]
+    pub fn resolved_drop_caches_cooldown_minutes(&self) -> f64 {
+        or_pos_f64(self.drop_caches_cooldown_minutes, 10.0).clamp(1.0, 240.0)
+    }
+}
+
+/// Config-driven orphan child-process cleanup specification (`runtime_monitoring.extra_orphan_rules`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OrphanPruneRuleSpec {
+    pub id: String,
+    pub process_names: Vec<String>,
+    pub cmdline_contains_any: Vec<String>,
+    pub require_orphan_parent: bool,
+    pub min_age_minutes: f64,
+    pub min_priv_mb: f64,
+    pub max_cpu_pct: f64,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +314,17 @@ pub struct RuntimeMonCfg {
     pub static_reserver_names: Vec<String>,
     pub enable_low_priority_standby_rescue: bool,
     pub standby_rescue_commit_pct: f64,
+    pub sys_mem_rescue_event: String,
+    pub standby_rescue_min_low_prio_gb: f64,
+    pub standby_rescue_cooldown_minutes: f64,
+    pub enable_idle_ws_trim: bool,
+    pub ws_trim_commit_pct: f64,
+    pub ws_trim_min_idle_minutes: f64,
+    pub ws_trim_min_priv_mb: f64,
+    pub ws_trim_max_pids_per_tick: usize,
+    pub ws_trim_cooldown_minutes: f64,
+    pub ws_trim_protected_names: Vec<String>,
+    pub extra_orphan_rules: Vec<OrphanPruneRuleSpec>,
     pub worker_eco_qos: bool,
 }
 
@@ -304,6 +363,17 @@ impl Default for RuntimeMonCfg {
             static_reserver_names: Vec::new(),
             enable_low_priority_standby_rescue: false,
             standby_rescue_commit_pct: 90.0,
+            sys_mem_rescue_event: String::new(),
+            standby_rescue_min_low_prio_gb: 2.0,
+            standby_rescue_cooldown_minutes: 10.0,
+            enable_idle_ws_trim: false,
+            ws_trim_commit_pct: 72.0,
+            ws_trim_min_idle_minutes: 15.0,
+            ws_trim_min_priv_mb: 256.0,
+            ws_trim_max_pids_per_tick: 6,
+            ws_trim_cooldown_minutes: 15.0,
+            ws_trim_protected_names: Vec::new(),
+            extra_orphan_rules: Vec::new(),
             worker_eco_qos: true,
         }
     }
@@ -313,6 +383,49 @@ impl RuntimeMonCfg {
     #[must_use]
     pub fn resolved_standby_rescue_commit_pct(&self) -> f64 {
         or_pos_f64(self.standby_rescue_commit_pct, 90.0).clamp(75.0, 99.0)
+    }
+
+    #[must_use]
+    pub fn resolved_sys_mem_rescue_event(&self) -> &str {
+        non_empty_trimmed(
+            &self.sys_mem_rescue_event,
+            super::catalog::DEFAULT_SYS_MEM_RESCUE_EVENT,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_standby_rescue_min_low_prio_gb(&self) -> f64 {
+        or_pos_f64(self.standby_rescue_min_low_prio_gb, 2.0).clamp(0.5, 64.0)
+    }
+
+    #[must_use]
+    pub fn resolved_standby_rescue_cooldown_minutes(&self) -> f64 {
+        or_pos_f64(self.standby_rescue_cooldown_minutes, 10.0).clamp(1.0, 240.0)
+    }
+
+    #[must_use]
+    pub fn resolved_ws_trim_commit_pct(&self) -> f64 {
+        or_pos_f64(self.ws_trim_commit_pct, 72.0).clamp(50.0, 98.0)
+    }
+
+    #[must_use]
+    pub fn resolved_ws_trim_min_idle_minutes(&self) -> f64 {
+        or_pos_f64(self.ws_trim_min_idle_minutes, 15.0).clamp(2.0, 1440.0)
+    }
+
+    #[must_use]
+    pub fn resolved_ws_trim_min_priv_mb(&self) -> f64 {
+        or_pos_f64(self.ws_trim_min_priv_mb, 256.0).clamp(64.0, 65_536.0)
+    }
+
+    #[must_use]
+    pub fn resolved_ws_trim_max_pids_per_tick(&self) -> usize {
+        or_pos_usize(self.ws_trim_max_pids_per_tick, 6).clamp(1, 32)
+    }
+
+    #[must_use]
+    pub fn resolved_ws_trim_cooldown_minutes(&self) -> f64 {
+        or_pos_f64(self.ws_trim_cooldown_minutes, 15.0).clamp(1.0, 240.0)
     }
 }
 
@@ -2158,8 +2271,79 @@ impl Policy {
                 "scan_zones.volume_delta_reprobe_gb",
                 self.scan_zones.volume_delta_reprobe_gb,
             ),
+            (
+                "wsl_governor.busy_load_1m_threshold",
+                self.wsl_governor.busy_load_1m_threshold,
+            ),
+            (
+                "wsl_governor.busy_proc_cpu_pct",
+                self.wsl_governor.busy_proc_cpu_pct,
+            ),
+            (
+                "wsl_governor.drop_caches_min_vmmem_mb",
+                self.wsl_governor.drop_caches_min_vmmem_mb,
+            ),
+            (
+                "wsl_governor.drop_caches_min_linux_cache_mb",
+                self.wsl_governor.drop_caches_min_linux_cache_mb,
+            ),
+            (
+                "wsl_governor.drop_caches_cooldown_minutes",
+                self.wsl_governor.drop_caches_cooldown_minutes,
+            ),
+            (
+                "runtime_monitoring.standby_rescue_min_low_prio_gb",
+                self.runtime_monitoring.standby_rescue_min_low_prio_gb,
+            ),
+            (
+                "runtime_monitoring.standby_rescue_cooldown_minutes",
+                self.runtime_monitoring.standby_rescue_cooldown_minutes,
+            ),
+            (
+                "runtime_monitoring.ws_trim_commit_pct",
+                self.runtime_monitoring.ws_trim_commit_pct,
+            ),
+            (
+                "runtime_monitoring.ws_trim_min_idle_minutes",
+                self.runtime_monitoring.ws_trim_min_idle_minutes,
+            ),
+            (
+                "runtime_monitoring.ws_trim_min_priv_mb",
+                self.runtime_monitoring.ws_trim_min_priv_mb,
+            ),
+            (
+                "runtime_monitoring.ws_trim_cooldown_minutes",
+                self.runtime_monitoring.ws_trim_cooldown_minutes,
+            ),
         ] {
             validate_non_neg(name, v)?;
+        }
+        let mut seen_orphan_rules = BTreeSet::new();
+        for rule in &self.runtime_monitoring.extra_orphan_rules {
+            if !is_valid_registry_id(&rule.id) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid runtime_monitoring.extra_orphan_rules[].id `{}`",
+                    rule.id
+                )));
+            }
+            if !seen_orphan_rules.insert(rule.id.to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate runtime_monitoring.extra_orphan_rules[].id `{}`",
+                    rule.id
+                )));
+            }
+            validate_non_neg(
+                "runtime_monitoring.extra_orphan_rules[].min_age_minutes",
+                rule.min_age_minutes,
+            )?;
+            validate_non_neg(
+                "runtime_monitoring.extra_orphan_rules[].min_priv_mb",
+                rule.min_priv_mb,
+            )?;
+            validate_non_neg(
+                "runtime_monitoring.extra_orphan_rules[].max_cpu_pct",
+                rule.max_cpu_pct,
+            )?;
         }
         if t.m1_healthy_gb > 0.0 && t.m1_full_gb > t.m1_healthy_gb {
             return Err(MaintError::InvalidConfig(format!(

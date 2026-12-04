@@ -84,3 +84,5 @@ flowchart LR
 - **MCP（`maint_zones` + 按需暴露的 `maint_extensions`）**：
   - `maint_zones` 提供 `validate`、`probe_candidate`、`discover_autogc_paths`、`register_zone`、`register_rule`、`register_autogc_path` 与 `set_wsl_policy` / `set_autogc_policy`。
   - `maint_extensions` 在已启用扩展、`mcp.extensions_exposure="always"` 或 `Full` 模式下动态露出（且默认提供只读 `maint_inspect(target="extensions")`），支持 `discover_optional`、`apply_discovered`、`upsert_adapter`/`toggle_adapter`、`upsert_custom_measure`（严格拒绝 `cmd`/`powershell`/`pwsh` 与 Shell 元字符）及 `set_component_policy`——全部默认 `dryRun: true`，受 `Policy::validate()` 与 `PathPrefixTrie` 双重保护。
+- **可选内存与 WSL 分级回收覆盖配置（`policy.local.json`）**：
+  - 源码默认保持 `wsl_governor.enable_gentle_drop_caches`、`runtime_monitoring.enable_idle_ws_trim`、`runtime_monitoring.enable_low_priority_standby_rescue` 与 `wsl_governor.ignored_daemon_args_patterns` 处于中立关闭态；本机可在 `policy.local.json` 中显式开启（配合 `maint init --discover` 自动发现运行中 WSL 常驻垫片及 `runtime_monitoring.extra_orphan_rules`），实现无硬编码的分级自动回收。

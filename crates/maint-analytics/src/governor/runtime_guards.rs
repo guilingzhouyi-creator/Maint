@@ -1,13 +1,15 @@
 use crate::charts::{parse_utc_flex, val_f64};
 use crate::shared::{probe_inference_health, resolve_inference_base_url, InferenceProbeError};
 use chrono::{Duration, Utc};
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::catalog::DEFAULT_WS_TRIM_PROTECTED_NAMES;
+use maint_core::config::{expand_env_vars, Policy, WslGovCfg};
 use maint_win32::filesystem_ntfs::{
     is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
 use maint_win32::memory_pdh::{
-    query_pid_exe_path, query_process_command_line, round_n, terminate_process_pid, MemCacheDelta,
-    OsMemoryQuick, ProcessTableSoA, WinProcessInfo,
+    query_pid_exe_path, query_process_command_line, round_n, terminate_process_pid,
+    trim_process_working_set_measured, MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
+    WinProcessInfo,
 };
 use maint_win32::network_win::winhttp_request;
 use maint_win32::os_env::decode_win_cli_bytes;
@@ -48,6 +50,10 @@ pub struct GovernorState {
     pub wsl_idle_streak: u32,
     #[serde(rename = "lastWslShutdownUtc")]
     pub last_wsl_shutdown_utc: Option<String>,
+    #[serde(rename = "lastWslDropCachesUtc")]
+    pub last_wsl_drop_caches_utc: Option<String>,
+    #[serde(rename = "lastWslPrivSpikeUtc")]
+    pub last_wsl_priv_spike_utc: Option<String>,
     #[serde(rename = "lastWslReason")]
     pub last_wsl_reason: Option<String>,
     #[serde(rename = "lastInfUnloadUtc")]
@@ -58,6 +64,10 @@ pub struct GovernorState {
     pub last_spike_alert_utc: Option<String>,
     #[serde(rename = "lastAutoGcUtc")]
     pub last_auto_gc_utc: Option<String>,
+    #[serde(rename = "lastMemRescueSignalUtc")]
+    pub last_mem_rescue_signal_utc: Option<String>,
+    #[serde(rename = "wsTrimCooldowns")]
+    pub ws_trim_cooldowns: BTreeMap<String, String>,
     #[serde(rename = "lastRFreeGb")]
     pub last_r_free_gb: Option<f64>,
     #[serde(rename = "lastRFreeTsUtc")]
@@ -96,6 +106,14 @@ pub struct GovernorTickReport {
     pub wsl_action: String,
     #[serde(rename = "orphansPruned")]
     pub orphans_pruned: usize,
+    #[serde(rename = "wsTrimmedCount")]
+    pub ws_trimmed_count: usize,
+    #[serde(rename = "wsTrimmedMb")]
+    pub ws_trimmed_mb: f64,
+    #[serde(rename = "wslReclaimedMb")]
+    pub wsl_reclaimed_mb: f64,
+    #[serde(rename = "memRescueSignaled")]
+    pub mem_rescue_signaled: bool,
     #[serde(rename = "tempHygieneMb")]
     pub temp_hygiene_mb: f64,
     #[serde(rename = "leakAlerts")]
@@ -314,12 +332,85 @@ fn is_mcp_worker_python(pid: u32) -> bool {
         || cl.contains("rag")
 }
 
+pub(super) fn is_protected_process_name(name_lower: &str, policy: &Policy) -> bool {
+    let stem = name_lower.trim_end_matches(".exe");
+    let matches_any = |pat: &str| {
+        let p = pat.trim().to_ascii_lowercase();
+        let p_stem = p.trim_end_matches(".exe");
+        !p_stem.is_empty() && (stem == p_stem || name_lower == p)
+    };
+    DEFAULT_WS_TRIM_PROTECTED_NAMES
+        .iter()
+        .any(|&p| matches_any(p))
+        || policy
+            .runtime_monitoring
+            .ws_trim_protected_names
+            .iter()
+            .any(|p| matches_any(p))
+        || policy
+            .network_profile
+            .bridge_process_names
+            .iter()
+            .any(|p| matches_any(p))
+        || policy
+            .network_profile
+            .upstream_process_names
+            .iter()
+            .any(|p| matches_any(p))
+}
+
+fn matches_extra_orphan_rule(
+    pid: u32,
+    name_lower: &str,
+    orphan_parent: bool,
+    age: f64,
+    private_mb: f64,
+    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    rule: &maint_core::OrphanPruneRuleSpec,
+) -> bool {
+    if !rule.enabled || rule.process_names.is_empty() {
+        return false;
+    }
+    if rule.require_orphan_parent && !orphan_parent {
+        return false;
+    }
+    let stem = name_lower.trim_end_matches(".exe");
+    let name_hit = rule.process_names.iter().any(|n| {
+        let nl = n.trim().to_ascii_lowercase();
+        !nl.is_empty() && (stem == nl.trim_end_matches(".exe") || name_lower == nl)
+    });
+    if !name_hit || age < rule.min_age_minutes || private_mb < rule.min_priv_mb {
+        return false;
+    }
+    if rule.max_cpu_pct > 0.0
+        && !proc_activity
+            .get(&pid)
+            .is_some_and(|a| a.cpu_pct <= rule.max_cpu_pct)
+    {
+        return false;
+    }
+    if rule.cmdline_contains_any.is_empty() {
+        return true;
+    }
+    let Some(cmd) = query_process_command_line(pid) else {
+        return false;
+    };
+    let cl = cmd.to_ascii_lowercase();
+    rule.cmdline_contains_any.iter().any(|sub| {
+        let s = sub.trim().to_ascii_lowercase();
+        !s.is_empty() && cl.contains(&s)
+    })
+}
+
 pub(super) fn prune_orphans_and_idle_daemons(
     policy: &Policy,
     procs: &ProcessTableSoA,
+    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    foreground_pid: Option<u32>,
     dry_run: bool,
 ) -> (usize, f64) {
     let live_pids: HashSet<u32> = procs.pids.iter().copied().collect();
+    let self_pid = std::process::id();
     let max_mcp_priv = if policy.inference_governance.max_python_mcp_priv_mb > 0.0 {
         policy.inference_governance.max_python_mcp_priv_mb
     } else {
@@ -341,8 +432,14 @@ pub(super) fn prune_orphans_and_idle_daemons(
 
     for i in 0..procs.len() {
         let pid = procs.pids[i];
+        if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
+            continue;
+        }
         let ppid = procs.ppids[i];
         let name_lower = procs.names_lower[i].as_str();
+        if is_protected_process_name(name_lower, policy) {
+            continue;
+        }
         let private_mb = f64::from(procs.private_kb[i]) / 1024.0;
         let orphan_parent = ppid != 0 && !live_pids.contains(&ppid);
         let age = process_age_minutes(procs.create_filetime_100ns[i]);
@@ -373,9 +470,153 @@ pub(super) fn prune_orphans_and_idle_daemons(
             } else if dry_run {
                 pruned += 1;
             }
+            continue;
+        }
+        if policy
+            .runtime_monitoring
+            .extra_orphan_rules
+            .iter()
+            .any(|r| {
+                matches_extra_orphan_rule(
+                    pid,
+                    name_lower,
+                    orphan_parent,
+                    age,
+                    private_mb,
+                    proc_activity,
+                    r,
+                )
+            })
+        {
+            if !dry_run && terminate_process_pid(pid) {
+                pruned += 1;
+                freed_mb += private_mb;
+            } else if dry_run {
+                pruned += 1;
+            }
         }
     }
     (pruned, round_n(freed_mb, 1))
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WsTrimCandidate {
+    pub pid: u32,
+    pub state_key: String,
+    pub name: String,
+    pub ws_mb: f64,
+}
+
+pub(super) fn select_ws_trim_candidates(
+    policy: &Policy,
+    procs: &ProcessTableSoA,
+    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    foreground_pid: Option<u32>,
+    state: &GovernorState,
+) -> Vec<WsTrimCandidate> {
+    let self_pid = std::process::id();
+    let min_age_m = policy
+        .runtime_monitoring
+        .resolved_ws_trim_min_idle_minutes();
+    let min_priv_mb = policy.runtime_monitoring.resolved_ws_trim_min_priv_mb();
+    let cooldown_m = policy
+        .runtime_monitoring
+        .resolved_ws_trim_cooldown_minutes();
+    let max_pids = policy
+        .runtime_monitoring
+        .resolved_ws_trim_max_pids_per_tick();
+    let mut out = Vec::new();
+    for i in 0..procs.len() {
+        let pid = procs.pids[i];
+        if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
+            continue;
+        }
+        let name_lower = procs.names_lower[i].as_str();
+        if name_lower.contains("vmmem") || is_protected_process_name(name_lower, policy) {
+            continue;
+        }
+        let priv_mb = f64::from(procs.private_kb[i]) / 1024.0;
+        let ws_mb = f64::from(procs.working_set_kb[i]) / 1024.0;
+        if priv_mb < min_priv_mb || ws_mb < 64.0 {
+            continue;
+        }
+        if process_age_minutes(procs.create_filetime_100ns[i]) < min_age_m {
+            continue;
+        }
+        let Some(act) = proc_activity.get(&pid) else {
+            continue;
+        };
+        if act.cpu_pct >= 0.2 || act.io_mb_sec >= 0.05 || act.faults_per_sec >= 25.0 {
+            continue;
+        }
+        let state_key = format!("{}|{}", pid, procs.create_filetime_100ns[i]);
+        if state
+            .ws_trim_cooldowns
+            .get(&state_key)
+            .and_then(|ts| minutes_since(Some(ts)))
+            .is_some_and(|m| m < cooldown_m)
+        {
+            continue;
+        }
+        out.push(WsTrimCandidate {
+            pid,
+            state_key,
+            name: procs.names[i].as_str().to_owned(),
+            ws_mb,
+        });
+    }
+    maint_core::sort_by_f64_key(&mut out, true, |c| c.ws_mb);
+    out.truncate(max_pids);
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WsTrimExecCtx<'a> {
+    pub foreground_pid: Option<u32>,
+    pub now_iso: &'a str,
+    pub pressure_active: bool,
+    pub dry_run: bool,
+}
+
+pub(super) fn reclaim_idle_working_sets(
+    policy: &Policy,
+    procs: &ProcessTableSoA,
+    proc_activity: &std::collections::HashMap<u32, ProcActivity>,
+    state: &mut GovernorState,
+    ctx: WsTrimExecCtx<'_>,
+) -> (usize, f64, Vec<String>) {
+    let live_keys: HashSet<String> = (0..procs.len())
+        .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
+        .collect();
+    state.ws_trim_cooldowns.retain(|k, _| live_keys.contains(k));
+    if !policy.runtime_monitoring.enable_idle_ws_trim || !ctx.pressure_active {
+        return (0, 0.0, Vec::new());
+    }
+    let cands = select_ws_trim_candidates(policy, procs, proc_activity, ctx.foreground_pid, state);
+    if cands.is_empty() {
+        return (0, 0.0, Vec::new());
+    }
+    if ctx.dry_run {
+        let labels = cands
+            .iter()
+            .map(|c| format!("{}#{}:{}M", c.name, c.pid, round_n(c.ws_mb, 0)))
+            .collect();
+        return (cands.len(), 0.0, labels);
+    }
+    let mut trimmed = 0usize;
+    let mut freed_mb = 0.0_f64;
+    let mut labels = Vec::new();
+    for c in cands {
+        if let Some(delta_mb) = trim_process_working_set_measured(c.pid) {
+            state
+                .ws_trim_cooldowns
+                .insert(c.state_key, ctx.now_iso.to_owned());
+            trimmed += 1;
+            freed_mb += delta_mb;
+            labels.push(format!("{}#{}:-{}M", c.name, c.pid, delta_mb));
+        }
+    }
+    (trimmed, round_n(freed_mb, 1), labels)
 }
 
 pub(super) fn run_temp_micro_hygiene(
@@ -570,75 +811,373 @@ pub(super) fn update_pid_trackers(
     alerts
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum WslActivityKind {
+    #[default]
+    ActiveCompute,
+    ActiveService,
+    TrueIdle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct WslTelemetrySample {
+    #[allow(dead_code)]
+    pub load_1m: f64,
+    pub linux_reclaimable_cache_mb: f64,
+    #[allow(dead_code)]
+    pub docker_containers: u32,
+    #[allow(dead_code)]
+    pub active_ext_conns: u32,
+    #[allow(dead_code)]
+    pub compute_workers: u32,
+    pub activity: WslActivityKind,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WslHostContext {
+    pub standby_pressured: bool,
+    pub host_commit_pct: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WslTimingWindows {
+    pub last_active_m: Option<f64>,
+    pub last_spike_m: Option<f64>,
+    pub drop_cooldown_m: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WslActionDecision {
+    ActiveCompute,
+    GentleDropCaches { service_alive: bool },
+    ActiveService,
+    WarmingIdle { increment_streak: bool },
+    ShutdownIdle,
+}
+
+const WSL_PROBE_CMD: &str = r#"printf 'LOAD:' && cat /proc/loadavg && printf 'MEM:' && awk '/^(Buffers|Cached|SReclaimable):/{gsub(/:/,"",$1);printf "%s=%s ",$1,$2} END{printf "\n"}' /proc/meminfo && printf 'DOCKER:' && (command -v docker >/dev/null 2>&1 && docker ps -q 2>/dev/null | wc -l || echo 0) && printf 'CONNS:' && (ss -Htan state established 2>/dev/null | awk '$4 !~ /^127\.0\.0\.1:/ && $4 !~ /^\[::1\]:/ && $5 !~ /^127\.0\.0\.1:/ && $5 !~ /^\[::1\]:/ {c++} END{print c+0}') && printf 'PROCS_BEGIN\n' && ps -eo pcpu=,args="#;
+const WSL_DROP_CACHES_CMD: &str = r#"sync && echo 3 > /proc/sys/vm/drop_caches && awk '/^(Buffers|Cached|SReclaimable):/{s+=$2} END{printf "%.1f\n", s/1024}' /proc/meminfo"#;
+
+fn is_wsl_compute_worker_comm(comm_lower: &str) -> bool {
+    matches!(
+        comm_lower,
+        "cargo"
+            | "rustc"
+            | "cc1"
+            | "cc1plus"
+            | "clang"
+            | "clang++"
+            | "lld"
+            | "ld"
+            | "cbmc"
+            | "cadical"
+            | "z3"
+            | "kani"
+            | "cmake"
+            | "ninja"
+            | "make"
+            | "node"
+            | "python"
+            | "python3"
+            | "bun"
+            | "deno"
+            | "go"
+            | "java"
+            | "gradle"
+            | "vim"
+            | "nvim"
+            | "tmux"
+            | "screen"
+            | "gdb"
+            | "lldb"
+    )
+}
+
+fn is_wsl_probe_or_kernel_noise(comm_lower: &str, args_lower: &str) -> bool {
+    if args_lower.is_empty() || comm_lower.starts_with('[') {
+        return true;
+    }
+    args_lower.contains("procs_begin")
+        || args_lower.contains("/proc/loadavg")
+        || args_lower.contains("ps -eo pcpu=")
+        || (matches!(comm_lower, "docker" | "ss" | "awk" | "wc")
+            && args_lower.contains("2>/dev/null"))
+}
+
+pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<WslTelemetrySample> {
+    let mut load_1m: Option<f64> = None;
+    let mut mem_kb = 0.0_f64;
+    let mut docker_containers = 0u32;
+    let mut active_ext_conns = 0u32;
+    let mut in_procs = false;
+    let mut compute_workers = 0u32;
+    let busy_cpu = cfg.resolved_busy_proc_cpu_pct();
+
+    for line in raw.lines() {
+        let tr = line.trim();
+        if tr.is_empty() {
+            continue;
+        }
+        if !in_procs {
+            if let Some(rest) = tr.strip_prefix("LOAD:") {
+                load_1m = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok());
+            } else if let Some(rest) = tr.strip_prefix("MEM:") {
+                for tok in rest.split_whitespace() {
+                    if let Some((_, val_s)) = tok.split_once('=') {
+                        if let Ok(kb) = val_s.parse::<f64>() {
+                            mem_kb += kb;
+                        }
+                    }
+                }
+            } else if let Some(rest) = tr.strip_prefix("DOCKER:") {
+                docker_containers = rest.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(rest) = tr.strip_prefix("CONNS:") {
+                active_ext_conns = rest.trim().parse::<u32>().unwrap_or(0);
+            } else if tr == "PROCS_BEGIN" {
+                in_procs = true;
+            }
+            continue;
+        }
+
+        let mut it = tr.split_whitespace();
+        let Some(cpu_tok) = it.next() else {
+            continue;
+        };
+        let Some(cmd_tok) = it.next() else {
+            continue;
+        };
+        let cpu_pct = cpu_tok.parse::<f64>().unwrap_or(0.0);
+        let cmd_clean = cmd_tok.trim_start_matches('-').trim_end_matches(':');
+        let comm_lower = cmd_clean
+            .rsplit('/')
+            .next()
+            .unwrap_or(cmd_clean)
+            .to_ascii_lowercase();
+        let mut full_args = String::with_capacity(tr.len());
+        full_args.push_str(cmd_tok);
+        for tok in it {
+            full_args.push(' ');
+            full_args.push_str(tok);
+        }
+        let rest_args = full_args.to_ascii_lowercase();
+        if is_wsl_probe_or_kernel_noise(&comm_lower, &rest_args) {
+            continue;
+        }
+        let shim_ignored = cfg.ignored_daemon_args_patterns.iter().any(|pat| {
+            let p = pat.trim().to_ascii_lowercase();
+            !p.is_empty() && rest_args.contains(&p)
+        });
+        if shim_ignored && cpu_pct < busy_cpu {
+            continue;
+        }
+        if cpu_pct >= busy_cpu || (!shim_ignored && is_wsl_compute_worker_comm(&comm_lower)) {
+            compute_workers = compute_workers.saturating_add(1);
+        }
+    }
+
+    let load_val = load_1m?;
+    let activity = if load_val > cfg.resolved_busy_load_1m_threshold() || compute_workers > 0 {
+        WslActivityKind::ActiveCompute
+    } else if docker_containers > 0 || active_ext_conns > 0 {
+        WslActivityKind::ActiveService
+    } else {
+        WslActivityKind::TrueIdle
+    };
+    Some(WslTelemetrySample {
+        load_1m: load_val,
+        linux_reclaimable_cache_mb: round_n(mem_kb / 1024.0, 1),
+        docker_containers,
+        active_ext_conns,
+        compute_workers,
+        activity,
+    })
+}
+
+pub(super) fn evaluate_wsl_action_plan(
+    sample: Option<&WslTelemetrySample>,
+    cfg: &WslGovCfg,
+    vmmem_priv_mb: f64,
+    host_ctx: WslHostContext,
+    streak_before: u32,
+    timing: WslTimingWindows,
+) -> WslActionDecision {
+    let Some(s) = sample else {
+        return WslActionDecision::ActiveCompute;
+    };
+    if s.activity == WslActivityKind::ActiveCompute {
+        return WslActionDecision::ActiveCompute;
+    }
+
+    let min_vmmem = cfg.resolved_drop_caches_min_vmmem_mb();
+    let high_vmmem_or_spike = vmmem_priv_mb >= min_vmmem
+        || (vmmem_priv_mb >= (min_vmmem * 0.5).max(1024.0)
+            && timing.last_spike_m.is_some_and(|m| m <= 30.0));
+    let can_drop_caches = cfg.enable_gentle_drop_caches
+        && (host_ctx.standby_pressured || host_ctx.host_commit_pct >= 72.0 || high_vmmem_or_spike)
+        && s.linux_reclaimable_cache_mb >= cfg.resolved_drop_caches_min_linux_cache_mb()
+        && timing
+            .drop_cooldown_m
+            .is_none_or(|m| m >= cfg.resolved_drop_caches_cooldown_minutes());
+
+    if s.activity == WslActivityKind::ActiveService {
+        if can_drop_caches {
+            return WslActionDecision::GentleDropCaches {
+                service_alive: true,
+            };
+        }
+        return WslActionDecision::ActiveService;
+    }
+
+    let min_probes = maint_core::config::or_pos_u32(cfg.min_consecutive_idle_probes, 3);
+    let min_idle_m = if cfg.idle_shutdown_minutes > 0.0 {
+        cfg.idle_shutdown_minutes
+    } else {
+        15.0
+    };
+    let next_streak = streak_before.saturating_add(1);
+    let idle_m = timing.last_active_m.unwrap_or(min_idle_m);
+    if next_streak >= min_probes && idle_m >= min_idle_m {
+        return WslActionDecision::ShutdownIdle;
+    }
+    if can_drop_caches {
+        return WslActionDecision::GentleDropCaches {
+            service_alive: false,
+        };
+    }
+    WslActionDecision::WarmingIdle {
+        increment_streak: true,
+    }
+}
+
 pub(super) fn govern_wsl_idle(
     policy: &Policy,
     procs: &ProcessTableSoA,
+    host_ctx: WslHostContext,
     state: &mut GovernorState,
     now_iso: &str,
     dry_run: bool,
-) -> String {
+) -> (String, f64) {
     let vmmem_idx = procs
         .names_lower
         .iter()
         .position(|n| n.as_str().contains("vmmem"));
     let Some(v_idx) = vmmem_idx else {
         state.wsl_idle_streak = 0;
-        return "stopped".to_owned();
+        return ("stopped".to_owned(), 0.0);
     };
     let vmmem_priv_mb = f64::from(procs.private_kb[v_idx]) / 1024.0;
+    if vmmem_priv_mb >= policy.wsl_governor.resolved_drop_caches_min_vmmem_mb() {
+        state.last_wsl_priv_spike_utc = Some(now_iso.to_owned());
+    }
     let Some(distro) = crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro) else {
         state.wsl_idle_streak = 0;
-        return "skipped".to_owned();
+        return ("skipped".to_owned(), 0.0);
     };
-    let probe = maint_win32::os_env::run_hidden_capture(
+
+    let sample = maint_win32::os_env::run_hidden_capture(
         "wsl.exe",
-        &["-d", &distro, "--", "sh", "-c", "cat /proc/loadavg && ps -eo comm= | grep -E 'cargo|rustc|node|python|vim|nvim|tmux' | wc -l"],
+        &["-d", &distro, "--", "sh", "-c", WSL_PROBE_CMD],
         None,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| {
+        parse_wsl_telemetry_output(&decode_win_cli_bytes(&out.stdout), &policy.wsl_governor)
+    });
+
+    let timing = WslTimingWindows {
+        last_active_m: minutes_since(state.wsl_last_active_utc.as_deref()),
+        last_spike_m: minutes_since(state.last_wsl_priv_spike_utc.as_deref()),
+        drop_cooldown_m: minutes_since(state.last_wsl_drop_caches_utc.as_deref()),
+    };
+    let decision = evaluate_wsl_action_plan(
+        sample.as_ref(),
+        &policy.wsl_governor,
+        vmmem_priv_mb,
+        host_ctx,
+        state.wsl_idle_streak,
+        timing,
     );
-    let busy = match probe {
-        Ok(out) if out.status.success() => {
-            let txt = decode_win_cli_bytes(&out.stdout);
-            let mut lines = txt.lines();
-            let load_1m = lines
-                .next()
-                .and_then(|l| l.split_whitespace().next())
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let workers = lines
-                .next()
-                .and_then(|l| l.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-            load_1m > 0.35 || workers > 0
+
+    match decision {
+        WslActionDecision::ActiveCompute => {
+            state.wsl_idle_streak = 0;
+            state.wsl_last_active_utc = Some(now_iso.to_owned());
+            ("active".to_owned(), 0.0)
         }
-        _ => true,
-    };
-    if busy {
-        state.wsl_idle_streak = 0;
-        state.wsl_last_active_utc = Some(now_iso.to_owned());
-        return "active".to_owned();
-    }
-    state.wsl_idle_streak = state.wsl_idle_streak.saturating_add(1);
-    let min_probes =
-        maint_core::config::or_pos_u32(policy.wsl_governor.min_consecutive_idle_probes, 3);
-    let min_idle_m = if policy.wsl_governor.idle_shutdown_minutes > 0.0 {
-        policy.wsl_governor.idle_shutdown_minutes
-    } else {
-        15.0
-    };
-    let idle_m = minutes_since(state.wsl_last_active_utc.as_deref()).unwrap_or(min_idle_m);
-    if state.wsl_idle_streak >= min_probes && idle_m >= min_idle_m {
-        if dry_run {
-            return format!("would_shutdown(streak={})", state.wsl_idle_streak);
+        WslActionDecision::ActiveService => {
+            state.wsl_idle_streak = 0;
+            state.wsl_last_active_utc = Some(now_iso.to_owned());
+            ("active_service".to_owned(), 0.0)
         }
-        let _ = maint_win32::os_env::run_command_bounded(
-            "wsl.exe",
-            &["--shutdown"],
-            std::time::Duration::from_secs(10),
-        );
-        state.last_wsl_shutdown_utc = Some(now_iso.to_owned());
-        state.last_wsl_reason = Some("scheduled_idle".to_owned());
-        state.wsl_idle_streak = 0;
-        return format!("shutdown(vmmem={}MB)", round_n(vmmem_priv_mb, 0));
+        WslActionDecision::GentleDropCaches { service_alive } => {
+            if service_alive {
+                state.wsl_idle_streak = 0;
+                state.wsl_last_active_utc = Some(now_iso.to_owned());
+            } else {
+                state.wsl_idle_streak = state.wsl_idle_streak.saturating_add(1);
+            }
+            let cache_before = sample
+                .as_ref()
+                .map_or(0.0, |s| s.linux_reclaimable_cache_mb);
+            if dry_run {
+                return (
+                    format!("would_drop_caches(cache={}MB)", round_n(cache_before, 0)),
+                    0.0,
+                );
+            }
+            let after_mb = maint_win32::os_env::run_hidden_capture(
+                "wsl.exe",
+                &[
+                    "-d",
+                    &distro,
+                    "-u",
+                    "root",
+                    "--",
+                    "sh",
+                    "-c",
+                    WSL_DROP_CACHES_CMD,
+                ],
+                None,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| decode_win_cli_bytes(&out.stdout).trim().parse::<f64>().ok())
+            .unwrap_or(cache_before);
+            let reclaimed_mb = round_n((cache_before - after_mb).max(0.0), 1);
+            state.last_wsl_drop_caches_utc = Some(now_iso.to_owned());
+            (
+                format!("drop_caches(reclaimed={}MB)", reclaimed_mb),
+                reclaimed_mb,
+            )
+        }
+        WslActionDecision::WarmingIdle { .. } => {
+            state.wsl_idle_streak = state.wsl_idle_streak.saturating_add(1);
+            (format!("idle_probe(streak={})", state.wsl_idle_streak), 0.0)
+        }
+        WslActionDecision::ShutdownIdle => {
+            state.wsl_idle_streak = state.wsl_idle_streak.saturating_add(1);
+            if dry_run {
+                return (
+                    format!("would_shutdown(streak={})", state.wsl_idle_streak),
+                    0.0,
+                );
+            }
+            let _ = maint_win32::os_env::run_command_bounded(
+                "wsl.exe",
+                &["--shutdown"],
+                std::time::Duration::from_secs(10),
+            );
+            state.last_wsl_shutdown_utc = Some(now_iso.to_owned());
+            state.last_wsl_reason = Some("scheduled_idle".to_owned());
+            state.wsl_idle_streak = 0;
+            (
+                format!("shutdown(vmmem={}MB)", round_n(vmmem_priv_mb, 0)),
+                0.0,
+            )
+        }
     }
-    format!("idle_probe(streak={})", state.wsl_idle_streak)
 }
