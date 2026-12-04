@@ -1,0 +1,488 @@
+{
+  "schema": 1,
+  "version": "0.17.0",
+  "previousVersion": "0.16.0",
+  "releaseDate": "2026-12-04",
+  "generatedAtUtc": "2026-12-04T16:04:18Z",
+  "sourceRange": "v0.16.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **4-Tier Lossless-First AI Session Storage Lifecycle & SQLite FTS5 Catalog (`sessions_catalog`, `sessions_archive`)**: Added declarative SSOT catalog (`agent_catalog.default.json`) and `SessionGovernanceCfg` (`policy.local.json` overridable), replacing monolithic `extraction-cache.json` with `sessions-catalog.sqlite` (LRU parse cache with automatic 1-time migration, `agent_sessions`, `v_normalized_sessions` view, `session_capsules_fts` FTS5 `unicode61` search, `wof_skip_cache`, and `cold_archives`), exporting normalized `sessions-ir.jsonl` for statistical gateways, and adding FastCDC + trained Zstd dictionary `.maintpack` cold vault sealing (`seal_cold_session`) with SHA-256-verified 1-click lossless `restore_cold_session`.\n- **Win32 SQLite-Aware WOF Compression & Immutable NTFS Dedup (`maint-win32`)**: Added `FSCTL_GET_EXTERNAL_BACKING` algorithm inspection (`query_wof_backing_state`), active `-wal`/`-shm`/`-journal` + lock pre-checks (`sqlite_has_active_sidecar`), 3-window Shannon entropy sampling (`head+mid+tail 4 KiB`), `XPRESS4K` for SQLite DBs vs `LZX` for sequential logs/JSONL, and opt-in read-only NTFS duplicate hardlink consolidation (`link_immutable_duplicate_ntfs`).\n- **Integrated PlanEngine, MCP Tools & CLI Controls**: Extended `maint_plan(target=\"sessions\")` / `maint plan --target sessions` (generating `QuarantineClean`, `Xpress4kCompress`, `LzxCompress`, and gated `SealColdArchive` with full `rollback.json` restore), `maint_reports(kind=\"sessions\", section=\"tiers|reclaim|search|archives|gateway\")`, `maint_maintain(action=\"distill\", mode=\"seal|restore|export-ir\")`, `maint_extensions(component=\"session_governance\")`, `maint distill` CLI flags (`--search`, `--export-ir`, `--seal-session`, `--restore-archive`), and MCP resources `maint://analytics/sessions-ir` & `maint://config/gateway-interop`.\n\n### Fixed & Changed\n- **Zero-Hardcoding Session Parsers, UTF-8 CJK Safety & Live Host Blindspot**: Switched `adapter_discovery_mode` default to `\"auto_present_readonly\"` (recovering live host discovery from `0` to all present assistant stores while respecting native `/resume` & external gateways), fixed `compact_dialogue_turns` to count Unicode characters instead of UTF-8 bytes, ordered Codex SQLite items chronologically, converted JSONL parsers to line-streaming without full-file buffering, and stripped all hardcoded personal courseware noise keywords and Magpie paths/servers from Rust core.\n- **AutoGC Distill Policy Convergence**: Routed `autogc` distill execution through `policy.session_governance.resolved_autogc_distill_mode()` with adaptive `XPRESS4K`/`LZX` WOF tiering instead of hardcoded `\"clean\"`.",
+  "commits": [
+    {
+      "shortHash": "e0ad5d7",
+      "kind": "feat",
+      "scope": "sessions,win32,cli",
+      "description": "implement config-driven 4-tier lossless session governance",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.16.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 43,
+    "insertions": 5090,
+    "deletions": 531,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 21,
+        "insertions": 2798,
+        "deletions": 458,
+        "samplePaths": [
+          "crates/maint-analytics/Cargo.toml",
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/context_telemetry/probes.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/lib.rs",
+          "crates/maint-analytics/src/sessions_antigravity/collector.rs"
+        ],
+        "allPaths": [
+          "crates/maint-analytics/Cargo.toml",
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/context_telemetry/probes.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/lib.rs",
+          "crates/maint-analytics/src/sessions_antigravity/collector.rs",
+          "crates/maint-analytics/src/sessions_antigravity/protobuf_db.rs",
+          "crates/maint-analytics/src/sessions_antigravity/transcript_distill.rs",
+          "crates/maint-analytics/src/sessions_archive/mod.rs",
+          "crates/maint-analytics/src/sessions_catalog/mod.rs",
+          "crates/maint-analytics/src/sessions_catalog/schema.rs",
+          "crates/maint-analytics/src/sessions_core/digest.rs",
+          "crates/maint-analytics/src/sessions_core/redact.rs",
+          "crates/maint-analytics/src/sessions_other/codex.rs",
+          "crates/maint-analytics/src/sessions_other/desktop_agents.rs",
+          "crates/maint-analytics/src/sessions_other/helpers.rs",
+          "crates/maint-analytics/src/sessions_other/sqlite_agents.rs",
+          "crates/maint-analytics/src/sessions_pipeline/adapters.rs",
+          "crates/maint-analytics/src/sessions_pipeline/mod.rs",
+          "crates/maint-analytics/src/sessions_pipeline/report.rs",
+          "crates/maint-analytics/tests/ssot_drift.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 4,
+        "insertions": 950,
+        "deletions": 26,
+        "samplePaths": [
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/plan_engine.rs"
+        ],
+        "allPaths": [
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/plan_engine.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 5,
+        "insertions": 885,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-core/src/config/agent_catalog.default.json",
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/config/session_cfg.rs"
+        ],
+        "allPaths": [
+          "crates/maint-core/src/config/agent_catalog.default.json",
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/config/session_cfg.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 3,
+        "insertions": 362,
+        "deletions": 15,
+        "samplePaths": [
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/ntfs_dedup.rs",
+          "crates/maint-win32/src/wof.rs"
+        ],
+        "allPaths": [
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/ntfs_dedup.rs",
+          "crates/maint-win32/src/wof.rs"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 2,
+        "insertions": 53,
+        "deletions": 18,
+        "samplePaths": [
+          "Cargo.lock",
+          "Cargo.toml"
+        ],
+        "allPaths": [
+          "Cargo.lock",
+          "Cargo.toml"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 8,
+        "insertions": 42,
+        "deletions": 14,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/agent-telemetry-contract.zh-CN.md",
+          "docs/config-driven-architecture.md",
+          "docs/config-driven-architecture.zh-CN.md"
+        ],
+        "allPaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/agent-telemetry-contract.zh-CN.md",
+          "docs/config-driven-architecture.md",
+          "docs/config-driven-architecture.zh-CN.md",
+          "docs/evolution-and-architecture.md",
+          "docs/evolution-and-architecture.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 10582016,
+      "sha256": "eedcf7e62a82c49b16cf29d5e8b220e6ab25e5dfd67aca025576af5b858527a5",
+      "prevBytes": 9556992,
+      "prevSource": "v0.16.0",
+      "deltaBytes": 1025024,
+      "deltaPct": 10.73
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2908672,
+      "sha256": "c908153a650ae4c3e7a0df90a387f8e885ab706d233312cf214586f49eec00b6",
+      "prevBytes": 2701312,
+      "prevSource": "v0.16.0",
+      "deltaBytes": 207360,
+      "deltaPct": 7.68
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4433920,
+      "sha256": "7eb63fc9e1738f32e63d44626e3aabde96f5231c1a000adc4312f8b5aa2969ae",
+      "prevBytes": 4239360,
+      "prevSource": "v0.16.0",
+      "deltaBytes": 194560,
+      "deltaPct": 4.59
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 2,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 8788480.0,
+        "current": 10582016.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 20.4,
+        "status": "WARN"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2343424.0,
+        "current": 2908672.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 24.1,
+        "status": "WARN"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 3865600.0,
+        "current": 4433920.0,
+        "maxSla": 9000000.0,
+        "deltaPct": 14.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "anomaly_signature_1k_lines",
+        "unit": "us",
+        "baseline": 4123.2,
+        "current": 2898.8,
+        "maxSla": 15000.0,
+        "deltaPct": -29.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "boot_snapshot_envelope_merge",
+        "unit": "us",
+        "baseline": 7027.6,
+        "current": 5922.3,
+        "maxSla": 35000.0,
+        "deltaPct": -15.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "memcache_3072_report_build",
+        "unit": "us",
+        "baseline": 9806.3,
+        "current": 7065.8,
+        "maxSla": 90000.0,
+        "deltaPct": -27.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 6582.6,
+        "current": 4670.4,
+        "maxSla": 25000.0,
+        "deltaPct": -29.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "policy_overlay_deep_merge",
+        "unit": "us",
+        "baseline": 141.17,
+        "current": 85.01,
+        "maxSla": 1500.0,
+        "deltaPct": -39.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_os_memory_quick",
+        "unit": "us",
+        "baseline": 36.99,
+        "current": 22.98,
+        "maxSla": 500.0,
+        "deltaPct": -37.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_power_and_idle_status",
+        "unit": "us",
+        "baseline": 1.0,
+        "current": 0.68,
+        "maxSla": 250.0,
+        "deltaPct": -32.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "redact_text_mixed_4_lines",
+        "unit": "us",
+        "baseline": 5.04,
+        "current": 3.07,
+        "maxSla": 80.0,
+        "deltaPct": -39.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "rolling_store_3072_append_capped",
+        "unit": "us",
+        "baseline": 10325.65,
+        "current": 8241.25,
+        "maxSla": 45000.0,
+        "deltaPct": -20.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "sessions_extract_artifacts",
+        "unit": "us",
+        "baseline": 23.34,
+        "current": 12.16,
+        "maxSla": 250.0,
+        "deltaPct": -47.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_nt",
+        "unit": "us",
+        "baseline": 5620.75,
+        "current": 4613.4,
+        "maxSla": 50000.0,
+        "deltaPct": -17.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_idempotent_reingest_1k",
+        "unit": "us",
+        "baseline": 2252.8,
+        "current": 1363.55,
+        "maxSla": 15000.0,
+        "deltaPct": -39.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "usage_ledger_query_analytics_1k",
+        "unit": "us",
+        "baseline": 1613.5,
+        "current": 1432.4,
+        "maxSla": 15000.0,
+        "deltaPct": -11.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 200.31,
+        "current": 146.31,
+        "maxSla": 300.0,
+        "deltaPct": -27.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 37.85,
+        "current": 25.57,
+        "maxSla": 200.0,
+        "deltaPct": -32.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 37.01,
+        "current": 26.54,
+        "maxSla": 200.0,
+        "deltaPct": -28.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "mcp_serve_init_list",
+        "unit": "ms",
+        "baseline": 40.04,
+        "current": 30.55,
+        "maxSla": 300.0,
+        "deltaPct": -23.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 1101.85,
+        "current": 851.58,
+        "maxSla": 2500.0,
+        "deltaPct": -22.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 202.01,
+        "current": 172.26,
+        "maxSla": 2500.0,
+        "deltaPct": -14.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_memcache_3072_report",
+        "unit": "ms",
+        "baseline": 48.88,
+        "current": 37.04,
+        "maxSla": 750.0,
+        "deltaPct": -24.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 858.53,
+        "current": 341.36,
+        "maxSla": 2000.0,
+        "deltaPct": -60.2,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1360
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 21606
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 235
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "197 passed, 0 failed, 0 ignored across 8 active suites (13 total test targets)",
+      "durationMs": 73758
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 198063
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.17.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=2)",
+      "durationMs": 58482
+    }
+  ]
+}

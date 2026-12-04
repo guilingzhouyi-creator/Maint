@@ -6,10 +6,14 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-04
+
 ### 新增能力（Added）
 - **四级无损优先 AI 会话压缩与 SQLite FTS5 全文目录（`sessions_catalog`、`sessions_archive`）**：引入声明式 SSOT 目录清单（`agent_catalog.default.json`）与 `SessionGovernanceCfg`（支持 `policy.local.json` 覆盖），以 `sessions-catalog.sqlite`（自动迁移旧版 `extraction-cache.json` 的有界 LRU 解析缓存、`agent_sessions`、`v_normalized_sessions` 规范化视图、`session_capsules_fts` FTS5 `unicode61` 检索、`wof_skip_cache` 与 `cold_archives`）替代单体缓存；导出开放规范化 `sessions-ir.jsonl` 供外部统计网关消费；新增基于 `FastCDC` 内容分块与训练 Zstd 字典的 `.maintpack` 超冷封存（`seal_cold_session`）及带 SHA-256 校验的一键无损还原（`restore_cold_session`）。
 - **Win32 SQLite 感知分级 WOF 压缩与只读 NTFS 去重（`maint-win32`）**：新增 `FSCTL_GET_EXTERNAL_BACKING` 真实算法探测（`query_wof_backing_state`）、`-wal`/`-shm`/`-journal` 活锁避让（`sqlite_has_active_sidecar`）、首中尾三窗口 `4 KiB` 香农熵采样、面向空闲 SQLite 的 `XPRESS4K` 与顺序 JSONL 的 `LZX` 分级压缩，以及可选高安全只读 NTFS 硬链接去重（`link_immutable_duplicate_ntfs`）。
 - **无缝融合现有 `PlanEngine`、MCP 工具与 CLI**：扩展 `maint_plan(target="sessions")` / `maint plan --target sessions`（统筹 `QuarantineClean`、`Xpress4kCompress`、`LzxCompress` 及受门控 `SealColdArchive` 与完整 `rollback.json` 回滚）、`maint_reports(kind="sessions", section="tiers|reclaim|search|archives|gateway")`、`maint_maintain(action="distill", mode="seal|restore|export-ir")`、`maint_extensions(component="session_governance")`、`maint distill` 查询/导出/封存/还原标志，以及 `maint://analytics/sessions-ir` 与 `maint://config/gateway-interop` 资源。
+
+- **sessions,win32,cli**: implement config-driven 4-tier lossless session governance (`e0ad5d7`)
 
 ### 问题修复与架构调整（Fixed & Changed）
 - **彻底去硬编码、修复 CJK 字符截断与默认发现盲区**：默认启用 `adapter_discovery_mode = "auto_present_readonly"`（实机扫描由 `0` 恢复至全量现存助手目录并保持 `/resume` 与统计网关完全兼容），修复 `compact_dialogue_turns` 将 UTF-8 字节误作字符数导致中文过早截断的问题，为 Codex SQLite 增加严格时序排序与 JSONL 流式行解析，并清空核心代码中的所有私人噪点关键词及固定第三方路径/服务器数组。
