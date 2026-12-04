@@ -2,67 +2,256 @@
 
 > [English Changelog](CHANGELOG.md) · [简体中文更新日志](CHANGELOG.zh-CN.md) · [项目主页 (中文)](README.zh-CN.md) · [README (EN)](README.md)
 
-本文件以面向终端用户与开发者的可读方式记录 `pc-maintenance-rs` 的重要版本演进与体验改进（完整历史归档自 `v0.1.0` 起亦同步收录于 [`CHANGELOG.md`](CHANGELOG.md)）。
+本文件以面向终端用户与开发者的清晰可读结构，完整记录 `pc-maintenance-rs` 自 `v0.1.0` 起全部版本的**新增能力（Added）、安全与协议加固（Security）、问题修复（Fixed）、性能优化（Performance）、架构演进与调整（Changed）以及文档/CI 建设（Documentation & CI）**。完整 Git Diff 与基准指标档案另见 [`docs/releases/`](docs/releases/)。
 
 ## [Unreleased]
 
-- 后续开发中的变更将在此累计并在发版时归档。
+### 新增能力（Added）
+- **自动化多维度变更识别与双语同步机制**：扩展 `maint-core::changelog` 与 `maint-dev changelog`（支持 `security` / `docs` / `ci` 独立归类、`merge_markdown_sections` 同节自动合并去重、`format_change_scope_note` 基于 Diff 自动补全模块/行数范围，并同步生成 `renderedNotesZh` 中文预览）。
+
+### 安全与双语门禁（Security & CI）
+- **中英文更新日志一致性与规范化校验**：升级 `maint-dev changelog lint --strict-version` 与 `pr-review.yml`，自动校验 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md` 的版本 100% 对等性、严格禁止同版本内重复 `### 分类` 标题，并要求每个已发布版本具备明确分类小节。
 
 ## [0.15.1] - 2026-12-04
 
 ### 问题修复（Fixed）
-- **修复 GitHub Release CycloneDX SBOM 生成引号解析问题**：改用 PowerShell 字面量 Here-String 执行 Python SBOM 脚本，消除 `\"` 转义截断导致的 CI 发版失败，确保完整产出 Windows 发行包、SBOM 与 SLSA 溯源证明（完整变更含 `v0.15.0` 全部特性）。
+- **修复 GitHub Release CycloneDX SBOM 生成引号解析问题（`e00b815`）**：改用 PowerShell 字面量 Here-String 执行 Python SBOM 脚本，消除 `\"` 转义截断导致的 CI 发版失败，确保完整产出 Windows 发行包、SBOM 与 SLSA 溯源证明（功能面完整包含 `v0.15.0` 全部特性）。
 
 ## [0.15.0] - 2026-12-04
 
 > **版本亮点速览（Stages 33–35）**
 > - **AI 助手（MCP 2.0）安全闭环更严密**：严格按当前 Profile 与开关裁剪可调用工具及巡检目标；当关闭变更权限时，彻底禁止通过 MCP 触发网络或配置修改；规范参数错误（`-32602`）与通知协议。
-> - **后台监控更轻更快、护盘更精细**：直接从内核进程表 `Reserved7` 读取累计 I/O 字节（每次 `RuntimeGovernor` 采样免去 4 个额外线程与逐进程句柄打开）；加速 MFT 全卷索引、<= 4 KiB 去重跳检与 `Aho-Corasick` 会话清洗。
+> - **后台监控更轻更快、护盘更精细**：直接从内核进程表 `Reserved7` 读取累计 I/O 字节（每次 `RuntimeGovernor` 采样免去 4 个额外线程与逐进程句柄打开）；加速 MFT 全卷索引、`<= 4 KiB` 去重跳检与 `Aho-Corasick` 会话清洗。
 > - **通用环境感知与开源协作完善**：完整覆盖 A–Z 全盘符与无点号 Dev Drive 工具链缓存保护；修复普通用户权限下 Defender 排除项探测失真；完善自动化标签、PR/Issue 分流与不可变安全发版流水线。
 
 ### 新增能力（Added）
-- **泛化全盘符与开发工具链探测（`#10`）**：统一收敛 `TOOLCHAIN_CACHE_ENV_KEYS`、`TOOLCHAIN_PROBES`（新增 `bun`、`dotnet`、`npm`、`pip` 探测）与 `%APPDATA%\go\env` 回退解析，并将 `gc_drive_key` 扩展至任意 `A–Z` 盘符。
-- **低磨损有界容器与双守护公共底座**：上线基于 `memchr` 高水位惰性压缩的 `RollingStore<T>`（覆盖 `deploy-audit.jsonl` 与 `sessions-index.jsonl`）、平摊 $O(1)$ 的 `BoundedLruCache<K, V>`、`BoundedRing<T, N>`、`BoundedTopK<T>`、`RunningStats`、栈上 UTF-16 零堆路径 `with_wide_nul`、统一 `DIR_CONTEXT` / `logs\incidents` 路径真源与共用 `maint_win32::daemon_rt`。
-- **左移发布与 GitHub 协作自动化（`#11`）**：为 `maint-dev release` 增加 `--reuse-prebuilt-bins` 避免重复 LTO 编译；在本地 `git push` 与 Pre-Push Hook 中强制校验 Annotated Tag 与 `Cargo.toml` 版本一致性；引入声明式标签体系（`labels.yml` + `labels-sync.yml`）、PR 标题与变更规模门禁（`pr-review.yml`）、结构化 Issue 表单自动分流以及 `Draft -> SLSA 溯源 -> Publish` 不可变发行流程。
+- **泛化全盘符与开发工具链探测（`#10`，`dbc7fa3`）**：统一收敛 `TOOLCHAIN_CACHE_ENV_KEYS`、`TOOLCHAIN_PROBES`（新增 `bun`、`dotnet`、`npm`、`pip` 探测）与 `%APPDATA%\go\env` 回退解析，并将 `gc_drive_key` 扩展至任意 `A–Z` 盘符。
+- **低磨损有界容器与双守护公共底座（`dbc7fa3`）**：上线基于 `memchr` 高水位惰性压缩的 `RollingStore<T>`（覆盖 `deploy-audit.jsonl` 与 `sessions-index.jsonl`）、平摊 $O(1)$ 的 `BoundedLruCache<K, V>`、`BoundedRing<T, N>`、`BoundedTopK<T>`、`RunningStats`、栈上 UTF-16 零堆路径 `with_wide_nul`、统一 `DIR_CONTEXT` / `logs\incidents` 路径真源与共用 `maint_win32::daemon_rt`。
+- **左移发布与 GitHub 协作自动化（`#11`，`449c350`，`353d351`）**：为 `maint-dev release` 增加 `--reuse-prebuilt-bins` 避免重复 LTO 编译；在本地 `git push` 与 Pre-Push Hook 中强制校验 Annotated Tag 与 `Cargo.toml` 版本一致性；引入声明式标签体系（`labels.yml` + `labels-sync.yml`）、PR 标题与变更规模门禁（`pr-review.yml`）、结构化 Issue 表单自动分流以及 `Draft -> SLSA 溯源 -> Publish` 不可变发行流程。
 
 ### 安全与 MCP 协议加固（Security & Agent Protocol）
-- **严格工具面与权限边界**：在 MCP 请求派发路径补全 `is_tool_exposed` 与 `maint_inspect` target 能力核验；将 `maint_net_config` 与含写操作语义的 `maint_extensions` 严格纳入 `expose_mutation_tools = true` 门控；当写权限关闭时将 `maint_maintain` 安全降级为只读 `audit`；全 Profile 默认保持 `dryRun = true`。
-- **JSON-RPC 2.0 与 CLI 契约对齐**：为非法枚举与未知参数补充 `-32602` 明确报错；正确区分无回复 JSON-RPC Notification 与 `"id": null` 请求；对 MCP 资源读取设置大小/条数上限（`2 MiB` / `20` 条）；统一参数解析退出码 `30` 与 DoH 退出码 `0`/`1`，并补全 CLI 命令帮助与 `schema` 元数据。
+- **严格工具面与权限边界（`d32fbd7`）**：在 MCP 请求派发路径补全 `is_tool_exposed` 与 `maint_inspect` target 能力核验；将 `maint_net_config` 与含写操作语义的 `maint_extensions` 严格纳入 `expose_mutation_tools = true` 门控；当写权限关闭时将 `maint_maintain` 安全降级为只读 `audit`；全 Profile 默认保持 `dryRun = true`。
+- **JSON-RPC 2.0 与 CLI 契约对齐（`d32fbd7`）**：为非法枚举与未知参数补充 `-32602` 明确报错；正确区分无回复 JSON-RPC Notification 与 `"id": null` 请求；对 MCP 资源读取设置大小/条数上限（`2 MiB` / `20` 条）；统一参数解析退出码 `30` 与 DoH 退出码 `0`/`1`，并补全 CLI 命令帮助与 `schema` 元数据。
 
-### 性能与算法优化（Performance）
-- **免额外线程的内核 SoA I/O 采集**：直接在 `ProcessTableSoA` 中读取 `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]`（`spi_io_transfer_bytes`），配合 $O(1)$ `OpenProcess` + `GetExitCodeProcess` 进程存活判定，取消后台调速器每拍的额外线程与反复 `GetProcessIoCounters` 调用。
-- **MFT、去重、清理与 SQLite 全面提速**：为 NTFS MFT FRN 构建增加目录路径记忆化缓存；在 WOF 压缩与统计前检查 `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘离线存根保护；对 `<= 4 KiB` 小文件跳过冗余的去重 Stage-3 全量哈希；增加无锁 ReFS 盘符缓存、流式 `Aho-Corasick` 会话模板剥离、`usage-ledger.sqlite` 覆盖索引与无锁 WAL 检查点整理，以及零拷贝 `ToolArgsPreview<'a>` 预览提取。
+### 性能优化（Performance）
+- **免额外线程的内核 SoA I/O 采集（`d32fbd7`）**：直接在 `ProcessTableSoA` 中读取 `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]`（`spi_io_transfer_bytes`），配合 $O(1)$ `OpenProcess` + `GetExitCodeProcess` 进程存活判定，取消后台调速器每拍的额外线程与反复 `GetProcessIoCounters` 调用。
+- **MFT、去重、清理与 SQLite 全面提速（`d32fbd7`）**：为 NTFS MFT FRN 构建增加目录路径记忆化缓存；在 WOF 压缩与统计前检查 `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘离线存根保护；对 `<= 4 KiB` 小文件跳过冗余的去重 Stage-3 全量哈希；增加无锁 ReFS 盘符缓存、流式 `Aho-Corasick` 会话模板剥离、`usage-ledger.sqlite` 覆盖索引与无锁 WAL 检查点整理，以及零拷贝 `ToolArgsPreview<'a>` 预览提取。
 
-### 架构收敛与移除（Changed）
-- **淘汰旧版兼容层与补齐文档**：正式退役 `CLEAN_CATALOG` 中间包装、`scan_audit_findings_zoned`、`ElevationRegistry` 旧版 v1 数组、`PortsConfig` 遗留 `clash_mixed`/`proxy_bridge_socks` 字段与旧版 `wsl_audit` 键名；将 `LzxPolicyMatcher` 升级为 `AcPatternMatcher` + `PathPrefixTrie`，热路径全面采用强类型 `#[derive(Serialize)]` 与缓存 MCP Schema，并新增本中文更新日志 `CHANGELOG.zh-CN.md`。
+### 架构收敛与变更（Changed）
+- **淘汰旧版兼容层与补齐文档（`dbc7fa3`，`930b113`）**：正式退役 `CLEAN_CATALOG` 中间包装、`scan_audit_findings_zoned`、`ElevationRegistry` 旧版 v1 数组、`PortsConfig` 遗留 `clash_mixed`/`proxy_bridge_socks` 字段与旧版 `wsl_audit` 键名；将 `LzxPolicyMatcher` 升级为 `AcPatternMatcher` + `PathPrefixTrie`，热路径全面采用强类型 `#[derive(Serialize)]` 与缓存 MCP Schema，并新增本中文更新日志 `CHANGELOG.zh-CN.md`。
 
 ### 问题修复（Fixed）
-- **修复普通权限 Defender 排除路径数失真（`#8`）**：Medium-IL 遇到注册表 `ERROR_ACCESS_DENIED` 不再错误归零，改为 `Option<usize>` 并通过只读 WMI（`MSFT_MpPreference`）回退探测。
-- **修复无点号 Dev Drive 缓存误清理/压缩（`#9`）**：完善 `LzxPolicyMatcher`、`kondo`、`B1`（`NUGET_PACKAGES`）与 `A13`（`RUSTUP_HOME`）的环境变量根目录防护，并在记录清理释放量前先规范化真实路径。
-- **修复 CI 安全扫描与发版流水线问题**：升级 `ossf/scorecard-action` 至 `v2.6.0`、为发版缓存添加 `lookup-only: true` 并改用原生 `gh release create --verify-tag` 零告警发布。
+- **修复普通权限 Defender 排除路径数失真（`#8`，`75fddfe`）**：Medium-IL 遇到注册表 `ERROR_ACCESS_DENIED` 不再错误归零，改为 `Option<usize>` 并通过只读 WMI（`MSFT_MpPreference`）回退探测。
+- **修复无点号 Dev Drive 缓存误清理/压缩（`#9`，`75fddfe`）**：完善 `LzxPolicyMatcher`、`kondo`、`B1`（`NUGET_PACKAGES`）与 `A13`（`RUSTUP_HOME`）的环境变量根目录防护，并在记录清理释放量前先规范化真实路径。
+- **修复 CI 安全扫描与发版契约断言（`75fddfe`，`784b638`）**：升级 `ossf/scorecard-action` 至 `v2.6.0`、改用原生 `gh release create --verify-tag`，并更新 `verify-prod`（`ops_verify.rs`）以匹配精简生产路由语义退出码 `30`。
 
 ---
 
 ## [0.14.4] - 2026-12-04
 
-- 优化微内核高频热路径、泛化主机环境探针并收口配置/RAII 抽象，核心清理与报表路径显著加速。
+### 性能优化（Performance）
+- **全链路内核热路径与 SoA 零拷贝重构（`74ca9aa`）**：
+  - 打通 `audit/hw_probe.rs`、`audit/probe_helpers.rs` 与 `governor/runner.rs` 端到端 `ProcessTableSoA` 消费，新增 `compute_proc_perf_deltas_soa` 消除中间 AoS 结构体反复转换开销。
+  - 重构 `pdh_sampler.rs` 数组计数器采样为预分配缓冲复用（`fetch_pdh_array_into`、`collect_sum_array`、`collect_disk_array`）；按进程一次性缓存 `system_page_size_bytes()` 与管理员权限探测 `IsInRole`；`dedup` 边缘缓存切换至 `FastHashMap`；`memcache` 引入强类型 SoA 构建管线（`TrendPt` / `RawTrendLine`，`memcache_3072_report_build` 降至 `7.31 ms` `-25.5%`，`sandbox_plan_clean` 降至 `338.19 ms` `-60.6%`）。
+
+### 架构收敛与变更（Changed）
+- **Win32 RAII 托管与 SSOT 配置缓存普及（`74ca9aa`）**：在 `os_env.rs` 统一收敛 `OwnedWinHandle`、`OwnedScHandle` 与 `ComApartmentGuard` RAII 句柄守卫；将日志/策略高频读取切入 `cached_logging_policy` 与 `update_policy_local_overlay`；泛化 `LzxPolicyMatcher` 与 `gc_drive_key` 盘符推导并整理 99 个文件中的协议适配器。
 
 ## [0.14.3] - 2026-12-04
 
-- 新增内存低优先级 Standby List 救援、闲置工作集受控修剪与 WSL 三态遥测；收紧 `verify-prod` 对可选网络守护互斥锁的条件检查。
+### 新增能力（Added）
+- **跨完整性级别 Standby List 救援与 WSL 三态精细调控（`15f7418`）**：
+  - 上线 `evaluate_low_priority_standby_rescue`（`os_cpu.rs`）与高权限 `maintd-sys` `Global\MaintSysMemRescue` 零载荷信号机制，严格区分 Type-B 冷备用缓存膨胀与 Type-A 活跃内存吃紧。
+  - 上线受保护的闲置进程工作集修剪 `trim_process_working_set_measured`（自动跳过 PID `<= 4`、前台窗口、`vmmem*`、CPU/IO 活跃进程及 `DEFAULT_WS_TRIM_PROTECTED_NAMES`），新增 WSL 计算进程判定（`is_wsl_compute_worker_comm`）与配置驱动的 `OrphanPruneRuleSpec` 规则。
+
+### 问题修复（Fixed）
+- **修正 `verify-prod` 可选网络守护进程互斥锁断言（`ced98db`）**：`verify-prod --expect-daemons` 始终验证用户态 `userDaemon`，仅当开启 `network_profile.enabled` 或显式传入 `--expect-network-proxy` 时才强制检查 `sysDaemon` 互斥锁，避免默认中立安装误报失败。
 
 ## [0.14.2] - 2026-12-04
 
-- 基于 SIMD `memmem` 修复本地 `file:///` 路径误报；采用 16-CGU + FatLTO 平行优化编译，并对沙箱规划测速隔离宿主 `%TEMP%` 干扰。
+### 问题修复（Fixed）
+- **基于 SIMD `memmem` 精确识别本地 `file:///` URI（`6941a6b`）**：在 `maint-core::sync` 新增 `contains_local_file_uri` 并在 `docs-verify` 与 `verify-prod` 共享，只拦截真实磁盘 URI 链接而不误伤说明文档中的协议字面介绍。
+
+### 性能优化（Performance）
+- **16-CGU 混合 FatLTO 编译与 `sandbox_plan_clean` 沙箱彻底隔离（`7170311`，`a3df8ab`）**：
+  - 在 `[profile.release]` 恢复 `lto = "fat"` + `codegen-units = 16` 兼顾多核并行编译速度与紧凑零警告剥离体积，合并 `maintd-user` / `maintd-sys` 构建步骤缩短编译时间。
+  - 向 `sandbox_plan_clean` 注入隔离的 `USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `TEMP` / `TMP` 环境变量，根除宿主机系统临时目录导致的基线抖动。
 
 ## [0.14.1] - 2026-12-03
 
-- 全面治理 PE32+ 零 `.pdb` 剥离校验、MSVC 2 MiB 栈对齐、截断 MFT 枚举防护、跨系统语言（en-US / zh-CN）输出解码及 `rusqlite` 安全升级（修复 RUSTSEC-2026-0459）。
+### 问题修复（Fixed）
+- **PE32+ 零 `.pdb` 剥离与 MSVC 2 MiB 栈空间对齐（`12667ac`，`545d60f`，`fbc4625`）**：
+  - 向 MSVC `link.exe` 传入 `/DEBUG:NONE` 并设置 `debug = 0`；在 `pe_audit` 按条目类型严格甄别 DebugDirectory（允许惰性 MSVC 结构标签、严禁 CodeView/PDB 路径残留）；在 `check_no_pdbs_in` 忽略 Cargo 构建中间目录 scratch 仅严审顶层发行制品。
+  - 对 `Cli` / `Policy` / `CapabilityRegistry` 实施 `Box` 堆分配与 `cmd_init` 轮廓拆分，并为 MSVC 目标传 `/STACK:2097152`，彻底消除未优化 Debug 构建下的 `0xC00000FD` 栈溢出。
+- **MFT 截断保护、多语言系统码页与 RustSec 安全依赖升级（`50e8a64`，`bb64666`）**：
+  - `FSCTL_ENUM_USN_DATA` 触及 `rec_cap` 上限时安全返回 `None` 防局部残卷；`dedup` `Auto` 模式将 MFT 限定于盘符根目录（子目录直走工作窃取遍历）。
+  - 新增 `decode_win_cli_bytes_with_codepages` 解决 en-US / zh-CN 本地码页测试兼容；升级 `rusqlite` 至 `0.43.0`（解决 RUSTSEC-2026-0459）并放紧 Markdown `file:///` 规则；升级 GitHub Actions 至 `checkout@v7`、`upload-artifact@v7`、`attest-build-provenance@v4` 等最新版本。
+
+### 文档与工程流水线（Documentation & CI）
+- **CI 结构化诊断与仓库主页徽章接通（`2f814c4`，`e42103e`，`597ac1f`）**：增加工作流测试失败上下文与发行契约注解；在根 `Cargo.toml` 写入 GitHub 主页元数据并为双语 `README` 接入实时 CI、Security 与 Release 状态徽章。
 
 ## [0.14.0] - 2026-12-03
 
-- 内核目录枚举全面升级至原生 `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`、上线 Standby Priority `0..=7` 内存剖析、零系统调用 `KUSER_SHARED_DATA` 时钟、64-bit SWAR 栈小写化、USN `Aho-Corasick` 脏区分类，并全面升级安全/CI 门禁与双语仓库门面。
+### 新增能力（Added）
+- **原生 `NtQueryDirectoryFileEx` 内核遍历、SWAR 小写化与 Standby `0..7` 剖析（`691c5a5`）**：
+  - 将核目录引擎升级至原生 `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`（80 字节精确帧头防短名截断），内置 `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 防云盘回源水合与 `SHGetKnownFolderPath` 无环境变量定位。
+  - 新增 `SystemMemoryListInformation` Standby Priority `0..=7` 内存分析、零系统调用 `KUSER_SHARED_DATA` 中断时钟、64-bit SWAR 栈上 UTF-16 小写化与全链路 `ProcessTableSoA` 迁移。
+  - 将 `TOOLCHAIN_CACHE_ENV_KEYS` 与 `KNOWN_AGENT_STORE_SPECS` 收敛进 `maint-core`，引入 `AcPatternMatcher` USN 脏区分类与 `memchr` 趋势预过滤，扩充 Winapp2 与 Kondo 清理生态。
 
----
+### 文档与工程流水线（Documentation & CI）
+- **双语门面现代化改造与供应链/安全流水线落地（`7363733`）**：将双语 `README`、`AGENTS.md` 与 6 套技术指南全面同步至 Stage 31，补齐 `.mcp.json.example`，新增 `security-audit.yml`（RustSec + UTF-8/BOM/`file:///`/Commit Lint）并全面升级 CI/Bench/Release/Dependabot/PR 与 Issue 模板。
 
-> 更早版本（`v0.1.0` – `v0.13.2`）的详细逐条提交记录请参阅英文主日志 [`CHANGELOG.md`](CHANGELOG.md) 及不可变发版档案目录 [`docs/releases/`](docs/releases/)。
+## [0.13.2] - 2026-12-03
+
+### 问题修复（Fixed）
+- **发行文档链接净化与计划任务守护重启防抖（`ae1f5d3`）**：新增多根目录探测 `rewrite_unresolvable_doc_links_for_doc` 使随包 `agent-telemetry-contract.md` 稳定通过现网 `docs-verify`；在 `uac_worker::fs_ops` 为 Task Scheduler 重启增加退避重试。
+
+## [0.13.1] - 2026-12-03
+
+### 新增能力（Added）
+- **Stage 28 泛化核心与按需 MCP 扩展面板（`3ea5e78`）**：维持 `policy.json` 绝对跨机中立，通过 `init --discover` 写入局部覆盖层 `policy.local.json`，新增按需露出（9→10 工具动态切换、`dryRun=true` 门控、禁止 Shell 包装器）的 `maint_extensions` MCP 工具。
+- **Stage 29 原生 DXGI GPU / IOCTL NVMe / 无 `pnputil` 驱动审计与路径真源库（`3ea5e78`）**：新增 DXGI 1.1 `<2 ms` GPU 枚举、`IOCTL_STORAGE_QUERY_PROPERTY` (`id=49`) NVMe 测温、`%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` 原生驱动审计、多源 `list_installed_app_footprints`、`.NET`/`CMake`/`Unreal` 项目标记、`find_dangling_reparse_points` 失效重解析点检测、统一 `HomePaths`/`OutPaths`/`RepoPaths` 与保守 Diff 影响面 SemVer 分级器。
+
+### 性能优化（Performance）
+- **并发重叠与缓冲复用大幅加速（`3ea5e78`）**：并发重构 `build_security_section` 并将 `run_runtime_governor` 探测重叠进 `500 ms` PDH 采样窗口（`live_audit_security` `1031 ms -> ~502 ms`，`live_governor_dry` `1668 ms -> ~847 ms`）；引入零分配 `\\?\` WOF 探测与搜索模板复用、`FILE_FLAG_SEQUENTIAL_SCAN` + 机械盘并发限流、跨阶段共享 TTL `$MFT` 快照缓存与 `FindFirstFileExW` 遍历。
+
+### 文档与工程流水线（Documentation & CI）
+- **全套双语技术架构文档重建与 34 文件日期校对（`3ea5e78`）**：重建中英文演进编年史、配置架构、Win32 内核原语、Agent 指南与契约手册，更新 CI 工作流适配 `maint-dev.exe`，扩展 `docs-verify` 验证验证日期。
+
+## [0.13.0] - 2026-12-03
+
+### 新增能力（Added）
+- **Stage 26–27 权威 Win32 清理原语、MFT FRN 全卷索引与系统存储审计（`8a76ac6`）**：
+  - `maint-core`：新增 `CleanBehaviorCfg`、`WofAlgorithm`/`AutoGcCfg`、`RuntimeMonCfg` 救援与 EcoQoS 开关、`RegisteredRuleSpec::{detect_paths, service_deps}` 与零堆 `GlobFiles` 匹配器。
+  - `maint-win32`：新增 `rstrtmgr.dll` 文件锁持有者归因（`lock_probe.rs`）、原生 `virtdisk.dll` 离线 VHDX 压缩（`vhd_compact.rs`，告别 `diskpart`）、泛化 WOF + 4 KiB 零堆香农熵预跳（`wof.rs`）、静默回收站 `SHEmptyRecycleBinW` 与稀疏文件打孔 `FSCTL_SET_ZERO_DATA`、`ProcessEcoQosGuard`、受控 `ScopedServicePauseGuard`、单遍 `FSCTL_ENUM_USN_DATA` MFT FRN 全卷索引（`usn_journal.rs`）及 `msi.dll` + `DriverStore` 只读审计（`sys_store_audit.rs`）。
+  - `maint-analytics` / `maint-cli` / `maintd-user`：打通锁源日志追踪、`dedup --scan-backend auto|mft|worksteal`、`A16`/`A17` 审计，以及白名单 T3 `quarantine_orphan_msi`、`oem*.inf` 与 `DISM /StartComponentCleanup` 可逆处置。
+
+### 性能优化（Performance）
+- **消除 `Quick` 体检 `%TEMP%` 与 `.vscode` 扫描瓶颈（`0ba6579`）**：上线单遍 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)`（`list_top_level_entries_win32`）消灭 2.1 万文件的逐项 `stat` 调用（`os_temp` `2005 ms -> 106 ms`），配合 `RuleEvalOpts` 裁剪无谓的全子树体积计算（`caches_blindspot` `3343 ms -> 330 ms`）及 WMI/COM 并发执行。
+
+## [0.12.0] - 2026-12-03
+
+### 新增能力（Added）
+- **无锁内核事件环、USN 脏区掩码、SoA 原地复用与去重加固（`543e72c`）**：
+  - `maint-core`：增加 `InlineText<N>`（`N<=255`）与零 SipHash `U64PassBuild` 驻留表/前缀树桶。
+  - `maint-win32`：NTFS worksteal 回落与自旋/让渡/休眠三段退避、`ProcessTableSoA::refresh_from_kernel` 原地缓冲复用以及 `LockFreeRing` 内核事件环。
+  - `maint-analytics` & `maintd-sys`：支持去重 NTFS/ReFS 硬链接跳过、按算法独立二进制边缘缓存与严格 `sha256` 字段校验；在审计/AutoGC 接入 `cUsnDirtyPrefixes` 脏区掩码，并由 `maintd-sys` 持续排空写入状态快照。
+
+## [0.11.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 22–23 配置驱动中立网络栈、首次安装公示与泛型对象池（`82b708f`）**：
+  - 将站点代理、端口及 DoH 专有设置抽离至可选命名预设（`preset_local_ports`、`preset_proxypair`），保持默认态 `network_profile.enabled = false`（`neutral`）跨机器通用。
+  - 上线 `NetworkManagementDisclosure` 首次安装监听端口公示（`init --network-mode ask|managed|skip|preset`）与 MCP `maint_net_config` 实时配置管理（带 LKG 校验与守护热重载）。
+  - 实现泛型 `ConfigSnapshotCache<T>`、共享内核/UTF-16 缓冲区池与强类型 MCP 分发辅助原语，将所有配置加载切换至共享快照池。
+
+### 性能优化（Performance）
+- **单遍进程快照、WinHTTP 池化与 Zone 应急冷却**：重构 `snapshot_processes` 单遍扫描（`-53.1%` 降至 `6.65 ms`），池化 NTFS/WinHTTP 缓冲并加入同盘 `120s` 应急扫描冷却期。
+
+## [0.10.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 21 `maint-dev` 域物理隔离与外部数据盘低水位看护（`f9ef19b`）**：将 `release`/`changelog`/`bench` 剥离进独立的 `maint-dev.exe`（`--features dev-ops`），缩小生产 `maint.exe` 攻击面；新增 `watched_data_drives` 外部数据盘低水位监控。
+
+### 性能优化（Performance）
+- **二进制瘦身 `-48%` 与 DriftSort 泛型消胀**：为工作区定制 `opt-level = "s"` + 核心计算 Crate `opt-level = 3` 混合策略、从守护进程卸载 SQLite 特性并抽出非内联通用浮点排序器 `sort_f64_by_total`，使 `maint.exe` 降至 `8.06 MB`（`-26.25%`）、`maintd-sys.exe` 降至 `2.23 MB`（`-31.51%`）、`maintd-user.exe` 降至 `3.76 MB`（`-48.31%`）。
+
+## [0.9.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 20 开源清理生态核心算法融汇与 USN 游标（`19d5ba3`）**：引入 `< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` 卷变动探测、Monorepo Cargo 构建桶精准归因、`BleachBit` 精细子缓存目标、`CompactGUI` WOF LZX 预筛选与 `Czkawka` 分级去重边缘缓存。
+
+## [0.8.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 19 运行时 AVX2/SSE2、Aho-Corasick 流与 `ComputeGuard` 硬件护航（`ee766c6`）**：上线封顶 256-bit 的运行时 `simd_utf16`、`BackgroundThreadPriorityGuard` + NVMe 测温防过热守卫、AC 自动机/`memchr` 日志脱敏与 `memcache` SoA 列式重构。
+
+### 性能优化（Performance）
+- **微内核基准大幅提速**：`memcache_3072_report_build` 加速 **51.1%**（`20.41 ms -> 9.99 ms`），日志异常签名检测提速 **22.6%**，脱敏提速 **13.7%**。
+
+## [0.7.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 18 `PathPrefixTrie`、`ProbeIR` 泛型与 `FileId` 硬链接去重（`c8e97f9`）**：新增组件级大小写无关前缀防御树（$O(\text{depth})$）、无状态 `ProbeIR` / `HostRuleEvaluator` 投影、NTFS `FileId` 硬链接识别、MCP 自定义 AutoGC 发现与三 Crate 微基准测试集。
+
+## [0.6.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 17 影子 UAC 部署、自动回滚与守护热重载流水线（`4dc5aca`）**：实现事务级 Shadow UAC 部署与自动失败回滚、`catalog.rs`/`network_cfg.rs` 规范化真源目录、`PoolStats` 有界缓冲/正则/配置热加载池及守护联动监督。
+
+## [0.5.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 16 动态水位与去硬编码内核阈值（`b8a9675`）**：将扫描、分诊、AutoGC 与守护调度阈值全部外置为 SSOT `Policy` 结构，支持按真实磁盘可用空间动态标定 AutoGC 水位线。
+
+## [0.4.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 15 手册台账引擎、泛化探针与安全 WSL 清理（`7d47b32`）**：新增无 BOM 手册历史段落解析维护（`ops_manual.rs`）、仅扫描运行中发行版而不唤醒休眠虚拟机的 `wsl_clean.rs`，以及扩展注册表/计划任务探针。
+
+### 性能优化（Performance）
+- **限制 `A1`/`A12`/`A14` 扫描上界（`fee74a9`）**：压降慢路径枚举消耗并调优 `Quick` 应急阈值，`usage_ledger_query_analytics_1k` 提速 **14%** 至 `1,317.9 us`。
+
+## [0.3.0] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 14 纯 OS 无关 Zone/Rule 内核与 MCP v2 路由扩展（`2ca58b4`）**：抽出解耦 Win32 I/O 的 `RecognitionZoneSpec` 与纯规则求值原语（`pal.rs`），并扩展 MCP v2 服务路由与注册表/NTFS 辅助探针。
+
+## [0.2.7] - 2026-12-02
+
+### 问题修复（Fixed）
+- **修复压缩包会话、Magpie SQLite 缓存与旧版 LZX 账本识别（`2967baa`）**：采用原生路径拼接对齐 `sha256(<db_path>#<session_id>)` 找回 `opencode` 与 `zcode` 命中记录，补齐 `antigravity` `transcript_full.jsonl` 回落、Codex/WorkBuddy 蒸馏去重及 `LZX Compact` 历史类别统计。
+
+## [0.2.6] - 2026-12-02
+
+### 新增能力（Added）
+- **Stage 13 开关机/睡眠生命周期持久化与冷启动静默保护（`6083c52`）**：
+  - 守护进程新增隐藏消息窗口响应 `WM_QUERYENDSESSION`/`PBT_APMSUSPEND`，持久化 `cleanShutdown` / `bootTimeUtc` 并在异常重启后自动清理孤儿锁。
+  - 新增 `boot_quiet_minutes`（15m）开学静默保护与 `--ignore-boot-quiet` 覆盖开关；完善 `m6.heavyWorkerDetails`、`m9.vhdxFootprints`、`m9.devDriveVolumes`、SMART 健康字段及 `devMemory` 只读探测。
+
+### 问题修复（Fixed）
+- **修正 `rUsedGb` / `watermarkAfter`、`GC-09` LZX 权限归因与开机快照去重（`6083c52`）**：修正清理后水位统计、`AUDIT_ONLY` 归类、`±60s` `bootTimeUtc` 快照去重及调速告警分类。
+
+## [0.2.5] - 2026-12-01
+
+### 新增能力（Added）
+- **Stage 12 可溯源发行档案（`vX.Y.Z.md`）与现网部署台账（`516a5c5`）**：在 `maint release` 自动汇总 Diff 统计、测试计数与基准对比生成 `docs/releases/vX.Y.Z.md`；`deploy`/`verify-prod` 自动原子维护 `releases/deployments.jsonl`；新增 `maint releases` 与 MCP `maint_releases`。
+
+### 问题修复（Fixed）
+- **基准门禁失败输出精确超标指标名称与阈值（`01fda6d`）**：在发版门禁拦截时精确汇报失败层级、指标名、实测值与 SLA 上限。
+
+## [0.2.4] - 2026-12-01
+
+### 新增能力（Added）
+- **Stage 11 实时 GC 水位校正、工具链单遍扫描与 CleanCatalog 扩展（`2261d5f`）**：`report gc` 动态校正过期水位；新增零子进程 13 种 `PATH` 工具链、Windows 优化状态及 4 种重负载进程家族识别，`cli_capabilities_jsonl` 从 `305.14 ms` 降至 `166.96 ms`。
+
+## [0.2.3] - 2026-12-01
+
+### 新增能力（Added）
+- **Stage 10 重复 SQLite 账本自动迁移清洗、句柄归因与体积优化（`43a8285`）**：自动合并清理重复 `usage-ledger.sqlite`、为 `CON-MEM-03` 补充高占用句柄/GDI TOP 归因、调优冷启动 `audit --scope Quick`（`1412.93 ms -> 1146.90 ms`）并扩展 MCP 至 13 个工具与 `--target dedup`。
+
+## [0.2.2] - 2026-12-01
+
+### 新增能力（Added）
+- **Stage 9 自动化更新日志校验与 Conventional Commits Git Hook（`4aa5a2e`）**：引入 `maint_core::changelog`、`maint changelog` 命令族、`.githooks/commit-msg` 门禁、`ReleaseFileGuard` 发版异常原子回滚与 `verify-prod` 日志校验。
+
+## [0.2.1] - 2026-12-01
+
+### 新增能力（Added）
+- **Phase 8B CleanCatalog 规则元数据、`kondo` 清理、ReFS 去重与 SQLite 整理（`fdf92fe`）**：引入 CleanerML 风格规则清单、工程构建残留扫描、`maint dedup` ReFS 块克隆去重与 WAL `VACUUM` 维护。
+
+### 架构收敛与变更（Changed）
+- **Phase 8A OS 边界隔离与模块拆分（`32f2a1a`）**：彻底梳理各 Crate 依赖边界与大文件模块切分。
+
+## [0.2.0] - 2026-12-01
+
+### 新增能力（Added）
+- **三层防退化基准门禁体系与 GitHub 开源仓库基础设施**：搭建零第三方依赖 Rust 微基准、PE32+ 体积与沙箱 SLA 检查（`benches/baseline.json`），启用发版前 `--run-bench` 拦截；上线中英文双语主页、CI 工作流、`CONTRIBUTING.md` 与安全策略文档。
+
+### 架构收敛与变更（Changed）
+- **Stage 5 零外挂 `.ps1` 融合、无闪窗托管与 Stage 3 4-Zone 自适应调度**：将 `deploy`、`verify-prod`、COM 任务托管（`maint tasks`）与 `uac-batch` 全部收敛入 Rust，借由无窗口子系统守护彻底根治登录黑窗闪烁；落地 4-Zone SSD 防磨损轮巡、`3s/9s` 退避调速、`0..15m` 开机尖峰归并、22 条 `CON-*` 规则基线以及 Medium-IL 用户态深度指标采集。
+
+## [0.1.0] - 2026-11-30
+
+### 新增能力（Added）
+- **6-Crate 纯 Rust 维护内核首发**：正式替代碎片化 PowerShell 维护脚本，落地跨平台 `maint-core`、Win32/NT/PDH 层 `maint-win32`、审计清理分析引擎 `maint-analytics`、`maint.exe` CLI/MCP、双完整性级别守护进程 `maintd-user.exe` / `maintd-sys.exe`、可逆 30 分钟 TTL SHA-256 隔离箱、WAL SQLite 会话台账及零测试路由剥离（`#[cfg(feature = "testing")]`）。

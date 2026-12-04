@@ -51,7 +51,7 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 ### Developer & Release CLI (`maint-dev.exe`, requires `--features dev-ops`)
 - `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
 - `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--reuse-prebuilt-bins] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]` (defaults conservatively to **`PATCH`** `0.x.Y -> 0.x.Y+1`; outputs `bumpClassification` distinguishing `small` / `medium` / `large` file-impact tiers)
-- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`
+- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>` (classifies `Added`/`Security`/`Fixed`/`Performance`/`Changed`/`Documentation`/`CI & Build`, synthesizes diff module scopes, merges deduplicated sections, and enforces EN + `CHANGELOG.zh-CN.md` parity)
 - `git <install-hooks \| preflight [--full] \| push [--tag vX.Y.Z] [--approve] \| status \| sync-labels \| triage>` (validates annotated tag parity with `Cargo.toml` and enforces webhook-safe single-tag pushes)
 
 ### Conservative SemVer Impact Matrix (`release` & `changelog preview`)

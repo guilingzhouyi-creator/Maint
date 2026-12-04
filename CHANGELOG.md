@@ -37,26 +37,31 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Legacy Compatibility Retirement & Bilingual Docs (`dbc7fa3`, `930b113`)**: Retired intermediate `CLEAN_CATALOG` wrapper, `scan_audit_findings_zoned`, `ElevationRegistry` v1 arrays, `PortsConfig` legacy `clash_mixed`/`proxy_bridge_socks` fallbacks, and legacy `wsl_audit` `M3_USED_GB`/`M4_DEV_GB` keys; upgraded `LzxPolicyMatcher` to `AcPatternMatcher` + `PathPrefixTrie`, typed hot telemetry structs, cached MCP schemas (`SURFACE_CACHE`), added user-readable [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md), and updated all English & Chinese storefront docs to `v0.15.0`.
 
 ### Fixed
+- **verify**: require semantic exit code `30` (`E_INVALID_ARGS`) on stripped production CLI routes (`self-test`, `doh selftest`, `release|bench|changelog --help`) in `ops_verify.rs` (`784b638`).
 - **Medium-IL Windows Defender Visibility (`#8`)**: Avoided coercing `ERROR_ACCESS_DENIED` on Defender exclusion registry keys to `0`; switched exclusion counts to `Option<usize>` with read-only `MSFT_MpPreference` WMI fallback (`75fddfe`).
 - **Dotless Dev Drive Cache Guards (`#9`)**: Blocked dotless Dev Drive `CARGO_HOME`/`RUSTUP_HOME`/`NUGET_PACKAGES` roots in `LzxPolicyMatcher`, `kondo`, `B1`, and `A13`, and canonicalized paths before drive GC attribution (`75fddfe`).
 - **CI Supply-Chain & Scorecard Hygiene**: Upgraded `ossf/scorecard-action` to `v2.6.0` (GHCR), enabled `lookup-only: true` on release `rust-cache`, and published releases natively via `gh release create --verify-tag` (`75fddfe`).
-
-### Fixed
-- **verify**: expect semantic exit code 30 for stripped production CLI routes (`784b638`)
 
 ## [0.14.4] - 2026-12-04
 
 ### Performance
 - **workspace**: optimize kernel hotpaths, generalize host probes, and converge SSOT/RAII abstractions (`74ca9aa`)
+  - Consume `ProcessTableSoA` end-to-end without AoS round-trips across `audit/hw_probe.rs`, `audit/probe_helpers.rs`, and `governor/runner.rs` (`compute_proc_perf_deltas_soa`).
+  - Refactor `pdh_sampler.rs` array queries to reuse scratch buffers (`fetch_pdh_array_into`, `collect_sum_array`, `collect_disk_array`), cache `system_page_size_bytes()` + `IsInRole` checks once per process, convert `dedup` edge caches to `FastHashMap`, and introduce typed SoA `TrendPt` builders (`memcache_3072_report_build` `-25.5%` to `7.31 ms`; `sandbox_plan_clean` `-60.6%` to `338.19 ms`).
+
+### Changed
+- **core,win32,analytics**: unify Win32 RAII resource wrappers (`OwnedWinHandle`, `OwnedScHandle`, `ComApartmentGuard` in `os_env.rs`), route hot configs through `cached_logging_policy` / `update_policy_local_overlay`, generalize `LzxPolicyMatcher` & `gc_drive_key`, and converge `protocol.rs` / `mcp_server.rs` adapters across 99 files (`74ca9aa`).
 
 ## [0.14.3] - 2026-12-04
 
 ### Added
-- **governor,win32**: add standby rescue, idle WS trimming, and WSL three-state telemetry (`15f7418`)
+- **governor,win32**: add cross-IL low-priority standby rescue, idle working-set trimming, and WSL three-state telemetry (`15f7418`)
+  - Add `evaluate_low_priority_standby_rescue` (`os_cpu.rs`) + `Global\MaintSysMemRescue` signal (`maintd-sys`) distinguishing Type-B cold standby bloat from Type-A active working-set pressure.
+  - Add policy-gated `trim_process_working_set_measured` (`EmptyWorkingSet`) skipping PID `<= 4`, foreground windows, `vmmem*`, active CPU/IO, and `DEFAULT_WS_TRIM_PROTECTED_NAMES`, plus WSL compute-worker discrimination (`is_wsl_compute_worker_comm`) and `OrphanPruneRuleSpec` (`runtime_monitoring.extra_orphan_rules`).
 
 ### Fixed
-- **verify**: require sysDaemon mutex only when network_profile or --expect-network-proxy is enabled (`ced98db`)
-  - Gate sysDaemon mutex check in verify-prod on opts.expect_network_proxy or policy.network_profile.enabled while always requiring userDaemon when --expect-daemons is set
+- **verify**: require `sysDaemon` mutex only when `network_profile` or `--expect-network-proxy` is enabled (`ced98db`)
+  - Gate `sysDaemon` mutex check in `verify-prod` on `opts.expect_network_proxy` or `policy.network_profile.enabled` while always requiring `userDaemon` when `--expect-daemons` is set.
 
 ## [0.14.2] - 2026-12-04
 
@@ -125,36 +130,27 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [0.13.1] - 2026-12-03
 
 ### Added
-- **core,analytics,cli**: Stage 28 neutral core generalization, single-overlay `init --discover` migration, and on-demand `maint_extensions` MCP control (`dryRun=true` + shell-wrapper guard) with dynamic 9->10 tool exposure.
-- **win32,analytics**: Stage 29 DXGI 1.1 GPU probing (`dxgi_gpu.rs`, `<2 ms` primary path before WMI), primary `IOCTL_STORAGE_QUERY_PROPERTY` (`id=49`) NVMe thermal reads, native `%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` DriverStore enumeration (eliminating `pnputil.exe` subprocesses), multi-source `list_installed_app_footprints`, `.NET`/`CMake`/`Unreal`/`custom_project_markers`, and T0 `find_dangling_reparse_points`.
-- **core,win32,analytics,cli**: Canonical path library (`HomePaths`, `OutPaths`, `RepoPaths`) + `maint-win32::constants` SSOT consolidation, plus conservative file-impact SemVer classification (`ChangeImpactTier::{Small, Medium, Large}`, `classify_bump_from_commits_and_diff`) across `changelog preview` and `release`.
+- **core,analytics,cli**: Stage 28 neutral core generalization, single-overlay `init --discover` migration, and on-demand `maint_extensions` MCP control (`dryRun=true` + shell-wrapper guard) with dynamic 9->10 tool exposure (`3ea5e78`).
+- **win32,analytics**: Stage 29 DXGI 1.1 GPU probing (`dxgi_gpu.rs`, `<2 ms` primary path before WMI), primary `IOCTL_STORAGE_QUERY_PROPERTY` (`id=49`) NVMe thermal reads, native `%WINDIR%\INF\oem*.inf` + `SetupGetInfDriverStoreLocationW` DriverStore enumeration (eliminating `pnputil.exe` subprocesses), multi-source `list_installed_app_footprints`, `.NET`/`CMake`/`Unreal`/`custom_project_markers`, and T0 `find_dangling_reparse_points` (`3ea5e78`).
+- **core,win32,analytics,cli**: Canonical path library (`HomePaths`, `OutPaths`, `RepoPaths`) + `maint-win32::constants` SSOT consolidation, plus conservative file-impact SemVer classification (`ChangeImpactTier::{Small, Medium, Large}`, `classify_bump_from_commits_and_diff`) across `changelog preview` and `release` (`3ea5e78`).
 
 ### Performance
-- **win32,analytics**: Parallelized `build_security_section` and overlapped `run_runtime_governor` probes inside the 500 ms PDH window (`live_audit_security` `1031 ms -> ~502 ms`, `live_governor_dry` `1668 ms -> ~847 ms`), added zero-alloc UTF-16 `\\?\` WOF probing & search pattern builders (`to_win32_search_pattern_into`), `FILE_FLAG_SEQUENTIAL_SCAN` + volume/HDD-capped `dedup` streams, shared TTL `$MFT` FRN snapshots (`enum_ntfs_mft_frn_index_cached`), and Win32 `FindFirstFileExW` replacements for `%WINDIR%\Installer` and dev-drive directory walks.
+- **win32,analytics**: Parallelized `build_security_section` and overlapped `run_runtime_governor` probes inside the 500 ms PDH window (`live_audit_security` `1031 ms -> ~502 ms`, `live_governor_dry` `1668 ms -> ~847 ms`), added zero-alloc UTF-16 `\\?\` WOF probing & search pattern builders (`to_win32_search_pattern_into`), `FILE_FLAG_SEQUENTIAL_SCAN` + volume/HDD-capped `dedup` streams, shared TTL `$MFT` FRN snapshots (`enum_ntfs_mft_frn_index_cached`), and Win32 `FindFirstFileExW` replacements for `%WINDIR%\Installer` and dev-drive directory walks (`3ea5e78`).
 
 ### Documentation & CI
-- **docs,ci**: Rebuilt bilingual (`EN` / `zh-CN`) architecture chronicle, config-driven guide, Win32 internals, agent guide (`AGENTS.md`, `docs/agent-guide*.md`), telemetry contract, contributor/security policies, updated `.github/workflows/{ci,bench,release}.yml` for `maint-dev.exe`, and extended `docs-verify` to validate bilingual verification dates across 34 repo files.
-
-### Added
-- **core,win32,analytics,cli**: neutralize host extensions, upgrade Win32/IOCTL probes, and add path library (`3ea5e78`)
-  - Neutralize host-specific adapter/governance paths into config\policy.local.json via init --discover and on-demand maint_extensions MCP
-  - Replace WMI GPU/thermal and pnputil.exe subprocesses with DXGI 1.1, IOCTL_STORAGE_QUERY_PROPERTY (id=49), and native oem*.inf + SetupGetInfDriverStoreLocationW enumeration
-  - Consolidate HomePaths/OutPaths/RepoPaths, maint-win32::constants, zero-alloc UTF-16 WOF/pattern scratch reuse, shared TTL MFT snapshots, and conservative file-impact SemVer classification
-  - Parallelize LiveHost security/governor hot paths and publish bilingual docs + CI alignment
+- **docs,ci**: Rebuilt bilingual (`EN` / `zh-CN`) architecture chronicle, config-driven guide, Win32 internals, agent guide (`AGENTS.md`, `docs/agent-guide*.md`), telemetry contract, contributor/security policies, updated `.github/workflows/{ci,bench,release}.yml` for `maint-dev.exe`, and extended `docs-verify` to validate bilingual verification dates across 34 repo files (`3ea5e78`).
 
 ## [0.13.0] - 2026-12-03
 
 ### Added
-- **core,win32,analytics,cli,daemons**: Stage 26–27 authoritative Win32 cleanup primitives, MFT FRN scanning, and system store audits
+- **core,win32,analytics,cli,daemons**: Stage 26–27 authoritative Win32 cleanup primitives, MFT FRN scanning, and system store audits (`8a76ac6`)
   - `maint-core`: Added `CleanBehaviorCfg`, `WofAlgorithm`/`AutoGcCfg` & `RuntimeMonCfg` rescue/EcoQoS knobs, `RegisteredRuleSpec::{detect_paths, service_deps}`, and zero-heap `RuleMatcherSpec::GlobFiles` (`glob_match_ci`) in `rules.rs`, `probe_ir.rs`, and `policy.rs`.
   - `maint-win32`: Added Restart Manager file-lock owner attribution (`lock_probe.rs`), native `virtdisk.dll` offline VHDX compaction (`vhd_compact.rs`), generalized WOF `Xpress4k`/`Xpress8k`/`Xpress16k`/`Lzx` + 4 KiB Shannon entropy skip + CompactOS probe (`wof.rs`), silent `SHEmptyRecycleBinW` & `FSCTL_SET_ZERO_DATA` sparse hole punching (`filesystem_ntfs.rs`), `ProcessEcoQosGuard` (`hw_guard.rs`), gated `trim_process_working_set` / `purge_low_priority_standby_list` (`os_cpu.rs`), RAII `ScopedServicePauseGuard` (`services.rs`), single-pass NTFS `FSCTL_ENUM_USN_DATA` MFT FRN index (`usn_journal.rs`), and read-only `msi.dll` + `DriverStore` auditors (`sys_store_audit.rs`).
   - `maint-analytics`, `maint-cli`, `maintd-user`: Integrated Restart Manager lock owner logging, `detectPaths`/`GlobFiles`/`A7` Recycle Bin gating, adaptive WOF AutoGC selection, native `virtdisk.dll` VHDX compaction (removing `diskpart` script dependency), `ProcessEcoQosGuard` in `maintd-user`, `dedup --scan-backend auto|mft|worksteal`, `A16`/`A17` full-scan audits, and reversible T3 `quarantine_orphan_msi` + allowlisted `oem*.inf` / DISM `/StartComponentCleanup` execution in `uac_worker`.
 
-### Added
-- **core,win32,analytics,cli,daemons**: Stage 26-27 Win32 WOF entropy, Restart Manager, native VHDX, EcoQoS, MFT FRN scan, and DriverStore/MSI audits (`8a76ac6`)
-
 ### Performance
-- **analytics**: eliminate Quick audit bottlenecks across TEMP, rules, and WMI overlap (`0ba6579`)
+- **analytics,win32**: eliminate Quick audit bottlenecks across `%TEMP%`, rule evaluation, and WMI overlap (`0ba6579`)
+  - Added single-pass `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` (`list_top_level_entries_win32`) avoiding per-file `stat` syscalls on `%TEMP%` (`os_temp` `2005 ms -> 106 ms`), `RuleEvalOpts` skipping redundant full-tree `total_bytes` walks on `caches_blindspot` (`3343 ms -> 330 ms`), and parallelized `audit/runner.rs` WMI/COM probes.
 
 ## [0.12.0] - 2026-12-03
 
@@ -180,9 +176,6 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Performance
 - Updated `snapshot_processes` and `query_process_command_line` (`processes.rs`) to reuse `global_aligned_u64_pool` / `global_io_buffer_pool` on a single `NtQuerySystemInformation` pass with lazy ToolHelp fallback (`snapshot_processes_nt` `-53.1%` vs `v0.10.0` baseline to `6,654.65 us`).
 - Pooled NTFS traversal buffers via `to_extended_wide_into` (`filesystem_ntfs.rs`) and WinHTTP chunk/session buffers (`winhttp.rs` FIFO/LRU tracking + `winhttp_request_with_policy`), and added a `120s` same-volume emergency cooldown in `scan_zones::select_dynamic_zones` (`sandbox_audit_quick` `-2.4%` vs `v0.10.0` baseline to `1,004.39 ms`; `163 passed`, `0` clippy warnings, `25` bench metrics `failCount=0`).
-
-### Added
-- **core,win32,analytics,cli,daemons**: Stage 22-23 config-driven network stack, first-install disclosure, generic pooling, and hot-path optimization (`82b708f`)
 
 ## [0.10.0] - 2026-12-02
 

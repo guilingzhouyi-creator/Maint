@@ -51,7 +51,7 @@
 ### 开发与发版域 CLI（`maint-dev.exe`，需 `--features dev-ops`）
 - `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
 - `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--reuse-prebuilt-bins] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]`（默认保守递进 **`PATCH`** `0.x.Y -> 0.x.Y+1`；基于 Diff 文件集输出 `bumpClassification` 区分 `small` / `medium` / `large` 改动层级）
-- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`
+- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`（自动识别 `Added`/`Security`/`Fixed`/`Performance`/`Changed`/`Documentation`/`CI & Build` 分类、生成 `Scope & Changed Modules` Diff 摘要、合并去重小节，并校验 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md` 双语一致性）
 - `git <install-hooks \| preflight [--full] \| push [--tag vX.Y.Z] [--approve] \| status \| sync-labels \| triage>`（校验 Annotated Tag 与 `Cargo.toml` 版本一致性并确保 Webhook 安全的单标签推送）
 
 ### 保守 SemVer 大小改分级判定矩阵（`release` 与 `changelog preview`）
