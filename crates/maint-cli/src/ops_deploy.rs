@@ -37,6 +37,8 @@ pub(crate) struct DeployOpts {
     pub cleanup_legacy_shims: bool,
     pub install_tasks: bool,
     pub include_elevated_tasks: bool,
+    pub with_statistics: bool,
+    pub without_statistics: bool,
     pub run_bench: bool,
     pub rollback: bool,
     pub force_restart_daemons: bool,
@@ -214,20 +216,31 @@ fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()>
     Ok(())
 }
 
+fn canonical_daemon_bin_name(name_lower: &str) -> Option<&'static str> {
+    let base = name_lower.trim();
+    if base == "maintd-sys" || base == "maintd-sys.exe" || base.starts_with("maintd-sys.exe.") {
+        Some("maintd-sys.exe")
+    } else if base == "maintd-user"
+        || base == "maintd-user.exe"
+        || base.starts_with("maintd-user.exe.")
+    {
+        Some("maintd-user.exe")
+    } else {
+        None
+    }
+}
+
 fn detect_resident_daemons(target_home: &Path) -> bool {
     let target_bin_dir = target_home.join(catalog::REL_BIN_DIR);
     let target_bin_norm = normalize_win_path(&target_bin_dir).to_ascii_lowercase();
     let target_bin_prefix = format!("{target_bin_norm}\\");
     let target_procs = snapshot_processes(true);
     target_procs.iter().any(|p| {
-        if !matches!(
-            p.name_lower.trim_end_matches(".exe"),
-            "maintd-sys" | "maintd-user"
-        ) {
+        let Some(canonical_bin) = canonical_daemon_bin_name(&p.name_lower) else {
             return false;
-        }
+        };
         if p.exe_path.trim().is_empty() {
-            return target_bin_dir.join(&p.name).is_file();
+            return target_bin_dir.join(canonical_bin).is_file();
         }
         let exe_norm = normalize_win_path(Path::new(&p.exe_path)).to_ascii_lowercase();
         exe_norm.starts_with(&target_bin_prefix)
@@ -252,7 +265,9 @@ fn binaries_differ_from_target(stage_shas: &BTreeMap<String, String>, target_hom
 }
 
 fn is_dir_writable_probe(dir: &Path) -> bool {
-    let probe_dir = if dir.join(catalog::REL_CONFIG_DIR).is_dir() {
+    let probe_dir = if dir.join(catalog::REL_BIN_DIR).is_dir() {
+        dir.join(catalog::REL_BIN_DIR)
+    } else if dir.join(catalog::REL_CONFIG_DIR).is_dir() {
         dir.join(catalog::REL_CONFIG_DIR)
     } else if dir.is_dir() {
         dir.to_path_buf()
@@ -893,6 +908,43 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
+    if opts.with_statistics || opts.without_statistics {
+        let enable_stats = opts.with_statistics && !opts.without_statistics;
+        let target_local = opts.target_home.join(catalog::REL_POLICY_LOCAL_JSON);
+        let stage_local = stage_cfg.join("policy.local.json");
+        let mut base_ov = if stage_local.is_file() {
+            read_json_no_bom(&stage_local).unwrap_or_else(|_| json!({}))
+        } else if target_local.is_file() {
+            read_json_no_bom(&target_local).unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        };
+        maint_core::config::merge_json_overlay(
+            &mut base_ov,
+            json!({
+                "telemetry_digest": {
+                    "enabled": enable_stats,
+                    "scheduled_weekly_digest": enable_stats,
+                }
+            }),
+        );
+        fs::create_dir_all(&stage_cfg)?;
+        write_atomic_utf8(
+            &stage_local,
+            &format!("{}\n", serde_json::to_string_pretty(&base_ov)?),
+        )?;
+        let dst_local = target_local.display().to_string();
+        if !sync_pairs
+            .iter()
+            .any(|p| p.dst.eq_ignore_ascii_case(&dst_local))
+        {
+            sync_pairs.push(SyncPair {
+                src: stage_local.display().to_string(),
+                dst: dst_local,
+            });
+        }
+    }
+
     let mut remove_dirs = Vec::new();
     if opts.target_home.join("tests").is_dir() {
         remove_dirs.push("tests".to_owned());
@@ -1011,6 +1063,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         backup_dir: backup_dir_opt,
         install_tasks: opts.install_tasks,
         install_elevated_tasks: opts.include_elevated_tasks,
+        install_digest_task: opts.with_statistics && !opts.without_statistics,
         sync_pairs,
         remove_files,
         remove_dirs,
@@ -1042,7 +1095,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         || plan.optimize_dev_drive_defender
         || !plan.git_commits.is_empty()
         || (plan.install_tasks && plan.install_elevated_tasks)
-        || (has_resident_daemons && !is_dir_writable_probe(&opts.target_home));
+        || !is_dir_writable_probe(&opts.target_home);
     let timeout_sec = pol_cfg.deploy_pipeline.resolved_uac_timeout_sec();
     let shadow_hint = pol_cfg
         .deploy_pipeline
@@ -1386,5 +1439,22 @@ mod tests {
         write_atomic_utf8(&dist_bin.join(r"build\leak.pdb"), "bad")?;
         anyhow::ensure!(check_no_pdbs_in(&dist_bin, true).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn canonical_daemon_bin_name_handles_hot_swap_old_sync_suffix() {
+        assert_eq!(
+            canonical_daemon_bin_name("maintd-sys.exe"),
+            Some("maintd-sys.exe")
+        );
+        assert_eq!(
+            canonical_daemon_bin_name("maintd-user.exe.38804.old-sync"),
+            Some("maintd-user.exe")
+        );
+        assert_eq!(
+            canonical_daemon_bin_name("maintd-sys.exe.38804.old-sync"),
+            Some("maintd-sys.exe")
+        );
+        assert_eq!(canonical_daemon_bin_name("maint.exe"), None);
     }
 }

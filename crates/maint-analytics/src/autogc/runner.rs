@@ -1,17 +1,18 @@
 use super::cargo_buckets::{scan_cargo_buckets_into, CargoBucketScanCtx, CargoBucketScanOut};
+use super::ecosystem::{evaluate_ecosystem_artifacts, scan_dead_rust_toolchain_artifacts};
 use super::rules::{build_candidate, CandidateSpec};
 use super::scanners::{
     append_gc_log, collect_sccache_lru_candidates, discover_cargo_registry_src_roots,
     evaluate_dev_watermark, evaluate_watched_data_drives, latest_write_age_days,
-    prune_gradle_old_versions, scan_dormant_project_artifacts, scan_dormant_tools,
-    scan_r_drive_breakdown_skip, sccache_cap_for_watermark,
+    prune_gradle_old_versions, scan_dormant_tools, scan_r_drive_breakdown_skip,
+    sccache_cap_for_watermark,
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
 use crate::scan_zones::{
     build_usn_dirty_zone_mask, resolve_system_usn_dirty_prefixes,
-    select_interleaved_zones_with_dirty, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry,
+    select_dynamic_zones_with_dirty_prefixes, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry,
     ZoneProbeInput,
 };
 use chrono::Utc;
@@ -51,6 +52,7 @@ pub struct AutoGcOpts<'a> {
     pub ignore_hw_guard: bool,
     pub include_wsl: bool,
     pub only_zones: Vec<ScanZone>,
+    pub only_zone_ids: Vec<String>,
     pub watermark_mode_override: Option<&'a str>,
     pub yellow_gb_override: Option<f64>,
     pub red_gb_override: Option<f64>,
@@ -82,6 +84,7 @@ impl<'a> AutoGcOpts<'a> {
             ignore_hw_guard: false,
             include_wsl: false,
             only_zones: Vec::new(),
+            only_zone_ids: Vec::new(),
             watermark_mode_override: None,
             yellow_gb_override: None,
             red_gb_override: None,
@@ -469,16 +472,20 @@ fn run_auto_gc_inner(
     let sys_usn_head = crate::scan_zones::resolve_system_usn_head(&sys_drv, out_dir);
     let dirty_prefixes = resolve_system_usn_dirty_prefixes(out_dir);
     let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
+    let zones = crate::clean_catalog::effective_recognition_zones(policy);
+    let has_explicit_zones = !opts.only_zones.is_empty() || !opts.only_zone_ids.is_empty();
     let use_interleaved = opts.interleaved
-        && opts.only_zones.is_empty()
+        && !has_explicit_zones
         && !opts.all_zones
         && watermark == "GREEN"
         && data_watermark == "GREEN"
         && !opts.force_cargo_sweep
         && !opts.include_dormant_scan;
-    let zone_sel = select_interleaved_zones_with_dirty(
+    let zone_sel = select_dynamic_zones_with_dirty_prefixes(
         &zone_store.autogc,
         &mut zone_store.next_autogc_cursor,
+        &zones,
+        None,
         &ZoneProbeInput {
             cfg: &policy.scan_zones,
             now_utc: Utc::now(),
@@ -491,31 +498,52 @@ fn run_auto_gc_inner(
             system_usn_head: sys_usn_head,
         },
         dirty_zone_mask,
+        &dirty_prefixes,
     );
-    let active_zone_set: std::collections::HashSet<ScanZone> = if !opts.only_zones.is_empty() {
-        opts.only_zones.iter().copied().collect()
+    let active_zone_ids: std::collections::HashSet<String> = if has_explicit_zones {
+        opts.only_zones
+            .iter()
+            .map(|z| z.as_str().to_owned())
+            .chain(
+                opts.only_zone_ids
+                    .iter()
+                    .map(|id| id.trim().to_ascii_lowercase())
+                    .filter(|id| !id.is_empty()),
+            )
+            .collect()
     } else {
-        zone_sel.scan_set()
+        zone_sel.scan_id_set()
     };
-    let active_zones_vec: Vec<ScanZone> = if !opts.only_zones.is_empty() {
-        opts.only_zones.clone()
+    let active_zones_vec: Vec<String> = if has_explicit_zones {
+        let mut ordered: Vec<String> = opts
+            .only_zones
+            .iter()
+            .map(|z| z.as_str().to_owned())
+            .collect();
+        for zid in &opts.only_zone_ids {
+            let norm = zid.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !ordered.contains(&norm) {
+                ordered.push(norm);
+            }
+        }
+        ordered
     } else {
-        zone_sel.scan_zones.clone()
+        zone_sel.scan_zone_ids.clone()
     };
-    let cached_zones_vec: Vec<ScanZone> = if opts.only_zones.is_empty() {
-        zone_sel.cached_zones.clone()
+    let cached_zones_vec: Vec<String> = if !has_explicit_zones {
+        zone_sel.cached_zone_ids.clone()
     } else {
         Vec::new()
     };
-    let want_zone = |z: ScanZone| active_zone_set.contains(&z);
+    let want_zone = |zid: &str| active_zone_ids.contains(zid);
 
     let zone_sw = Instant::now();
     let mut dev_breakdown: BTreeMap<String, f64>;
-    let cached_dev_breakdown = (!want_zone(ScanZone::DevDrive))
+    let cached_dev_breakdown = (!want_zone(maint_core::rules::ZONE_DEV_DRIVE))
         .then(|| {
             zone_store
                 .autogc
-                .get(ScanZone::DevDrive.as_str())
+                .get(maint_core::rules::ZONE_DEV_DRIVE)
                 .map(|e| e.dev_breakdown.clone())
         })
         .flatten()
@@ -527,8 +555,8 @@ fn run_auto_gc_inner(
             "[{}] Auto-GC START mode={mode_str} watermark={watermark} C_Free={c_free:.2} GB, R_Free={:.2} GB zonesScanned={:?} zonesCached={:?}",
             Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
             r_free.unwrap_or(0.0),
-            active_zones_vec.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
-            cached_zones_vec.iter().map(|z| z.as_str()).collect::<Vec<_>>(),
+            active_zones_vec,
+            cached_zones_vec,
         ),
     );
 
@@ -541,8 +569,8 @@ fn run_auto_gc_inner(
         id
     };
 
-    // 1. Cargo buckets + parallel R: breakdown under DevDrive zone
-    if want_zone(ScanZone::DevDrive) {
+    // 1. Cargo buckets + parallel DevDrive breakdown + dead compiler fingerprint check
+    if want_zone(maint_core::rules::ZONE_DEV_DRIVE) {
         let dev_opt_ref = dev_root_opt.as_deref();
         let (bd_map, (bucket_cands, bucket_sidecar, cargo_bd)) = std::thread::scope(|s| {
             let h_bd = s.spawn(move || {
@@ -676,14 +704,57 @@ fn run_auto_gc_inner(
             }));
             }
         }
+
+        // 3b. Dead uninstalled Rust compiler `.rustc_info.json` artifact detection (`cargo-sweep` inspired)
+        let min_tc_days =
+            eff_autogc.resolved_cargo_sweep_days(&watermark, opts.force_cargo_sweep) as f64;
+        for dead_tc in
+            scan_dead_rust_toolchain_artifacts(policy, &home, min_tc_days, 128 * 1_048_576)
+        {
+            let p_str = dead_tc.path.display().to_string();
+            if candidates
+                .iter()
+                .any(|c| c.path.eq_ignore_ascii_case(&p_str))
+            {
+                continue;
+            }
+            let id = alloc_id();
+            candidates.push(build_candidate(CandidateSpec {
+                id,
+                category: "DeadToolchainFingerprint",
+                title: format!(
+                    "已卸载工具链产物 (rustc {}): {}",
+                    dead_tc.recorded_rustc,
+                    dead_tc
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("target")
+                ),
+                path: &dead_tc.path,
+                total_bytes_for_display: dead_tc.bytes,
+                reclaimable_bytes: dead_tc.bytes,
+                safe_auto: !cargo_busy,
+                locked: cargo_busy,
+                reason: format!(
+                    "该构建目录绑定 rustc {} (未在本机已装工具链列表中) 且已闲置 {:.1} 天",
+                    dead_tc.recorded_rustc, dead_tc.age_days
+                ),
+                action_kind: "RemoveDir",
+                action_meta: json!({
+                    "recordedRustc": dead_tc.recorded_rustc,
+                    "ageDays": dead_tc.age_days,
+                }),
+            }));
+        }
     } else {
         dev_breakdown = cached_dev_breakdown;
-    } // end ScanZone::DevDrive (#1 + #2 + #3)
+    } // end DevDrive (#1 + #2 + #3)
 
     let dev_split_idx = candidates.len();
 
     // 4. Gradle old dists/caches (CachesBlindspot) + stale tool logs `.workbuddy/logs` (AiAgents)
-    if want_zone(ScanZone::CachesBlindspot) {
+    if want_zone(maint_core::rules::ZONE_CACHES_BLINDSPOT) {
         if let Some(gradle_dists) = dev_root_opt
             .as_ref()
             .map(|d| d.join(r"gradle\wrapper\dists"))
@@ -711,10 +782,211 @@ fn run_auto_gc_inner(
             }));
             }
         }
+
+        // 4c. General cold WOF compression & sparse zero punching for explicit cold roots
+        let min_cold_age_days = eff_autogc.resolved_wof_cold_min_age_days();
+        let min_sparse_bytes = eff_autogc.resolved_sparse_punch_min_bytes();
+        for raw_root in &eff_autogc.wof_cold_compress_roots {
+            let root_exp = maint_core::config::expand_env_vars(raw_root.trim());
+            if root_exp.is_empty() {
+                continue;
+            }
+            let root_p = PathBuf::from(&root_exp);
+            if !root_p.is_dir() || policy.is_protected_path(&root_p) {
+                continue;
+            }
+            let mut cold_wof_files = Vec::new();
+            let mut sparse_files = Vec::new();
+            let mut total_cold_bytes = 0u64;
+            let mut stack = vec![(root_p.clone(), 0usize)];
+            while let Some((cur, depth)) = stack.pop() {
+                if depth > 6 {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(&cur) else {
+                    continue;
+                };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if maint_win32::metadata_is_reparse_or_symlink(&meta)
+                        || policy.is_protected_path(&p)
+                    {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        stack.push((p, depth + 1));
+                        continue;
+                    }
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let age_days = meta
+                        .modified()
+                        .ok()
+                        .and_then(|mt| mt.elapsed().ok())
+                        .map_or(0.0, |d| d.as_secs_f64() / 86_400.0);
+                    if age_days < min_cold_age_days {
+                        continue;
+                    }
+                    let len = meta.len();
+                    if eff_autogc.auto_sparse_punch_cold
+                        && len >= min_sparse_bytes
+                        && matches!(
+                            p.extension()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .as_deref(),
+                            Some("vhdx" | "img" | "log" | "raw" | "bak")
+                        )
+                        && !maint_win32::is_file_locked(&p)
+                    {
+                        sparse_files.push((p.clone(), len));
+                    }
+                    if len >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES
+                        && !maint_win32::filesystem_ntfs::is_refs_volume_path(&p)
+                        && !maint_win32::is_ntfs_or_wof_compressed(&p)
+                        && !maint_win32::wof::should_skip_lzx_file(
+                            &p,
+                            len,
+                            0,
+                            maint_win32::wof::DEFAULT_LZX_MIN_BYTES,
+                        )
+                        && !maint_win32::is_file_locked(&p)
+                    {
+                        total_cold_bytes = total_cold_bytes.saturating_add(len);
+                        cold_wof_files.push(p.display().to_string());
+                    }
+                }
+            }
+            if !cold_wof_files.is_empty() {
+                let id = alloc_id();
+                sidecar.insert(id.clone(), cold_wof_files.clone());
+                candidates.push(build_candidate(CandidateSpec {
+                    id: id.clone(),
+                    category: "ColdWofCompress",
+                    title: format!("冷静态资产自适应 WOF 无损压缩 ({} 文件)", cold_wof_files.len()),
+                    path: &root_p,
+                    total_bytes_for_display: total_cold_bytes,
+                    reclaimable_bytes: total_cold_bytes / 4,
+                    safe_auto: !cargo_busy,
+                    locked: cargo_busy,
+                    reason: format!(
+                        "冷静态根目录超过 {:.1} 天未修改且具备 WOF 压缩空间",
+                        min_cold_age_days
+                    ),
+                    action_kind: "CompactNtfsPaths",
+                    action_meta: json!({ "pathCount": cold_wof_files.len(), "sidecarRef": format!("autogc-paths.json#{id}") }),
+                }));
+            }
+            if !sparse_files.is_empty() {
+                let total_sp: u64 = sparse_files.iter().map(|(_, l)| *l).sum();
+                let sp_paths: Vec<String> = sparse_files
+                    .iter()
+                    .map(|(p, _)| p.display().to_string())
+                    .collect();
+                let id = alloc_id();
+                sidecar.insert(id.clone(), sp_paths.clone());
+                candidates.push(build_candidate(CandidateSpec {
+                    id: id.clone(),
+                    category: "SparseZeroPunch",
+                    title: format!("冷大文件零块稀疏打洞 ({} 文件)", sp_paths.len()),
+                    path: &root_p,
+                    total_bytes_for_display: total_sp,
+                    reclaimable_bytes: total_sp / 10,
+                    safe_auto: !cargo_busy,
+                    locked: cargo_busy,
+                    reason: "通过 NTFS FSCTL_SET_ZERO_DATA 释放空洞簇而不改逻辑视图".to_owned(),
+                    action_kind: "SparseZeroPunch",
+                    action_meta: json!({ "pathCount": sp_paths.len(), "sidecarRef": format!("autogc-paths.json#{id}") }),
+                }));
+            }
+        }
+
+        // 4d. Opt-in content deduplication (immutable NTFS hardlinks on explicit roots / ReFS CoW clone)
+        if !cargo_busy && (eff_autogc.auto_dedup_ntfs_hardlink || eff_autogc.auto_dedup_refs_clone)
+        {
+            let mut dedup_targets: Vec<PathBuf> = Vec::new();
+            if eff_autogc.auto_dedup_ntfs_hardlink {
+                for raw in &eff_autogc.immutable_dedup_roots {
+                    let exp = maint_core::config::expand_env_vars(raw.trim());
+                    if !exp.is_empty() {
+                        let p = PathBuf::from(exp);
+                        if p.is_dir() && !dedup_targets.contains(&p) {
+                            dedup_targets.push(p);
+                        }
+                    }
+                }
+            }
+            if eff_autogc.auto_dedup_refs_clone {
+                if let Some(ref dr) = dev_root_opt {
+                    if maint_win32::filesystem_ntfs::is_refs_volume_path(dr)
+                        && !dedup_targets.contains(dr)
+                    {
+                        dedup_targets.push(dr.clone());
+                    }
+                }
+            }
+            for target_root in dedup_targets {
+                if let Ok(drep) = crate::dedup::run_dedup(
+                    policy,
+                    &crate::dedup::DedupOpts {
+                        root: target_root.clone(),
+                        min_kb: 256,
+                        dry_run: true,
+                        cache_dir: Some(out_dir.join("state")),
+                        ..Default::default()
+                    },
+                ) {
+                    if drep.reclaimable_bytes > 0 {
+                        for grp in drep.groups.into_iter().take(12) {
+                            if grp.paths.len() < 2 {
+                                continue;
+                            }
+                            let is_refs = drep.is_refs_volume;
+                            let id = alloc_id();
+                            sidecar.insert(id.clone(), grp.paths.clone());
+                            candidates.push(build_candidate(CandidateSpec {
+                                id: id.clone(),
+                                category: if is_refs {
+                                    "RefsBlockClone"
+                                } else {
+                                    "NtfsImmutableHardlink"
+                                },
+                                title: format!(
+                                    "{} 重复资产去重 ({} 副本)",
+                                    if is_refs { "ReFS CoW" } else { "NTFS只读硬链接" },
+                                    grp.paths.len()
+                                ),
+                                path: Path::new(&grp.paths[0]),
+                                total_bytes_for_display: grp.file_bytes,
+                                reclaimable_bytes: grp.reclaimable_bytes,
+                                safe_auto: is_refs || eff_autogc.auto_dedup_ntfs_hardlink,
+                                locked: false,
+                                reason: format!(
+                                    "{} 命中 {} 份完全一致副本 ({:.2} MB 可节省)",
+                                    drep.digest_algo,
+                                    grp.paths.len(),
+                                    grp.reclaimable_bytes as f64 / 1_048_576.0
+                                ),
+                                action_kind: if is_refs {
+                                    "RefsBlockClone"
+                                } else {
+                                    "NtfsImmutableHardlink"
+                                },
+                                action_meta: json!({ "pathCount": grp.paths.len(), "sidecarRef": format!("autogc-paths.json#{id}") }),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4b. Evaluate user-registered AutoGC custom path rules (`policy.registered_autogc_paths`)
-    let mut custom_zone_tags: BTreeMap<usize, ScanZone> = BTreeMap::new();
+    let mut custom_zone_tags: BTreeMap<usize, String> = BTreeMap::new();
     if !policy.registered_autogc_paths.is_empty() {
         use crate::probe_engine::{AutoGcCandProjCtx, HostRuleEvaluator};
         use maint_core::{ProbeProjection, RuleEvaluatorPort};
@@ -726,8 +998,12 @@ fn run_auto_gc_inner(
             if !ar.enabled || ar.id.trim().is_empty() {
                 continue;
             }
-            let z_enum = ScanZone::from_id(&ar.zone_id).unwrap_or(ScanZone::CachesBlindspot);
-            if !want_zone(z_enum) {
+            let z_id = if ar.zone_id.trim().is_empty() {
+                maint_core::rules::ZONE_CACHES_BLINDSPOT.to_owned()
+            } else {
+                ar.zone_id.trim().to_ascii_lowercase()
+            };
+            if !want_zone(&z_id) {
                 continue;
             }
             let trig = ar.trigger_watermark.trim().to_ascii_uppercase();
@@ -751,7 +1027,7 @@ fn run_auto_gc_inner(
                     if !eval.victim_paths.is_empty() {
                         sidecar.insert(id.clone(), eval.victim_paths.clone());
                     }
-                    let cand = ar.project(
+                    let mut cand = ar.project(
                         &eval,
                         &AutoGcCandProjCtx {
                             allocated_id: id,
@@ -759,16 +1035,19 @@ fn run_auto_gc_inner(
                             locked,
                         },
                     );
+                    if ar.wof_compress_only && cand.action_kind != "CompactNtfsPaths" {
+                        cand.action_kind = "CompactNtfsPaths".to_owned();
+                    }
                     let cand_idx = candidates.len();
                     candidates.push(cand);
-                    custom_zone_tags.insert(cand_idx, z_enum);
+                    custom_zone_tags.insert(cand_idx, z_id);
                 }
             }
         }
     }
 
     let ai_split_idx = candidates.len();
-    if want_zone(ScanZone::AiAgents) {
+    if want_zone(maint_core::rules::ZONE_AI_AGENTS) {
         for ad in &policy.agent_adapters {
             if !ad.enabled || ad.log_dirs.is_empty() {
                 continue;
@@ -810,7 +1089,7 @@ fn run_auto_gc_inner(
         }
     }
 
-    // 5. Dormant tool directories scan
+    // 5. Dormant tool directories + generic CAS-aware ecosystem artifacts
     if opts.include_dormant_scan {
         for d in scan_dormant_tools(
             &home,
@@ -838,12 +1117,21 @@ fn run_auto_gc_inner(
                 action_meta: json!({ "scope": d.scope, "ageDays": d.age_days }),
             }));
         }
-        for h in scan_dormant_project_artifacts(
+    }
+    let has_safe_custom_markers = policy.custom_project_markers.iter().any(|m| m.safe_auto);
+    if opts.include_dormant_scan
+        || eff_autogc.auto_clean_dormant_artifacts
+        || has_safe_custom_markers
+    {
+        let include_non_auto = opts.include_dormant_scan;
+        let (eco_hits, _gc_roots_cnt) = evaluate_ecosystem_artifacts(
             policy,
             &home,
             eff_autogc.resolved_dormant_min_age_days(),
             eff_autogc.resolved_dormant_artifact_min_mb() * 1_048_576,
-        ) {
+            include_non_auto,
+        );
+        for h in eco_hits {
             let id = alloc_id();
             candidates.push(build_candidate(CandidateSpec {
                 id,
@@ -857,22 +1145,24 @@ fn run_auto_gc_inner(
                         .unwrap_or(&h.pkg_name)
                 ),
                 path: &h.path,
-                total_bytes_for_display: h.bytes,
-                reclaimable_bytes: h.bytes,
-                safe_auto: false,
+                total_bytes_for_display: h.logical_bytes,
+                reclaimable_bytes: h.effective_reclaimable_bytes,
+                safe_auto: h.safe_auto,
                 locked: false,
-                reason: format!(
-                    "{} 项目 '{}' 已停更 {:.1} 天; 需人工 --ids 确认清理",
-                    h.ecosystem, h.pkg_name, h.age_days
-                ),
+                reason: h.reason,
                 action_kind: "RemoveDir",
-                action_meta: json!({ "ecosystem": h.ecosystem, "package": h.pkg_name, "ageDays": h.age_days }),
+                action_meta: json!({
+                    "ecosystem": h.ecosystem,
+                    "package": h.pkg_name,
+                    "ageDays": h.age_days,
+                    "casHardlinked": h.cas_hardlinked,
+                }),
             }));
         }
     }
 
     #[cfg(feature = "sqlite-sessions")]
-    if want_zone(ScanZone::AiAgents) {
+    if want_zone(maint_core::rules::ZONE_AI_AGENTS) {
         let ledger_db = crate::usage_ledger::usage_ledger_db_path(out_dir);
         let sql_min_freelist = eff_autogc.resolved_sqlite_vacuum_min_freelist_pct();
         let sql_min_wal = eff_autogc.resolved_sqlite_vacuum_min_wal_bytes();
@@ -917,16 +1207,16 @@ fn run_auto_gc_inner(
 
     let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
     let now_zone_iso = maint_core::now_iso_utc();
-    let cand_zones: Vec<ScanZone> = (0..candidates.len())
+    let cand_zones: Vec<String> = (0..candidates.len())
         .map(|idx| {
-            if let Some(&z) = custom_zone_tags.get(&idx) {
-                z
+            if let Some(z) = custom_zone_tags.get(&idx) {
+                z.clone()
             } else if idx < dev_split_idx {
-                ScanZone::DevDrive
+                maint_core::rules::ZONE_DEV_DRIVE.to_owned()
             } else if idx >= ai_split_idx {
-                ScanZone::AiAgents
+                maint_core::rules::ZONE_AI_AGENTS.to_owned()
             } else {
-                ScanZone::CachesBlindspot
+                maint_core::rules::ZONE_CACHES_BLINDSPOT.to_owned()
             }
         })
         .collect();
@@ -963,7 +1253,7 @@ fn run_auto_gc_inner(
         home: &home,
         out_dir,
         log_file: &log_file,
-        active_zone_set: &active_zone_set,
+        active_zone_ids: &active_zone_ids,
     };
     let scan_zone_ms = zone_sw.elapsed().as_millis() as u64;
     let exec_out = super::executors::execute_candidates_and_lzx(
@@ -979,11 +1269,11 @@ fn run_auto_gc_inner(
             .as_deref()
             .and_then(query_drive_free_gb)
             .or(r_free);
-        for &z in &active_zones_vec {
+        for z in &active_zones_vec {
             let mut z_cands = Vec::new();
             let mut z_sidecar = BTreeMap::new();
             for (idx, c) in candidates[..live_scanned_len].iter().enumerate() {
-                if cand_zones.get(idx).copied() == Some(z) && !c.executed {
+                if cand_zones.get(idx).is_some_and(|cz| cz == z) && !c.executed {
                     z_cands.push(c.clone());
                     if let Some(paths) = sidecar.get(&c.id) {
                         z_sidecar.insert(c.id.clone(), paths.clone());
@@ -991,7 +1281,7 @@ fn run_auto_gc_inner(
                 }
             }
             zone_store.autogc.insert(
-                z.as_str().to_owned(),
+                z.clone(),
                 ZoneAutoGcCacheEntry {
                     scanned_utc: now_zone_iso.clone(),
                     duration_ms: z_dur_ms,
@@ -1000,7 +1290,7 @@ fn run_auto_gc_inner(
                     usn_journal_id: sys_usn_head.map(|u| u.journal_id),
                     usn_next: sys_usn_head.map(|u| u.next_usn),
                     usn_lowest_valid: sys_usn_head.map(|u| u.lowest_valid_usn),
-                    dev_breakdown: if z == ScanZone::DevDrive {
+                    dev_breakdown: if z == maint_core::rules::ZONE_DEV_DRIVE {
                         dev_breakdown.clone()
                     } else {
                         BTreeMap::new()

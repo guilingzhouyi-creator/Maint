@@ -194,9 +194,10 @@ impl ElevationRegistry {
         }
     }
 
-    /// Load schema v2 `elevation-registry.json` (`tiers.*`).
+    /// Load schema v2 `elevation-registry.json` (`tiers.*`), merging optional `.local.json` overlay.
     pub fn load(path: &Path) -> Result<Self> {
-        crate::sync::read_json_no_bom(path)
+        let val = super::load_json_with_local_overlay(path)?;
+        serde_json::from_value(val).map_err(Into::into)
     }
 
     /// Return lowercase normalized names of all registered Highest + Limited scheduled tasks.
@@ -392,7 +393,8 @@ impl GovernanceMatrix {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        crate::sync::read_json_no_bom(path)
+        let val = super::load_json_with_local_overlay(path)?;
+        serde_json::from_value(val).map_err(Into::into)
     }
 }
 

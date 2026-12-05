@@ -212,6 +212,107 @@ pub(super) fn query_all_window_stats(
     .map_err(Into::into)
 }
 
+#[cfg(not(test))]
+#[allow(dead_code)]
+pub fn query_window_stats_range(
+    con: &Connection,
+    start_epoch: f64,
+    end_epoch: f64,
+) -> Result<WindowTokenStats> {
+    query_window_stats_range_impl(con, start_epoch, end_epoch)
+}
+
+#[cfg(test)]
+pub fn query_window_stats_range(
+    con: &Connection,
+    start_epoch: f64,
+    end_epoch: f64,
+) -> Result<WindowTokenStats> {
+    query_window_stats_range_impl(con, start_epoch, end_epoch)
+}
+
+fn query_window_stats_range_impl(
+    con: &Connection,
+    start_epoch: f64,
+    end_epoch: f64,
+) -> Result<WindowTokenStats> {
+    con.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END),0), \
+         COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+         COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), \
+         COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(credits),0.0) \
+         FROM api_calls WHERE epoch >= ?1 AND epoch <= ?2",
+        params![start_epoch, end_epoch],
+        |r| build_win_stats_from_row(r, 0),
+    )
+    .map_err(Into::into)
+}
+
+/// Time-bucket row `(bucket_key, requests, in_tokens, cache_read_tokens, cost_usd)`.
+pub type TokenBucketRow = (String, i64, i64, i64, f64);
+
+/// Bucket `(bucketKey, requests, inTokens, cacheReadTokens, costUsd)` within `[start_epoch, end_epoch]` using `tz_offset_minutes`.
+#[allow(dead_code)]
+pub fn query_token_buckets_range(
+    con: &Connection,
+    start_epoch: f64,
+    end_epoch: f64,
+    tz_offset_minutes: i32,
+    hourly: bool,
+) -> Result<Vec<TokenBucketRow>> {
+    let fmt = if hourly { "%Y-%m-%dT%H:00" } else { "%Y-%m-%d" };
+    let shift_sec = i64::from(tz_offset_minutes) * 60;
+    let mut st = con.prepare(
+        "SELECT strftime(?1, datetime(CAST(epoch + ?2 AS INTEGER), 'unixepoch')), \
+         COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cost_usd),0.0) \
+         FROM api_calls WHERE epoch >= ?3 AND epoch <= ?4 GROUP BY 1 ORDER BY 1 ASC",
+    )?;
+    let rows = st.query_map(params![fmt, shift_sec, start_epoch, end_epoch], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            round_n(r.get::<_, f64>(4)?, 4),
+        ))
+    })?;
+    Ok(rows.flatten().filter(|x| !x.0.is_empty()).collect())
+}
+
+/// Query top agents within `[start_epoch, end_epoch]` ordered by request count & USD cost.
+#[allow(dead_code)]
+pub fn query_top_agents_range(
+    con: &Connection,
+    start_epoch: f64,
+    end_epoch: f64,
+    limit: usize,
+) -> Result<Vec<AgentTokenRow>> {
+    let mut st = con.prepare(
+        "SELECT agent, COUNT(*), COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END),0), \
+         COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+         COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
+         COALESCE(SUM(cost_usd),0.0), COUNT(DISTINCT CASE WHEN session != '' THEN session END) \
+         FROM api_calls WHERE epoch >= ?1 AND epoch <= ?2 GROUP BY agent ORDER BY cost_usd DESC, COUNT(*) DESC LIMIT ?3",
+    )?;
+    let rows = st.query_map(params![start_epoch, end_epoch, limit.max(1) as i64], |r| {
+        let i_v: i64 = r.get(3)?;
+        let cr_v: i64 = r.get(5)?;
+        Ok(AgentTokenRow {
+            agent: r.get(0)?,
+            requests: r.get(1)?,
+            error_requests: r.get(2)?,
+            sessions: r.get(8)?,
+            in_tokens: i_v,
+            out_tokens: r.get(4)?,
+            cache_read_tokens: cr_v,
+            reasoning_tokens: r.get(6)?,
+            cache_hit_pct: cache_hit_pct(i_v, cr_v),
+            cost_usd: round_n(r.get::<_, f64>(7)?, 4),
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
 #[cfg(test)]
 fn query_window_stats(con: &Connection, min_epoch: f64) -> Result<WindowTokenStats> {
     con.query_row(

@@ -79,8 +79,8 @@ pub use config::{
     NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, OrphanPruneRuleSpec, OutPaths,
     PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, ProxyTransportKind,
     RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
-    WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
-    DEFAULT_WSL_PROXY_SCRIPT,
+    TelemetryDigestCfg, WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR,
+    DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -107,13 +107,15 @@ pub use pal::{
     UnprivilegedPort,
 };
 pub use pool::{
-    all_core_pool_stats, cached_doh_config, cached_governance_matrix, cached_logging_policy,
-    cached_ports_config, global_aligned_u64_pool, global_doh_cache, global_governance_cache,
-    global_io_buffer_pool, global_logging_policy_cache, global_path_vec_pool, global_policy_pool,
-    global_ports_cache, global_regex_pool, global_u16_scratch_pool, ports_file_sig, AlignedU64Pool,
-    BoundedLruCache, ByteBufferPool, CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool,
-    CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf,
-    PooledGuard, RegexPool, U16ScratchPool,
+    all_core_pool_stats, apply_json_pointer_value, cached_doh_config, cached_governance_matrix,
+    cached_logging_policy, cached_ports_config, global_aligned_u64_pool, global_doh_cache,
+    global_governance_cache, global_io_buffer_pool, global_logging_policy_cache,
+    global_path_vec_pool, global_policy_pool, global_ports_cache, global_regex_pool,
+    global_u16_scratch_pool, ports_file_sig, read_json_pointer_value, remove_json_pointer_value,
+    reset_config_local_overlay, update_config_local_overlay, update_policy_local_overlay,
+    AlignedU64Pool, BoundedLruCache, ByteBufferPool, CachedSnapshot, ConfigSnapshotCache,
+    ConfigSnapshotPool, CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats,
+    PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
 };
 pub use probe_ir::{
     evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, project_target, MatchedLeaf,
@@ -134,12 +136,12 @@ pub use release_report::{
 };
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
-    eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, is_valid_registry_id,
-    merge_autogc_path_rules, merge_rule_specs, merge_zone_specs, resolve_origin_path,
-    should_activate_rule_detect, validate_matcher_spec, validate_zones_and_rules,
-    validate_zones_rules_and_autogc, AcPatternMatcher, AutoGcPathRuleSpec, HostPathEnv,
-    PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec, RuleMatcherSpec, ZONE_AI_AGENTS,
-    ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
+    eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, is_shallow_system_root,
+    is_valid_registry_id, merge_autogc_path_rules, merge_rule_specs, merge_zone_specs,
+    resolve_origin_path, should_activate_rule_detect, validate_matcher_spec,
+    validate_zones_and_rules, validate_zones_rules_and_autogc, AcPatternMatcher,
+    AutoGcPathRuleSpec, HostPathEnv, PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec,
+    RuleMatcherSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use sync::{

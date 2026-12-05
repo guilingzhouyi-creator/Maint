@@ -705,6 +705,16 @@ pub struct AutoGcCfg {
     pub wof_algorithm: String,
     pub wof_entropy_skip_threshold: f64,
     pub compact_vhdx_native: bool,
+    pub auto_clean_dormant_artifacts: bool,
+    pub auto_dedup_refs_clone: bool,
+    pub auto_dedup_ntfs_hardlink: bool,
+    pub immutable_dedup_roots: Vec<String>,
+    pub auto_sparse_punch_cold: bool,
+    pub sparse_punch_min_mb: u64,
+    pub wof_cold_compress_roots: Vec<String>,
+    pub wof_cold_min_age_days: f64,
+    pub wof_min_savings_pct: f64,
+    pub gc_protected_roots: Vec<String>,
 }
 
 impl Default for AutoGcCfg {
@@ -751,6 +761,16 @@ impl Default for AutoGcCfg {
             wof_algorithm: "adaptive".to_owned(),
             wof_entropy_skip_threshold: 7.6,
             compact_vhdx_native: true,
+            auto_clean_dormant_artifacts: false,
+            auto_dedup_refs_clone: false,
+            auto_dedup_ntfs_hardlink: false,
+            immutable_dedup_roots: Vec::new(),
+            auto_sparse_punch_cold: false,
+            sparse_punch_min_mb: 64,
+            wof_cold_compress_roots: Vec::new(),
+            wof_cold_min_age_days: 3.0,
+            wof_min_savings_pct: 10.0,
+            gc_protected_roots: Vec::new(),
         }
     }
 }
@@ -945,6 +965,76 @@ impl AutoGcCfg {
         or_pos_f64(self.wof_entropy_skip_threshold, 7.6).clamp(5.0, 7.99)
     }
 
+    #[must_use]
+    pub fn resolved_sparse_punch_min_bytes(&self) -> u64 {
+        or_pos_u64(self.sparse_punch_min_mb, 64).saturating_mul(1_048_576)
+    }
+
+    #[must_use]
+    pub fn resolved_wof_cold_min_age_days(&self) -> f64 {
+        or_pos_f64(self.wof_cold_min_age_days, 3.0)
+    }
+
+    #[must_use]
+    pub fn resolved_wof_min_savings_pct(&self) -> f64 {
+        if self.wof_min_savings_pct.is_finite() && self.wof_min_savings_pct >= 0.0 {
+            self.wof_min_savings_pct.min(90.0)
+        } else {
+            10.0
+        }
+    }
+
+    /// Standard read-only observation preset (zero background deletions, dedup, or compression).
+    #[must_use]
+    pub fn preset_read_only(existing: &Self) -> Self {
+        let mut next = existing.clone();
+        next.auto_safe_tier1 = false;
+        next.governor_auto_trigger = false;
+        next.auto_clean_dormant_artifacts = false;
+        next.auto_dedup_refs_clone = false;
+        next.auto_dedup_ntfs_hardlink = false;
+        next.auto_sparse_punch_cold = false;
+        next
+    }
+
+    /// Recommended silent Windows hygiene preset: prunes dead toolchains/incremental builds, compresses cold logs/sessions, and clones ReFS CoW duplicates cleanly when idle.
+    #[must_use]
+    pub fn preset_silent_hygiene(existing: &Self) -> Self {
+        let mut next = existing.clone();
+        next.auto_safe_tier1 = true;
+        next.governor_auto_trigger = true;
+        next.auto_clean_dormant_artifacts = false;
+        next.auto_dedup_refs_clone = true;
+        next.auto_dedup_ntfs_hardlink = !next.immutable_dedup_roots.is_empty();
+        next.auto_sparse_punch_cold = true;
+        next.compact_vhdx_native = true;
+        next.wof_algorithm = "adaptive".to_owned();
+        next
+    }
+
+    /// High-pressure developer preset: lowers pressure cooldowns and enables dormant artifact pruning + sparse zero punching.
+    #[must_use]
+    pub fn preset_dev_aggressive(existing: &Self) -> Self {
+        let mut next = Self::preset_silent_hygiene(existing);
+        next.auto_clean_dormant_artifacts = true;
+        next.governor_dev_yellow_cooldown_hours = 1.0;
+        next.governor_system_low_cooldown_hours = 1.0;
+        next.wof_cold_min_age_days = 1.0;
+        next
+    }
+
+    /// Detect which canonical disk preset best matches the current `AutoGcCfg` flags.
+    #[must_use]
+    pub fn detected_preset(&self) -> &'static str {
+        if !self.auto_safe_tier1 && !self.governor_auto_trigger {
+            "read_only"
+        } else if self.auto_clean_dormant_artifacts {
+            "dev_aggressive"
+        } else {
+            "silent_hygiene"
+        }
+    }
+
     /// Validate watermark mode, percentage bounds, monotonic caps, and finite non-negatives.
     pub fn validate(&self) -> Result<()> {
         for (name, v) in [
@@ -971,8 +1061,16 @@ impl AutoGcCfg {
             ),
             ("autogc.data_drive_yellow_gb", self.data_drive_yellow_gb),
             ("autogc.data_drive_red_gb", self.data_drive_red_gb),
+            ("autogc.wof_cold_min_age_days", self.wof_cold_min_age_days),
+            ("autogc.wof_min_savings_pct", self.wof_min_savings_pct),
         ] {
             validate_non_neg(name, v)?;
+        }
+        if self.wof_min_savings_pct > 90.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.wof_min_savings_pct cannot exceed 90.0 (got {})",
+                self.wof_min_savings_pct
+            )));
         }
         if self.data_drive_yellow_gb > 0.0
             && self.data_drive_red_gb > 0.0
@@ -2013,6 +2111,10 @@ pub struct CustomProjectMarkerSpec {
     pub marker_file: String,
     pub artifact_dir: String,
     pub kind: String,
+    pub max_age_days: Option<f64>,
+    pub safe_auto: bool,
+    pub min_mb: Option<u64>,
+    pub protect_if_present: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2491,6 +2593,7 @@ pub struct Policy {
     pub runtime_pools: RuntimePoolsCfg,
     pub hardware_guard: HardwareGuardCfg,
     pub memory_bridge: MemoryBridgeCfg,
+    pub telemetry_digest: super::telemetry_cfg::TelemetryDigestCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub custom_measures: Vec<CustomCommandMeasureSpec>,
     pub custom_project_markers: Vec<CustomProjectMarkerSpec>,
@@ -2534,6 +2637,7 @@ impl Policy {
         self.autogc.validate()?;
         self.hardware_guard.validate()?;
         self.session_governance.validate()?;
+        self.telemetry_digest.validate()?;
         for (name, v) in [
             ("thresholds.m1_healthy_gb", t.m1_healthy_gb),
             ("thresholds.m1_full_gb", t.m1_full_gb),
@@ -2687,6 +2791,52 @@ impl Policy {
             |p| self.is_protected_path(p),
         )?;
         validate_custom_measures(&self.custom_measures, |p| self.is_protected_path(p))?;
+        for (field, roots, allow_protected) in [
+            (
+                "autogc.immutable_dedup_roots",
+                &self.autogc.immutable_dedup_roots,
+                false,
+            ),
+            (
+                "autogc.wof_cold_compress_roots",
+                &self.autogc.wof_cold_compress_roots,
+                false,
+            ),
+            (
+                "autogc.gc_protected_roots",
+                &self.autogc.gc_protected_roots,
+                true,
+            ),
+        ] {
+            for raw in roots {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.contains("..") {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "{field} cannot contain '..': {t}"
+                    )));
+                }
+                let p = PathBuf::from(expand_env_vars(t));
+                if crate::rules::is_shallow_system_root(&p) {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "{field} refuses shallow OS/drive root `{}`",
+                        p.display()
+                    )));
+                }
+                if !allow_protected && self.is_protected_path(&p) {
+                    return Err(MaintError::ProtectedPath {
+                        path: p.display().to_string(),
+                    });
+                }
+            }
+        }
+        for cm in &self.custom_project_markers {
+            if let Some(days) = cm.max_age_days {
+                validate_non_neg("custom_project_markers[].max_age_days", days)?;
+            }
+        }
         let mut seen_adapters = BTreeSet::new();
         for ad in &self.agent_adapters {
             if !is_valid_registry_id(&ad.id) {
@@ -3099,6 +3249,34 @@ mod tests {
 
         pol.custom_measures[0].executable = "cargo-cache.exe".to_owned();
         pol.custom_measures[0].args = vec!["--list".to_owned()];
+        assert!(pol.validate().is_ok());
+    }
+
+    #[test]
+    fn autogc_presets_and_root_guards_work_cleanly() {
+        let base = AutoGcCfg::default();
+        let ro = AutoGcCfg::preset_read_only(&base);
+        assert_eq!(ro.detected_preset(), "read_only");
+        assert!(!ro.auto_safe_tier1);
+        assert!(!ro.governor_auto_trigger);
+
+        let sh = AutoGcCfg::preset_silent_hygiene(&base);
+        assert_eq!(sh.detected_preset(), "silent_hygiene");
+        assert!(sh.auto_safe_tier1);
+        assert!(sh.governor_auto_trigger);
+        assert!(sh.auto_dedup_refs_clone);
+        assert!(!sh.auto_clean_dormant_artifacts);
+
+        let ag = AutoGcCfg::preset_dev_aggressive(&base);
+        assert_eq!(ag.detected_preset(), "dev_aggressive");
+        assert!(ag.auto_clean_dormant_artifacts);
+
+        let mut pol = Policy::default();
+        pol.autogc.immutable_dedup_roots = vec![r"C:\Windows".to_owned()];
+        assert!(pol.validate().is_err());
+
+        pol.autogc.immutable_dedup_roots = vec![r"R:\packages".to_owned()];
+        pol.autogc.gc_protected_roots = vec![r"R:\active-workspace".to_owned()];
         assert!(pol.validate().is_ok());
     }
 }

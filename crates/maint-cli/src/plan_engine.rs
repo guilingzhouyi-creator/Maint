@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 use clap::ValueEnum;
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
-use maint_analytics::dedup::{run_dedup, DedupOpts};
+use maint_analytics::dedup::{run_dedup, DedupAlgo, DedupExecutionMode, DedupOpts};
 use maint_analytics::sessions_archive::{
     restore_cold_session, seal_cold_session, SealedArchiveReceipt,
 };
@@ -31,6 +31,7 @@ const PLAN_KIND_QUARANTINE_CLEAN: &str = "QuarantineClean";
 const PLAN_KIND_LZX_COMPRESS: &str = "LzxCompress";
 const PLAN_KIND_XPRESS4K_COMPRESS: &str = "Xpress4kCompress";
 const PLAN_KIND_REFS_CLONE_DEDUP: &str = "RefsCloneDedup";
+const PLAN_KIND_NTFS_HARDLINK_DEDUP: &str = "NtfsHardlinkDedup";
 const PLAN_KIND_SEAL_COLD_ARCHIVE: &str = "SealColdArchive";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -252,6 +253,10 @@ pub(crate) struct PlanBuildOpts<'a> {
     pub max_temp_days: i64,
     pub include_cold_seal: Option<bool>,
     pub reclaim_categories: &'a [String],
+    pub dedup_root: Option<&'a Path>,
+    pub dedup_min_kb: Option<u64>,
+    pub dedup_algo: Option<&'a str>,
+    pub dedup_mode: Option<&'a str>,
 }
 
 /// Build an immutable, fingerprinted, short-TTL remediation plan without side effects.
@@ -270,6 +275,10 @@ pub(crate) fn build_plan_from_scan(
         max_temp_days,
         include_cold_seal: None,
         reclaim_categories: &[],
+        dedup_root: None,
+        dedup_min_kb: None,
+        dedup_algo: None,
+        dedup_mode: None,
     })
 }
 
@@ -367,20 +376,48 @@ pub(crate) fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<Main
     }
 
     if matches!(target, CliPlanTarget::Dedup | CliPlanTarget::All) {
-        if let Some(dev_root) = policy.resolved_dev_drive() {
+        let scan_root_opt = opts
+            .dedup_root
+            .map(Path::to_path_buf)
+            .or_else(|| policy.resolved_dev_drive())
+            .or_else(|| {
+                (target == CliPlanTarget::Dedup).then(|| {
+                    policy
+                        .autogc
+                        .immutable_dedup_roots
+                        .first()
+                        .map(|r| PathBuf::from(maint_core::config::expand_env_vars(r.trim())))
+                        .unwrap_or_else(|| main_dir.to_path_buf())
+                })
+            });
+        if let Some(scan_root) = scan_root_opt.filter(|p| p.is_dir()) {
+            let min_kb = opts.dedup_min_kb.unwrap_or(256).max(1);
+            let algo = DedupAlgo::from_str_opt(opts.dedup_algo);
+            let want_mode = DedupExecutionMode::from_str_opt(opts.dedup_mode);
             if let Ok(drep) = run_dedup(
                 &policy,
                 &DedupOpts {
-                    root: dev_root,
-                    min_kb: 256,
+                    root: scan_root,
+                    min_kb,
                     refs_clone: false,
+                    execution_mode: DedupExecutionMode::DryRun,
                     dry_run: true,
                     ignore_hw_guard: false,
                     cache_dir: Some(out_dir.join("state")),
+                    algo,
                     ..Default::default()
                 },
             ) {
-                if drep.is_refs_volume {
+                let allow_ntfs = !drep.is_refs_volume
+                    && (want_mode == DedupExecutionMode::NtfsImmutableHardlink
+                        || (want_mode == DedupExecutionMode::AutoByVolume
+                            && !policy.autogc.immutable_dedup_roots.is_empty()));
+                if drep.is_refs_volume || allow_ntfs {
+                    let kind = if drep.is_refs_volume {
+                        PLAN_KIND_REFS_CLONE_DEDUP
+                    } else {
+                        PLAN_KIND_NTFS_HARDLINK_DEDUP
+                    };
                     for grp in drep.groups {
                         let Some(src_path) = grp.paths.first() else {
                             continue;
@@ -396,12 +433,12 @@ pub(crate) fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<Main
                             }
                             steps.push(PlanStep {
                                 step_id: format!("S{next_idx:03}"),
-                                kind: PLAN_KIND_REFS_CLONE_DEDUP.to_owned(),
+                                kind: kind.to_owned(),
                                 tier: "T1_USER_AUTO_SAFE".to_owned(),
                                 action_id: src_path.clone(),
                                 target_path: dup_path.clone(),
                                 estimated_mb: file_mb.max(0.01),
-                                safe_auto: true,
+                                safe_auto: drep.is_refs_volume,
                             });
                             next_idx += 1;
                         }
@@ -681,6 +718,32 @@ pub(crate) fn apply_plan_file(
                         step_results.push(json!({
                             "stepId": step.step_id,
                             "status": "SKIPPED_REFS_CLONE",
+                            "reason": reason,
+                        }));
+                    }
+                }
+            }
+            PLAN_KIND_NTFS_HARDLINK_DEDUP => {
+                let src = Path::new(&step.action_id);
+                if policy.is_protected_path(src) {
+                    return Err(MaintError::ProtectedPath {
+                        path: step.action_id.clone(),
+                    });
+                }
+                match maint_win32::link_immutable_duplicate_ntfs(src, target)? {
+                    maint_win32::NtfsImmutableLinkOutcome::Linked { saved_bytes } => {
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "HARDLINKED",
+                            "source": step.action_id,
+                            "target": step.target_path,
+                            "savedBytes": saved_bytes,
+                        }));
+                    }
+                    maint_win32::NtfsImmutableLinkOutcome::Skipped(reason) => {
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "SKIPPED_NTFS_HARDLINK",
                             "reason": reason,
                         }));
                     }

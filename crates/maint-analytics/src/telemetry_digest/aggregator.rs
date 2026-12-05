@@ -1,0 +1,1062 @@
+use super::types::{
+    CurvePoint, CurveSummaryStats, CurveThreshold, DigestAiDomain, DigestArtifactRefs,
+    DigestAuditDomain, DigestCategorySummary, DigestDiskDomain, DigestDomains, DigestInsightItem,
+    DigestKpis, DigestMemCacheDomain, DigestVolumeForecast, DigestWindowQuery,
+    MaintTelemetryDigestV1, QuantitativeCurve,
+};
+use super::window::{bucket_key_for_dt, resolve_digest_window, ComputedWindowBounds};
+use crate::charts::{parse_utc_flex, quantile, val_f64, val_str};
+use crate::gc::analytics::get_maint_gc_analytics;
+use crate::gc::ledger_io::{gc_drive_key, gc_ledger_path, read_maint_gc_ledger};
+use crate::memcache::trend_io::read_trend_pts_fast;
+use crate::memcache::types::McThresholds;
+use chrono::{DateTime, Utc};
+use maint_core::config::Policy;
+use maint_core::error::Result;
+use maint_core::math::round_n;
+use maint_core::store::RollingStore;
+use maint_core::sync::read_json_no_bom;
+use maint_core::{now_iso_utc, OutPaths};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+fn short_bucket_label(bucket_key: &str, bucket_kind: &str) -> String {
+    if bucket_kind == "hour" {
+        bucket_key
+            .get(5..16)
+            .unwrap_or(bucket_key)
+            .replace('T', " ")
+    } else {
+        bucket_key.get(5..10).unwrap_or(bucket_key).to_owned()
+    }
+}
+
+fn delta_pct(cur: f64, prev: f64) -> Option<f64> {
+    if prev.abs() < 1e-6 {
+        None
+    } else {
+        Some(round_n((cur - prev) / prev.abs() * 100.0, 1))
+    }
+}
+
+fn summarize_series(
+    points: &[CurvePoint],
+    total_mode: bool,
+    prev_total: Option<f64>,
+    prev_mean: Option<f64>,
+) -> CurveSummaryStats {
+    let vals: Vec<f64> = points.iter().filter_map(|p| p.value).collect();
+    if vals.is_empty() {
+        return CurveSummaryStats {
+            prev_total,
+            prev_mean,
+            ..Default::default()
+        };
+    }
+    let sum: f64 = vals.iter().sum();
+    let mean = round_n(sum / vals.len() as f64, 2);
+    let min_v = round_n(vals.iter().copied().fold(f64::INFINITY, f64::min), 2);
+    let max_v = round_n(vals.iter().copied().fold(f64::NEG_INFINITY, f64::max), 2);
+    let latest = vals.last().copied().map(|v| round_n(v, 2));
+    let tot = total_mode.then(|| round_n(sum, 2));
+    let delta = if total_mode {
+        prev_total.and_then(|pt| delta_pct(sum, pt))
+    } else {
+        prev_mean.and_then(|pm| delta_pct(mean, pm))
+    };
+    CurveSummaryStats {
+        min: Some(min_v),
+        max: Some(max_v),
+        mean: Some(mean),
+        latest,
+        total: tot,
+        prev_total: prev_total.map(|v| round_n(v, 2)),
+        prev_mean: prev_mean.map(|v| round_n(v, 2)),
+        delta_pct_vs_prev: delta,
+    }
+}
+
+#[derive(Default)]
+struct DiskBucketAcc {
+    disk_mb: f64,
+    dev_mb: f64,
+    lzx_mb: f64,
+}
+
+#[derive(Default)]
+struct McBucketAcc {
+    samples: usize,
+    used_sum: f64,
+    used_max: f64,
+    commit_sum: f64,
+    standby_min: Option<f64>,
+    copy_hits: Vec<f64>,
+    soft_hits: Vec<f64>,
+}
+
+#[derive(Default)]
+struct AuditBucketAcc {
+    runs: usize,
+    healthy: usize,
+    pass_ratio_sum: f64,
+    system_free_end: Option<f64>,
+    dev_free_end: Option<f64>,
+}
+
+/// Aggregate disk GC, memory/cache, audit constraints, and AI sessions/token ledger across an arbitrary `[from, to]` window.
+pub fn compute_telemetry_digest(
+    out_dir: &Path,
+    main_dir: &Path,
+    query: &DigestWindowQuery,
+    now_override: Option<DateTime<Utc>>,
+) -> Result<MaintTelemetryDigestV1> {
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
+    let now_utc = now_override.unwrap_or_else(Utc::now);
+    let win = resolve_digest_window(query, &pol.telemetry_digest, now_utc)?;
+    let paths = OutPaths::new(out_dir);
+
+    let (disk_gc, mut disk_curves, mem_gc_gb) =
+        aggregate_disk_and_gc(out_dir, main_dir, &pol, &win)?;
+    let (memory_cache, mem_curves) = aggregate_memory_and_cache(out_dir, &pol, &win);
+    let (audit_health, audit_curves) = aggregate_audit_history(out_dir, &win, &mut disk_curves);
+    let (ai_sessions, ai_curves) = aggregate_ai_domain(out_dir, &win);
+
+    let mut curves = Vec::new();
+    curves.extend(disk_curves);
+    curves.extend(mem_curves);
+    curves.extend(audit_curves);
+    curves.extend(ai_curves);
+
+    let kpis = DigestKpis {
+        disk_reclaimed_gb: disk_gc.reclaimed_gb,
+        disk_delta_pct: disk_gc.delta_pct,
+        lzx_saved_gb: disk_gc.lzx_saved_gb,
+        mem_vram_reclaimed_gb: mem_gc_gb,
+        avg_copy_hit_pct: memory_cache.avg_copy_hit_pct,
+        audit_healthy_pct: audit_health.healthy_rate_pct,
+        ai_requests: ai_sessions.requests,
+        ai_cache_hit_pct: ai_sessions.cache_hit_pct,
+        ai_cost_usd: ai_sessions.cost_usd,
+        ai_cost_delta_pct: ai_sessions.cost_delta_pct,
+    };
+
+    let insights = synthesize_insights(&disk_gc, &memory_cache, &audit_health, &ai_sessions);
+
+    Ok(MaintTelemetryDigestV1 {
+        schema_version: "1.0".to_owned(),
+        generated_at_utc: now_iso_utc(),
+        window: win.resolved,
+        kpis,
+        domains: DigestDomains {
+            disk_gc,
+            memory_cache,
+            audit_health,
+            ai_sessions,
+        },
+        curves,
+        insights,
+        artifacts: DigestArtifactRefs {
+            json: paths.telemetry_digest_latest_json().display().to_string(),
+            markdown: paths.telemetry_digest_latest_md().display().to_string(),
+            openmetrics: paths.telemetry_openmetrics_prom().display().to_string(),
+            otlp_json: paths.telemetry_otlp_latest_json().display().to_string(),
+            history_jsonl: paths.telemetry_digest_history_jsonl().display().to_string(),
+        },
+    })
+}
+
+fn aggregate_disk_and_gc(
+    out_dir: &Path,
+    main_dir: &Path,
+    pol: &Policy,
+    win: &ComputedWindowBounds,
+) -> Result<(DigestDiskDomain, Vec<QuantitativeCurve>, f64)> {
+    let ledger_exists = gc_ledger_path(out_dir).is_file();
+    let ledger_rows = if ledger_exists {
+        read_maint_gc_ledger(out_dir)
+    } else {
+        Vec::new()
+    };
+    let gc_baseline = if ledger_exists {
+        get_maint_gc_analytics(out_dir, main_dir, false, 10).ok()
+    } else {
+        None
+    };
+
+    let dev_key = pol
+        .resolved_dev_drive_prefix()
+        .map(|s| s.trim_end_matches(':').to_ascii_uppercase());
+
+    let mut cur_buckets: HashMap<String, DiskBucketAcc> = HashMap::new();
+    let mut prev_by_idx: HashMap<usize, f64> = HashMap::new();
+    let mut runs = 0usize;
+    let mut tot_disk_mb = 0.0_f64;
+    let mut by_volume_mb: BTreeMap<String, f64> = BTreeMap::new();
+    let mut tot_lzx_mb = 0.0_f64;
+    let mut tot_mem_vram_mb = 0.0_f64;
+    let mut prev_disk_mb = 0.0_f64;
+
+    struct CatAcc {
+        mb: f64,
+        count: usize,
+        max_mb: f64,
+        last_ts: String,
+    }
+    let mut cats: BTreeMap<String, CatAcc> = BTreeMap::new();
+    let prev_span_secs = (win.prev_to_utc - win.prev_from_utc).num_seconds().max(1) as f64;
+    let n_buckets = win.resolved.bucket_keys.len().max(1);
+
+    for ev in &ledger_rows {
+        let Some(dt) = parse_utc_flex(&ev.ts) else {
+            continue;
+        };
+        if dt >= win.prev_from_utc && dt < win.prev_to_utc && ev.disk_reclaimed_mb > 0.0 {
+            prev_disk_mb += ev.disk_reclaimed_mb;
+            let frac = ((dt - win.prev_from_utc).num_seconds().max(0) as f64) / prev_span_secs;
+            let idx = ((frac * n_buckets as f64).floor() as usize).min(n_buckets - 1);
+            *prev_by_idx.entry(idx).or_insert(0.0) += ev.disk_reclaimed_mb;
+            continue;
+        }
+        if dt < win.from_utc || dt > win.to_utc {
+            continue;
+        }
+        let bk = bucket_key_for_dt(dt, win.tz_offset_minutes, &win.bucket_kind);
+        let acc = cur_buckets.entry(bk).or_default();
+        if ev.mem_reclaimed_mb > 0.0 || ev.vram_reclaimed_mb > 0.0 {
+            tot_mem_vram_mb += ev.mem_reclaimed_mb + ev.vram_reclaimed_mb;
+        }
+        if ev.disk_reclaimed_mb > 0.0 {
+            runs += 1;
+            tot_disk_mb += ev.disk_reclaimed_mb;
+            acc.disk_mb += ev.disk_reclaimed_mb;
+        }
+        if let Some(drv_map_fn) = ev.system_free_after_gb.or(ev.system_free_before_gb) {
+            let _ = drv_map_fn;
+        }
+
+        for (drv_raw, &mb) in &ev.by_drive_mb {
+            let trimmed = drv_raw.trim();
+            let dk = if trimmed.eq_ignore_ascii_case("LZX") {
+                "LZX".to_owned()
+            } else if trimmed.len() == 1 && trimmed.is_ascii() {
+                trimmed.to_ascii_uppercase()
+            } else {
+                gc_drive_key(trimmed, trimmed)
+            };
+            if dk == "LZX" {
+                tot_lzx_mb += mb;
+                acc.lzx_mb += mb;
+            } else {
+                *by_volume_mb.entry(dk.clone()).or_insert(0.0) += mb;
+                if dev_key.as_deref().is_some_and(|d| d == dk) {
+                    acc.dev_mb += mb;
+                }
+            }
+        }
+        for (cat, &mb) in &ev.by_category_mb {
+            let entry = cats.entry(cat.clone()).or_insert(CatAcc {
+                mb: 0.0,
+                count: 0,
+                max_mb: 0.0,
+                last_ts: String::new(),
+            });
+            entry.mb += mb;
+            entry.count += 1;
+            if mb > entry.max_mb {
+                entry.max_mb = mb;
+            }
+            if ev.ts > entry.last_ts {
+                entry.last_ts = ev.ts.clone();
+            }
+        }
+    }
+
+    let mut top_categories: Vec<DigestCategorySummary> = cats
+        .into_iter()
+        .map(|(cat, a)| DigestCategorySummary {
+            category: cat,
+            mb: round_n(a.mb, 1),
+            gb: round_n(a.mb / 1024.0, 2),
+            share_pct: if tot_disk_mb > 0.0 {
+                round_n(a.mb * 100.0 / tot_disk_mb, 1)
+            } else {
+                0.0
+            },
+            count: a.count,
+            max_mb: round_n(a.max_mb, 1),
+            last_ts: a.last_ts,
+        })
+        .collect();
+    top_categories.sort_by(|a, b| b.mb.total_cmp(&a.mb));
+    top_categories.truncate(10);
+
+    let mut daily_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut cum_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut lzx_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut running_gb = 0.0_f64;
+
+    for (i, bk) in win.resolved.bucket_keys.iter().enumerate() {
+        let lbl = short_bucket_label(bk, &win.bucket_kind);
+        let acc = cur_buckets.get(bk);
+        let gb = round_n(acc.map_or(0.0, |a| a.disk_mb) / 1024.0, 2);
+        let lzx_gb = round_n(acc.map_or(0.0, |a| a.lzx_mb) / 1024.0, 3);
+        let prev_gb = prev_by_idx.get(&i).map(|v| round_n(*v / 1024.0, 2));
+        running_gb = round_n(running_gb + gb, 2);
+        daily_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl.clone(),
+            value: Some(gb),
+            prev_value: prev_gb,
+            secondary: acc.map(|a| round_n(a.dev_mb / 1024.0, 2)),
+            min: None,
+            max: None,
+        });
+        cum_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl.clone(),
+            value: Some(running_gb),
+            prev_value: None,
+            secondary: None,
+            min: None,
+            max: None,
+        });
+        lzx_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl,
+            value: Some(lzx_gb),
+            prev_value: None,
+            secondary: None,
+            min: None,
+            max: None,
+        });
+    }
+
+    let reclaimed_gb = round_n(tot_disk_mb / 1024.0, 2);
+    let reclaimed_prev_gb = round_n(prev_disk_mb / 1024.0, 2);
+    let delta = delta_pct(reclaimed_gb, reclaimed_prev_gb);
+    let days_span = (win.resolved.duration_hours / 24.0).max(0.25);
+
+    let by_volume_gb: BTreeMap<String, f64> = by_volume_mb
+        .into_iter()
+        .map(|(k, mb)| (k, round_n(mb / 1024.0, 2)))
+        .collect();
+
+    let disk_domain = DigestDiskDomain {
+        runs,
+        reclaimed_gb,
+        reclaimed_prev_gb,
+        delta_pct: delta,
+        by_volume_gb,
+        lzx_saved_gb: round_n(tot_lzx_mb / 1024.0, 2),
+        avg_daily_gb: round_n(reclaimed_gb / days_span, 2),
+        pending_safe_gb: gc_baseline.as_ref().and_then(|g| g.summary.pending_safe_gb),
+        volume_forecasts: gc_baseline
+            .map(|g| {
+                g.summary
+                    .volume_forecasts
+                    .into_iter()
+                    .map(|v| DigestVolumeForecast {
+                        drive: v.drive,
+                        role: v.role.to_owned(),
+                        free_gb: v.free_gb,
+                        yellow_gb: v.yellow_gb,
+                        red_gb: v.red_gb,
+                        burn_gb_per_day: v.burn_gb_per_day,
+                        days_to_yellow: v.days_to_yellow,
+                        watermark: v.watermark.to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        top_categories,
+    };
+
+    let daily_stats = summarize_series(&daily_pts, true, Some(reclaimed_prev_gb), None);
+    let cum_stats = summarize_series(&cum_pts, false, None, None);
+    let lzx_stats = summarize_series(&lzx_pts, true, None, None);
+
+    let curves = vec![
+        QuantitativeCurve {
+            id: "disk_reclaimed_gb".to_owned(),
+            title: "Disk GC Reclaimed per Bucket".to_owned(),
+            domain: "disk_gc".to_owned(),
+            metric_kind: "rate".to_owned(),
+            aggregation: "sum".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: Some("DevGB".to_owned()),
+            thresholds: Vec::new(),
+            points: daily_pts,
+            stats: daily_stats,
+        },
+        QuantitativeCurve {
+            id: "disk_cumulative_gb".to_owned(),
+            title: "Cumulative Disk GC Reclaimed".to_owned(),
+            domain: "disk_gc".to_owned(),
+            metric_kind: "cumulative".to_owned(),
+            aggregation: "last".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: None,
+            thresholds: Vec::new(),
+            points: cum_pts,
+            stats: cum_stats,
+        },
+        QuantitativeCurve {
+            id: "lzx_saved_gb".to_owned(),
+            title: "Lossless NTFS LZX Space Saved".to_owned(),
+            domain: "disk_gc".to_owned(),
+            metric_kind: "rate".to_owned(),
+            aggregation: "sum".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: None,
+            thresholds: Vec::new(),
+            points: lzx_pts,
+            stats: lzx_stats,
+        },
+    ];
+
+    Ok((disk_domain, curves, round_n(tot_mem_vram_mb / 1024.0, 2)))
+}
+
+fn aggregate_memory_and_cache(
+    out_dir: &Path,
+    pol: &Policy,
+    win: &ComputedWindowBounds,
+) -> (DigestMemCacheDomain, Vec<QuantitativeCurve>) {
+    let trend_path = OutPaths::new(out_dir).runtime_trend();
+    let cfg = McThresholds::from_policy(pol);
+    let pts = read_trend_pts_fast(&trend_path, &cfg);
+
+    let mut cur_buckets: HashMap<String, McBucketAcc> = HashMap::new();
+    let mut prev_copy_hits = Vec::new();
+    let mut prev_used = Vec::new();
+    let mut cur_used = Vec::new();
+    let mut cur_commit = Vec::new();
+    let mut cur_copy_hits = Vec::new();
+    let mut cur_soft_hits = Vec::new();
+    let mut min_sb = f64::INFINITY;
+    let mut max_used = 0.0_f64;
+    let mut max_pin = 0.0_f64;
+    let mut total_samples = 0usize;
+
+    for p in &pts {
+        if p.dt >= win.prev_from_utc && p.dt < win.prev_to_utc {
+            prev_used.push(p.used_gb);
+            if p.likely_active_copy {
+                if let Some(ch) = p.copy_hit_pct {
+                    prev_copy_hits.push(ch);
+                }
+            }
+            continue;
+        }
+        if p.dt < win.from_utc || p.dt > win.to_utc {
+            continue;
+        }
+        total_samples += 1;
+        cur_used.push(p.used_gb);
+        cur_commit.push(p.commit_pct);
+        max_used = max_used.max(p.used_gb);
+        max_pin = max_pin.max(p.pages_in_sec);
+        if let Some(sb) = p.standby_gb {
+            min_sb = min_sb.min(sb);
+        }
+        if p.likely_active_copy {
+            if let Some(ch) = p.copy_hit_pct {
+                cur_copy_hits.push(ch);
+            }
+        }
+        if let Some(sh) = p.soft_hit_pct {
+            cur_soft_hits.push(sh);
+        }
+
+        let bk = bucket_key_for_dt(p.dt, win.tz_offset_minutes, &win.bucket_kind);
+        let acc = cur_buckets.entry(bk).or_default();
+        acc.samples += 1;
+        acc.used_sum += p.used_gb;
+        acc.used_max = acc.used_max.max(p.used_gb);
+        acc.commit_sum += p.commit_pct;
+        if let Some(sb) = p.standby_gb {
+            acc.standby_min = Some(acc.standby_min.map_or(sb, |m| m.min(sb)));
+        }
+        if p.likely_active_copy {
+            if let Some(ch) = p.copy_hit_pct {
+                acc.copy_hits.push(ch);
+            }
+        }
+        if let Some(sh) = p.soft_hit_pct {
+            acc.soft_hits.push(sh);
+        }
+    }
+
+    let spikes_p = OutPaths::new(out_dir).resource_spikes();
+    let spike_events = RollingStore::<Value>::new(&spikes_p, 0)
+        .read_all()
+        .into_iter()
+        .filter(|v| {
+            val_str(v, "ts")
+                .and_then(|s| parse_utc_flex(&s))
+                .is_some_and(|dt| dt >= win.from_utc && dt <= win.to_utc)
+        })
+        .count();
+
+    let mut used_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut sb_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut hit_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    for bk in &win.resolved.bucket_keys {
+        let lbl = short_bucket_label(bk, &win.bucket_kind);
+        let acc = cur_buckets.get(bk);
+        used_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl.clone(),
+            value: acc
+                .filter(|a| a.samples > 0)
+                .map(|a| round_n(a.used_sum / a.samples as f64, 2)),
+            prev_value: None,
+            secondary: acc
+                .filter(|a| a.samples > 0)
+                .map(|a| round_n(a.commit_sum / a.samples as f64, 1)),
+            min: None,
+            max: acc
+                .filter(|a| a.samples > 0)
+                .map(|a| round_n(a.used_max, 2)),
+        });
+        sb_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl.clone(),
+            value: acc.and_then(|a| a.standby_min).map(|v| round_n(v, 2)),
+            prev_value: None,
+            secondary: None,
+            min: None,
+            max: None,
+        });
+        let avg_c = acc.and_then(|a| {
+            (!a.copy_hits.is_empty()).then(|| {
+                round_n(
+                    a.copy_hits.iter().sum::<f64>() / a.copy_hits.len() as f64,
+                    1,
+                )
+            })
+        });
+        let avg_s = acc.and_then(|a| {
+            (!a.soft_hits.is_empty()).then(|| {
+                round_n(
+                    a.soft_hits.iter().sum::<f64>() / a.soft_hits.len() as f64,
+                    1,
+                )
+            })
+        });
+        hit_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl,
+            value: avg_c,
+            prev_value: None,
+            secondary: avg_s,
+            min: None,
+            max: None,
+        });
+    }
+
+    let prev_copy_mean = (!prev_copy_hits.is_empty()).then(|| {
+        round_n(
+            prev_copy_hits.iter().sum::<f64>() / prev_copy_hits.len() as f64,
+            1,
+        )
+    });
+    let prev_used_mean = (!prev_used.is_empty())
+        .then(|| round_n(prev_used.iter().sum::<f64>() / prev_used.len() as f64, 2));
+    let avg_copy_hit_pct = (!cur_copy_hits.is_empty()).then(|| {
+        round_n(
+            cur_copy_hits.iter().sum::<f64>() / cur_copy_hits.len() as f64,
+            1,
+        )
+    });
+
+    let domain = DigestMemCacheDomain {
+        samples: total_samples,
+        active_copy_samples: cur_copy_hits.len(),
+        avg_used_ram_gb: (!cur_used.is_empty())
+            .then(|| round_n(cur_used.iter().sum::<f64>() / cur_used.len() as f64, 2)),
+        max_used_ram_gb: (!cur_used.is_empty()).then(|| round_n(max_used, 2)),
+        avg_commit_pct: (!cur_commit.is_empty())
+            .then(|| round_n(cur_commit.iter().sum::<f64>() / cur_commit.len() as f64, 1)),
+        min_standby_gb: min_sb.is_finite().then(|| round_n(min_sb, 2)),
+        avg_copy_hit_pct,
+        p10_copy_hit_pct: quantile(&cur_copy_hits, 0.10).map(|v| round_n(v, 1)),
+        avg_soft_hit_pct: (!cur_soft_hits.is_empty()).then(|| {
+            round_n(
+                cur_soft_hits.iter().sum::<f64>() / cur_soft_hits.len() as f64,
+                1,
+            )
+        }),
+        max_pages_in_sec: round_n(max_pin, 1),
+        spike_events,
+        mem_vram_reclaimed_gb: 0.0,
+    };
+
+    let used_stats = summarize_series(&used_pts, false, None, prev_used_mean);
+    let sb_stats = summarize_series(&sb_pts, false, None, None);
+    let hit_stats = summarize_series(&hit_pts, false, None, prev_copy_mean);
+
+    let curves = vec![
+        QuantitativeCurve {
+            id: "mem_used_ram_gb".to_owned(),
+            title: "RAM Used Avg / Peak & Commit%".to_owned(),
+            domain: "memory_cache".to_owned(),
+            metric_kind: "gauge".to_owned(),
+            aggregation: "mean".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: Some("Commit%".to_owned()),
+            thresholds: Vec::new(),
+            points: used_pts,
+            stats: used_stats,
+        },
+        QuantitativeCurve {
+            id: "mem_standby_min_gb".to_owned(),
+            title: "Minimum Standby Page Cache Pool".to_owned(),
+            domain: "memory_cache".to_owned(),
+            metric_kind: "gauge".to_owned(),
+            aggregation: "min".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: None,
+            thresholds: vec![CurveThreshold {
+                label: format!("SQUEEZE_{:.0}G", cfg.sb_warn_gb),
+                value: cfg.sb_warn_gb,
+                severity: "red".to_owned(),
+            }],
+            points: sb_pts,
+            stats: sb_stats,
+        },
+        QuantitativeCurve {
+            id: "file_cache_hit_pct".to_owned(),
+            title: "Active File-Cache CopyRead Hit%".to_owned(),
+            domain: "memory_cache".to_owned(),
+            metric_kind: "ratio".to_owned(),
+            aggregation: "mean".to_owned(),
+            unit: "%".to_owned(),
+            secondary_unit: Some("SoftHit%".to_owned()),
+            thresholds: vec![CurveThreshold {
+                label: format!("WARN_{:.0}%", cfg.copy_warn_pct),
+                value: cfg.copy_warn_pct,
+                severity: "yellow".to_owned(),
+            }],
+            points: hit_pts,
+            stats: hit_stats,
+        },
+    ];
+
+    (domain, curves)
+}
+
+fn aggregate_audit_history(
+    out_dir: &Path,
+    win: &ComputedWindowBounds,
+    disk_curves: &mut Vec<QuantitativeCurve>,
+) -> (DigestAuditDomain, Vec<QuantitativeCurve>) {
+    let hist_p = OutPaths::new(out_dir).history_metrics();
+    let rows = RollingStore::<Value>::new(&hist_p, 0).read_all();
+    let mut cur_buckets: HashMap<String, AuditBucketAcc> = HashMap::new();
+    let mut total_runs = 0usize;
+    let mut healthy_runs = 0usize;
+    let mut pass_ratios = Vec::new();
+    let mut verdicts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut latest_verdict = None;
+
+    for r in &rows {
+        let Some(dt) = val_str(r, "ts").and_then(|s| parse_utc_flex(&s)) else {
+            continue;
+        };
+        if dt < win.from_utc || dt > win.to_utc {
+            continue;
+        }
+        total_runs += 1;
+        let v_str = val_str(r, "verdict").unwrap_or_else(|| "UNKNOWN".to_owned());
+        *verdicts.entry(v_str.clone()).or_insert(0) += 1;
+        let is_h = v_str.eq_ignore_ascii_case("HEALTHY");
+        if is_h {
+            healthy_runs += 1;
+        }
+        latest_verdict = Some(v_str);
+
+        let pass = val_f64(r, "conPass").unwrap_or(0.0);
+        let tot = val_f64(r, "conTot").unwrap_or(0.0);
+        let ratio = if tot > 0.0 { pass * 100.0 / tot } else { 100.0 };
+        pass_ratios.push(ratio);
+
+        let bk = bucket_key_for_dt(dt, win.tz_offset_minutes, &win.bucket_kind);
+        let acc = cur_buckets.entry(bk).or_default();
+        acc.runs += 1;
+        if is_h {
+            acc.healthy += 1;
+        }
+        acc.pass_ratio_sum += ratio;
+        if let Some(cf) = val_f64(r, "systemFreeGb").filter(|&x| x > 0.0) {
+            acc.system_free_end = Some(cf);
+        }
+        if let Some(rf) = val_f64(r, "devFreeGb").filter(|&x| x > 0.0) {
+            acc.dev_free_end = Some(rf);
+        }
+    }
+
+    let mut pass_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut sys_free_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    let mut dev_free_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    for bk in &win.resolved.bucket_keys {
+        let lbl = short_bucket_label(bk, &win.bucket_kind);
+        let acc = cur_buckets.get(bk);
+        pass_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl.clone(),
+            value: acc
+                .filter(|a| a.runs > 0)
+                .map(|a| round_n(a.pass_ratio_sum / a.runs as f64, 1)),
+            prev_value: None,
+            secondary: acc.map(|a| a.runs as f64),
+            min: None,
+            max: None,
+        });
+        sys_free_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl.clone(),
+            value: acc.and_then(|a| a.system_free_end).map(|v| round_n(v, 2)),
+            prev_value: None,
+            secondary: None,
+            min: None,
+            max: None,
+        });
+        dev_free_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl,
+            value: acc.and_then(|a| a.dev_free_end).map(|v| round_n(v, 2)),
+            prev_value: None,
+            secondary: None,
+            min: None,
+            max: None,
+        });
+    }
+
+    if sys_free_pts.iter().any(|p| p.value.is_some()) {
+        let stats = summarize_series(&sys_free_pts, false, None, None);
+        disk_curves.push(QuantitativeCurve {
+            id: "volume_headroom_system_gb".to_owned(),
+            title: "System Drive Free Headroom".to_owned(),
+            domain: "disk_gc".to_owned(),
+            metric_kind: "gauge".to_owned(),
+            aggregation: "last".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: None,
+            thresholds: vec![CurveThreshold {
+                label: "HEALTHY_100G".to_owned(),
+                value: 100.0,
+                severity: "green".to_owned(),
+            }],
+            points: sys_free_pts,
+            stats,
+        });
+    }
+    if dev_free_pts.iter().any(|p| p.value.is_some()) {
+        let stats = summarize_series(&dev_free_pts, false, None, None);
+        disk_curves.push(QuantitativeCurve {
+            id: "volume_headroom_dev_gb".to_owned(),
+            title: "Dev Drive Free Headroom".to_owned(),
+            domain: "disk_gc".to_owned(),
+            metric_kind: "gauge".to_owned(),
+            aggregation: "last".to_owned(),
+            unit: "GB".to_owned(),
+            secondary_unit: None,
+            thresholds: vec![CurveThreshold {
+                label: "YELLOW_35G".to_owned(),
+                value: 35.0,
+                severity: "yellow".to_owned(),
+            }],
+            points: dev_free_pts,
+            stats,
+        });
+    }
+
+    let pass_stats = summarize_series(&pass_pts, false, None, None);
+    let audit_domain = DigestAuditDomain {
+        runs: total_runs,
+        healthy_runs,
+        healthy_rate_pct: (total_runs > 0)
+            .then(|| round_n(healthy_runs as f64 * 100.0 / total_runs as f64, 1)),
+        avg_pass_ratio_pct: (!pass_ratios.is_empty()).then(|| {
+            round_n(
+                pass_ratios.iter().sum::<f64>() / pass_ratios.len() as f64,
+                1,
+            )
+        }),
+        latest_verdict,
+        verdict_breakdown: verdicts,
+    };
+
+    let curves = vec![QuantitativeCurve {
+        id: "audit_pass_ratio_pct".to_owned(),
+        title: "Governance Constraint Pass Rate%".to_owned(),
+        domain: "audit_health".to_owned(),
+        metric_kind: "ratio".to_owned(),
+        aggregation: "mean".to_owned(),
+        unit: "%".to_owned(),
+        secondary_unit: Some("Runs".to_owned()),
+        thresholds: vec![CurveThreshold {
+            label: "TARGET_100%".to_owned(),
+            value: 100.0,
+            severity: "green".to_owned(),
+        }],
+        points: pass_pts,
+        stats: pass_stats,
+    }];
+
+    (audit_domain, curves)
+}
+
+#[cfg(not(feature = "sqlite-sessions"))]
+fn aggregate_ai_domain(
+    out_dir: &Path,
+    _win: &ComputedWindowBounds,
+) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
+    aggregate_ai_domain_impl(out_dir, None)
+}
+
+#[cfg(feature = "sqlite-sessions")]
+fn aggregate_ai_domain(
+    out_dir: &Path,
+    win: &ComputedWindowBounds,
+) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
+    aggregate_ai_domain_impl(out_dir, Some(win))
+}
+
+fn aggregate_ai_domain_impl(
+    out_dir: &Path,
+    win_opt: Option<&ComputedWindowBounds>,
+) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
+    let paths = OutPaths::new(out_dir);
+    let mut distilled_sessions = 0usize;
+    let mut total_sessions = 0usize;
+    let mut sessions_physical_gb = 0.0_f64;
+    if let Ok(sess_v) = read_json_no_bom::<Value>(&paths.sessions_analytics_latest()) {
+        if let Some(t) = sess_v.get("totals") {
+            total_sessions = t.get("sessionsTotal").and_then(Value::as_u64).unwrap_or(0) as usize;
+            distilled_sessions =
+                t.get("distilledTotal").and_then(Value::as_u64).unwrap_or(0) as usize;
+            sessions_physical_gb = t.get("physicalGb").and_then(Value::as_f64).unwrap_or(0.0);
+        }
+    }
+
+    #[cfg(feature = "sqlite-sessions")]
+    {
+        if let Some(win) = win_opt {
+            if let Some(res) = aggregate_ai_from_sqlite(
+                out_dir,
+                win,
+                distilled_sessions,
+                total_sessions,
+                sessions_physical_gb,
+            ) {
+                return res;
+            }
+        }
+    }
+    let _ = win_opt;
+
+    // Minimal build fallback (`sqlite-sessions` disabled, e.g. `maintd-user.exe`): read cached JSON report cleanly.
+    let domain = DigestAiDomain {
+        data_source: "cached_json".to_owned(),
+        distilled_sessions,
+        total_sessions,
+        sessions_physical_gb: round_n(sessions_physical_gb, 2),
+        ..Default::default()
+    };
+    (domain, Vec::new())
+}
+
+#[cfg(feature = "sqlite-sessions")]
+fn aggregate_ai_from_sqlite(
+    out_dir: &Path,
+    win: &ComputedWindowBounds,
+    distilled_sessions: usize,
+    total_sessions: usize,
+    sessions_physical_gb: f64,
+) -> Option<(DigestAiDomain, Vec<QuantitativeCurve>)> {
+    use super::types::DigestAiAgentSlice;
+    use crate::usage_ledger::{
+        open_ledger, query_token_buckets_range, query_top_agents_range, query_window_stats_range,
+        usage_ledger_db_path,
+    };
+    let db_p = usage_ledger_db_path(out_dir);
+    if !db_p.is_file() {
+        return None;
+    }
+    let con = open_ledger(out_dir).ok()?;
+    let cur_from = win.from_utc.timestamp() as f64;
+    let cur_to = win.to_utc.timestamp() as f64;
+    let prev_from = win.prev_from_utc.timestamp() as f64;
+    let prev_to = win.prev_to_utc.timestamp() as f64;
+
+    let cur_s = query_window_stats_range(&con, cur_from, cur_to).ok()?;
+    let prev_s = query_window_stats_range(&con, prev_from, prev_to).ok();
+    let bucket_rows = query_token_buckets_range(
+        &con,
+        cur_from,
+        cur_to,
+        win.tz_offset_minutes,
+        win.bucket_kind == "hour",
+    )
+    .unwrap_or_default();
+    let top_ag = query_top_agents_range(&con, cur_from, cur_to, 6)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| DigestAiAgentSlice {
+            agent: a.agent,
+            requests: a.requests,
+            in_tokens: a.in_tokens,
+            out_tokens: a.out_tokens,
+            cache_read_tokens: a.cache_read_tokens,
+            cache_hit_pct: a.cache_hit_pct,
+            cost_usd: a.cost_usd,
+        })
+        .collect();
+
+    let bucket_map: HashMap<String, (i64, i64, i64, f64)> = bucket_rows
+        .into_iter()
+        .map(|(k, req, i_t, cr_t, cost)| (k, (req, i_t, cr_t, cost)))
+        .collect();
+
+    let mut ai_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+    for bk in &win.resolved.bucket_keys {
+        let lbl = short_bucket_label(bk, &win.bucket_kind);
+        let entry = bucket_map.get(bk);
+        let hit = entry.and_then(|&(_req, i_t, cr_t, _)| {
+            let denom = i_t + cr_t;
+            (denom > 0).then(|| round_n(cr_t as f64 * 100.0 / denom as f64, 1))
+        });
+        ai_pts.push(CurvePoint {
+            bucket: bk.clone(),
+            label: lbl,
+            value: hit,
+            prev_value: None,
+            secondary: entry.map(|e| round_n(e.3, 2)),
+            min: None,
+            max: entry.map(|e| e.0 as f64),
+        });
+    }
+
+    let prev_cost = prev_s.as_ref().map_or(0.0, |p| p.cost_usd);
+    let cost_delta = prev_s
+        .as_ref()
+        .and_then(|p| delta_pct(cur_s.cost_usd, p.cost_usd));
+    let ai_stats = summarize_series(
+        &ai_pts,
+        false,
+        None,
+        prev_s.as_ref().map(|p| p.cache_hit_pct),
+    );
+
+    let domain = DigestAiDomain {
+        data_source: "sqlite_usage_ledger".to_owned(),
+        requests: cur_s.requests,
+        error_requests: cur_s.error_requests,
+        in_tokens: cur_s.in_tokens,
+        out_tokens: cur_s.out_tokens,
+        cache_read_tokens: cur_s.cache_read_tokens,
+        reasoning_tokens: cur_s.reasoning_tokens,
+        cache_hit_pct: cur_s.cache_hit_pct,
+        cost_usd: cur_s.cost_usd,
+        prev_cost_usd: round_n(prev_cost, 4),
+        cost_delta_pct: cost_delta,
+        distilled_sessions,
+        total_sessions,
+        sessions_physical_gb: round_n(sessions_physical_gb, 2),
+        top_agents: top_ag,
+    };
+
+    let curve = QuantitativeCurve {
+        id: "ai_cost_and_cache_hit".to_owned(),
+        title: "AI Prompt Cache Hit% & Cost USD".to_owned(),
+        domain: "ai_sessions".to_owned(),
+        metric_kind: "ratio".to_owned(),
+        aggregation: "mean".to_owned(),
+        unit: "%".to_owned(),
+        secondary_unit: Some("USD".to_owned()),
+        thresholds: vec![CurveThreshold {
+            label: "TARGET_85%".to_owned(),
+            value: 85.0,
+            severity: "green".to_owned(),
+        }],
+        points: ai_pts,
+        stats: ai_stats,
+    };
+
+    Some((domain, vec![curve]))
+}
+
+fn synthesize_insights(
+    disk: &DigestDiskDomain,
+    mem: &DigestMemCacheDomain,
+    audit: &DigestAuditDomain,
+    ai: &DigestAiDomain,
+) -> Vec<DigestInsightItem> {
+    let mut out = Vec::new();
+    if let Some(dev_vol) = disk.volume_forecasts.iter().find(|v| v.role == "dev_drive") {
+        if dev_vol.days_to_yellow.is_some_and(|d| d <= 3.0) {
+            out.push(DigestInsightItem {
+                code: "DIGEST-DEVDRIVE-RUNWAY".to_owned(),
+                severity: "S2_MEDIUM".to_owned(),
+                message: format!(
+                    "Dev Drive {} has {:.2} GB free (burn {} GB/d, ~{:.1}d to yellow).",
+                    dev_vol.drive,
+                    dev_vol.free_gb,
+                    dev_vol
+                        .burn_gb_per_day
+                        .map_or_else(|| "-".to_owned(), |b| format!("{b:.2}")),
+                    dev_vol.days_to_yellow.unwrap_or(0.0)
+                ),
+            });
+        }
+    }
+    if let Some(d) = disk.delta_pct {
+        out.push(DigestInsightItem {
+            code: "DIGEST-DISK-TREND".to_owned(),
+            severity: "S0_INFO".to_owned(),
+            message: format!(
+                "Reclaimed {:.2} GB across {} runs ({:+.1}% vs previous equivalent window).",
+                disk.reclaimed_gb, disk.runs, d
+            ),
+        });
+    }
+    if let Some(sb) = mem.min_standby_gb.filter(|&v| v < 4.5) {
+        out.push(DigestInsightItem {
+            code: "DIGEST-STANDBY-PRESSURE".to_owned(),
+            severity: "S2_MEDIUM".to_owned(),
+            message: format!(
+                "Standby cache dipped to {:.2} GB with {} spike events.",
+                sb, mem.spike_events
+            ),
+        });
+    }
+    if let Some(hr) = audit.healthy_rate_pct.filter(|&v| v < 80.0) {
+        out.push(DigestInsightItem {
+            code: "DIGEST-AUDIT-ATTENTION".to_owned(),
+            severity: "S1_LOW".to_owned(),
+            message: format!(
+                "Audit HEALTHY pass rate is {:.1}% across {} runs (latest: {}).",
+                hr,
+                audit.runs,
+                audit.latest_verdict.as_deref().unwrap_or("-")
+            ),
+        });
+    }
+    if ai.requests > 0 {
+        out.push(DigestInsightItem {
+            code: "DIGEST-AI-ECONOMICS".to_owned(),
+            severity: "S0_INFO".to_owned(),
+            message: format!(
+                "AI workloads executed {} requests with {:.1}% prompt cache hit and ${:.2} cost.",
+                ai.requests, ai.cache_hit_pct, ai.cost_usd
+            ),
+        });
+    }
+    out
+}

@@ -79,6 +79,10 @@ pub struct GovernorState {
     pub last_dev_free_ts_utc: Option<String>,
     #[serde(rename = "devBurnEmaGbDay")]
     pub dev_burn_ema_gb_day: Option<f64>,
+    #[serde(rename = "volumeBurnEmas")]
+    pub volume_burn_emas: BTreeMap<String, f64>,
+    #[serde(rename = "lastVolumeFreeGb")]
+    pub last_volume_free_gb: BTreeMap<String, (f64, String)>,
     #[serde(rename = "lastCheckedUtc")]
     pub last_checked_utc: Option<String>,
     #[serde(rename = "pidTrackers")]

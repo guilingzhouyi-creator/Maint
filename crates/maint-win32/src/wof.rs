@@ -16,8 +16,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_GET_EXTERNAL_BACKING,
-    FSCTL_SET_EXTERNAL_BACKING, WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
+    FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_DELETE_EXTERNAL_BACKING,
+    FSCTL_GET_EXTERNAL_BACKING, FSCTL_SET_EXTERNAL_BACKING, WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -541,14 +541,36 @@ pub fn query_wof_backing_state(path: &Path) -> WofBackingState {
     query_handle_wof_algo(h).map_or(WofBackingState::Uncompressed, WofBackingState::WofBacked)
 }
 
+/// Measured result of WOF file compression with optional low-gain automatic reversion (`FSCTL_DELETE_EXTERNAL_BACKING`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WofCompressOutcome {
+    pub compressed: bool,
+    pub reverted_low_gain: bool,
+    pub before_phys: u64,
+    pub after_phys: u64,
+    pub saved_bytes: u64,
+    pub savings_pct: f64,
+}
+
 /// Apply native NTFS/WOF file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` using [`WofAlgorithm`].
 ///
 /// Returns `Ok(true)` when newly compressed, `Ok(false)` when already compressed, locked, active WAL SQLite,
 /// not beneficial, or unsupported on the underlying filesystem.
 pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
+    Ok(compress_file_wof_measured(path, algo, None)?.compressed)
+}
+
+/// Apply WOF compression and measure physical savings; when `min_savings_pct` is set and achieved
+/// percentage falls below it, revert external backing via `FSCTL_DELETE_EXTERNAL_BACKING`.
+pub fn compress_file_wof_measured(
+    path: &Path,
+    algo: WofAlgorithm,
+    min_savings_pct: Option<f64>,
+) -> Result<WofCompressOutcome> {
     if path.exists() && (sqlite_has_active_sidecar(path) || is_file_locked(path)) {
-        return Ok(false);
+        return Ok(WofCompressOutcome::default());
     }
+    let before_phys = compressed_file_size(path);
     let wide = to_extended_wide(path);
     // SAFETY: `wide` is NUL-terminated extended path; read+write access required for `FSCTL_SET_EXTERNAL_BACKING`.
     let h = unsafe {
@@ -573,7 +595,11 @@ pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
     }
     let _guard = OwnedWinHandle(h);
     if is_handle_wof_backed(h) {
-        return Ok(false);
+        return Ok(WofCompressOutcome {
+            before_phys,
+            after_phys: before_phys,
+            ..Default::default()
+        });
     }
 
     let input = WofFileProviderInput {
@@ -602,7 +628,47 @@ pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
         )
     };
     if ok != 0 {
-        return Ok(true);
+        let after_phys = compressed_file_size(path);
+        let saved_bytes = before_phys.saturating_sub(after_phys);
+        let savings_pct = if before_phys > 0 {
+            (saved_bytes as f64 / before_phys as f64) * 100.0
+        } else {
+            0.0
+        };
+        if let Some(min_pct) = min_savings_pct {
+            if before_phys > 0 && savings_pct < min_pct {
+                let mut del_ret = 0u32;
+                // SAFETY: `h` has RW access; removes newly attached low-gain external backing cleanly.
+                let _ = unsafe {
+                    DeviceIoControl(
+                        h,
+                        FSCTL_DELETE_EXTERNAL_BACKING,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut del_ret,
+                        std::ptr::null_mut(),
+                    )
+                };
+                return Ok(WofCompressOutcome {
+                    compressed: false,
+                    reverted_low_gain: true,
+                    before_phys,
+                    after_phys,
+                    saved_bytes: 0,
+                    savings_pct,
+                });
+            }
+        }
+        return Ok(WofCompressOutcome {
+            compressed: true,
+            reverted_low_gain: false,
+            before_phys,
+            after_phys,
+            saved_bytes,
+            savings_pct,
+        });
     }
     // SAFETY: immediately captures IOCTL failure status.
     let code = unsafe { GetLastError() };
@@ -610,7 +676,11 @@ pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
         code,
         ERROR_COMPRESSION_NOT_BENEFICIAL | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED
     ) {
-        return Ok(false);
+        return Ok(WofCompressOutcome {
+            before_phys,
+            after_phys: before_phys,
+            ..Default::default()
+        });
     }
     Err(MaintError::Win32 {
         api: "DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)",
@@ -808,6 +878,20 @@ mod tests {
         );
         let _ = std::fs::remove_file(&wal_file);
         assert!(!sqlite_has_active_sidecar(&db_file));
+
+        // Unachievable `99.9%` threshold triggers measured low-gain auto-reversion on NTFS.
+        let revert_f = dir.join("low_gain_revert.txt");
+        let _ = std::fs::write(&revert_f, vec![b'R'; 64 * 1024]);
+        if let Ok(outcome) =
+            compress_file_wof_measured(&revert_f, WofAlgorithm::Xpress4k, Some(99.9))
+        {
+            if let Some((fs, _)) = query_volume_fs_flags_by_handle(&revert_f) {
+                if fs.eq_ignore_ascii_case("NTFS") {
+                    assert!(!outcome.compressed);
+                    assert!(outcome.reverted_low_gain);
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,6 +5,7 @@ pub mod network_cfg;
 pub mod policy;
 pub mod prefix_trie;
 pub mod session_cfg;
+pub mod telemetry_cfg;
 
 pub use catalog::{HomePaths, OutPaths, RepoPaths};
 
@@ -65,6 +66,10 @@ pub use session_cfg::{
     AgentCatalogDoc, AgentParserSpec, AgentTierPolicySpec, ArchiveVaultCfg,
     GatewayInteropProfileCfg, ProtobufWireMapSpec, SessionGovernanceCfg, SessionReclaimRuleSpec,
     SqliteSessionQuerySpec,
+};
+pub use telemetry_cfg::{
+    DigestPushCfg, DigestWebhookSpec, TelemetryDigestCfg, DEFAULT_DIGEST_PIPE_NAME,
+    DEFAULT_DIGEST_SSE_BIND, DEFAULT_DIGEST_SSE_PORT,
 };
 
 #[inline]

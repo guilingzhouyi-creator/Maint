@@ -55,6 +55,66 @@ pub const AUTOGC_RULES: &[AutoGcRuleSpec] = &[
         default_action_kind: "None",
         auto_safe_eligible: false,
     },
+    AutoGcRuleSpec {
+        category: "ToolchainCache",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "RemoveDir",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "DeadToolchainFingerprint",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "RemoveDir",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "DormantProjectArtifact",
+        action_tier: "T2_USER_APPROVAL_GATED",
+        default_action_kind: "RemoveDir",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "AgentNtfsCompact",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "CompactNtfsPaths",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "ColdWofCompress",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "CompactNtfsPaths",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "RefsBlockClone",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "RefsBlockClone",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "NtfsImmutableHardlink",
+        action_tier: "T2_USER_APPROVAL_GATED",
+        default_action_kind: "NtfsImmutableHardlink",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "SparseZeroPunch",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "SparseZeroPunch",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "SqliteVacuum",
+        action_tier: "T1_USER_AUTO_SAFE",
+        default_action_kind: "SqliteVacuum",
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "CustomAutoGc",
+        action_tier: "T2_CONFIRM",
+        default_action_kind: "RemovePathsSidecar",
+        auto_safe_eligible: true,
+    },
 ];
 
 pub(crate) struct CandidateSpec<'a> {

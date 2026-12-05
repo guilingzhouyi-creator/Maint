@@ -17,8 +17,9 @@ bench = false
 workspace = true
 
 [features]
-default = ["sqlite-sessions"]
+default = ["sqlite-sessions", "telemetry-digest"]
 sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:zstd", "dep:fastcdc"]
+telemetry-digest = []
 
 [dependencies]
 maint-core.workspace = true
@@ -43,3 +44,4 @@ tempfile.workspace = true
 [[bench]]
 name = "analytics_hotpaths"
 harness = false
+required-features = ["sqlite-sessions"]

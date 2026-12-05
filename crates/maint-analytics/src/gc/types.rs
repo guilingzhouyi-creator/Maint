@@ -195,6 +195,23 @@ pub struct GcInsight {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VolumeRunwayForecast {
+    pub drive: String,
+    pub role: &'static str,
+    #[serde(rename = "freeGb")]
+    pub free_gb: f64,
+    #[serde(rename = "yellowGb")]
+    pub yellow_gb: f64,
+    #[serde(rename = "redGb")]
+    pub red_gb: f64,
+    #[serde(rename = "burnGbPerDay")]
+    pub burn_gb_per_day: Option<f64>,
+    #[serde(rename = "daysToYellow")]
+    pub days_to_yellow: Option<f64>,
+    pub watermark: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct GcSummary {
     #[serde(rename = "daysObserved")]
     pub days_observed: usize,
@@ -251,6 +268,8 @@ pub struct GcSummary {
     pub r_burn_rate_gb_day: Option<f64>,
     #[serde(rename = "rDaysToYellow")]
     pub r_days_to_yellow: Option<f64>,
+    #[serde(rename = "volumeForecasts", default)]
+    pub volume_forecasts: Vec<VolumeRunwayForecast>,
 }
 
 #[derive(Debug, Clone, Serialize)]

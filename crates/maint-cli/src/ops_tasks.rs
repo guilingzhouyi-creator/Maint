@@ -37,6 +37,48 @@ pub(crate) struct MaintTasksReport {
     pub errors: Vec<String>,
 }
 
+/// Build standard windowless Scheduled Task catalog driven by `policy.tasks_catalog` with built-in SSOT defaults,
+/// optionally appending `\Maint-WeeklyDigest` when `include_digest_task` or `policy.telemetry_digest.scheduled_weekly_digest` is true.
+#[must_use]
+pub(crate) fn build_task_specs_with_digest(
+    main_dir: &Path,
+    policy: &Policy,
+    include_elevated: bool,
+    include_digest_task: bool,
+) -> Vec<MaintTaskSpec> {
+    let mut specs = build_default_task_specs(main_dir, policy, include_elevated);
+    let want_digest = include_digest_task || policy.telemetry_digest.scheduled_weekly_digest;
+    if want_digest {
+        let bin_dir = main_dir.join(maint_core::config::catalog::REL_BIN_DIR);
+        let work_dir = main_dir.display().to_string();
+        let task_path = policy
+            .telemetry_digest
+            .resolved_digest_task_name()
+            .to_owned();
+        if !specs
+            .iter()
+            .any(|s| s.task_path.eq_ignore_ascii_case(&task_path))
+        {
+            specs.push(MaintTaskSpec {
+                task_path,
+                command: bin_dir.join("maintd-user.exe").display().to_string(),
+                arguments: "--bg-exec digest --push --quiet".to_owned(),
+                working_dir: work_dir,
+                description: "Maint weekly unified telemetry digest & push curve generator"
+                    .to_owned(),
+                highest_run_level: false,
+                hidden: true,
+                multiple_instances_ignore_new: true,
+                trigger: MaintTaskTrigger::Weekly {
+                    time_hms: "20:00:00".to_owned(),
+                    day_elem: "Sunday",
+                },
+            });
+        }
+    }
+    specs
+}
+
 /// Build standard windowless Scheduled Task catalog driven by `policy.tasks_catalog` with built-in SSOT defaults.
 #[must_use]
 pub(crate) fn build_default_task_specs(
@@ -148,9 +190,18 @@ fn describe_trigger(t: &MaintTaskTrigger) -> &'static str {
 pub(crate) fn run_tasks_status(
     main_dir: &Path,
     policy: &Policy,
-    _include_elevated: bool,
+    include_elevated: bool,
 ) -> anyhow::Result<MaintTasksReport> {
-    let specs = build_default_task_specs(main_dir, policy, true);
+    run_tasks_status_with_opts(main_dir, policy, include_elevated, false)
+}
+
+pub(crate) fn run_tasks_status_with_opts(
+    main_dir: &Path,
+    policy: &Policy,
+    _include_elevated: bool,
+    include_digest_task: bool,
+) -> anyhow::Result<MaintTasksReport> {
+    let specs = build_task_specs_with_digest(main_dir, policy, true, include_digest_task);
     let is_admin = is_current_process_admin();
     let live = query_all_tasks()?;
     let by_uri: HashMap<String, _> = live
@@ -194,13 +245,15 @@ pub(crate) fn run_tasks_status(
     })
 }
 
-pub(crate) fn run_tasks_install(
+pub(crate) fn run_tasks_install_with_opts(
     main_dir: &Path,
     policy: &Policy,
     include_elevated: bool,
+    include_digest_task: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
-    let specs = build_default_task_specs(main_dir, policy, include_elevated);
+    let specs =
+        build_task_specs_with_digest(main_dir, policy, include_elevated, include_digest_task);
     let is_admin = is_current_process_admin();
     let mut registered = Vec::new();
     let mut skipped = Vec::new();
@@ -252,13 +305,15 @@ pub(crate) fn run_tasks_install(
     })
 }
 
-pub(crate) fn run_tasks_uninstall(
+pub(crate) fn run_tasks_uninstall_with_opts(
     main_dir: &Path,
     policy: &Policy,
     include_elevated: bool,
+    include_digest_task: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
-    let specs = build_default_task_specs(main_dir, policy, include_elevated);
+    let specs =
+        build_task_specs_with_digest(main_dir, policy, include_elevated, include_digest_task);
     let mut registered = Vec::new();
     let mut skipped = Vec::new();
     let mut errors = Vec::new();

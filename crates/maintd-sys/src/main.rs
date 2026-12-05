@@ -236,6 +236,7 @@ struct UsnTelemetryBatch {
 
 struct UsnDirtyTracker {
     prev_heads: std::collections::HashMap<String, maint_win32::usn_journal::UsnJournalHead>,
+    refs_watchers: Vec<(String, maint_win32::RefsDirWatcher)>,
     sticky_dirty_prefixes: Vec<(String, u8)>,
     ring: maint_win32::LockFreeRing<maint_win32::KernelEventSample, 64>,
 }
@@ -244,8 +245,31 @@ impl UsnDirtyTracker {
     fn new() -> Self {
         Self {
             prev_heads: std::collections::HashMap::new(),
+            refs_watchers: Vec::new(),
             sticky_dirty_prefixes: Vec::new(),
             ring: maint_win32::LockFreeRing::new(),
+        }
+    }
+
+    fn ensure_refs_watchers(&mut self, vols: &[maint_win32::VolumeSpaceInfo]) {
+        let desired: Vec<String> = vols
+            .iter()
+            .filter(|v| v.fs.eq_ignore_ascii_case("refs"))
+            .map(|v| v.drive.clone())
+            .collect();
+        self.refs_watchers
+            .retain(|(drv, _)| desired.iter().any(|d| d.eq_ignore_ascii_case(drv)));
+        for drv in desired {
+            if !self
+                .refs_watchers
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&drv))
+            {
+                let root = Path::new(&drv);
+                if let Some(w) = maint_win32::RefsDirWatcher::start(root) {
+                    self.refs_watchers.push((drv, w));
+                }
+            }
         }
     }
 
@@ -269,12 +293,19 @@ impl UsnDirtyTracker {
     }
 
     fn collect(&mut self, sys_drive: &str) -> UsnTelemetryBatch {
+        let (batch, _) = self.collect_with_delta(sys_drive);
+        batch
+    }
+
+    fn collect_with_delta(&mut self, sys_drive: &str) -> (UsnTelemetryBatch, bool) {
         let sys_head = maint_win32::usn_journal::query_ntfs_usn_head(sys_drive);
+        let all_vols = maint_win32::filesystem_ntfs::query_fixed_volumes();
+        self.ensure_refs_watchers(&all_vols);
         let fixed_ntfs: Vec<String> = {
-            let mut list: Vec<String> = maint_win32::filesystem_ntfs::query_fixed_volumes()
-                .into_iter()
+            let mut list: Vec<String> = all_vols
+                .iter()
                 .filter(|v| v.fs.eq_ignore_ascii_case("ntfs"))
-                .map(|v| v.drive)
+                .map(|v| v.drive.clone())
                 .collect();
             if list.is_empty() {
                 list.push(sys_drive.to_owned());
@@ -302,7 +333,7 @@ impl UsnDirtyTracker {
                         &drv,
                         prev.next_usn,
                         now_h.journal_id,
-                        1024,
+                        4096,
                     ) {
                         // Step monotonically only to `summary.next_usn` so unread records aren't skipped.
                         now_h.next_usn = summary.next_usn.max(prev.next_usn);
@@ -322,6 +353,22 @@ impl UsnDirtyTracker {
                 }
             }
             self.prev_heads.insert(drv, now_h);
+        }
+        // Merge non-blocking ReFS `ReadDirectoryChangesW` dirty directory notifications cleanly.
+        let mut refs_dirty_total = 0usize;
+        for (_drv, watcher) in &mut self.refs_watchers {
+            let refs_dirty = watcher.poll_dirty_prefixes(32);
+            if !refs_dirty.is_empty() {
+                any_wrap_or_dirty = true;
+                refs_dirty_total = refs_dirty_total.saturating_add(refs_dirty.len());
+                newly_dirty.extend(refs_dirty);
+            }
+        }
+        if refs_dirty_total > 0 {
+            self.record_event(
+                maint_win32::KernelEventKind::UsnDirtyTick,
+                refs_dirty_total.min(u32::MAX as usize) as u32,
+            );
         }
         // Decay existing sticky prefixes independently per tick so old unrelated prefixes expire naturally.
         self.sticky_dirty_prefixes.retain_mut(|(_, ttl)| {
@@ -346,7 +393,7 @@ impl UsnDirtyTracker {
         }
         let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
         let effective_head = self.prev_heads.get(sys_drive).copied().or(sys_head);
-        UsnTelemetryBatch {
+        let batch = UsnTelemetryBatch {
             usn_journal: effective_head,
             dirty_prefixes: self
                 .sticky_dirty_prefixes
@@ -356,7 +403,8 @@ impl UsnDirtyTracker {
             ring_drained,
             last_event_kind,
             last_event_qpc,
-        }
+        };
+        (batch, any_wrap_or_dirty)
     }
 }
 
@@ -835,6 +883,8 @@ fn main() {
     }
     let mut last_wake_utc: Option<String> = None;
     let mut usn_tracker = UsnDirtyTracker::new();
+    let mut last_usn_micro = Instant::now();
+    const USN_MICRO_POLL_SEC: u64 = 20;
     let init_telem = usn_tracker.collect(&policy.resolved_system_drive());
 
     write_sys_state_snapshot(
@@ -995,31 +1045,38 @@ fn main() {
             state_changed = true;
         }
         if !bridge_enabled {
-            if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
-                let telem = usn_tracker.collect(&policy.resolved_system_drive());
-                write_sys_state_snapshot(
-                    &state_path,
-                    &SysStateSnap {
-                        uptime_sec: started_at.elapsed().as_secs(),
-                        status: "idle_disabled",
-                        bridge_enabled: false,
-                        bridge_port,
-                        upstream_port,
-                        port_ready: None,
-                        rapid_fails: 0,
-                        fault_notified: false,
-                        boot_time_utc: &boot_time_utc,
-                        clean_shutdown: false,
-                        last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
-                        last_wake_utc: last_wake_utc.as_deref(),
-                        last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
-                        mem_rescue_count,
-                        config_generation: cfg_generation,
-                        hot_reload_lkg,
-                        telemetry: &telem,
-                    },
-                );
-                last_snap = Instant::now();
+            let need_micro_usn = last_usn_micro.elapsed().as_secs() >= USN_MICRO_POLL_SEC;
+            if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || need_micro_usn
+            {
+                let (telem, dirty_hit) =
+                    usn_tracker.collect_with_delta(&policy.resolved_system_drive());
+                last_usn_micro = Instant::now();
+                if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || dirty_hit
+                {
+                    write_sys_state_snapshot(
+                        &state_path,
+                        &SysStateSnap {
+                            uptime_sec: started_at.elapsed().as_secs(),
+                            status: "idle_disabled",
+                            bridge_enabled: false,
+                            bridge_port,
+                            upstream_port,
+                            port_ready: None,
+                            rapid_fails: 0,
+                            fault_notified: false,
+                            boot_time_utc: &boot_time_utc,
+                            clean_shutdown: false,
+                            last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+                            last_wake_utc: last_wake_utc.as_deref(),
+                            last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
+                            mem_rescue_count,
+                            config_generation: cfg_generation,
+                            hot_reload_lkg,
+                            telemetry: &telem,
+                        },
+                    );
+                    last_snap = Instant::now();
+                }
             }
             if last_hb.elapsed().as_secs() >= hb_sec {
                 append_svc_log(
@@ -1038,7 +1095,7 @@ fn main() {
                 &reload_ev,
                 &mem_rescue_ev,
                 &tz_sync_ev,
-                stable_poll_ms,
+                stable_poll_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),
             );
             continue;
         }
@@ -1298,31 +1355,36 @@ fn main() {
             }
         }
 
-        if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
-            let telem = usn_tracker.collect(&policy.resolved_system_drive());
-            write_sys_state_snapshot(
-                &state_path,
-                &SysStateSnap {
-                    uptime_sec: started_at.elapsed().as_secs(),
-                    status: "online",
-                    bridge_enabled,
-                    bridge_port,
-                    upstream_port,
-                    port_ready: last_port_ready,
-                    rapid_fails,
-                    fault_notified,
-                    boot_time_utc: &boot_time_utc,
-                    clean_shutdown: false,
-                    last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
-                    last_wake_utc: last_wake_utc.as_deref(),
-                    last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
-                    mem_rescue_count,
-                    config_generation: cfg_generation,
-                    hot_reload_lkg,
-                    telemetry: &telem,
-                },
-            );
-            last_snap = Instant::now();
+        let need_micro_usn = last_usn_micro.elapsed().as_secs() >= USN_MICRO_POLL_SEC;
+        if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || need_micro_usn {
+            let (telem, dirty_hit) =
+                usn_tracker.collect_with_delta(&policy.resolved_system_drive());
+            last_usn_micro = Instant::now();
+            if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || dirty_hit {
+                write_sys_state_snapshot(
+                    &state_path,
+                    &SysStateSnap {
+                        uptime_sec: started_at.elapsed().as_secs(),
+                        status: "online",
+                        bridge_enabled,
+                        bridge_port,
+                        upstream_port,
+                        port_ready: last_port_ready,
+                        rapid_fails,
+                        fault_notified,
+                        boot_time_utc: &boot_time_utc,
+                        clean_shutdown: false,
+                        last_clean_shutdown_utc: last_clean_shutdown_utc.as_deref(),
+                        last_wake_utc: last_wake_utc.as_deref(),
+                        last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
+                        mem_rescue_count,
+                        config_generation: cfg_generation,
+                        hot_reload_lkg,
+                        telemetry: &telem,
+                    },
+                );
+                last_snap = Instant::now();
+            }
         }
         if last_hb.elapsed().as_secs() >= hb_sec {
             let up_ok = test_socks5_upstream("127.0.0.1", upstream_port, 400);
@@ -1344,7 +1406,7 @@ fn main() {
             &reload_ev,
             &mem_rescue_ev,
             &tz_sync_ev,
-            next_wait_ms,
+            next_wait_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),
         );
     }
 

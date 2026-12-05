@@ -205,7 +205,7 @@ pub fn read_usn_dirty_parents(
     let mut cur_usn = since_usn;
     let mut records_read = 0usize;
     let mut frns: BTreeSet<u64> = BTreeSet::new();
-    let rec_cap = max_records.clamp(16, 4096);
+    let rec_cap = max_records.clamp(16, 16_384);
 
     loop {
         query.StartUsn = cur_usn;
@@ -266,22 +266,22 @@ pub fn read_usn_dirty_parents(
                 frns.insert(rec.ParentFileReferenceNumber);
             }
             records_read += 1;
-            if records_read >= rec_cap || frns.len() >= 128 {
+            if records_read >= rec_cap || frns.len() >= 256 {
                 break;
             }
             off += rlen;
         }
-        if records_read >= rec_cap || frns.len() >= 128 || valid_bytes < buf_bytes / 2 {
+        if records_read >= rec_cap || frns.len() >= 256 || valid_bytes < buf_bytes / 2 {
             break;
         }
     }
 
     let mut wide_buf = maint_core::global_u16_scratch_pool().acquire();
     let mut dirty_set: BTreeSet<String> = BTreeSet::new();
-    for &frn in frns.iter().take(48) {
+    for &frn in frns.iter().take(96) {
         if let Some(p) = resolve_dir_frn_path(h, frn, &mut wide_buf) {
             dirty_set.insert(p);
-            if dirty_set.len() >= 24 {
+            if dirty_set.len() >= 64 {
                 break;
             }
         }
@@ -291,7 +291,7 @@ pub fn read_usn_dirty_parents(
         let _ = CloseHandle(h);
     }
 
-    let incomplete = records_read >= rec_cap || frns.len() >= 128;
+    let incomplete = records_read >= rec_cap || frns.len() >= 256;
     Some(UsnDirtySummary {
         journal_id,
         next_usn: cur_usn,
@@ -341,8 +341,30 @@ impl std::hash::Hasher for FrnIdHasher {
     }
 }
 
+/// Options for NTFS `$MFT` streaming enumeration (`FSCTL_ENUM_USN_DATA`).
+#[derive(Debug, Clone, Copy)]
+pub struct MftEnumOptions {
+    pub max_records: usize,
+    pub skip_system_noise: bool,
+}
+
+impl Default for MftEnumOptions {
+    fn default() -> Self {
+        Self {
+            max_records: 5_000_000,
+            skip_system_noise: true,
+        }
+    }
+}
+
+fn is_mft_noise_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("$Extend")
+        || name.eq_ignore_ascii_case("$Recycle.Bin")
+        || name.eq_ignore_ascii_case("System Volume Information")
+}
+
 /// Reconstruct file paths on NTFS drive `drv_letter` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`).
-fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<MftFrnFileEntry>> {
+fn enum_ntfs_mft_drive_raw(drv_letter: char, opts: MftEnumOptions) -> Option<Vec<MftFrnFileEntry>> {
     use std::hash::BuildHasherDefault;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -371,7 +393,11 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
     type FrnMap = HashMap<u64, (u64, maint_core::CompactName), BuildHasherDefault<FrnIdHasher>>;
     let mut dir_nodes: FrnMap = HashMap::with_capacity_and_hasher(16_384, Default::default());
     let mut raw_files: Vec<(u64, maint_core::CompactName, u64, u32)> = Vec::with_capacity(32_768);
-    let rec_cap = max_records.clamp(1024, 1_500_000);
+    let rec_cap = if opts.max_records == 0 {
+        usize::MAX
+    } else {
+        opts.max_records.clamp(1024, 20_000_000)
+    };
     let mut seen_records = 0usize;
     let mut hit_rec_cap = false;
 
@@ -451,7 +477,9 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, max_records: usize) -> Option<Vec<M
                     let frn = rec.FileReferenceNumber;
                     let pfrn = rec.ParentFileReferenceNumber;
                     if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        dir_nodes.insert(frn, (pfrn, cname));
+                        if !opts.skip_system_noise || !is_mft_noise_dir_name(cname.as_str()) {
+                            dir_nodes.insert(frn, (pfrn, cname));
+                        }
                     } else {
                         raw_files.push((pfrn, cname, frn, rec.FileAttributes));
                     }
@@ -608,21 +636,43 @@ pub fn enum_ntfs_mft_frn_index_cached(
     max_records: usize,
     ttl_sec: f64,
 ) -> Option<Vec<MftFrnFileEntry>> {
+    enum_ntfs_mft_frn_index_with_opts(
+        root,
+        MftEnumOptions {
+            max_records,
+            skip_system_noise: true,
+        },
+        ttl_sec,
+    )
+}
+
+/// TTL-cached NTFS `$MFT` enumeration with explicit [`MftEnumOptions`].
+#[must_use]
+pub fn enum_ntfs_mft_frn_index_with_opts(
+    root: &std::path::Path,
+    opts: MftEnumOptions,
+    ttl_sec: f64,
+) -> Option<Vec<MftFrnFileEntry>> {
     static MFT_REFRESH_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let req_cap = if opts.max_records == 0 {
+        usize::MAX
+    } else {
+        opts.max_records
+    };
     if ttl_sec > 0.0 {
-        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, max_records, ttl_sec) {
+        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, req_cap, ttl_sec) {
             return Some(hit);
         }
     }
     let refresh_mtx = MFT_REFRESH_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let _refresh_guard = refresh_mtx.lock().ok();
     if ttl_sec > 0.0 {
-        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, max_records, ttl_sec) {
+        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, req_cap, ttl_sec) {
             return Some(hit);
         }
     }
     let (drv, root_norm_low) = parse_drive_and_root_norm(root)?;
-    let entries = enum_ntfs_mft_drive_raw(drv, max_records)?;
+    let entries = enum_ntfs_mft_drive_raw(drv, opts)?;
     let arc = Arc::new(entries);
     if ttl_sec > 0.0 {
         let cache = MFT_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -630,10 +680,230 @@ pub fn enum_ntfs_mft_frn_index_cached(
             if guard.len() >= 2 && !guard.contains_key(&drv) {
                 guard.clear();
             }
-            guard.insert(drv, (Instant::now(), max_records, Arc::clone(&arc)));
+            guard.insert(drv, (Instant::now(), req_cap, Arc::clone(&arc)));
         }
     }
     Some(filter_mft_entries_for_root(&arc, &root_norm_low))
+}
+
+/// Asynchronous Win32 `ReadDirectoryChangesW` watcher giving ReFS / Dev Drive volumes incremental dirty-prefix awareness.
+pub struct RefsDirWatcher {
+    root: std::path::PathBuf,
+    dir_handle: HANDLE,
+    event_handle: HANDLE,
+    overlapped: std::pin::Pin<Box<windows_sys::Win32::System::IO::OVERLAPPED>>,
+    buffer: std::pin::Pin<Box<[u32; 4096]>>,
+    pending_read: bool,
+}
+
+// SAFETY: handles are kernel objects synchronized solely by single owner `&mut self` (never shared across threads).
+unsafe impl Send for RefsDirWatcher {}
+
+impl RefsDirWatcher {
+    /// Open an asynchronous recursive `ReadDirectoryChangesW` watcher on `root`.
+    #[must_use]
+    pub fn start(root: &std::path::Path) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        if !root.is_dir() {
+            return None;
+        }
+        let wide = crate::filesystem_ntfs::to_extended_wide(root);
+        // SAFETY: directory handle opened with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED` for async directory notifications.
+        let dir_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null() {
+            return None;
+        }
+        // SAFETY: unnamed manual-reset event (`bManualReset = 1`) for `OVERLAPPED` completion polling.
+        let event_handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event_handle.is_null() {
+            unsafe {
+                let _ = CloseHandle(dir_handle);
+            }
+            return None;
+        }
+        let mut overlapped = Box::pin(windows_sys::Win32::System::IO::OVERLAPPED::default());
+        overlapped.hEvent = event_handle;
+        let mut watcher = Self {
+            root: root.to_path_buf(),
+            dir_handle,
+            event_handle,
+            overlapped,
+            buffer: Box::pin([0u32; 4096]),
+            pending_read: false,
+        };
+        if !watcher.arm_read() {
+            return None;
+        }
+        Some(watcher)
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    fn arm_read(&mut self) -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING};
+        use windows_sys::Win32::Storage::FileSystem::{
+            ReadDirectoryChangesW, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        };
+        use windows_sys::Win32::System::Threading::ResetEvent;
+
+        if self.pending_read {
+            return true;
+        }
+        unsafe {
+            let _ = ResetEvent(self.event_handle);
+        }
+        *self.overlapped = windows_sys::Win32::System::IO::OVERLAPPED {
+            hEvent: self.event_handle,
+            ..Default::default()
+        };
+        let buf_bytes = (self.buffer.len() * std::mem::size_of::<u32>()) as u32;
+        let mut bytes_ret = 0u32;
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SIZE;
+        // SAFETY: `self.buffer` and `self.overlapped` are heap-pinned for the lifetime of the IO and cancelled cleanly in `Drop`.
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                self.dir_handle,
+                self.buffer.as_mut_ptr().cast(),
+                buf_bytes,
+                1,
+                filter,
+                &mut bytes_ret,
+                &raw mut *self.overlapped,
+                None,
+            )
+        };
+        if ok != 0 {
+            self.pending_read = true;
+            return true;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            self.pending_read = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blocking poll draining changed relative parent directory paths (`root\sub`), re-arming automatically.
+    pub fn poll_dirty_prefixes(&mut self, max_items: usize) -> Vec<String> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_INFORMATION;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+
+        if !self.pending_read && !self.arm_read() {
+            return Vec::new();
+        }
+        // SAFETY: zero-timeout poll on manual-reset OVERLAPPED event.
+        let signalled = unsafe { WaitForSingleObject(self.event_handle, 0) } == WAIT_OBJECT_0;
+        if !signalled {
+            return Vec::new();
+        }
+        let mut transferred = 0u32;
+        // SAFETY: `self.overlapped` completed (event signalled); wait=0 completes immediately.
+        let ok = unsafe {
+            GetOverlappedResult(
+                self.dir_handle,
+                &raw const *self.overlapped,
+                &mut transferred,
+                0,
+            )
+        };
+        self.pending_read = false;
+
+        let mut dirs = BTreeSet::new();
+        if ok != 0 && transferred > 0 {
+            let max_bytes =
+                (transferred as usize).min(self.buffer.len() * std::mem::size_of::<u32>());
+            // SAFETY: `self.buffer` filled up to `max_bytes` by kernel IO completion.
+            let view =
+                unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), max_bytes) };
+            let mut off = 0usize;
+            while off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) <= max_bytes {
+                // SAFETY: header bounds verified above; `read_unaligned` prevents alignment UB.
+                let info = unsafe {
+                    std::ptr::read_unaligned(
+                        view.as_ptr().add(off).cast::<FILE_NOTIFY_INFORMATION>(),
+                    )
+                };
+                let fn_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                let fn_bytes = info.FileNameLength as usize;
+                if fn_off + fn_bytes <= max_bytes && fn_bytes >= 2 {
+                    let wchar_cnt = fn_bytes / 2;
+                    let mut wide = Vec::with_capacity(wchar_cnt);
+                    for i in 0..wchar_cnt {
+                        wide.push(u16::from_le_bytes([
+                            view[fn_off + i * 2],
+                            view[fn_off + i * 2 + 1],
+                        ]));
+                    }
+                    let rel = String::from_utf16_lossy(&wide);
+                    let full = self.root.join(&rel);
+                    let dir_str = full
+                        .parent()
+                        .unwrap_or(&self.root)
+                        .to_string_lossy()
+                        .into_owned();
+                    dirs.insert(dir_str);
+                    if dirs.len() >= max_items.max(1) {
+                        break;
+                    }
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                off = off.saturating_add(info.NextEntryOffset as usize);
+            }
+        } else if ok == 0 {
+            dirs.insert(self.root.to_string_lossy().into_owned());
+        }
+        let _ = self.arm_read();
+        dirs.into_iter().collect()
+    }
+}
+
+impl Drop for RefsDirWatcher {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        if self.pending_read {
+            // SAFETY: cancel pending overlapped ReadDirectoryChangesW before pinned buffers drop.
+            unsafe {
+                let _ = CancelIoEx(self.dir_handle, &raw const *self.overlapped);
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(
+                    self.dir_handle,
+                    &raw const *self.overlapped,
+                    &mut ignored,
+                    1,
+                );
+            }
+        }
+        // SAFETY: close handles opened in `start`.
+        unsafe {
+            let _ = CloseHandle(self.event_handle);
+            let _ = CloseHandle(self.dir_handle);
+        }
+    }
 }
 
 /// Reconstruct file paths under `root` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`)
@@ -657,5 +927,28 @@ mod tests {
         assert!(query_ntfs_usn_head("invalid").is_none());
         // On host C:, either returns valid head (when elevated) or None (Medium IL).
         let _ = query_ntfs_usn_head("C:");
+    }
+
+    #[test]
+    fn refs_dir_watcher_reports_file_writes_and_drops_cleanly() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let sub = td.path().join("pkg");
+        let _ = std::fs::create_dir_all(&sub);
+        let Some(mut watcher) = RefsDirWatcher::start(td.path()) else {
+            return;
+        };
+        let _ = std::fs::write(sub.join("hello.txt"), b"world");
+        let mut saw_sub = false;
+        for _ in 0..10 {
+            let dirty = watcher.poll_dirty_prefixes(16);
+            if dirty.iter().any(|p| p.to_ascii_lowercase().contains("pkg")) {
+                saw_sub = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_sub);
     }
 }

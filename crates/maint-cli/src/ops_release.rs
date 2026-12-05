@@ -852,6 +852,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             cleanup_legacy_shims: false,
             install_tasks: false,
             include_elevated_tasks: false,
+            with_statistics: false,
+            without_statistics: false,
             run_bench: false,
             rollback: false,
             force_restart_daemons: false,

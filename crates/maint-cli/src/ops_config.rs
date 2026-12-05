@@ -1,0 +1,637 @@
+use maint_core::config::session_cfg::{
+    default_agent_catalog_doc, load_agent_catalog_doc, AgentCatalogDoc,
+};
+use maint_core::config::{
+    local_overlay_path, merge_json_overlay, DnsDohConfig, ElevationRegistry, GovernanceMatrix,
+    LoggingPolicy, PortsConfig,
+};
+use maint_core::pool::{
+    apply_json_pointer_value, global_doh_cache, global_governance_cache,
+    global_logging_policy_cache, global_policy_pool, global_ports_cache, read_json_pointer_value,
+    reset_config_local_overlay, update_config_local_overlay,
+};
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::{is_shallow_system_root, sha256_hex_bytes, HomePaths, MaintError, Policy, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigTargetKind {
+    Policy,
+    LoggingPolicy,
+    Ports,
+    DnsDoh,
+    AgentCatalog,
+    GovernanceMatrix,
+    ElevationRegistry,
+}
+
+impl ConfigTargetKind {
+    pub const ALL: [Self; 7] = [
+        Self::Policy,
+        Self::LoggingPolicy,
+        Self::Ports,
+        Self::DnsDoh,
+        Self::AgentCatalog,
+        Self::GovernanceMatrix,
+        Self::ElevationRegistry,
+    ];
+
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::LoggingPolicy => "logging_policy",
+            Self::Ports => "ports",
+            Self::DnsDoh => "dns_doh",
+            Self::AgentCatalog => "agent_catalog",
+            Self::GovernanceMatrix => "governance_matrix",
+            Self::ElevationRegistry => "elevation_registry",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "policy" | "policy.json" => Ok(Self::Policy),
+            "logging_policy" | "logging" | "logging-policy" | "logging-policy.json" => {
+                Ok(Self::LoggingPolicy)
+            }
+            "ports" | "ports.json" => Ok(Self::Ports),
+            "dns_doh" | "dns-doh" | "doh" | "dns-doh-config.json" => Ok(Self::DnsDoh),
+            "agent_catalog" | "agent-catalog" | "agent-catalog.json" => Ok(Self::AgentCatalog),
+            "governance_matrix" | "governance-matrix" | "governance-matrix.json" => {
+                Ok(Self::GovernanceMatrix)
+            }
+            "elevation_registry" | "elevation-registry" | "elevation-registry.json" => {
+                Ok(Self::ElevationRegistry)
+            }
+            other => Err(MaintError::InvalidConfig(format!(
+                "unknown config target `{other}` (expected policy|logging_policy|ports|dns_doh|agent_catalog|governance_matrix|elevation_registry)"
+            ))),
+        }
+    }
+}
+
+fn resolve_target_paths(main_dir: &Path, target: ConfigTargetKind) -> (PathBuf, PathBuf) {
+    let hp = HomePaths::new(main_dir);
+    let pol_opt = global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| s.policy);
+    let base = match target {
+        ConfigTargetKind::Policy => hp.policy(),
+        ConfigTargetKind::LoggingPolicy => hp.logging_policy(),
+        ConfigTargetKind::Ports => pol_opt.as_deref().map_or_else(
+            || hp.ports_config(),
+            |p| p.resolved_proxy_setup_dir_in(main_dir).join("ports.json"),
+        ),
+        ConfigTargetKind::DnsDoh => pol_opt.as_deref().map_or_else(
+            || hp.dns_doh_config(),
+            |p| {
+                p.resolved_proxy_setup_dir_in(main_dir)
+                    .join("dns-doh-config.json")
+            },
+        ),
+        ConfigTargetKind::AgentCatalog => hp.agent_catalog(),
+        ConfigTargetKind::GovernanceMatrix => hp.governance_matrix(),
+        ConfigTargetKind::ElevationRegistry => hp.elevation_registry(),
+    };
+    let local = local_overlay_path(&base).unwrap_or_else(|| match target {
+        ConfigTargetKind::Policy => hp.policy_local(),
+        ConfigTargetKind::LoggingPolicy => hp.logging_policy_local(),
+        ConfigTargetKind::Ports => hp.ports_config_local(),
+        ConfigTargetKind::DnsDoh => hp.dns_doh_config_local(),
+        ConfigTargetKind::AgentCatalog => hp.agent_catalog_local(),
+        ConfigTargetKind::GovernanceMatrix => hp.governance_matrix_local(),
+        ConfigTargetKind::ElevationRegistry => hp.elevation_registry_local(),
+    });
+    (base, local)
+}
+
+fn load_base_json(main_dir: &Path, target: ConfigTargetKind, base_path: &Path) -> Result<Value> {
+    if base_path.is_file() {
+        return read_json_no_bom(base_path);
+    }
+    let val = match target {
+        ConfigTargetKind::Policy => serde_json::to_value(Policy::default())?,
+        ConfigTargetKind::LoggingPolicy => serde_json::to_value(LoggingPolicy::default())?,
+        ConfigTargetKind::Ports => serde_json::to_value(PortsConfig::default())?,
+        ConfigTargetKind::DnsDoh => serde_json::to_value(DnsDohConfig::default())?,
+        ConfigTargetKind::AgentCatalog => serde_json::to_value(default_agent_catalog_doc())?,
+        ConfigTargetKind::GovernanceMatrix => {
+            serde_json::to_value(GovernanceMatrix::default_baseline())?
+        }
+        ConfigTargetKind::ElevationRegistry => {
+            serde_json::to_value(ElevationRegistry::default_for_capabilities(false, main_dir))?
+        }
+    };
+    Ok(val)
+}
+
+fn load_overlay_json(local_path: &Path) -> Result<Value> {
+    if local_path.is_file() {
+        read_json_no_bom(local_path)
+    } else {
+        Ok(json!({}))
+    }
+}
+
+fn validate_merged_target(
+    main_dir: &Path,
+    target: ConfigTargetKind,
+    merged: &Value,
+    prev_effective: &Value,
+) -> Result<()> {
+    match target {
+        ConfigTargetKind::Policy => {
+            let next: Policy = serde_json::from_value(merged.clone())?;
+            next.validate()?;
+            next.require_mutation_safelist()?;
+            // Enforce immutable baseline prefixes (`C:\Windows`, `C:\Program Files`, etc.).
+            if let Ok(prev) = serde_json::from_value::<Policy>(prev_effective.clone()) {
+                let next_lower: BTreeSet<String> = next
+                    .protected_prefixes
+                    .iter()
+                    .map(|p| p.trim().to_ascii_lowercase())
+                    .collect();
+                for critical in &prev.protected_prefixes {
+                    let norm = critical.trim().to_ascii_lowercase();
+                    if (norm.contains("windows")
+                        || norm.contains("program files")
+                        || norm.contains("maintenance"))
+                        && !next_lower.contains(&norm)
+                    {
+                        return Err(MaintError::ProtectedPath {
+                            path: format!(
+                                "protected_prefixes:{critical} (cannot remove via MCP/CLI config override)"
+                            ),
+                        });
+                    }
+                }
+            }
+            for root in &next.code_roots {
+                if is_shallow_system_root(Path::new(root)) {
+                    return Err(MaintError::ProtectedPath {
+                        path: format!("code_roots:{root} (unsafe shallow/system root)"),
+                    });
+                }
+            }
+        }
+        ConfigTargetKind::LoggingPolicy => {
+            let next: LoggingPolicy = serde_json::from_value(merged.clone())?;
+            next.validate()?;
+        }
+        ConfigTargetKind::Ports => {
+            let next: PortsConfig = serde_json::from_value(merged.clone())?;
+            let mut seen_ports = BTreeSet::new();
+            for (name, role) in &next.roles {
+                if role.port > 0 && !seen_ports.insert(role.port) {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "duplicate static port {} on role `{name}`",
+                        role.port
+                    )));
+                }
+            }
+        }
+        ConfigTargetKind::DnsDoh => {
+            let next: DnsDohConfig = serde_json::from_value(merged.clone())?;
+            for tmpl in [&next.template, &next.ipv6_template] {
+                if !tmpl.trim().is_empty() && !tmpl.trim_start().starts_with("https://") {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "dns_doh DoH template must start with `https://` (got `{tmpl}`)"
+                    )));
+                }
+            }
+            for ep in &next.rotation.sets {
+                if !ep.template.trim().is_empty()
+                    && !ep.template.trim_start().starts_with("https://")
+                {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "dns_doh.rotation.sets `{}` template must start with `https://` (got `{}`)",
+                        ep.server, ep.template
+                    )));
+                }
+            }
+        }
+        ConfigTargetKind::AgentCatalog => {
+            let next: AgentCatalogDoc = serde_json::from_value(merged.clone())?;
+            for ad in &next.adapters {
+                if ad.id.trim().is_empty() {
+                    return Err(MaintError::InvalidConfig(
+                        "agent_catalog.adapters[].id must not be empty".to_owned(),
+                    ));
+                }
+                for rr in &ad.reclaim_rules {
+                    if rr.id.trim().is_empty() {
+                        return Err(MaintError::InvalidConfig(format!(
+                            "agent_catalog.adapters[{}].reclaim_rules[].id must not be empty",
+                            ad.id
+                        )));
+                    }
+                }
+            }
+        }
+        ConfigTargetKind::GovernanceMatrix => {
+            let next: GovernanceMatrix = serde_json::from_value(merged.clone())?;
+            if next.constraints.len() < 20 {
+                return Err(MaintError::InvalidConfig(format!(
+                    "governance_matrix must retain at least 20 baseline constraints (got {})",
+                    next.constraints.len()
+                )));
+            }
+        }
+        ConfigTargetKind::ElevationRegistry => {
+            let next: ElevationRegistry = serde_json::from_value(merged.clone())?;
+            if let Ok(prev) = serde_json::from_value::<ElevationRegistry>(prev_effective.clone()) {
+                let next_highest: BTreeSet<String> = next
+                    .tiers
+                    .tier1_scheduled_highest
+                    .iter()
+                    .map(|t| t.task_name.trim().to_ascii_lowercase())
+                    .collect();
+                for req in &prev.tiers.tier1_scheduled_highest {
+                    let k = req.task_name.trim().to_ascii_lowercase();
+                    if !k.is_empty() && !next_highest.contains(&k) {
+                        return Err(MaintError::ProtectedPath {
+                            path: format!(
+                                "elevation_registry:{} (cannot remove existing highest-privilege task)",
+                                req.task_name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _ = main_dir;
+    Ok(())
+}
+
+fn invalidate_target_cache(main_dir: &Path, target: ConfigTargetKind, base_path: &Path) {
+    match target {
+        ConfigTargetKind::Policy => {
+            let _ = global_policy_pool().force_reload(main_dir);
+        }
+        ConfigTargetKind::LoggingPolicy => {
+            global_logging_policy_cache().invalidate(main_dir);
+        }
+        ConfigTargetKind::Ports => {
+            global_ports_cache().invalidate(base_path);
+        }
+        ConfigTargetKind::DnsDoh => {
+            global_doh_cache().invalidate(base_path);
+        }
+        ConfigTargetKind::GovernanceMatrix => {
+            global_governance_cache().invalidate(base_path);
+        }
+        ConfigTargetKind::AgentCatalog | ConfigTargetKind::ElevationRegistry => {}
+    }
+}
+
+fn compute_top_level_diff(before: &Value, after: &Value) -> Vec<Value> {
+    let mut diffs = Vec::new();
+    let empty = Map::new();
+    let b_map = before.as_object().unwrap_or(&empty);
+    let a_map = after.as_object().unwrap_or(&empty);
+    let mut keys: BTreeSet<&String> = b_map.keys().collect();
+    keys.extend(a_map.keys());
+    for k in keys {
+        let bv = b_map.get(k);
+        let av = a_map.get(k);
+        if bv != av {
+            diffs.push(json!({
+                "key": k,
+                "changed": true,
+                "hadBefore": bv.is_some(),
+                "hasAfter": av.is_some(),
+            }));
+        }
+    }
+    diffs
+}
+
+pub(crate) fn config_inventory(main_dir: &Path) -> Result<Value> {
+    let mut targets = Vec::with_capacity(ConfigTargetKind::ALL.len());
+    for t in ConfigTargetKind::ALL {
+        let (base_p, local_p) = resolve_target_paths(main_dir, t);
+        let mut eff = load_base_json(main_dir, t, &base_p)?;
+        let ov = load_overlay_json(&local_p)?;
+        merge_json_overlay(&mut eff, ov);
+        let eff_bytes = serde_json::to_vec(&eff).unwrap_or_default();
+        let sections: Vec<String> = eff
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        targets.push(json!({
+            "target": t.id(),
+            "basePath": base_p.display().to_string(),
+            "baseExists": base_p.is_file(),
+            "localOverlayPath": local_p.display().to_string(),
+            "localOverlayExists": local_p.is_file(),
+            "sha256": sha256_hex_bytes(&eff_bytes),
+            "sectionsCount": sections.len(),
+            "topSections": sections,
+            "hotReloadable": true,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "mainDir": main_dir.display().to_string(),
+        "targets": targets,
+    }))
+}
+
+pub(crate) fn config_get(
+    main_dir: &Path,
+    target_raw: &str,
+    pointer: Option<&str>,
+    view: &str,
+) -> Result<Value> {
+    let target = ConfigTargetKind::parse(target_raw)?;
+    let (base_p, local_p) = resolve_target_paths(main_dir, target);
+    let root = match view.trim().to_ascii_lowercase().as_str() {
+        "base" => load_base_json(main_dir, target, &base_p)?,
+        "local_overlay" | "local" | "overlay" => load_overlay_json(&local_p)?,
+        _ => {
+            if target == ConfigTargetKind::AgentCatalog {
+                serde_json::to_value(load_agent_catalog_doc(Some(main_dir))?)?
+            } else {
+                let mut eff = load_base_json(main_dir, target, &base_p)?;
+                let ov = load_overlay_json(&local_p)?;
+                merge_json_overlay(&mut eff, ov);
+                eff
+            }
+        }
+    };
+    let ptr = pointer.map(str::trim).unwrap_or("");
+    let val = if ptr.is_empty() {
+        root
+    } else {
+        read_json_pointer_value(&root, ptr)
+            .cloned()
+            .ok_or_else(|| {
+                MaintError::InvalidConfig(format!(
+                    "JSON pointer `{ptr}` not found in target `{}`",
+                    target.id()
+                ))
+            })?
+    };
+    Ok(json!({
+        "ok": true,
+        "target": target.id(),
+        "view": view,
+        "pointer": if ptr.is_empty() { "/" } else { ptr },
+        "basePath": base_p.display().to_string(),
+        "localOverlayPath": local_p.display().to_string(),
+        "localOverlayExists": local_p.is_file(),
+        "value": val,
+    }))
+}
+
+pub(crate) fn config_patch_or_set(
+    main_dir: &Path,
+    target_raw: &str,
+    pointer: Option<&str>,
+    value: Value,
+    merge_objects: bool,
+    dry_run: bool,
+    approve: bool,
+) -> Result<Value> {
+    let target = ConfigTargetKind::parse(target_raw)?;
+    let (base_p, local_p) = resolve_target_paths(main_dir, target);
+    let base_val = load_base_json(main_dir, target, &base_p)?;
+    let mut prev_eff = base_val.clone();
+    let prev_ov = load_overlay_json(&local_p)?;
+    merge_json_overlay(&mut prev_eff, prev_ov.clone());
+
+    let ptr = pointer.map(str::trim).unwrap_or("");
+    let mut next_ov = prev_ov;
+    apply_json_pointer_value(&mut next_ov, ptr, value.clone(), merge_objects)?;
+    let mut next_eff = base_val;
+    merge_json_overlay(&mut next_eff, next_ov);
+
+    validate_merged_target(main_dir, target, &next_eff, &prev_eff)?;
+    let diffs = compute_top_level_diff(&prev_eff, &next_eff);
+
+    let mutated = !dry_run && approve;
+    if mutated {
+        if local_p.is_file() {
+            let bak = local_p.with_extension("json.bak");
+            if let Ok(raw) = std::fs::read_to_string(&local_p) {
+                let _ = write_atomic_utf8(&bak, &raw);
+            }
+        }
+        let norm_ptr = if ptr.is_empty() || ptr.starts_with('/') {
+            ptr.to_owned()
+        } else {
+            format!("/{ptr}")
+        };
+        let _ = update_config_local_overlay(&base_p, &[(&norm_ptr, value)], merge_objects)?;
+        invalidate_target_cache(main_dir, target, &base_p);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "target": target.id(),
+        "pointer": if ptr.is_empty() { "/" } else { ptr },
+        "mergeObjects": merge_objects,
+        "dryRun": !mutated,
+        "persisted": mutated,
+        "localOverlayPath": local_p.display().to_string(),
+        "diffCount": diffs.len(),
+        "diffs": diffs,
+    }))
+}
+
+pub(crate) fn config_reset_overlay(
+    main_dir: &Path,
+    target_raw: &str,
+    pointers: &[&str],
+    dry_run: bool,
+    approve: bool,
+) -> Result<Value> {
+    let target = ConfigTargetKind::parse(target_raw)?;
+    let (base_p, local_p) = resolve_target_paths(main_dir, target);
+    let had_overlay = local_p.is_file();
+    let mutated = !dry_run && approve;
+    let changed = if mutated {
+        let (_, ch) = reset_config_local_overlay(&base_p, pointers)?;
+        if ch {
+            invalidate_target_cache(main_dir, target, &base_p);
+        }
+        ch
+    } else {
+        had_overlay
+    };
+    Ok(json!({
+        "ok": true,
+        "action": "reset_overlay",
+        "target": target.id(),
+        "pointers": pointers,
+        "dryRun": !mutated,
+        "persisted": mutated && changed,
+        "changed": changed,
+        "localOverlayPath": local_p.display().to_string(),
+    }))
+}
+
+pub(crate) fn config_schema_summary(main_dir: &Path, target_raw: Option<&str>) -> Result<Value> {
+    let list: Vec<ConfigTargetKind> = match target_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => vec![ConfigTargetKind::parse(raw)?],
+        None => ConfigTargetKind::ALL.to_vec(),
+    };
+    let mut entries = Vec::with_capacity(list.len());
+    for t in list {
+        let (base_p, local_p) = resolve_target_paths(main_dir, t);
+        let base_val = load_base_json(main_dir, t, &base_p)?;
+        let top_keys: Vec<Value> = base_val
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        let kind = if v.is_object() {
+                            "object"
+                        } else if v.is_array() {
+                            "array"
+                        } else if v.is_boolean() {
+                            "boolean"
+                        } else if v.is_number() {
+                            "number"
+                        } else if v.is_string() {
+                            "string"
+                        } else {
+                            "null"
+                        };
+                        json!({ "key": k, "type": kind })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let guards: Vec<&'static str> = match t {
+            ConfigTargetKind::Policy => vec![
+                "Policy::validate()",
+                "require_mutation_safelist()",
+                "immutable critical protected_prefixes (windows/program files/maintenance)",
+                "reject shallow system code_roots",
+            ],
+            ConfigTargetKind::LoggingPolicy => vec!["LoggingPolicy::validate()"],
+            ConfigTargetKind::Ports => vec!["unique non-zero static ports across roles"],
+            ConfigTargetKind::DnsDoh => vec!["https:// prefix enforced on all DoH templates"],
+            ConfigTargetKind::AgentCatalog => vec![
+                "non-empty adapters[].id",
+                "non-empty adapters[].reclaim_rules[].id",
+            ],
+            ConfigTargetKind::GovernanceMatrix => vec![">=20 baseline constraints preserved"],
+            ConfigTargetKind::ElevationRegistry => {
+                vec!["existing tier1_scheduled_highest tasks cannot be removed"]
+            }
+        };
+        entries.push(json!({
+            "target": t.id(),
+            "basePath": base_p.display().to_string(),
+            "localOverlayPath": local_p.display().to_string(),
+            "topKeys": top_keys,
+            "safetyGuards": guards,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "targets": entries,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::TempSandboxDir;
+
+    #[test]
+    fn universal_config_inventory_patch_guard_and_reset_work() {
+        let sb = TempSandboxDir::create("maint_ops_config").ok();
+        let Some(sb) = sb else {
+            return;
+        };
+        let home = sb.path();
+        let cfg_dir = home.join("config");
+        assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+        let pol = Policy {
+            protected_prefixes: vec![
+                r"C:\Windows".to_owned(),
+                r"C:\Program Files".to_owned(),
+                r"C:\Maintenance".to_owned(),
+            ],
+            ..Default::default()
+        };
+        assert!(std::fs::write(
+            cfg_dir.join("policy.json"),
+            serde_json::to_string_pretty(&pol).unwrap_or_default()
+        )
+        .is_ok());
+        let inv = config_inventory(home);
+        assert!(inv.is_ok());
+        let inv_val = inv.unwrap_or(Value::Null);
+        let count = inv_val
+            .get("targets")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert_eq!(count, 7);
+
+        let patched = config_patch_or_set(
+            home,
+            "policy",
+            Some("/telemetry_digest/default_window"),
+            json!("rolling_14d"),
+            true,
+            false,
+            true,
+        );
+        assert!(patched.is_ok());
+
+        let got = config_get(
+            home,
+            "policy",
+            Some("/telemetry_digest/default_window"),
+            "effective",
+        );
+        assert!(got.is_ok());
+        assert_eq!(
+            got.ok().and_then(|v| v.get("value").cloned()),
+            Some(json!("rolling_14d"))
+        );
+
+        let guard_err = config_patch_or_set(
+            home,
+            "policy",
+            Some("/protected_prefixes"),
+            json!([]),
+            false,
+            false,
+            true,
+        );
+        assert!(guard_err.is_err());
+
+        let reset = config_reset_overlay(
+            home,
+            "policy",
+            &["/telemetry_digest/default_window"],
+            false,
+            true,
+        );
+        assert!(reset.is_ok());
+        let got_after = config_get(
+            home,
+            "policy",
+            Some("/telemetry_digest/default_window"),
+            "effective",
+        );
+        assert_eq!(
+            got_after.ok().and_then(|v| v.get("value").cloned()),
+            Some(json!("rolling_7d"))
+        );
+
+        let schema = config_schema_summary(home, Some("dns_doh"));
+        assert!(schema.is_ok());
+    }
+}

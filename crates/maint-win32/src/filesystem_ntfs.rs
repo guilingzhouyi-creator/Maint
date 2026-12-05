@@ -2298,6 +2298,101 @@ pub fn query_file_sparse_flag(path: &Path) -> Option<bool> {
         .map(|m| (m.file_attributes() & FILE_ATTR_SPARSE_U32) != 0)
 }
 
+/// Sampled hardlink sharing indicator (`BY_HANDLE_FILE_INFORMATION::nNumberOfLinks > 1`) for CAS-linked trees (`pnpm`/`uv`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CasLinkSample {
+    pub sampled_files: usize,
+    pub external_hardlinked_files: usize,
+    pub sampled_logical_bytes: u64,
+    pub external_hardlinked_bytes: u64,
+    pub has_pnpm_store_layout: bool,
+}
+
+impl CasLinkSample {
+    /// True when the majority of sampled bytes are externally hardlinked (e.g., pnpm/uv global CAS).
+    #[must_use]
+    pub fn is_predominantly_hardlinked(&self) -> bool {
+        (self.sampled_files >= 4
+            && self.external_hardlinked_bytes.saturating_mul(2)
+                >= self.sampled_logical_bytes.max(1))
+            || (self.has_pnpm_store_layout && self.external_hardlinked_files > 0)
+    }
+}
+
+/// Fast bounded probe checking whether files inside `root` have `nNumberOfLinks > 1` (external CAS hardlinks).
+#[must_use]
+pub fn sample_dir_hardlink_sharing(root: &Path, max_samples: usize) -> CasLinkSample {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut out = CasLinkSample {
+        has_pnpm_store_layout: root.join(".pnpm").is_dir(),
+        ..Default::default()
+    };
+    let cap = max_samples.clamp(4, 128);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.sampled_files >= cap {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if out.sampled_files >= cap {
+                break;
+            }
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let wide = to_extended_wide(&p);
+            // SAFETY: read-attributes handle open to inspect `nNumberOfLinks` cleanly.
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                continue;
+            }
+            let _guard = OwnedWinHandle(h);
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: valid handle & output struct.
+            let ok = unsafe { GetFileInformationByHandle(h, &mut info) != 0 };
+            if ok {
+                let len = meta.len();
+                out.sampled_files += 1;
+                out.sampled_logical_bytes = out.sampled_logical_bytes.saturating_add(len);
+                if info.nNumberOfLinks > 1 {
+                    out.external_hardlinked_files += 1;
+                    out.external_hardlinked_bytes =
+                        out.external_hardlinked_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2494,6 +2589,19 @@ mod tests {
                 assert_eq!(st.logical_bytes, 7);
                 let w = walk_files_worksteal(td.path(), 2, &|_, _| true);
                 assert_eq!(w.len(), 2);
+
+                let store_a = td.path().join("cas_pool.dat");
+                let nm_dir = td.path().join("node_modules").join("dep");
+                if std::fs::create_dir_all(&nm_dir).is_ok()
+                    && std::fs::write(&store_a, vec![b'P'; 8192]).is_ok()
+                {
+                    let hl_created = std::fs::hard_link(&store_a, nm_dir.join("index.js")).is_ok();
+                    let cas = sample_dir_hardlink_sharing(&td.path().join("node_modules"), 16);
+                    assert_eq!(cas.sampled_files, 1);
+                    if hl_created {
+                        assert_eq!(cas.external_hardlinked_files, 1);
+                    }
+                }
             }
         }
     }

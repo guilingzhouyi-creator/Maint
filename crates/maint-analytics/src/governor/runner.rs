@@ -835,9 +835,57 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             false
         };
 
+        // Multi-volume EWMA burn-rate tracking (`C:` system + DevDrive + watched_data_drives)
+        let sys_drv_key = policy.resolved_system_drive();
+        let update_vol_ema = |state: &mut super::runtime_guards::GovernorState,
+                              key: &str,
+                              cur_free: f64|
+         -> Option<f64> {
+            match state.last_volume_free_gb.get(key).cloned() {
+                Some((prev_free, prev_ts)) => {
+                    if let Some(dh) = hours_since(Some(prev_ts.as_str())) {
+                        if dh >= (10.0 / 60.0) {
+                            let inst_burn =
+                                (((prev_free - cur_free) / dh) * 24.0).clamp(0.0, 500.0);
+                            let next_ema = match state.volume_burn_emas.get(key).copied() {
+                                Some(old) => 0.35 * inst_burn + 0.65 * old,
+                                None => inst_burn,
+                            };
+                            let rounded = (next_ema * 100.0).round() / 100.0;
+                            state.volume_burn_emas.insert(key.to_owned(), rounded);
+                            state
+                                .last_volume_free_gb
+                                .insert(key.to_owned(), (cur_free, now_iso.clone()));
+                            return Some(rounded);
+                        }
+                    }
+                    state.volume_burn_emas.get(key).copied()
+                }
+                None => {
+                    state
+                        .last_volume_free_gb
+                        .insert(key.to_owned(), (cur_free, now_iso.clone()));
+                    state.volume_burn_emas.get(key).copied()
+                }
+            }
+        };
+        let c_burn_gb_day = c_free.and_then(|cf| update_vol_ema(&mut state, &sys_drv_key, cf));
+        for wd in policy.autogc.resolved_watched_data_drives() {
+            if let Some(vol) = fixed_vols.iter().find(|v| {
+                v.drive
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(&wd)
+            }) {
+                let _ = update_vol_ema(&mut state, &wd, vol.free_gb);
+            }
+        }
+
         // Watermark AutoGc trigger (aligned with AutoGc watermark + smoothed EWMA burn-rate awareness)
         let mut auto_gc_triggered = false;
         if let Some(cur_r) = r_free {
+            if let Some(dd_key) = policy.resolved_dev_drive_prefix() {
+                let _ = update_vol_ema(&mut state, &dd_key, cur_r);
+            }
             match (
                 state.last_dev_free_gb,
                 hours_since(state.last_dev_free_ts_utc.as_deref()),
@@ -860,6 +908,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         }
         let r_burn_gb_day = state.dev_burn_ema_gb_day;
+        let build_busy_now = crate::compute_guard::is_active_build_workload(
+            &maint_win32::memory_pdh::snapshot_process_names(),
+        );
         if !opts.dry_run && policy.autogc.governor_auto_trigger && !hw_eval.defer_autogc {
             let c_free_val = c_free.unwrap_or(999.0);
             let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {
@@ -898,16 +949,29 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 }
                 _ => false,
             };
+            let c_burn_projected = match (c_free, c_burn_gb_day) {
+                (Some(cf), Some(burn)) if burn >= 8.0 => {
+                    let c_healthy = policy.thresholds.resolved_m1_healthy_gb();
+                    (cf - c_healthy).max(0.0) / burn <= 0.5
+                }
+                _ => false,
+            };
             let r_trig = r_below_yellow || r_burn_projected;
-            let c_trig = c_free_val < policy.thresholds.resolved_m1_healthy_gb();
+            let c_trig =
+                c_free_val < policy.thresholds.resolved_m1_healthy_gb() || c_burn_projected;
             let data_trig = data_watermark != "GREEN";
+            let is_red_emergency =
+                crate::autogc::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc) == "RED"
+                    || c_free_val < policy.thresholds.resolved_m1_full_gb()
+                    || data_watermark == "RED";
             let cool_h = if r_trig || data_trig {
                 policy.autogc.resolved_gov_dev_yellow_cooldown_hours()
             } else {
                 policy.autogc.resolved_gov_system_low_cooldown_hours()
             };
             let cooled = hours_since(state.last_auto_gc_utc.as_deref()).is_none_or(|h| h >= cool_h);
-            if (r_trig || c_trig || data_trig) && cooled {
+            // Silent zero-impact envelope: defer non-emergency AutoGC while user builds are compiling unless critical RED.
+            if (r_trig || c_trig || data_trig) && cooled && (!build_busy_now || is_red_emergency) {
                 let proactive_dev_only =
                     r_burn_projected && !r_below_yellow && !c_trig && !data_trig;
                 let data_only = data_trig && !r_trig && !c_trig;

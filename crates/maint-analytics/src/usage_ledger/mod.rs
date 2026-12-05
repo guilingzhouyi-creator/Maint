@@ -8,7 +8,8 @@ pub use ingest::{
     IngestStats,
 };
 pub use queries::{
-    get_session_token_map, upsert_session_rollups, AgentTokenRow, BuiltTokenAnalytics,
+    get_session_token_map, query_token_buckets_range, query_top_agents_range,
+    query_window_stats_range, upsert_session_rollups, AgentTokenRow, BuiltTokenAnalytics,
     DailyTokenRow, LedgerSessionTokens, ModelTokenRow, MonthlyTokenRow, SessionRollupInput,
     TokenAnalyticsReport, WindowTokenStats, WorkspaceTokenRow,
 };

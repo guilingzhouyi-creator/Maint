@@ -148,7 +148,8 @@ pub struct PortsConfig {
 
 impl PortsConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        crate::sync::read_json_no_bom(path)
+        let val = super::load_json_with_local_overlay(path)?;
+        serde_json::from_value(val).map_err(Into::into)
     }
 
     /// Build a neutral, machine-agnostic managed `ports.json` template from observed listening services `(port, proc_name, exposure)`.
@@ -418,7 +419,8 @@ pub struct DnsDohConfig {
 
 impl DnsDohConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        crate::sync::read_json_no_bom(path)
+        let val = super::load_json_with_local_overlay(path)?;
+        serde_json::from_value(val).map_err(Into::into)
     }
 }
 

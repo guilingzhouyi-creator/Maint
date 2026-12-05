@@ -688,6 +688,8 @@ pub fn discover_autogc_candidate_paths(
             min_reclaim_mb: 32,
             trigger_watermark: "YELLOW".to_owned(),
             lock_procs: Vec::new(),
+            wof_compress_only: false,
+            min_age_days: None,
             note,
             enabled: true,
         };
@@ -702,6 +704,57 @@ pub fn discover_autogc_candidate_paths(
         });
         if out.len() >= limit.clamp(1, 50) {
             break;
+        }
+    }
+    // Also surface dormant non-Rust project build artifacts from `code_roots` for declarative rule registration.
+    if out.len() < limit.clamp(1, 50) {
+        let min_days = policy.autogc.resolved_dormant_min_age_days();
+        let min_bytes = policy.autogc.resolved_dormant_artifact_min_mb() * 1_048_576;
+        let (eco_hits, _) = crate::autogc::evaluate_ecosystem_artifacts(
+            policy, &env.home, min_days, min_bytes, true,
+        );
+        for h in eco_hits {
+            let low = h.path.to_string_lossy().to_ascii_lowercase();
+            if registered_paths.contains(&low)
+                || out
+                    .iter()
+                    .any(|s| s.path.eq_ignore_ascii_case(&h.path.display().to_string()))
+            {
+                continue;
+            }
+            let slug = sanitize_id_slug(&format!("{}_{}", h.ecosystem, h.pkg_name));
+            let suggested_rule = AutoGcPathRuleSpec {
+                id: slug,
+                zone_id: ZONE_DEV_DRIVE.to_owned(),
+                category: "DormantProjectArtifact".to_owned(),
+                title: format!("{} 沉睡构建产物 ({})", h.ecosystem, h.pkg_name),
+                origin: PathOriginSpec::Absolute {
+                    path: h.path.display().to_string(),
+                },
+                matcher: RuleMatcherSpec::DirSize,
+                action_tier: "T2_CONFIRM".to_owned(),
+                action_kind: "RemoveDir".to_owned(),
+                safe_auto: h.safe_auto,
+                min_reclaim_mb: (h.effective_reclaimable_bytes / 1_048_576).max(32),
+                trigger_watermark: "YELLOW".to_owned(),
+                lock_procs: Vec::new(),
+                wof_compress_only: false,
+                min_age_days: Some(min_days.round().max(1.0) as u32),
+                note: h.reason,
+                enabled: true,
+            };
+            out.push(DiscoveredAutoGcSuggestion {
+                label: format!("{} ({})", h.pkg_name, h.ecosystem),
+                scope: "CodeRootArtifact".to_owned(),
+                path: h.path.display().to_string(),
+                bytes: h.effective_reclaimable_bytes,
+                mb: round_n(h.effective_reclaimable_bytes as f64 / 1_048_576.0, 1),
+                age_days: (h.age_days * 10.0).round() / 10.0,
+                suggested_rule,
+            });
+            if out.len() >= limit.clamp(1, 50) {
+                break;
+            }
         }
     }
     out

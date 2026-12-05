@@ -7,12 +7,16 @@ use chrono::{DateTime, Duration, Utc};
 use maint_core::config::Policy;
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_fast, punch_zero_ranges_sparse, remove_tree_safe,
+};
 use maint_win32::memory_pdh::round_n;
+use maint_win32::ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
 use maint_win32::os_env::run_command_in_bounded;
+use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{
-    compress_file_wof, compress_path_tree_wof, WofAlgorithm, DEFAULT_LZX_MIN_BYTES,
+    compress_file_wof_measured, compress_path_tree_wof, WofAlgorithm, DEFAULT_LZX_MIN_BYTES,
 };
 use rayon::prelude::*;
 #[cfg(feature = "sqlite-sessions")]
@@ -469,16 +473,22 @@ fn compact_paths_lzx_detailed(
                                 Some(entropy_th),
                             )
                         {
-                            match compress_file_wof(p, algo) {
-                                Ok(true) => compressed = 1,
-                                Ok(false) => {
+                            let min_pct = policy.autogc.resolved_wof_min_savings_pct();
+                            match compress_file_wof_measured(p, algo, Some(min_pct)) {
+                                Ok(out) if out.compressed => compressed = 1,
+                                Ok(out) => {
                                     skipped = 1;
                                     if mt_ns > 0 {
+                                        let reason = if out.reverted_low_gain {
+                                            "low_savings_reverted"
+                                        } else {
+                                            "not_beneficial"
+                                        };
                                         record_skip = Some((
                                             raw.clone(),
                                             mt_ns,
                                             i64::try_from(len).unwrap_or(0),
-                                            "not_beneficial",
+                                            reason,
                                         ));
                                     }
                                 }
@@ -575,7 +585,7 @@ pub(super) struct AutoGcExecCtx<'a> {
     pub home: &'a Path,
     pub out_dir: &'a Path,
     pub log_file: &'a Path,
-    pub active_zone_set: &'a std::collections::HashSet<crate::scan_zones::ScanZone>,
+    pub active_zone_ids: &'a std::collections::HashSet<String>,
 }
 
 pub(super) fn execute_candidates_and_lzx(
@@ -590,7 +600,7 @@ pub(super) fn execute_candidates_and_lzx(
         home,
         out_dir,
         log_file,
-        active_zone_set,
+        active_zone_ids,
     } = *ctx;
     // 6. Execute approved/safe candidates FIRST for Cargo/Sccache/ToolLogs, then run multi-agent session pipeline
     let exec_sw = std::time::Instant::now();
@@ -715,6 +725,67 @@ pub(super) fn execute_candidates_and_lzx(
                     compact_paths_lzx_detailed(policy, home, Some(out_dir), &target_list, log_file);
                 bytes_to_mb1(stats.bytes_before.saturating_sub(stats.bytes_after))
             }
+            "RefsBlockClone" => {
+                let mut pairs_reclaimed = 0u64;
+                if let Some(paths) = sidecar.get(&cand.id) {
+                    if let Some(src_s) = paths.first() {
+                        let src_p = Path::new(src_s);
+                        if policy.ensure_unprotected(src_p).is_ok() {
+                            for dst_s in paths.iter().skip(1) {
+                                let dst_p = Path::new(dst_s);
+                                if policy.ensure_unprotected(dst_p).is_ok() {
+                                    if let Ok(RefsCloneOutcome::Cloned { logical_bytes, .. }) =
+                                        clone_file_extents_refs(src_p, dst_p)
+                                    {
+                                        pairs_reclaimed =
+                                            pairs_reclaimed.saturating_add(logical_bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bytes_to_mb1(pairs_reclaimed)
+            }
+            "NtfsImmutableHardlink" => {
+                let mut pairs_reclaimed = 0u64;
+                if let Some(paths) = sidecar.get(&cand.id) {
+                    if let Some(src_s) = paths.first() {
+                        let src_p = Path::new(src_s);
+                        if policy.ensure_unprotected(src_p).is_ok() {
+                            for dst_s in paths.iter().skip(1) {
+                                let dst_p = Path::new(dst_s);
+                                if policy.ensure_unprotected(dst_p).is_ok() {
+                                    if let Ok(NtfsImmutableLinkOutcome::Linked { saved_bytes }) =
+                                        link_immutable_duplicate_ntfs(src_p, dst_p)
+                                    {
+                                        pairs_reclaimed =
+                                            pairs_reclaimed.saturating_add(saved_bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bytes_to_mb1(pairs_reclaimed)
+            }
+            "SparseZeroPunch" => {
+                let target_list: Vec<String> = sidecar
+                    .get(&cand.id)
+                    .cloned()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| vec![cand.path.clone()]);
+                let mut saved = 0u64;
+                for raw in target_list {
+                    let p = Path::new(&raw);
+                    if policy.ensure_unprotected(p).is_ok() && p.is_file() {
+                        if let Ok(freed) = punch_zero_ranges_sparse(p, 1024 * 1024) {
+                            saved = saved.saturating_add(freed);
+                        }
+                    }
+                }
+                bytes_to_mb1(saved)
+            }
             "SqliteVacuum" => {
                 #[cfg(feature = "sqlite-sessions")]
                 match crate::sqlite_maint::inspect_and_vacuum_sqlite(
@@ -775,7 +846,7 @@ pub(super) fn execute_candidates_and_lzx(
     let items_exec_ms = exec_sw.elapsed().as_millis() as u64;
 
     // 7. Run unified multi-agent session clean + NTFS LZX compression when AiAgents zone is active and not filtered out by --ids/--categories.
-    let run_ai_sessions = active_zone_set.contains(&crate::scan_zones::ScanZone::AiAgents)
+    let run_ai_sessions = active_zone_ids.contains(maint_core::rules::ZONE_AI_AGENTS)
         && opts.ids.is_empty()
         && (opts.categories.is_empty()
             || opts.categories.iter().any(|c| {

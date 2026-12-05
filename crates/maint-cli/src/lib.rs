@@ -11,6 +11,7 @@ mod ops_bench;
 mod ops_changelog;
 #[cfg(feature = "dev-ops")]
 mod ops_compat;
+mod ops_config;
 mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;

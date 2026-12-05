@@ -116,7 +116,7 @@ fn parse_iso_utc_z_fast(raw: &str) -> Option<(DateTime<Utc>, bool)> {
 
 /// Stream-read and parse `runtime-trend.jsonl` directly into typed `TrendPt` rows, prefiltering non-trend lines with SIMD `memchr::memmem`.
 #[must_use]
-pub(super) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendPt> {
+pub(crate) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendPt> {
     let Ok(f) = File::open(path) else {
         return Vec::new();
     };

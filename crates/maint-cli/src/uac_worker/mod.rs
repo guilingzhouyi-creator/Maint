@@ -93,6 +93,8 @@ pub struct UacPlan {
     pub install_tasks: bool,
     #[serde(rename = "installElevatedTasks")]
     pub install_elevated_tasks: bool,
+    #[serde(rename = "installDigestTask", default)]
+    pub install_digest_task: bool,
     #[serde(rename = "manualLogNote")]
     pub manual_log_note: Option<String>,
     #[serde(rename = "gitCommits")]
@@ -366,10 +368,11 @@ fn apply_tasks_and_restart(
     errors: &mut Vec<String>,
 ) {
     if plan.install_tasks {
-        match crate::ops_tasks::run_tasks_install(
+        match crate::ops_tasks::run_tasks_install_with_opts(
             main_dir,
             policy,
             plan.install_elevated_tasks,
+            plan.install_digest_task,
             false,
         ) {
             Ok(tr) => {

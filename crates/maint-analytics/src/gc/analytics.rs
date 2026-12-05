@@ -2,7 +2,7 @@ use super::ledger_io::{gc_ledger_path, read_maint_gc_ledger};
 use super::sync::sync_maint_gc_history;
 use super::types::{
     GcAnalytics, GcCategorySummary, GcDailyPoint, GcDriveTotals, GcInsight, GcRecentRun,
-    GcSourceSummary, GcSummary,
+    GcSourceSummary, GcSummary, VolumeRunwayForecast,
 };
 use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
 use chrono::{DateTime, Utc};
@@ -50,6 +50,7 @@ pub fn get_maint_gc_analytics(
     struct VolPt {
         ts: String,
         dt: DateTime<Utc>,
+        c_free: Option<f64>,
         r_free: Option<f64>,
     }
     let mut vol_by_day: BTreeMap<String, VolDaySnap> = BTreeMap::new();
@@ -84,6 +85,7 @@ pub fn get_maint_gc_analytics(
         vol_series.push(VolPt {
             ts: ts_iso,
             dt,
+            c_free,
             r_free,
         });
     };
@@ -449,6 +451,148 @@ pub fn get_maint_gc_analytics(
         }
     }
 
+    let c_burn_per_day: Option<f64> = {
+        let mut ordered_c: Vec<&VolPt> = vol_series
+            .iter()
+            .filter(|v| v.c_free.is_some() && (now_utc - v.dt).num_seconds() <= 7 * 86_400)
+            .collect();
+        ordered_c.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let mut out_b = None;
+        if ordered_c.len() >= 2 {
+            let mut net_c = 0.0;
+            let mut span_c = 0.0;
+            for pair in ordered_c.windows(2) {
+                let dt_step = (pair[1].dt - pair[0].dt).num_seconds() as f64 / 86_400.0;
+                if dt_step <= 0.0 {
+                    continue;
+                }
+                let d_c = pair[0].c_free.unwrap_or(0.0) - pair[1].c_free.unwrap_or(0.0);
+                if d_c < -0.25 {
+                    continue;
+                }
+                net_c += d_c;
+                span_c += dt_step;
+            }
+            if span_c >= 0.25 && net_c > 0.2 {
+                out_b = Some(round_n(net_c / span_c, 2));
+            }
+        }
+        out_b
+    };
+
+    let fixed_vols_now = maint_win32::filesystem_ntfs::query_fixed_volumes();
+    let gov_burn_emas: BTreeMap<String, f64> = maint_core::sync::read_json_no_bom::<Value>(
+        &maint_core::OutPaths::new(out_dir).runtime_governor_state(),
+    )
+    .ok()
+    .and_then(|v| v.get("volumeBurnEmas").cloned())
+    .and_then(|v| serde_json::from_value(v).ok())
+    .unwrap_or_default();
+
+    let mut volume_forecasts: Vec<VolumeRunwayForecast> = Vec::new();
+    if let Some(cf) = live_c {
+        let c_y = pol_opt
+            .as_ref()
+            .map_or(20.0, |p| p.thresholds.resolved_m1_healthy_gb());
+        let c_r = pol_opt
+            .as_ref()
+            .map_or(10.0, |p| p.thresholds.resolved_m1_full_gb());
+        let eff_c_burn = c_burn_per_day.or_else(|| gov_burn_emas.get(&sys_drv).copied());
+        let c_days = eff_c_burn.and_then(|b| {
+            (b > 0.01).then(|| {
+                if cf <= c_y {
+                    0.0
+                } else {
+                    round_n((cf - c_y) / b, 1)
+                }
+            })
+        });
+        volume_forecasts.push(VolumeRunwayForecast {
+            drive: sys_drv.clone(),
+            role: "system",
+            free_gb: round_n(cf, 2),
+            yellow_gb: c_y,
+            red_gb: c_r,
+            burn_gb_per_day: eff_c_burn,
+            days_to_yellow: c_days,
+            watermark: if cf < c_r {
+                "RED"
+            } else if cf < c_y {
+                "YELLOW"
+            } else {
+                "GREEN"
+            },
+        });
+    }
+    if let (Some(dd), Some(rf)) = (&dev_drv_opt, live_r) {
+        let red_lim = pol_opt
+            .as_ref()
+            .map_or(20.0, |p| p.autogc.resolved_watermark_red_gb());
+        let wm_s = if rf < red_lim {
+            "RED"
+        } else if rf < yellow_thresh {
+            "YELLOW"
+        } else {
+            "GREEN"
+        };
+        let eff_r_burn = r_burn_per_day.or_else(|| gov_burn_emas.get(dd).copied());
+        volume_forecasts.push(VolumeRunwayForecast {
+            drive: dd.clone(),
+            role: "dev_drive",
+            free_gb: round_n(rf, 2),
+            yellow_gb: round_n(yellow_thresh, 2),
+            red_gb: round_n(red_lim, 2),
+            burn_gb_per_day: eff_r_burn,
+            days_to_yellow: r_days_to_yellow,
+            watermark: wm_s,
+        });
+    }
+    if let Some(ref pol) = pol_opt {
+        let wy = pol.autogc.resolved_data_drive_yellow_gb();
+        let wr = pol.autogc.resolved_data_drive_red_gb();
+        for wd in pol.autogc.resolved_watched_data_drives() {
+            if wd.eq_ignore_ascii_case(&sys_drv)
+                || dev_drv_opt
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&wd))
+            {
+                continue;
+            }
+            if let Some(v) = fixed_vols_now.iter().find(|vol| {
+                vol.drive
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(&wd)
+            }) {
+                let d_burn = gov_burn_emas.get(&wd).copied();
+                let d_days = d_burn.and_then(|b| {
+                    (b > 0.01).then(|| {
+                        if v.free_gb <= wy {
+                            0.0
+                        } else {
+                            round_n((v.free_gb - wy) / b, 1)
+                        }
+                    })
+                });
+                volume_forecasts.push(VolumeRunwayForecast {
+                    drive: wd,
+                    role: "watched_data",
+                    free_gb: round_n(v.free_gb, 2),
+                    yellow_gb: wy,
+                    red_gb: wr,
+                    burn_gb_per_day: d_burn,
+                    days_to_yellow: d_days,
+                    watermark: if v.free_gb < wr {
+                        "RED"
+                    } else if v.free_gb < wy {
+                        "YELLOW"
+                    } else {
+                        "GREEN"
+                    },
+                });
+            }
+        }
+    }
+
     let (mut pending_safe_gb, mut pending_total_gb, mut watermark, mut ag_gen) =
         (None, None, "UNKNOWN".to_owned(), None);
     if let Ok(ag) = maint_core::sync::read_json_no_bom::<Value>(&rep_dir.join("autogc-latest.json"))
@@ -657,6 +801,7 @@ pub fn get_maint_gc_analytics(
             auto_gc_updated_at: ag_gen,
             r_burn_rate_gb_day: r_burn_per_day,
             r_days_to_yellow,
+            volume_forecasts,
         },
         by_drive: GcDriveTotals {
             c_gb: round_n(c_mb_tot / 1024.0, 2),

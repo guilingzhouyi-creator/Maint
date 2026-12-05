@@ -29,6 +29,8 @@ pub mod sessions_pipeline;
 pub mod shared;
 #[cfg(feature = "sqlite-sessions")]
 pub mod sqlite_maint;
+#[cfg(feature = "telemetry-digest")]
+pub mod telemetry_digest;
 #[cfg(feature = "sqlite-sessions")]
 pub mod usage_ledger;
 pub mod wsl_clean;

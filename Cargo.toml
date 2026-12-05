@@ -93,8 +93,6 @@ lto = "thin"
 lto = "thin"
 codegen-units = 16
 
-[profile.release.package.maint-core]
-opt-level = 3
 [profile.release.package.maint-win32]
 opt-level = 3
 [profile.release.package.maint-analytics]

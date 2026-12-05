@@ -191,11 +191,12 @@ pub fn winhttp_request(
     extra_headers: Option<&str>,
     timeout_ms: i32,
 ) -> Result<HttpResponse> {
-    winhttp_request_with_policy(
+    winhttp_request_with_policy_and_body(
         method,
         url,
         proxy_host_port,
         extra_headers,
+        None,
         timeout_ms,
         &HttpClientPolicyCfg::default(),
     )
@@ -207,6 +208,56 @@ pub fn winhttp_request_with_policy(
     url: &str,
     proxy_host_port: Option<&str>,
     extra_headers: Option<&str>,
+    timeout_ms: i32,
+    policy: &HttpClientPolicyCfg,
+) -> Result<HttpResponse> {
+    winhttp_request_with_policy_and_body(
+        method,
+        url,
+        proxy_host_port,
+        extra_headers,
+        None,
+        timeout_ms,
+        policy,
+    )
+}
+
+/// Post a UTF-8 JSON payload via Windows native `winhttp.dll` (zero external crates).
+pub fn winhttp_post_json(
+    url: &str,
+    proxy_host_port: Option<&str>,
+    json_body: &str,
+    extra_headers: Option<&str>,
+    timeout_ms: i32,
+    policy: &HttpClientPolicyCfg,
+) -> Result<HttpResponse> {
+    let hdr = match extra_headers {
+        Some(h) if !h.trim().is_empty() => {
+            if h.to_ascii_lowercase().contains("content-type:") {
+                h.to_owned()
+            } else {
+                format!("Content-Type: application/json\r\n{h}")
+            }
+        }
+        _ => "Content-Type: application/json".to_owned(),
+    };
+    winhttp_request_with_policy_and_body(
+        "POST",
+        url,
+        proxy_host_port,
+        Some(&hdr),
+        Some(json_body.as_bytes()),
+        timeout_ms,
+        policy,
+    )
+}
+
+fn winhttp_request_with_policy_and_body(
+    method: &str,
+    url: &str,
+    proxy_host_port: Option<&str>,
+    extra_headers: Option<&str>,
+    request_body: Option<&[u8]>,
     timeout_ms: i32,
     policy: &HttpClientPolicyCfg,
 ) -> Result<HttpResponse> {
@@ -270,8 +321,12 @@ pub fn winhttp_request_with_policy(
         None => (std::ptr::null(), 0),
     };
 
-    // SAFETY: `req.0` valid request handle; headers optional.
-    if unsafe { WinHttpSendRequest(req.0, hdr_ptr, hdr_len, std::ptr::null(), 0, 0, 0) } == 0 {
+    let (opt_ptr, opt_len) = match request_body {
+        Some(b) if !b.is_empty() => (b.as_ptr().cast(), b.len() as u32),
+        _ => (std::ptr::null(), 0),
+    };
+    // SAFETY: `req.0` valid request handle; headers and body slices stay live across synchronous call.
+    if unsafe { WinHttpSendRequest(req.0, hdr_ptr, hdr_len, opt_ptr, opt_len, opt_len, 0) } == 0 {
         // SAFETY: error code lookup.
         let code = unsafe { GetLastError() };
         return Err(MaintError::Win32 {

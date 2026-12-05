@@ -36,6 +36,8 @@ fn cmd_init(
     force: bool,
     network_mode: CliNetworkInitMode,
     network_preset: Option<String>,
+    with_statistics: bool,
+    without_statistics: bool,
     g_fmt: Option<CliOutputFormat>,
     g_agent: bool,
 ) -> anyhow::Result<i32> {
@@ -59,6 +61,20 @@ fn cmd_init(
         }
     };
     let init_rep = init_maint_home_with_network(main_dir, &registry, force, resolved_net_mode)?;
+    if with_statistics || without_statistics {
+        let enable_stats = with_statistics && !without_statistics;
+        let _ = maint_core::pool::update_policy_local_overlay(
+            main_dir,
+            &[(
+                "/telemetry_digest",
+                json!({
+                    "enabled": enable_stats,
+                    "scheduled_weekly_digest": enable_stats,
+                }),
+            )],
+        )?;
+        let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+    }
     let ext_rep = if discover {
         let rep = maint_analytics::discovery::discover_suggested_extensions(
             home,
@@ -108,6 +124,8 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             force,
             network_mode,
             network_preset,
+            with_statistics,
+            without_statistics,
         } => cmd_init(
             main_dir,
             &out_dir,
@@ -117,6 +135,8 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             force,
             network_mode,
             network_preset,
+            with_statistics,
+            without_statistics,
             g_fmt,
             g_agent,
         ),
@@ -240,6 +260,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             skip_context_audit,
             ids,
             categories,
+            only_zones,
             watermark_mode,
             yellow_gb,
             red_gb,
@@ -257,6 +278,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             ag_opts.skip_context_audit = skip_context_audit;
             ag_opts.ids = ids;
             ag_opts.categories = categories;
+            ag_opts.only_zone_ids = only_zones;
             ag_opts.compact_only = compact_only;
             ag_opts.include_soft_locked = include_soft_locked;
             ag_opts.interleaved = interleaved;
@@ -447,7 +469,60 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 }
                 Ok(0)
             }
+            #[cfg(feature = "telemetry-digest")]
+            ReportCmd::Digest {
+                window,
+                days,
+                hours,
+                from,
+                to,
+                bucket,
+                export_spec,
+                json_only,
+            } => run_digest_cli(
+                main_dir,
+                &out_dir,
+                window,
+                days,
+                hours,
+                from,
+                to,
+                bucket,
+                &export_spec,
+                false,
+                json_only,
+                g_fmt,
+                g_agent,
+                g_quiet,
+            ),
         },
+        #[cfg(feature = "telemetry-digest")]
+        Cmd::Digest {
+            window,
+            days,
+            hours,
+            from,
+            to,
+            bucket,
+            export_spec,
+            push,
+            json_only,
+        } => run_digest_cli(
+            main_dir,
+            &out_dir,
+            window,
+            days,
+            hours,
+            from,
+            to,
+            bucket,
+            &export_spec,
+            push && !g_dry,
+            json_only,
+            g_fmt,
+            g_agent,
+            g_quiet,
+        ),
         Cmd::Distill {
             mode,
             skip_magpie,
@@ -557,4 +632,96 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             },
         ),
     }
+}
+
+#[cfg(feature = "telemetry-digest")]
+#[allow(clippy::too_many_arguments)]
+fn run_digest_cli(
+    main_dir: &std::path::Path,
+    out_dir: &std::path::Path,
+    window: Option<String>,
+    days: Option<f64>,
+    hours: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    bucket: Option<String>,
+    export_spec: &str,
+    push: bool,
+    json_only: bool,
+    g_fmt: Option<CliOutputFormat>,
+    g_agent: bool,
+    g_quiet: bool,
+) -> anyhow::Result<i32> {
+    use maint_analytics::telemetry_digest::{
+        build_otlp_metrics_json, build_telemetry_digest_report, emit_telemetry_push_event,
+        format_digest_agent_summary, render_openmetrics_1_0, DigestWindowQuery,
+    };
+
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_default();
+    let query = DigestWindowQuery {
+        preset: window,
+        days,
+        hours,
+        from_utc: from,
+        to_utc: to,
+        bucket,
+        tz_offset_minutes: None,
+        week_start_day: None,
+    };
+    let built = build_telemetry_digest_report(out_dir, main_dir, &query, None, true)?;
+    let push_outcome = if push {
+        Some(emit_telemetry_push_event(
+            out_dir,
+            main_dir,
+            "dev.maint.telemetry.digest.ready.v1",
+            &built.digest,
+            &pol.telemetry_digest,
+        )?)
+    } else {
+        None
+    };
+    if g_quiet {
+        return Ok(0);
+    }
+    match export_spec.trim().to_ascii_lowercase().as_str() {
+        "openmetrics" | "prom" | "prometheus" => {
+            print!("{}", render_openmetrics_1_0(&built.digest));
+            return Ok(0);
+        }
+        "otlp" | "otlp-json" => {
+            let otlp = build_otlp_metrics_json(&built.digest);
+            print_value(&otlp, Some(g_fmt.unwrap_or(CliOutputFormat::Json)), true)?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+    if json_only || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
+        if let Some(po) = push_outcome {
+            let mut val = serde_json::to_value(&built.digest)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("pushOutcome".to_owned(), serde_json::to_value(po)?);
+            }
+            print_value(&val, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
+        } else {
+            print_value(
+                &built.digest,
+                Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
+                true,
+            )?;
+        }
+    } else if g_agent {
+        let mut summary = format_digest_agent_summary(&built.digest);
+        if let Some(po) = push_outcome {
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("pushOutcome".to_owned(), serde_json::to_value(po)?);
+            }
+        }
+        print_value(&summary, g_fmt, true)?;
+    } else {
+        println!("{}", built.markdown);
+    }
+    Ok(0)
 }

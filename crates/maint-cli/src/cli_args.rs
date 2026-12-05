@@ -78,6 +78,12 @@ pub(crate) enum Cmd {
         network_mode: CliNetworkInitMode,
         #[arg(long)]
         network_preset: Option<String>,
+        /// Enable optional unified telemetry digest & weekly scheduled report task during init
+        #[arg(long)]
+        with_statistics: bool,
+        /// Disable optional unified telemetry digest component during init
+        #[arg(long)]
+        without_statistics: bool,
     },
     /// Emit live discovered host capabilities and declarative governance catalogs
     Capabilities,
@@ -179,6 +185,8 @@ pub(crate) enum Cmd {
         ids: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         categories: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        only_zones: Vec<String>,
         #[arg(long)]
         watermark_mode: Option<String>,
         #[arg(long)]
@@ -350,6 +358,12 @@ pub(crate) enum Cmd {
         install_tasks: bool,
         #[arg(long)]
         include_elevated_tasks: bool,
+        /// Enable optional unified telemetry digest & install `\Maint-WeeklyDigest` when paired with `--install-tasks`
+        #[arg(long)]
+        with_statistics: bool,
+        /// Disable optional unified telemetry digest & omit `\Maint-WeeklyDigest`
+        #[arg(long)]
+        without_statistics: bool,
         #[arg(long)]
         run_bench: bool,
         #[arg(long)]
@@ -440,6 +454,12 @@ pub(crate) enum Cmd {
         /// When paired with --approve on ReFS volumes, clone identical extents via FSCTL_DUPLICATE_EXTENTS_TO_FILE
         #[arg(long)]
         refs_clone: bool,
+        /// When paired with --approve on NTFS volumes, link frozen identical files via FILE_ATTRIBUTE_READONLY hardlinks
+        #[arg(long)]
+        ntfs_hardlink: bool,
+        /// Dedup execution mode (`auto`, `dry_run`, `refs_clone`, `ntfs_immutable_hardlink`)
+        #[arg(long, default_value = "auto")]
+        mode: String,
         /// Bypass battery, fullscreen, and soft NVMe thermal throttling for this foreground run
         #[arg(long)]
         ignore_hw_guard: bool,
@@ -449,6 +469,42 @@ pub(crate) enum Cmd {
         /// Volume traversal backend (`auto`, `mft`, or `worksteal`)
         #[arg(long, default_value = "auto")]
         scan_backend: String,
+    },
+    #[cfg(feature = "telemetry-digest")]
+    /// Compute cross-domain headless telemetry snapshot & time-series for 7d or custom windows (`json` / `openmetrics` / `otlp-json`; T0 read-only unless `--push`)
+    Digest {
+        /// Window preset (`rolling_7d`, `calendar_week`, `24h`, `14d`, `30d`, `custom`)
+        #[arg(long)]
+        window: Option<String>,
+        /// Custom trailing window in days (overrides `--window`)
+        #[arg(long)]
+        days: Option<f64>,
+        /// Custom trailing window in hours (overrides `--window`)
+        #[arg(long)]
+        hours: Option<i64>,
+        /// Custom start timestamp RFC3339 UTC (`fromUtc`)
+        #[arg(long)]
+        from: Option<String>,
+        /// Custom end timestamp RFC3339 UTC (`toUtc`)
+        #[arg(long)]
+        to: Option<String>,
+        /// Bucket granularity (`auto`, `hour`, `day`)
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Wire standard export format (`json`, `openmetrics`, `otlp-json`)
+        #[arg(long, default_value = "json")]
+        export_spec: String,
+        /// Emit standardized CNCF CloudEvents v1.0 push event to `push-stream.jsonl`, Named Pipe/SSE, webhooks, and OTLP endpoints
+        #[arg(long)]
+        push: bool,
+        /// Print raw JSON payload (alias of `--format json`)
+        #[arg(long)]
+        json_only: bool,
+    },
+    /// Inspect, schema-check, patch (`.local.json`), and reset all 7 Maint config targets (T1 gated)
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
     },
     #[cfg(feature = "dev-ops")]
     /// Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report
@@ -597,16 +653,22 @@ pub(crate) enum TasksCmd {
     Status {
         #[arg(long)]
         include_elevated: bool,
+        #[arg(long)]
+        include_digest_task: bool,
     },
     /// Register or upgrade Maint scheduled tasks natively via COM
     Install {
         #[arg(long)]
         include_elevated: bool,
+        #[arg(long)]
+        include_digest_task: bool,
     },
     /// Remove Maint scheduled tasks cleanly via COM
     Uninstall {
         #[arg(long)]
         include_elevated: bool,
+        #[arg(long)]
+        include_digest_task: bool,
     },
 }
 
@@ -680,6 +742,25 @@ pub(crate) enum ReportCmd {
         #[arg(long)]
         json_only: bool,
     },
+    #[cfg(feature = "telemetry-digest")]
+    Digest {
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        days: Option<f64>,
+        #[arg(long)]
+        hours: Option<i64>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long, default_value = "json")]
+        export_spec: String,
+        #[arg(long)]
+        json_only: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -739,5 +820,43 @@ pub(crate) enum ManualCmd {
     Archive {
         #[arg(long, default_value_t = 3)]
         keep_latest: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConfigCmd {
+    /// List all 7 configuration targets, paths, overlay presence, and SHA-256 digests
+    Inventory,
+    /// Read effective, base, or local_overlay value from a config target and optional JSON pointer
+    Get {
+        #[arg(long, default_value = "policy")]
+        target: String,
+        #[arg(long)]
+        pointer: Option<String>,
+        #[arg(long, default_value = "effective")]
+        view: String,
+    },
+    /// Validate and patch a config target's `.local.json` overlay (requires `--approve` to persist)
+    Patch {
+        #[arg(long, default_value = "policy")]
+        target: String,
+        #[arg(long)]
+        pointer: Option<String>,
+        #[arg(long)]
+        json_value: String,
+        #[arg(long)]
+        replace_objects: bool,
+    },
+    /// Remove `.local.json` overlay keys or reset entire target overlay (requires `--approve` to persist)
+    ResetOverlay {
+        #[arg(long, default_value = "policy")]
+        target: String,
+        #[arg(long)]
+        pointer: Option<String>,
+    },
+    /// Emit field overview and safety guards for one or all 7 config targets
+    Schema {
+        #[arg(long)]
+        target: Option<String>,
     },
 }

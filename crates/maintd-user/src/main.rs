@@ -5,6 +5,8 @@
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cascade;
+#[cfg(feature = "telemetry-digest")]
+mod telemetry_push;
 
 use cascade::{
     append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state,
@@ -155,6 +157,10 @@ struct UserStateSnap<'a> {
     unclean_restart_detected: bool,
     config_generation: u64,
     hot_reload_lkg: bool,
+    telemetry_digest_enabled: bool,
+    telemetry_push_seq: u64,
+    telemetry_push_endpoint: Option<String>,
+    telemetry_pipe_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -192,6 +198,14 @@ struct UserStateRecord<'a> {
     config_generation: u64,
     #[serde(rename = "hotReloadLkg")]
     hot_reload_lkg: bool,
+    #[serde(rename = "telemetryDigestEnabled")]
+    telemetry_digest_enabled: bool,
+    #[serde(rename = "telemetryPushSeq")]
+    telemetry_push_seq: u64,
+    #[serde(rename = "telemetryPushEndpoint")]
+    telemetry_push_endpoint: Option<String>,
+    #[serde(rename = "telemetryPipeName")]
+    telemetry_pipe_name: Option<String>,
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -216,6 +230,10 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         unclean_restart_detected: snap.unclean_restart_detected,
         config_generation: snap.config_generation,
         hot_reload_lkg: snap.hot_reload_lkg,
+        telemetry_digest_enabled: snap.telemetry_digest_enabled,
+        telemetry_push_seq: snap.telemetry_push_seq,
+        telemetry_push_endpoint: snap.telemetry_push_endpoint.clone(),
+        telemetry_pipe_name: snap.telemetry_pipe_name.clone(),
     };
     write_daemon_state_json(path, &rec);
 }
@@ -484,6 +502,17 @@ fn main() {
             dry_run: args.dry_run,
         });
     }
+    #[cfg(feature = "telemetry-digest")]
+    let mut push_bus = telemetry_push::PushBusRuntime::start(
+        main_dir.clone(),
+        out_dir.clone(),
+        policy.telemetry_digest.clone(),
+    );
+    #[cfg(feature = "telemetry-digest")]
+    let push_meta = || push_bus.snapshot_meta();
+    #[cfg(not(feature = "telemetry-digest"))]
+    let push_meta = || -> (bool, u64, Option<String>, Option<String>) { (false, 0, None, None) };
+    let (td_enabled, td_seq, td_ep, td_pipe) = push_meta();
     write_user_state_snapshot(
         &state_path,
         &UserStateSnap {
@@ -500,6 +529,10 @@ fn main() {
             unclean_restart_detected,
             config_generation: cfg_generation,
             hot_reload_lkg,
+            telemetry_digest_enabled: td_enabled,
+            telemetry_push_seq: td_seq,
+            telemetry_push_endpoint: td_ep,
+            telemetry_pipe_name: td_pipe,
         },
     );
     let mut down_count = 0u32;
@@ -676,6 +709,8 @@ fn main() {
                     snap_interval_sec = policy
                         .daemon_schedule
                         .resolved_state_snapshot_interval_sec();
+                    #[cfg(feature = "telemetry-digest")]
+                    push_bus.reconcile(&policy.telemetry_digest);
                     stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
                     boot_spike_win_sec = policy
                         .daemon_schedule
@@ -1212,6 +1247,12 @@ fn main() {
         }
 
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
+            #[cfg(feature = "telemetry-digest")]
+            push_bus.maybe_refresh_digest(false, "scheduled_digest");
+            #[cfg(feature = "telemetry-digest")]
+            let (td_enabled, td_seq, td_ep, td_pipe) = push_bus.snapshot_meta();
+            #[cfg(not(feature = "telemetry-digest"))]
+            let (td_enabled, td_seq, td_ep, td_pipe) = (false, 0, None, None);
             write_user_state_snapshot(
                 &state_path,
                 &UserStateSnap {
@@ -1228,6 +1269,10 @@ fn main() {
                     unclean_restart_detected,
                     config_generation: cfg_generation,
                     hot_reload_lkg,
+                    telemetry_digest_enabled: td_enabled,
+                    telemetry_push_seq: td_seq,
+                    telemetry_push_endpoint: td_ep,
+                    telemetry_pipe_name: td_pipe,
                 },
             );
             last_snap = Instant::now();
@@ -1315,6 +1360,10 @@ fn main() {
         });
     }
 
+    #[cfg(feature = "telemetry-digest")]
+    let (td_enabled, td_seq, td_ep, td_pipe) = push_bus.snapshot_meta();
+    #[cfg(not(feature = "telemetry-digest"))]
+    let (td_enabled, td_seq, td_ep, td_pipe) = (false, 0, None, None);
     let clean_ts = now_iso_utc();
     write_user_state_snapshot(
         &state_path,
@@ -1332,6 +1381,10 @@ fn main() {
             unclean_restart_detected,
             config_generation: cfg_generation,
             hot_reload_lkg,
+            telemetry_digest_enabled: td_enabled,
+            telemetry_push_seq: td_seq,
+            telemetry_push_endpoint: td_ep,
+            telemetry_pipe_name: td_pipe,
         },
     );
     append_user_log_cfg(

@@ -45,8 +45,9 @@ pub use filesystem_ntfs::{
     is_ntfs_or_wof_compressed, is_refs_volume_path, is_rotational_disk, open_file_sequential_read,
     punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn, query_file_sparse_flag,
     query_fixed_volumes, query_recycle_bin_bytes, query_volume_cluster_bytes, remove_tree_safe,
-    schedule_delete_on_reboot, stat_file_physical, walk_files_worksteal, DirFilterPredicate,
-    DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
+    sample_dir_hardlink_sharing, schedule_delete_on_reboot, stat_file_physical,
+    walk_files_worksteal, CasLinkSample, DirFilterPredicate, DirStats, KernelDirScanOpts,
+    PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
 };
 pub use hw_guard::{
     query_max_nvme_temp_c_cached, BackgroundThreadPriorityGuard, ProcessEcoQosGuard,
@@ -78,11 +79,11 @@ pub use network_win::{
     query_service_state, query_tcp_table, query_udp_v4_table, read_cascade_proxy_state,
     set_interface_dns_servers, set_service_demand_start, set_winhttp_session_pool_max_entries,
     socks5_http_get, start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
-    test_doh_template_endpoint_for, test_http_proxy_connect, test_socks5_upstream, winhttp_request,
-    winhttp_session_pool_stats, write_cascade_proxy_state, ActiveProxyRuntime,
-    CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, HttpResponse, IpInterfaceWatcher,
-    NetworkAdapterInfo, ProxyHygieneReport, ProxyHygieneSnapshot, ScopedServicePauseGuard, TcpRow,
-    TcpStatsSummary, UdpEndpointRow, WinServiceState,
+    test_doh_template_endpoint_for, test_http_proxy_connect, test_socks5_upstream,
+    winhttp_post_json, winhttp_request, winhttp_session_pool_stats, write_cascade_proxy_state,
+    ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, HttpResponse,
+    IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport, ProxyHygieneSnapshot,
+    ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow, WinServiceState,
 };
 pub use ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
@@ -108,7 +109,7 @@ pub use simd_utf16::{
     utf16_decode_with_lower, utf16_ends_with_ascii_lower, utf16_eq_ignore_ascii_case,
     utf16_is_ascii, utf16_push_lower_lossy, SimdDispatchMode,
 };
-pub use sync::{with_named_mutex, NamedEvent, NamedMutex, Win32LockPort};
+pub use sync::{with_named_mutex, NamedEvent, NamedMutex, TelemetryPipeListener, Win32LockPort};
 pub use sys_info::{
     enable_ctrl_c_handler, find_path_executables, install_shutdown_event, query_defender_telemetry,
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage,
@@ -133,9 +134,10 @@ pub use tz_lookup::{
     EnvTzBaseline, RuntimeTzCheckItem, ToolchainTzProbeReport, TzSyncRequest,
 };
 pub use usn_journal::{
-    enum_ntfs_mft_frn_index, enum_ntfs_mft_frn_index_cached, invalidate_ntfs_mft_cache,
-    peek_cached_ntfs_mft_for_root, query_ntfs_usn_head, read_usn_dirty_parents, MftFrnFileEntry,
-    UsnDirtySummary, UsnJournalHead, VolumeScanBackend,
+    enum_ntfs_mft_frn_index, enum_ntfs_mft_frn_index_cached, enum_ntfs_mft_frn_index_with_opts,
+    invalidate_ntfs_mft_cache, peek_cached_ntfs_mft_for_root, query_ntfs_usn_head,
+    read_usn_dirty_parents, MftEnumOptions, MftFrnFileEntry, RefsDirWatcher, UsnDirtySummary,
+    UsnJournalHead, VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
 pub use win_tasks::{
@@ -149,12 +151,12 @@ pub use wmi_storage::{
     VideoAdapterStatus, VolumeDevDriveInfo,
 };
 pub use wof::{
-    compress_file_lzx, compress_file_wof, compress_path_tree_lzx, compress_path_tree_lzx_filtered,
-    compress_path_tree_wof, query_compact_os_status, query_volume_fs_flags_by_handle,
-    query_wof_backing_state, sample_shannon_entropy, sample_shannon_entropy_windows,
-    should_skip_lzx_file, should_skip_wof_file_with_entropy, sqlite_has_active_sidecar,
-    LzxCompressSummary, WofAlgorithm, WofBackingState, DEFAULT_LZX_MIN_BYTES,
-    DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
+    compress_file_lzx, compress_file_wof, compress_file_wof_measured, compress_path_tree_lzx,
+    compress_path_tree_lzx_filtered, compress_path_tree_wof, query_compact_os_status,
+    query_volume_fs_flags_by_handle, query_wof_backing_state, sample_shannon_entropy,
+    sample_shannon_entropy_windows, should_skip_lzx_file, should_skip_wof_file_with_entropy,
+    sqlite_has_active_sidecar, LzxCompressSummary, WofAlgorithm, WofBackingState,
+    WofCompressOutcome, DEFAULT_LZX_MIN_BYTES, DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
 };
 
 #[cfg(test)]

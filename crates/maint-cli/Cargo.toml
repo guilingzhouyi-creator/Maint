@@ -30,6 +30,8 @@ bench = false
 workspace = true
 
 [features]
+default = ["telemetry-digest"]
+telemetry-digest = ["maint-analytics/telemetry-digest"]
 testing = ["maint-core/testing"]
 dev-ops = ["maint-core/dev-ops"]
 mimalloc-alloc = ["dep:mimalloc"]

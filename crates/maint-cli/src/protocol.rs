@@ -116,11 +116,11 @@ pub(crate) fn emit_parse_error(msg: &str, wants_json: bool) -> i32 {
 fn command_tier(name: &str) -> &'static str {
     match name {
         "audit" | "capabilities" | "schema" | "plan" | "report" | "context" | "net-verify"
-        | "docs-verify" | "releases" | "verify-prod" => "T0_READONLY",
+        | "docs-verify" | "releases" | "verify-prod" | "digest" => "T0_READONLY",
         "apply" | "clean" | "governor" | "autogc" | "init" | "manual" | "rollback" | "zones"
         | "distill" | "dedup" | "sync-devmem" | "token-ledger" | "bench" | "changelog"
         | "mcp-serve" => "T1_USER_AUTO_SAFE",
-        "daemon" | "tasks" => "T1_MIXED_SUBCOMMAND",
+        "daemon" | "tasks" | "config" => "T1_MIXED_SUBCOMMAND",
         "deploy" | "uac-batch" | "uac-worker" | "doh" | "harden" | "release" | "git" => {
             "T3_ELEVATED_BATCH"
         }
@@ -134,6 +134,7 @@ fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
     match (parent, sub) {
         ("daemon", "status")
         | ("tasks", "status")
+        | ("config", "inventory" | "get" | "schema")
         | ("zones", "list" | "probe" | "discover-autogc")
         | ("report", _)
         | ("doh", "check" | "status" | "selftest")
@@ -141,6 +142,7 @@ fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
         | ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
         | ("git", "preflight") => "T0_READONLY",
         ("daemon", "reload")
+        | ("config", "patch" | "reset-overlay")
         | ("zones", "register-autogc" | "unregister-autogc")
         | ("manual", _)
         | ("changelog", "sync")

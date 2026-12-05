@@ -12,50 +12,50 @@ pub struct TrendSaveResult {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TrendPt {
-    pub(super) ts: String,
-    pub(super) dt: DateTime<Utc>,
-    pub(super) day: String,
-    pub(super) hour_key: String,
-    pub(super) hour_label: String,
-    pub(super) used_gb: f64,
-    pub(super) commit_pct: f64,
-    pub(super) standby_gb: Option<f64>,
-    pub(super) is_cold_empty: bool,
-    pub(super) is_sb_squeezed: bool,
-    pub(super) free_zero_gb: Option<f64>,
-    pub(super) comp_mb: f64,
-    pub(super) sys_cache_mb: Option<f64>,
-    pub(super) pages_in_sec: f64,
-    pub(super) repurposed_sec: Option<f64>,
-    pub(super) copy_active: Option<bool>,
-    pub(super) likely_active_copy: bool,
-    pub(super) high_ops_copy: bool,
-    pub(super) copy_hit_pct: Option<f64>,
-    pub(super) copy_boot_pct: Option<f64>,
-    pub(super) soft_hit_pct: Option<f64>,
-    pub(super) soft_boot_pct: Option<f64>,
-    pub(super) regime: String,
-    pub(super) top3: Vec<String>,
-    pub(super) top_fam3: Vec<String>,
+pub(crate) struct TrendPt {
+    pub(crate) ts: String,
+    pub(crate) dt: DateTime<Utc>,
+    pub(crate) day: String,
+    pub(crate) hour_key: String,
+    pub(crate) hour_label: String,
+    pub(crate) used_gb: f64,
+    pub(crate) commit_pct: f64,
+    pub(crate) standby_gb: Option<f64>,
+    pub(crate) is_cold_empty: bool,
+    pub(crate) is_sb_squeezed: bool,
+    pub(crate) free_zero_gb: Option<f64>,
+    pub(crate) comp_mb: f64,
+    pub(crate) sys_cache_mb: Option<f64>,
+    pub(crate) pages_in_sec: f64,
+    pub(crate) repurposed_sec: Option<f64>,
+    pub(crate) copy_active: Option<bool>,
+    pub(crate) likely_active_copy: bool,
+    pub(crate) high_ops_copy: bool,
+    pub(crate) copy_hit_pct: Option<f64>,
+    pub(crate) copy_boot_pct: Option<f64>,
+    pub(crate) soft_hit_pct: Option<f64>,
+    pub(crate) soft_boot_pct: Option<f64>,
+    pub(crate) regime: String,
+    pub(crate) top3: Vec<String>,
+    pub(crate) top_fam3: Vec<String>,
 }
 
-pub(super) struct McThresholds {
-    pub(super) copy_warn_pct: f64,
-    pub(super) copy_min_ops: f64,
-    pub(super) soft_warn_pct: f64,
-    pub(super) sb_warn_gb: f64,
-    pub(super) sb_max_fz_gb: f64,
-    pub(super) sb_max_av_gb: f64,
-    pub(super) cm_pages_warn: f64,
-    pub(super) rep_thrash_lim: f64,
-    pub(super) cold_sb_min_gb: f64,
-    pub(super) commit_warn_pct: f64,
-    pub(super) creep_slope_lim: f64,
+pub(crate) struct McThresholds {
+    pub(crate) copy_warn_pct: f64,
+    pub(crate) copy_min_ops: f64,
+    pub(crate) soft_warn_pct: f64,
+    pub(crate) sb_warn_gb: f64,
+    pub(crate) sb_max_fz_gb: f64,
+    pub(crate) sb_max_av_gb: f64,
+    pub(crate) cm_pages_warn: f64,
+    pub(crate) rep_thrash_lim: f64,
+    pub(crate) cold_sb_min_gb: f64,
+    pub(crate) commit_warn_pct: f64,
+    pub(crate) creep_slope_lim: f64,
 }
 
 impl McThresholds {
-    pub(super) fn from_policy(pol: &Policy) -> Self {
+    pub(crate) fn from_policy(pol: &Policy) -> Self {
         let m = &pol.runtime_monitoring;
         let t = &pol.thresholds;
         let or = |v: f64, def: f64| if v != 0.0 { v } else { def };

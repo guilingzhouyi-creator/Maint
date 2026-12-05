@@ -2,13 +2,21 @@ use crate::os_env::{to_wide_nul as to_wide_null, with_wide_nul};
 use maint_core::error::{MaintError, Result};
 use maint_core::pal::LockPort;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
+    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::{
+    WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
     WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -280,6 +288,169 @@ impl LockPort for Win32LockPort {
     }
 }
 
+/// Non-blocking outbound Windows Named Pipe host scoped to current user owner/Interactive clients (`PIPE_REJECT_REMOTE_CLIENTS`).
+pub struct TelemetryPipeListener {
+    pipe_name: String,
+    instance: HANDLE,
+    connected: bool,
+}
+
+unsafe impl Send for TelemetryPipeListener {}
+
+impl TelemetryPipeListener {
+    /// Bind a new outbound `PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS` named pipe instance.
+    pub fn bind(pipe_name: &str) -> Result<Self> {
+        let mut h_out = Self {
+            pipe_name: pipe_name.to_owned(),
+            instance: INVALID_HANDLE_VALUE,
+            connected: false,
+        };
+        h_out.create_instance()?;
+        Ok(h_out)
+    }
+
+    fn create_instance(&mut self) -> Result<()> {
+        if self.instance != INVALID_HANDLE_VALUE && !self.instance.is_null() {
+            // SAFETY: closes prior disconnected pipe instance before creating replacement.
+            unsafe {
+                let _ = CloseHandle(self.instance);
+            }
+            self.instance = INVALID_HANDLE_VALUE;
+        }
+        self.connected = false;
+        // DACL: Grant Full Control only to Creator/Owner and System (`O:CO` / `D:(A;;GA;;;SY)(A;;GA;;;CO)` or interactive fallback via current token).
+        let sddl_w = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;OW)(A;;GR;;;AU)");
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl_w` is NUL-terminated; `sd` receives heap SD freed via `LocalFree`.
+        let sd_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) != 0
+        };
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: if sd_ok { sd } else { std::ptr::null_mut() },
+            bInheritHandle: 0,
+        };
+        let wide = to_wide_null(&self.pipe_name);
+        // SAFETY: `wide` is NUL-terminated; `sa` points to live SD (or null) during `CreateNamedPipeW`.
+        let h = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                0,
+                50,
+                if sd_ok {
+                    &raw mut sa
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        let err = if h == INVALID_HANDLE_VALUE || h.is_null() {
+            // SAFETY: capture error before LocalFree resets LastError.
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        if sd_ok && !sd.is_null() {
+            // SAFETY: frees SD allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                let _ = LocalFree(sd);
+            }
+        }
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return Err(MaintError::Win32 {
+                api: "CreateNamedPipeW",
+                code: err,
+                detail: self.pipe_name.clone(),
+            });
+        }
+        self.instance = h;
+        Ok(())
+    }
+
+    /// Poll non-blockingly for an attached reader; returns `true` when a client is connected.
+    pub fn poll_connected(&mut self) -> bool {
+        if self.connected {
+            return true;
+        }
+        if self.instance == INVALID_HANDLE_VALUE || self.instance.is_null() {
+            let _ = self.create_instance();
+        }
+        // SAFETY: `PIPE_NOWAIT` pipe returns immediately (connected or pending/listening).
+        let ok = unsafe { ConnectNamedPipe(self.instance, std::ptr::null_mut()) };
+        if ok != 0 {
+            self.connected = true;
+            return true;
+        }
+        // SAFETY: read immediate Win32 status.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_PIPE_CONNECTED {
+            self.connected = true;
+            true
+        } else {
+            let _ = (code, ERROR_IO_PENDING, ERROR_PIPE_LISTENING);
+            false
+        }
+    }
+
+    /// Broadcast an NDJSON line (`payload_line` without or with `\n`) to a connected pipe client (re-arms on disconnect).
+    pub fn try_push_line(&mut self, payload_line: &str) -> bool {
+        if !self.poll_connected() {
+            return false;
+        }
+        let mut bytes = Vec::with_capacity(payload_line.len() + 1);
+        bytes.extend_from_slice(payload_line.as_bytes());
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        let mut written = 0u32;
+        // SAFETY: `self.instance` valid outbound handle, `bytes` live across synchronous `WriteFile`.
+        let ok = unsafe {
+            WriteFile(
+                self.instance,
+                bytes.as_ptr(),
+                bytes.len().min(u32::MAX as usize) as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return true;
+        }
+        // SAFETY: read immediate write error.
+        let err = unsafe { GetLastError() };
+        if matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_BUSY) {
+            // SAFETY: disconnect cleanly and re-arm listener for next subscriber.
+            unsafe {
+                let _ = DisconnectNamedPipe(self.instance);
+            }
+            self.connected = false;
+        }
+        false
+    }
+}
+
+impl Drop for TelemetryPipeListener {
+    fn drop(&mut self) {
+        if self.instance != INVALID_HANDLE_VALUE && !self.instance.is_null() {
+            // SAFETY: valid named pipe handle closed once on drop.
+            unsafe {
+                let _ = DisconnectNamedPipe(self.instance);
+                let _ = CloseHandle(self.instance);
+            }
+            self.instance = INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +484,23 @@ mod tests {
         assert_eq!(NamedEvent::wait_any(&[&ev0, &ev1], 5), None);
         assert!(ev1.signal());
         assert_eq!(NamedEvent::wait_any(&[&ev0, &ev1], 50), Some(1));
+    }
+
+    #[test]
+    fn telemetry_pipe_listener_binds_and_pushes_ndjson() {
+        let name = format!(r"\\.\pipe\MaintTelemetryTest_{}", std::process::id());
+        let Ok(mut srv) = TelemetryPipeListener::bind(&name) else {
+            return;
+        };
+        assert!(!srv.poll_connected());
+        let Ok(mut client) = std::fs::OpenOptions::new().read(true).open(&name) else {
+            return;
+        };
+        assert!(srv.poll_connected());
+        assert!(srv.try_push_line(r#"{"seq":1}"#));
+        use std::io::Read;
+        let mut buf = [0u8; 32];
+        let n = client.read(&mut buf).unwrap_or(0);
+        assert!(String::from_utf8_lossy(&buf[..n]).contains(r#""seq":1"#));
     }
 }

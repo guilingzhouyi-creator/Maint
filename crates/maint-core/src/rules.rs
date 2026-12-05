@@ -194,6 +194,10 @@ pub struct AutoGcPathRuleSpec {
     pub trigger_watermark: String,
     #[serde(rename = "lockProcs")]
     pub lock_procs: Vec<String>,
+    #[serde(rename = "wofCompressOnly", default)]
+    pub wof_compress_only: bool,
+    #[serde(rename = "minAgeDays", default)]
+    pub min_age_days: Option<u32>,
     pub note: String,
     pub enabled: bool,
 }
@@ -213,6 +217,8 @@ impl Default for AutoGcPathRuleSpec {
             min_reclaim_mb: 32,
             trigger_watermark: "ANY".to_owned(),
             lock_procs: Vec::new(),
+            wof_compress_only: false,
+            min_age_days: None,
             note: String::new(),
             enabled: true,
         }
@@ -239,7 +245,7 @@ pub fn merge_autogc_path_rules(
     out
 }
 
-fn is_shallow_system_root(path: &Path) -> bool {
+pub fn is_shallow_system_root(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('/', "\\");
     let stripped = s
         .strip_prefix(r"\\?\")

@@ -9,8 +9,11 @@ use maint_win32::filesystem_ntfs::{
     query_file_first_lcn, walk_files_worksteal, WalkFileMeta,
 };
 use maint_win32::memory_pdh::round_n;
+use maint_win32::ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
-use maint_win32::{enum_ntfs_mft_frn_index_cached, is_current_process_admin, VolumeScanBackend};
+use maint_win32::{
+    enum_ntfs_mft_frn_index_with_opts, is_current_process_admin, MftEnumOptions, VolumeScanBackend,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,16 +53,55 @@ impl DedupAlgo {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupExecutionMode {
+    #[default]
+    DryRun,
+    RefsClone,
+    NtfsImmutableHardlink,
+    AutoByVolume,
+}
+
+impl DedupExecutionMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry_run",
+            Self::RefsClone => "refs_clone",
+            Self::NtfsImmutableHardlink => "ntfs_immutable_hardlink",
+            Self::AutoByVolume => "auto_by_volume",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_opt(raw: Option<&str>) -> Self {
+        match raw
+            .unwrap_or("dry_run")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "refs_clone" | "refs" => Self::RefsClone,
+            "ntfs_immutable_hardlink" | "ntfs_hardlink" | "hardlink" => Self::NtfsImmutableHardlink,
+            "auto_by_volume" | "auto" => Self::AutoByVolume,
+            _ => Self::DryRun,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DedupOpts {
     pub root: PathBuf,
     pub min_kb: u64,
     pub refs_clone: bool,
+    pub execution_mode: DedupExecutionMode,
     pub dry_run: bool,
     pub ignore_hw_guard: bool,
     pub cache_dir: Option<PathBuf>,
     pub algo: DedupAlgo,
     pub scan_backend: VolumeScanBackend,
+    pub max_groups_reported: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +161,14 @@ pub struct DedupReport {
     pub cloned_bytes: u64,
     #[serde(rename = "clonedMb")]
     pub cloned_mb: f64,
+    #[serde(rename = "linkedFiles", default)]
+    pub linked_files: usize,
+    #[serde(rename = "linkedBytes", default)]
+    pub linked_bytes: u64,
+    #[serde(rename = "linkedMb", default)]
+    pub linked_mb: f64,
+    #[serde(rename = "executionMode", default)]
+    pub execution_mode: String,
     #[serde(rename = "skippedReasons")]
     pub skipped_reasons: BTreeMap<String, usize>,
     pub groups: Vec<DedupGroup>,
@@ -409,7 +459,14 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         };
     let mut scan_backend_used = "worksteal_dir_walk";
     let walked: Vec<WalkFileMeta> = if try_mft {
-        if let Some(mft_entries) = enum_ntfs_mft_frn_index_cached(&opts.root, 1_500_000, 60.0) {
+        if let Some(mft_entries) = enum_ntfs_mft_frn_index_with_opts(
+            &opts.root,
+            MftEnumOptions {
+                max_records: 5_000_000,
+                skip_system_noise: true,
+            },
+            60.0,
+        ) {
             scan_backend_used = "mft_usn_enum";
             crate::compute_guard::run_in_bounded_pool(
                 hw.effective_threads,
@@ -622,7 +679,26 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let mut reclaimable_bytes = 0u64;
     let mut cloned_files = 0usize;
     let mut cloned_bytes = 0u64;
+    let mut linked_files = 0usize;
+    let mut linked_bytes = 0u64;
     let mut skipped_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let effective_mode = if opts.dry_run {
+        DedupExecutionMode::DryRun
+    } else if opts.execution_mode != DedupExecutionMode::DryRun {
+        opts.execution_mode
+    } else if opts.refs_clone {
+        DedupExecutionMode::RefsClone
+    } else {
+        DedupExecutionMode::DryRun
+    };
+    let immutable_root_strs: Vec<String> = policy
+        .autogc
+        .immutable_dedup_roots
+        .iter()
+        .map(|raw| maint_core::config::expand_env_vars(raw.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let immutable_trie = maint_core::PathPrefixTrie::compile(&immutable_root_strs);
 
     for ((file_bytes, digest_raw), mut paths) in full_groups {
         paths.sort();
@@ -631,10 +707,20 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         let grp_recl = file_bytes.saturating_mul(dup_cnt as u64);
         reclaimable_bytes = reclaimable_bytes.saturating_add(grp_recl);
 
-        if opts.refs_clone && !opts.dry_run {
-            if !is_refs {
+        if !opts.dry_run && effective_mode != DedupExecutionMode::DryRun {
+            let use_refs_action = match effective_mode {
+                DedupExecutionMode::RefsClone => is_refs,
+                DedupExecutionMode::NtfsImmutableHardlink => false,
+                DedupExecutionMode::AutoByVolume => is_refs,
+                DedupExecutionMode::DryRun => false,
+            };
+            if effective_mode == DedupExecutionMode::RefsClone && !is_refs {
                 *skipped_reasons
                     .entry("non_refs_volume".to_owned())
+                    .or_insert(0) += dup_cnt;
+            } else if effective_mode == DedupExecutionMode::NtfsImmutableHardlink && is_refs {
+                *skipped_reasons
+                    .entry("use_refs_clone_on_refs".to_owned())
                     .or_insert(0) += dup_cnt;
             } else {
                 let src = &paths[0];
@@ -647,6 +733,14 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                             if is_file_locked(s) || is_file_locked(d) {
                                 return Err("file_locked");
                             }
+                            if !use_refs_action
+                                && effective_mode == DedupExecutionMode::AutoByVolume
+                                && (immutable_root_strs.is_empty()
+                                    || !immutable_trie.contains_or_is_descendant(s)
+                                    || !immutable_trie.contains_or_is_descendant(d))
+                            {
+                                return Err("outside_immutable_dedup_roots");
+                            }
                             Ok(())
                         });
                     match validated {
@@ -655,18 +749,35 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                         }
                         Ok(guarded) => {
                             let (s, d) = guarded.into_inner();
-                            match clone_file_extents_refs(s, d) {
-                                Ok(RefsCloneOutcome::Cloned { logical_bytes, .. }) => {
-                                    cloned_files += 1;
-                                    cloned_bytes = cloned_bytes.saturating_add(logical_bytes);
+                            if use_refs_action {
+                                match clone_file_extents_refs(s, d) {
+                                    Ok(RefsCloneOutcome::Cloned { logical_bytes, .. }) => {
+                                        cloned_files += 1;
+                                        cloned_bytes = cloned_bytes.saturating_add(logical_bytes);
+                                    }
+                                    Ok(RefsCloneOutcome::SkippedUnsupported(reason)) => {
+                                        *skipped_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+                                    }
+                                    Err(_) => {
+                                        *skipped_reasons
+                                            .entry("clone_ioctl_failed".to_owned())
+                                            .or_insert(0) += 1;
+                                    }
                                 }
-                                Ok(RefsCloneOutcome::SkippedUnsupported(reason)) => {
-                                    *skipped_reasons.entry(reason.to_owned()).or_insert(0) += 1;
-                                }
-                                Err(_) => {
-                                    *skipped_reasons
-                                        .entry("clone_ioctl_failed".to_owned())
-                                        .or_insert(0) += 1;
+                            } else {
+                                match link_immutable_duplicate_ntfs(s, d) {
+                                    Ok(NtfsImmutableLinkOutcome::Linked { saved_bytes }) => {
+                                        linked_files += 1;
+                                        linked_bytes = linked_bytes.saturating_add(saved_bytes);
+                                    }
+                                    Ok(NtfsImmutableLinkOutcome::Skipped(reason)) => {
+                                        *skipped_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+                                    }
+                                    Err(_) => {
+                                        *skipped_reasons
+                                            .entry("ntfs_hardlink_failed".to_owned())
+                                            .or_insert(0) += 1;
+                                    }
                                 }
                             }
                         }
@@ -691,7 +802,12 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     }
 
     let duplicate_groups = groups.len();
-    let groups = maint_core::select_top_k_unstable_by(groups, 50, |a, b| {
+    let max_ret = if opts.max_groups_reported == 0 {
+        50
+    } else {
+        opts.max_groups_reported.min(500)
+    };
+    let groups = maint_core::select_top_k_unstable_by(groups, max_ret, |a, b| {
         b.reclaimable_bytes.cmp(&a.reclaimable_bytes)
     });
 
@@ -703,7 +819,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         lba_ordered: is_hdd,
         is_refs_volume: is_refs,
         dry_run: opts.dry_run,
-        refs_clone_requested: opts.refs_clone,
+        refs_clone_requested: opts.refs_clone || effective_mode == DedupExecutionMode::RefsClone,
         min_bytes,
         scanned_files,
         hardlinks_skipped,
@@ -717,6 +833,10 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         cloned_files,
         cloned_bytes,
         cloned_mb: round_n(cloned_bytes as f64 / 1_048_576.0, 2),
+        linked_files,
+        linked_bytes,
+        linked_mb: round_n(linked_bytes as f64 / 1_048_576.0, 2),
+        execution_mode: effective_mode.as_str().to_owned(),
         skipped_reasons,
         groups,
     })
@@ -825,5 +945,24 @@ mod tests {
         }
         assert!(cache_dir.join(EDGE_CACHE_FILE_BLAKE3).is_file());
         assert!(cache_dir.join(EDGE_CACHE_FILE_SHA256).is_file());
+
+        if !maint_win32::is_refs_volume_path(root) {
+            let link_rep = run_dedup(
+                &pol,
+                &DedupOpts {
+                    root: root.to_path_buf(),
+                    min_kb: 64,
+                    execution_mode: DedupExecutionMode::NtfsImmutableHardlink,
+                    dry_run: false,
+                    ..Default::default()
+                },
+            );
+            assert!(link_rep.is_ok(), "ntfs hardlink dedup failed: {link_rep:?}");
+            if let Ok(lr) = link_rep {
+                assert_eq!(lr.linked_files, 1);
+                assert_eq!(lr.linked_bytes, 70 * 1024);
+                assert_eq!(lr.execution_mode, "ntfs_immutable_hardlink");
+            }
+        }
     }
 }

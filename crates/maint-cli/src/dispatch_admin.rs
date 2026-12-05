@@ -1,6 +1,6 @@
 #[cfg(feature = "dev-ops")]
 use crate::cli_args::{ChangelogCmd, CompatCmd, GitCmd};
-use crate::cli_args::{Cmd, DohCmd, ManualCmd, ReleasesCmd, TasksCmd};
+use crate::cli_args::{Cmd, ConfigCmd, DohCmd, ManualCmd, ReleasesCmd, TasksCmd};
 #[cfg(feature = "dev-ops")]
 use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
 #[cfg(feature = "dev-ops")]
@@ -10,6 +10,9 @@ use crate::ops_changelog::{
 };
 #[cfg(feature = "dev-ops")]
 use crate::ops_compat::run_compat_audit;
+use crate::ops_config::{
+    config_get, config_inventory, config_patch_or_set, config_reset_overlay, config_schema_summary,
+};
 #[cfg(feature = "dev-ops")]
 use crate::ops_deploy::resolve_repo_root;
 use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, DeployOpts};
@@ -19,7 +22,9 @@ use crate::ops_manual::{run_manual_archive, run_manual_log, run_manual_snapshot}
 use crate::ops_migrate::run_migrate;
 #[cfg(feature = "dev-ops")]
 use crate::ops_release::{run_release, ReleaseOpts};
-use crate::ops_tasks::{run_tasks_install, run_tasks_status, run_tasks_uninstall};
+use crate::ops_tasks::{
+    run_tasks_install_with_opts, run_tasks_status_with_opts, run_tasks_uninstall_with_opts,
+};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::protocol::{print_value, CliOutputFormat};
 use crate::uac_worker::{self, GitCommitSpec, UacPlan};
@@ -533,6 +538,8 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             cleanup_legacy_shims,
             install_tasks,
             include_elevated_tasks,
+            with_statistics,
+            without_statistics,
             run_bench,
             rollback,
             force_restart_daemons,
@@ -549,6 +556,8 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 cleanup_legacy_shims,
                 install_tasks,
                 include_elevated_tasks,
+                with_statistics,
+                without_statistics,
                 run_bench,
                 rollback,
                 force_restart_daemons,
@@ -685,29 +694,128 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::Tasks { action } => {
             let pol = policy_opt.unwrap_or_default();
             let rep = match action {
-                TasksCmd::Status { include_elevated } => {
-                    run_tasks_status(main_dir, &pol, include_elevated)?
-                }
-                TasksCmd::Install { include_elevated } => {
-                    run_tasks_install(main_dir, &pol, include_elevated, g_dry)?
-                }
-                TasksCmd::Uninstall { include_elevated } => {
-                    run_tasks_uninstall(main_dir, &pol, include_elevated, g_dry)?
-                }
+                TasksCmd::Status {
+                    include_elevated,
+                    include_digest_task,
+                } => run_tasks_status_with_opts(
+                    main_dir,
+                    &pol,
+                    include_elevated,
+                    include_digest_task,
+                )?,
+                TasksCmd::Install {
+                    include_elevated,
+                    include_digest_task,
+                } => run_tasks_install_with_opts(
+                    main_dir,
+                    &pol,
+                    include_elevated,
+                    include_digest_task,
+                    g_dry,
+                )?,
+                TasksCmd::Uninstall {
+                    include_elevated,
+                    include_digest_task,
+                } => run_tasks_uninstall_with_opts(
+                    main_dir,
+                    &pol,
+                    include_elevated,
+                    include_digest_task,
+                    g_dry,
+                )?,
             };
             print_value(&rep, g_fmt, g_agent)?;
             Ok(if rep.ok { 0 } else { 1 })
+        }
+        Cmd::Config { action } => {
+            let pol = policy_opt.unwrap_or_default();
+            let out = match action {
+                ConfigCmd::Inventory => config_inventory(main_dir)?,
+                ConfigCmd::Get {
+                    target,
+                    pointer,
+                    view,
+                } => config_get(main_dir, &target, pointer.as_deref(), &view)?,
+                ConfigCmd::Patch {
+                    target,
+                    pointer,
+                    json_value,
+                    replace_objects,
+                } => {
+                    let parsed_val: Value = serde_json::from_str(&json_value)
+                        .unwrap_or_else(|_| Value::String(json_value.clone()));
+                    let rep = config_patch_or_set(
+                        main_dir,
+                        &target,
+                        pointer.as_deref(),
+                        parsed_val,
+                        !replace_objects,
+                        g_dry,
+                        g_approve,
+                    )?;
+                    if rep
+                        .get("persisted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let _ = NamedEvent::signal_existing(
+                            pol.hot_reload.resolved_user_reload_event(),
+                        );
+                        let _ =
+                            NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+                    }
+                    rep
+                }
+                ConfigCmd::ResetOverlay { target, pointer } => {
+                    let ptrs: Vec<&str> = pointer.as_deref().map_or_else(Vec::new, |p| vec![p]);
+                    let rep = config_reset_overlay(main_dir, &target, &ptrs, g_dry, g_approve)?;
+                    if rep
+                        .get("persisted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let _ = NamedEvent::signal_existing(
+                            pol.hot_reload.resolved_user_reload_event(),
+                        );
+                        let _ =
+                            NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+                    }
+                    rep
+                }
+                ConfigCmd::Schema { target } => config_schema_summary(main_dir, target.as_deref())?,
+            };
+            print_value(&out, g_fmt, g_agent)?;
+            Ok(0)
         }
         Cmd::Dedup {
             path,
             min_kb,
             refs_clone,
+            ntfs_hardlink,
+            mode,
             ignore_hw_guard,
             algo,
             scan_backend,
         } => {
             let pol = policy_opt.unwrap_or_default();
-            let eff_dry = g_dry || !g_approve || !refs_clone;
+            let exec_mode = if ntfs_hardlink {
+                maint_analytics::dedup::DedupExecutionMode::NtfsImmutableHardlink
+            } else if refs_clone {
+                maint_analytics::dedup::DedupExecutionMode::RefsClone
+            } else {
+                match mode.trim().to_ascii_lowercase().as_str() {
+                    "dry_run" | "dry-run" => maint_analytics::dedup::DedupExecutionMode::DryRun,
+                    "refs_clone" | "refs" => maint_analytics::dedup::DedupExecutionMode::RefsClone,
+                    "ntfs_immutable_hardlink" | "ntfs_hardlink" | "hardlink" => {
+                        maint_analytics::dedup::DedupExecutionMode::NtfsImmutableHardlink
+                    }
+                    _ => maint_analytics::dedup::DedupExecutionMode::AutoByVolume,
+                }
+            };
+            let has_mut_intent = refs_clone
+                || ntfs_hardlink
+                || exec_mode != maint_analytics::dedup::DedupExecutionMode::DryRun;
+            let eff_dry = g_dry || !g_approve || !has_mut_intent;
             if !eff_dry {
                 pol.require_mutation_safelist()?;
             }
@@ -724,12 +832,18 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 &maint_analytics::dedup::DedupOpts {
                     root: scan_root,
                     min_kb,
-                    refs_clone,
+                    refs_clone: exec_mode == maint_analytics::dedup::DedupExecutionMode::RefsClone,
+                    execution_mode: if eff_dry {
+                        maint_analytics::dedup::DedupExecutionMode::DryRun
+                    } else {
+                        exec_mode
+                    },
                     dry_run: eff_dry,
                     ignore_hw_guard,
                     cache_dir: Some(out_dir.join("state")),
                     algo: maint_analytics::dedup::DedupAlgo::from_str_opt(Some(&algo)),
                     scan_backend: backend,
+                    max_groups_reported: 50,
                 },
             )?;
             print_value(&rep, g_fmt, g_agent)?;

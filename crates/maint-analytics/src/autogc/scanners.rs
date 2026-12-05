@@ -235,6 +235,7 @@ pub struct DiscoveredProject {
     pub artifact_dirs: Vec<PathBuf>,
     pub manifest_age_days: f64,
     pub is_workspace: bool,
+    pub custom_marker_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -247,6 +248,7 @@ pub(super) struct LiveCargoProject {
     pub member_subpaths: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DormantArtifactHit {
     pub ecosystem: &'static str,
@@ -467,12 +469,31 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
     }
 
     let custom_markers = &policy.custom_project_markers;
-    let parallel_hits: Vec<(PathBuf, &'static ProjectMarkerSpec)> =
+    let mut custom_direct_hits: Vec<(PathBuf, usize)> = Vec::new();
+    if !custom_markers.is_empty() {
+        for root in &direct_roots {
+            for (c_idx, cm) in custom_markers.iter().enumerate() {
+                let mf = cm.marker_file.trim();
+                if mf.is_empty() || cm.artifact_dir.trim().is_empty() {
+                    continue;
+                }
+                let p = root.join(mf);
+                if p.is_file() {
+                    custom_direct_hits.push((p, c_idx));
+                }
+            }
+        }
+    }
+
+    type MarkerHit = (PathBuf, &'static ProjectMarkerSpec);
+    type CustomMarkerHit = (PathBuf, usize);
+    let (parallel_hits, custom_parallel_hits): (Vec<MarkerHit>, Vec<CustomMarkerHit>) =
         crate::compute_guard::run_in_default_bounded_pool(|| {
             level_dirs
                 .into_par_iter()
-                .flat_map(|(sub_root, sub_depth)| {
+                .map(|(sub_root, sub_depth)| {
                     let mut found = Vec::new();
+                    let mut custom_found = Vec::new();
                     let mut leaf_memo: maint_core::FastHashMap<PathBuf, bool> = Default::default();
                     let it = WalkDir::new(&sub_root)
                         .max_depth(sub_depth)
@@ -523,48 +544,63 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
                                 found.push((ent.path().to_path_buf(), spec));
                             }
                         }
+                        for (c_idx, cm) in custom_markers.iter().enumerate() {
+                            let mf = cm.marker_file.trim();
+                            if !mf.is_empty()
+                                && !cm.artifact_dir.trim().is_empty()
+                                && fname.eq_ignore_ascii_case(mf)
+                            {
+                                custom_found.push((ent.path().to_path_buf(), c_idx));
+                            }
+                        }
                     }
-                    found
+                    (found, custom_found)
                 })
-                .collect()
+                .reduce(
+                    || (Vec::new(), Vec::new()),
+                    |(mut acc_f, mut acc_c), (f, c)| {
+                        acc_f.extend(f);
+                        acc_c.extend(c);
+                        (acc_f, acc_c)
+                    },
+                )
         });
 
     let mut extra_custom_projects: Vec<DiscoveredProject> = Vec::new();
-    if !custom_markers.is_empty() {
-        for root in &direct_roots {
-            for cm in custom_markers {
-                let mf = cm.marker_file.trim();
-                let adir = cm.artifact_dir.trim();
-                if mf.is_empty() || adir.is_empty() {
-                    continue;
-                }
-                if let Ok(rd) = fs::read_dir(root) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if !p.is_dir() {
-                            continue;
-                        }
-                        let mpath = p.join(mf);
-                        let apath = p.join(adir);
-                        if mpath.is_file() && apath.is_dir() {
-                            let pkg = p
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("custom")
-                                .to_owned();
-                            extra_custom_projects.push(DiscoveredProject {
-                                ecosystem: "custom",
-                                pkg_name: pkg,
-                                root_dir: p,
-                                artifact_dirs: vec![apath],
-                                manifest_age_days: file_age_days(&mpath),
-                                is_workspace: false,
-                            });
-                        }
-                    }
-                }
-            }
+    let mut seen_custom: HashSet<String> = HashSet::new();
+    for (mpath, c_idx) in custom_direct_hits.into_iter().chain(custom_parallel_hits) {
+        let Some(cm) = custom_markers.get(c_idx) else {
+            continue;
+        };
+        let adir = cm.artifact_dir.trim();
+        let Some(proj_root) = mpath.parent() else {
+            continue;
+        };
+        let apath = proj_root.join(adir);
+        if !apath.is_dir() {
+            continue;
         }
+        let key = format!(
+            "custom:{c_idx}:{}",
+            proj_root.to_string_lossy().to_ascii_lowercase()
+        );
+        if !seen_custom.insert(key) {
+            continue;
+        }
+        let pkg = proj_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom")
+            .to_owned();
+        extra_custom_projects.push(DiscoveredProject {
+            ecosystem: "custom",
+            pkg_name: pkg,
+            root_dir: proj_root.to_path_buf(),
+            artifact_dirs: vec![apath],
+            manifest_age_days: file_age_days(&mpath),
+            is_workspace: false,
+            custom_marker_idx: Some(c_idx),
+        });
     }
 
     let mut all_hits_depth: Vec<(usize, PathBuf, &'static ProjectMarkerSpec)> = candidate_manifests
@@ -644,12 +680,14 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             artifact_dirs,
             manifest_age_days: file_age_days(&mf_path),
             is_workspace: is_ws,
+            custom_marker_idx: None,
         });
     }
     projects.extend(extra_custom_projects);
     projects
 }
 
+#[allow(dead_code)]
 pub(super) fn scan_dormant_project_artifacts(
     policy: &Policy,
     home: &Path,

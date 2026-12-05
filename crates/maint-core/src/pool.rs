@@ -728,44 +728,174 @@ pub fn ports_file_sig(setup_dir: &Path) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Thin non-generic convenience loader for `ports.json` using [`global_ports_cache`].
+/// Thin non-generic convenience loader for `ports(.local).json` using [`global_ports_cache`].
 #[inline(never)]
 pub fn cached_ports_config(ports_path: &Path) -> Result<Arc<PortsConfig>> {
-    global_ports_cache()
-        .get_or_load_with(ports_path, &[ports_path], false, || {
-            PortsConfig::load(ports_path)
-        })
-        .map(|s| s.value)
+    let local_p = local_overlay_path(ports_path);
+    if let Some(ref lp) = local_p {
+        global_ports_cache()
+            .get_or_load_with(ports_path, &[ports_path, lp.as_path()], false, || {
+                PortsConfig::load(ports_path)
+            })
+            .map(|s| s.value)
+    } else {
+        global_ports_cache()
+            .get_or_load_with(ports_path, &[ports_path], false, || {
+                PortsConfig::load(ports_path)
+            })
+            .map(|s| s.value)
+    }
 }
 
-/// Thin non-generic convenience loader for `dns-doh-config.json` using [`global_doh_cache`].
+/// Thin non-generic convenience loader for `dns-doh-config(.local).json` using [`global_doh_cache`].
 #[inline(never)]
 pub fn cached_doh_config(doh_path: &Path) -> Result<Arc<DnsDohConfig>> {
-    global_doh_cache()
-        .get_or_load_with(doh_path, &[doh_path], false, || {
-            DnsDohConfig::load(doh_path)
-        })
-        .map(|s| s.value)
+    let local_p = local_overlay_path(doh_path);
+    if let Some(ref lp) = local_p {
+        global_doh_cache()
+            .get_or_load_with(doh_path, &[doh_path, lp.as_path()], false, || {
+                DnsDohConfig::load(doh_path)
+            })
+            .map(|s| s.value)
+    } else {
+        global_doh_cache()
+            .get_or_load_with(doh_path, &[doh_path], false, || {
+                DnsDohConfig::load(doh_path)
+            })
+            .map(|s| s.value)
+    }
 }
 
-/// Thin non-generic convenience loader for `governance-matrix.json` using [`global_governance_cache`].
+/// Thin non-generic convenience loader for `governance-matrix(.local).json` using [`global_governance_cache`].
 #[inline(never)]
 pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatrix>> {
-    global_governance_cache()
-        .get_or_load_with(matrix_path, &[matrix_path], false, || {
-            GovernanceMatrix::load(matrix_path)
-        })
-        .map(|s| s.value)
+    let local_p = local_overlay_path(matrix_path);
+    if let Some(ref lp) = local_p {
+        global_governance_cache()
+            .get_or_load_with(matrix_path, &[matrix_path, lp.as_path()], false, || {
+                GovernanceMatrix::load(matrix_path)
+            })
+            .map(|s| s.value)
+    } else {
+        global_governance_cache()
+            .get_or_load_with(matrix_path, &[matrix_path], false, || {
+                GovernanceMatrix::load(matrix_path)
+            })
+            .map(|s| s.value)
+    }
 }
 
-/// Atomically upsert top-level keys into `config/policy.local.json`, then force-reload [`global_policy_pool`].
-pub fn update_policy_local_overlay(
-    main_dir: &Path,
-    patches: &[(&str, serde_json::Value)],
+fn decode_pointer_tokens(pointer: &str) -> Result<Vec<String>> {
+    let trimmed = pointer.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !trimmed.starts_with('/') {
+        return Err(crate::error::MaintError::InvalidConfig(format!(
+            "JSON pointer `{pointer}` must be empty or start with `/`"
+        )));
+    }
+    Ok(trimmed[1..]
+        .split('/')
+        .map(|seg| seg.replace("~1", "/").replace("~0", "~"))
+        .collect())
+}
+
+/// Read an arbitrary RFC 6901 JSON Pointer value inside `root`.
+#[must_use]
+pub fn read_json_pointer_value<'a>(
+    root: &'a serde_json::Value,
+    pointer: &str,
+) -> Option<&'a serde_json::Value> {
+    let trimmed = pointer.trim();
+    if trimmed.is_empty() {
+        return Some(root);
+    }
+    root.pointer(trimmed)
+}
+
+/// Apply `value` at RFC 6901 `pointer` inside `root` (creating intermediate JSON objects as needed;
+/// when both target slot and `value` are objects and `merge_objects` is true, merges recursively).
+pub fn apply_json_pointer_value(
+    root: &mut serde_json::Value,
+    pointer: &str,
+    value: serde_json::Value,
+    merge_objects: bool,
+) -> Result<()> {
+    let tokens = decode_pointer_tokens(pointer)?;
+    if tokens.is_empty() {
+        if merge_objects && root.is_object() && value.is_object() {
+            crate::config::merge_json_overlay(root, value);
+        } else {
+            *root = value;
+        }
+        return Ok(());
+    }
+    let mut cur = root;
+    for seg in &tokens[..tokens.len() - 1] {
+        if !cur.is_object() {
+            *cur = serde_json::json!({});
+        }
+        let Some(map) = cur.as_object_mut() else {
+            return Err(crate::error::MaintError::InvalidConfig(
+                "expected JSON object while traversing pointer".to_owned(),
+            ));
+        };
+        cur = map
+            .entry(seg.clone())
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    if !cur.is_object() {
+        *cur = serde_json::json!({});
+    }
+    let last = &tokens[tokens.len() - 1];
+    let Some(map) = cur.as_object_mut() else {
+        return Err(crate::error::MaintError::InvalidConfig(
+            "expected JSON object at target parent".to_owned(),
+        ));
+    };
+    if merge_objects && value.is_object() {
+        if let Some(existing) = map.get_mut(last).filter(|v| v.is_object()) {
+            crate::config::merge_json_overlay(existing, value);
+            return Ok(());
+        }
+    }
+    map.insert(last.clone(), value);
+    Ok(())
+}
+
+/// Remove a key identified by RFC 6901 `pointer` from `root` (returns true if removed).
+pub fn remove_json_pointer_value(root: &mut serde_json::Value, pointer: &str) -> Result<bool> {
+    let tokens = decode_pointer_tokens(pointer)?;
+    if tokens.is_empty() {
+        let had_data = root.as_object().is_some_and(|m| !m.is_empty());
+        *root = serde_json::json!({});
+        return Ok(had_data);
+    }
+    let mut cur = root;
+    for seg in &tokens[..tokens.len() - 1] {
+        let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(seg)) else {
+            return Ok(false);
+        };
+        cur = next;
+    }
+    Ok(cur
+        .as_object_mut()
+        .is_some_and(|m| m.remove(&tokens[tokens.len() - 1]).is_some()))
+}
+
+/// Atomically upsert top-level keys or RFC 6901 pointer patches into `<base>.local.json`.
+pub fn update_config_local_overlay(
+    base_path: &Path,
+    pointer_patches: &[(&str, serde_json::Value)],
+    merge_objects: bool,
 ) -> Result<std::path::PathBuf> {
-    let pol_path = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
-    let local_path = crate::config::local_overlay_path(&pol_path)
-        .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
+    let local_path = local_overlay_path(base_path).ok_or_else(|| {
+        crate::error::MaintError::InvalidConfig(format!(
+            "cannot derive .local overlay path for {}",
+            base_path.display()
+        ))
+    })?;
     if let Some(parent) = local_path.parent() {
         fs::create_dir_all(parent).map_err(|e| MaintError::IoPath {
             path: parent.to_path_buf(),
@@ -780,14 +910,72 @@ pub fn update_policy_local_overlay(
     if !local_val.is_object() {
         local_val = serde_json::json!({});
     }
-    if let Some(obj) = local_val.as_object_mut() {
-        for (k, v) in patches {
-            obj.insert((*k).to_owned(), v.clone());
-        }
+    for (ptr, val) in pointer_patches {
+        let norm_ptr = if ptr.is_empty() || ptr.starts_with('/') {
+            (*ptr).to_owned()
+        } else {
+            format!("/{ptr}")
+        };
+        apply_json_pointer_value(&mut local_val, &norm_ptr, val.clone(), merge_objects)?;
     }
     let mut rendered = serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
     rendered.push('\n');
     crate::sync::write_atomic_utf8(&local_path, &rendered)?;
+    Ok(local_path)
+}
+
+/// Reset specific JSON pointer keys (or entire `<base>.local.json` when `pointers` is empty).
+pub fn reset_config_local_overlay(
+    base_path: &Path,
+    pointers: &[&str],
+) -> Result<(std::path::PathBuf, bool)> {
+    let local_path = local_overlay_path(base_path).ok_or_else(|| {
+        crate::error::MaintError::InvalidConfig(format!(
+            "cannot derive .local overlay path for {}",
+            base_path.display()
+        ))
+    })?;
+    if !local_path.is_file() {
+        return Ok((local_path, false));
+    }
+    if pointers.is_empty() || pointers.iter().any(|p| p.trim().is_empty()) {
+        fs::remove_file(&local_path).map_err(|e| MaintError::IoPath {
+            path: local_path.clone(),
+            source: e,
+        })?;
+        return Ok((local_path, true));
+    }
+    let mut local_val: serde_json::Value =
+        crate::sync::read_json_no_bom(&local_path).unwrap_or_else(|_| serde_json::json!({}));
+    let mut changed = false;
+    for ptr in pointers {
+        let norm_ptr = if ptr.starts_with('/') {
+            (*ptr).to_owned()
+        } else {
+            format!("/{ptr}")
+        };
+        changed |= remove_json_pointer_value(&mut local_val, &norm_ptr)?;
+    }
+    if changed {
+        if local_val.as_object().is_some_and(|m| m.is_empty()) {
+            let _ = fs::remove_file(&local_path);
+        } else {
+            let mut rendered =
+                serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+            rendered.push('\n');
+            crate::sync::write_atomic_utf8(&local_path, &rendered)?;
+        }
+    }
+    Ok((local_path, changed))
+}
+
+/// Atomically upsert top-level keys into `config/policy.local.json`, then force-reload [`global_policy_pool`].
+pub fn update_policy_local_overlay(
+    main_dir: &Path,
+    patches: &[(&str, serde_json::Value)],
+) -> Result<std::path::PathBuf> {
+    let pol_path = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
+    let local_path = update_config_local_overlay(&pol_path, patches, false)?;
     let _ = global_policy_pool().force_reload(main_dir);
     Ok(local_path)
 }
@@ -1009,5 +1197,41 @@ mod tests {
         let summary = all_core_pool_stats();
         assert!(summary.aligned_u64.entries >= 1);
         assert!(summary.u16_scratch.entries >= 1);
+    }
+
+    #[test]
+    fn json_pointer_overlay_and_reset_work_for_all_config_targets() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let cfg_dir = td.path().join("config");
+        assert!(fs::create_dir_all(&cfg_dir).is_ok());
+        let ports_p = cfg_dir.join("ports.json");
+        let cfg = PortsConfig::preset_proxypair();
+        assert!(fs::write(
+            &ports_p,
+            serde_json::to_string_pretty(&cfg).unwrap_or_default()
+        )
+        .is_ok());
+
+        let local_p = update_config_local_overlay(
+            &ports_p,
+            &[("/block", serde_json::json!("127.0.0.1:custom"))],
+            true,
+        )
+        .unwrap_or_default();
+        assert!(local_p.is_file());
+        let loaded = PortsConfig::load(&ports_p);
+        assert!(loaded.is_ok());
+        if let Ok(pc) = loaded {
+            assert_eq!(pc.block, "127.0.0.1:custom");
+        }
+
+        let (_, changed) =
+            reset_config_local_overlay(&ports_p, &["/block"]).unwrap_or((local_p.clone(), false));
+        assert!(changed);
+        assert!(!local_p.is_file());
+        let reloaded = PortsConfig::load(&ports_p);
+        if let Ok(pc) = reloaded {
+            assert_eq!(pc.block, cfg.block);
+        }
     }
 }

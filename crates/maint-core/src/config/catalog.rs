@@ -34,13 +34,18 @@ pub const DIR_DIST: &str = "dist";
 
 pub const FILE_POLICY_JSON: &str = "policy.json";
 pub const FILE_POLICY_LOCAL_JSON: &str = "policy.local.json";
+pub const FILE_AGENT_CATALOG_JSON: &str = "agent-catalog.json";
 pub const FILE_AGENT_CATALOG_LOCAL_JSON: &str = "agent-catalog.local.json";
 pub const FILE_LOGGING_POLICY_JSON: &str = "logging-policy.json";
 pub const FILE_LOGGING_POLICY_LOCAL_JSON: &str = "logging-policy.local.json";
 pub const FILE_GOVERNANCE_MATRIX_JSON: &str = "governance-matrix.json";
+pub const FILE_GOVERNANCE_MATRIX_LOCAL_JSON: &str = "governance-matrix.local.json";
 pub const FILE_ELEVATION_REGISTRY_JSON: &str = "elevation-registry.json";
+pub const FILE_ELEVATION_REGISTRY_LOCAL_JSON: &str = "elevation-registry.local.json";
 pub const FILE_PORTS_JSON: &str = "ports.json";
+pub const FILE_PORTS_LOCAL_JSON: &str = "ports.local.json";
 pub const FILE_DNS_DOH_CONFIG_JSON: &str = "dns-doh-config.json";
+pub const FILE_DNS_DOH_CONFIG_LOCAL_JSON: &str = "dns-doh-config.local.json";
 pub const FILE_DNS_HEALTH_JSON: &str = "dns-health.json";
 pub const FILE_DOCS_CONTRACT_JSON: &str = "docs-contract.json";
 pub const FILE_DOCS_CONTRACT_DOT_JSON: &str = ".docs-contract.json";
@@ -57,6 +62,13 @@ pub const FILE_ELEVATED_SNAPSHOT_JSON: &str = "elevated-system-snapshot.json";
 pub const FILE_MEMCACHE_TREND_LATEST_JSON: &str = "mem-cache-trend-latest.json";
 pub const FILE_GC_TREND_LATEST_JSON: &str = "gc-trend-latest.json";
 pub const FILE_GC_TREND_LATEST_MD: &str = "gc-trend-latest.md";
+pub const FILE_TELEMETRY_DIGEST_LATEST_JSON: &str = "telemetry-digest-latest.json";
+pub const FILE_TELEMETRY_DIGEST_LATEST_MD: &str = "telemetry-digest-latest.md";
+pub const FILE_TELEMETRY_DIGEST_HISTORY_JSONL: &str = "telemetry-digest-history.jsonl";
+pub const FILE_TELEMETRY_OPENMETRICS_PROM: &str = "telemetry.prom";
+pub const FILE_TELEMETRY_OTLP_LATEST_JSON: &str = "otlp-metrics-latest.json";
+pub const FILE_TELEMETRY_PUSH_STREAM_JSONL: &str = "push-stream.jsonl";
+pub const FILE_TELEMETRY_PUSH_TOKEN: &str = "telemetry-push-token";
 pub const FILE_INCIDENTS_INDEX_JSON: &str = "incidents-index.json";
 pub const FILE_MAINT_EVENTS_JSONL: &str = "maintenance.jsonl";
 pub const FILE_RUNTIME_GOVERNOR_STATE_JSON: &str = "runtime-governor-state.json";
@@ -191,6 +203,7 @@ pub const TASK_RUST_WORKER_GC: &str = "Maint-RustWorkerGC";
 pub const TASK_JUNK_SCAN: &str = "Maint-JunkScan";
 pub const TASK_DOH_GUARD: &str = "Maint-DohGuard";
 pub const TASK_PROXY_SUPERVISOR: &str = "Maint-NetworkSupervisor";
+pub const TASK_WEEKLY_DIGEST: &str = "Maint-WeeklyDigest";
 pub const DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS: i64 = 3;
 pub const DEFAULT_HTTP_PROBE_TIMEOUT_MS: i32 = 2_000;
 pub const DEFAULT_HTTP_UNLOAD_TIMEOUT_MS: i32 = 2_500;
@@ -888,8 +901,28 @@ impl<'a> HomePaths<'a> {
     }
 
     #[must_use]
+    pub fn governance_matrix_local(self) -> PathBuf {
+        self.config_dir().join(FILE_GOVERNANCE_MATRIX_LOCAL_JSON)
+    }
+
+    #[must_use]
     pub fn elevation_registry(self) -> PathBuf {
         self.config_dir().join(FILE_ELEVATION_REGISTRY_JSON)
+    }
+
+    #[must_use]
+    pub fn elevation_registry_local(self) -> PathBuf {
+        self.config_dir().join(FILE_ELEVATION_REGISTRY_LOCAL_JSON)
+    }
+
+    #[must_use]
+    pub fn agent_catalog(self) -> PathBuf {
+        self.config_dir().join(FILE_AGENT_CATALOG_JSON)
+    }
+
+    #[must_use]
+    pub fn agent_catalog_local(self) -> PathBuf {
+        self.config_dir().join(FILE_AGENT_CATALOG_LOCAL_JSON)
     }
 
     #[must_use]
@@ -898,8 +931,18 @@ impl<'a> HomePaths<'a> {
     }
 
     #[must_use]
+    pub fn ports_config_local(self) -> PathBuf {
+        self.config_dir().join(FILE_PORTS_LOCAL_JSON)
+    }
+
+    #[must_use]
     pub fn dns_doh_config(self) -> PathBuf {
         self.config_dir().join(FILE_DNS_DOH_CONFIG_JSON)
+    }
+
+    #[must_use]
+    pub fn dns_doh_config_local(self) -> PathBuf {
+        self.config_dir().join(FILE_DNS_DOH_CONFIG_LOCAL_JSON)
     }
 
     #[must_use]
@@ -1189,6 +1232,42 @@ impl<'a> OutPaths<'a> {
     #[must_use]
     pub fn gc_trend_latest_md(self) -> PathBuf {
         self.reports_dir().join(FILE_GC_TREND_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn telemetry_digest_latest_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_TELEMETRY_DIGEST_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn telemetry_digest_latest_md(self) -> PathBuf {
+        self.reports_dir().join(FILE_TELEMETRY_DIGEST_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn telemetry_openmetrics_prom(self) -> PathBuf {
+        self.reports_dir().join(FILE_TELEMETRY_OPENMETRICS_PROM)
+    }
+
+    #[must_use]
+    pub fn telemetry_otlp_latest_json(self) -> PathBuf {
+        self.reports_dir().join(FILE_TELEMETRY_OTLP_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn telemetry_digest_history_jsonl(self) -> PathBuf {
+        self.analytics_dir()
+            .join(FILE_TELEMETRY_DIGEST_HISTORY_JSONL)
+    }
+
+    #[must_use]
+    pub fn telemetry_push_stream_jsonl(self) -> PathBuf {
+        self.analytics_dir().join(FILE_TELEMETRY_PUSH_STREAM_JSONL)
+    }
+
+    #[must_use]
+    pub fn telemetry_push_token_file(self) -> PathBuf {
+        self.state_dir().join(FILE_TELEMETRY_PUSH_TOKEN)
     }
 
     #[must_use]

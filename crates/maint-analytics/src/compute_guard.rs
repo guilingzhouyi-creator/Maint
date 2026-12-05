@@ -163,6 +163,28 @@ pub fn evaluate_hardware_guard_with_mode(
     eval
 }
 
+/// Return `true` when active compiler, linker, or bundler workloads are running in the foreground/background.
+#[must_use]
+pub fn is_active_build_workload(procs: &[maint_win32::WinProcessName]) -> bool {
+    procs.iter().any(|p| {
+        matches!(
+            p.name_lower.trim_end_matches(".exe"),
+            "cargo"
+                | "rustc"
+                | "cargo-clippy"
+                | "clippy-driver"
+                | "cl"
+                | "link"
+                | "lld-link"
+                | "msbuild"
+                | "ninja"
+                | "vite"
+                | "tsc"
+                | "webpack"
+        )
+    })
+}
+
 /// Evaluate live power, fullscreen, and cached NVMe thermal sensors, updating shared SIMD & pool limits.
 #[must_use]
 pub fn evaluate_hardware_guard(

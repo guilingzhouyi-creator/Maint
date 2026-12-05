@@ -1,9 +1,14 @@
 mod cargo_buckets;
+pub mod ecosystem;
 pub mod executors;
 pub mod rules;
 pub mod runner;
 pub mod scanners;
 
+pub use ecosystem::{
+    evaluate_ecosystem_artifacts, scan_dead_rust_toolchain_artifacts, DeadToolchainBuildHit,
+    EnrichedDormantArtifact, GcRootsIndex,
+};
 pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 
 pub use runner::{run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
@@ -479,5 +484,43 @@ mod tests {
         assert!(roots.contains(&"web-app".to_owned()), "roots={roots:?}");
         assert!(roots.contains(&"src-tauri".to_owned()), "roots={roots:?}");
         assert!(roots.contains(&"fractal-git".to_owned()), "roots={roots:?}");
+    }
+
+    #[test]
+    fn custom_deep_markers_safe_auto_protect_marker_and_dynamic_zones_work() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let deep_proj = td.path().join("group").join("sub").join("my-engine");
+        let build_dir = deep_proj.join(".engine-cache");
+        let protected_proj = td.path().join("group").join("locked-engine");
+        let protected_build = protected_proj.join(".engine-cache");
+        let _ = fs::create_dir_all(&build_dir);
+        let _ = fs::create_dir_all(&protected_build);
+        let _ = fs::write(deep_proj.join("engine.manifest"), "{}");
+        let _ = fs::write(build_dir.join("blob.dat"), vec![b'E'; 2 * 1_048_576]);
+        let _ = fs::write(protected_proj.join("engine.manifest"), "{}");
+        let _ = fs::write(protected_build.join("blob.dat"), vec![b'P'; 2 * 1_048_576]);
+        let _ = fs::write(protected_build.join("ACTIVE.lock"), b"busy");
+
+        let mut pol = maint_core::config::Policy {
+            code_roots: vec![td.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        pol.custom_project_markers
+            .push(maint_core::config::CustomProjectMarkerSpec {
+                marker_file: "engine.manifest".to_owned(),
+                artifact_dir: ".engine-cache".to_owned(),
+                kind: "engine".to_owned(),
+                max_age_days: Some(0.0),
+                safe_auto: true,
+                min_mb: Some(1),
+                protect_if_present: vec!["ACTIVE.lock".to_owned()],
+            });
+
+        let (hits, _) = super::evaluate_ecosystem_artifacts(&pol, td.path(), 0.0, 1_048_576, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pkg_name, "my-engine");
+        assert!(hits[0].safe_auto);
     }
 }

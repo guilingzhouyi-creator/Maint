@@ -1,0 +1,180 @@
+pub mod aggregator;
+pub mod push;
+pub mod report;
+pub mod types;
+pub mod window;
+pub mod wire_standards;
+
+pub use aggregator::compute_telemetry_digest;
+pub use push::{
+    emit_telemetry_push_event, read_latest_push_seq, read_push_stream_since, PushDispatchOutcome,
+};
+pub use report::{
+    build_telemetry_digest_report, format_digest_agent_summary, render_digest_markdown,
+};
+pub use types::{
+    BuiltTelemetryDigest, CurvePoint, CurveSummaryStats, CurveThreshold, DigestAiAgentSlice,
+    DigestAiDomain, DigestArtifactRefs, DigestAuditDomain, DigestCategorySummary, DigestDiskDomain,
+    DigestDomains, DigestInsightItem, DigestKpis, DigestMemCacheDomain, DigestVolumeForecast,
+    DigestWindowQuery, MaintTelemetryDigestV1, QuantitativeCurve, ResolvedDigestWindow,
+    TelemetryCloudEventDataV1, TelemetryCloudEventV1,
+};
+pub use window::{bucket_key_for_dt, resolve_digest_window, ComputedWindowBounds};
+pub use wire_standards::{
+    build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_json_schema_2020_12,
+    render_openmetrics_1_0,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::{write_maint_gc_event, GcLedgerEvent};
+    use chrono::TimeZone;
+    use maint_core::OutPaths;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn headless_openmetrics_otlp_cloudevents_and_schema_contracts_work() {
+        let Ok(out_dir) = tempdir() else { return };
+        let Ok(main_dir) = tempdir() else { return };
+        let cfg_dir = main_dir.path().join("config");
+        assert!(fs::create_dir_all(&cfg_dir).is_ok());
+        let mut pol = maint_core::config::Policy::default();
+        pol.telemetry_digest.enabled = true;
+        pol.telemetry_digest.timezone_mode = "utc".to_owned();
+        assert!(fs::write(
+            cfg_dir.join("policy.json"),
+            serde_json::to_string_pretty(&pol).unwrap_or_default()
+        )
+        .is_ok());
+
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).single();
+        assert!(now.is_some());
+        let Some(now_dt) = now else { return };
+
+        let mut by_drive = BTreeMap::new();
+        by_drive.insert("R".to_owned(), 2048.0);
+        by_drive.insert("LZX".to_owned(), 512.0);
+        let mut by_cat = BTreeMap::new();
+        by_cat.insert("CargoSweep".to_owned(), 2048.0);
+        assert!(write_maint_gc_event(
+            out_dir.path(),
+            main_dir.path(),
+            GcLedgerEvent {
+                schema: 1,
+                event_id: "cur-1".to_owned(),
+                ts: "2026-12-04T12:00:00Z".to_owned(),
+                day: "2026-12-04".to_owned(),
+                source: "autogc".to_owned(),
+                mode: "AUTO_SAFE".to_owned(),
+                op_id: "op-cur".to_owned(),
+                realm: "DISK".to_owned(),
+                disk_reclaimed_mb: 2048.0,
+                by_drive_mb: by_drive.clone(),
+                by_category_mb: by_cat.clone(),
+                ..Default::default()
+            }
+        )
+        .is_ok());
+        assert!(write_maint_gc_event(
+            out_dir.path(),
+            main_dir.path(),
+            GcLedgerEvent {
+                schema: 1,
+                event_id: "prev-1".to_owned(),
+                ts: "2026-11-26T12:00:00Z".to_owned(),
+                day: "2026-11-26".to_owned(),
+                source: "autogc".to_owned(),
+                mode: "AUTO_SAFE".to_owned(),
+                op_id: "op-prev".to_owned(),
+                realm: "DISK".to_owned(),
+                disk_reclaimed_mb: 1024.0,
+                by_drive_mb: by_drive,
+                by_category_mb: by_cat,
+                ..Default::default()
+            }
+        )
+        .is_ok());
+
+        let rep_dir = OutPaths::new(out_dir.path()).reports_dir();
+        assert!(fs::create_dir_all(&rep_dir).is_ok());
+        assert!(fs::write(
+            OutPaths::new(out_dir.path()).history_metrics(),
+            format!(
+                "{}\n",
+                json!({
+                    "ts": "2026-12-05T08:00:00Z",
+                    "verdict": "HEALTHY",
+                    "conPass": 14,
+                    "conTot": 14,
+                    "systemFreeGb": 165.0,
+                    "devFreeGb": 84.0
+                })
+            )
+        )
+        .is_ok());
+
+        let built = build_telemetry_digest_report(
+            out_dir.path(),
+            main_dir.path(),
+            &DigestWindowQuery {
+                days: Some(7.0),
+                ..Default::default()
+            },
+            Some(now_dt),
+            true,
+        );
+        assert!(built.is_ok());
+        let Ok(built) = built else { return };
+        assert_eq!(built.digest.kpis.disk_reclaimed_gb, 2.0);
+        assert_eq!(built.digest.domains.disk_gc.reclaimed_prev_gb, 1.0);
+        assert_eq!(built.digest.kpis.disk_delta_pct, Some(100.0));
+        assert_eq!(built.digest.kpis.audit_healthy_pct, Some(100.0));
+        assert_eq!(
+            built.digest.domains.disk_gc.by_volume_gb.get("R").copied(),
+            Some(2.0)
+        );
+        assert!(built.json_path.is_file());
+        assert!(built.md_path.is_file());
+        assert!(!built.markdown.contains("<svg"));
+
+        let om = render_openmetrics_1_0(&built.digest);
+        assert!(om.contains("# TYPE maint_disk_gc_reclaimed_bytes counter"));
+        assert!(om.contains("volume=\"R\""));
+        assert!(om.trim_end().ends_with("# EOF"));
+
+        let otlp = build_otlp_metrics_json(&built.digest);
+        assert!(otlp
+            .pointer("/resourceMetrics/0/scopeMetrics/0/metrics/0/name")
+            .and_then(serde_json::Value::as_str)
+            .is_some());
+
+        let schema = build_telemetry_json_schema_2020_12();
+        assert_eq!(
+            schema.get("$schema").and_then(serde_json::Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema")
+        );
+        let asyncapi = build_telemetry_asyncapi_3_0();
+        assert!(asyncapi.contains("asyncapi: '3.0.0'"));
+
+        let pushed = emit_telemetry_push_event(
+            out_dir.path(),
+            main_dir.path(),
+            "digest_ready",
+            &built.digest,
+            &pol.telemetry_digest,
+        );
+        assert!(pushed.is_ok());
+        let Ok(pushed) = pushed else { return };
+        assert!(pushed.emitted);
+        assert_eq!(pushed.seq, 1);
+        let tail = read_push_stream_since(out_dir.path(), 0, 10);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].specversion, "1.0");
+        assert_eq!(tail[0].event_type, "dev.maint.digest_ready");
+        assert_eq!(tail[0].datacontenttype, "application/json");
+    }
+}
