@@ -1342,6 +1342,17 @@ pub struct NetworkProfileCfg {
     pub preset: String,
     pub managed_by_user: Option<bool>,
     pub doh_guard_standalone: bool,
+    pub auto_detect_proxy: bool,
+    pub proxy_env_cascade: bool,
+    pub timezone_cascade: bool,
+    pub toolchain_tz_override: bool,
+    pub dynamic_locale_from_exit: bool,
+    pub tz_switch_stabilize_sec: u64,
+    pub tz_switch_min_confirm_hits: u32,
+    pub tz_confirm_interval_sec: u64,
+    pub tz_flap_max_switches: u32,
+    pub tz_flap_window_sec: u64,
+    pub tz_flap_cooldown_sec: u64,
     pub proxy_root: String,
     pub upstream_role: String,
     pub bridge_role: String,
@@ -1354,6 +1365,7 @@ pub struct NetworkProfileCfg {
     pub user_stop_event: String,
     pub sys_wake_event: String,
     pub sys_stop_event: String,
+    pub sys_tz_sync_event: String,
     pub supervisor_task_name: String,
     pub wsl_proxy_script: String,
     pub fallback_iana_tz: Option<String>,
@@ -1377,6 +1389,17 @@ impl Default for NetworkProfileCfg {
             preset: "neutral".to_owned(),
             managed_by_user: None,
             doh_guard_standalone: false,
+            auto_detect_proxy: false,
+            proxy_env_cascade: false,
+            timezone_cascade: false,
+            toolchain_tz_override: false,
+            dynamic_locale_from_exit: false,
+            tz_switch_stabilize_sec: 12,
+            tz_switch_min_confirm_hits: 2,
+            tz_confirm_interval_sec: 8,
+            tz_flap_max_switches: 3,
+            tz_flap_window_sec: 180,
+            tz_flap_cooldown_sec: 120,
             proxy_root: String::new(),
             upstream_role: String::new(),
             bridge_role: String::new(),
@@ -1389,6 +1412,7 @@ impl Default for NetworkProfileCfg {
             user_stop_event: r"Local\PCMaintUserDaemonStop".to_owned(),
             sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
             sys_stop_event: r"Global\MaintSysStop".to_owned(),
+            sys_tz_sync_event: crate::config::catalog::DEFAULT_SYS_TZ_SYNC_EVENT.to_owned(),
             supervisor_task_name: String::new(),
             wsl_proxy_script: String::new(),
             fallback_iana_tz: None,
@@ -1408,6 +1432,28 @@ impl Default for NetworkProfileCfg {
 }
 
 impl NetworkProfileCfg {
+    /// Vendor-agnostic adaptive proxy & exit-timezone/toolchain preset (zero Clash/ProxyBridge assumptions).
+    #[must_use]
+    pub fn preset_auto_proxy() -> Self {
+        Self {
+            enabled: true,
+            preset: "auto_proxy".to_owned(),
+            managed_by_user: Some(true),
+            auto_detect_proxy: true,
+            proxy_env_cascade: false,
+            timezone_cascade: true,
+            toolchain_tz_override: true,
+            dynamic_locale_from_exit: true,
+            proxy_root: r"%LOCALAPPDATA%\PC-Maintenance\network".to_owned(),
+            wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
+            geoip_endpoints: crate::config::catalog::DEFAULT_GEOIP_ENDPOINTS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// Neutral local port & stack governance preset (no third-party proxy vendor defaults).
     #[must_use]
     pub fn preset_local_ports() -> Self {
@@ -1416,6 +1462,7 @@ impl NetworkProfileCfg {
             preset: "local_ports".to_owned(),
             managed_by_user: Some(true),
             doh_guard_standalone: false,
+            auto_detect_proxy: true,
             proxy_root: r"%LOCALAPPDATA%\PC-Maintenance\network".to_owned(),
             ..Self::default()
         }
@@ -1429,6 +1476,11 @@ impl NetworkProfileCfg {
             preset: "proxypair_doh".to_owned(),
             managed_by_user: Some(true),
             doh_guard_standalone: false,
+            auto_detect_proxy: true,
+            proxy_env_cascade: true,
+            timezone_cascade: true,
+            toolchain_tz_override: true,
+            dynamic_locale_from_exit: false,
             proxy_root: DEFAULT_PROXYPAIR_DIR.to_owned(),
             upstream_role: "upstream".to_owned(),
             bridge_role: "bridge".to_owned(),
@@ -1445,7 +1497,8 @@ impl NetworkProfileCfg {
             wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
             fallback_iana_tz: None,
             geoip_endpoints: vec![
-                "http://ip-api.com/json/?fields=status,country,city,timezone,query".to_owned(),
+                "http://ip-api.com/json/?fields=status,country,countryCode,city,timezone,query"
+                    .to_owned(),
                 "https://ipinfo.io/json".to_owned(),
             ],
             geoip_timeout_ms: 3500,
@@ -1465,6 +1518,7 @@ impl NetworkProfileCfg {
             },
             doh_policy: DohGuardPolicyCfg::preset_proxypair(),
             supervisor_policy: SupervisorPolicyCfg::preset_proxypair(),
+            ..Self::default()
         }
     }
 
@@ -1501,6 +1555,83 @@ impl NetworkProfileCfg {
     #[must_use]
     pub fn resolved_sys_stop_event(&self) -> &str {
         non_empty_trimmed(&self.sys_stop_event, r"Global\MaintSysStop")
+    }
+
+    #[must_use]
+    pub fn resolved_sys_tz_sync_event(&self) -> &str {
+        non_empty_trimmed(
+            &self.sys_tz_sync_event,
+            crate::config::catalog::DEFAULT_SYS_TZ_SYNC_EVENT,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_geoip_endpoints(&self) -> Vec<&str> {
+        let configured: Vec<&str> = self
+            .geoip_endpoints
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if configured.is_empty() {
+            crate::config::catalog::DEFAULT_GEOIP_ENDPOINTS.to_vec()
+        } else {
+            configured
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tz_switch_stabilize_sec(&self) -> u64 {
+        if self.tz_switch_stabilize_sec > 0 {
+            self.tz_switch_stabilize_sec
+        } else {
+            12
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tz_switch_min_confirm_hits(&self) -> u32 {
+        if self.tz_switch_min_confirm_hits > 0 {
+            self.tz_switch_min_confirm_hits
+        } else {
+            2
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tz_confirm_interval_sec(&self) -> u64 {
+        if self.tz_confirm_interval_sec > 0 {
+            self.tz_confirm_interval_sec
+        } else {
+            8
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tz_flap_max_switches(&self) -> u32 {
+        if self.tz_flap_max_switches > 0 {
+            self.tz_flap_max_switches
+        } else {
+            3
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tz_flap_window_sec(&self) -> u64 {
+        if self.tz_flap_window_sec > 0 {
+            self.tz_flap_window_sec
+        } else {
+            180
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tz_flap_cooldown_sec(&self) -> u64 {
+        if self.tz_flap_cooldown_sec > 0 {
+            self.tz_flap_cooldown_sec
+        } else {
+            120
+        }
     }
 
     #[must_use]

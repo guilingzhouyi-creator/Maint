@@ -19,7 +19,9 @@ use maint_analytics::discovery::{
 };
 use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
-use maint_analytics::logs::{get_maint_log_analytics, LogFilterOpts};
+use maint_analytics::logs::{
+    format_logs_agent_summary_value, get_maint_log_analytics, LogFilterOpts,
+};
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::sessions_catalog::{
@@ -245,6 +247,7 @@ fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static str> {
         "path_collisions",
         "eventlog",
         "extensions",
+        "tz_probe",
     ];
     if ctx.proxy_configured {
         targets.push("net");
@@ -290,6 +293,8 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "type": "string",
                         "enum": [
                             "summary",
+                            "agent",
+                            "trace",
                             "categories",
                             "daily",
                             "recent",
@@ -303,6 +308,11 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                         ],
                         "default": "summary"
                     },
+                    "domain": { "type": "string" },
+                    "level": { "type": "string" },
+                    "component": { "type": "string" },
+                    "opId": { "type": "string" },
+                    "compact": { "type": "boolean", "default": true },
                     "query": { "type": "string" },
                     "agent": { "type": "string" },
                     "limit": { "type": "integer", "default": 20 },
@@ -418,10 +428,11 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["get", "list_presets", "apply_preset", "set_config"],
+                            "enum": ["get", "list_presets", "apply_preset", "set_config", "tz_probe"],
                             "default": "get"
                         },
-                        "preset": { "type": "string", "enum": ["neutral", "local_ports", "proxypair_doh"] },
+                        "preset": { "type": "string", "enum": ["neutral", "auto_proxy", "local_ports", "proxypair_doh"] },
+                        "deep": { "type": "boolean", "default": false },
                         "networkSsotPath": { "type": "string" },
                         "networkProfile": { "type": "object" },
                         "portsConfig": { "type": "object" },
@@ -467,6 +478,7 @@ fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "since": { "type": "string" },
                     "to": { "type": "string" },
                     "setupDir": { "type": "string" },
+                    "deep": { "type": "boolean", "default": false },
                     "expectDaemons": { "type": "boolean", "default": false },
                     "expectNetworkProxy": { "type": "boolean", "default": false }
                 },
@@ -1642,6 +1654,11 @@ fn handle_maint_net_config(
                     "networkProfile": NetworkProfileCfg::default()
                 },
                 {
+                    "id": "auto_proxy",
+                    "description": "Vendor-agnostic automatic proxy/TUN discovery + stabilized GeoIP OS/WSL/toolchain timezone cascade with strict baseline restore on exit.",
+                    "networkProfile": NetworkProfileCfg::preset_auto_proxy()
+                },
+                {
                     "id": "local_ports",
                     "description": "Normalized host local port inventory and LoopbackOnly verification template without third-party proxy vendor software.",
                     "networkProfile": NetworkProfileCfg::preset_local_ports()
@@ -1653,6 +1670,14 @@ fn handle_maint_net_config(
                 }
             ]
         })),
+        "tz_probe" => {
+            let deep = args.get("deep").and_then(Value::as_bool).unwrap_or(false);
+            let setup_dir = args
+                .get("setupDir")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            exec_tz_probe(TzProbeArgs { setup_dir, deep }, main_dir, out_dir)
+        }
         "get" => {
             let cap = probe_capabilities(Some(main_dir), Some(out_dir));
             let sdir = current_policy.resolved_proxy_setup_dir_in(main_dir);
@@ -1720,6 +1745,10 @@ fn handle_maint_net_config(
                     "neutral" => {
                         simulated.network_profile = NetworkProfileCfg::default();
                         simulated.network_profile.managed_by_user = Some(false);
+                    }
+                    "auto_proxy" | "auto" => {
+                        simulated.network_profile = NetworkProfileCfg::preset_auto_proxy();
+                        simulated.network_profile.managed_by_user = Some(true);
                     }
                     "local_ports" | "local" => {
                         let cap = probe_capabilities(Some(main_dir), Some(out_dir));
@@ -1856,7 +1885,14 @@ fn handle_maint_net_config(
 
             let mut proxy_cleanup_val = Value::Null;
             let mut port_proxy_cleanup_val = Value::Null;
+            let mut tz_baseline_restored = false;
             if mutated && !simulated.network_profile.enabled {
+                tz_baseline_restored = maint_win32::restore_env_tz_from_baseline(
+                    &out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE),
+                    Some(&out_dir.join(maint_core::config::catalog::REL_TZ_SYNC_REQUEST)),
+                    Some(simulated.network_profile.resolved_sys_tz_sync_event()),
+                )
+                .unwrap_or(false);
                 let cascade_state_p =
                     out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE);
                 let marker_active = maint_win32::read_cascade_proxy_state(&cascade_state_p)
@@ -1928,6 +1964,7 @@ fn handle_maint_net_config(
                 "dohConfigWritten": mutated && next_doh_opt.is_some(),
                 "proxyCleanup": proxy_cleanup_val,
                 "portProxyCleanup": port_proxy_cleanup_val,
+                "tzBaselineRestored": tz_baseline_restored,
                 "hotReloadSignaled": hot_reload,
             }))
         }
@@ -2170,6 +2207,8 @@ fn handle_maint_reports(
     if !matches!(
         section,
         "summary"
+            | "agent"
+            | "trace"
             | "categories"
             | "daily"
             | "recent"
@@ -2188,23 +2227,109 @@ fn handle_maint_reports(
     }
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
     let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24);
+    let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
     match kind {
         "logs" => {
+            let domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let level = args
+                .get("level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let component = args
+                .get("component")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let op_id = args
+                .get("opId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
             let an = get_maint_log_analytics(
                 Some(out_dir),
                 main_dir,
                 &LogFilterOpts {
                     hours,
-                    ..Default::default()
+                    levels: level.into_iter().collect(),
+                    components: component.into_iter().collect(),
+                    domains: domain.into_iter().collect(),
+                    op_id: op_id.clone(),
+                    include_external: false,
                 },
             )?;
             match section {
-                "recent" => Ok(json!({
-                    "ok": true,
-                    "triageVerdict": an.triage_verdict,
-                    "windowHours": an.window_hours,
-                    "recentWarnErrors": an.recent_warn_errors.into_iter().take(limit).collect::<Vec<_>>(),
-                })),
+                "agent" => {
+                    let mut obj = format_logs_agent_summary_value(&an, &op_id);
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("ok".to_owned(), json!(true));
+                    }
+                    Ok(obj)
+                }
+                "trace" => {
+                    let tr: Vec<String> = an
+                        .op_trace
+                        .iter()
+                        .take(limit)
+                        .map(|t| {
+                            let hms = t.ts.get(11..19).unwrap_or(&t.ts);
+                            format!(
+                                "{hms} [{}|{}|{}] {}",
+                                t.level,
+                                t.component,
+                                t.event,
+                                maint_core::truncate_chars_ellipsis(&t.message, 160)
+                            )
+                        })
+                        .collect();
+                    Ok(json!({
+                        "ok": true,
+                        "opId": op_id,
+                        "count": tr.len(),
+                        "trace": tr,
+                    }))
+                }
+                "recent" => {
+                    if compact {
+                        let rec: Vec<Value> = an
+                            .recent_warn_errors
+                            .iter()
+                            .take(limit)
+                            .map(|r| {
+                                let hms = r.ts.get(11..19).unwrap_or(&r.ts);
+                                json!({
+                                    "ts": hms,
+                                    "lvl": r.level,
+                                    "dom": r.domain,
+                                    "ev": r.event,
+                                    "op": r.op_id,
+                                    "msg": maint_core::truncate_chars_ellipsis(&r.message, 160),
+                                })
+                            })
+                            .collect();
+                        Ok(json!({
+                            "ok": true,
+                            "verdict": an.triage_verdict,
+                            "hours": an.window_hours,
+                            "recentWarnErrors": rec,
+                        }))
+                    } else {
+                        Ok(json!({
+                            "ok": true,
+                            "triageVerdict": an.triage_verdict,
+                            "windowHours": an.window_hours,
+                            "recentWarnErrors": an.recent_warn_errors.into_iter().take(limit).collect::<Vec<_>>(),
+                        }))
+                    }
+                }
                 "categories" | "insights" => Ok(json!({
                     "ok": true,
                     "triageVerdict": an.triage_verdict,
@@ -2212,6 +2337,13 @@ fn handle_maint_reports(
                     "externalAnomalies": an.external_anomalies.into_iter().take(limit).collect::<Vec<_>>(),
                 })),
                 "all" => serialize_tool_result(an),
+                _ if compact => {
+                    let mut obj = format_logs_agent_summary_value(&an, &op_id);
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("ok".to_owned(), json!(true));
+                    }
+                    Ok(obj)
+                }
                 _ => Ok(json!({
                     "ok": true,
                     "triageVerdict": an.triage_verdict,
@@ -2436,6 +2568,13 @@ struct NetVerifyArgs {
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+struct TzProbeArgs {
+    setup_dir: Option<String>,
+    deep: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct VerifyProdArgs {
     expect_daemons: Option<bool>,
     expect_network_proxy: Option<bool>,
@@ -2537,6 +2676,39 @@ fn exec_net_verify(
         .map(|s| s.policy);
     let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), pol.as_deref());
     serialize_tool_result(verify_ports_contract(&sdir)?)
+}
+
+fn exec_tz_probe(
+    a: TzProbeArgs,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    let pol = cached_policy_or_default(main_dir);
+    let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), Some(&pol));
+    let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
+    let baseline = maint_win32::read_env_tz_baseline(&baseline_p);
+    let expected_exit_iana = baseline
+        .as_ref()
+        .filter(|b| b.override_active)
+        .and_then(|b| b.managed_exit_iana.as_deref());
+    let wsl_file = sdir.join("archive").join("current-tz.iana");
+    let ports_cfg_opt =
+        maint_core::cached_ports_config(&sdir.join(maint_core::config::catalog::FILE_PORTS_JSON))
+            .ok();
+    let runtime =
+        maint_win32::discover_active_proxy_runtime(&pol.network_profile, ports_cfg_opt.as_deref());
+    let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
+        expected_exit_iana,
+        Some(&baseline_p),
+        Some(&wsl_file),
+        a.deep,
+    );
+    Ok(json!({
+        "ok": !probe.conflict_detected,
+        "activeProxyRuntime": runtime,
+        "toolchainTzProbe": probe,
+        "baselineActive": baseline.as_ref().is_some_and(|b| b.override_active),
+    }))
 }
 
 fn exec_tasks_status(
@@ -2825,6 +2997,7 @@ fn dispatch_tool_call_inner(
                 "path_collisions" => "maint_path_collisions",
                 "eventlog" => "maint_eventlog",
                 "net" => "maint_net_verify",
+                "tz_probe" => return invoke_typed_ctx(args, main_dir, out_dir, exec_tz_probe),
                 "verify_prod" => "maint_verify_prod",
                 "releases" => "maint_releases",
                 #[cfg(feature = "dev-ops")]
@@ -3143,7 +3316,7 @@ mod tests {
                 .and_then(|v| v.pointer("/result/structuredContent/presets"))
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len),
-            3
+            4
         );
         let net_apply = handle_jsonrpc_value(
             &json!({
@@ -3815,5 +3988,46 @@ mod tests {
             std::fs::read(&seal_src).ok().as_deref(),
             Some(seal_bytes.as_slice())
         );
+
+        // Compact Agent-first logs report filters domain & clusters dynamic IPs cleanly.
+        let logs_dir = out_dir.join("logs");
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let now_s = maint_core::now_iso_utc();
+        let seed_jsonl = format!(
+            "{{\"ts\":\"{now_s}\",\"level\":\"WARN\",\"component\":\"maintd-user\",\"event\":\"tz_flap_circuit_open\",\"opId\":\"usr-1\",\"pid\":100,\"elevated\":false,\"message\":\"[TZ_FLAP_CIRCUIT_OPEN] exit ip=198.51.100.1 target=America/New_York cooldown_remaining_sec=120\"}}\n\
+             {{\"ts\":\"{now_s}\",\"level\":\"WARN\",\"component\":\"maintd-user\",\"event\":\"tz_flap_circuit_open\",\"opId\":\"usr-2\",\"pid\":100,\"elevated\":false,\"message\":\"[TZ_FLAP_CIRCUIT_OPEN] exit ip=203.0.113.2 target=Europe/London cooldown_remaining_sec=90\"}}\n"
+        );
+        let _ = std::fs::write(logs_dir.join("maintenance.jsonl"), seed_jsonl);
+        let log_rep = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_reports",
+                    "arguments": { "kind": "logs", "section": "agent", "domain": "NET" }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert_eq!(
+            log_rep
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/uniqClust"))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            log_rep
+                .as_ref()
+                .and_then(|v| v.pointer("/result/structuredContent/clusters/0/cnt"))
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+        assert!(log_rep
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/extAnoms"))
+            .is_none());
     }
 }

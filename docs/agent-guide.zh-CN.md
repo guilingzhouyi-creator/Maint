@@ -55,8 +55,8 @@ maint-core  <───  maint-win32  <───  maint-analytics  <───  ma
 
 ### Step B — 网络策略中立性与首次安装公示
 
-- 新初始化的主目录默认保持 `network_profile.enabled = false`（`neutral` 预设），绝不擅自劫持系统 DNS 或修改代理规则；`capabilities.networkDisclosure` 会列出探测到的监听端口供决策。
-- 仅在用户明确选择时，通过 `init --network-mode managed|preset` 或 MCP `maint_net_config` 应用 `local_ports`、`proxypair_doh` 或自定义配置。
+- 新初始化的主目录默认保持 `network_profile.enabled = false`（`neutral` 预设），绝不擅自劫持系统 DNS 或修改代理规则；`capabilities.networkDisclosure` 会列出探测到的监听端口及可选预设（`neutral`、`auto_proxy`、`local_ports`、`proxypair_doh`）供决策。
+- 仅在用户明确选择时，通过 `init --network-mode managed|preset` 或 MCP `maint_net_config` 应用 `auto_proxy`、`local_ports`、`proxypair_doh` 或自定义配置；可用 `maint tz-probe [--deep]` 只读诊断出口、OS、WSL 与工具链时区一致性。
 
 ### Step C — 变更统一经由可逆计划流（T1 → T3）
 

@@ -432,6 +432,41 @@ pub struct DnsHealthState {
     pub cooldown_until: String,
 }
 
+/// Wire transport protocol supported by a detected or configured local proxy endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ProxyTransportKind {
+    #[default]
+    Http,
+    Socks5,
+    Mixed,
+    Pac,
+    TunnelOrDirect,
+}
+
+impl ProxyTransportKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Socks5 => "socks5",
+            Self::Mixed => "mixed",
+            Self::Pac => "pac",
+            Self::TunnelOrDirect => "tunnel_or_direct",
+        }
+    }
+
+    #[must_use]
+    pub const fn supports_http_proxy(self) -> bool {
+        matches!(self, Self::Http | Self::Mixed)
+    }
+
+    #[must_use]
+    pub const fn supports_socks5(self) -> bool {
+        matches!(self, Self::Socks5 | Self::Mixed)
+    }
+}
+
 /// Canonical domain category used by the internal O(1) port normalization table.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,

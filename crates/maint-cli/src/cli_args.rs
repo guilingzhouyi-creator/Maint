@@ -254,6 +254,14 @@ pub(crate) enum Cmd {
         #[arg(long)]
         setup_dir: Option<PathBuf>,
     },
+    /// Probe active proxy runtime and OS/toolchain/WSL timezone drift or conflicts
+    TzProbe {
+        /// Also invoke external runtimes (`node.exe`, `python.exe`) when present on PATH
+        #[arg(long)]
+        deep: bool,
+        #[arg(long)]
+        setup_dir: Option<PathBuf>,
+    },
     /// Verify production home directory layout and `.docs-contract.json` invariants
     DocsVerify {
         #[arg(long)]

@@ -59,10 +59,14 @@ pub fn is_loopback_http_reachable(url: &str) -> bool {
 }
 
 /// Shared matcher identifying Clash GUI/core binaries across daemons.
+/// Retained for legacy compatibility; prefer [`crate::network_win::is_known_proxy_process_lower`].
 #[inline]
 #[must_use]
 pub fn is_clash_gui_proc(name_lower: &str) -> bool {
-    matches!(name_lower, "clash-verge" | "clash-verge.exe" | "clash.exe")
+    matches!(
+        name_lower,
+        "clash-verge" | "clash-verge.exe" | "clash.exe" | "verge-mihomo" | "verge-mihomo.exe"
+    )
 }
 
 #[inline]
@@ -85,7 +89,7 @@ pub fn tcp_connect_probe(host: &str, port: u16, timeout_ms: u64) -> (bool, u64) 
     (ok, sw.elapsed().as_millis() as u64)
 }
 
-/// SOCKS5 unauthenticated greeting (`05 01 00` -> `05 xx`) verifying real Mihomo/Clash readiness (filters zombie LISTEN sockets).
+/// SOCKS5 unauthenticated greeting (`05 01 00` -> `05 xx`) verifying SOCKS5 readiness.
 #[must_use]
 pub fn test_socks5_upstream(host: &str, port: u16, timeout_ms: u64) -> bool {
     use std::io::{Read, Write};
@@ -106,6 +110,220 @@ pub fn test_socks5_upstream(host: &str, port: u16, timeout_ms: u64) -> bool {
         Ok(n) => n == 2 && buf[0] == 0x05,
         Err(_) => false,
     }
+}
+
+/// Parse HTTP proxy `CONNECT 127.0.0.1:0` first status line to distinguish an HTTP forward proxy
+/// from plain HTTP REST dashboards (e.g. external controller returning `404`/`401`).
+#[must_use]
+pub fn is_http_proxy_connect_response(resp_head: &str) -> bool {
+    let first_line = resp_head.lines().next().unwrap_or("").trim();
+    if !(first_line.starts_with("HTTP/1.0 ") || first_line.starts_with("HTTP/1.1 ")) {
+        return false;
+    }
+    let code_str = first_line.split_whitespace().nth(1).unwrap_or("");
+    let Ok(code) = code_str.parse::<u16>() else {
+        return false;
+    };
+    matches!(code, 200 | 400 | 403 | 407 | 502 | 503)
+}
+
+/// Non-intrusive HTTP CONNECT proxy handshake probe (`CONNECT 127.0.0.1:0`, zero external traffic).
+#[must_use]
+pub fn test_http_proxy_connect(host: &str, port: u16, timeout_ms: u64) -> bool {
+    use std::io::{Read, Write};
+    let Some(addr) = parse_host_socket_addr(host, port) else {
+        return false;
+    };
+    let dur = Duration::from_millis(timeout_ms);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, dur) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+    let req = b"CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 12 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            is_http_proxy_connect_response(&head)
+        }
+        _ => false,
+    }
+}
+
+/// Probe what proxy protocol (`Mixed`, `Socks5`, or `Http`) a loopback/target endpoint actually speaks.
+#[must_use]
+pub fn probe_proxy_port_protocol(
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> Option<maint_core::config::ProxyTransportKind> {
+    use maint_core::config::ProxyTransportKind;
+    let socks = test_socks5_upstream(host, port, timeout_ms);
+    let http = test_http_proxy_connect(host, port, timeout_ms);
+    match (socks, http) {
+        (true, true) => Some(ProxyTransportKind::Mixed),
+        (true, false) => Some(ProxyTransportKind::Socks5),
+        (false, true) => Some(ProxyTransportKind::Http),
+        (false, false) => None,
+    }
+}
+
+/// Parse an unauthenticated plain `http://` URL into `(target_host, target_port, path)`, supporting bracketed IPv6 literals.
+fn parse_http_url_parts(url: &str) -> Option<(&str, u16, &str)> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (target_host, target_port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let ip = &after_bracket[..end];
+        let rem = &after_bracket[end + 1..];
+        if rem.is_empty() {
+            (ip, 80u16)
+        } else {
+            let p_str = rem.strip_prefix(':')?;
+            (ip, p_str.parse::<u16>().ok().filter(|&p| p > 0)?)
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, p.parse::<u16>().ok().filter(|&p| p > 0)?)
+    } else {
+        (host_port, 80u16)
+    };
+    if target_host.is_empty() || target_host.len() > 250 {
+        return None;
+    }
+    Some((target_host, target_port, path))
+}
+
+/// Decode an HTTP `Transfer-Encoding: chunked` body cleanly.
+fn decode_chunked_http_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let rel_crlf = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf]).ok()?.trim();
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(chunk_len)?;
+        if end + 2 > raw.len() || &raw[end..end + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
+    None
+}
+
+/// Perform a lightweight plain-HTTP GET directly over an unauthenticated SOCKS5 proxy (`socks5h` domain resolution).
+pub fn socks5_http_get(
+    proxy_host: &str,
+    proxy_port: u16,
+    url: &str,
+    timeout_ms: u64,
+) -> Option<(u32, Vec<u8>)> {
+    use std::io::{Read, Write};
+    let (target_host, target_port, path) = parse_http_url_parts(url)?;
+    let proxy_addr = parse_host_socket_addr(proxy_host, proxy_port)?;
+    let dur = Duration::from_millis(timeout_ms.max(500));
+    let mut stream = TcpStream::connect_timeout(&proxy_addr, dur).ok()?;
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+
+    // SOCKS5 greeting (no auth = 0x00)
+    stream.write_all(&[0x05, 0x01, 0x00]).ok()?;
+    let mut auth_resp = [0u8; 2];
+    stream.read_exact(&mut auth_resp).ok()?;
+    if auth_resp != [0x05, 0x00] {
+        return None;
+    }
+
+    // SOCKS5 CONNECT supporting IPv4 (0x01), IPv6 (0x04), and domain (`socks5h` = 0x03).
+    let mut req = Vec::with_capacity(24 + target_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match target_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let hb = target_host.as_bytes();
+            req.push(0x03);
+            req.push(hb.len() as u8);
+            req.extend_from_slice(hb);
+        }
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&req).ok()?;
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).ok()?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return None;
+    }
+    let skip_len = match hdr[3] {
+        0x01 => 6usize,
+        0x04 => 18usize,
+        0x03 => {
+            let mut l = [0u8; 1];
+            stream.read_exact(&mut l).ok()?;
+            usize::from(l[0]) + 2
+        }
+        _ => return None,
+    };
+    let mut drain = vec![0u8; skip_len];
+    stream.read_exact(&mut drain).ok()?;
+
+    let host_hdr = if target_host.contains(':') {
+        if target_port == 80 {
+            format!("[{target_host}]")
+        } else {
+            format!("[{target_host}]:{target_port}")
+        }
+    } else if target_port == 80 {
+        target_host.to_owned()
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let http_req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host_hdr}\r\nUser-Agent: PC-Maintenance-Rust/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(http_req.as_bytes()).ok()?;
+
+    let mut raw = Vec::with_capacity(2048);
+    let _ = stream.take(256 * 1024).read_to_end(&mut raw);
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u32>().ok())?;
+    let body_raw = &raw[split + 4..];
+    let is_chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body = if is_chunked {
+        decode_chunked_http_body(body_raw).unwrap_or_else(|| body_raw.to_vec())
+    } else {
+        body_raw.to_vec()
+    };
+    Some((status, body))
 }
 
 /// Build an RFC 1035 wireformat A-record DNS query packet cleanly.
@@ -505,4 +723,99 @@ pub fn query_udp_v4_table() -> Vec<UdpEndpointRow> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn http_url_and_chunked_body_parsers_handle_edge_cases() {
+        assert_eq!(
+            parse_http_url_parts("http://ip-api.com/json/?fields=timezone"),
+            Some(("ip-api.com", 80, "/json/?fields=timezone"))
+        );
+        assert_eq!(
+            parse_http_url_parts("http://[::1]:8080/status"),
+            Some(("::1", 8080, "/status"))
+        );
+        assert_eq!(parse_http_url_parts("http://[::1]"), Some(("::1", 80, "/")));
+        assert_eq!(parse_http_url_parts("https://ipwho.is/"), None);
+        assert_eq!(parse_http_url_parts("http://[::1]:0/x"), None);
+
+        let chunked = b"7;ext=1\r\n{\"ip\":\"\r\na\r\n1.2.3.4\"}\n\r\n0\r\n\r\n";
+        assert_eq!(
+            decode_chunked_http_body(chunked),
+            Some(b"{\"ip\":\"1.2.3.4\"}\n".to_vec())
+        );
+        assert_eq!(decode_chunked_http_body(b"zzzz\r\n"), None);
+    }
+
+    #[test]
+    fn loopback_socks5_mock_verifies_protocol_discovery_and_chunked_get() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let port = addr.port();
+        let jh = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut hdr = [0u8; 3];
+                if s.read(&mut hdr).unwrap_or(0) < 2 {
+                    continue;
+                }
+                if hdr[0] == 0x05 {
+                    let _ = s.write_all(&[0x05, 0x00]);
+                    let mut req_head = [0u8; 4];
+                    if s.read_exact(&mut req_head).is_err() {
+                        continue;
+                    }
+                    let rest_len = match req_head[3] {
+                        0x01 => 6usize,
+                        0x04 => 18usize,
+                        0x03 => {
+                            let mut d = [0u8; 1];
+                            if s.read_exact(&mut d).is_err() {
+                                continue;
+                            }
+                            usize::from(d[0]) + 2
+                        }
+                        _ => continue,
+                    };
+                    let mut sink = vec![0u8; rest_len];
+                    if s.read_exact(&mut sink).is_err() {
+                        continue;
+                    }
+                    let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+                    let mut http_buf = [0u8; 512];
+                    let _ = s.read(&mut http_buf);
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Transfer-Encoding: chunked\r\n\r\n",
+                        "13\r\n{\"query\":\"9.9.9.9\"}\r\n",
+                        "0\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    // Reject CONNECT so protocol prober sees pure SOCKS5, not Mixed.
+                    let _ = s.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n");
+                }
+            }
+        });
+
+        assert_eq!(
+            probe_proxy_port_protocol("127.0.0.1", port, 600),
+            Some(maint_core::config::ProxyTransportKind::Socks5)
+        );
+        let res = socks5_http_get("127.0.0.1", port, "http://127.0.0.1:80/json", 1000);
+        assert_eq!(res, Some((200, br#"{"query":"9.9.9.9"}"#.to_vec())));
+        let _ = jh.join();
+    }
 }

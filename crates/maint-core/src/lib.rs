@@ -71,9 +71,10 @@ pub use config::{
     ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
     InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
     NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, OrphanPruneRuleSpec, OutPaths,
-    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, RepoPaths,
-    RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg, WslGovCfg,
-    DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
+    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, ProxyTransportKind,
+    RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
+    WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,

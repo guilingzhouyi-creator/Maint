@@ -8,12 +8,16 @@ use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
 use maint_win32::filesystem_ntfs::get_physical_file_size;
 use maint_win32::memory_pdh::WinProcessInfo;
 use maint_win32::network_win::{
-    probe_proxy_hygiene, query_active_adapters, query_service_state, query_tcp_table,
-    read_cascade_proxy_state, ProxyHygieneReport, WinServiceState,
+    discover_active_proxy_runtime, probe_proxy_hygiene, query_active_adapters, query_service_state,
+    query_tcp_table, read_cascade_proxy_state, ActiveProxyRuntime, ProxyHygieneReport,
+    WinServiceState,
 };
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use maint_win32::sync::NamedMutex;
 use maint_win32::sys_info::query_defender_telemetry;
+use maint_win32::tz_lookup::{
+    probe_toolchain_timezone, read_env_tz_baseline, ToolchainTzProbeReport,
+};
 use maint_win32::win_tasks::query_all_tasks;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -30,6 +34,7 @@ struct TcpSocketsSummary {
 struct NetworkSectionReport {
     supervisor_mutex_alive: bool,
     proxy_bridge_running: bool,
+    proxy_bridge_expected: bool,
     win_divert_state: String,
     win_divert_running: bool,
     clash_online: bool,
@@ -41,6 +46,8 @@ struct NetworkSectionReport {
     primary_ipv4_dns: Vec<String>,
     proxy_hygiene: ProxyHygieneReport,
     normalized_ports: NormalizedPortSummary,
+    active_proxy_runtime: ActiveProxyRuntime,
+    toolchain_tz_probe: ToolchainTzProbeReport,
 }
 use std::collections::HashSet;
 use std::fs;
@@ -243,11 +250,25 @@ pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Va
         cascade_marker_active,
         None,
     );
+    let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
+    let expected_exit_iana = read_env_tz_baseline(&baseline_p)
+        .filter(|b| b.override_active)
+        .and_then(|b| b.managed_exit_iana);
+    let wsl_tz_file = policy
+        .resolved_proxy_setup_dir()
+        .join("archive")
+        .join("current-tz.iana");
+    let tz_probe = probe_toolchain_timezone(
+        expected_exit_iana.as_deref(),
+        Some(&baseline_p),
+        Some(&wsl_tz_file),
+    );
     json!({
         "skipped": true,
         "quickHygieneOnly": true,
         "reason": "scope=Quick (proxyHygiene)",
-        "proxyHygiene": proxy_hygiene
+        "proxyHygiene": proxy_hygiene,
+        "toolchainTzProbe": tz_probe
     })
 }
 
@@ -276,6 +297,25 @@ pub(super) fn build_network_section(
     let normalized_ports =
         build_live_normalized_port_map(ports_cfg_opt.as_deref(), Some(procs), Some(&tcp_rows))
             .summary();
+    let active_proxy_runtime =
+        discover_active_proxy_runtime(&policy.network_profile, ports_cfg_opt.as_deref());
+    let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
+    let expected_exit_iana = read_env_tz_baseline(&baseline_p)
+        .filter(|b| b.override_active)
+        .and_then(|b| b.managed_exit_iana);
+    let wsl_tz_file = proxy_dir.join("archive").join("current-tz.iana");
+    let toolchain_tz_probe = probe_toolchain_timezone(
+        expected_exit_iana.as_deref(),
+        Some(&baseline_p),
+        Some(&wsl_tz_file),
+    );
+    let proxy_bridge_expected = ports_cfg_opt.as_ref().is_some_and(|c| {
+        c.resolve_proxy_ports(
+            &policy.network_profile.upstream_role,
+            &policy.network_profile.bridge_role,
+        )
+        .1 > 0
+    });
     if !policy.network_profile.enabled || !ports_path.is_file() {
         let proxy_hygiene = probe_proxy_hygiene(
             policy.network_profile.enabled,
@@ -290,8 +330,11 @@ pub(super) fn build_network_section(
             } else {
                 "ports.json not present"
             },
+            "proxyBridgeExpected": proxy_bridge_expected,
             "proxyHygiene": proxy_hygiene,
-            "normalizedPorts": normalized_ports
+            "normalizedPorts": normalized_ports,
+            "activeProxyRuntime": active_proxy_runtime,
+            "toolchainTzProbe": toolchain_tz_probe
         }));
     }
     let proxy_hygiene = probe_proxy_hygiene(
@@ -372,6 +415,7 @@ pub(super) fn build_network_section(
     Ok(serde_json::to_value(NetworkSectionReport {
         supervisor_mutex_alive: mtx_alive,
         proxy_bridge_running: pb_proc,
+        proxy_bridge_expected,
         win_divert_state: format!("{wd_state:?}"),
         win_divert_running: windivert_running,
         clash_online: clash_proc,
@@ -387,6 +431,8 @@ pub(super) fn build_network_section(
         primary_ipv4_dns: primary_dns,
         proxy_hygiene,
         normalized_ports,
+        active_proxy_runtime,
+        toolchain_tz_probe,
     })?)
 }
 

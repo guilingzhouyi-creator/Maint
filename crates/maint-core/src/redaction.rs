@@ -28,6 +28,7 @@ struct RedactPatterns {
     target_kv: Regex,
     num_unit_long: Regex,
     num_unit_short: Regex,
+    ipv4_non_loopback: Regex,
 }
 
 fn patterns() -> &'static RedactPatterns {
@@ -57,18 +58,22 @@ fn patterns() -> &'static RedactPatterns {
             pid_json: Regex::new(r#""pid"\s*:\s*\d+"#).expect("static regex"),
             pid_kv: Regex::new(r"\bpid[=:]\s*\d+").expect("static regex"),
             metric_kv: Regex::new(
-                r"\b(?:infPid|pid|privMb|priv|wsMb|vramAllocMb|vramAlloc|vramResMb|vramPeakResMb|vramPeakRes|vramPreRes|vramAfterRes|peakResMb|usedGb|used|freeGb|commitPct|commit|standbyGb|standby|nonPaged|coreBoot|freeZeroGb|pagesInSec|copyHitPct|dPriv|win|pfUsedMb|compMb|msMpPrivMb|dur|maxTokens|items)=\S+",
+                r"\b(?:infPid|pid|privMb|priv|wsMb|vramAllocMb|vramAlloc|vramResMb|vramPeakResMb|vramPeakRes|vramPreRes|vramAfterRes|peakResMb|usedGb|used|freeGb|commitPct|commit|standbyGb|standby|nonPaged|coreBoot|freeZeroGb|pagesInSec|copyHitPct|dPriv|win|pfUsedMb|compMb|msMpPrivMb|dur|maxTokens|items|exit_ip|ip|gen|port|bridge_port|upstream_port|oldPort|cooldown_remaining_sec|remaining_sec|rem|uptime_min|gov_iv_sec)=\S+",
             )
             .expect("static regex"),
             top_arr: Regex::new(r"\btop=\[[^\]]*\]").expect("static regex"),
             ghosts_arr: Regex::new(r"\bGhosts=\[[^\]]*\]").expect("static regex"),
             dups_arr: Regex::new(r"\bDupSev=\[[^\]]*\]").expect("static regex"),
-            hits_kv: Regex::new(r"\bhits=\d+").expect("static regex"),
+            hits_kv: Regex::new(r"\bhit(?:s)?=\d+(?:/\d+)?").expect("static regex"),
             misses_kv: Regex::new(r"\bmisses=\d+").expect("static regex"),
-            target_kv: Regex::new(r"\btarget=[A-Za-z0-9,_-]+").expect("static regex"),
+            target_kv: Regex::new(r"\btarget=[A-Za-z0-9,/_-]+").expect("static regex"),
             // Exact replacements for lookaheads `(?=(?:GB|MB|KB|ms|%|x\b))` and `(?=[GMK]\b)`
             num_unit_long: Regex::new(r"\b\d+(?:\.\d+)?(GB|MB|KB|ms|%|x\b)").expect("static regex"),
             num_unit_short: Regex::new(r"\b\d+(?:\.\d+)?([GMK]\b)").expect("static regex"),
+            ipv4_non_loopback: Regex::new(
+                r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
+            )
+            .expect("static regex"),
         }
     })
 }
@@ -94,7 +99,7 @@ const SIG_CUES: &[&str] = &[
     "top=[",    // 4: top_arr
     "Ghosts=[", // 5: ghosts_arr
     "DupSev=[", // 6: dups_arr
-    "hits=",    // 7: hits_kv
+    "hit",      // 7: hits_kv (`hit=` / `hits=`)
     "misses=",  // 8: misses_kv
     "target=",  // 9: target_kv
 ];
@@ -289,8 +294,26 @@ pub fn anomaly_domain(component: &str, message: &str) -> &'static str {
     if contains_any(&c, &["disk", "clean", "gc"]) || contains_any(message, &["CON-DISK", "vhdx"]) {
         return "DISK";
     }
-    if contains_any(&c, &["net", "proxy", "dns", "clash"])
-        || contains_any(message, &["CON-PORT", "WinDivert", "ProxyBridge"])
+    if contains_any(&c, &["net", "proxy", "dns", "clash", "doh", "tz"])
+        || contains_any(
+            message,
+            &[
+                "CON-PORT",
+                "WinDivert",
+                "ProxyBridge",
+                "CASCADE",
+                "curlrc",
+                "TZ_FLAP",
+                "TOOLCHAIN_TZ",
+                "SYS_TZ_SYNC",
+                "TZ_BASELINE",
+                "tz_",
+                "proxy_runtime",
+                "GeoIP",
+                "timezone",
+                "portproxy",
+            ],
+        )
     {
         return "NET";
     }
@@ -315,8 +338,8 @@ pub fn domain_hint_cmd(domain: &str) -> String {
         "MEM" => "report logs --domain MEM --agent-summary",
         "CPU" | "GPU" => "audit --scope Quick --no-wsl --agent-summary",
         "DISK" => "audit --scope Full --agent-summary",
-        "NET" => "audit --scope Network",
-        "UAC" => "audit --scope Security --no-wsl",
+        "NET" => "audit --scope Network --agent-summary",
+        "UAC" => "audit --scope Security --no-wsl --agent-summary",
         "AGENT" => "report logs --domain AGENT --agent-summary",
         _ => "report logs --hours 24 --agent-summary",
     };
@@ -452,6 +475,21 @@ pub fn anomaly_signature(line: &str) -> String {
         if let Cow::Owned(next) = p.num_unit_short.replace_all(&cur, "<N>${1}") {
             cur = Cow::Owned(next);
         }
+        if memchr::memchr(b'.', cur.as_bytes()).is_some() {
+            if let Cow::Owned(next) =
+                p.ipv4_non_loopback
+                    .replace_all(&cur, |caps: &regex::Captures<'_>| {
+                        let matched = caps.get(0).map_or("", |m| m.as_str());
+                        if matched.starts_with("127.") {
+                            matched.to_owned()
+                        } else {
+                            "<IP>".to_owned()
+                        }
+                    })
+            {
+                cur = Cow::Owned(next);
+            }
+        }
     }
     let s = cur.trim();
 
@@ -528,4 +566,38 @@ pub fn sha1_hex(input: &str) -> String {
 pub fn sha1_hex8(input: &str) -> String {
     let full = sha1_hex_full(input);
     full.chars().take(8).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_domain_and_signature_collapse_dynamic_ips_and_cooldowns() {
+        assert_eq!(
+            anomaly_domain(
+                "maintd-user",
+                "[TZ_FLAP_CIRCUIT_OPEN] target=Asia/Tokyo cooldown_remaining_sec=112"
+            ),
+            "NET"
+        );
+        assert_eq!(
+            anomaly_domain(
+                "maintd-sys",
+                "[SYS_TZ_SYNC] target=Tokyo Standard Time iana=Asia/Tokyo"
+            ),
+            "NET"
+        );
+
+        let a = r#"{"component":"maintd-user","event":"tz_stabilize","message":"exit ip=198.51.100.12 target=America/New_York hit=1/2 rem=12s"}"#;
+        let b = r#"{"component":"maintd-user","event":"tz_stabilize","message":"exit ip=203.0.113.99 target=Europe/London hit=2/2 rem=0s"}"#;
+        assert_eq!(anomaly_signature(a), anomaly_signature(b));
+
+        // Loopback 127.0.0.1 remains visible while exit IPv4 collapses cleanly.
+        let loop_line = r#"{"component":"maintd-user","event":"proxy","message":"listen 127.0.0.1 exit 198.51.100.44"}"#;
+        let sig = anomaly_signature(loop_line);
+        assert!(sig.contains("127.0.0.1"));
+        assert!(sig.contains("<IP>"));
+        assert!(!sig.contains("198.51.100.44"));
+    }
 }

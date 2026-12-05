@@ -34,6 +34,9 @@ use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
     query_os_boot_and_uptime, query_power_transition, stop_requested, take_wake_requested,
 };
+use maint_win32::tz_lookup::{
+    query_current_windows_tz, read_tz_sync_request, set_windows_tz, write_tz_sync_request,
+};
 use maint_win32::{
     evaluate_low_priority_standby_rescue, find_matching_process_pids_ci,
     purge_low_priority_standby_list, query_os_memory_quick, query_system_memory_lists,
@@ -394,13 +397,61 @@ fn wait_sys_events(
     wake_ev: &NamedEvent,
     reload_ev: &NamedEvent,
     mem_rescue_ev: &NamedEvent,
+    tz_sync_ev: &NamedEvent,
     timeout_ms: u32,
-) -> (bool, bool) {
-    match NamedEvent::wait_any(&[stop_ev, wake_ev, reload_ev, mem_rescue_ev], timeout_ms) {
-        Some(2) => (true, false),
-        Some(3) => (false, true),
-        _ => (false, false),
+) -> (bool, bool, bool) {
+    match NamedEvent::wait_any(
+        &[stop_ev, wake_ev, reload_ev, mem_rescue_ev, tz_sync_ev],
+        timeout_ms,
+    ) {
+        Some(2) => (true, false, false),
+        Some(3) => (false, true, false),
+        Some(4) => (false, false, true),
+        _ => (false, false, false),
     }
+}
+
+fn maybe_handle_sys_tz_sync(main_dir: &Path, out_dir: &Path, svc_log: &Path) -> bool {
+    let req_path = out_dir.join(maint_core::config::catalog::REL_TZ_SYNC_REQUEST);
+    let Some(mut req) = read_tz_sync_request(&req_path) else {
+        return false;
+    };
+    if req.applied_utc.is_some() || req.target_win_tz.trim().is_empty() {
+        return false;
+    }
+    let cur = query_current_windows_tz();
+    let ok = if cur.eq_ignore_ascii_case(&req.target_win_tz) {
+        true
+    } else {
+        set_windows_tz(&req.target_win_tz)
+    };
+    req.applied_utc = Some(now_iso_utc());
+    req.applied_ok = Some(ok);
+    let _ = write_tz_sync_request(&req_path, &req);
+    let msg = format!(
+        "[SYS_TZ_SYNC] target={} iana={} reason={} prev={} ok={ok}",
+        req.target_win_tz, req.target_iana, req.reason, cur
+    );
+    append_svc_log(svc_log, if ok { "INFO" } else { "WARN" }, &msg);
+    let op_id = new_op_id("systz");
+    let data = serde_json::json!({
+        "winTz": req.target_win_tz,
+        "iana": req.target_iana,
+        "prevWinTz": cur,
+        "reason": req.reason,
+        "ok": ok,
+    });
+    let _ = write_maint_event(MaintEvent {
+        out_dir: Some(out_dir),
+        main_dir,
+        component: "maintd-sys",
+        event: "sys_tz_sync",
+        message: &msg,
+        level: if ok { LogLevel::Info } else { LogLevel::Warn },
+        op_id: &op_id,
+        data: Some(&data),
+    });
+    true
 }
 
 fn maybe_handle_standby_rescue(
@@ -635,6 +686,15 @@ fn main() {
         maint_core::config::catalog::EVENT_SYS_MEM_RESCUE_FALLBACK,
         true,
     );
+    let tz_sync_ev_name = policy
+        .network_profile
+        .resolved_sys_tz_sync_event()
+        .to_owned();
+    let tz_sync_ev = create_named_event_or_exit(
+        &tz_sync_ev_name,
+        maint_core::config::catalog::EVENT_SYS_TZ_SYNC_FALLBACK,
+        true,
+    );
     let doh_wait_ms_cfg = Arc::new(AtomicU32::new(
         policy.daemon_schedule.resolved_doh_guard_wait_ms(),
     ));
@@ -735,13 +795,14 @@ fn main() {
     let mut last_cfg_poll = Instant::now();
     let mut reload_requested = false;
     let mut mem_rescue_requested = false;
+    let mut tz_sync_requested = false;
+    let out_dir = resolve_out_dir_from_home(&main_dir, None);
     let mut last_mem_rescue_at: Option<Instant> = None;
     let mut last_mem_rescue_utc: Option<String> = None;
     let mut mem_rescue_count = 0u32;
     let mut last_reload_err: Option<String> = None;
     let started_at = Instant::now();
-    let state_path = resolve_out_dir_from_home(&main_dir, None)
-        .join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
+    let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
     let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let prev_sys = read_prev_daemon_meta(&state_path);
@@ -912,6 +973,11 @@ fn main() {
         {
             state_changed = true;
         }
+        if std::mem::take(&mut tz_sync_requested)
+            && maybe_handle_sys_tz_sync(&main_dir, &out_dir, &svc_log)
+        {
+            state_changed = true;
+        }
         if !bridge_enabled {
             if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
                 let telem = usn_tracker.collect(&policy.resolved_system_drive());
@@ -950,25 +1016,32 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            (reload_requested, mem_rescue_requested) = wait_sys_events(
+            (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
                 &mem_rescue_ev,
+                &tz_sync_ev,
                 stable_poll_ms,
             );
             continue;
         }
-        const DEFAULT_UPSTREAM_FALLBACK: &[&str] = &["clash-verge", "clash-verge.exe", "clash.exe"];
+        let generic_upstream_fallbacks: Vec<&str> =
+            maint_core::config::catalog::KNOWN_PROXY_STACK_SPECS
+                .iter()
+                .filter(|s| !s.is_bridge)
+                .flat_map(|s| s.process_names.iter().copied())
+                .collect();
         const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
-        let (clash_gui_running, bridge_pids) = maint_win32::memory_pdh::match_process_names_dual_ci(
-            &policy.network_profile.upstream_process_names,
-            DEFAULT_UPSTREAM_FALLBACK,
-            &policy.network_profile.bridge_process_names,
-            DEFAULT_BRIDGE_FALLBACK,
-        );
+        let (upstream_gui_running, bridge_pids) =
+            maint_win32::memory_pdh::match_process_names_dual_ci(
+                &policy.network_profile.upstream_process_names,
+                &generic_upstream_fallbacks,
+                &policy.network_profile.bridge_process_names,
+                DEFAULT_BRIDGE_FALLBACK,
+            );
 
-        if !clash_gui_running {
+        if !upstream_gui_running {
             if !bridge_pids.is_empty() || child.is_some() {
                 append_svc_log(
                     &svc_log,
@@ -978,7 +1051,7 @@ fn main() {
                 let _ = stop_ev.wait(policy.daemon_schedule.resolved_clash_exit_grace_ms());
                 let (still_up, cur_pids) = maint_win32::memory_pdh::match_process_names_dual_ci(
                     &policy.network_profile.upstream_process_names,
-                    DEFAULT_UPSTREAM_FALLBACK,
+                    &generic_upstream_fallbacks,
                     &policy.network_profile.bridge_process_names,
                     DEFAULT_BRIDGE_FALLBACK,
                 );
@@ -988,7 +1061,11 @@ fn main() {
                     port_down_streak = 0;
                     stable_hits = 0;
                     state_changed = true;
-                    append_svc_log(&svc_log, "INFO", "ProxyBridge stopped after Clash exit");
+                    append_svc_log(
+                        &svc_log,
+                        "INFO",
+                        "ProxyBridge stopped after upstream proxy exit",
+                    );
                 }
             }
             if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
@@ -1028,11 +1105,12 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            (reload_requested, mem_rescue_requested) = wait_sys_events(
+            (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
                 &mem_rescue_ev,
+                &tz_sync_ev,
                 stable_poll_ms,
             );
             continue;
@@ -1249,8 +1327,14 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        (reload_requested, mem_rescue_requested) =
-            wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_rescue_ev, next_wait_ms);
+        (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
+            &stop_ev,
+            &wake_ev,
+            &reload_ev,
+            &mem_rescue_ev,
+            &tz_sync_ev,
+            next_wait_ms,
+        );
     }
 
     let _ = doh_wake_ev.signal();
@@ -1401,16 +1485,44 @@ mod tests {
         let r_wake = mk("wake");
         let r_reload = mk("reload");
         let r_rescue = mk("rescue");
-        assert!(r_stop.is_ok() && r_wake.is_ok() && r_reload.is_ok() && r_rescue.is_ok());
-        if let (Ok(stop_ev), Ok(wake_ev), Ok(reload_ev), Ok(mem_rescue_ev)) =
-            (r_stop, r_wake, r_reload, r_rescue)
+        let r_tz = mk("tz");
+        assert!(
+            r_stop.is_ok()
+                && r_wake.is_ok()
+                && r_reload.is_ok()
+                && r_rescue.is_ok()
+                && r_tz.is_ok()
+        );
+        if let (Ok(stop_ev), Ok(wake_ev), Ok(reload_ev), Ok(mem_rescue_ev), Ok(tz_sync_ev)) =
+            (r_stop, r_wake, r_reload, r_rescue, r_tz)
         {
             assert!(NamedEvent::signal_existing(&format!(
                 r"Local\MaintSysTest_rescue_{suffix}"
             )));
             assert_eq!(
-                wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_rescue_ev, 50),
-                (false, true)
+                wait_sys_events(
+                    &stop_ev,
+                    &wake_ev,
+                    &reload_ev,
+                    &mem_rescue_ev,
+                    &tz_sync_ev,
+                    50
+                ),
+                (false, true, false)
+            );
+            assert!(NamedEvent::signal_existing(&format!(
+                r"Local\MaintSysTest_tz_{suffix}"
+            )));
+            assert_eq!(
+                wait_sys_events(
+                    &stop_ev,
+                    &wake_ev,
+                    &reload_ev,
+                    &mem_rescue_ev,
+                    &tz_sync_ev,
+                    50
+                ),
+                (false, false, true)
             );
         }
     }

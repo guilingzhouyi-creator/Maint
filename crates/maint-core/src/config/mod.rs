@@ -25,7 +25,7 @@ pub use network_cfg::{
     ClientBindingFormat, ClientPortBinding, DetectedProxyEndpoint, DnsDohConfig, DnsHealthState,
     DohEndpointSet, DohRotationCfg, EphemeralPolicies, ExternalDynamicSvc, NormalizedPortEntry,
     NormalizedPortMap, NormalizedPortSummary, PortAppCategory, PortClassification, PortRole,
-    PortsBridges, PortsConfig, RegisteredService, RetiredPort, WslPortProxyCfg,
+    PortsBridges, PortsConfig, ProxyTransportKind, RegisteredService, RetiredPort, WslPortProxyCfg,
 };
 pub use policy::{
     AgentAdapterSpec, AutoGcCfg, CleanBehaviorCfg, ContextGovCfg, CustomCommandMeasureSpec,

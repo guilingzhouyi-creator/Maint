@@ -65,6 +65,8 @@ pub const FILE_SCAN_ZONES_CACHE_JSON: &str = "scan-zones-cache.json";
 pub const FILE_DAEMON_USER_STATE_JSON: &str = "daemon-user-state.json";
 pub const FILE_DAEMON_SYS_STATE_JSON: &str = "daemon-sys-state.json";
 pub const FILE_CASCADE_PROXY_STATE_JSON: &str = "cascade-proxy-state.json";
+pub const FILE_ENV_TZ_BASELINE_JSON: &str = "env-tz-baseline.json";
+pub const FILE_TZ_SYNC_REQUEST_JSON: &str = "tz-sync-request.json";
 pub const FILE_USAGE_LEDGER_SQLITE: &str = "usage-ledger.sqlite";
 pub const FILE_TOKEN_ANALYTICS_LATEST_JSON: &str = "token-analytics-latest.json";
 pub const FILE_TOKEN_ANALYTICS_LATEST_MD: &str = "token-analytics-latest.md";
@@ -213,6 +215,8 @@ pub const REL_AUTOGC_ACTIVE_LOCK: &str = r"logs\autogc-active.json";
 pub const REL_DAEMON_SYS_STATE: &str = r"state\daemon-sys-state.json";
 pub const REL_DAEMON_USER_STATE: &str = r"state\daemon-user-state.json";
 pub const REL_CASCADE_PROXY_STATE: &str = r"state\cascade-proxy-state.json";
+pub const REL_ENV_TZ_BASELINE: &str = r"state\env-tz-baseline.json";
+pub const REL_TZ_SYNC_REQUEST: &str = r"state\tz-sync-request.json";
 
 pub const TEMP_STAGE_PREFIX: &str = "maint_prod_stage";
 pub const TEMP_UAC_SHADOW_PREFIX: &str = "maint_uac_shadow";
@@ -233,6 +237,35 @@ pub const EVENT_SYS_DOH_FALLBACK: &str = r"Local\MaintSysDohFallback";
 pub const EVENT_SYS_RELOAD_FALLBACK: &str = r"Local\MaintSysReloadFallback";
 pub const EVENT_SYS_MEM_RESCUE_FALLBACK: &str = r"Local\MaintSysMemRescueFallback";
 pub const DEFAULT_SYS_MEM_RESCUE_EVENT: &str = r"Global\MaintSysMemRescue";
+pub const EVENT_SYS_TZ_SYNC_FALLBACK: &str = r"Local\MaintSysTzSyncFallback";
+pub const DEFAULT_SYS_TZ_SYNC_EVENT: &str = r"Global\MaintSysTzSync";
+
+/// Proxy-agnostic GeoIP endpoints returning JSON with IP + IANA `timezone` (+ `country` / `countryCode`).
+pub const DEFAULT_GEOIP_ENDPOINTS: &[&str] = &[
+    "https://ipwho.is/",
+    "http://ip-api.com/json/?fields=status,country,countryCode,city,timezone,query",
+    "https://ipapi.co/json/",
+];
+
+/// Case-insensitive interface name substrings identifying virtual VPN/TUN/accelerator adapters.
+pub const TUN_ADAPTER_KEYWORDS: &[&str] = &[
+    "wintun",
+    "wireguard",
+    "tun",
+    "tap",
+    "openvpn",
+    "tailscale",
+    "zerotier",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "nekobox",
+    "hiddify",
+    "v2ray",
+    "xray",
+    "vpn",
+    "accelerator",
+];
 
 /// Base OS, virtualization, and maintenance processes never targeted by idle working-set trimming.
 pub const DEFAULT_WS_TRIM_PROTECTED_NAMES: &[&str] = &[

@@ -55,8 +55,8 @@ maint-core  <───  maint-win32  <───  maint-analytics  <───  ma
 
 ### Step B — Check Network Governance Before Touching Ports/DNS
 
-- Fresh installations default to `network_profile.enabled = false` (`neutral` preset) and surface `networkDisclosure` listing detected local listeners.
-- Never force-enable `local_ports` or `proxypair_doh` silently; present options (`neutral`, `local_ports`, `proxypair_doh`, or custom `ports.json`) via `init --network-mode ...` or MCP `maint_net_config`.
+- Fresh installations default to `network_profile.enabled = false` (`neutral` preset) and surface `networkDisclosure` listing detected local listeners and available presets (`neutral`, `auto_proxy`, `local_ports`, `proxypair_doh`).
+- Never force-enable `auto_proxy`, `local_ports`, or `proxypair_doh` silently; present options (`neutral`, `auto_proxy`, `local_ports`, `proxypair_doh`, or custom `ports.json`) via `init --network-mode ...` or MCP `maint_net_config`, and diagnose OS/WSL/toolchain timezone drift with `maint tz-probe [--deep]`.
 
 ### Step C — Remediate Exclusively Through Guarded Plans (T1 → T3)
 

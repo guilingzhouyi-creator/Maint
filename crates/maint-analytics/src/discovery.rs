@@ -274,6 +274,7 @@ pub fn probe_capabilities(
         listening_ports_sample,
         available_presets: vec![
             "neutral".to_owned(),
+            "auto_proxy".to_owned(),
             "local_ports".to_owned(),
             "proxypair_doh".to_owned(),
         ],
@@ -288,7 +289,7 @@ pub fn probe_capabilities(
             "udp".to_owned(),
         ],
         prompt_summary: format!(
-            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s) and normalized them internally. Default remains neutral (zero Clash/third-party assumptions; inactive probe still builds the internal O(1) NormalizedPortMap); choose custom bands/protocols/proxy stacks via `maint init --network-mode managed|skip|preset` (--network-preset local_ports|proxypair_doh) or MCP `maint_net_config`."
+            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s) and normalized them internally. Default remains neutral (zero Clash/third-party assumptions; inactive probe still builds the internal O(1) NormalizedPortMap); choose generic auto-detect+TZ sync or custom bands via `maint init --network-mode managed|skip|preset` (--network-preset auto_proxy|local_ports|proxypair_doh) or MCP `maint_net_config`."
         ),
         discovered_listeners,
     };

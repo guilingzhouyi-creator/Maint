@@ -46,7 +46,7 @@
 | **计划与隔离回滚** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`、`apply --plan <FILE> [--approve]`、`rollback --plan <FILE>` | 30 分钟 TTL SHA-256 指纹可逆隔离（`<out_dir>\quarantine\<planId>\rollback.json`） |
 | **清理、压缩与去重** | `clean`、`autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理、WOF 香农熵压缩、无点号 Dev Drive 与 `TOOLCHAIN_CACHE_ENV_KEYS` 保护、单遍 MFT FRN 去重与调速 |
 | **可扩展性与守护** | `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`、`daemon <status\|reload>`、`tasks <status\|install\|uninstall>` | 无需重编译动态注册 Zone/规则至 `policy.local.json`、配置热更新、无窗口计划任务托管 |
-| **网络、运维与 MCP** | `net-verify`、`docs-verify`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 可选网络/DoH 守卫、白名单提权批处理、现网原子部署台账、同步 stdio MCP 2.0 |
+| **网络、运维与 MCP** | `net-verify`、`tz-probe [--deep]`、`docs-verify`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 泛化代理/时区冲突探针、可选网络/DoH 守卫、白名单提权批处理、现网原子部署台账、同步 stdio MCP 2.0 |
 
 ### 开发与发版域 CLI（`maint-dev.exe`，需 `--features dev-ops`）
 - `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
@@ -71,16 +71,16 @@
 ### 各 Profile 暴露工具列表
 - **核心只读集（`Core`，始终暴露）**：
   - `maint_audit`：执行指定 scope 体检并输出结论与 `triage.nextActions`。
-  - `maint_reports`：分页查阅 `logs`、`memcache`、`gc`、`sessions`（含 `tiers`/`reclaim`/`search`/`archives`/`gateway` 分段与 `query`/`agent` 过滤）结构化报告。
+  - `maint_reports`：面向 Agent 的高精简（`compact=true` 默认）日志、缓存、清理与会话报告查询（支持 `summary`/`agent`/`trace`/`categories`/`daily`/`recent`/`insights`/`all`/`tiers`/`reclaim`/`search`/`archives`/`gateway`，以及 `domain`/`level`/`component`/`opId`/`query`/`agent` 过滤）。
   - `maint_plan`：只读生成 30m TTL SHA-256 计划，覆盖 `clean|autogc|dedup|sessions|all`（支持 `summaryOnly`、`includeColdSeal` 与 `reclaimCategories`）。
 - **变更与配置扩展（受 `expose_mutation_tools` 控制；默认 `dryRun=true`，写入须显式 `approve=true`）**：
   - `maint_maintain`：统一驱动 `autogc` / `clean` / `governor` / `distill`（支持 `audit|audit-only|distill|clean|seal|restore|export-ir`）。
   - `maint_zones`：动态查询、校验、试探并增删自定义 Zone、规则、AutoGC 路径、`wsl_clean` 与水位政策。
   - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync` / `session_governance`）及禁用 Shell 包装器的 `custom_measures`。
   - `maint_apply_plan` 与 `maint_rollback_plan`（`Standard`/`Full`）。
-  - `maint_net_config`（`Standard`/`Full`，严格受 `expose_mutation_tools = true` 门控）：支持 `get`、`list_presets`（`neutral`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config`，内置 LKG 备份与热更新通知。
+  - `maint_net_config`（`Standard`/`Full`，严格受 `expose_mutation_tools = true` 门控）：支持 `get`、`list_presets`（`neutral`、`auto_proxy`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config` 与 `tz_probe` 诊断，内置 LKG 备份、退出基线还原与热更新通知。
 - **Standard 聚合巡检器（`Standard` + `Full`）**：
-  - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`；启用网络时附加 `net`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
+  - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`、`tz_probe`；启用网络时附加 `net`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
 - **Full 细粒度兼容集（`Full`）**：
   - 额外独立注册 `maint_capabilities`、`maint_daemon_status`、`maint_dedup`、`maint_context`、`maint_tasks_status`，并按宿主环境条件附加 `maint_net_verify`、`maint_verify_prod`、`maint_releases`、`maint_changelog_preview`。
 

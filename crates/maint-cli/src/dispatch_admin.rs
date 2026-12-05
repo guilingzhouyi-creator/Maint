@@ -186,6 +186,44 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             print_value(&rep, g_fmt, g_agent)?;
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
+        Cmd::TzProbe { deep, setup_dir } => {
+            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
+            let net_cfg = policy_opt
+                .as_ref()
+                .map(|p| p.network_profile.clone())
+                .unwrap_or_default();
+            let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
+            let baseline = maint_win32::read_env_tz_baseline(&baseline_p);
+            let expected_exit_iana = baseline
+                .as_ref()
+                .filter(|b| b.override_active)
+                .and_then(|b| b.managed_exit_iana.as_deref());
+            let wsl_file = sdir.join("archive").join("current-tz.iana");
+            let ports_cfg_opt = maint_core::cached_ports_config(
+                &sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+            )
+            .ok();
+            let runtime =
+                maint_win32::discover_active_proxy_runtime(&net_cfg, ports_cfg_opt.as_deref());
+            let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
+                expected_exit_iana,
+                Some(&baseline_p),
+                Some(&wsl_file),
+                deep,
+            );
+            let conflict = probe.conflict_detected;
+            print_value(
+                &json!({
+                    "ok": !conflict,
+                    "activeProxyRuntime": runtime,
+                    "toolchainTzProbe": probe,
+                    "baselineActive": baseline.as_ref().is_some_and(|b| b.override_active),
+                }),
+                g_fmt,
+                g_agent,
+            )?;
+            Ok(if conflict { 10 } else { 0 })
+        }
         Cmd::DocsVerify { setup_dir } => {
             let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
             let rep = verify_docs_contract(&sdir, Some(main_dir))?;
@@ -271,6 +309,11 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                             wsl_proxy_script: net_cfg.resolved_wsl_proxy_script().to_owned(),
                             updated_utc: maint_core::now_iso_utc(),
                         },
+                    );
+                    let _ = maint_win32::restore_env_tz_from_baseline(
+                        &out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE),
+                        Some(&out_dir.join(maint_core::config::catalog::REL_TZ_SYNC_REQUEST)),
+                        Some(net_cfg.resolved_sys_tz_sync_event()),
                     );
                 }
                 Ok(if rc == 0 { 0 } else { 1 })

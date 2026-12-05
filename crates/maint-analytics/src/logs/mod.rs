@@ -7,7 +7,9 @@ pub mod types;
 
 pub use analytics::get_maint_log_analytics;
 pub use distill::invoke_maint_log_distill;
-pub use format::{format_logs_agent_summary, format_logs_markdown};
+pub use format::{
+    format_logs_agent_summary, format_logs_agent_summary_value, format_logs_markdown,
+};
 pub use retention::{invoke_maint_log_retention, save_maint_boot_snapshot_entry};
 pub use types::{
     BootSnapshotSaveResult, CorrelatedSpikeSummary, DistillSummary, DomainCount, ExtAnomaly,

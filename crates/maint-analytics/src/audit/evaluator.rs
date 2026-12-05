@@ -96,13 +96,42 @@ where
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let tz_conflict_active = nv_val
+        .pointer("/toolchainTzProbe/baselineOverrideActive")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && nv_val
+            .pointer("/toolchainTzProbe/conflictDetected")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let tz_reasons: Vec<&str> = if tz_conflict_active {
+        nv_val
+            .pointer("/toolchainTzProbe/conflictReasons")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let tz_ok = !tz_conflict_active;
     if nv_val.get("quickHygieneOnly").and_then(Value::as_bool) == Some(true) {
-        let detail = if hygiene_ok {
+        let detail = if hygiene_ok && tz_ok {
             "proxyHygiene=OK (scope=Quick)".to_owned()
+        } else if !hygiene_ok && !tz_ok {
+            format!(
+                "proxyHygiene=[{}] tzConflict=[{}] (scope=Quick)",
+                hygiene_issues.join(", "),
+                tz_reasons.join(", ")
+            )
+        } else if !tz_ok {
+            format!(
+                "proxyHygiene=OK tzConflict=[{}] (scope=Quick)",
+                tz_reasons.join(", ")
+            )
         } else {
             format!("proxyHygiene=[{}] (scope=Quick)", hygiene_issues.join(", "))
         };
-        emit("CON-PORT-04", hygiene_ok, None, detail);
+        emit("CON-PORT-04", hygiene_ok && tz_ok, None, detail);
         return;
     }
     if nv_val.get("skipped").and_then(Value::as_bool) == Some(true) {
@@ -113,7 +142,7 @@ where
         for id in ["CON-PORT-01", "CON-PORT-02", "CON-PORT-03"] {
             emit(id, true, None, format!("SKIPPED: {reason}"));
         }
-        if hygiene_ok {
+        if hygiene_ok && tz_ok {
             emit(
                 "CON-PORT-04",
                 true,
@@ -125,7 +154,11 @@ where
                 "CON-PORT-04",
                 false,
                 None,
-                format!("proxyHygiene=[{}] ({reason})", hygiene_issues.join(", ")),
+                format!(
+                    "proxyHygiene=[{}] tzConflict=[{}] ({reason})",
+                    hygiene_issues.join(", "),
+                    tz_reasons.join(", ")
+                ),
             );
         }
         return;
@@ -179,7 +212,12 @@ where
         .get("clashOnline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let pb_ok = !clash_on
+    let bridge_expected = nv_val
+        .get("proxyBridgeExpected")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let pb_ok = !bridge_expected
+        || !clash_on
         || (nv_val
             .get("supervisorMutexAlive")
             .and_then(Value::as_bool)
@@ -188,20 +226,25 @@ where
                 .get("winDivertRunning")
                 .and_then(Value::as_bool)
                 .unwrap_or(false));
+    let tz_suffix = if tz_ok {
+        String::new()
+    } else {
+        format!(" tzConflict=[{}]", tz_reasons.join(", "))
+    };
     let detail = if hygiene_ok {
         format!(
-            "clash={clash_on} supervisorAlive={} winDivert={} proxyHygiene=OK",
+            "clash={clash_on} bridgeExpected={bridge_expected} supervisorAlive={} winDivert={} proxyHygiene=OK{tz_suffix}",
             nv_val["supervisorMutexAlive"], nv_val["winDivertRunning"]
         )
     } else {
         format!(
-            "clash={clash_on} supervisorAlive={} winDivert={} proxyHygiene=[{}]",
+            "clash={clash_on} bridgeExpected={bridge_expected} supervisorAlive={} winDivert={} proxyHygiene=[{}]{tz_suffix}",
             nv_val["supervisorMutexAlive"],
             nv_val["winDivertRunning"],
             hygiene_issues.join(", ")
         )
     };
-    emit("CON-PORT-04", pb_ok && hygiene_ok, None, detail);
+    emit("CON-PORT-04", pb_ok && hygiene_ok && tz_ok, None, detail);
 }
 
 pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<AuditConstraintRow> {
@@ -694,4 +737,60 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
     }
 
     constraints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_network_constraints;
+    use serde_json::json;
+
+    #[test]
+    fn con_port_04_avoids_proxybridge_false_positive_and_surfaces_tz_conflict() {
+        let eval_one = |nv: serde_json::Value| -> Vec<(String, bool, String)> {
+            let mut rows: Vec<(String, bool, String)> = Vec::new();
+            let mut emit = |id: &str, ok: bool, _t: Option<&str>, detail: String| {
+                rows.push((id.to_owned(), ok, detail));
+            };
+            evaluate_network_constraints(&nv, &mut emit);
+            rows
+        };
+
+        // Case 1: Generic proxy without ProxyBridge (`proxyBridgeExpected=false`) passes CON-PORT-04.
+        let r1 = eval_one(json!({
+            "clashOnline": true,
+            "proxyBridgeExpected": false,
+            "supervisorMutexAlive": false,
+            "winDivertRunning": false,
+            "wildcardViolations": [],
+            "proxyHygiene": { "ok": true, "issues": [] },
+            "toolchainTzProbe": { "baselineOverrideActive": false, "conflictDetected": false }
+        }));
+        assert!(r1.iter().all(|(_, passed, _)| *passed));
+
+        // Case 2: ProxyBridge expected (`proxyBridgeExpected=true`) with WinDivert down fails CON-PORT-04.
+        let r2 = eval_one(json!({
+            "clashOnline": true,
+            "proxyBridgeExpected": true,
+            "supervisorMutexAlive": false,
+            "winDivertRunning": false,
+            "wildcardViolations": [],
+            "proxyHygiene": { "ok": true, "issues": [] }
+        }));
+        assert!(r2
+            .iter()
+            .any(|(id, passed, _)| id == "CON-PORT-04" && !*passed));
+
+        // Case 3: Active TZ override conflict fails CON-PORT-04 even in Quick hygiene mode.
+        let r3 = eval_one(json!({
+            "quickHygieneOnly": true,
+            "proxyHygiene": { "ok": true, "issues": [] },
+            "toolchainTzProbe": {
+                "baselineOverrideActive": true,
+                "conflictDetected": true,
+                "conflictReasons": ["hkcu_env_tz_conflict(Asia/Shanghai != America/New_York)"]
+            }
+        }));
+        let c4 = r3.iter().find(|(id, _, _)| id == "CON-PORT-04");
+        assert!(c4.is_some_and(|(_, passed, detail)| !*passed && detail.contains("tzConflict=")));
+    }
 }

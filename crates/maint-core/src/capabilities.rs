@@ -376,6 +376,12 @@ pub fn init_maint_home_with_network(
                 policy.network_ssot_path = r"config\ports.json".to_owned();
                 policy.network_profile = NetworkProfileCfg::preset_proxypair();
                 extra_ports_doc = Some(PortsConfig::preset_proxypair());
+            } else if p_low == "auto_proxy" || p_low == "auto" {
+                policy.network_ssot_path = r"config\ports.json".to_owned();
+                policy.network_profile = NetworkProfileCfg::preset_auto_proxy();
+                extra_ports_doc = Some(PortsConfig::build_neutral_managed_template(
+                    &registry.network_disclosure.discovered_ports(),
+                ));
             } else if p_low == "local_ports" || p_low == "local" {
                 policy.network_ssot_path = r"config\ports.json".to_owned();
                 policy.network_profile = NetworkProfileCfg::preset_local_ports();

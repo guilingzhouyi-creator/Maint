@@ -46,7 +46,7 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 | **Plan & Safe Cleanup** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`, `apply --plan <FILE> [--approve]`, `rollback --plan <FILE>` | 30m-TTL SHA-256 reversible quarantine execution (`<out_dir>\quarantine\<planId>\rollback.json`) |
 | **Maintenance & Dedup** | `clean [--categories ...] [--max-temp-days N] [--wsl]`, `autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`, `dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`, `governor [--once] [--wsl-only] [--inference-only]` | Zoned AutoGC, WOF entropy compression, dotless Dev Drive & `TOOLCHAIN_CACHE_ENV_KEYS` guards, single-pass MFT FRN / work-stealing `dedup`, runtime governor |
 | **Extensibility & Daemons** | `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`, `daemon <status\|reload>`, `tasks <status\|install\|uninstall>` | Dynamic custom zones/rules into `policy.local.json`, daemon hot-reload, windowless COM tasks |
-| **Network, Ops & MCP** | `net-verify`, `docs-verify`, `doh <check\|ensure\|apply\|restore\|nudge\|status>`, `harden`, `uac-batch <--plan <FILE> \| flags>`, `deploy`, `verify-prod`, `releases <list\|show>`, `distill`, `token-ledger`, `manual <log\|snapshot\|archive>`, `sync-devmem`, `mcp-serve [--profile core\|standard\|full]` | Optional network/DoH enforcement, allowlisted T3 elevation, atomic prod rollout ledger, stdio MCP 2.0 |
+| **Network, Ops & MCP** | `net-verify`, `tz-probe [--deep]`, `docs-verify`, `doh <check\|ensure\|apply\|restore\|nudge\|status>`, `harden`, `uac-batch <--plan <FILE> \| flags>`, `deploy`, `verify-prod`, `releases <list\|show>`, `distill`, `token-ledger`, `manual <log\|snapshot\|archive>`, `sync-devmem`, `mcp-serve [--profile core\|standard\|full]` | Generic proxy/timezone probe, optional network/DoH enforcement, allowlisted T3 elevation, atomic prod rollout ledger, stdio MCP 2.0 |
 
 ### Developer & Release CLI (`maint-dev.exe`, requires `--features dev-ops`)
 - `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
@@ -71,16 +71,16 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 ### Tools by Exposure Profile
 - **Core Read-Only (`Core`, always registered)**:
   - `maint_audit`: Run scoped telemetry & zoned health check (`Quick|Full|Security|Network|Context`).
-  - `maint_reports`: Paginated inspection of `logs`, `memcache`, `gc`, or `sessions` (`sections`: `summary|categories|daily|recent|insights|all|tiers|reclaim|search|archives|gateway`, optional `query`/`agent`).
+  - `maint_reports`: Token-compact structured inspection of `logs`, `memcache`, `gc`, or `sessions` (`sections`: `summary|agent|trace|categories|daily|recent|insights|all|tiers|reclaim|search|archives|gateway`; optional `domain`/`level`/`component`/`opId`/`compact`/`query`/`agent`).
   - `maint_plan`: Generate fingerprinted 30m-TTL dry-run remediation plans across `clean|autogc|dedup|sessions|all` (`summaryOnly`, `includeColdSeal`, and `reclaimCategories` supported).
 - **Mutating & Policy Extensions (when `expose_mutation_tools = true`; default `dryRun = true`, require explicit `approve = true` to mutate)**:
   - `maint_maintain`: Unified action router (`autogc`, `clean`, `governor`, `distill` — supporting `audit|audit-only|distill|clean|seal|restore|export-ir`).
   - `maint_zones`: Manage custom zones, audit rules, AutoGC path rules, `wsl_clean`, and watermarks (`discover_autogc_paths`, `probe_candidate`, `register_*`).
   - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`, `session_governance`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
   - `maint_apply_plan` & `maint_rollback_plan` (`Standard`/`Full`).
-  - `maint_net_config` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`): `get`, `list_presets` (`neutral`, `local_ports`, `proxypair_doh`), `apply_preset`, and `set_config` with LKG validation + daemon hot-reload.
+  - `maint_net_config` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`): `get`, `list_presets` (`neutral`, `auto_proxy`, `local_ports`, `proxypair_doh`), `apply_preset`, `set_config`, and read-only `tz_probe` with LKG validation, TZ baseline restore, and daemon hot-reload.
 - **Standard Dynamic Consolidated Inspector (`Standard` + `Full`)**:
-  - `maint_inspect`: Single capability-scoped router (`capabilities`, `daemons`, `tasks`, `context`, `dedup`, `path_collisions`, `eventlog`, `extensions`, plus `net` if opted in, `verify_prod`/`releases` if deployed, and `changelog` on `dev-ops` builds).
+  - `maint_inspect`: Single capability-scoped router (`capabilities`, `daemons`, `tasks`, `context`, `dedup`, `path_collisions`, `eventlog`, `extensions`, `tz_probe`, plus `net` if opted in, `verify_prod`/`releases` if deployed, and `changelog` on `dev-ops` builds).
 - **Full Granular Compatibility (`Full`)**:
   - `maint_capabilities`, `maint_daemon_status`, `maint_dedup`, `maint_context`, `maint_tasks_status`, and (when active) `maint_net_verify`, `maint_verify_prod`, `maint_releases`, `maint_changelog_preview`.
 

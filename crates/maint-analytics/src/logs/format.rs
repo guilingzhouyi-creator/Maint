@@ -2,15 +2,15 @@ use super::helpers::trim_char_limit;
 use super::types::LogAnalyticsReport;
 use serde_json::{json, Map, Value};
 
-/// Compact JSON summary matching `Get-MaintLogs.ps1 -AgentSummary` (under 4300 chars when unfiltered by OpId).
-#[must_use]
-pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String {
+pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> Value {
     let mut dom_summary = Map::new();
     for (k, v) in &an.by_domain {
-        dom_summary.insert(
-            k.clone(),
-            Value::String(format!("{}/{}", v.warn_error, v.total)),
-        );
+        if v.warn_error > 0 {
+            dom_summary.insert(
+                k.clone(),
+                Value::String(format!("{}/{}", v.warn_error, v.total)),
+            );
+        }
     }
     let mut clusters: Vec<Value> = an
         .warn_error_clusters
@@ -19,14 +19,21 @@ pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String
         .map(|c| {
             let f_hms = c.first_ts.get(11..19).unwrap_or(&c.first_ts);
             let l_hms = c.last_ts.get(11..19).unwrap_or(&c.last_ts);
+            let span = if f_hms == l_hms {
+                f_hms.to_owned()
+            } else {
+                format!("{f_hms}..{l_hms}")
+            };
             let mut m = Map::new();
             m.insert("id".to_owned(), json!(c.sig_id));
             m.insert("dom".to_owned(), json!(c.domain));
             m.insert("lvl".to_owned(), json!(c.level));
             m.insert("cnt".to_owned(), json!(c.count));
-            m.insert("span".to_owned(), json!(format!("{f_hms}..{l_hms}")));
-            m.insert("op".to_owned(), json!(c.latest_op_id));
-            m.insert("msg".to_owned(), json!(trim_char_limit(&c.sample_msg, 200)));
+            m.insert("span".to_owned(), json!(span));
+            if !c.latest_op_id.is_empty() {
+                m.insert("op".to_owned(), json!(c.latest_op_id));
+            }
+            m.insert("msg".to_owned(), json!(trim_char_limit(&c.sample_msg, 180)));
             if !c.hint_cmd.is_empty() && c.hint_cmd != an.top_next_cmd {
                 m.insert("next".to_owned(), json!(c.hint_cmd));
             }
@@ -79,20 +86,29 @@ pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String
         })
         .collect();
 
-    let build_json = |cl: &[Value], ea: &[Value], sp: &[Value], inc: &[Value]| -> String {
+    let build_val = |cl: &[Value], ea: &[Value], sp: &[Value], inc: &[Value]| -> Value {
         let mut root = Map::new();
         root.insert("v".to_owned(), json!(an.schema_version));
-        root.insert("contract".to_owned(), json!(an.contract));
         root.insert("hours".to_owned(), json!(an.window_hours));
         root.insert("verdict".to_owned(), json!(an.triage_verdict));
         root.insert("events".to_owned(), json!(an.total_matched_events));
         root.insert("warnErr".to_owned(), json!(an.warn_error_count));
         root.insert("uniqClust".to_owned(), json!(an.unique_clusters_count));
-        root.insert("byDomWarn".to_owned(), Value::Object(dom_summary.clone()));
-        root.insert("clusters".to_owned(), Value::Array(cl.to_vec()));
-        root.insert("extAnoms".to_owned(), Value::Array(ea.to_vec()));
-        root.insert("spikes".to_owned(), Value::Array(sp.to_vec()));
-        root.insert("incidents".to_owned(), Value::Array(inc.to_vec()));
+        if !dom_summary.is_empty() {
+            root.insert("byDomWarn".to_owned(), Value::Object(dom_summary.clone()));
+        }
+        if !cl.is_empty() {
+            root.insert("clusters".to_owned(), Value::Array(cl.to_vec()));
+        }
+        if !ea.is_empty() {
+            root.insert("extAnoms".to_owned(), Value::Array(ea.to_vec()));
+        }
+        if !sp.is_empty() {
+            root.insert("spikes".to_owned(), Value::Array(sp.to_vec()));
+        }
+        if !inc.is_empty() {
+            root.insert("incidents".to_owned(), Value::Array(inc.to_vec()));
+        }
         root.insert("nextCmd".to_owned(), json!(an.top_next_cmd));
         if !op_id.is_empty() {
             root.insert("opId".to_owned(), json!(op_id));
@@ -102,23 +118,34 @@ pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String
                 .take(25)
                 .map(|t| {
                     let hms = t.ts.get(11..19).unwrap_or(&t.ts);
-                    format!("{hms} [{}|{}] {}", t.level, t.component, t.message)
+                    format!(
+                        "{hms} [{}|{}] {}",
+                        t.level,
+                        t.component,
+                        trim_char_limit(&t.message, 160)
+                    )
                 })
                 .collect();
             root.insert("opTrace".to_owned(), json!(tr));
         }
-        serde_json::to_string(&Value::Object(root)).unwrap_or_default()
+        Value::Object(root)
     };
 
-    let mut out_txt = build_json(&clusters, &ext_anoms, &spikes, &incidents);
-    if op_id.is_empty() && out_txt.chars().count() > 4300 {
+    let mut out_val = build_val(&clusters, &ext_anoms, &spikes, &incidents);
+    if op_id.is_empty() && serde_json::to_string(&out_val).is_ok_and(|s| s.chars().count() > 4300) {
         ext_anoms.truncate(2);
         spikes.truncate(3);
         incidents.truncate(3);
         clusters.truncate(5);
-        out_txt = build_json(&clusters, &ext_anoms, &spikes, &incidents);
+        out_val = build_val(&clusters, &ext_anoms, &spikes, &incidents);
     }
-    out_txt
+    out_val
+}
+
+/// Compact JSON summary matching `Get-MaintLogs.ps1 -AgentSummary` (under 4300 chars when unfiltered by OpId).
+#[must_use]
+pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String {
+    serde_json::to_string(&format_logs_agent_summary_value(an, op_id)).unwrap_or_default()
 }
 
 /// Human-readable Markdown report matching `Get-MaintLogs.ps1` default output.
@@ -226,4 +253,77 @@ pub fn format_logs_markdown(an: &LogAnalyticsReport, op_id: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logs::types::{DomainCount, LogCluster};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn agent_summary_omits_empty_sections_and_dedups_equal_hms_span() {
+        let mut by_dom = BTreeMap::new();
+        by_dom.insert(
+            "NET".to_owned(),
+            DomainCount {
+                total: 10,
+                warn_error: 2,
+            },
+        );
+        by_dom.insert(
+            "OTHER".to_owned(),
+            DomainCount {
+                total: 5,
+                warn_error: 0,
+            },
+        );
+        let rep = LogAnalyticsReport {
+            schema: 2,
+            schema_version: "4.0".to_owned(),
+            contract: "utc".to_owned(),
+            window_hours: 24,
+            triage_verdict: "WARN_ACTIVE".to_owned(),
+            total_matched_events: 15,
+            by_level: BTreeMap::new(),
+            by_component: BTreeMap::new(),
+            by_domain: by_dom,
+            warn_error_count: 2,
+            unique_clusters_count: 1,
+            warn_error_clusters: vec![LogCluster {
+                sig_id: "NET-1234abcd".to_owned(),
+                domain: "NET".to_owned(),
+                level: "WARN".to_owned(),
+                component: "maintd-user".to_owned(),
+                event: "tz_flap_circuit_open".to_owned(),
+                count: 2,
+                first_ts: "2026-12-05T10:00:01.000Z".to_owned(),
+                last_ts: "2026-12-05T10:00:01.500Z".to_owned(),
+                latest_op_id: "usr-1".to_owned(),
+                op_count: 1,
+                sample_msg: "circuit breaker open".to_owned(),
+                hint_cmd: "maint audit --scope Network".to_owned(),
+            }],
+            recent_warn_errors: Vec::new(),
+            correlated_spikes: Vec::new(),
+            external_anomalies: Vec::new(),
+            op_trace: Vec::new(),
+            last_by_component: BTreeMap::new(),
+            recent_incidents: Vec::new(),
+            top_next_cmd: "maint audit --scope Network".to_owned(),
+        };
+        let v = format_logs_agent_summary_value(&rep, "");
+        assert!(v.get("extAnoms").is_none());
+        assert!(v.get("spikes").is_none());
+        assert!(v.get("incidents").is_none());
+        assert_eq!(
+            v.pointer("/clusters/0/span").and_then(Value::as_str),
+            Some("10:00:01")
+        );
+        assert!(v.pointer("/byDomWarn/OTHER").is_none());
+        assert_eq!(
+            v.pointer("/byDomWarn/NET").and_then(Value::as_str),
+            Some("2/10")
+        );
+    }
 }
