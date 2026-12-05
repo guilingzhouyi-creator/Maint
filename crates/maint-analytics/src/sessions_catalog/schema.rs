@@ -147,6 +147,20 @@ pub fn sessions_catalog_db_path(out_dir: &Path) -> std::path::PathBuf {
     OutPaths::new(out_dir).sessions_catalog_sqlite()
 }
 
+/// Open existing `<out_dir>/analytics/sessions/sessions-catalog.sqlite` read-only without taking a write lock,
+/// falling back to `open_sessions_catalog` only if the DB file does not exist yet.
+pub fn open_sessions_catalog_readonly(out_dir: &Path) -> Result<Connection> {
+    let db_path = sessions_catalog_db_path(out_dir);
+    if !db_path.is_file() {
+        return open_sessions_catalog(out_dir);
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = Connection::open_with_flags(&db_path, flags)?;
+    con.busy_timeout(Duration::from_millis(3000))?;
+    Ok(con)
+}
+
 /// Open (or initialize) `<out_dir>/analytics/sessions/sessions-catalog.sqlite` with WAL + FTS5 schema.
 pub fn open_sessions_catalog(out_dir: &Path) -> Result<Connection> {
     let db_path = sessions_catalog_db_path(out_dir);
@@ -157,9 +171,19 @@ pub fn open_sessions_catalog(out_dir: &Path) -> Result<Connection> {
     con.busy_timeout(Duration::from_millis(5000))?;
     con.execute_batch(DDL_SQL)?;
     let _ = con.execute_batch(FTS5_DDL_SQL);
-    let _ = con.execute(
-        "INSERT OR REPLACE INTO catalog_meta(k, v) VALUES ('schema_version', ?1)",
-        [SESSIONS_CATALOG_SCHEMA_VERSION.to_string()],
-    );
+    let schema_ver: Option<String> = con
+        .query_row(
+            "SELECT v FROM catalog_meta WHERE k = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let expected = SESSIONS_CATALOG_SCHEMA_VERSION.to_string();
+    if schema_ver.as_deref() != Some(expected.as_str()) {
+        let _ = con.execute(
+            "INSERT OR REPLACE INTO catalog_meta(k, v) VALUES ('schema_version', ?1)",
+            [expected],
+        );
+    }
     Ok(con)
 }

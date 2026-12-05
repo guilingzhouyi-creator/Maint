@@ -246,6 +246,17 @@ where
                 p.display()
             )));
         }
+        let is_sqlite = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("db")
+                || ext.eq_ignore_ascii_case("sqlite")
+                || ext.eq_ignore_ascii_case("sqlite3")
+        });
+        if is_sqlite && maint_win32::sqlite_has_active_sidecar(p) {
+            return Err(MaintError::InvalidConfig(format!(
+                "refusing to seal SQLite DB with active WAL/journal sidecar {}",
+                p.display()
+            )));
+        }
     }
 
     let min_sz = (cfg.fastcdc_min_kb.clamp(2, 64) as usize) * 1024;
@@ -285,6 +296,17 @@ where
         .as_deref()
         .map(sha256_hex_bytes)
         .unwrap_or_default();
+    if let Some(ref d_bytes) = dict_opt {
+        if let Some(parent) = dict_path.parent() {
+            let ver_dict = parent.join("dicts").join(format!(
+                "{}.zdict",
+                &dict_sha256_hex[..16.min(dict_sha256_hex.len())]
+            ));
+            if !ver_dict.is_file() {
+                let _ = write_atomic_bytes(&ver_dict, d_bytes);
+            }
+        }
+    }
 
     let mut chunk_index_by_hash: HashMap<[u8; 32], usize> = HashMap::new();
     let mut unique_chunks: Vec<u8> = Vec::new();
@@ -421,7 +443,12 @@ where
                         let _ = fs::set_permissions(p, perms);
                     }
                 }
-                let _ = fs::remove_file(p);
+                if let Err(source) = fs::remove_file(p) {
+                    return Err(MaintError::IoPath {
+                        path: p.clone(),
+                        source,
+                    });
+                }
             }
         }
         for src in sources {
@@ -434,11 +461,11 @@ where
                 let _ = fs::remove_dir_all(src);
             }
         }
-        let _ = con.execute(
+        con.execute(
             "UPDATE agent_sessions SET archive_state = 'sealed', archive_id = ?1
              WHERE agent = ?2 AND session_id = ?3",
             params![archive_id, agent, session_id],
-        );
+        )?;
         removed_originals = true;
     }
 
@@ -526,7 +553,17 @@ where
         None
     } else {
         let dp = OutPaths::new(out_dir).session_zstd_dict();
-        let bytes = fs::read(&dp).map_err(|source| MaintError::IoPath { path: dp, source })?;
+        let ver_dp = dp.parent().map(|parent| {
+            parent.join("dicts").join(format!(
+                "{}.zdict",
+                &manifest.dict_sha256_hex[..16.min(manifest.dict_sha256_hex.len())]
+            ))
+        });
+        let chosen = ver_dp.filter(|vp| vp.is_file()).unwrap_or(dp);
+        let bytes = fs::read(&chosen).map_err(|source| MaintError::IoPath {
+            path: chosen,
+            source,
+        })?;
         if sha256_hex_bytes(&bytes) != manifest.dict_sha256_hex {
             return Err(MaintError::InvalidConfig(
                 "Zstd dictionary SHA-256 mismatch during cold archive restore".to_owned(),

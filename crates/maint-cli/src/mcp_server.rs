@@ -25,7 +25,8 @@ use maint_analytics::logs::{
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::sessions_catalog::{
-    export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog, search_sessions_fts,
+    export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
+    search_sessions_fts,
 };
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::config::{
@@ -765,7 +766,7 @@ fn read_mcp_resource(
             let paths = OutPaths::new(out_dir);
             let ir_path = paths.sessions_ir_jsonl();
             if !ir_path.is_file() {
-                if let Ok(con) = open_sessions_catalog(out_dir) {
+                if let Ok(con) = open_sessions_catalog_readonly(out_dir) {
                     let _ = export_normalized_ir_jsonl(&con, &ir_path);
                 }
             }
@@ -2398,7 +2399,7 @@ fn handle_maint_reports(
                 .filter(|s| !s.is_empty());
             match section {
                 "search" => {
-                    let con = open_sessions_catalog(out_dir)?;
+                    let con = open_sessions_catalog_readonly(out_dir)?;
                     let hits = search_sessions_fts(&con, query, agent_filter, limit.max(1))?;
                     Ok(json!({
                         "ok": true,
@@ -2409,7 +2410,7 @@ fn handle_maint_reports(
                     }))
                 }
                 "archives" => {
-                    let con = open_sessions_catalog(out_dir)?;
+                    let con = open_sessions_catalog_readonly(out_dir)?;
                     let archives = list_cold_archives(&con, limit.max(1))?;
                     Ok(json!({
                         "ok": true,
@@ -3136,7 +3137,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                     "prompts": { "listChanged": false }
                 },
                 "serverInfo": {
-                    "name": "pc-maintenance-rs",
+                    "name": "Maint",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             }),

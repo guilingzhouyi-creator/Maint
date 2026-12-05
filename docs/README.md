@@ -47,6 +47,7 @@ Maint/
     ├── config-driven-architecture.{md,zh-CN.md} # Neutral defaults, auto_proxy/presets, ProbeIR & pools
     ├── evolution-and-architecture.{md,zh-CN.md} # Era 1 -> Era 7 (v0.1.0 .. v0.19.0) chronicle
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD internals
+    ├── compat-policy.{md,zh-CN.md}          # Compatibility Sunset Gate, T1-T4 ratchet ceilings & maint migrate
     ├── benchmarking.{md,zh-CN.md}         # 3-layer zero-regression SLA suite
     └── releases/                          # Immutable SemVer release manifests & dossiers
 ```

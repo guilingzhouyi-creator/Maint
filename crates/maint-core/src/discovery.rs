@@ -17,7 +17,7 @@ fn has_policy_cfg(dir: &Path) -> bool {
 /// 1. Explicit non-default CLI `--home` / `--main-dir`
 /// 2. `MAINT_HOME` environment variable
 /// 3. Executable directory (`<exe_dir>/config/policy.json`) or its parent (`<exe_dir>/../config/policy.json`, e.g., `<home>/bin/maint.exe`)
-/// 4. Standalone default (`%LOCALAPPDATA%\pc-maintenance` or `$HOME/.local/share/pc-maintenance`)
+/// 4. Standalone default (`%LOCALAPPDATA%\Maint` or `$HOME/.local/share/maint`)
 #[must_use]
 pub fn resolve_maint_home(
     explicit_home: Option<&Path>,
@@ -91,7 +91,7 @@ pub fn resolve_maint_home(
 pub fn default_user_maint_home() -> PathBuf {
     if let Ok(localapp) = std::env::var("LOCALAPPDATA") {
         if !localapp.trim().is_empty() {
-            return PathBuf::from(localapp).join("pc-maintenance");
+            return PathBuf::from(localapp).join("Maint");
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
@@ -99,13 +99,13 @@ pub fn default_user_maint_home() -> PathBuf {
             return PathBuf::from(home)
                 .join(".local")
                 .join("share")
-                .join("pc-maintenance");
+                .join("maint");
         }
     }
-    std::env::temp_dir().join("pc-maintenance")
+    std::env::temp_dir().join("maint")
 }
 
-/// Resolve output/data root cleanly from override, `policy.output_dir`, or `%LOCALAPPDATA%\PC-Maintenance` / `<home>\data`.
+/// Resolve output/data root cleanly from override, `policy.output_dir`, or `%LOCALAPPDATA%\Maint` / `<home>\data`.
 #[must_use]
 pub fn resolve_out_dir_from_home(main_dir: &Path, override_out: Option<&Path>) -> PathBuf {
     if let Some(ov) = override_out {
@@ -116,7 +116,7 @@ pub fn resolve_out_dir_from_home(main_dir: &Path, override_out: Option<&Path>) -
     }
     if let Ok(localapp) = std::env::var("LOCALAPPDATA") {
         if !localapp.trim().is_empty() {
-            return PathBuf::from(localapp).join("PC-Maintenance");
+            return PathBuf::from(localapp).join("Maint");
         }
     }
     main_dir.join("data")

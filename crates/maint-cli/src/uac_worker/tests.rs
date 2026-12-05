@@ -243,7 +243,7 @@ fn git_commit_spec_serializes_add_all_camel_case_and_accepts_both_aliases() {
         assert!(de_camel.is_ok_and(|g| g.add_all));
     }
     let de_snake = serde_json::from_str::<GitCommitSpec>(
-        r#"{"repoDir":"Z:\\MaintHome","message":"sync","add_all":true}"#,
+        r#"{"repoDir":"Z:\\MaintHome","message":"sync","addAll":true}"#,
     );
     assert!(de_snake.is_ok_and(|g| g.add_all));
 }

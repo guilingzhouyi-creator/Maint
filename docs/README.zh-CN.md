@@ -47,6 +47,7 @@ Maint/
     ├── config-driven-architecture.{md,zh-CN.md} # 中立默认、auto_proxy/预设、ProbeIR 与对象池
     ├── evolution-and-architecture.{md,zh-CN.md} # Era 1 -> Era 7 (v0.1.0 .. v0.19.0) 演进编年史
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
+    ├── compat-policy.{md,zh-CN.md}          # 兼容性最大阈值清理门禁、T1-T4 棘轮上限与 maint migrate
     ├── benchmarking.{md,zh-CN.md}           # 三层防退化基准门禁与 SLA 基线
     └── releases/                            # 各版本不可变发版清单与差异报告
 ```

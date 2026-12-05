@@ -68,7 +68,7 @@ pub struct ProcessTableSoA {
     pub threads: Vec<u32>,
     pub page_faults: Vec<u32>,
     pub create_filetime_100ns: Vec<u64>,
-    pub cpu_total_ms: Vec<f32>,
+    pub cpu_total_ms: Vec<f64>,
     pub io_read_bytes: Vec<u64>,
     pub io_write_bytes: Vec<u64>,
 }
@@ -144,7 +144,7 @@ impl ProcessTableSoA {
                 self.threads.push(spi.NumberOfThreads);
                 self.page_faults.push(spi.Reserved4);
                 self.create_filetime_100ns.push(create_ft);
-                self.cpu_total_ms.push(cpu_ms as f32);
+                self.cpu_total_ms.push(cpu_ms);
                 self.io_read_bytes.push(io_r);
                 self.io_write_bytes.push(io_w);
             },
@@ -188,7 +188,7 @@ impl ProcessTableSoA {
                 handle_count: self.handle_counts[i],
                 threads: self.threads[i],
                 create_filetime_100ns: self.create_filetime_100ns[i],
-                cpu_total_ms: f64::from(self.cpu_total_ms[i]),
+                cpu_total_ms: self.cpu_total_ms[i],
                 io_read_bytes: self.io_read_bytes.get(i).copied().unwrap_or(0),
                 io_write_bytes: self.io_write_bytes.get(i).copied().unwrap_or(0),
                 page_faults: self.page_faults[i],
@@ -1018,12 +1018,8 @@ fn compute_proc_perf_deltas_iter<'a>(
     let mut cpu_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
     let mut fault_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
     let mut gui_ranks = BoundedTopK::<(u32, u32, u32, u32, &str)>::new(3);
-    let mut io_bytes_map = FastHashMap::with_capacity_and_hasher(pre.len(), Default::default());
+    let io_bytes_map = FastHashMap::default();
     let mut activity_by_pid = FastHashMap::with_capacity_and_hasher(procs_len, Default::default());
-
-    for (&pid, b) in pre {
-        io_bytes_map.insert(pid, b.io_bytes);
-    }
 
     let cmp_rate = |a: &(f64, u32, &str), b: &(f64, u32, &str)| {
         a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1))
@@ -1131,7 +1127,7 @@ pub fn compute_proc_perf_deltas_soa(
         PerfSampleRow {
             pid,
             name: procs.names[i].as_str(),
-            cpu_total_ms: f64::from(procs.cpu_total_ms[i]),
+            cpu_total_ms: procs.cpu_total_ms[i],
             page_faults: procs.page_faults[i],
             io_total_bytes: io_total,
             gdi_objects: 0,

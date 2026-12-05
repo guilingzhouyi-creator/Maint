@@ -151,7 +151,7 @@ jobs:
         run: |
           cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
           cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
-          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+          cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
       - name: Compile workspace microbenchmarks
         run: cargo bench --workspace --no-run
@@ -162,7 +162,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $rel = Join-Path $PWD 'target\release'
           $maint = Join-Path $rel 'maint.exe'
-          $maintDev = Join-Path $rel 'maint-dev.exe'
+          $maintDev = Join-Path $PWD 'target\release-dev\maint-dev.exe'
           $pdbs = @(Get-ChildItem $rel -Filter '*.pdb' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
           if ($pdbs.Count -gt 0) {
             Write-Output "::error::Forbidden .pdb debug artifacts in ${rel}: $($pdbs -join ', ')"
@@ -191,6 +191,7 @@ jobs:
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
           }
 
+          Invoke-ContractCmd 'compat-gate' $maintDev @('compat', 'gate', '--format', 'json')
           Invoke-ContractCmd 'changelog-lint' $maintDev @('changelog', 'lint', '--strict-version', '--format', 'json')
           Invoke-ContractCmd 'docs-verify' $maint @('docs-verify', '--setup-dir', '.', '--format', 'json')
 

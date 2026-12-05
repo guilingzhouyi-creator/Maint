@@ -569,7 +569,7 @@ pub fn discover_suggested_extensions(
         rep.mcp_registry_dir = Some(r"%USERPROFILE%\.config\magpie".to_owned());
         rep.expected_mcp_servers.push("magpie".to_owned());
     }
-    rep.expected_mcp_servers.push("pc-maintenance".to_owned());
+    rep.expected_mcp_servers.push("maint".to_owned());
 
     let rtk_roam = roamapp.join("rtk");
     let rtk_local = localapp.join("rtk");

@@ -158,7 +158,7 @@ pub(crate) fn run_manual_snapshot(
         .or_else(|| query_drive_free_gb(&sys_drv))
         .map_or(0.0, |v| round_n(v, 2));
     let r_free = audit_val
-        .pointer("/baseline/rFreeGb")
+        .pointer("/baseline/devFreeGb")
         .and_then(Value::as_f64)
         .or_else(|| {
             pol.resolved_dev_drive_prefix()
@@ -181,7 +181,7 @@ pub(crate) fn run_manual_snapshot(
     let ver = env!("CARGO_PKG_VERSION");
     let mver = extract_manual_version(doc);
     let snap_line = format!(
-        "> **最近快照（{today} v{mver} / `pc-maintenance-rs v{ver}`）**：`M1={m1:.2} GB`（`DevDrive={r_free:.2} GB`）｜ `M6={regime}(Used {used_gb:.2} GB / Commit {commit_pct:.1}%)` ｜ 守护 `maintd-sys v{ver} + maintd-user v{ver}`"
+        "> **最近快照（{today} v{mver} / `Maint v{ver}`）**：`M1={m1:.2} GB`（`DevDrive={r_free:.2} GB`）｜ `M6={regime}(Used {used_gb:.2} GB / Commit {commit_pct:.1}%)` ｜ 守护 `maintd-sys v{ver} + maintd-user v{ver}`"
     );
     let updated = update_manual_snapshot_line(doc, &snap_line)?;
     let used_uac = if approve {

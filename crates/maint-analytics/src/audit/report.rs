@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 #[serde(rename_all = "camelCase")]
 struct M1Baseline<'a> {
     drive: &'a str,
-    c_free_gb: f64,
-    c_used_gb: f64,
+    system_free_gb: f64,
+    system_used_gb: f64,
     healthy: bool,
     need_full: bool,
 }
@@ -98,10 +98,10 @@ struct M9Baseline<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RDriveBaseline {
+struct DevDriveBaseline {
     present: bool,
-    r_free_gb: f64,
-    r_used_gb: f64,
+    dev_free_gb: f64,
+    dev_used_gb: f64,
 }
 
 #[derive(Serialize)]
@@ -116,7 +116,7 @@ struct AuditBaseline<'a> {
     m7: M7Baseline<'a>,
     m8: M8Baseline<'a>,
     m9: M9Baseline<'a>,
-    r_drive: RDriveBaseline,
+    dev_drive: DevDriveBaseline,
 }
 
 #[derive(Serialize)]
@@ -151,7 +151,7 @@ struct CompactM9 {
 #[serde(rename_all = "camelCase")]
 struct CompactBaseline<'a> {
     m1_free_gb: f64,
-    r_free_gb: f64,
+    dev_free_gb: f64,
     m6: CompactM6,
     m7: CompactM7,
     m8: CompactM8,
@@ -184,8 +184,8 @@ struct AuditCompactSummary<'a> {
     constraints: &'a str,
     anomalies: &'a [String],
     next_actions: &'a Value,
-    c_free_gb: f64,
-    r_free_gb: f64,
+    system_free_gb: f64,
+    dev_free_gb: f64,
     zones_scanned: Option<&'a Value>,
     zones_cached: Option<&'a Value>,
     mem_used_gb: f64,
@@ -348,8 +348,8 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
     let baseline_val = AuditBaseline {
         m1: M1Baseline {
             drive: sys_drv,
-            c_free_gb: c_free,
-            c_used_gb: c_used,
+            system_free_gb: c_free,
+            system_used_gb: c_used,
             healthy: c_free >= m1_healthy,
             need_full: c_free < m1_full,
         },
@@ -403,10 +403,10 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             max_queue_len: max_q,
             max_lat_ms: max_lat,
         },
-        r_drive: RDriveBaseline {
+        dev_drive: DevDriveBaseline {
             present: dev_drv_present,
-            r_free_gb: r_free,
-            r_used_gb: r_used,
+            dev_free_gb: r_free,
+            dev_used_gb: r_used,
         },
     };
     let report_val = json!({
@@ -528,8 +528,8 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         constraints: &con_pass_str,
         anomalies: &compact_anomalies,
         next_actions: &next_actions,
-        c_free_gb: c_free,
-        r_free_gb: r_free,
+        system_free_gb: c_free,
+        dev_free_gb: r_free,
         zones_scanned: findings_sum.totals.get("zonesScanned"),
         zones_cached: findings_sum.totals.get("zonesCached"),
         mem_used_gb: os_mem.used_gb,
@@ -537,7 +537,7 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         cache_regime: &mc_delta.cache_regime,
         baseline: CompactBaseline {
             m1_free_gb: c_free,
-            r_free_gb: r_free,
+            dev_free_gb: r_free,
             m6: CompactM6 {
                 used_gb: os_mem.used_gb,
                 commit_pct: os_mem.commit_pct,

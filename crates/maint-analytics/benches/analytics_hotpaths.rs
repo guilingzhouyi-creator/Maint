@@ -35,8 +35,8 @@ fn main() {
             ZoneAuditCacheEntry {
                 scanned_utc: (now - Duration::hours(age_h)).to_rfc3339(),
                 duration_ms: 420,
-                c_free_gb: Some(120.0),
-                r_free_gb: Some(300.0),
+                system_free_gb: Some(120.0),
+                dev_free_gb: Some(300.0),
                 ..Default::default()
             },
         );
@@ -49,13 +49,13 @@ fn main() {
             &ZoneProbeInput {
                 cfg: &zone_cfg,
                 now_utc: now,
-                c_free_gb: 120.0,
-                r_free_gb: Some(300.0),
+                system_free_gb: 120.0,
+                dev_free_gb: Some(300.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         sel.scan_zones.len() + sel.cached_zones.len()

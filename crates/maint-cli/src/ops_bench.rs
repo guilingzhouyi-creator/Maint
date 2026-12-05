@@ -551,9 +551,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     }
     if let Some(ref mp) = opts.out_md {
         let mut md = Vec::new();
-        md.push(format!(
-            "## `pc-maintenance-rs` Benchmark Report ({mode_str})"
-        ));
+        md.push(format!("## `Maint` Benchmark Report ({mode_str})"));
         md.push(String::new());
         md.push(format!(
             "- Generated UTC: {} | Metrics: {} | Failures: {} | Warnings: {}",

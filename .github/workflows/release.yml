@@ -68,7 +68,6 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-win64
-          lookup-only: true
 
       - name: Verify release tag SemVer, annotated tag object, and Cargo/CHANGELOG parity
         if: startsWith(github.ref, 'refs/tags/v')
@@ -106,10 +105,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $isKeepMode = ($env:EVENT_NAME -eq 'push') -or ($env:INPUT_BUMP_KIND -eq 'keep')
-          cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+          cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
-          Copy-Item -LiteralPath '.\target\release\maint-dev.exe' -Destination $runnerExe -Force
+          Copy-Item -LiteralPath '.\target\release-dev\maint-dev.exe' -Destination $runnerExe -Force
           if ($isKeepMode) {
             cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -151,16 +150,46 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          $sbomOut = Join-Path 'dist' ("pc-maintenance-v{0}-sbom.cdx.json" -f $ver)
+          $sbomOut = Join-Path 'dist' ("maint-v{0}-sbom.cdx.json" -f $ver)
           $py = @'
+          from collections import deque
           import datetime, json, subprocess, sys
-          raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--locked'], text=True)
+          raw = subprocess.check_output(
+              ['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', 'x86_64-pc-windows-gnu'],
+              text=True,
+          )
           m = json.loads(raw)
           ws_ids = set(m.get('workspace_members', []))
-          comps = []
-          for p in m.get('packages', []):
-              if p['id'] in ws_ids:
+          pkgs = {p['id']: p for p in m.get('packages', [])}
+          ship_roots = {
+              p['id']
+              for p in pkgs.values()
+              if p['id'] in ws_ids and p['name'] in {'maint-cli', 'maintd-user', 'maintd-sys'}
+          }
+          nodes = {n['id']: n for n in m.get('resolve', {}).get('nodes', [])}
+          reachable = set()
+          q = deque(ship_roots)
+          while q:
+              cur = q.popleft()
+              if cur in reachable:
                   continue
+              reachable.add(cur)
+              node = nodes.get(cur)
+              if not node:
+                  continue
+              for dep in node.get('deps', []):
+                  kinds = [k.get('kind') for k in dep.get('dep_kinds', [])]
+                  if kinds and not any(k is None or k == 'build' for k in kinds):
+                      continue
+                  if dep.get('name') == 'maint_core' and cur in ws_ids:
+                      # Shipped bins never enable testing/dev-ops features.
+                      pass
+                  q.append(dep['pkg'])
+          comps = []
+          for pid in sorted(reachable):
+              if pid in ws_ids or pid not in pkgs:
+                  continue
+              p = pkgs[pid]
               name = p['name']
               version = p['version']
               comp = {
@@ -178,7 +207,7 @@ jobs:
               'version': 1,
               'metadata': {
                   'timestamp': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                  'component': {'type': 'application', 'name': 'pc-maintenance-rs', 'version': sys.argv[1]},
+                  'component': {'type': 'application', 'name': 'Maint', 'version': sys.argv[1]},
               },
               'components': comps,
           }
@@ -198,9 +227,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $assets = @(
-            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-win64.zip").FullName,
-            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-win64.zip.sha256").FullName,
-            (Get-Item "dist/pc-maintenance-$($env:TAG_NAME)-sbom.cdx.json").FullName,
+            (Get-Item "dist/maint-$($env:TAG_NAME)-win64.zip").FullName,
+            (Get-Item "dist/maint-$($env:TAG_NAME)-win64.zip.sha256").FullName,
+            (Get-Item "dist/maint-$($env:TAG_NAME)-sbom.cdx.json").FullName,
             (Get-Item "dist/SHA256SUMS-$($env:TAG_NAME).txt").FullName,
             (Get-Item "dist/RELEASE-REPORT-$($env:TAG_NAME).md").FullName
           )
@@ -209,20 +238,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate SLSA build provenance attestations
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
-            dist/pc-maintenance-v*-win64.zip
-            dist/pc-maintenance-v*-sbom.cdx.json
+            dist/maint-v*-win64.zip
+            dist/maint-v*-sbom.cdx.json
+            dist/SHA256SUMS-v*.txt
 
       - name: Upload release archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pc-maintenance-win64-release
+          name: maint-win64-release
           path: |
-            dist/pc-maintenance-v*-win64.zip
-            dist/pc-maintenance-v*-win64.zip.sha256
-            dist/pc-maintenance-v*-sbom.cdx.json
+            dist/maint-v*-win64.zip
+            dist/maint-v*-win64.zip.sha256
+            dist/maint-v*-sbom.cdx.json
             dist/SHA256SUMS-v*.txt
             dist/RELEASE-NOTES-v*.md
             dist/RELEASE-REPORT-v*.md

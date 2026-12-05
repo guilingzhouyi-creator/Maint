@@ -25,7 +25,7 @@ pub(super) struct CargoBucketScanCtx<'a> {
 }
 
 pub(super) struct CargoBucketScanOut<'a> {
-    pub r_breakdown: &'a mut BTreeMap<String, f64>,
+    pub dev_breakdown: &'a mut BTreeMap<String, f64>,
     pub candidates: &'a mut Vec<AutoGcCandidate>,
     pub sidecar: &'a mut BTreeMap<String, Vec<String>>,
 }
@@ -46,7 +46,7 @@ pub(super) fn scan_cargo_buckets_into(
         watermark,
         cargo_busy,
     } = *ctx;
-    let r_breakdown = &mut *out.r_breakdown;
+    let dev_breakdown = &mut *out.dev_breakdown;
     let candidates = &mut *out.candidates;
     let sidecar = &mut *out.sidecar;
     let live_projects = discover_live_cargo_projects(policy, home);
@@ -55,7 +55,7 @@ pub(super) fn scan_cargo_buckets_into(
         .filter(|p| p.is_dir())
     else {
         if dev_root_opt.is_some() {
-            r_breakdown.entry("cargo-build".to_owned()).or_insert(0.0);
+            dev_breakdown.entry("cargo-build".to_owned()).or_insert(0.0);
         }
         return;
     };
@@ -270,7 +270,7 @@ pub(super) fn scan_cargo_buckets_into(
             }
         }
     }
-    r_breakdown.insert(
+    dev_breakdown.insert(
         "cargo-build".to_owned(),
         round_n(cargo_build_tot_bytes as f64 / 1_073_741_824.0, 3),
     );

@@ -4,13 +4,13 @@
 pub mod schema;
 
 pub use schema::{
-    open_sessions_catalog, sessions_catalog_db_path, SESSIONS_CATALOG_SCHEMA_VERSION,
+    open_sessions_catalog, open_sessions_catalog_readonly, sessions_catalog_db_path,
+    SESSIONS_CATALOG_SCHEMA_VERSION,
 };
 
 use crate::sessions_antigravity::protobuf_db::SessionIndexRow;
 use crate::sessions_core::DistilledDigest;
 use crate::usage_ledger::now_unix_secs;
-use maint_core::config::OutPaths;
 use maint_core::error::Result;
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use rusqlite::{params, Connection};
@@ -80,38 +80,46 @@ pub struct NormalizedSessionIrRow {
     pub distilled_path: String,
 }
 
-/// Load parse cache entries from `sessions-catalog.sqlite`, performing a one-time lossless
-/// migration from legacy `extraction-cache.json` when the SQLite cache is still empty.
-pub fn load_parse_cache_lru(
-    con: &Connection,
+/// Import a legacy parse cache JSON file directly into `sessions-catalog.sqlite::session_parse_cache` (`maint migrate`).
+pub fn import_parse_cache_json_file(
+    src_json: &Path,
     out_dir: &Path,
     max_entries: usize,
-) -> Result<HashMap<String, Value>> {
-    let mut map = HashMap::new();
-    let count: i64 = con.query_row("SELECT COUNT(*) FROM session_parse_cache", [], |r| r.get(0))?;
-    if count == 0 {
-        let legacy_path = OutPaths::new(out_dir).extraction_cache();
-        if legacy_path.is_file() {
-            if let Ok(legacy_map) = read_json_no_bom::<HashMap<String, Value>>(&legacy_path) {
-                let now = now_unix_secs();
-                let tx = con.unchecked_transaction()?;
-                {
-                    let mut stmt = tx.prepare_cached(
-                        "INSERT OR IGNORE INTO session_parse_cache(cache_key, payload_json, last_access_epoch) VALUES (?1, ?2, ?3)",
-                    )?;
-                    for (k, v) in legacy_map.into_iter().take(max_entries.max(2048)) {
-                        if let Ok(s) = serde_json::to_string(&v) {
-                            let _ = stmt.execute(params![k, s, now]);
-                            map.insert(k, v);
-                        }
-                    }
-                }
-                tx.commit()?;
-                return Ok(map);
+) -> Result<usize> {
+    if !src_json.is_file() {
+        return Ok(0);
+    }
+    let legacy_map = read_json_no_bom::<HashMap<String, Value>>(src_json)?;
+    if legacy_map.is_empty() {
+        return Ok(0);
+    }
+    let con = open_sessions_catalog(out_dir)?;
+    let now = now_unix_secs();
+    let mut inserted = 0usize;
+    let tx = con.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO session_parse_cache(cache_key, payload_json, last_access_epoch) VALUES (?1, ?2, ?3)",
+        )?;
+        for (k, v) in legacy_map.into_iter().take(max_entries.max(2048)) {
+            if let Ok(s) = serde_json::to_string(&v) {
+                inserted += stmt.execute(params![k, s, now])?;
             }
         }
     }
+    tx.commit()?;
+    let _: (i32, i32, i32) = con.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
+    Ok(inserted)
+}
 
+/// Load parse cache entries directly from `sessions-catalog.sqlite`.
+pub fn load_parse_cache_lru(
+    con: &Connection,
+    max_entries: usize,
+) -> Result<HashMap<String, Value>> {
+    let mut map = HashMap::new();
     let limit = max_entries.clamp(512, 100_000) as i64;
     let mut stmt = con.prepare(
         "SELECT cache_key, payload_json FROM session_parse_cache ORDER BY last_access_epoch DESC LIMIT ?1",
@@ -127,13 +135,21 @@ pub fn load_parse_cache_lru(
     Ok(map)
 }
 
-/// Persist updated parse cache entries atomically in SQLite and evict excess rows via strict LRU.
+/// Persist only changed parse cache entries atomically in SQLite, preserving real access epochs for LRU eviction.
 pub fn save_parse_cache_lru(
     con: &mut Connection,
     cache: &HashMap<String, Value>,
     max_entries: usize,
 ) -> Result<usize> {
     let now = now_unix_secs();
+    let mut existing: HashMap<String, String> = HashMap::with_capacity(cache.len());
+    {
+        let mut q = con.prepare("SELECT cache_key, payload_json FROM session_parse_cache")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            existing.insert(row.0, row.1);
+        }
+    }
     let tx = con.transaction()?;
     {
         let mut stmt = tx.prepare_cached(
@@ -145,6 +161,9 @@ pub fn save_parse_cache_lru(
         )?;
         for (k, v) in cache {
             if let Ok(raw) = serde_json::to_string(v) {
+                if existing.get(k).is_some_and(|old| old == &raw) {
+                    continue;
+                }
                 let _ = stmt.execute(params![k, raw, now]);
             }
         }
@@ -285,9 +304,12 @@ pub fn upsert_session_catalog_rows(
     Ok(written)
 }
 
-/// Upsert a distilled `DistilledDigest` into `session_capsules_fts` for instant full-text search
-/// even after the raw files are WOF-compressed or Level 4 sealed.
+/// Upsert a single distilled `DistilledDigest` into `session_capsules_fts`.
 pub fn upsert_digest_fts(con: &Connection, digest: &DistilledDigest) -> Result<()> {
+    upsert_digest_fts_stmt(con, digest)
+}
+
+fn upsert_digest_fts_stmt(con: &Connection, digest: &DistilledDigest) -> Result<()> {
     let headings = digest.headings.join(" | ");
     let file_paths = digest.file_paths.join(" ");
     let symbols = digest.symbols.join(" ");
@@ -301,30 +323,48 @@ pub fn upsert_digest_fts(con: &Connection, digest: &DistilledDigest) -> Result<(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let _ = con.execute(
-        "DELETE FROM session_capsules_fts WHERE agent = ?1 AND session_id = ?2",
-        params![digest.agent, digest.id],
-    );
-    let _ = con.execute(
+    let mut del_stmt = con
+        .prepare_cached("DELETE FROM session_capsules_fts WHERE agent = ?1 AND session_id = ?2")?;
+    del_stmt.execute(params![digest.agent, digest.id])?;
+    let mut ins_stmt = con.prepare_cached(
         "INSERT INTO session_capsules_fts(
             agent, session_id, workspace, title, headings,
             file_paths, symbols, commands, conclusions, user_head, body_compact
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            digest.agent,
-            digest.id,
-            digest.workspace,
-            digest.title,
-            headings,
-            file_paths,
-            symbols,
-            commands,
-            conclusions,
-            user_head,
-            body_compact,
-        ],
-    );
+    )?;
+    ins_stmt.execute(params![
+        digest.agent,
+        digest.id,
+        digest.workspace,
+        digest.title,
+        headings,
+        file_paths,
+        symbols,
+        commands,
+        conclusions,
+        user_head,
+        body_compact,
+    ])?;
     Ok(())
+}
+
+/// Batch upsert multiple distilled digests into `session_capsules_fts` in one WAL transaction.
+pub fn upsert_digests_fts_batch(
+    con: &mut Connection,
+    digests: &[DistilledDigest],
+) -> Result<usize> {
+    if digests.is_empty() {
+        return Ok(0);
+    }
+    let tx = con.transaction()?;
+    let mut indexed = 0usize;
+    for dig in digests {
+        if upsert_digest_fts_stmt(&tx, dig).is_ok() {
+            indexed += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(indexed)
 }
 
 /// Build an FTS5 MATCH string safely from freeform user query words (quotes tokens to prevent syntax injection).
@@ -497,12 +537,19 @@ pub fn list_active_cold_candidates(
          LIMIT ?1",
     )?;
     let rows = stmt.query_map([lim], |r| {
+        let last_modified_ts = match r.get_ref(4)? {
+            rusqlite::types::ValueRef::Real(v) => format!("{v:.0}"),
+            rusqlite::types::ValueRef::Integer(v) => v.to_string(),
+            rusqlite::types::ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            rusqlite::types::ValueRef::Null => "0".to_owned(),
+            rusqlite::types::ValueRef::Blob(_) => "0".to_owned(),
+        };
         Ok(ColdSessionCandidateRow {
             agent: r.get(0)?,
             session_id: r.get(1)?,
             source_path: r.get(2)?,
             logical_mb: r.get(3)?,
-            last_modified_ts: r.get(4)?,
+            last_modified_ts,
         })
     })?;
     Ok(rows.flatten().collect())
@@ -547,18 +594,22 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn catalog_migrates_legacy_cache_runs_lru_fts5_and_exports_ir() {
+    fn catalog_imports_parse_cache_json_runs_lru_fts5_and_exports_ir() {
         let Ok(td) = tempdir() else { return };
         let out = td.path();
-        let legacy = OutPaths::new(out).extraction_cache();
-        if let Some(p) = legacy.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        let _ = write_atomic_utf8(&legacy, r#"{"k1":{"ver":3},"k2":{"ver":3},"k3":{"ver":3}}"#);
+        let src_json = out.join("legacy-parse-cache.json");
+        let _ = write_atomic_utf8(
+            &src_json,
+            r#"{"k1":{"ver":3},"k2":{"ver":3},"k3":{"ver":3}}"#,
+        );
+        assert_eq!(
+            import_parse_cache_json_file(&src_json, out, 100).ok(),
+            Some(3)
+        );
         let Ok(mut con) = open_sessions_catalog(out) else {
             return;
         };
-        let Ok(mut cache) = load_parse_cache_lru(&con, out, 100) else {
+        let Ok(mut cache) = load_parse_cache_lru(&con, 100) else {
             return;
         };
         assert_eq!(cache.len(), 3);
@@ -627,8 +678,24 @@ mod tests {
         assert_eq!(hits[0].session_id, "sess-fts-01");
         assert_eq!(hits[0].workspace, r"R:\CODE\demo");
 
-        let ir_path = OutPaths::new(out).sessions_ir_jsonl();
+        let ir_path = maint_core::config::OutPaths::new(out).sessions_ir_jsonl();
         assert_eq!(export_normalized_ir_jsonl(&con, &ir_path).ok(), Some(1));
         assert!(ir_path.is_file());
+
+        // Regression test: `last_modified_ts` stored as SQLite REAL must deserialize cleanly.
+        let ro_res = open_sessions_catalog_readonly(out);
+        assert!(ro_res.is_ok());
+        if let Ok(ro_con) = ro_res {
+            let cold = list_active_cold_candidates(&ro_con, 10).unwrap_or_default();
+            assert_eq!(cold.len(), 1);
+            assert_eq!(cold[0].session_id, "sess-fts-01");
+            assert!(cold[0].last_modified_ts.parse::<f64>().is_ok());
+
+            // Regression test: WOF skip cache matches exact (mtime_ns, size_bytes).
+            let dummy = out.join("high-entropy.bin");
+            record_wof_skip(&con, &dummy, 123_456, 8192, "not_beneficial");
+            assert!(is_wof_skip_cached(&ro_con, &dummy, 123_456, 8192));
+            assert!(!is_wof_skip_cached(&ro_con, &dummy, 123_457, 8192));
+        }
     }
 }

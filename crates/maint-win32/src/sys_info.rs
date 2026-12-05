@@ -86,6 +86,11 @@ pub fn take_wake_requested() -> bool {
     WAKE_FLAG.swap(false, Ordering::SeqCst)
 }
 
+/// Record a resume/wake timestamp (e.g. Modern Standby wall-clock jump) for the post-wake 90s guard.
+pub fn record_power_wake_now() {
+    LAST_WAKE_EPOCH_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+}
+
 pub fn mark_shutdown_flushed() {
     SHUTDOWN_FLUSHED.store(true, Ordering::SeqCst);
 }
@@ -174,8 +179,8 @@ pub fn install_lifecycle_message_pump(stop_ev: Arc<NamedEvent>, wake_ev: Option<
     let _ = std::thread::Builder::new()
         .name("win32-lifecycle-pump".to_owned())
         .spawn(|| {
-            let class_w: Vec<u16> = "PCMaintLifecycleHiddenWindow\0".encode_utf16().collect();
-            let title_w: Vec<u16> = "PCMaintLifecycle\0".encode_utf16().collect();
+            let class_w: Vec<u16> = "MaintLifecycleHiddenWindow\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "MaintLifecycle\0".encode_utf16().collect();
             // SAFETY: `GetModuleHandleW(null)` returns current process module handle cleanly.
             let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
             let wc = WNDCLASSEXW {

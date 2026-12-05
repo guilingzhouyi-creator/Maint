@@ -388,13 +388,45 @@
           "safe_auto": true
         }
       ]
+    },
+    {
+      "id": "cline",
+      "kind": "light",
+      "label": "Cline",
+      "store_paths": ["%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev"],
+      "lzx_compress_enabled": true,
+      "enabled": true
+    },
+    {
+      "id": "roo-code",
+      "kind": "light",
+      "label": "Roo Code",
+      "store_paths": ["%APPDATA%\\Code\\User\\globalStorage\\rooveterinaryinc.roo-cline"],
+      "lzx_compress_enabled": true,
+      "enabled": true
+    },
+    {
+      "id": "kilo-code",
+      "kind": "light",
+      "label": "Kilo Code",
+      "store_paths": ["%APPDATA%\\Code\\User\\globalStorage\\kilocode.kilo-code"],
+      "lzx_compress_enabled": true,
+      "enabled": true
+    },
+    {
+      "id": "continue-dev",
+      "kind": "light",
+      "label": "Continue.dev",
+      "store_paths": ["~/.continue"],
+      "lzx_compress_enabled": true,
+      "enabled": true
     }
   ],
   "gateways": [
     {
       "id": "magpie",
       "label": "Magpie AI Gateway",
-      "enabled": true,
+      "enabled": false,
       "executable": "magpie.com",
       "fallback_executables": ["magpie"],
       "usage_csv_args": ["usage", "--csv"],

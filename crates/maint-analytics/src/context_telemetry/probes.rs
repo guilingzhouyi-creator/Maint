@@ -472,7 +472,7 @@ pub fn audit_magpie_and_mcp_with_cfg(
         }
     }
     for gw in &maint_core::config::default_agent_catalog_doc().gateways {
-        if gw.enabled && active_mcp.contains(&gw.id) {
+        if active_mcp.contains(&gw.id) {
             for bundled in &gw.bundled_mcp_servers {
                 active_mcp.insert(bundled.clone());
             }
@@ -551,10 +551,10 @@ pub struct SystemSyncAudit {
     pub autogc_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark: Option<String>,
-    #[serde(rename = "cFreeGb", skip_serializing_if = "Option::is_none")]
-    pub c_free_gb: Option<f64>,
-    #[serde(rename = "rFreeGb", skip_serializing_if = "Option::is_none")]
-    pub r_free_gb: Option<f64>,
+    #[serde(rename = "systemFreeGb", skip_serializing_if = "Option::is_none")]
+    pub system_free_gb: Option<f64>,
+    #[serde(rename = "devFreeGb", skip_serializing_if = "Option::is_none")]
+    pub dev_free_gb: Option<f64>,
     #[serde(rename = "safeNowGb", skip_serializing_if = "Option::is_none")]
     pub safe_now_gb: Option<f64>,
     #[serde(rename = "safeNowIds", default)]
@@ -599,8 +599,8 @@ pub fn audit_system_and_gc_state(out_dir: &Path) -> SystemSyncAudit {
         info.autogc_at = val_str(&ag, "generatedAt");
         info.watermark = val_str(&ag, "watermark");
         if let Some(drv) = ag.get("drives") {
-            info.c_free_gb = val_f64(drv, "cFreeGb");
-            info.r_free_gb = val_f64(drv, "rFreeGb");
+            info.system_free_gb = val_f64(drv, "systemFreeGb");
+            info.dev_free_gb = val_f64(drv, "devFreeGb");
         }
         if let Some(tri) = ag.get("triage") {
             info.safe_now_gb = val_f64(tri, "safeNowGb");

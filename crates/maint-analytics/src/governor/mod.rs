@@ -329,5 +329,18 @@ PROCS_BEGIN
         );
         assert!(dec_b.should_purge);
         assert_eq!(dec_b.skip_reason, None);
+
+        // Cold Type-B standby bloat below 90% commit (>= 6.0 GB low-prio, >= 70% share) must not hit dead zone.
+        let lists_cold = maint_win32::SystemMemoryListStats {
+            zero_page_count: 65_536,
+            free_page_count: 32_768,
+            low_priority_standby_gb: 7.5,
+            high_priority_standby_gb: 1.5,
+            standby_total_gb: 9.0,
+            ..Default::default()
+        };
+        let dec_cold =
+            maint_win32::evaluate_low_priority_standby_rescue(&lists_cold, 76.0, &cfg, None, None);
+        assert!(dec_cold.should_purge);
     }
 }

@@ -14,13 +14,12 @@ use report::{build_unified_reports_and_summary, ReportBuildInput};
 
 use crate::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, load_parse_cache_lru, open_sessions_catalog,
-    save_parse_cache_lru, upsert_digest_fts, upsert_session_catalog_rows,
+    save_parse_cache_lru, upsert_digests_fts_batch, upsert_session_catalog_rows,
 };
 use crate::sessions_core::WorkspaceNormCfg;
 use crate::usage_ledger::{
     build_token_analytics, get_session_token_map, ingest_magpie_csv, now_unix_secs, open_ledger,
-    pull_magpie_usage_incremental, upsert_session_rollups, usage_ledger_db_path, IngestStats,
-    SessionRollupInput,
+    upsert_session_rollups, usage_ledger_db_path, IngestStats, SessionRollupInput,
 };
 use maint_core::config::{GeminiGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
@@ -100,18 +99,79 @@ pub struct UnifiedCliSummary {
     pub ir_exported_count: usize,
 }
 
+fn move_cross_volume_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if maint_win32::metadata_is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink/reparse point",
+        ));
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for ent in std::fs::read_dir(src)? {
+            let ent = ent?;
+            let em = std::fs::symlink_metadata(ent.path())?;
+            if maint_win32::metadata_is_reparse_or_symlink(&em) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing nested symlink/reparse point",
+                ));
+            }
+            move_cross_volume_safe(&ent.path(), &dst.join(ent.file_name()))?;
+        }
+        std::fs::remove_dir_all(src)?;
+    } else {
+        std::fs::copy(src, dst)?;
+        std::fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
+fn purge_expired_session_quarantines(q_base: &Path, ttl_days: u32) {
+    let keep_secs = u64::from(ttl_days.max(1)) * 86_400;
+    let Ok(rd) = std::fs::read_dir(q_base) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("session-clean-") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(mt) = meta.modified() else { continue };
+        if mt.elapsed().is_ok_and(|d| d.as_secs() >= keep_secs) {
+            let _ = std::fs::remove_dir_all(ent.path());
+        }
+    }
+}
+
 fn quarantine_safe_reclaim_candidates(
     out_dir: &Path,
+    main_dir: Option<&Path>,
     policy: Option<&Policy>,
     candidates: &[ReclaimCandidateItem],
 ) -> (usize, f64) {
+    let q_base = OutPaths::new(out_dir).quarantine_dir();
+    if let Some(pol) = policy {
+        purge_expired_session_quarantines(
+            &q_base,
+            pol.session_governance.reclaim_quarantine_ttl_days,
+        );
+    }
     let mut count = 0usize;
     let mut bytes = 0u64;
     let run_id = format!(
         "session-clean-{}",
         chrono::Utc::now().format("%Y%m%d%H%M%S")
     );
-    let q_root = OutPaths::new(out_dir).quarantine_dir().join(&run_id);
+    let q_root = q_base.join(&run_id);
     let mut receipt_items = Vec::new();
     for (idx, item) in candidates.iter().enumerate() {
         if !item.safe_auto || item.action_kind != "QuarantineClean" {
@@ -143,23 +203,32 @@ fn quarantine_safe_reclaim_candidates(
         if std::fs::create_dir_all(&q_sub).is_err() {
             continue;
         }
-        if std::fs::rename(src, &dst).is_ok() {
+        if move_cross_volume_safe(src, &dst).is_ok() {
             count += 1;
             bytes = bytes.saturating_add(item.bytes);
             receipt_items.push(serde_json::json!({
                 "stepId": format!("R{idx:03}"),
                 "originalPath": item.path,
                 "quarantinedPath": dst.display().to_string(),
+                "actionKind": "QuarantineClean",
             }));
         }
     }
     if !receipt_items.is_empty() {
-        let receipt = serde_json::json!({
+        let mut receipt = serde_json::json!({
             "schemaVersion": 1,
             "planId": run_id,
             "appliedAtUtc": chrono::Utc::now().to_rfc3339(),
             "items": receipt_items,
         });
+        if let Some(md) = main_dir {
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.insert(
+                    "maintHome".to_owned(),
+                    serde_json::Value::String(md.display().to_string()),
+                );
+            }
+        }
         if let Ok(raw) = serde_json::to_string_pretty(&receipt) {
             let _ = write_atomic_utf8(&q_root.join("rollback.json"), &raw);
         }
@@ -235,7 +304,13 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
             .map(|g| g.executable.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(maint_core::config::catalog::EXE_MAGPIE);
-        let (ct, w) = pull_magpie_usage_incremental(&ledger_con, gw_exe, opts.full_ledger_sync);
+        let gw_args: &[String] = active_gw.map_or(&[], |g| g.usage_csv_args.as_slice());
+        let (ct, w) = crate::usage_ledger::ingest::pull_magpie_usage_incremental_with_args(
+            &ledger_con,
+            gw_exe,
+            gw_args,
+            opts.full_ledger_sync,
+        );
         csv_text = ct;
         sync_win = w;
     }
@@ -243,16 +318,13 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         ingest_stats = ingest_magpie_csv(&ledger_con, &csv_text)?;
         ingest_stats.window = Some(sync_win);
     }
-    if opts.mode == "clean" {
-        let _ = crate::usage_ledger::cleanup_superseded_legacy_ledger(opts.out_dir);
-    }
     let ledger_sess_map = get_session_token_map(&ledger_con)?;
 
     let parse_cache_cap = opts
         .policy
         .map_or(16_384, |p| p.session_governance.parse_cache_max_entries);
     let mut db_cache: HashMap<String, Value> =
-        load_parse_cache_lru(&cat_con, opts.out_dir, parse_cache_cap).unwrap_or_default();
+        load_parse_cache_lru(&cat_con, parse_cache_cap).unwrap_or_default();
 
     let ws_norm = if let (Some(pol), Some(md)) = (opts.policy, opts.main_dir) {
         WorkspaceNormCfg::from_policy(pol, md, opts.out_dir)
@@ -294,7 +366,7 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
     let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
 
     let mut extra_cat_meta: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
-    let mut fts_indexed_count = 0usize;
+    let mut all_new_digests = Vec::new();
     for st in &agent_stats {
         for (sid, spath) in &st.source_paths {
             let algo_label = match maint_win32::query_wof_backing_state(Path::new(spath)) {
@@ -303,12 +375,9 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
             };
             extra_cat_meta.insert((st.agent.clone(), sid.clone()), (spath.clone(), algo_label));
         }
-        for dig in &st.new_digests {
-            if upsert_digest_fts(&cat_con, dig).is_ok() {
-                fts_indexed_count += 1;
-            }
-        }
+        all_new_digests.extend(st.new_digests.iter().cloned());
     }
+    let fts_indexed_count = upsert_digests_fts_batch(&mut cat_con, &all_new_digests).unwrap_or(0);
     let _ = upsert_session_catalog_rows(&mut cat_con, &all_rows, &extra_cat_meta);
 
     let mut ir_exported_count = 0usize;
@@ -357,7 +426,12 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         &ra_cands,
     );
     let (reclaim_executed_count, reclaim_executed_mb) = if opts.mode == "clean" {
-        quarantine_safe_reclaim_candidates(opts.out_dir, opts.policy, &reclaim_candidates)
+        quarantine_safe_reclaim_candidates(
+            opts.out_dir,
+            opts.main_dir,
+            opts.policy,
+            &reclaim_candidates,
+        )
     } else {
         (0, 0.0)
     };

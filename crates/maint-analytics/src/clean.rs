@@ -981,7 +981,7 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
                 .to_ascii_lowercase();
             if matches!(
                 nm_low.as_str(),
-                "temp" | "packages" | "winget" | "pc-maintenance" | ".minecraft" | "saved games"
+                "temp" | "packages" | "winget" | "maint" | ".minecraft" | "saved games"
             ) || nm_low.contains("terraria")
             {
                 continue;
@@ -1468,10 +1468,10 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                 disk_reclaimed_mb: round_n(tot_mb, 2),
                 by_drive_mb: by_drive,
                 by_category_mb: by_cat,
-                c_free_before_gb: Some(m1_before),
-                c_free_after_gb: Some(m1_after),
-                r_free_before_gb: r_before,
-                r_free_after_gb: r_after,
+                system_free_before_gb: Some(m1_before),
+                system_free_after_gb: Some(m1_after),
+                dev_free_before_gb: r_before,
+                dev_free_after_gb: r_after,
                 items,
                 ..Default::default()
             },

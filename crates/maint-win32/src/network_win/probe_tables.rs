@@ -298,7 +298,8 @@ pub fn socks5_http_get(
         format!("{target_host}:{target_port}")
     };
     let http_req = format!(
-        "GET {path} HTTP/1.0\r\nHost: {host_hdr}\r\nUser-Agent: PC-Maintenance-Rust/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {host_hdr}\r\nUser-Agent: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        maint_core::config::catalog::DEFAULT_HTTP_USER_AGENT
     );
     stream.write_all(http_req.as_bytes()).ok()?;
 

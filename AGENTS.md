@@ -18,7 +18,7 @@ This file tells autonomous coding agents **what `Maint` is** *(short for Mainten
 3. **Dual-IL Background Governance (`maintd-user.exe`, `maintd-sys.exe`)**:
    - `maintd-user.exe` (Medium IL): windowless guardian running fixed-anchor `RuntimeGovernor` (`EcoQoS` throttled) and session/boot-spike telemetry.
    - `maintd-sys.exe` (High IL, optional): manages normalized network port/proxy/DoH policies only when the user opts into a managed preset.
-4. **AI Session & Token Analytics (`context`, `distill`, `report`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex) and records usage metrics in `%LOCALAPPDATA%\PC-Maintenance\analytics\sessions\usage-ledger.sqlite`.
+4. **AI Session & Token Analytics (`context`, `distill`, `report`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex) and records usage metrics in `%LOCALAPPDATA%\Maint\analytics\sessions\usage-ledger.sqlite`.
 5. **Machine-Agnostic Generalization**: Core defaults (`policy.json`) are **strictly neutral** (`network_profile.enabled = false`, empty host-specific paths). Host customizations belong in `<MAINT_HOME>\config\policy.local.json` and `ports.json`, discovered via `maint init --discover` with explicit **first-install network port disclosure**.
 
 ---
@@ -76,12 +76,7 @@ Maint/
    - Inspect live state strictly via T0 commands (`capabilities`, `audit --scope Quick`, `plan --target clean`, `dedup` without `--refs-clone --approve`, or read-only MCP tools `maint_audit` / `maint_reports` / `maint_inspect` / `maint_plan`).
    - Any disk/system/config mutation requires explicit `--approve` (CLI) or `dryRun: false, approve: true` (MCP), passes `Policy::require_mutation_safelist()` (`PathPrefixTrie`), and prefers reversible `plan -> apply -> rollback` quarantine over irreversible deletes.
    - Elevated actions go strictly through allowlisted `maint uac-batch` flags or `UacPlan` fields (no arbitrary elevated shell execution).
-5. **Bidirectional SSOT Parity & Verification Gates**:
+5. **Bidirectional SSOT & Compatibility Sunset Gates**:
    - `CONSTRAINT_SPECS` (`crates/maint-analytics/src/audit/rules.rs`) must match `governance-matrix.json` (`ssot_drift` tests enforce 1:1 parity across all `22` `CON-*` IDs).
-   - Every code/doc change should pass:
-     ```powershell
-     cargo fmt --all -- --check
-     cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
-     cargo test --workspace --features "maint-core/testing,dev-ops"
-     ```
+   - `COMPAT_REGISTRY` & `CURRENT_COMPAT_BUDGET` (`crates/maint-core/src/compat.rs`) strictly prohibit unregistered `#[serde(alias)]`, legacy `PC-Maintenance`/`PCMaint` runtime refs, host-specific drive/proxy JSON keys, and expired shims (`maint-dev compat gate` fails closed in `ssot_drift`, `git preflight`, and CI).
    - Never relax `maxUs` / `maxMs` / `maxBytes` in `benches/baseline.json` to mask slowdowns, and keep docs compatible with `maint docs-verify` (UTF-8 without BOM, zero local file-scheme URIs, zero placeholder markers).

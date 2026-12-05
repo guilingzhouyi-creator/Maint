@@ -103,7 +103,7 @@ pub fn invoke_maint_log_distill(
                 {
                     continue;
                 }
-                scan_files.push((p, "PC-Maintenance".to_owned()));
+                scan_files.push((p, "Maint".to_owned()));
             }
         }
 

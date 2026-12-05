@@ -13,19 +13,12 @@ const DEFAULT_AGENT_CATALOG_JSON: &str = include_str!("agent_catalog.default.jso
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProtobufWireMapSpec {
-    #[serde(alias = "stepOuterField")]
     pub step_outer_field: u32,
-    #[serde(alias = "stepKindSubfields")]
     pub step_kind_subfields: Vec<u32>,
-    #[serde(alias = "metaOuterField")]
     pub meta_outer_field: u32,
-    #[serde(alias = "metaTypeSubfield")]
     pub meta_type_subfield: u32,
-    #[serde(alias = "metaCmdSubfield")]
     pub meta_cmd_subfield: u32,
-    #[serde(alias = "metaPathSubfield")]
     pub meta_path_subfield: u32,
-    #[serde(alias = "pinnedFieldTags")]
     pub pinned_field_tags: Vec<u32>,
 }
 
@@ -47,17 +40,11 @@ impl ProtobufWireMapSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SqliteSessionQuerySpec {
-    #[serde(alias = "dbRelCandidates")]
     pub db_rel_candidates: Vec<String>,
-    #[serde(alias = "sessionTable")]
     pub session_table: String,
-    #[serde(alias = "messageTable")]
     pub message_table: String,
-    #[serde(alias = "partTable")]
     pub part_table: String,
-    #[serde(alias = "sqlSessions")]
     pub sql_sessions: String,
-    #[serde(alias = "sqlMessages")]
     pub sql_messages: String,
 }
 
@@ -110,38 +97,24 @@ pub fn validate_readonly_select_sql(field: &str, sql: &str) -> Result<()> {
 pub struct AgentParserSpec {
     /// `"protobuf_plus_jsonl" | "codex" | "sqlite_query" | "jsonl_turns" | "jsonl_zst" | "inventory_only"`
     pub driver: String,
-    #[serde(alias = "sessionGlobs")]
     pub session_globs: Vec<String>,
-    #[serde(alias = "transcriptRel")]
     pub transcript_rel: String,
-    #[serde(alias = "transcriptFullRel")]
     pub transcript_full_rel: String,
-    #[serde(alias = "fieldMap")]
     pub field_map: BTreeMap<String, Vec<String>>,
-    #[serde(alias = "sqliteSpec")]
     pub sqlite_spec: Option<SqliteSessionQuerySpec>,
-    #[serde(alias = "pbSpec")]
     pub pb_spec: Option<ProtobufWireMapSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentTierPolicySpec {
-    #[serde(alias = "hotDays")]
     pub hot_days: i64,
-    #[serde(alias = "warmSqliteWofAlgo")]
     pub warm_sqlite_wof_algo: String,
-    #[serde(alias = "coldSeqWofAlgo")]
     pub cold_seq_wof_algo: String,
-    #[serde(alias = "compactMinDays")]
     pub compact_min_days: i64,
-    #[serde(alias = "archiveSealDays")]
     pub archive_seal_days: i64,
-    #[serde(alias = "requireNoWal")]
     pub require_no_wal: bool,
-    #[serde(alias = "skipIfLocked")]
     pub skip_if_locked: bool,
-    #[serde(alias = "allowNtfsHardlinkDedup")]
     pub allow_ntfs_hardlink_dedup: bool,
 }
 
@@ -167,23 +140,15 @@ pub struct SessionReclaimRuleSpec {
     pub title: String,
     /// `"store_root" | "bin_dir" | "archive_dir" | "brain_session" | "session_subagent" | "extra_cache"`
     pub scope: String,
-    #[serde(alias = "relGlobs")]
     pub rel_globs: Vec<String>,
-    #[serde(alias = "excludeGlobs")]
     pub exclude_globs: Vec<String>,
-    #[serde(alias = "minAgeDays")]
     pub min_age_days: u32,
-    #[serde(alias = "minBytes")]
     pub min_bytes: u64,
-    #[serde(alias = "requireDistilledBackup")]
     pub require_distilled_backup: bool,
     /// `"QuarantineClean" | "LzxCompress" | "Xpress4kCompress" | "SealColdArchive"`
-    #[serde(alias = "actionKind")]
     pub action_kind: String,
     pub tier: ActionTier,
-    #[serde(alias = "safeAuto")]
     pub safe_auto: bool,
-    #[serde(alias = "lockProcs")]
     pub lock_procs: Vec<String>,
 }
 
@@ -191,19 +156,12 @@ pub struct SessionReclaimRuleSpec {
 #[serde(default)]
 pub struct ArchiveVaultCfg {
     pub enabled: bool,
-    #[serde(alias = "minColdDays")]
     pub min_cold_days: u32,
-    #[serde(alias = "zstdLevel")]
     pub zstd_level: i32,
-    #[serde(alias = "zstdDictKb")]
     pub zstd_dict_kb: usize,
-    #[serde(alias = "fastcdcMinKb")]
     pub fastcdc_min_kb: u32,
-    #[serde(alias = "fastcdcAvgKb")]
     pub fastcdc_avg_kb: u32,
-    #[serde(alias = "fastcdcMaxKb")]
     pub fastcdc_max_kb: u32,
-    #[serde(alias = "verifySha256OnRestore")]
     pub verify_sha256_on_restore: bool,
 }
 
@@ -229,27 +187,16 @@ pub struct GatewayInteropProfileCfg {
     pub label: String,
     pub enabled: bool,
     pub executable: String,
-    #[serde(alias = "fallbackExecutables")]
     pub fallback_executables: Vec<String>,
-    #[serde(alias = "usageCsvArgs")]
     pub usage_csv_args: Vec<String>,
-    #[serde(alias = "trackingDistillJson")]
     pub tracking_distill_json: String,
-    #[serde(alias = "callsCacheDir")]
     pub calls_cache_dir: String,
-    #[serde(alias = "callsCacheExt")]
     pub calls_cache_ext: String,
-    #[serde(alias = "memoryIndexJson")]
     pub memory_index_json: String,
-    #[serde(alias = "biliStatsRel")]
     pub bili_stats_rel: String,
-    #[serde(alias = "requestArchiveDir")]
     pub request_archive_dir: String,
-    #[serde(alias = "bundledMcpServers")]
     pub bundled_mcp_servers: Vec<String>,
-    #[serde(alias = "exportIrEnabled")]
     pub export_ir_enabled: bool,
-    #[serde(alias = "exportIrFormat")]
     pub export_ir_format: String,
 }
 
@@ -257,28 +204,17 @@ pub struct GatewayInteropProfileCfg {
 #[serde(default)]
 pub struct SessionGovernanceCfg {
     /// `"auto_present_readonly" | "explicit_only"`
-    #[serde(alias = "adapterDiscoveryMode")]
     pub adapter_discovery_mode: String,
     /// `"distill" | "clean" | "audit-only"`
-    #[serde(alias = "autogcDistillMode")]
     pub autogc_distill_mode: String,
-    #[serde(alias = "capsuleMaxTurns")]
     pub capsule_max_turns: usize,
-    #[serde(alias = "capsuleMaxChars")]
     pub capsule_max_chars: usize,
-    #[serde(alias = "parseCacheMaxEntries")]
     pub parse_cache_max_entries: usize,
-    #[serde(alias = "reclaimQuarantineTtlDays")]
     pub reclaim_quarantine_ttl_days: u32,
-    #[serde(alias = "noiseKeywords")]
     pub noise_keywords: Vec<String>,
-    #[serde(alias = "boilerplatePatterns")]
     pub boilerplate_patterns: Vec<String>,
-    #[serde(alias = "artifactPrefixes")]
     pub artifact_prefixes: Vec<String>,
-    #[serde(alias = "archiveVault")]
     pub archive_vault: ArchiveVaultCfg,
-    #[serde(alias = "gatewayInterop")]
     pub gateway_interop: Vec<GatewayInteropProfileCfg>,
 }
 

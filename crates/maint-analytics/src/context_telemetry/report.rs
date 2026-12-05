@@ -23,10 +23,10 @@ struct ContextHistoryRow {
     rtk_saved_pct_30d: f64,
     #[serde(rename = "staleMcp")]
     stale_mcp: usize,
-    #[serde(rename = "cFreeGb")]
-    c_free_gb: Option<f64>,
-    #[serde(rename = "rFreeGb")]
-    r_free_gb: Option<f64>,
+    #[serde(rename = "systemFreeGb")]
+    system_free_gb: Option<f64>,
+    #[serde(rename = "devFreeGb")]
+    dev_free_gb: Option<f64>,
     #[serde(rename = "safeGcGb")]
     safe_gc_gb: Option<f64>,
 }
@@ -122,31 +122,44 @@ pub fn invoke_context_audit(
     };
 
     let drift = &g["agyFastDrift"];
-    let drifted = val_bool(drift, "drifted").unwrap_or(true);
+    let agy_installed = drift["version"].as_str().is_some();
+    let devmem_installed = val_i64(drift, "devmemRuleBytes").unwrap_or(0) > 0
+        || drift["devmemEagerTools"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+    let drifted = if agy_installed || devmem_installed {
+        val_bool(drift, "drifted").unwrap_or(false)
+    } else {
+        false
+    };
+    let rtk_enabled = policy.context_governance.rtk_audit_enabled;
     let rtk_cfg_ok = val_bool(rtk, "configExists").unwrap_or(false);
     let rtk_flt = val_i64(rtk, "activeFilters").unwrap_or(0);
     let rtk_trusted = val_bool(rtk, "filtersTrusted").unwrap_or(false);
     let rtk_all_pct = val_f64(rtk, "allTimeSavedPct").unwrap_or(0.0);
     let rtk_30_pct = val_f64(rtk, "savedPct30d").unwrap_or(0.0);
     let rtk_7_pct = val_f64(rtk, "savedPct7d");
-    let con03_pass = drift.is_object()
-        && !drifted
-        && rtk.is_object()
-        && rtk_cfg_ok
-        && rtk_flt > 0
-        && rtk_trusted
-        && stale_mcp_count == 0;
+    let rtk_ok = !rtk_enabled || (rtk.is_object() && rtk_cfg_ok && rtk_flt > 0 && rtk_trusted);
+    let con03_pass = !drifted && stale_mcp_count == 0 && rtk_ok;
     let con03 = ContextConstraint {
         id: "CON-CTX-03".to_owned(),
         pass: con03_pass,
         sev: if con03_pass { "S0_INFO" } else { "S2_MEDIUM" }.to_owned(),
         tier: "T0_READONLY".to_owned(),
-        detail: format!(
-            "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt} (trusted={rtk_trusted}), rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={}%)",
-            val_i64(drift, "ruleBytes").unwrap_or(0),
-            val_i64(drift, "devmemRuleBytes").unwrap_or(0),
-            rtk_7_pct.map_or_else(|| "null".to_owned(), |v| v.to_string())
-        ),
+        detail: if rtk_enabled {
+            format!(
+                "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt} (trusted={rtk_trusted}), rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={})",
+                val_i64(drift, "ruleBytes").unwrap_or(0),
+                val_i64(drift, "devmemRuleBytes").unwrap_or(0),
+                rtk_7_pct.map_or_else(|| "null".to_owned(), |v| v.to_string())
+            )
+        } else {
+            format!(
+                "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkAudit=disabled",
+                val_i64(drift, "ruleBytes").unwrap_or(0),
+                val_i64(drift, "devmemRuleBytes").unwrap_or(0),
+            )
+        },
     };
 
     let ag_present = val_bool(sys, "autogcPresent").unwrap_or(false);
@@ -161,10 +174,10 @@ pub fn invoke_context_audit(
         tier: "T0_READONLY".to_owned(),
         detail: if sys.is_object() && ag_present {
             format!(
-                "wm={}, C={}GB, R={}GB, safeGC={}GB, audit={}, warnErr24h={warn_err_24h}",
+                "wm={}, Sys={}GB, Dev={}GB, safeGC={}GB, audit={}, warnErr24h={warn_err_24h}",
                 wm_str.as_deref().unwrap_or("UNKNOWN"),
-                val_f64(sys, "cFreeGb").unwrap_or(0.0),
-                val_f64(sys, "rFreeGb").unwrap_or(0.0),
+                val_f64(sys, "systemFreeGb").unwrap_or(0.0),
+                val_f64(sys, "devFreeGb").unwrap_or(0.0),
                 val_f64(sys, "safeNowGb").unwrap_or(0.0),
                 val_str(sys, "auditVerdict").as_deref().unwrap_or("UNKNOWN")
             )
@@ -224,8 +237,8 @@ pub fn invoke_context_audit(
         rtk_all_saved_pct: rtk_all_pct,
         rtk_saved_pct_30d: rtk_30_pct,
         stale_mcp: stale_mcp_count,
-        c_free_gb: val_f64(sys, "cFreeGb"),
-        r_free_gb: val_f64(sys, "rFreeGb"),
+        system_free_gb: val_f64(sys, "systemFreeGb"),
+        dev_free_gb: val_f64(sys, "devFreeGb"),
         safe_gc_gb: val_f64(sys, "safeNowGb"),
     };
     let gen_dt = parse_utc_flex(&gen_at);
@@ -301,11 +314,11 @@ pub fn invoke_context_audit(
     if sys.is_object() && (ag_present || val_bool(sys, "auditPresent").unwrap_or(false)) {
         let safe_ids = crate::charts::val_str_arr(sys, "safeNowIds").join(",");
         md.push(format!(
-            "- **系统与磁盘 GC 协同 (`CON-CTX-04`: {})**：水位=**{}** (C可用={}GB, R可用={}GB) ｜ 可直清GC=**{} GB** [{safe_ids}] ｜ 系统巡检={} ({}), 24h WARN/ERR={warn_err_24h}",
+            "- **系统与磁盘 GC 协同 (`CON-CTX-04`: {})**：水位=**{}** (Sys可用={}GB, Dev可用={}GB) ｜ 可直清GC=**{} GB** [{safe_ids}] ｜ 系统巡检={} ({}), 24h WARN/ERR={warn_err_24h}",
             con04.pass,
             wm_str.as_deref().unwrap_or("UNKNOWN"),
-            val_f64(sys, "cFreeGb").unwrap_or(0.0),
-            val_f64(sys, "rFreeGb").unwrap_or(0.0),
+            val_f64(sys, "systemFreeGb").unwrap_or(0.0),
+            val_f64(sys, "devFreeGb").unwrap_or(0.0),
             val_f64(sys, "safeNowGb").unwrap_or(0.0),
             val_str(sys, "auditVerdict").as_deref().unwrap_or("UNKNOWN"),
             val_str(sys, "auditScope").as_deref().unwrap_or("")
@@ -420,8 +433,8 @@ pub fn invoke_context_audit(
         "rtkAllSavedPct": rtk_all_pct,
         "rtkSavedPct30d": rtk_30_pct,
         "watermark": wm_str,
-        "cFreeGb": val_f64(sys, "cFreeGb"),
-        "rFreeGb": val_f64(sys, "rFreeGb"),
+        "systemFreeGb": val_f64(sys, "systemFreeGb"),
+        "devFreeGb": val_f64(sys, "devFreeGb"),
         "safeGcGb": val_f64(sys, "safeNowGb"),
         "coldSkills": cold_sk_names,
         "coldSubagents": cold_sb_names,

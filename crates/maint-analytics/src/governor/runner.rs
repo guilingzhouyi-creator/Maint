@@ -150,19 +150,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let post_wake = maint_win32::sys_info::query_power_transition()
             .since_wake_sec
             .is_some_and(|sec| sec < 90.0);
-        let (perf_pre, os_mem_res) = std::thread::scope(|s| {
-            let h_perf = s.spawn(snapshot_proc_perf_baseline);
-            let h_mem = s.spawn(query_os_memory_quick);
-            (
-                h_perf.join().unwrap_or_default(),
-                h_mem.join().unwrap_or_else(|_| {
-                    Err(maint_core::error::MaintError::Io(std::io::Error::other(
-                        "query_os_memory_quick thread panicked",
-                    )))
-                }),
-            )
-        });
-        let os_mem = os_mem_res?;
+        let perf_pre = snapshot_proc_perf_baseline();
+        let os_mem = query_os_memory_quick()?;
+        let hw_eval = crate::compute_guard::evaluate_hardware_guard(
+            &policy.hardware_guard,
+            false,
+            os_mem.commit_pct >= 90.0,
+        );
         if t0.is_some() {
             let target = std::time::Duration::from_millis(500);
             let elapsed = win_start.elapsed();
@@ -212,6 +206,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         );
 
         let now_iso = maint_core::now_iso_utc();
+        let suppress_heavy = post_wake
+            || hw_eval.defer_autogc
+            || pwr_idle.foreground_fullscreen
+            || (!pwr_idle.on_ac_power && os_mem.commit_pct < 92.0);
         let (inf_action, vram_recl_mb, inf_vram_res_mb) = govern_inference_daemon(
             &policy,
             os_mem.commit_pct,
@@ -219,13 +217,32 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             &mut state,
             opts.dry_run,
         );
-        let (orphans_pruned, mem_recl_mb) = prune_orphans_and_idle_daemons(
+        let (orphans_pruned, mem_recl_mb, orphan_labels) = prune_orphans_and_idle_daemons(
             &policy,
             &procs_soa,
             &perf_rates.activity_by_pid,
             pwr_idle.foreground_pid,
+            suppress_heavy,
             opts.dry_run,
         );
+        if !opts.dry_run && orphans_pruned > 0 {
+            let msg = format!(
+                "pruned={} freedMb={} targets=[{}]",
+                orphans_pruned,
+                mem_recl_mb,
+                orphan_labels.join(", ")
+            );
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(&out_dir),
+                main_dir: opts.main_dir,
+                component: "governor",
+                event: "orphan_pruned",
+                message: &msg,
+                level: LogLevel::Info,
+                op_id: &op_id,
+                data: None,
+            });
+        }
         let sb_warn_gb = or_pos_f64(policy.runtime_monitoring.standby_warn_gb, 4.0);
         let standby_pressured = delta.standby_squeezed || delta.standby_gb < sb_warn_gb;
         let ws_pressure = standby_pressured
@@ -239,6 +256,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 foreground_pid: pwr_idle.foreground_pid,
                 now_iso: &now_iso,
                 pressure_active: ws_pressure,
+                commit_pct: os_mem.commit_pct,
+                suppress_ws_trim: suppress_heavy,
                 dry_run: opts.dry_run,
             },
         );
@@ -299,11 +318,19 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         }
 
         let mut spike_triggers: Vec<String> = Vec::new();
-        let commit_warn = or_pos_f64(policy.thresholds.m6_commit_warn_pct, 80.0);
+        let commit_warn = policy.thresholds.resolved_m6_commit_warn_pct();
         if os_mem.commit_pct >= commit_warn {
             spike_triggers.push(format!("HIGH_COMMIT({}%)", os_mem.commit_pct));
         }
+        if os_mem.available_gb < 1.5 && os_mem.commit_pct >= 65.0 {
+            spike_triggers.push(format!("LOW_PHYS_AVAIL({:.2}GB)", os_mem.available_gb));
+        }
+        let non_paged_gb = delta.pool_nonpaged_mb / 1024.0;
+        if non_paged_gb >= policy.thresholds.resolved_m6_nonpaged_warn_gb() {
+            spike_triggers.push(format!("HIGH_NONPAGED({non_paged_gb:.2}GB)"));
+        }
         let mut mem_rescue_signaled = false;
+        let mut standby_purged_mb = 0.0_f64;
         let max_fz = or_pos_f64(
             policy.runtime_monitoring.standby_squeeze_max_free_zero_gb,
             2.0,
@@ -338,7 +365,28 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     {
                         mem_rescue_signaled = true;
                         state.last_mem_rescue_signal_utc = Some(now_iso.clone());
-                        spike_triggers.push("STANDBY_LOW_PRIO_PURGE".to_owned());
+                        let after_low_gb = query_system_memory_lists()
+                            .map_or(dec.low_prio_gb, |a| a.low_priority_standby_gb);
+                        standby_purged_mb =
+                            round_n(((dec.low_prio_gb - after_low_gb).max(0.0)) * 1024.0, 1);
+                        spike_triggers.push(format!(
+                            "STANDBY_LOW_PRIO_PURGE({}MB)",
+                            round_n(standby_purged_mb, 0)
+                        ));
+                        let msg = format!(
+                            "commit={}% lowPrioBefore={}G lowPrioAfter={}G purgedMb={}",
+                            os_mem.commit_pct, dec.low_prio_gb, after_low_gb, standby_purged_mb
+                        );
+                        let _ = write_maint_event(MaintEvent {
+                            out_dir: Some(&out_dir),
+                            main_dir: opts.main_dir,
+                            component: "governor",
+                            event: "standby_low_prio_purge",
+                            message: &msg,
+                            level: LogLevel::Info,
+                            op_id: &op_id,
+                            data: None,
+                        });
                     }
                 }
             } else if NamedEvent::signal_existing(
@@ -351,6 +399,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 spike_triggers.push("MEM_RESCUE_SIGNALED".to_owned());
             }
         }
+        let _ = standby_purged_mb;
         if delta.standby_squeezed && !post_wake {
             spike_triggers.push(format!("STANDBY_SQUEEZE({}GB)", delta.standby_gb));
         }
@@ -558,10 +607,10 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             temp_clean_mb: f64,
             #[serde(rename = "msMpPrivMb")]
             ms_mp_priv_mb: f64,
-            #[serde(rename = "cFreeGb")]
-            c_free_gb: Option<f64>,
-            #[serde(rename = "rFreeGb")]
-            r_free_gb: Option<f64>,
+            #[serde(rename = "systemFreeGb")]
+            system_free_gb: Option<f64>,
+            #[serde(rename = "devFreeGb")]
+            dev_free_gb: Option<f64>,
             #[serde(rename = "dataDriveFreeGb")]
             data_drive_free_gb: Option<f64>,
             #[serde(rename = "dataWatermark")]
@@ -635,11 +684,11 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             orphans: orphans_pruned,
             temp_clean_mb: temp_hyg_mb,
             ms_mp_priv_mb: round_n(msmp_priv_mb, 1),
-            c_free_gb: c_free,
-            r_free_gb: r_free,
+            system_free_gb: c_free,
+            dev_free_gb: r_free,
             data_drive_free_gb: data_free_gb,
             data_watermark,
-            disk_watermark: crate::autogc::evaluate_r_watermark(r_free, &policy.autogc),
+            disk_watermark: crate::autogc::evaluate_dev_watermark(r_free, None, &policy.autogc),
             top3: &top3,
             top_fam3: &top_fam3,
             top_io3: &top_io3,
@@ -790,28 +839,28 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let mut auto_gc_triggered = false;
         if let Some(cur_r) = r_free {
             match (
-                state.last_r_free_gb,
-                hours_since(state.last_r_free_ts_utc.as_deref()),
+                state.last_dev_free_gb,
+                hours_since(state.last_dev_free_ts_utc.as_deref()),
             ) {
                 (Some(prev_r), Some(dh)) if dh >= (10.0 / 60.0) => {
                     let inst_burn = (((prev_r - cur_r) / dh) * 24.0).clamp(0.0, 500.0);
-                    let next_ema = match state.r_burn_ema_gb_day {
+                    let next_ema = match state.dev_burn_ema_gb_day {
                         Some(old) => 0.35 * inst_burn + 0.65 * old,
                         None => inst_burn,
                     };
-                    state.r_burn_ema_gb_day = Some((next_ema * 100.0).round() / 100.0);
-                    state.last_r_free_gb = Some(cur_r);
-                    state.last_r_free_ts_utc = Some(now_iso.clone());
+                    state.dev_burn_ema_gb_day = Some((next_ema * 100.0).round() / 100.0);
+                    state.last_dev_free_gb = Some(cur_r);
+                    state.last_dev_free_ts_utc = Some(now_iso.clone());
                 }
                 (None, _) => {
-                    state.last_r_free_gb = Some(cur_r);
-                    state.last_r_free_ts_utc = Some(now_iso.clone());
+                    state.last_dev_free_gb = Some(cur_r);
+                    state.last_dev_free_ts_utc = Some(now_iso.clone());
                 }
                 _ => {}
             }
         }
-        let r_burn_gb_day = state.r_burn_ema_gb_day;
-        if !opts.dry_run && policy.autogc.governor_auto_trigger {
+        let r_burn_gb_day = state.dev_burn_ema_gb_day;
+        if !opts.dry_run && policy.autogc.governor_auto_trigger && !hw_eval.defer_autogc {
             let c_free_val = c_free.unwrap_or(999.0);
             let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {
                 policy.resolved_dev_drive_prefix().and_then(|dd| {
@@ -837,7 +886,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             } else {
                 policy.autogc.resolved_watermark_yellow_gb()
             };
-            let r_yellow_lim = or_pos_f64(policy.autogc.auto_prune_r_drive_below_gb, r_yellow_gb);
+            let r_yellow_lim = or_pos_f64(policy.autogc.auto_prune_dev_drive_below_gb, r_yellow_gb);
             let r_below_yellow =
                 crate::autogc::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc)
                     != "GREEN"
@@ -853,9 +902,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             let c_trig = c_free_val < policy.thresholds.resolved_m1_healthy_gb();
             let data_trig = data_watermark != "GREEN";
             let cool_h = if r_trig || data_trig {
-                policy.autogc.resolved_gov_r_yellow_cooldown_hours()
+                policy.autogc.resolved_gov_dev_yellow_cooldown_hours()
             } else {
-                policy.autogc.resolved_gov_c_low_cooldown_hours()
+                policy.autogc.resolved_gov_system_low_cooldown_hours()
             };
             let cooled = hours_since(state.last_auto_gc_utc.as_deref()).is_none_or(|h| h >= cool_h);
             if (r_trig || c_trig || data_trig) && cooled {
@@ -924,7 +973,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             idle_iv
         } else if os_mem.commit_pct >= 75.0
             || !spike_triggers.is_empty()
-            || inf_action == "active"
+            || inf_action == "active_busy"
             || matches!(
                 delta.cache_regime.as_str(),
                 "HARD_FAULT_BURST" | "REPURPOSE_THRASH" | "STANDBY_SQUEEZE" | "COLD_SCAN_LOW_HIT"

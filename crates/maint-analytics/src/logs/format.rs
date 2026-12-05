@@ -155,7 +155,7 @@ pub fn format_logs_markdown(an: &LogAnalyticsReport, op_id: &str) -> String {
     let warn_c = an.by_level.get("WARN").copied().unwrap_or(0);
     let err_c = an.by_level.get("ERROR").copied().unwrap_or(0);
     lines.push(format!(
-        "# PC-Maintenance 结构化日志排查报告 (v{} · 最近 {}h · UTC)",
+        "# Maint 结构化日志排查报告 (v{} · 最近 {}h · UTC)",
         an.schema_version, an.window_hours
     ));
     lines.push(format!(

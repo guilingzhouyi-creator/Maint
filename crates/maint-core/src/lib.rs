@@ -21,6 +21,7 @@ macro_rules! static_regex {
 }
 pub mod capabilities;
 pub mod changelog;
+pub mod compat;
 pub mod config;
 pub mod discovery;
 pub mod error;
@@ -62,6 +63,11 @@ pub use changelog::{
     extract_version_section, lint_bilingual_changelogs, lint_changelog_text,
     normalize_subsection_key, rewrite_unresolvable_doc_links_for_doc,
     rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
+};
+pub use compat::{
+    evaluate_compat_workspace, CompatAuditReport, CompatBudgetCeiling, CompatCategory,
+    CompatDimensionMetrics, CompatEntry, CompatEntryStatus, CompatViolation, COMPAT_REGISTRY,
+    CURRENT_COMPAT_BUDGET,
 };
 pub use config::{
     catalog, classify_observed_listener, detect_proxy_stack_for_process, expand_env_vars,
@@ -276,8 +282,8 @@ mod tests {
                 Some("{\"ok\":true}\n")
             );
         }
-        assert!(named_mutex_key("Local\\X").starts_with("Local\\PCMaint_"));
-        assert_eq!(path_mutex_name("a/b").len(), "Local\\PCMaint_".len() + 16);
+        assert!(named_mutex_key("Local\\X").starts_with("Local\\Maint_"));
+        assert_eq!(path_mutex_name("a/b").len(), "Local\\Maint_".len() + 16);
     }
 
     #[test]

@@ -565,7 +565,7 @@ pub fn append_deployment_ledger_jsonl(
 #[must_use]
 pub fn render_deployments_index_markdown(entries: &[DeploymentLedgerEntry]) -> String {
     let mut out = String::from(
-        "# PC-Maintenance 现网部署与版本溯源总表\n\n本目录由 `maint deploy` 原子同步，记录每次上线的版本切换链路、源码提交、守护进程切换状态与客观报告。\n\n| 部署时间 (UTC) | 版本 | 前序部署版本 | 源码提交 | Tag | 守护重启 | 详细报告 |\n|---|---|---|---|---|---|---|\n",
+        "# Maint 现网部署与版本溯源总表\n\n本目录由 `maint deploy` 原子同步，记录每次上线的版本切换链路、源码提交、守护进程切换状态与客观报告。\n\n| 部署时间 (UTC) | 版本 | 前序部署版本 | 源码提交 | Tag | 守护重启 | 详细报告 |\n|---|---|---|---|---|---|---|\n",
     );
     for e in entries.iter().rev() {
         let prev = e.previous_deployed_version.as_deref().unwrap_or("-");

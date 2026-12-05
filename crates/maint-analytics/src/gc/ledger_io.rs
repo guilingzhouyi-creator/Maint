@@ -29,57 +29,24 @@ pub(super) fn log_base_name(log_ref: &str) -> String {
     fname.strip_suffix(".gz").unwrap_or(fname).to_owned()
 }
 
-/// Drive bucket classification generalized across any ASCII Windows drive letter, with legacy backfill hint fallback.
+/// Derive normalized uppercase ASCII drive letter from a path or explicit `X:\` / `[X:]` hint.
 #[must_use]
 pub fn gc_drive_key(path: &str, hint: &str) -> String {
-    let trimmed = path.trim();
-    let p = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    let bytes = p.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return (bytes[0] as char).to_ascii_uppercase().to_string();
-    }
-    let hl = hint.to_ascii_lowercase();
-    if hint.contains("R盘")
-        || hl.contains("[r:]")
-        || hl.contains(r"r:\")
-        || hint.contains("cargo构建裁枝")
-        || hint.contains("增量会话裁枝")
-        || hint.contains("Nightly隔离桶")
-        || hint.contains("uv 缓存")
-    {
-        return "R".to_owned();
-    }
-    if hl.contains("[c:]")
-        || hl.contains(r"c:\")
-        || hint.contains("多助手冷库")
-        || hint.contains("浏览器/诊断")
-        || hint.contains("临时包")
-        || hint.contains("空壳")
-        || hint.contains("swap残留")
-        || [
-            "temp",
-            "crashdumps",
-            "gemini",
-            "zcode",
-            ".workbuddy",
-            "openviking",
-            "_npx",
-            "scoop",
-            "vs code",
-            "antigravity",
-            "systemp",
-            "winupdate",
-            "nvidia",
-        ]
-        .iter()
-        .any(|k| hl.contains(k))
-        || hint.contains("Cargo已解压源码")
-    {
-        return "C".to_owned();
-    }
-    let hbytes = hint.trim().as_bytes();
-    if hbytes.len() >= 2 && hbytes[0].is_ascii_alphabetic() && hbytes[1] == b':' {
-        return (hbytes[0] as char).to_ascii_uppercase().to_string();
+    for raw in [path, hint] {
+        let trimmed = raw.trim();
+        let p = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        let bytes = p.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return (bytes[0] as char).to_ascii_uppercase().to_string();
+        }
+        for w in bytes.windows(3) {
+            if w[0] == b'[' && w[1].is_ascii_alphabetic() && w[2] == b':' {
+                return (w[1] as char).to_ascii_uppercase().to_string();
+            }
+            if w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/') {
+                return (w[0] as char).to_ascii_uppercase().to_string();
+            }
+        }
     }
     "OTHER".to_owned()
 }

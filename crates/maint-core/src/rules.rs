@@ -622,7 +622,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
                 "nvidia corporation".to_owned(),
                 "d3dscache".to_owned(),
                 "antigravityproxypair".to_owned(),
-                "pc-maintenance".to_owned(),
+                "maint".to_owned(),
                 "wsl".to_owned(),
                 "code".to_owned(),
                 ".cargo".to_owned(),

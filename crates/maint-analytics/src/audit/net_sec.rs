@@ -37,7 +37,7 @@ struct NetworkSectionReport {
     proxy_bridge_expected: bool,
     win_divert_state: String,
     win_divert_running: bool,
-    clash_online: bool,
+    proxy_online: bool,
     wildcard_violations: Vec<u16>,
     tcp_sockets: TcpSocketsSummary,
     verify_ports: Option<PortsVerifyReport>,
@@ -98,7 +98,7 @@ pub(super) fn discover_host_vhdx_and_largest_wsl(
     }
     for (kind, sub, depth, track_best) in [
         ("wsl2", "wsl", 3usize, true),
-        ("wsl_store_pkg", "Packages", 3usize, false),
+        ("wsl_store_pkg", "Packages", 3usize, true),
     ] {
         let root = base.join(sub);
         if root.is_dir() {
@@ -418,7 +418,7 @@ pub(super) fn build_network_section(
         proxy_bridge_expected,
         win_divert_state: format!("{wd_state:?}"),
         win_divert_running: windivert_running,
-        clash_online: clash_proc,
+        proxy_online: clash_proc,
         wildcard_violations: wildcard_ports,
         tcp_sockets: TcpSocketsSummary {
             total: tcp_stats.total,

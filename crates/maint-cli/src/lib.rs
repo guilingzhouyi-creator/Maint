@@ -9,10 +9,13 @@ mod mcp_server;
 mod ops_bench;
 #[cfg(feature = "dev-ops")]
 mod ops_changelog;
+#[cfg(feature = "dev-ops")]
+mod ops_compat;
 mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;
 mod ops_manual;
+mod ops_migrate;
 #[cfg(feature = "dev-ops")]
 mod ops_release;
 mod ops_tasks;

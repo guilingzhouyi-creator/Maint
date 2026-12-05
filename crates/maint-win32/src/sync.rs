@@ -251,7 +251,7 @@ impl Drop for NamedEvent {
     }
 }
 
-/// Run closure guarded by a `Local\PCMaint_*` named mutex (fails closed with `LockTimeout` if not acquired).
+/// Run closure guarded by a `Local\Maint_*` named mutex (fails closed with `LockTimeout` if not acquired).
 pub fn with_named_mutex<F, T>(mutex_name: &str, timeout_ms: u32, action: F) -> Result<T>
 where
     F: FnOnce() -> Result<T>,
@@ -286,11 +286,11 @@ mod tests {
 
     #[test]
     fn named_mutex_acquire_and_timeout_fail_closed() {
-        let m = NamedMutex::acquire("Local\\PCMaintUnitTestMutex_01", 500);
+        let m = NamedMutex::acquire("Local\\MaintUnitTestMutex_01", 500);
         assert!(m.is_ok());
         drop(m);
 
-        let mtx_name = "Local\\PCMaintUnitTestTimeout_01";
+        let mtx_name = "Local\\MaintUnitTestTimeout_01";
         let guard = NamedMutex::acquire(mtx_name, 200).ok().flatten();
         assert!(guard.is_some());
         let handle = std::thread::spawn(move || with_named_mutex(mtx_name, 50, || Ok(42)));
@@ -304,10 +304,10 @@ mod tests {
 
     #[test]
     fn named_event_wait_any_returns_signaled_index() {
-        let Ok(ev0) = NamedEvent::create_auto_reset("Local\\PCMaintWaitAny0") else {
+        let Ok(ev0) = NamedEvent::create_auto_reset("Local\\MaintWaitAny0") else {
             return;
         };
-        let Ok(ev1) = NamedEvent::create_auto_reset("Local\\PCMaintWaitAny1") else {
+        let Ok(ev1) = NamedEvent::create_auto_reset("Local\\MaintWaitAny1") else {
             return;
         };
         assert_eq!(NamedEvent::wait_any(&[&ev0, &ev1], 5), None);

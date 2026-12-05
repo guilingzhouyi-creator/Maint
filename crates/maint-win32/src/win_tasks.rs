@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn build_task_xml_escapes_arguments_and_sets_hidden_runlevel() {
         let spec = MaintTaskSpec {
-            task_path: r"\PC-Maintenance-BootMemProbe".to_owned(),
+            task_path: r"\Maint-BootMemProbe".to_owned(),
             description: "Boot & Probe <v1>".to_owned(),
             command: r"C:\Maint Home\bin\maintd-user.exe".to_owned(),
             arguments: r"--bg-exec audit --scope Quick --no-wsl".to_owned(),

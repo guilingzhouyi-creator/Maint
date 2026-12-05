@@ -834,6 +834,7 @@ pub fn scan_audit_findings_dynamic(
 fn parse_dism_component_store_recommendation(stdout: &str) -> (bool, Option<String>) {
     let mut recommended = false;
     let mut size_str: Option<String> = None;
+    let mut pkg_count: Option<String> = None;
     for line in stdout.lines() {
         let tr = line.trim();
         let low = tr.to_ascii_lowercase();
@@ -844,8 +845,9 @@ fn parse_dism_component_store_recommendation(stdout: &str) -> (bool, Option<Stri
             recommended = true;
         }
         if low.starts_with("back-up and disabled features")
-            || low.starts_with("reclaimable packages")
-            || tr.starts_with("可回收程序包")
+            || low.starts_with("backups and disabled features")
+            || low.starts_with("backup and disabled features")
+            || tr.starts_with("备份与禁用的功能")
         {
             if let Some((_, rhs)) = tr.split_once(':') {
                 let clean = rhs.trim();
@@ -853,9 +855,17 @@ fn parse_dism_component_store_recommendation(stdout: &str) -> (bool, Option<Stri
                     size_str = Some(clean.to_owned());
                 }
             }
+        } else if low.starts_with("reclaimable packages") || tr.starts_with("可回收程序包") {
+            if let Some((_, rhs)) = tr.split_once(':') {
+                let clean = rhs.trim();
+                if !clean.is_empty() {
+                    pkg_count = Some(clean.to_owned());
+                }
+            }
         }
     }
-    (recommended, size_str)
+    let hint = size_str.or_else(|| pkg_count.map(|n| format!("{n} packages")));
+    (recommended, hint)
 }
 
 fn parse_human_size_bytes(raw: &str) -> u64 {
@@ -1191,5 +1201,18 @@ mod tests {
             "vendorfoobar",
             &installed_with
         ));
+    }
+
+    #[test]
+    fn dism_parser_preserves_backup_size_and_ignores_package_count() {
+        let sample = "\
+Backups and Disabled Features : 1.24 GB
+Reclaimable Packages : 2
+Component Store Cleanup Recommended : Yes
+";
+        let (rec, hint) = parse_dism_component_store_recommendation(sample);
+        assert!(rec);
+        assert_eq!(hint.as_deref(), Some("1.24 GB"));
+        assert!(parse_human_size_bytes(hint.as_deref().unwrap_or("")) > 1_000_000_000);
     }
 }

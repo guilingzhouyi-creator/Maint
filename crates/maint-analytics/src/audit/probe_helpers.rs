@@ -7,7 +7,7 @@ use crate::charts::{parse_utc_flex, val_f64, val_str};
 use crate::clean_catalog::effective_recognition_zones;
 use crate::logs::save_maint_boot_snapshot_entry;
 use crate::scan_zones::{
-    build_usn_dirty_zone_mask, resolve_c_usn_dirty_prefixes, ScanZoneCacheStore,
+    build_usn_dirty_zone_mask, resolve_system_usn_dirty_prefixes, ScanZoneCacheStore,
     ZoneAuditCacheEntry, ZoneProbeInput,
 };
 #[cfg(feature = "sqlite-sessions")]
@@ -228,9 +228,9 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let emergency = c_free < c_full || dev_red;
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
     let zones = effective_recognition_zones(policy);
-    let c_usn_head =
-        crate::scan_zones::resolve_c_usn_head(&policy.resolved_system_drive(), out_dir);
-    let dirty_prefixes = resolve_c_usn_dirty_prefixes(out_dir);
+    let sys_usn_head =
+        crate::scan_zones::resolve_system_usn_head(&policy.resolved_system_drive(), out_dir);
+    let dirty_prefixes = resolve_system_usn_dirty_prefixes(out_dir);
     let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
     let sel = crate::scan_zones::select_dynamic_zones_with_dirty_prefixes(
         &zone_store.audit,
@@ -240,13 +240,13 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
         &ZoneProbeInput {
             cfg: &policy.scan_zones,
             now_utc,
-            c_free_gb: c_free,
-            r_free_gb: dev_drv_prefix.map(|_| r_free),
+            system_free_gb: c_free,
+            dev_free_gb: dev_drv_prefix.map(|_| r_free),
             force_all,
             emergency,
             defer_heavy,
             has_dev_drive: dev_drv_prefix.is_some(),
-            c_usn_head,
+            system_usn_head: sys_usn_head,
         },
         dirty_zone_mask,
         &dirty_prefixes,
@@ -277,11 +277,11 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             ZoneAuditCacheEntry {
                 scanned_utc: now_iso.to_owned(),
                 duration_ms: z_dur_ms,
-                c_free_gb: Some(c_free),
-                r_free_gb: dev_drv_prefix.map(|_| r_free),
-                usn_journal_id: c_usn_head.map(|u| u.journal_id),
-                usn_next: c_usn_head.map(|u| u.next_usn),
-                usn_lowest_valid: c_usn_head.map(|u| u.lowest_valid_usn),
+                system_free_gb: Some(c_free),
+                dev_free_gb: dev_drv_prefix.map(|_| r_free),
+                usn_journal_id: sys_usn_head.map(|u| u.journal_id),
+                usn_next: sys_usn_head.map(|u| u.next_usn),
+                usn_lowest_valid: sys_usn_head.map(|u| u.lowest_valid_usn),
                 findings: z_items,
                 ..Default::default()
             },
@@ -376,8 +376,8 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         previous_verdict: String,
         #[serde(rename = "m1DeltaGb")]
         m1_delta_gb: Option<f64>,
-        #[serde(rename = "rFreeDeltaGb")]
-        r_free_delta_gb: Option<f64>,
+        #[serde(rename = "devFreeDeltaGb")]
+        dev_free_delta_gb: Option<f64>,
         #[serde(rename = "m3DeltaGb")]
         m3_delta_gb: Option<f64>,
         #[serde(rename = "m5DeltaMb")]
@@ -397,10 +397,10 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         ts: &'a str,
         scope: &'a str,
         verdict: &'a str,
-        #[serde(rename = "cFreeGb")]
-        c_free_gb: f64,
-        #[serde(rename = "rFreeGb")]
-        r_free_gb: f64,
+        #[serde(rename = "systemFreeGb")]
+        system_free_gb: f64,
+        #[serde(rename = "devFreeGb")]
+        dev_free_gb: f64,
         #[serde(rename = "wslGb")]
         wsl_gb: Option<f64>,
         #[serde(rename = "m5Mb")]
@@ -438,8 +438,8 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
             previous_at: prev_at,
             hours_elapsed: hrs,
             previous_verdict: val_str(p, "verdict").unwrap_or_default(),
-            m1_delta_gb: val_f64(p, "cFreeGb").map(|v| round_n(c_free - v, 2)),
-            r_free_delta_gb: val_f64(p, "rFreeGb").map(|v| round_n(r_free - v, 2)),
+            m1_delta_gb: val_f64(p, "systemFreeGb").map(|v| round_n(c_free - v, 2)),
+            dev_free_delta_gb: val_f64(p, "devFreeGb").map(|v| round_n(r_free - v, 2)),
             m3_delta_gb: m3_used.and_then(|m3| val_f64(p, "wslGb").map(|v| round_n(m3 - v, 2))),
             m5_delta_mb: val_f64(p, "m5Mb").map(|v| round_n(oc_mb - v, 1)),
             cleanable_delta_gb: val_f64(p, "cleanableGb").map(|v| round_n(cleanable_gb - v, 2)),
@@ -455,8 +455,8 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         ts: now_iso,
         scope: scope.as_str(),
         verdict,
-        c_free_gb: c_free,
-        r_free_gb: r_free,
+        system_free_gb: c_free,
+        dev_free_gb: r_free,
         wsl_gb: m3_used,
         m5_mb: oc_mb,
         mem_used_gb: hw.os_mem.used_gb,

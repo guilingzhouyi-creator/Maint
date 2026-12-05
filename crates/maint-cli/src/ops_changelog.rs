@@ -207,7 +207,7 @@ pub(crate) fn resolve_prev_binary_refs(
     let mut refs: BTreeMap<String, (u64, String)> = BTreeMap::new();
     if let Some(pv) = prev_ver {
         let prev_manifest = dist_root
-            .join(format!("pc-maintenance-v{pv}-win64"))
+            .join(format!("maint-v{pv}-win64"))
             .join("bin")
             .join("maint-build-manifest.json");
         if prev_manifest.is_file() {
@@ -369,7 +369,7 @@ pub(crate) fn run_changelog_report(
 
     let dist_root = repo_root.join("dist");
     let manifest_p = dist_root
-        .join(format!("pc-maintenance-v{target_ver}-win64"))
+        .join(format!("maint-v{target_ver}-win64"))
         .join("bin")
         .join("maint-build-manifest.json");
     let cur_files = read_manifest_file_stats(&manifest_p);

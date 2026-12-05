@@ -15,15 +15,15 @@ use walkdir::WalkDir;
 /// Evaluate Dev Drive watermark level against configured `gb` or volume-`pct` thresholds.
 #[must_use]
 pub fn evaluate_dev_watermark(
-    r_free_gb: Option<f64>,
-    r_size_gb: Option<f64>,
+    dev_free_gb: Option<f64>,
+    dev_size_gb: Option<f64>,
     cfg: &AutoGcCfg,
 ) -> &'static str {
-    let Some(free_gb) = r_free_gb else {
+    let Some(free_gb) = dev_free_gb else {
         return "GREEN";
     };
     if cfg.normalized_watermark_mode() == "pct" {
-        if let Some(size_gb) = r_size_gb.filter(|&s| s > 0.0) {
+        if let Some(size_gb) = dev_size_gb.filter(|&s| s > 0.0) {
             let free_pct = (free_gb / size_gb) * 100.0;
             let red_pct = cfg.resolved_watermark_red_pct();
             let yellow_pct = cfg.resolved_watermark_yellow_pct().max(red_pct);
@@ -45,12 +45,6 @@ pub fn evaluate_dev_watermark(
     } else {
         "GREEN"
     }
-}
-
-/// Evaluate R: drive watermark level against configured Yellow/Red GB thresholds.
-#[must_use]
-pub fn evaluate_r_watermark(r_free_gb: Option<f64>, cfg: &AutoGcCfg) -> &'static str {
-    evaluate_dev_watermark(r_free_gb, None, cfg)
 }
 
 /// Evaluate watched non-system data drives (`watched_data_drives`, e.g. `D:`) returning `(min_free_gb, watermark)`.
@@ -1235,7 +1229,7 @@ pub(crate) fn scan_dormant_tools(
         "programs",
         "d3dscache",
         "crashdumps",
-        "pc-maintenance",
+        "maint",
         "wsl",
         "nvidia",
         "nvidia corporation",

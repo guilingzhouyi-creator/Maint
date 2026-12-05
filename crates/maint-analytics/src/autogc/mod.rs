@@ -9,13 +9,13 @@ pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 pub use runner::{run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
 pub use scanners::{
     collect_redundant_incremental_sessions, discover_cargo_registry_src_roots,
-    evaluate_dev_watermark, evaluate_r_watermark, evaluate_watched_data_drives,
+    evaluate_dev_watermark, evaluate_watched_data_drives,
 };
 
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_redundant_incremental_sessions, evaluate_r_watermark, executors, run_auto_gc,
+        collect_redundant_incremental_sessions, evaluate_dev_watermark, executors, run_auto_gc,
         AutoGcCandidate, AutoGcOpts,
     };
     use maint_core::config::AutoGcCfg;
@@ -28,10 +28,10 @@ mod tests {
             watermark_red_gb: 22.0,
             ..Default::default()
         };
-        assert_eq!(evaluate_r_watermark(Some(43.0), &cfg), "GREEN");
-        assert_eq!(evaluate_r_watermark(Some(28.0), &cfg), "YELLOW");
-        assert_eq!(evaluate_r_watermark(Some(19.5), &cfg), "RED");
-        assert_eq!(evaluate_r_watermark(None, &cfg), "GREEN");
+        assert_eq!(evaluate_dev_watermark(Some(43.0), None, &cfg), "GREEN");
+        assert_eq!(evaluate_dev_watermark(Some(28.0), None, &cfg), "YELLOW");
+        assert_eq!(evaluate_dev_watermark(Some(19.5), None, &cfg), "RED");
+        assert_eq!(evaluate_dev_watermark(None, None, &cfg), "GREEN");
     }
 
     #[test]

@@ -14,6 +14,14 @@ pub fn build_maint_gc_trend_report(
     sync_history: bool,
 ) -> Result<BuiltGcTrendReport> {
     let analytics = get_maint_gc_analytics(out_dir, main_dir, sync_history, 20)?;
+    let pol = maint_core::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_default();
+    let dev_yellow_gb = pol.autogc.resolved_watermark_yellow_gb();
+    let dev_yellow_label = format!("YELLOW_{dev_yellow_gb:.0}G");
+    let m1_healthy_gb = pol.thresholds.resolved_m1_healthy_gb();
+    let m1_healthy_label = format!("HEALTHY_{m1_healthy_gb:.0}G");
     let rep_dir = out_dir.join("reports");
     if !rep_dir.exists() {
         std::fs::create_dir_all(&rep_dir)?;
@@ -43,9 +51,9 @@ pub fn build_maint_gc_trend_report(
     md.push("|---|---:|---:|---:|---:|---:|---:|---|".to_owned());
     let mut live_disk_note = format!(
         "Sys={}GB · Dev={}GB ({})",
-        s.live_c_free_gb
+        s.live_system_free_gb
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
-        s.live_r_free_gb
+        s.live_dev_free_gb
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
         s.watermark
     );
@@ -76,16 +84,19 @@ pub fn build_maint_gc_trend_report(
     if !daily14.is_empty() {
         let lbls: Vec<String> = daily14.iter().map(|d| d.day.clone()).collect();
         let cum_v: Vec<f64> = daily14.iter().map(|d| d.cum_disk_gb).collect();
-        let c_fr_v: Vec<f64> = daily14.iter().filter_map(|d| d.c_free_end_gb).collect();
+        let c_fr_v: Vec<f64> = daily14
+            .iter()
+            .filter_map(|d| d.system_free_end_gb)
+            .collect();
         let c_fr_l: Vec<String> = daily14
             .iter()
-            .filter(|d| d.c_free_end_gb.is_some())
+            .filter(|d| d.system_free_end_gb.is_some())
             .map(|d| d.day.clone())
             .collect();
-        let r_fr_v: Vec<f64> = daily14.iter().filter_map(|d| d.r_free_end_gb).collect();
+        let r_fr_v: Vec<f64> = daily14.iter().filter_map(|d| d.dev_free_end_gb).collect();
         let r_fr_l: Vec<String> = daily14
             .iter()
-            .filter(|d| d.r_free_end_gb.is_some())
+            .filter(|d| d.dev_free_end_gb.is_some())
             .map(|d| d.day.clone())
             .collect();
 
@@ -119,21 +130,21 @@ pub fn build_maint_gc_trend_report(
                 values: &r_fr_v,
                 unit: "GB",
                 min_val: 0.0,
-                threshold_val: Some(35.0),
-                threshold_label: "YELLOW_35G",
+                threshold_val: Some(dev_yellow_gb),
+                threshold_label: &dev_yellow_label,
                 height: 7,
             }));
         }
         if c_fr_v.len() >= 2 {
             md.push(String::new());
             md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title: "【曲线 D】系统盘可用空间趋势 (Sys_Free GB · 健康线 100 GB)",
+                title: "【曲线 D】系统盘可用空间趋势 (Sys_Free GB · 健康线)",
                 labels: &c_fr_l,
                 values: &c_fr_v,
                 unit: "GB",
                 min_val: 0.0,
-                threshold_val: Some(100.0),
-                threshold_label: "HEALTHY_100G",
+                threshold_val: Some(m1_healthy_gb),
+                threshold_label: &m1_healthy_label,
                 height: 6,
             }));
         }
@@ -156,10 +167,10 @@ pub fn build_maint_gc_trend_report(
             "-".to_owned()
         };
         let cf_t = d
-            .c_free_end_gb
+            .system_free_end_gb
             .map_or_else(|| "-".to_owned(), |v| format!("{v}G"));
         let rf_t = d
-            .r_free_end_gb
+            .dev_free_end_gb
             .map_or_else(|| "-".to_owned(), |v| format!("{v}G"));
         let tr_t = d
             .traces
@@ -233,10 +244,10 @@ pub fn build_maint_gc_trend_report(
         } else {
             "-".to_owned()
         };
-        let vol_s = if rr.r_free == "-" {
-            format!("Sys:{}", rr.c_free)
+        let vol_s = if rr.dev_free == "-" {
+            format!("Sys:{}", rr.system_free)
         } else {
-            format!(r"Sys:{} \| Dev:{}", rr.c_free, rr.r_free)
+            format!(r"Sys:{} \| Dev:{}", rr.system_free, rr.dev_free)
         };
         let mut ref_s = if rr.op_id.is_empty() {
             String::new()
@@ -298,7 +309,7 @@ pub fn format_gc_agent_summary(built: &BuiltGcTrendReport) -> String {
             json!({
                 "day": d.day, "diskGb": d.disk_gb, "cGb": d.c_gb, "rGb": d.r_gb,
                 "lzxMb": d.lzx_mb, "cumGb": d.cum_disk_gb, "memVramG": d.cum_mem_vram_gb,
-                "cFreeG": d.c_free_end_gb, "rFreeG": d.r_free_end_gb,
+                "sysFreeG": d.system_free_end_gb, "devFreeG": d.dev_free_end_gb,
             })
         })
         .collect();

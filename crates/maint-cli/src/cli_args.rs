@@ -477,6 +477,18 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: ZonesCmd,
     },
+    /// Idempotently migrate legacy host data directories, SQLite/JSON caches, configs, and tasks into Maint
+    Migrate {
+        /// Skip upgrading Windows Task Scheduler registrations
+        #[arg(long)]
+        skip_tasks: bool,
+    },
+    #[cfg(feature = "dev-ops")]
+    /// Enforce Compatibility Sunset Gate ceilings, TTL expirations, and unregistered drift audit
+    Compat {
+        #[command(subcommand)]
+        action: CompatCmd,
+    },
     #[cfg(feature = "testing")]
     SelfTest,
 }
@@ -568,19 +580,30 @@ pub(crate) enum GitCmd {
     },
 }
 
+#[cfg(feature = "dev-ops")]
+#[derive(Debug, Subcommand)]
+pub(crate) enum CompatCmd {
+    /// Emit all registered compatibility entries, TTL expirations, and current budget metrics (exit 0)
+    Inventory,
+    /// Alias of audit/gate check without failing exit code
+    Audit,
+    /// Fail-closed enforcement gate: exits non-zero if unregistered drift, over-budget, or expired entries exist
+    Gate,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum TasksCmd {
-    /// Inspect status of PC-Maintenance scheduled tasks
+    /// Inspect status of Maint scheduled tasks
     Status {
         #[arg(long)]
         include_elevated: bool,
     },
-    /// Register or upgrade PC-Maintenance scheduled tasks natively via COM
+    /// Register or upgrade Maint scheduled tasks natively via COM
     Install {
         #[arg(long)]
         include_elevated: bool,
     },
-    /// Remove PC-Maintenance scheduled tasks cleanly via COM
+    /// Remove Maint scheduled tasks cleanly via COM
     Uninstall {
         #[arg(long)]
         include_elevated: bool,

@@ -76,7 +76,6 @@ pub const FILE_SESSIONS_INDEX_JSONL: &str = "sessions-index.jsonl";
 pub const FILE_SESSIONS_CATALOG_SQLITE: &str = "sessions-catalog.sqlite";
 pub const FILE_SESSIONS_IR_JSONL: &str = "sessions-ir.jsonl";
 pub const FILE_SESSION_ZSTD_DICT: &str = "jsonl-v1.zdict";
-pub const FILE_EXTRACTION_CACHE_JSON: &str = "extraction-cache.json";
 pub const FILE_GC_LEDGER_JSONL: &str = "gc-ledger.jsonl";
 pub const FILE_GC_SYNC_STATE_JSON: &str = "gc-sync-state.json";
 pub const FILE_AUTOGC_LATEST_JSON: &str = "autogc-latest.json";
@@ -145,15 +144,6 @@ pub const RELEASE_ROOT_DOCS: &[&str] = &[
     FILE_CHANGELOG_ZH_MD,
 ];
 
-/// Legacy PowerShell shim files in `<main_dir>` cleaned when `--cleanup-legacy-shims` is active.
-pub const LEGACY_HOME_SHIMS: &[&str] = &["Invoke-Audit.ps1"];
-
-/// Legacy PowerShell script directories in `<main_dir>` cleaned when `--cleanup-legacy-shims` is active.
-pub const LEGACY_HOME_DIRS: &[&str] = &["actions"];
-
-/// Legacy shim files in `<out_dir>` cleaned when `--cleanup-legacy-shims` is active.
-pub const LEGACY_OUT_SHIMS: &[&str] = &["Invoke-AutoGc.ps1"];
-
 pub const REL_BIN_DIR: &str = DIR_BIN;
 pub const REL_CONFIG_DIR: &str = DIR_CONFIG;
 pub const REL_DOCS_DIR: &str = DIR_DOCS;
@@ -188,18 +178,19 @@ pub const EXE_MAGPIE: &str = "magpie.com";
 pub const EXE_RUST_ANALYZER_PROC_MACRO_SRV: &str = "rust-analyzer-proc-macro-srv.exe";
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
 pub const LOCALHOST_BYPASS_DEFAULT: &str = "localhost,127.0.0.1";
+pub const DEFAULT_HTTP_USER_AGENT: &str = "Maint/1.0";
 pub const FILE_DNS_BASELINE_JSON: &str = "dns-baseline.json";
 pub const FILE_DNS_APPLIED_JSON: &str = "dns-applied.json";
 pub const FILE_AUDIT_LATEST_PREFIX: &str = "audit-latest";
 pub const FILE_AUTOGC_LATEST_PREFIX: &str = "autogc-latest";
 pub const FILE_DEVDRIVE_SETUP_LOG: &str = "devdrive-setup.log";
 pub const FILE_BOOT_OPT_BACKUP_PREFIX: &str = "boot-opt-backup-";
-pub const TASK_RUNTIME_GOVERNOR: &str = "PC-Maintenance-RuntimeGovernor";
-pub const TASK_BOOT_MEM_PROBE: &str = "PC-Maintenance-BootMemProbe";
-pub const TASK_RUST_WORKER_GC: &str = "PC-Maintenance-RustWorkerGC";
-pub const TASK_JUNK_SCAN: &str = "PC-Maintenance-JunkScan";
-pub const TASK_DOH_GUARD: &str = "DNS-DoH-Guard";
-pub const TASK_PROXY_SUPERVISOR: &str = "ProxyBridge-Supervisor";
+pub const TASK_RUNTIME_GOVERNOR: &str = "Maint-RuntimeGovernor";
+pub const TASK_BOOT_MEM_PROBE: &str = "Maint-BootMemProbe";
+pub const TASK_RUST_WORKER_GC: &str = "Maint-RustWorkerGC";
+pub const TASK_JUNK_SCAN: &str = "Maint-JunkScan";
+pub const TASK_DOH_GUARD: &str = "Maint-DohGuard";
+pub const TASK_PROXY_SUPERVISOR: &str = "Maint-NetworkSupervisor";
 pub const DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS: i64 = 3;
 pub const DEFAULT_HTTP_PROBE_TIMEOUT_MS: i32 = 2_000;
 pub const DEFAULT_HTTP_UNLOAD_TIMEOUT_MS: i32 = 2_500;
@@ -221,7 +212,7 @@ pub const REL_TZ_SYNC_REQUEST: &str = r"state\tz-sync-request.json";
 pub const TEMP_STAGE_PREFIX: &str = "maint_prod_stage";
 pub const TEMP_UAC_SHADOW_PREFIX: &str = "maint_uac_shadow";
 
-pub const IPC_MUTEX_PREFIX: &str = r"Local\PCMaint_";
+pub const IPC_MUTEX_PREFIX: &str = r"Local\Maint_";
 pub const IPC_MUTEX_AUTOGC: &str = "AutoGc";
 pub const IPC_MUTEX_RUNTIME_GOVERNOR: &str = "RuntimeGovernor";
 pub const IPC_MUTEX_GC_LEDGER: &str = "GcLedger";
@@ -229,9 +220,9 @@ pub const IPC_MUTEX_DISTILL: &str = "Distill";
 pub const IPC_MUTEX_BOOT_SNAPSHOTS: &str = "BootSnapshots";
 pub const IPC_MUTEX_RETENTION: &str = "Retention";
 pub const IPC_MUTEX_CENTRAL_LOG: &str = "CentralLog";
-pub const EVENT_USER_STOP_FALLBACK: &str = r"Local\PCMaintStopFallback";
-pub const EVENT_USER_WAKE_FALLBACK: &str = r"Local\PCMaintWakeFallback";
-pub const EVENT_USER_RELOAD_FALLBACK: &str = r"Local\PCMaintReloadFallback";
+pub const EVENT_USER_STOP_FALLBACK: &str = r"Local\MaintStopFallback";
+pub const EVENT_USER_WAKE_FALLBACK: &str = r"Local\MaintWakeFallback";
+pub const EVENT_USER_RELOAD_FALLBACK: &str = r"Local\MaintReloadFallback";
 pub const EVENT_SYS_STOP_FALLBACK: &str = r"Local\MaintSysStopFallback";
 pub const EVENT_SYS_DOH_FALLBACK: &str = r"Local\MaintSysDohFallback";
 pub const EVENT_SYS_RELOAD_FALLBACK: &str = r"Local\MaintSysReloadFallback";
@@ -1030,11 +1021,6 @@ impl<'a> OutPaths<'a> {
     }
 
     #[must_use]
-    pub fn legacy_usage_ledger_sqlite(self) -> PathBuf {
-        self.analytics_dir().join(FILE_USAGE_LEDGER_SQLITE)
-    }
-
-    #[must_use]
     pub fn sessions_analytics_latest(self) -> PathBuf {
         self.analytics_sessions_dir()
             .join(FILE_SESSIONS_ANALYTICS_LATEST_JSON)
@@ -1071,12 +1057,6 @@ impl<'a> OutPaths<'a> {
     #[must_use]
     pub fn session_zstd_dict(self) -> PathBuf {
         self.session_archives_dir().join(FILE_SESSION_ZSTD_DICT)
-    }
-
-    #[must_use]
-    pub fn extraction_cache(self) -> PathBuf {
-        self.analytics_sessions_dir()
-            .join(FILE_EXTRACTION_CACHE_JSON)
     }
 
     #[must_use]
@@ -1286,7 +1266,7 @@ impl<'a> RepoPaths<'a> {
 
     #[must_use]
     pub fn dist_bundle_dir(self, ver: SemVer3) -> PathBuf {
-        self.dist_dir().join(format!("pc-maintenance-v{ver}-win64"))
+        self.dist_dir().join(format!("maint-v{ver}-win64"))
     }
 
     #[must_use]

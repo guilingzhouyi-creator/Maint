@@ -8,7 +8,7 @@ use maint_analytics::sessions_archive::{
     restore_cold_session, seal_cold_session, SealedArchiveReceipt,
 };
 use maint_analytics::sessions_catalog::{
-    export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog,
+    export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog_readonly,
     resolve_session_source_paths, search_sessions_fts,
 };
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
@@ -226,7 +226,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let target = dst.join(ent.file_name());
         let meta = fs::symlink_metadata(&p)?;
         if maint_win32::metadata_is_reparse_or_symlink(&meta) {
-            continue;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing nested reparse point/symlink during cross-volume quarantine: {}",
+                    p.display()
+                ),
+            ));
         }
         if meta.is_dir() {
             copy_dir_recursive(&p, &target)?;
@@ -581,17 +587,36 @@ pub(crate) fn apply_plan_file(
                         "status": "COMPRESSED",
                         "compressedFiles": sum.files_compressed,
                     }));
-                } else {
-                    let ok = compress_file_lzx(target)?;
+                } else if target.is_file() {
+                    let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+                    let high_entropy =
+                        maint_win32::should_skip_wof_file_with_entropy(target, len, 0, 4096, None);
+                    let ok = if high_entropy {
+                        false
+                    } else {
+                        compress_file_lzx(target)?
+                    };
                     step_results.push(json!({
                         "stepId": step.step_id,
                         "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
+                    }));
+                } else {
+                    step_results.push(json!({
+                        "stepId": step.step_id,
+                        "status": "SKIPPED_NON_FILE",
                     }));
                 }
             }
             PLAN_KIND_XPRESS4K_COMPRESS => {
                 if target.is_file() {
-                    let ok = compress_file_wof(target, WofAlgorithm::Xpress4k)?;
+                    let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+                    let ok = if maint_win32::should_skip_wof_file_with_entropy(
+                        target, len, 0, 4096, None,
+                    ) {
+                        false
+                    } else {
+                        compress_file_wof(target, WofAlgorithm::Xpress4k)?
+                    };
                     step_results.push(json!({
                         "stepId": step.step_id,
                         "status": if ok { "COMPRESSED_XPRESS4K" } else { "SKIPPED_WOF" },
@@ -1041,7 +1066,7 @@ fn append_session_plan_steps(
         let min_cold_secs =
             i64::from(policy.session_governance.archive_vault.min_cold_days.max(7)) * 86_400;
         let cutoff_ts = Utc::now().timestamp().saturating_sub(min_cold_secs);
-        if let Ok(con) = open_sessions_catalog(out_dir) {
+        if let Ok(con) = open_sessions_catalog_readonly(out_dir) {
             if let Ok(rows) = list_active_cold_candidates(&con, 64) {
                 for row in rows {
                     if already_targeted(steps, &row.source_path) {
@@ -1049,8 +1074,10 @@ fn append_session_plan_steps(
                     }
                     let parsed_ts = row
                         .last_modified_ts
-                        .parse::<i64>()
+                        .parse::<f64>()
                         .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.round() as i64)
                         .or_else(|| {
                             DateTime::parse_from_rfc3339(&row.last_modified_ts)
                                 .ok()
@@ -1083,7 +1110,7 @@ fn append_session_plan_steps(
 /// Shared CLI & MCP dispatcher for session catalog FTS5 search, IR export, Level 4 seal, and lossless restore.
 pub(crate) fn run_session_lifecycle_op(opts: &SessionLifecycleOpts<'_>) -> Result<Value> {
     if let Some(q) = opts.query.map(str::trim).filter(|s| !s.is_empty()) {
-        let con = open_sessions_catalog(opts.out_dir)?;
+        let con = open_sessions_catalog_readonly(opts.out_dir)?;
         let hits = search_sessions_fts(&con, q, opts.agent, 50)?;
         return Ok(json!({
             "ok": true,
@@ -1096,7 +1123,7 @@ pub(crate) fn run_session_lifecycle_op(opts: &SessionLifecycleOpts<'_>) -> Resul
     }
     match opts.mode {
         "export-ir" => {
-            let con = open_sessions_catalog(opts.out_dir)?;
+            let con = open_sessions_catalog_readonly(opts.out_dir)?;
             let ir_path = maint_core::config::OutPaths::new(opts.out_dir).sessions_ir_jsonl();
             let count = export_normalized_ir_jsonl(&con, &ir_path)?;
             Ok(json!({
@@ -1115,7 +1142,7 @@ pub(crate) fn run_session_lifecycle_op(opts: &SessionLifecycleOpts<'_>) -> Resul
                     MaintError::InvalidConfig("seal mode requires `sessionId`".to_owned())
                 })?;
             let (resolved_agent, resolved_sources) = if opts.sources.is_empty() {
-                let con = open_sessions_catalog(opts.out_dir)?;
+                let con = open_sessions_catalog_readonly(opts.out_dir)?;
                 resolve_session_source_paths(&con, sid, opts.agent)?
             } else {
                 (

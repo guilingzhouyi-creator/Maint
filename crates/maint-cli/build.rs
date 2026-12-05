@@ -2,5 +2,5 @@
 mod winres_embed;
 
 fn main() {
-    winres_embed::emit("maint.exe", "PC-Maintenance CLI & Automation Core", false);
+    winres_embed::emit("maint.exe", "Maint CLI & Automation Core", false);
 }

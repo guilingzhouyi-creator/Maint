@@ -552,24 +552,35 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     } else if !headings.is_empty() {
         score += 5;
     }
-    let effective_noise: Vec<&str> = if noise_keywords.is_empty() {
-        maint_core::config::default_agent_catalog_doc()
-            .default_noise_keywords
-            .iter()
-            .map(String::as_str)
-            .collect()
+    let hit_noise = if noise_keywords.is_empty() {
+        static DEFAULT_NOISE_MATCHER: std::sync::OnceLock<
+            Option<maint_core::AcPatternMatcher<()>>,
+        > = std::sync::OnceLock::new();
+        DEFAULT_NOISE_MATCHER
+            .get_or_init(|| {
+                let kws: Vec<&str> = maint_core::config::default_agent_catalog_doc()
+                    .default_noise_keywords
+                    .iter()
+                    .map(|k| k.trim())
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                if kws.is_empty() {
+                    None
+                } else {
+                    maint_core::AcPatternMatcher::build_ascii_ci(kws.into_iter().map(|k| (k, ())))
+                }
+            })
+            .as_ref()
+            .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
     } else {
-        noise_keywords
+        let kws: Vec<&str> = noise_keywords
             .iter()
             .map(|k| k.trim())
             .filter(|k| !k.is_empty())
-            .collect()
-    };
-    let hit_noise = if effective_noise.is_empty() {
-        false
-    } else {
-        maint_core::AcPatternMatcher::build_ascii_ci(effective_noise.into_iter().map(|k| (k, ())))
-            .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
+            .collect();
+        !kws.is_empty()
+            && maint_core::AcPatternMatcher::build_ascii_ci(kws.into_iter().map(|k| (k, ())))
+                .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
     };
     if hit_noise {
         score = (score - 60).max(0);

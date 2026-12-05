@@ -210,14 +210,14 @@ struct SysStateRecord<'a> {
     config_generation: u64,
     #[serde(rename = "hotReloadLkg")]
     hot_reload_lkg: bool,
-    #[serde(rename = "cUsnJournalId")]
-    c_usn_journal_id: Option<u64>,
-    #[serde(rename = "cNextUsn")]
-    c_next_usn: Option<i64>,
-    #[serde(rename = "cLowestValidUsn")]
-    c_lowest_valid_usn: Option<i64>,
-    #[serde(rename = "cUsnDirtyPrefixes")]
-    c_usn_dirty_prefixes: &'a [String],
+    #[serde(rename = "systemUsnJournalId")]
+    system_usn_journal_id: Option<u64>,
+    #[serde(rename = "systemUsnNext")]
+    system_usn_next: Option<i64>,
+    #[serde(rename = "systemUsnLowestValid")]
+    system_usn_lowest_valid: Option<i64>,
+    #[serde(rename = "systemUsnDirtyPrefixes")]
+    system_usn_dirty_prefixes: &'a [String],
     #[serde(rename = "kernelRingDrained")]
     kernel_ring_drained: usize,
     #[serde(rename = "lastKernelEventKind")]
@@ -236,8 +236,7 @@ struct UsnTelemetryBatch {
 
 struct UsnDirtyTracker {
     prev_heads: std::collections::HashMap<String, maint_win32::usn_journal::UsnJournalHead>,
-    sticky_dirty_prefixes: Vec<String>,
-    dirty_ttl_ticks: u8,
+    sticky_dirty_prefixes: Vec<(String, u8)>,
     ring: maint_win32::LockFreeRing<maint_win32::KernelEventSample, 64>,
 }
 
@@ -246,7 +245,6 @@ impl UsnDirtyTracker {
         Self {
             prev_heads: std::collections::HashMap::new(),
             sticky_dirty_prefixes: Vec::new(),
-            dirty_ttl_ticks: 0,
             ring: maint_win32::LockFreeRing::new(),
         }
     }
@@ -308,7 +306,7 @@ impl UsnDirtyTracker {
                     ) {
                         // Step monotonically only to `summary.next_usn` so unread records aren't skipped.
                         now_h.next_usn = summary.next_usn.max(prev.next_usn);
-                        if summary.wrapped {
+                        if summary.wrapped || summary.incomplete {
                             any_wrap_or_dirty = true;
                             newly_dirty.push(format!("{drv}\\"));
                         }
@@ -325,31 +323,36 @@ impl UsnDirtyTracker {
             }
             self.prev_heads.insert(drv, now_h);
         }
+        // Decay existing sticky prefixes independently per tick so old unrelated prefixes expire naturally.
+        self.sticky_dirty_prefixes.retain_mut(|(_, ttl)| {
+            *ttl = ttl.saturating_sub(1);
+            *ttl > 0
+        });
         if any_wrap_or_dirty {
             for p in newly_dirty {
-                if !self
+                if let Some((_, ttl)) = self
                     .sticky_dirty_prefixes
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case(&p))
+                    .iter_mut()
+                    .find(|(x, _)| x.eq_ignore_ascii_case(&p))
                 {
+                    *ttl = 6;
+                } else {
                     if self.sticky_dirty_prefixes.len() >= 128 {
                         self.sticky_dirty_prefixes.remove(0);
                     }
-                    self.sticky_dirty_prefixes.push(p);
+                    self.sticky_dirty_prefixes.push((p, 6));
                 }
-            }
-            self.dirty_ttl_ticks = 6;
-        } else if self.dirty_ttl_ticks > 0 {
-            self.dirty_ttl_ticks -= 1;
-            if self.dirty_ttl_ticks == 0 {
-                self.sticky_dirty_prefixes.clear();
             }
         }
         let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
         let effective_head = self.prev_heads.get(sys_drive).copied().or(sys_head);
         UsnTelemetryBatch {
             usn_journal: effective_head,
-            dirty_prefixes: self.sticky_dirty_prefixes.clone(),
+            dirty_prefixes: self
+                .sticky_dirty_prefixes
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect(),
             ring_drained,
             last_event_kind,
             last_event_qpc,
@@ -381,10 +384,10 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         mem_rescue_count: snap.mem_rescue_count,
         config_generation: snap.config_generation,
         hot_reload_lkg: snap.hot_reload_lkg,
-        c_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
-        c_next_usn: snap.telemetry.usn_journal.map(|u| u.next_usn),
-        c_lowest_valid_usn: snap.telemetry.usn_journal.map(|u| u.lowest_valid_usn),
-        c_usn_dirty_prefixes: &snap.telemetry.dirty_prefixes,
+        system_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
+        system_usn_next: snap.telemetry.usn_journal.map(|u| u.next_usn),
+        system_usn_lowest_valid: snap.telemetry.usn_journal.map(|u| u.lowest_valid_usn),
+        system_usn_dirty_prefixes: &snap.telemetry.dirty_prefixes,
         kernel_ring_drained: snap.telemetry.ring_drained,
         last_kernel_event_kind: snap.telemetry.last_event_kind,
         last_kernel_event_qpc: snap.telemetry.last_event_qpc,
@@ -452,6 +455,19 @@ fn maybe_handle_sys_tz_sync(main_dir: &Path, out_dir: &Path, svc_log: &Path) -> 
         data: Some(&data),
     });
     true
+}
+
+fn generic_upstream_fallbacks_cached() -> &'static [&'static str] {
+    static CACHE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            maint_core::config::catalog::KNOWN_PROXY_STACK_SPECS
+                .iter()
+                .filter(|s| !s.is_bridge)
+                .flat_map(|s| s.process_names.iter().copied())
+                .collect()
+        })
+        .as_slice()
 }
 
 fn maybe_handle_standby_rescue(
@@ -665,7 +681,7 @@ fn main() {
         maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
         false,
     );
-    let power_wake_name = format!(r"Local\PCMaintSysPowerWake_{}", std::process::id());
+    let power_wake_name = format!(r"Local\MaintSysPowerWake_{}", std::process::id());
     let wake_ev = create_named_event_or_exit(
         &power_wake_name,
         maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
@@ -1026,17 +1042,12 @@ fn main() {
             );
             continue;
         }
-        let generic_upstream_fallbacks: Vec<&str> =
-            maint_core::config::catalog::KNOWN_PROXY_STACK_SPECS
-                .iter()
-                .filter(|s| !s.is_bridge)
-                .flat_map(|s| s.process_names.iter().copied())
-                .collect();
         const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
+        let generic_upstream_fallbacks = generic_upstream_fallbacks_cached();
         let (upstream_gui_running, bridge_pids) =
             maint_win32::memory_pdh::match_process_names_dual_ci(
                 &policy.network_profile.upstream_process_names,
-                &generic_upstream_fallbacks,
+                generic_upstream_fallbacks,
                 &policy.network_profile.bridge_process_names,
                 DEFAULT_BRIDGE_FALLBACK,
             );
@@ -1051,7 +1062,7 @@ fn main() {
                 let _ = stop_ev.wait(policy.daemon_schedule.resolved_clash_exit_grace_ms());
                 let (still_up, cur_pids) = maint_win32::memory_pdh::match_process_names_dual_ci(
                     &policy.network_profile.upstream_process_names,
-                    &generic_upstream_fallbacks,
+                    generic_upstream_fallbacks,
                     &policy.network_profile.bridge_process_names,
                     DEFAULT_BRIDGE_FALLBACK,
                 );

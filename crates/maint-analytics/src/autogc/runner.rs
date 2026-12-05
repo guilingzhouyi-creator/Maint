@@ -10,8 +10,9 @@ use super::scanners::{
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
 use crate::scan_zones::{
-    build_usn_dirty_zone_mask, resolve_c_usn_dirty_prefixes, select_interleaved_zones_with_dirty,
-    ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry, ZoneProbeInput,
+    build_usn_dirty_zone_mask, resolve_system_usn_dirty_prefixes,
+    select_interleaved_zones_with_dirty, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry,
+    ZoneProbeInput,
 };
 use chrono::Utc;
 use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
@@ -142,8 +143,8 @@ pub struct AutoGcReport {
     #[serde(rename = "activeProcesses")]
     pub active_processes: Value,
     pub drives: Value,
-    #[serde(rename = "rDriveBreakdownGb")]
-    pub r_drive_breakdown_gb: BTreeMap<String, f64>,
+    #[serde(rename = "devDriveBreakdownGb")]
+    pub dev_drive_breakdown_gb: BTreeMap<String, f64>,
     #[serde(rename = "totalReclaimableGb")]
     pub total_reclaimable_gb: f64,
     #[serde(rename = "preScanSummary")]
@@ -227,7 +228,12 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
         .snapshot_for(opts.main_dir)?
         .policy;
     let eff_autogc = resolve_effective_autogc(&policy.autogc, opts)?;
-    if opts.approve && !opts.dry_run {
+    if !opts.dry_run
+        && (opts.approve
+            || opts.auto_safe_tier1
+            || eff_autogc.auto_safe_tier1
+            || opts.auto_compact_cold)
+    {
         policy.require_mutation_safelist()?;
     }
     let out_dir = opts
@@ -328,11 +334,11 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
                     watermark,
                     active_processes: json!({}),
                     drives: json!({
-                        "cFreeGb": c_free,
-                        "rFreeGb": r_free.unwrap_or(0.0),
-                        "rUsedGb": r_used,
+                        "systemFreeGb": c_free,
+                        "devFreeGb": r_free.unwrap_or(0.0),
+                        "devUsedGb": r_used,
                     }),
-                    r_drive_breakdown_gb: BTreeMap::new(),
+                    dev_drive_breakdown_gb: BTreeMap::new(),
                     total_reclaimable_gb: 0.0,
                     pre_scan_summary: json!({}),
                     triage: json!({}),
@@ -460,8 +466,8 @@ fn run_auto_gc_inner(
         || (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
     let mut zone_store = ScanZoneCacheStore::load(out_dir);
-    let c_usn_head = crate::scan_zones::resolve_c_usn_head(&sys_drv, out_dir);
-    let dirty_prefixes = resolve_c_usn_dirty_prefixes(out_dir);
+    let sys_usn_head = crate::scan_zones::resolve_system_usn_head(&sys_drv, out_dir);
+    let dirty_prefixes = resolve_system_usn_dirty_prefixes(out_dir);
     let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
     let use_interleaved = opts.interleaved
         && opts.only_zones.is_empty()
@@ -476,13 +482,13 @@ fn run_auto_gc_inner(
         &ZoneProbeInput {
             cfg: &policy.scan_zones,
             now_utc: Utc::now(),
-            c_free_gb: c_free,
-            r_free_gb: r_free,
+            system_free_gb: c_free,
+            dev_free_gb: r_free,
             force_all: !use_interleaved,
             emergency: watermark != "GREEN" || data_watermark != "GREEN",
             defer_heavy,
             has_dev_drive: dev_root_opt.is_some(),
-            c_usn_head,
+            system_usn_head: sys_usn_head,
         },
         dirty_zone_mask,
     );
@@ -504,13 +510,13 @@ fn run_auto_gc_inner(
     let want_zone = |z: ScanZone| active_zone_set.contains(&z);
 
     let zone_sw = Instant::now();
-    let mut r_breakdown: BTreeMap<String, f64>;
+    let mut dev_breakdown: BTreeMap<String, f64>;
     let cached_dev_breakdown = (!want_zone(ScanZone::DevDrive))
         .then(|| {
             zone_store
                 .autogc
                 .get(ScanZone::DevDrive.as_str())
-                .map(|e| e.r_breakdown.clone())
+                .map(|e| e.dev_breakdown.clone())
         })
         .flatten()
         .unwrap_or_default();
@@ -556,7 +562,7 @@ fn run_auto_gc_inner(
                 cargo_busy,
             };
             let mut scan_out = CargoBucketScanOut {
-                r_breakdown: &mut local_bd,
+                dev_breakdown: &mut local_bd,
                 candidates: &mut local_cands,
                 sidecar: &mut local_sidecar,
             };
@@ -566,9 +572,9 @@ fn run_auto_gc_inner(
                 (local_cands, local_sidecar, local_bd),
             )
         });
-        r_breakdown = bd_map;
+        dev_breakdown = bd_map;
         for (k, v) in cargo_bd {
-            r_breakdown.insert(k, v);
+            dev_breakdown.insert(k, v);
         }
         candidates.extend(bucket_cands);
         sidecar.extend(bucket_sidecar);
@@ -615,13 +621,13 @@ fn run_auto_gc_inner(
                 .as_ref()
                 .is_some_and(|d| d.join("sccache") == sccache_dir)
             {
-                r_breakdown.insert(
+                dev_breakdown.insert(
                     "sccache".to_owned(),
                     round_n(sc_tot as f64 / 1_073_741_824.0, 3),
                 );
             } else if let Some(ref d) = dev_root_opt {
                 let sub_sc = d.join("sccache");
-                if !r_breakdown.contains_key("sccache") {
+                if !dev_breakdown.contains_key("sccache") {
                     let gb = if sub_sc.is_dir() {
                         round_n(
                             get_dir_stats_fast(&sub_sc, true).physical_bytes as f64
@@ -631,7 +637,7 @@ fn run_auto_gc_inner(
                     } else {
                         0.0
                     };
-                    r_breakdown.insert("sccache".to_owned(), gb);
+                    dev_breakdown.insert("sccache".to_owned(), gb);
                 }
             }
             if sc_recl > 64 * 1024 * 1024 && !sc_victims.is_empty() {
@@ -671,7 +677,7 @@ fn run_auto_gc_inner(
             }
         }
     } else {
-        r_breakdown = cached_dev_breakdown;
+        dev_breakdown = cached_dev_breakdown;
     } // end ScanZone::DevDrive (#1 + #2 + #3)
 
     let dev_split_idx = candidates.len();
@@ -708,15 +714,14 @@ fn run_auto_gc_inner(
     }
 
     // 4b. Evaluate user-registered AutoGC custom path rules (`policy.registered_autogc_paths`)
+    let mut custom_zone_tags: BTreeMap<usize, ScanZone> = BTreeMap::new();
     if !policy.registered_autogc_paths.is_empty() {
         use crate::probe_engine::{AutoGcCandProjCtx, HostRuleEvaluator};
         use maint_core::{ProbeProjection, RuleEvaluatorPort};
         let host_env = crate::clean_catalog::build_host_path_env(policy);
         let evaluator = HostRuleEvaluator::default();
-        let live_procs: std::collections::HashSet<String> = snapshot_process_names()
-            .into_iter()
-            .map(|p| p.name_lower)
-            .collect();
+        let live_procs: std::collections::HashSet<String> =
+            procs.iter().map(|p| p.name_lower.clone()).collect();
         for ar in &policy.registered_autogc_paths {
             if !ar.enabled || ar.id.trim().is_empty() {
                 continue;
@@ -754,7 +759,9 @@ fn run_auto_gc_inner(
                             locked,
                         },
                     );
+                    let cand_idx = candidates.len();
                     candidates.push(cand);
+                    custom_zone_tags.insert(cand_idx, z_enum);
                 }
             }
         }
@@ -865,30 +872,8 @@ fn run_auto_gc_inner(
     }
 
     #[cfg(feature = "sqlite-sessions")]
-    {
+    if want_zone(ScanZone::AiAgents) {
         let ledger_db = crate::usage_ledger::usage_ledger_db_path(out_dir);
-        if let Some((legacy_db, legacy_bytes)) =
-            crate::usage_ledger::superseded_legacy_ledger_bytes(out_dir)
-        {
-            let id = alloc_id();
-            candidates.push(build_candidate(CandidateSpec {
-                id,
-                category: "SqliteVacuum",
-                title: "历史 SQLite 账本冗余副本".to_owned(),
-                path: &legacy_db,
-                total_bytes_for_display: legacy_bytes,
-                reclaimable_bytes: legacy_bytes,
-                safe_auto: true,
-                locked: false,
-                reason: "canonical sessions/usage-ledger.sqlite 已接管；可安全移除遗留副本"
-                    .to_owned(),
-                action_kind: "LegacyLedgerDuplicate",
-                action_meta: json!({
-                    "canonical": ledger_db.display().to_string(),
-                    "legacyBytes": legacy_bytes,
-                }),
-            }));
-        }
         let sql_min_freelist = eff_autogc.resolved_sqlite_vacuum_min_freelist_pct();
         let sql_min_wal = eff_autogc.resolved_sqlite_vacuum_min_wal_bytes();
         if let Ok(sql_rep) =
@@ -934,50 +919,18 @@ fn run_auto_gc_inner(
     let now_zone_iso = maint_core::now_iso_utc();
     let cand_zones: Vec<ScanZone> = (0..candidates.len())
         .map(|idx| {
-            if idx < dev_split_idx {
+            if let Some(&z) = custom_zone_tags.get(&idx) {
+                z
+            } else if idx < dev_split_idx {
                 ScanZone::DevDrive
-            } else if idx >= ai_split_idx && candidates[idx].category == "ToolLogs" {
+            } else if idx >= ai_split_idx {
                 ScanZone::AiAgents
             } else {
                 ScanZone::CachesBlindspot
             }
         })
         .collect();
-    for &z in &active_zones_vec {
-        let mut z_cands = Vec::new();
-        let mut z_sidecar = BTreeMap::new();
-        for (idx, c) in candidates.iter().enumerate() {
-            if cand_zones.get(idx).copied() == Some(z) {
-                z_cands.push(c.clone());
-                if let Some(paths) = sidecar.get(&c.id) {
-                    z_sidecar.insert(c.id.clone(), paths.clone());
-                }
-            }
-        }
-        zone_store.autogc.insert(
-            z.as_str().to_owned(),
-            ZoneAutoGcCacheEntry {
-                scanned_utc: now_zone_iso.clone(),
-                duration_ms: z_dur_ms,
-                c_free_gb: Some(c_free),
-                r_free_gb: r_free,
-                usn_journal_id: c_usn_head.map(|u| u.journal_id),
-                usn_next: c_usn_head.map(|u| u.next_usn),
-                usn_lowest_valid: c_usn_head.map(|u| u.lowest_valid_usn),
-                r_breakdown: if z == ScanZone::DevDrive {
-                    r_breakdown.clone()
-                } else {
-                    BTreeMap::new()
-                },
-                candidates: z_cands,
-                sidecar: z_sidecar,
-                ..Default::default()
-            },
-        );
-    }
-    if !active_zones_vec.is_empty() {
-        let _ = zone_store.save_atomic(out_dir);
-    }
+    let live_scanned_len = candidates.len();
     for z in &cached_zones_vec {
         if let Some(ent) = zone_store.autogc.get(z.as_str()) {
             for cached_c in &ent.candidates {
@@ -1010,6 +963,7 @@ fn run_auto_gc_inner(
         home: &home,
         out_dir,
         log_file: &log_file,
+        active_zone_set: &active_zone_set,
     };
     let scan_zone_ms = zone_sw.elapsed().as_millis() as u64;
     let exec_out = super::executors::execute_candidates_and_lzx(
@@ -1018,6 +972,47 @@ fn run_auto_gc_inner(
         &mut sidecar,
         &mut alloc_id,
     );
+    // Persist zone cache AFTER execution with post-execution free space and only unexecuted candidates.
+    if !active_zones_vec.is_empty() {
+        let c_free_post = query_drive_free_gb(&sys_drv).unwrap_or(c_free);
+        let r_free_post = dev_drv_opt
+            .as_deref()
+            .and_then(query_drive_free_gb)
+            .or(r_free);
+        for &z in &active_zones_vec {
+            let mut z_cands = Vec::new();
+            let mut z_sidecar = BTreeMap::new();
+            for (idx, c) in candidates[..live_scanned_len].iter().enumerate() {
+                if cand_zones.get(idx).copied() == Some(z) && !c.executed {
+                    z_cands.push(c.clone());
+                    if let Some(paths) = sidecar.get(&c.id) {
+                        z_sidecar.insert(c.id.clone(), paths.clone());
+                    }
+                }
+            }
+            zone_store.autogc.insert(
+                z.as_str().to_owned(),
+                ZoneAutoGcCacheEntry {
+                    scanned_utc: now_zone_iso.clone(),
+                    duration_ms: z_dur_ms,
+                    system_free_gb: Some(c_free_post),
+                    dev_free_gb: r_free_post,
+                    usn_journal_id: sys_usn_head.map(|u| u.journal_id),
+                    usn_next: sys_usn_head.map(|u| u.next_usn),
+                    usn_lowest_valid: sys_usn_head.map(|u| u.lowest_valid_usn),
+                    dev_breakdown: if z == ScanZone::DevDrive {
+                        dev_breakdown.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    candidates: z_cands,
+                    sidecar: z_sidecar,
+                    ..Default::default()
+                },
+            );
+        }
+        let _ = zone_store.save_atomic(out_dir);
+    }
     let mut executed = exec_out.executed;
     let mut ledger_items = exec_out.ledger_items;
     let mut by_drive = exec_out.by_drive;
@@ -1027,7 +1022,8 @@ fn run_auto_gc_inner(
     let execute_ms = exec_out.execute_ms;
 
     if (opts.include_wsl || policy.wsl_clean.include_in_autogc) && !opts.compact_only {
-        let wsl_dry = opts.dry_run || !(opts.approve && opts.auto_safe_tier1);
+        let wsl_dry = opts.dry_run
+            || !(opts.approve || opts.auto_safe_tier1 || policy.autogc.auto_safe_tier1);
         if let Ok(wsl_rep) =
             crate::wsl_clean::run_wsl_safe_clean(policy, out_dir, wsl_dry, !opts.include_wsl)
         {
@@ -1195,11 +1191,11 @@ fn run_auto_gc_inner(
             "rustAnalyzer": ra_busy,
         }),
         drives: json!({
-            "cFreeBeforeGb": c_free,
-            "cFreeGb": c_after,
-            "rFreeBeforeGb": r_free.unwrap_or(0.0),
-            "rFreeGb": r_after.unwrap_or(0.0),
-            "rUsedGb": r_used_after,
+            "systemFreeBeforeGb": c_free,
+            "systemFreeGb": c_after,
+            "devFreeBeforeGb": r_free.unwrap_or(0.0),
+            "devFreeGb": r_after.unwrap_or(0.0),
+            "devUsedGb": r_used_after,
             "devSizeGb": r_size_after.unwrap_or(0.0),
             "dataDriveFreeGb": data_free,
             "dataWatermark": data_watermark,
@@ -1207,7 +1203,7 @@ fn run_auto_gc_inner(
             "watermarkBefore": watermark,
             "watermarkAfter": watermark_after,
         }),
-        r_drive_breakdown_gb: r_breakdown,
+        dev_drive_breakdown_gb: dev_breakdown,
         total_reclaimable_gb: round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
         pre_scan_summary: json!({
             "reclaimableGb": round_n((pending_bytes as f64 / 1_073_741_824.0) + total_reclaimed_mb / 1024.0, 2),
@@ -1305,10 +1301,10 @@ fn run_auto_gc_inner(
                 disk_reclaimed_mb: round_n(total_reclaimed_mb, 2),
                 by_drive_mb: by_drive,
                 by_category_mb: by_cat,
-                c_free_before_gb: Some(c_free),
-                c_free_after_gb: Some(c_after),
-                r_free_before_gb: r_free,
-                r_free_after_gb: r_after,
+                system_free_before_gb: Some(c_free),
+                system_free_after_gb: Some(c_after),
+                dev_free_before_gb: r_free,
+                dev_free_after_gb: r_after,
                 items: ledger_items,
                 ..Default::default()
             },

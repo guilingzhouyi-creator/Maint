@@ -90,8 +90,8 @@ impl ScanZone {
 pub struct ZoneAuditCacheEntry {
     pub scanned_utc: String,
     pub duration_ms: u64,
-    pub c_free_gb: Option<f64>,
-    pub r_free_gb: Option<f64>,
+    pub system_free_gb: Option<f64>,
+    pub dev_free_gb: Option<f64>,
     pub drive_free_gb: BTreeMap<String, f64>,
     pub usn_journal_id: Option<u64>,
     pub usn_next: Option<i64>,
@@ -104,13 +104,13 @@ pub struct ZoneAuditCacheEntry {
 pub struct ZoneAutoGcCacheEntry {
     pub scanned_utc: String,
     pub duration_ms: u64,
-    pub c_free_gb: Option<f64>,
-    pub r_free_gb: Option<f64>,
+    pub system_free_gb: Option<f64>,
+    pub dev_free_gb: Option<f64>,
     pub drive_free_gb: BTreeMap<String, f64>,
     pub usn_journal_id: Option<u64>,
     pub usn_next: Option<i64>,
     pub usn_lowest_valid: Option<i64>,
-    pub r_breakdown: BTreeMap<String, f64>,
+    pub dev_breakdown: BTreeMap<String, f64>,
     pub candidates: Vec<AutoGcCandidate>,
     pub sidecar: BTreeMap<String, Vec<String>>,
 }
@@ -218,13 +218,13 @@ impl DynamicZoneSelection {
 pub struct ZoneProbeInput<'a> {
     pub cfg: &'a ScanZoneCfg,
     pub now_utc: DateTime<Utc>,
-    pub c_free_gb: f64,
-    pub r_free_gb: Option<f64>,
+    pub system_free_gb: f64,
+    pub dev_free_gb: Option<f64>,
     pub force_all: bool,
     pub emergency: bool,
     pub defer_heavy: bool,
     pub has_dev_drive: bool,
-    pub c_usn_head: Option<UsnJournalHead>,
+    pub system_usn_head: Option<UsnJournalHead>,
 }
 
 fn read_sys_daemon_state_val(out_dir: &Path) -> Option<serde_json::Value> {
@@ -235,15 +235,15 @@ fn read_sys_daemon_state_val(out_dir: &Path) -> Option<serde_json::Value> {
 
 /// Read live NTFS USN journal cursor if elevated, falling back to High-IL `daemon-sys-state.json`.
 #[must_use]
-pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalHead> {
+pub fn resolve_system_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalHead> {
     if let Some(live) = query_ntfs_usn_head(sys_drive) {
         return Some(live);
     }
     let val = read_sys_daemon_state_val(out_dir)?;
-    let journal_id = val.get("cUsnJournalId")?.as_u64()?;
-    let next_usn = val.get("cNextUsn")?.as_i64()?;
+    let journal_id = val.get("systemUsnJournalId")?.as_u64()?;
+    let next_usn = val.get("systemUsnNext")?.as_i64()?;
     let lowest_valid_usn = val
-        .get("cLowestValidUsn")
+        .get("systemUsnLowestValid")
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(0);
     Some(UsnJournalHead {
@@ -253,13 +253,13 @@ pub fn resolve_c_usn_head(sys_drive: &str, out_dir: &Path) -> Option<UsnJournalH
     })
 }
 
-/// Read recent USN dirty parent directory prefixes published by High-IL `maintd-sys` (`cUsnDirtyPrefixes`).
+/// Read recent USN dirty parent directory prefixes published by High-IL `maintd-sys` (`systemUsnDirtyPrefixes`).
 #[must_use]
-pub fn resolve_c_usn_dirty_prefixes(out_dir: &Path) -> Vec<String> {
+pub fn resolve_system_usn_dirty_prefixes(out_dir: &Path) -> Vec<String> {
     let Some(val) = read_sys_daemon_state_val(out_dir) else {
         return Vec::new();
     };
-    val.get("cUsnDirtyPrefixes")
+    val.get("systemUsnDirtyPrefixes")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -271,8 +271,8 @@ pub fn resolve_c_usn_dirty_prefixes(out_dir: &Path) -> Vec<String> {
 
 pub trait ZoneMetaView {
     fn scanned_utc(&self) -> &str;
-    fn prev_c_free(&self) -> Option<f64>;
-    fn prev_r_free(&self) -> Option<f64>;
+    fn prev_system_free(&self) -> Option<f64>;
+    fn prev_dev_free(&self) -> Option<f64>;
     fn prev_usn_journal_id(&self) -> Option<u64>;
     fn prev_usn_next(&self) -> Option<i64>;
 }
@@ -281,11 +281,11 @@ impl ZoneMetaView for ZoneAuditCacheEntry {
     fn scanned_utc(&self) -> &str {
         &self.scanned_utc
     }
-    fn prev_c_free(&self) -> Option<f64> {
-        self.c_free_gb
+    fn prev_system_free(&self) -> Option<f64> {
+        self.system_free_gb
     }
-    fn prev_r_free(&self) -> Option<f64> {
-        self.r_free_gb
+    fn prev_dev_free(&self) -> Option<f64> {
+        self.dev_free_gb
     }
     fn prev_usn_journal_id(&self) -> Option<u64> {
         self.usn_journal_id
@@ -299,11 +299,11 @@ impl ZoneMetaView for ZoneAutoGcCacheEntry {
     fn scanned_utc(&self) -> &str {
         &self.scanned_utc
     }
-    fn prev_c_free(&self) -> Option<f64> {
-        self.c_free_gb
+    fn prev_system_free(&self) -> Option<f64> {
+        self.system_free_gb
     }
-    fn prev_r_free(&self) -> Option<f64> {
-        self.r_free_gb
+    fn prev_dev_free(&self) -> Option<f64> {
+        self.dev_free_gb
     }
     fn prev_usn_journal_id(&self) -> Option<u64> {
         self.usn_journal_id
@@ -346,8 +346,10 @@ const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
     (r"\vcpkg", ZONE_BIT_DEV_DRIVE),
     (r"\.nuget", ZONE_BIT_DEV_DRIVE),
     (r"\.bun", ZONE_BIT_DEV_DRIVE),
+    (r"\go-build", ZONE_BIT_DEV_DRIVE),
     // AI Agents zone
     (r"\.gemini", ZONE_BIT_AI_AGENTS),
+    (r"\.antigravity", ZONE_BIT_AI_AGENTS),
     (r"\.claude", ZONE_BIT_AI_AGENTS),
     (r"\.codex", ZONE_BIT_AI_AGENTS),
     (r"\.cursor", ZONE_BIT_AI_AGENTS),
@@ -364,8 +366,9 @@ const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
     ("playwright", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\edge\user data", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\chrome\user data", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\brave", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\code\cacheddata", ZONE_BIT_CACHES_BLINDSPOT),
-    (r"\code\crashpad", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\crashpad", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\discord\", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\npm-cache", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\pip\", ZONE_BIT_CACHES_BLINDSPOT),
@@ -543,14 +546,14 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
                     })
                     .unwrap_or(ttl + 1.0);
                 let prev_vol = if zone.uses_dev_drive {
-                    ent.prev_r_free()
+                    ent.prev_dev_free()
                 } else {
-                    ent.prev_c_free()
+                    ent.prev_system_free()
                 };
                 let cur_vol = if zone.uses_dev_drive {
-                    input.r_free_gb
+                    input.dev_free_gb
                 } else {
-                    Some(input.c_free_gb)
+                    Some(input.system_free_gb)
                 };
                 let d_vol = match (prev_vol, cur_vol) {
                     (Some(a), Some(b)) => (a - b).abs() >= delta_thresh,
@@ -568,7 +571,7 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
                     ((dirty_zone_mask & zone_id_dirty_bit(&zone.id)) != 0) || custom_prefix_hit;
                 let (usn_advanced, quiet, usn_byte_churn) = if !zone.uses_dev_drive {
                     match (
-                        input.c_usn_head,
+                        input.system_usn_head,
                         ent.prev_usn_journal_id(),
                         ent.prev_usn_next(),
                     ) {
@@ -589,7 +592,12 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
                         _ => (true, false, false),
                     }
                 } else {
-                    (true, false, false)
+                    // Dev Drives are commonly ReFS (no NTFS USN journal): rely on explicit prefix hits or volume delta rather than faking permanent USN churn.
+                    (
+                        custom_prefix_hit || zone_dirty_hit,
+                        !zone_dirty_hit && !d_vol,
+                        false,
+                    )
                 };
                 let dirty_wake =
                     zone_dirty_hit && elapsed >= EMERGENCY_CACHE_FLOOR_H && usn_advanced;
@@ -675,8 +683,8 @@ mod tests {
                 ZoneAuditCacheEntry {
                     scanned_utc: (now - Duration::hours(25)).to_rfc3339(),
                     duration_ms: 50,
-                    c_free_gb: Some(160.0),
-                    r_free_gb: Some(40.0),
+                    system_free_gb: Some(160.0),
+                    dev_free_gb: Some(40.0),
                     ..Default::default()
                 },
             );
@@ -689,13 +697,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(40.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(40.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         assert_eq!(p1.scan_zones, vec![ScanZone::OsTemp]);
@@ -712,13 +720,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(40.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(40.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         assert_eq!(p2.scan_zones, vec![ScanZone::DevDrive]);
@@ -740,13 +748,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(40.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(40.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: true,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         assert!(deferred.scan_zones.is_empty());
@@ -764,8 +772,8 @@ mod tests {
                 ZoneAuditCacheEntry {
                     scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
                     duration_ms: 50,
-                    c_free_gb: Some(160.0),
-                    r_free_gb: Some(40.0),
+                    system_free_gb: Some(160.0),
+                    dev_free_gb: Some(40.0),
                     ..Default::default()
                 },
             );
@@ -778,13 +786,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(38.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(38.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         assert_eq!(picked.scan_zones, vec![ScanZone::DevDrive]);
@@ -796,13 +804,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(18.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(18.0),
                 force_all: false,
                 emergency: true,
                 defer_heavy: true,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         assert_eq!(emerg.scan_zones.len(), 4);
@@ -810,7 +818,7 @@ mod tests {
         // Emergency with sub-120s fresh cache and unchanged volumes reuses cache instead of thrashing.
         for ent in cache.values_mut() {
             ent.scanned_utc = (now - Duration::seconds(20)).to_rfc3339();
-            ent.r_free_gb = Some(18.0);
+            ent.dev_free_gb = Some(18.0);
         }
         let emerg_fresh = select_interleaved_zones(
             &cache,
@@ -818,13 +826,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(18.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(18.0),
                 force_all: false,
                 emergency: true,
                 defer_heavy: true,
                 has_dev_drive: true,
-                c_usn_head: None,
+                system_usn_head: None,
             },
         );
         assert!(emerg_fresh.scan_zones.is_empty());
@@ -843,8 +851,8 @@ mod tests {
                 ZoneAuditCacheEntry {
                     scanned_utc: (now - Duration::hours(age_h)).to_rfc3339(),
                     duration_ms: 40,
-                    c_free_gb: Some(160.0),
-                    r_free_gb: Some(40.0),
+                    system_free_gb: Some(160.0),
+                    dev_free_gb: Some(40.0),
                     usn_journal_id: Some(777),
                     usn_next: Some(100_000),
                     findings: Vec::new(),
@@ -863,13 +871,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(40.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(40.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: Some(UsnJournalHead {
+                system_usn_head: Some(UsnJournalHead {
                     journal_id: 777,
                     next_usn: 100_512,
                     lowest_valid_usn: 0,
@@ -888,13 +896,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(40.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(40.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: Some(UsnJournalHead {
+                system_usn_head: Some(UsnJournalHead {
                     journal_id: 777,
                     next_usn: 100_000 + 40 * 1024 * 1024,
                     lowest_valid_usn: 0,
@@ -916,8 +924,8 @@ mod tests {
                 ZoneAuditCacheEntry {
                     scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
                     duration_ms: 25,
-                    c_free_gb: Some(160.0),
-                    r_free_gb: Some(40.0),
+                    system_free_gb: Some(160.0),
+                    dev_free_gb: Some(40.0),
                     usn_journal_id: Some(888),
                     usn_next: Some(50_000),
                     findings: Vec::new(),
@@ -934,13 +942,13 @@ mod tests {
             &ZoneProbeInput {
                 cfg: &cfg,
                 now_utc: now,
-                c_free_gb: 160.0,
-                r_free_gb: Some(40.0),
+                system_free_gb: 160.0,
+                dev_free_gb: Some(40.0),
                 force_all: false,
                 emergency: false,
                 defer_heavy: false,
                 has_dev_drive: true,
-                c_usn_head: Some(UsnJournalHead {
+                system_usn_head: Some(UsnJournalHead {
                     journal_id: 888,
                     next_usn: 51_024,
                     lowest_valid_usn: 0,

@@ -62,96 +62,72 @@ CREATE TABLE IF NOT EXISTS ledger_meta (
 );
 "#;
 
-/// Canonical persistent WAL SQLite path (`out_dir/analytics/sessions/usage-ledger.sqlite`),
-/// atomically moving an older split DB from `out_dir/analytics/usage-ledger.sqlite` on first access if absent.
+/// Canonical persistent WAL SQLite path (`out_dir/analytics/sessions/usage-ledger.sqlite`).
 #[must_use]
 pub fn usage_ledger_db_path(out_dir: &Path) -> PathBuf {
-    let outp = maint_core::OutPaths::new(out_dir);
-    let canonical = outp.usage_ledger_sqlite();
-    if !canonical.is_file() {
-        let legacy = outp.legacy_usage_ledger_sqlite();
-        if legacy.is_file() && legacy.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
-            if let Some(parent) = canonical.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::rename(&legacy, &canonical).is_ok() {
-                for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
-                    let leg_side = outp.analytics_dir().join(format!(
-                        "{}{ext}",
-                        maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
-                    ));
-                    let can_side = outp.analytics_sessions_dir().join(format!(
-                        "{}{ext}",
-                        maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
-                    ));
-                    if leg_side.is_file() {
-                        let _ = std::fs::rename(leg_side, can_side);
-                    }
-                }
-            } else if std::fs::copy(&legacy, &canonical).is_ok()
-                && canonical.metadata().map(|m| m.len()).unwrap_or(0) > 0
-            {
-                let _ = std::fs::remove_file(&legacy);
-                for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
-                    let leg_side = outp.analytics_dir().join(format!(
-                        "{}{ext}",
-                        maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
-                    ));
-                    let _ = std::fs::remove_file(leg_side);
-                }
-            }
-        }
-    }
-    canonical
+    maint_core::OutPaths::new(out_dir).usage_ledger_sqlite()
 }
 
-/// Detect an orphaned legacy `out_dir/analytics/usage-ledger.sqlite` once canonical DB is non-empty and newer/populated.
-#[must_use]
-pub fn superseded_legacy_ledger_bytes(out_dir: &Path) -> Option<(PathBuf, u64)> {
-    let outp = maint_core::OutPaths::new(out_dir);
-    let canonical = outp.usage_ledger_sqlite();
-    let legacy = outp.legacy_usage_ledger_sqlite();
-    let canon_meta = canonical.metadata().ok()?;
-    let leg_meta = legacy.metadata().ok()?;
-    if !canonical.is_file() || !legacy.is_file() || canon_meta.len() == 0 {
-        return None;
+/// Flush pending WAL frames safely back into the main SQLite database file (`PRAGMA wal_checkpoint(TRUNCATE)`).
+pub fn checkpoint_sqlite_wal_file(db_path: &Path) -> Result<()> {
+    if !db_path.is_file() || db_path.metadata().map(|m| m.len()).unwrap_or(0) < 100 {
+        return Ok(());
     }
-    let canon_new_or_eq = canon_meta
-        .modified()
-        .ok()
-        .zip(leg_meta.modified().ok())
-        .is_none_or(|(c_t, l_t)| c_t >= l_t);
-    if !canon_new_or_eq {
-        return None;
-    }
-    let mut total = leg_meta.len();
-    for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
-        let side = outp.analytics_dir().join(format!(
-            "{}{ext}",
-            maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
-        ));
-        total = total.saturating_add(side.metadata().map(|m| m.len()).unwrap_or(0));
-    }
-    Some((legacy, total))
+    let con = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    con.busy_timeout(Duration::from_millis(5000))?;
+    let _: (i32, i32, i32) = con.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
+    Ok(())
 }
 
-/// Safely reclaim an orphaned legacy `analytics/usage-ledger.sqlite` once `sessions/usage-ledger.sqlite` is active.
-pub fn cleanup_superseded_legacy_ledger(out_dir: &Path) -> u64 {
-    let Some((legacy, total_bytes)) = superseded_legacy_ledger_bytes(out_dir) else {
-        return 0;
+/// Losslessly merge all rows from a legacy flat `usage-ledger.sqlite` into the canonical ledger (`maint migrate`).
+pub fn merge_usage_ledger_sqlite(src_db: &Path, dst_db: &Path) -> Result<usize> {
+    if !src_db.is_file() {
+        return Ok(0);
+    }
+    let _ = checkpoint_sqlite_wal_file(src_db);
+    let dst_con = open_ledger(dst_db)?;
+    let meta_len = src_db.metadata().map(|m| m.len()).unwrap_or(0);
+    if meta_len < 100 {
+        return Ok(0);
+    }
+    let src_str = src_db.to_string_lossy().replace('\'', "''");
+    dst_con.execute_batch(&format!("ATTACH DATABASE '{src_str}' AS legacy_src;"))?;
+
+    let mut merged = 0usize;
+    let has_table = |tbl: &str| -> bool {
+        dst_con
+            .query_row(
+                "SELECT 1 FROM legacy_src.sqlite_master WHERE type='table' AND name=?1",
+                [tbl],
+                |_| Ok(()),
+            )
+            .is_ok()
     };
-    if std::fs::remove_file(&legacy).is_err() {
-        return 0;
+    if has_table("api_calls") {
+        merged += dst_con.execute(
+            "INSERT OR IGNORE INTO main.api_calls SELECT * FROM legacy_src.api_calls",
+            [],
+        )?;
     }
-    let outp = maint_core::OutPaths::new(out_dir);
-    for ext in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
-        let side = outp.analytics_dir().join(format!(
-            "{}{ext}",
-            maint_core::config::catalog::FILE_USAGE_LEDGER_SQLITE
-        ));
-        let _ = std::fs::remove_file(side);
+    if has_table("session_rollups") {
+        merged += dst_con.execute(
+            "INSERT OR IGNORE INTO main.session_rollups SELECT * FROM legacy_src.session_rollups",
+            [],
+        )?;
     }
-    total_bytes
+    if has_table("ledger_meta") {
+        let _ = dst_con.execute(
+            "INSERT OR IGNORE INTO main.ledger_meta SELECT * FROM legacy_src.ledger_meta",
+            [],
+        )?;
+    }
+    dst_con.execute_batch("DETACH DATABASE legacy_src; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(merged)
 }
 
 /// Open (or create/migrate) persistent WAL SQLite `usage-ledger.sqlite`.
@@ -198,10 +174,26 @@ pub fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Spawn `magpie.com usage --csv` cleanly with bounded timeout and UTF-8 capture.
+/// Spawn configured usage CLI (e.g. `magpie.com usage --csv`) cleanly with bounded timeout and UTF-8 capture.
 #[must_use]
-pub fn pull_magpie_usage_csv(magpie_bin: &str, window: &str, timeout_sec: f64) -> String {
-    let mut args = vec!["usage", "--csv"];
+pub fn pull_usage_csv_with_args(
+    magpie_bin: &str,
+    base_args: &[String],
+    window: &str,
+    timeout_sec: f64,
+) -> String {
+    let mut args: Vec<&str> = if base_args.is_empty() {
+        vec!["usage", "--csv"]
+    } else {
+        base_args
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    };
+    if args.is_empty() {
+        args.extend(["usage", "--csv"]);
+    }
     if window == "recent2d" {
         args.extend(["--days", "2"]);
     } else {
@@ -227,9 +219,16 @@ pub fn pull_magpie_usage_csv(magpie_bin: &str, window: &str, timeout_sec: f64) -
     }
 }
 
-pub fn pull_magpie_usage_incremental(
+/// Spawn `magpie.com usage --csv` cleanly with bounded timeout and UTF-8 capture.
+#[must_use]
+pub fn pull_magpie_usage_csv(magpie_bin: &str, window: &str, timeout_sec: f64) -> String {
+    pull_usage_csv_with_args(magpie_bin, &[], window, timeout_sec)
+}
+
+pub fn pull_magpie_usage_incremental_with_args(
     con: &Connection,
     magpie_bin: &str,
+    base_args: &[String],
     full_sync: bool,
 ) -> (String, String) {
     let now_s = now_unix_secs();
@@ -247,7 +246,7 @@ pub fn pull_magpie_usage_incremental(
         .unwrap_or(0.0);
     let need_full = full_sync || row_cnt == 0 || (now_s - last_full) >= 7.0 * 86_400.0;
     let win = if need_full { "all" } else { "recent2d" };
-    let csv_text = pull_magpie_usage_csv(magpie_bin, win, 25.0);
+    let csv_text = pull_usage_csv_with_args(magpie_bin, base_args, win, 25.0);
     if !csv_text.is_empty() && need_full {
         let stamp = format!("{now_s:.1}");
         let _ = con.execute(
@@ -256,6 +255,14 @@ pub fn pull_magpie_usage_incremental(
         );
     }
     (csv_text, win.to_owned())
+}
+
+pub fn pull_magpie_usage_incremental(
+    con: &Connection,
+    magpie_bin: &str,
+    full_sync: bool,
+) -> (String, String) {
+    pull_magpie_usage_incremental_with_args(con, magpie_bin, &[], full_sync)
 }
 
 fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
@@ -478,31 +485,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_ledger_migration_moves_db_and_cleanup_removes_superseded_duplicate() {
+    fn merge_usage_ledger_sqlite_losslessly_combines_rows_idempotently() {
         let td = tempfile::tempdir().ok();
         assert!(td.is_some());
         if let Some(dir) = td {
-            let out_dir = dir.path();
-            let legacy_dir = out_dir.join("analytics");
-            assert!(std::fs::create_dir_all(&legacy_dir).is_ok());
-            let legacy = legacy_dir.join("usage-ledger.sqlite");
-            assert!(std::fs::write(&legacy, b"sqlite-legacy-payload").is_ok());
+            let src_db = dir.path().join("legacy-usage-ledger.sqlite");
+            let dst_db = usage_ledger_db_path(dir.path());
+            let Ok(src_con) = open_ledger(&src_db) else {
+                return;
+            };
+            assert!(src_con
+                .execute(
+                    "INSERT INTO api_calls(call_key,ts,epoch,day,month,source,agent,model,provider,session,input_tokens,output_tokens) VALUES ('k1','2026-01-01T00:00:00Z',1767225600,'2026-01-01','2026-01','magpie','codex','gpt','openai','s1',10,20)",
+                    [],
+                )
+                .is_ok());
+            drop(src_con);
 
-            let canonical = usage_ledger_db_path(out_dir);
-            assert!(canonical.is_file());
-            assert!(
-                !legacy.exists(),
-                "rename migration must not leave duplicate"
-            );
-
-            assert!(std::fs::write(&legacy, b"stale-copy").is_ok());
-            std::thread::sleep(Duration::from_millis(15));
-            assert!(std::fs::write(&canonical, b"canonical-newer-payload").is_ok());
-            assert!(superseded_legacy_ledger_bytes(out_dir).is_some());
-            let reclaimed = cleanup_superseded_legacy_ledger(out_dir);
-            assert_eq!(reclaimed, 10);
-            assert!(!legacy.exists());
-            assert!(canonical.is_file());
+            let merged = merge_usage_ledger_sqlite(&src_db, &dst_db);
+            assert_eq!(merged.ok(), Some(1));
+            let merged_again = merge_usage_ledger_sqlite(&src_db, &dst_db);
+            assert_eq!(merged_again.ok(), Some(0));
+            assert!(dst_db.is_file());
         }
     }
 }

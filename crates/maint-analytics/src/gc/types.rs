@@ -39,14 +39,14 @@ pub struct GcLedgerEvent {
     pub vram_reclaimed_mb: f64,
     #[serde(rename = "orphansPruned")]
     pub orphans_pruned: i64,
-    #[serde(rename = "cFreeBeforeGb")]
-    pub c_free_before_gb: Option<f64>,
-    #[serde(rename = "cFreeAfterGb")]
-    pub c_free_after_gb: Option<f64>,
-    #[serde(rename = "rFreeBeforeGb")]
-    pub r_free_before_gb: Option<f64>,
-    #[serde(rename = "rFreeAfterGb")]
-    pub r_free_after_gb: Option<f64>,
+    #[serde(rename = "systemFreeBeforeGb")]
+    pub system_free_before_gb: Option<f64>,
+    #[serde(rename = "systemFreeAfterGb")]
+    pub system_free_after_gb: Option<f64>,
+    #[serde(rename = "devFreeBeforeGb")]
+    pub dev_free_before_gb: Option<f64>,
+    #[serde(rename = "devFreeAfterGb")]
+    pub dev_free_after_gb: Option<f64>,
     pub items: Vec<GcLedgerItem>,
     pub backfilled: bool,
 }
@@ -69,10 +69,10 @@ impl Default for GcLedgerEvent {
             mem_reclaimed_mb: 0.0,
             vram_reclaimed_mb: 0.0,
             orphans_pruned: 0,
-            c_free_before_gb: None,
-            c_free_after_gb: None,
-            r_free_before_gb: None,
-            r_free_after_gb: None,
+            system_free_before_gb: None,
+            system_free_after_gb: None,
+            dev_free_before_gb: None,
+            dev_free_after_gb: None,
             items: Vec::new(),
             backfilled: false,
         }
@@ -154,10 +154,10 @@ pub struct GcDailyPoint {
     #[serde(rename = "cumMemVramGb")]
     pub cum_mem_vram_gb: f64,
     pub orphans: i64,
-    #[serde(rename = "cFreeEndGb")]
-    pub c_free_end_gb: Option<f64>,
-    #[serde(rename = "rFreeEndGb")]
-    pub r_free_end_gb: Option<f64>,
+    #[serde(rename = "systemFreeEndGb")]
+    pub system_free_end_gb: Option<f64>,
+    #[serde(rename = "devFreeEndGb")]
+    pub dev_free_end_gb: Option<f64>,
     pub traces: Vec<String>,
 }
 
@@ -174,10 +174,10 @@ pub struct GcRecentRun {
     pub mem_mb: f64,
     #[serde(rename = "vramMb")]
     pub vram_mb: f64,
-    #[serde(rename = "cFree")]
-    pub c_free: String,
-    #[serde(rename = "rFree")]
-    pub r_free: String,
+    #[serde(rename = "systemFree")]
+    pub system_free: String,
+    #[serde(rename = "devFree")]
+    pub dev_free: String,
     #[serde(rename = "topItems")]
     pub top_items: String,
     #[serde(rename = "opId")]
@@ -236,10 +236,10 @@ pub struct GcSummary {
     pub last_24h_mem_gb: f64,
     #[serde(rename = "last7dMemGb")]
     pub last_7d_mem_gb: f64,
-    #[serde(rename = "liveCFreeGb")]
-    pub live_c_free_gb: Option<f64>,
-    #[serde(rename = "liveRFreeGb")]
-    pub live_r_free_gb: Option<f64>,
+    #[serde(rename = "liveSystemFreeGb")]
+    pub live_system_free_gb: Option<f64>,
+    #[serde(rename = "liveDevFreeGb")]
+    pub live_dev_free_gb: Option<f64>,
     pub watermark: String,
     #[serde(rename = "pendingSafeGb")]
     pub pending_safe_gb: Option<f64>,

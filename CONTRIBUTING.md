@@ -22,6 +22,8 @@ Thank you for contributing to **Maint** *(formerly `pc-maintenance-rs`)*. Becaus
    - Keep `0.x` releases conservative (`PATCH` `0.13.Y -> 0.13.(Y+1)` by default). Only cross-crate `feat` milestones touching `>= 3` runtime crates or public contracts (`cli_args.rs`, `mcp_server.rs`, `policy.rs`, `rules.rs` + `>= 250` LOC) classify as `medium` (`MINOR`, opt-in via `--follow-commits`/`--bump-minor`); breaking removals (`!` / `BREAKING CHANGE`) classify as `large` (`MAJOR`, requiring `--confirm-major`).
 6. **Documentation Contract Compliance**:
    Keep all Markdown files UTF-8 without BOM, free of `TODO`/`TBD`/`FIXME` placeholders and `file:///` URIs, and update matching `*.md` / `*.zh-CN.md` pairs when changing public behavior, CLI flags, or MCP tools.
+7. **Compatibility Sunset Gate (`T1–T4` Monotonic Ratchet)**:
+   Never add unregistered `#[serde(alias)]`, runtime dual-read storage fallbacks, retired `PC-Maintenance`/`PCMaint` identifiers, or drive/proxy-coupled keys (`cFreeGb`/`rFreeGb`/`clashOnline`) outside `COMPAT_REGISTRY` (`crates/maint-core/src/compat.rs`). Reaching TTL (`sunset_ver`) or threshold limits fails `ssot_drift`, `maint-dev compat gate`, `maint-dev git push`, and CI closed until data migration (`maint migrate`) and removal finish. See [`docs/compat-policy.md`](docs/compat-policy.md).
 
 ---
 
@@ -49,8 +51,9 @@ cargo build --release --locked -p maint-cli --bin maint --features mimalloc-allo
 cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
 cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
-# 4. Run full pre-push verification gate & webhook-safe single-tag push
+# 4. Run full pre-push verification gate, compat sunset gate & benchmark check
 .\target\release\maint-dev.exe git preflight --full
+.\target\release\maint-dev.exe compat gate --format json
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
 # 5. Sandbox or host verify-prod + docs-verify (use your initialized <MAINT_HOME>)

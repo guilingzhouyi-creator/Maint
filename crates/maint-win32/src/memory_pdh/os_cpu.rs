@@ -635,21 +635,37 @@ pub fn evaluate_low_priority_standby_rescue(
         4.0
     };
     let commit_trigger = commit_pct >= cfg.resolved_standby_rescue_commit_pct();
-    let standby_tight = lists.standby_total_gb < sb_warn || commit_trigger;
+    let total_sb = (low_prio_gb + high_prio_gb).max(0.01);
+    let share = low_prio_gb / total_sb;
+    let effective_low_gb = if lists.standby_priority_pages.iter().any(|&p| p > 0) {
+        let p0_gb = round_n(lists.standby_priority_pages[0] as f64 * page_to_gb, 3);
+        if p0_gb > 0.0 {
+            p0_gb.max(low_prio_gb * 0.5)
+        } else {
+            low_prio_gb
+        }
+    } else {
+        low_prio_gb
+    };
+    // Guard narrow 2..4GB dead-zone by allowing cold Priority-0-dominated Type-B bloat when commit >= 72%.
+    let cold_type_b_bloat = low_prio_gb >= sb_warn * 1.5
+        && free_zero_gb < max_fz * 0.5
+        && share >= 0.70
+        && commit_pct >= 72.0;
+    let standby_tight = lists.standby_total_gb < sb_warn || commit_trigger || cold_type_b_bloat;
     if !standby_tight {
         return mk(
             false,
             Some(StandbyRescueSkipReason::HighCommitOrStandbyHealthy),
         );
     }
-    if low_prio_gb < cfg.resolved_standby_rescue_min_low_prio_gb() {
+    if effective_low_gb < cfg.resolved_standby_rescue_min_low_prio_gb() {
         return mk(
             false,
             Some(StandbyRescueSkipReason::InsufficientLowPriorityStandby),
         );
     }
-    let total_sb = (low_prio_gb + high_prio_gb).max(0.01);
-    if (low_prio_gb / total_sb) < 0.60 {
+    if share < 0.60 {
         return mk(
             false,
             Some(StandbyRescueSkipReason::LowPriorityShareTooSmall),

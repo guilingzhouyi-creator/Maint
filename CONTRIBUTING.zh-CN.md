@@ -21,6 +21,8 @@
    - `0.x` 阶段严格保持保守版本号演进（默认 `PATCH` 递进 `0.13.Y -> 0.13.(Y+1)`）：文档、CI、局部优化与重构判为 `small` (`PATCH`)；跨 `>= 3` 个运行时 Crate 或涉及 `cli_args`/`mcp_server`/`policy`/`rules` 公共契约且 `>= 250` 行的 `feat` 才判为 `medium`（仅显式 `--follow-commits`/`--bump-minor` 升 `MINOR`）；破坏性移除（`!` / `BREAKING CHANGE`）判为 `large`（须显式 `--confirm-major`）。
 6. **文档卫生与双语同步**：
    全部 Markdown 须保持无 BOM UTF-8、零占位词（禁止 `TODO`/`TBD`/`FIXME`/`待补`）、禁止硬编码 `file:///` URI；改动 CLI/MCP/规则契约时请同步更新对应 `*.md` 与 `*.zh-CN.md`。
+7. **兼容性最大阈值清理门禁（`T1–T4` 单调棘轮）**：
+   严禁在 `COMPAT_REGISTRY`（`crates/maint-core/src/compat.rs`）之外引入未登记的 `#[serde(alias)]`、热路径双读退化、`PC-Maintenance`/`PCMaint` 遗留标识或盘符/代理强耦合字段（`cFreeGb`/`rFreeGb`/`clashOnline`）。兼容层触达上限或 `sunset_ver` 到期即触发 Fail-Closed 阻断，须先运行 `maint migrate` 无损迁移再物理删净并下调预算上限。详见 [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md)。
 
 ---
 
@@ -48,8 +50,9 @@ cargo build --release --locked -p maint-cli --bin maint --features mimalloc-allo
 cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
 cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
-# 4. 推前全套门禁预检与三层防退化基准校验
+# 4. 推前全套门禁预检、兼容性清理门禁与三层防退化基准校验
 .\target\release\maint-dev.exe git preflight --full
+.\target\release\maint-dev.exe compat gate --format json
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
 # 5. 文档契约校验与生产部署校验（将 <MAINT_HOME> 替换为初始化主目录）

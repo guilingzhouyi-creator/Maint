@@ -145,7 +145,7 @@ struct UserStateSnap<'a> {
     uptime_sec: u64,
     status: &'a str,
     proxy_active: bool,
-    clash_online: Option<bool>,
+    proxy_online: Option<bool>,
     last_exit_ip: &'a str,
     target_win_tz: Option<&'a str>,
     boot_time_utc: &'a str,
@@ -170,8 +170,8 @@ struct UserStateRecord<'a> {
     status: &'a str,
     #[serde(rename = "proxyActive")]
     proxy_active: bool,
-    #[serde(rename = "clashOnline")]
-    clash_online: Option<bool>,
+    #[serde(rename = "proxyOnline")]
+    proxy_online: Option<bool>,
     #[serde(rename = "lastExitIp")]
     last_exit_ip: &'a str,
     #[serde(rename = "targetWinTz")]
@@ -205,7 +205,7 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         uptime_sec: snap.uptime_sec,
         status: snap.status,
         proxy_active: snap.proxy_active,
-        clash_online: snap.clash_online,
+        proxy_online: snap.proxy_online,
         last_exit_ip: snap.last_exit_ip,
         target_win_tz: snap.target_win_tz,
         current_win_tz: query_current_windows_tz(),
@@ -369,12 +369,12 @@ fn main() {
         false,
     );
     let power_resumed_wake = create_named_event_or_exit(
-        &format!(r"Local\PCMaintUserPowerWake_{}", std::process::id()),
+        &format!(r"Local\MaintUserPowerWake_{}", std::process::id()),
         maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
         false,
     );
     let net_change_wake = create_named_event_or_exit(
-        &format!(r"Local\PCMaintUserNetChange_{}", std::process::id()),
+        &format!(r"Local\MaintUserNetChange_{}", std::process::id()),
         maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
         false,
     );
@@ -490,7 +490,7 @@ fn main() {
             uptime_sec: 0,
             status: "online",
             proxy_active,
-            clash_online: None,
+            proxy_online: None,
             last_exit_ip: "",
             target_win_tz: None,
             boot_time_utc: &boot_time_utc,
@@ -546,15 +546,48 @@ fn main() {
         .boot_spike_window_min
         .saturating_mul(60);
     let mut boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
-    let _eco_qos = maint_win32::ProcessEcoQosGuard::enter(policy.runtime_monitoring.worker_eco_qos);
+    let mut eco_qos = Some(maint_win32::ProcessEcoQosGuard::enter(
+        policy.runtime_monitoring.worker_eco_qos,
+    ));
+    let gov_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gov_done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gov_rec_sec = Arc::new(std::sync::atomic::AtomicU64::new(gov_interval_sec));
 
     while !stop_requested() {
         let now_wall = chrono::Utc::now();
         let wall_jump_sec = (now_wall - last_loop_wall).num_seconds();
         last_loop_wall = now_wall;
-        let power_resumed = take_wake_requested()
-            || wall_jump_sec >= policy.daemon_schedule.resolved_power_resume_wall_jump_sec();
+        let wall_wake =
+            wall_jump_sec >= policy.daemon_schedule.resolved_power_resume_wall_jump_sec();
+        if wall_wake {
+            maint_win32::sys_info::record_power_wake_now();
+        }
+        let power_resumed = take_wake_requested() || wall_wake;
         let mut state_changed = power_resumed;
+
+        if gov_done_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let (_, up_min_now, _) = maint_win32::sys_info::query_os_boot_and_uptime();
+            let up_sec_now = (up_min_now * 60.0).max(0.0) as u64;
+            let rec_sec = gov_rec_sec
+                .load(std::sync::atomic::Ordering::Acquire)
+                .max(30);
+            active_gov_iv_sec = compute_boot_adaptive_interval_sec(
+                boot_spike_win_sec,
+                up_sec_now,
+                boot_spike_iv,
+                rec_sec,
+            );
+            let step = std::time::Duration::from_secs(active_gov_iv_sec);
+            let after_tick = Instant::now();
+            next_gov_at = if after_tick.saturating_duration_since(next_gov_at) >= step {
+                after_tick + step
+            } else {
+                next_gov_at + step
+            };
+            wall_next_gov_at =
+                chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
+            state_changed = true;
+        }
 
         let reload_iv = policy.hot_reload.resolved_check_interval_sec();
         if policy.hot_reload.enabled
@@ -654,6 +687,10 @@ fn main() {
                     );
                     maint_core::global_io_buffer_pool()
                         .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
+                    drop(eco_qos.take());
+                    eco_qos = Some(maint_win32::ProcessEcoQosGuard::enter(
+                        policy.runtime_monitoring.worker_eco_qos,
+                    ));
                     if prev_up != upstream_port
                         || prev_active != proxy_active
                         || prev_env != env_cascade_enabled
@@ -1084,6 +1121,7 @@ fn main() {
         let now_tick = Instant::now();
         let now_gov_wall = chrono::Utc::now();
         if !args.skip_governor
+            && !gov_in_flight.load(std::sync::atomic::Ordering::Acquire)
             && (wake_triggered || now_tick >= next_gov_at || now_gov_wall >= wall_next_gov_at)
             && main_dir.join(r"config\policy.json").is_file()
         {
@@ -1094,42 +1132,83 @@ fn main() {
             } else {
                 "scheduled"
             };
-            let rep_res = run_runtime_governor(&GovernorOpts {
-                main_dir: &main_dir,
-                out_dir_override: None,
-                reason: gov_reason,
-                dry_run: args.dry_run,
-                force_memcache_report: false,
-                force_log_distill: false,
-                skip_wsl: false,
-                wsl_only: false,
-                inference_only: false,
-                immediate_if_idle: false,
-            });
-            let (_, up_min_now, _) = maint_win32::sys_info::query_os_boot_and_uptime();
-            let up_sec_now = (up_min_now * 60.0).max(0.0) as u64;
-            let rec_sec = rep_res
-                .as_ref()
-                .map_or(gov_interval_sec, |r| r.recommended_next_sec.max(30));
-            active_gov_iv_sec = compute_boot_adaptive_interval_sec(
-                boot_spike_win_sec,
-                up_sec_now,
-                boot_spike_iv,
-                rec_sec,
-            );
-            let step = std::time::Duration::from_secs(active_gov_iv_sec);
-            let after_tick = Instant::now();
-            next_gov_at = if wake_triggered
-                || power_resumed
-                || after_tick.saturating_duration_since(next_gov_at) >= step
-            {
-                after_tick + step
+            if args.once {
+                let rep_res = run_runtime_governor(&GovernorOpts {
+                    main_dir: &main_dir,
+                    out_dir_override: None,
+                    reason: gov_reason,
+                    dry_run: args.dry_run,
+                    force_memcache_report: false,
+                    force_log_distill: false,
+                    skip_wsl: false,
+                    wsl_only: false,
+                    inference_only: false,
+                    immediate_if_idle: false,
+                });
+                let (_, up_min_now, _) = maint_win32::sys_info::query_os_boot_and_uptime();
+                let up_sec_now = (up_min_now * 60.0).max(0.0) as u64;
+                let rec_sec = rep_res
+                    .as_ref()
+                    .map_or(gov_interval_sec, |r| r.recommended_next_sec.max(30));
+                active_gov_iv_sec = compute_boot_adaptive_interval_sec(
+                    boot_spike_win_sec,
+                    up_sec_now,
+                    boot_spike_iv,
+                    rec_sec,
+                );
+                let step = std::time::Duration::from_secs(active_gov_iv_sec);
+                let after_tick = Instant::now();
+                next_gov_at = if wake_triggered
+                    || power_resumed
+                    || after_tick.saturating_duration_since(next_gov_at) >= step
+                {
+                    after_tick + step
+                } else {
+                    next_gov_at + step
+                };
+                wall_next_gov_at =
+                    chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
+                state_changed = true;
             } else {
-                next_gov_at + step
-            };
-            wall_next_gov_at =
-                chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
-            state_changed = true;
+                gov_in_flight.store(true, std::sync::atomic::Ordering::Release);
+                let g_main_dir = main_dir.clone();
+                let g_dry = args.dry_run;
+                let g_fallback_iv = gov_interval_sec;
+                let g_in_flight = Arc::clone(&gov_in_flight);
+                let g_done = Arc::clone(&gov_done_flag);
+                let g_rec = Arc::clone(&gov_rec_sec);
+                let spawn_res = std::thread::Builder::new()
+                    .name("maint-gov-tick".to_owned())
+                    .spawn(move || {
+                        let rep_res = run_runtime_governor(&GovernorOpts {
+                            main_dir: &g_main_dir,
+                            out_dir_override: None,
+                            reason: gov_reason,
+                            dry_run: g_dry,
+                            force_memcache_report: false,
+                            force_log_distill: false,
+                            skip_wsl: false,
+                            wsl_only: false,
+                            inference_only: false,
+                            immediate_if_idle: false,
+                        });
+                        let rec = rep_res
+                            .as_ref()
+                            .map_or(g_fallback_iv, |r| r.recommended_next_sec.max(30));
+                        g_rec.store(rec, std::sync::atomic::Ordering::Release);
+                        g_done.store(true, std::sync::atomic::Ordering::Release);
+                        g_in_flight.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                if spawn_res.is_err() {
+                    gov_in_flight.store(false, std::sync::atomic::Ordering::Release);
+                } else {
+                    // Advance next_gov_at tentatively while async worker executes.
+                    let step = std::time::Duration::from_secs(active_gov_iv_sec);
+                    next_gov_at = Instant::now() + step;
+                    wall_next_gov_at =
+                        chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
+                }
+            }
         }
 
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
@@ -1139,7 +1218,7 @@ fn main() {
                     uptime_sec: started_at.elapsed().as_secs(),
                     status: "online",
                     proxy_active,
-                    clash_online: last_clash_state,
+                    proxy_online: last_clash_state,
                     last_exit_ip: &last_exit_ip,
                     target_win_tz: target_win_tz.as_deref(),
                     boot_time_utc: &boot_time_utc,
@@ -1160,7 +1239,7 @@ fn main() {
                 &tz_log,
                 "INFO",
                 &format!(
-                    "event=heartbeat uptime_min={} proxy_active={proxy_active} clash_up={port_alive} bridge={bridge_ok} gov_iv_sec={active_gov_iv_sec} gen={cfg_generation} exit_ip='{last_exit_ip}' tz={}",
+                    "event=heartbeat uptime_min={} proxy_active={proxy_active} proxy_up={port_alive} bridge={bridge_ok} gov_iv_sec={active_gov_iv_sec} gen={cfg_generation} exit_ip='{last_exit_ip}' tz={}",
                     started_at.elapsed().as_secs() / 60,
                     query_current_windows_tz()
                 ),
@@ -1190,6 +1269,14 @@ fn main() {
             .unwrap_or(u32::MAX);
             wait_ms = wait_ms.min(confirm_ms.max(1000));
         }
+        if !args.skip_governor && !gov_in_flight.load(std::sync::atomic::Ordering::Acquire) {
+            let rem_ms = next_gov_at
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            let clamped = u32::try_from(rem_ms).unwrap_or(u32::MAX).max(500);
+            wait_ms = wait_ms.min(clamped);
+        }
+        let _keep_eco_qos = &eco_qos;
         let wait_rc = NamedEvent::wait_any(
             &[
                 &stop_ev,
@@ -1235,7 +1322,7 @@ fn main() {
             uptime_sec: started_at.elapsed().as_secs(),
             status: "stopped",
             proxy_active,
-            clash_online: Some(false),
+            proxy_online: Some(false),
             last_exit_ip: &last_exit_ip,
             target_win_tz: target_win_tz.as_deref(),
             boot_time_utc: &boot_time_utc,

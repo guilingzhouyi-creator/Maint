@@ -710,7 +710,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .is_some_and(|d| d.join("README.md").is_file());
         if !overlay_has_readme && !opts.target_home.join("README.md").is_file() {
             let readme_stage = stage_dir.join("README.md");
-            let stub_readme = "# PC-Maintenance Runtime Home\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
+            let stub_readme = "# Maint Runtime Home\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
             write_atomic_utf8(&readme_stage, stub_readme)?;
             sync_pairs.push(SyncPair {
                 src: readme_stage.display().to_string(),
@@ -843,7 +843,9 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     if !opts.target_home.join(catalog::REL_POLICY_JSON).is_file() {
         let mut cap = probe_capabilities(Some(stage_dir), opts.out_dir_override.as_deref());
         cap.maint_home = opts.target_home.display().to_string();
-        cap.out_dir = r"%LOCALAPPDATA%\PC-Maintenance".to_owned();
+        if cap.out_dir.trim().is_empty() {
+            cap.out_dir = maint_core::config::DEFAULT_OUT_DIR.to_owned();
+        }
         let _ = init_maint_home(stage_dir, &cap, true)?;
         for cfg_name in catalog::CORE_CONFIG_FILES {
             sync_pairs.push(SyncPair {
@@ -906,15 +908,13 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
     if cleanup_legacy {
-        for shim in catalog::LEGACY_HOME_SHIMS {
-            if opts.target_home.join(shim).is_file() {
-                remove_files.push((*shim).to_owned());
-            }
+        let shim = "Invoke-Audit.ps1";
+        if opts.target_home.join(shim).is_file() {
+            remove_files.push(shim.to_owned());
         }
-        for dir in catalog::LEGACY_HOME_DIRS {
-            if opts.target_home.join(dir).is_dir() {
-                remove_dirs.push((*dir).to_owned());
-            }
+        let dir = "actions";
+        if opts.target_home.join(dir).is_dir() {
+            remove_dirs.push(dir.to_owned());
         }
     }
 
@@ -1069,12 +1069,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         let shim_dir = opts
             .out_dir_override
             .clone()
-            .unwrap_or_else(|| PathBuf::from(expand_env_vars(r"%LOCALAPPDATA%\PC-Maintenance")));
-        for shim in catalog::LEGACY_OUT_SHIMS {
-            let local_shim = shim_dir.join(shim);
-            if local_shim.is_file() {
-                let _ = fs::remove_file(&local_shim);
-            }
+            .unwrap_or_else(|| PathBuf::from(expand_env_vars(maint_core::config::DEFAULT_OUT_DIR)));
+        let local_shim = shim_dir.join("Invoke-AutoGc.ps1");
+        if local_shim.is_file() {
+            let _ = fs::remove_file(&local_shim);
         }
     }
 
@@ -1082,11 +1080,25 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .target_home
         .join(catalog::REL_BIN_DIR)
         .join("maint.exe");
-    let _ = hidden_command(&deployed_maint)
+    match hidden_command(&deployed_maint)
         .args(["--home"])
         .arg(&opts.target_home)
         .args(["schema", "audit"])
-        .output();
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            return Err(maint_core::error::MaintError::ExternalCommand {
+                cmd: format!("{} schema audit", deployed_maint.display()),
+                exit_code: o.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+            }
+            .into());
+        }
+        Err(e) => {
+            return Err(maint_core::error::MaintError::Io(e).into());
+        }
+    }
 
     let pol_after = maint_core::global_policy_pool()
         .force_reload(&opts.target_home)

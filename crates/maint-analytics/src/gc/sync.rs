@@ -214,8 +214,8 @@ pub fn sync_maint_gc_history(
                 disk_reclaimed_mb: round_n(tot_mb, 2),
                 by_drive_mb: normalize_double_map(&by_drv),
                 by_category_mb: normalize_double_map(&by_cat),
-                c_free_before_gb: c_b,
-                c_free_after_gb: c_a,
+                system_free_before_gb: c_b,
+                system_free_after_gb: c_a,
                 items,
                 backfilled: true,
                 ..Default::default()
@@ -286,8 +286,8 @@ pub fn sync_maint_gc_history(
                 disk_reclaimed_mb: round_n(tot_mb, 2),
                 by_drive_mb: normalize_double_map(&by_drv),
                 by_category_mb: normalize_double_map(&by_cat),
-                c_free_before_gb: c_b,
-                r_free_before_gb: r_b,
+                system_free_before_gb: c_b,
+                dev_free_before_gb: r_b,
                 items,
                 backfilled: true,
                 ..Default::default()
@@ -363,7 +363,7 @@ pub fn sync_maint_gc_history(
                 disk_reclaimed_mb: round_n(tot_mb, 2),
                 by_drive_mb: normalize_double_map(&by_drv),
                 by_category_mb: normalize_double_map(&by_cat),
-                c_free_after_gb: c_a,
+                system_free_after_gb: c_a,
                 items,
                 backfilled: true,
                 ..Default::default()

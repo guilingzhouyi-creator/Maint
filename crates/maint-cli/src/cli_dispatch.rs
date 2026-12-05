@@ -492,16 +492,20 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 return Ok(0);
             }
             let run_mode = if g_dry { "dry-run" } else { eff_mode };
-            let res = run_unified_pipeline(&UnifiedPipelineOpts {
-                mode: run_mode,
-                home: &home,
-                out_dir: &out_dir,
-                policy_cfg: &policy.gemini_governance,
-                main_dir: Some(main_dir),
-                policy: Some(&policy),
-                skip_magpie,
-                magpie_csv_file: None,
-                full_ledger_sync,
+            let mtx =
+                maint_core::sync::named_mutex_key(maint_core::config::catalog::IPC_MUTEX_DISTILL);
+            let res = maint_win32::sync::with_named_mutex(&mtx, 15_000, || {
+                run_unified_pipeline(&UnifiedPipelineOpts {
+                    mode: run_mode,
+                    home: &home,
+                    out_dir: &out_dir,
+                    policy_cfg: &policy.gemini_governance,
+                    main_dir: Some(main_dir),
+                    policy: Some(&policy),
+                    skip_magpie,
+                    magpie_csv_file: None,
+                    full_ledger_sync,
+                })
             })?;
             if !g_quiet {
                 print_value(&res, g_fmt, json_only || g_agent)?;

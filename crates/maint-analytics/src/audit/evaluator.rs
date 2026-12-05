@@ -3,7 +3,7 @@ use super::runner::{AuditConstraintRow, AuditScope};
 use crate::logs::LogAnalyticsReport;
 use crate::memcache::BuiltMemCacheReport;
 use chrono::{DateTime, Utc};
-use maint_core::config::{expand_env_vars, or_pos_f64, or_pos_u32, LoggingPolicy, Policy};
+use maint_core::config::{expand_env_vars, or_pos_u32, LoggingPolicy, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick, WinProcessInfo};
@@ -209,7 +209,7 @@ where
         format!("wildcardViolationsEmpty={wild_ok}"),
     );
     let clash_on = nv_val
-        .get("clashOnline")
+        .get("proxyOnline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let bridge_expected = nv_val
@@ -432,11 +432,11 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             ),
         );
 
-        let q_per_core = or_pos_f64(policy.thresholds.m7_queue_per_core_warn, 2.0);
+        let q_per_core = policy.thresholds.resolved_m7_queue_per_core_warn();
         let cpu_lim = f64::from(cpu_hw.logical_procs) * q_per_core;
-        let dpc_lim = or_pos_f64(policy.thresholds.m7_dpc_warn_pct, 15.0);
-        let cpu_warn = or_pos_f64(policy.thresholds.m7_cpu_warn_pct, 85.0);
-        let clk_floor = or_pos_f64(policy.thresholds.m7_clock_throttle_ratio, 0.55);
+        let dpc_lim = policy.thresholds.resolved_m7_dpc_warn_pct();
+        let cpu_warn = policy.thresholds.resolved_m7_cpu_warn_pct();
+        let clk_floor = policy.thresholds.resolved_m7_clock_throttle_ratio();
         let cpu_ok = (q_len as f64) < cpu_lim
             && (intr_pct + dpc_pct) < dpc_lim
             && (load_pct < cpu_warn || clk_ratio >= clk_floor);
@@ -450,9 +450,9 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             ),
         );
 
-        let gpu_warn_c = or_pos_f64(policy.thresholds.m8_temp_warn_c, 85.0);
-        let gpu_high_c = or_pos_f64(policy.thresholds.m8_temp_high_c, 92.0);
-        let vram_warn = or_pos_f64(policy.thresholds.m8_vram_warn_pct, 95.0);
+        let gpu_warn_c = policy.thresholds.resolved_m8_temp_warn_c();
+        let gpu_high_c = policy.thresholds.resolved_m8_temp_high_c();
+        let vram_warn = policy.thresholds.resolved_m8_vram_warn_pct();
         let bad_adp = adapters_v
             .iter()
             .filter(|a| !a.status.eq_ignore_ascii_case("OK"))
@@ -476,11 +476,11 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             format!("Temp={temp_disp}C, BadAdp={bad_adp}"),
         );
 
-        let disk_q_lim = or_pos_u32(policy.thresholds.m9_disk_queue_warn, 6);
-        let disk_lat_lim = or_pos_f64(policy.thresholds.m9_disk_latency_warn_ms, 35.0);
-        let disk_busy_lim = or_pos_f64(policy.thresholds.m9_disk_busy_warn_pct, 90.0);
-        let vol_pct_lim = or_pos_f64(policy.thresholds.m9_vol_free_warn_pct, 8.0);
-        let vol_gb_lim = or_pos_f64(policy.thresholds.m9_vol_free_min_gb, 20.0);
+        let disk_q_lim = policy.thresholds.resolved_m9_disk_queue_warn();
+        let disk_lat_lim = policy.thresholds.resolved_m9_disk_latency_warn_ms();
+        let disk_busy_lim = policy.thresholds.resolved_m9_disk_busy_warn_pct();
+        let vol_pct_lim = policy.thresholds.resolved_m9_vol_free_warn_pct();
+        let vol_gb_lim = policy.thresholds.resolved_m9_vol_free_min_gb();
         let low_vol = volumes.iter().any(|v| {
             v.size_gb > 0.0
                 && (v.free_gb / v.size_gb * 100.0) < vol_pct_lim
@@ -488,31 +488,44 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         });
         let bad_disks = phys_disks
             .iter()
-            .filter(|d| !d.health.eq_ignore_ascii_case("Healthy"))
+            .filter(|d| {
+                !d.health.eq_ignore_ascii_case("Healthy")
+                    || d.read_errors_uncorrected.is_some_and(|e| e > 0)
+            })
             .count();
+        let disk_hot_c = policy.hardware_guard.nvme_temp_defer_c.max(65);
+        let max_disk_c = phys_disks.iter().filter_map(|d| d.temperature_c).max();
+        let disk_thermal_bad = max_disk_c.is_some_and(|t| t >= disk_hot_c);
         let disk3_ok = bad_disks == 0
+            && !disk_thermal_bad
             && !low_vol
             && max_q < disk_q_lim
             && max_lat < disk_lat_lim
             && max_busy <= disk_busy_lim;
         let disk3_esc = (bad_disks > 0).then_some("S3_HIGH");
+        let temp_note = max_disk_c
+            .map(|t| format!(", MaxDiskC={t}C"))
+            .unwrap_or_default();
         emit(
             "CON-DISK-03",
             disk3_ok,
             disk3_esc,
             format!(
-                "Phys={}/{}, MaxBusy={max_busy}%, MaxQ={max_q}, MaxLat={max_lat}ms, LowVol={low_vol}",
+                "Phys={}/{}, MaxBusy={max_busy}%, MaxQ={max_q}, MaxLat={max_lat}ms{temp_note}, LowVol={low_vol}",
                 phys_disks.len() - bad_disks,
                 phys_disks.len()
             ),
         );
 
-        let ag_disk_lim = or_pos_f64(policy.gemini_governance.healthy_all_agents_disk_gb, 15.0);
-        let ag_uncomp_lim = or_pos_f64(
-            policy.gemini_governance.healthy_uncompressed_cold_mb,
-            1536.0,
-        );
-        let ag_recl_lim = or_pos_f64(policy.gemini_governance.healthy_reclaimable_safe_mb, 1536.0);
+        let ag_disk_lim = policy
+            .gemini_governance
+            .resolved_healthy_all_agents_disk_gb();
+        let ag_uncomp_lim = policy
+            .gemini_governance
+            .resolved_healthy_uncompressed_cold_mb();
+        let ag_recl_lim = policy
+            .gemini_governance
+            .resolved_healthy_reclaimable_safe_mb();
         let ag_ok = agent_phys_gb.unwrap_or(0.0) <= ag_disk_lim
             && uncomp_cold_mb <= ag_uncomp_lim
             && safe_recl_mb <= ag_recl_lim;
@@ -757,7 +770,7 @@ mod tests {
 
         // Case 1: Generic proxy without ProxyBridge (`proxyBridgeExpected=false`) passes CON-PORT-04.
         let r1 = eval_one(json!({
-            "clashOnline": true,
+            "proxyOnline": true,
             "proxyBridgeExpected": false,
             "supervisorMutexAlive": false,
             "winDivertRunning": false,
@@ -769,7 +782,7 @@ mod tests {
 
         // Case 2: ProxyBridge expected (`proxyBridgeExpected=true`) with WinDivert down fails CON-PORT-04.
         let r2 = eval_one(json!({
-            "clashOnline": true,
+            "proxyOnline": true,
             "proxyBridgeExpected": true,
             "supervisorMutexAlive": false,
             "winDivertRunning": false,

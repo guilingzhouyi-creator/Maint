@@ -89,8 +89,8 @@ pub fn get_maint_gc_analytics(
     };
 
     for e in &rows {
-        let c_v = e.c_free_after_gb.or(e.c_free_before_gb);
-        let r_v = e.r_free_after_gb.or(e.r_free_before_gb);
+        let c_v = e.system_free_after_gb.or(e.system_free_before_gb);
+        let r_v = e.dev_free_after_gb.or(e.dev_free_before_gb);
         if c_v.is_some() || r_v.is_some() {
             add_vol_snap(&e.ts, c_v, r_v);
         }
@@ -104,8 +104,8 @@ pub fn get_maint_gc_analytics(
                 let Some(ts_s) = val_str(&jo, "ts") else {
                     continue;
                 };
-                let cf = val_f64(&jo, "cFreeGb");
-                let rf = val_f64(&jo, "rFreeGb");
+                let cf = val_f64(&jo, "systemFreeGb");
+                let rf = val_f64(&jo, "devFreeGb");
                 if cf.is_some() || rf.is_some() {
                     add_vol_snap(&ts_s, cf, rf);
                 }
@@ -360,8 +360,8 @@ pub fn get_maint_gc_analytics(
             vram_mb: round_n(dm.vram_mb, 1),
             cum_mem_vram_gb: round_n((cum_mem + cum_vram) / 1024.0, 2),
             orphans: dm.orphans,
-            c_free_end_gb: vs.and_then(|s| s.c),
-            r_free_end_gb: vs.and_then(|s| s.r),
+            system_free_end_gb: vs.and_then(|s| s.c),
+            dev_free_end_gb: vs.and_then(|s| s.r),
             traces: dm.traces.iter().take(4).cloned().collect(),
         });
     }
@@ -561,8 +561,8 @@ pub fn get_maint_gc_analytics(
                 disk_mb: e.disk_reclaimed_mb,
                 mem_mb: e.mem_reclaimed_mb,
                 vram_mb: e.vram_reclaimed_mb,
-                c_free: fmt_pair(e.c_free_before_gb, e.c_free_after_gb),
-                r_free: fmt_pair(e.r_free_before_gb, e.r_free_after_gb),
+                system_free: fmt_pair(e.system_free_before_gb, e.system_free_after_gb),
+                dev_free: fmt_pair(e.dev_free_before_gb, e.dev_free_after_gb),
                 top_items: top_txt,
                 op_id: e.op_id.clone(),
                 log_ref: e.log_ref.clone(),
@@ -649,8 +649,8 @@ pub fn get_maint_gc_analytics(
             avg_daily_7d_gb: round_n((last7d_disk_mb / 1024.0) / 7.0, 2),
             last_24h_mem_gb: round_n(last24_mem_mb / 1024.0, 2),
             last_7d_mem_gb: round_n(last7d_mem_mb / 1024.0, 2),
-            live_c_free_gb: live_c,
-            live_r_free_gb: live_r,
+            live_system_free_gb: live_c,
+            live_dev_free_gb: live_r,
             watermark,
             pending_safe_gb,
             pending_total_gb,

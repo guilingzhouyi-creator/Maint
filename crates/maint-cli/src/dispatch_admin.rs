@@ -1,5 +1,5 @@
 #[cfg(feature = "dev-ops")]
-use crate::cli_args::{ChangelogCmd, GitCmd};
+use crate::cli_args::{ChangelogCmd, CompatCmd, GitCmd};
 use crate::cli_args::{Cmd, DohCmd, ManualCmd, ReleasesCmd, TasksCmd};
 #[cfg(feature = "dev-ops")]
 use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
@@ -9,11 +9,14 @@ use crate::ops_changelog::{
     run_changelog_report, run_changelog_sync,
 };
 #[cfg(feature = "dev-ops")]
+use crate::ops_compat::run_compat_audit;
+#[cfg(feature = "dev-ops")]
 use crate::ops_deploy::resolve_repo_root;
 use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, DeployOpts};
 #[cfg(feature = "dev-ops")]
 use crate::ops_git::{run_git_install_hooks, run_git_preflight, run_git_push, GitPushOpts};
 use crate::ops_manual::{run_manual_archive, run_manual_log, run_manual_snapshot};
+use crate::ops_migrate::run_migrate;
 #[cfg(feature = "dev-ops")]
 use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{run_tasks_install, run_tasks_status, run_tasks_uninstall};
@@ -901,6 +904,30 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
         },
+        Cmd::Migrate { skip_tasks } => {
+            let rep = run_migrate(
+                home_res,
+                policy_opt.as_deref(),
+                out_dir_override.as_deref(),
+                None,
+                skip_tasks,
+                g_dry,
+                g_approve,
+            )?;
+            if !g_quiet {
+                print_value(&rep, g_fmt, g_agent)?;
+            }
+            Ok(if rep.ok { 0 } else { 1 })
+        }
+        #[cfg(feature = "dev-ops")]
+        Cmd::Compat { action } => {
+            let fail_closed = matches!(action, CompatCmd::Gate);
+            let (code, rep) = run_compat_audit(fail_closed)?;
+            if !g_quiet {
+                print_value(&rep, g_fmt, g_agent)?;
+            }
+            Ok(code)
+        }
         _ => Ok(2),
     }
 }

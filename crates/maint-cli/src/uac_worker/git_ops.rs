@@ -10,7 +10,7 @@ pub struct GitCommitSpec {
     #[serde(rename = "repoDir")]
     pub repo_dir: String,
     pub message: String,
-    #[serde(rename = "addAll", alias = "add_all")]
+    #[serde(rename = "addAll")]
     pub add_all: bool,
 }
 

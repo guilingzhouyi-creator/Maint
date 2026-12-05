@@ -179,7 +179,7 @@ pub fn emit(original_filename: &str, file_description: &str, require_admin_in_re
                      VALUE \"FileVersion\", \"{ver_esc}\\0\"\r\n\
                      VALUE \"InternalName\", \"{orig_esc}\\0\"\r\n\
                      VALUE \"OriginalFilename\", \"{orig_esc}\\0\"\r\n\
-                     VALUE \"ProductName\", \"PC-Maintenance\\0\"\r\n\
+                     VALUE \"ProductName\", \"Maint\\0\"\r\n\
                      VALUE \"ProductVersion\", \"{ver_esc}\\0\"\r\n\
                  END\r\n\
              END\r\n\

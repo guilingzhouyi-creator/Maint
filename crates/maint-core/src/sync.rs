@@ -150,7 +150,7 @@ pub fn read_json_no_bom<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Derive PowerShell-compatible `Local\PCMaint_<hash16>` mutex name for file keys (`Save-MaintRuntimeTrendEntry`).
+/// Derive canonical `Local\Maint_<hash16>` mutex name for file keys (`Save-MaintRuntimeTrendEntry`).
 #[must_use]
 pub fn path_mutex_name(key: &str) -> String {
     let mut hasher = Sha256::new();
@@ -164,7 +164,7 @@ pub fn path_mutex_name(key: &str) -> String {
     )
 }
 
-/// Derive PowerShell-compatible `Local\PCMaint_<safeKey>` mutex name (`Invoke-MaintMutex`).
+/// Derive canonical `Local\Maint_<safeKey>` mutex name.
 #[must_use]
 pub fn named_mutex_key(key: &str) -> String {
     let mut out = String::with_capacity(crate::config::catalog::IPC_MUTEX_PREFIX.len() + key.len());

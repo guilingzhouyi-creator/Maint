@@ -210,10 +210,20 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
             };
             let take_candidate = best.as_ref().is_none_or(|cur| {
                 (
+                    candidate.temp_c >= 80,
+                    candidate.vram_used_pct >= 90.0,
                     candidate.gpu_util_pct,
                     candidate.vram_used_mb,
+                    candidate.temp_c,
                     candidate.vram_total_mb,
-                ) > (cur.gpu_util_pct, cur.vram_used_mb, cur.vram_total_mb)
+                ) > (
+                    cur.temp_c >= 80,
+                    cur.vram_used_pct >= 90.0,
+                    cur.gpu_util_pct,
+                    cur.vram_used_mb,
+                    cur.temp_c,
+                    cur.vram_total_mb,
+                )
             });
             if take_candidate {
                 best = Some(candidate);

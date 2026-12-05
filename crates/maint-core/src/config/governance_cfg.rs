@@ -13,7 +13,7 @@ pub enum ActionTier {
     T0Readonly,
     #[serde(rename = "T1_USER_AUTO_SAFE")]
     T1UserAutoSafe,
-    #[serde(rename = "T2_USER_APPROVAL_GATED", alias = "T2")]
+    #[serde(rename = "T2_USER_APPROVAL_GATED")]
     T2UserApprovalGated,
     #[serde(rename = "T3_ELEVATED_BATCH")]
     T3ElevatedBatch,
@@ -45,7 +45,7 @@ impl ActionTier {
 #[serde(default)]
 pub struct ElevationTaskEntry {
     pub order: Option<u32>,
-    #[serde(rename = "taskName", alias = "name")]
+    #[serde(rename = "taskName")]
     pub task_name: String,
     pub trigger: String,
     pub binary: String,

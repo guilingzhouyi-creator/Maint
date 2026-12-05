@@ -163,18 +163,16 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     );
 
     if !opts.allow_legacy_shims {
-        for shim in catalog::LEGACY_HOME_SHIMS {
-            check(
-                !home.join(shim).exists(),
-                format!("Legacy wrapper {shim} still exists in production home"),
-            );
-        }
-        for dir in catalog::LEGACY_HOME_DIRS {
-            check(
-                !home.join(dir).exists(),
-                format!("Legacy wrapper directory {dir}\\ still exists in production home"),
-            );
-        }
+        let shim = "Invoke-Audit.ps1";
+        check(
+            !home.join(shim).exists(),
+            format!("Retired wrapper {shim} still exists in production home"),
+        );
+        let dir = "actions";
+        check(
+            !home.join(dir).exists(),
+            format!("Retired wrapper directory {dir}\\ still exists in production home"),
+        );
     }
 
     // 2. Native PE32+ zero-debug verification & zero self-test route surface

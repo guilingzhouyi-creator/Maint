@@ -18,8 +18,8 @@ pub const DEFAULT_WATERMARK_YELLOW_GB: f64 = 35.0;
 pub const DEFAULT_WATERMARK_RED_GB: f64 = 20.0;
 pub const DEFAULT_WATERMARK_YELLOW_PCT: f64 = 30.0;
 pub const DEFAULT_WATERMARK_RED_PCT: f64 = 15.0;
-pub const DEFAULT_GOV_C_LOW_COOLDOWN_H: f64 = 6.0;
-pub const DEFAULT_GOV_R_YELLOW_COOLDOWN_H: f64 = 4.0;
+pub const DEFAULT_GOV_SYSTEM_LOW_COOLDOWN_H: f64 = 6.0;
+pub const DEFAULT_GOV_DEV_YELLOW_COOLDOWN_H: f64 = 4.0;
 pub const DEFAULT_SCCACHE_CAP_GREEN_GB: f64 = 12.0;
 pub const DEFAULT_SCCACHE_CAP_YELLOW_GB: f64 = 8.0;
 pub const DEFAULT_SCCACHE_CAP_RED_GB: f64 = 4.0;
@@ -57,6 +57,23 @@ pub const DEFAULT_M6_GHOST_COMMIT_MIN_MB: f64 = 300.0;
 pub const DEFAULT_M6_GHOST_COMMIT_RATIO: f64 = 3.2;
 pub const DEFAULT_M6_HANDLE_WARN_SYS: u32 = 15_000;
 pub const DEFAULT_M6_HANDLE_WARN_USER: u32 = 8_000;
+pub const DEFAULT_M6_BOOT_WINDOW_MINUTES: f64 = 5.0;
+pub const DEFAULT_M7_CPU_WARN_PCT: f64 = 85.0;
+pub const DEFAULT_M7_QUEUE_PER_CORE_WARN: f64 = 2.0;
+pub const DEFAULT_M7_DPC_WARN_PCT: f64 = 15.0;
+pub const DEFAULT_M7_CLOCK_THROTTLE_RATIO: f64 = 0.55;
+pub const DEFAULT_M8_TEMP_WARN_C: f64 = 85.0;
+pub const DEFAULT_M8_TEMP_HIGH_C: f64 = 92.0;
+pub const DEFAULT_M8_VRAM_WARN_PCT: f64 = 95.0;
+pub const DEFAULT_M9_DISK_QUEUE_WARN: u32 = 6;
+pub const DEFAULT_M9_DISK_LATENCY_WARN_MS: f64 = 35.0;
+pub const DEFAULT_M9_DISK_BUSY_WARN_PCT: f64 = 90.0;
+pub const DEFAULT_M9_VOL_FREE_WARN_PCT: f64 = 8.0;
+pub const DEFAULT_M9_VOL_FREE_MIN_GB: f64 = 20.0;
+pub const DEFAULT_A1_DAYS: u32 = 7;
+pub const DEFAULT_AGENT_HEALTHY_ALL_DISK_GB: f64 = 15.0;
+pub const DEFAULT_AGENT_HEALTHY_UNCOMPRESSED_COLD_MB: f64 = 1536.0;
+pub const DEFAULT_AGENT_HEALTHY_RECLAIMABLE_SAFE_MB: f64 = 1536.0;
 pub const DEFAULT_MAX_IDLE_UNLOAD_SEC: f64 = 600.0;
 pub const DEFAULT_TREND_MAX_ROWS: usize = 3072;
 pub const DEFAULT_TREND_MIN_INTERVAL_SEC: f64 = 240.0;
@@ -200,6 +217,98 @@ impl ThresholdsCfg {
     pub fn resolved_m6_handle_warn_user(&self) -> u32 {
         or_pos_u32(self.m6_handle_warn_user, DEFAULT_M6_HANDLE_WARN_USER)
     }
+
+    #[must_use]
+    pub fn resolved_m7_cpu_warn_pct(&self) -> f64 {
+        or_pos_f64(self.m7_cpu_warn_pct, DEFAULT_M7_CPU_WARN_PCT)
+    }
+
+    #[must_use]
+    pub fn resolved_m7_queue_per_core_warn(&self) -> f64 {
+        or_pos_f64(self.m7_queue_per_core_warn, DEFAULT_M7_QUEUE_PER_CORE_WARN)
+    }
+
+    #[must_use]
+    pub fn resolved_m7_dpc_warn_pct(&self) -> f64 {
+        or_pos_f64(self.m7_dpc_warn_pct, DEFAULT_M7_DPC_WARN_PCT)
+    }
+
+    #[must_use]
+    pub fn resolved_m7_clock_throttle_ratio(&self) -> f64 {
+        or_pos_f64(
+            self.m7_clock_throttle_ratio,
+            DEFAULT_M7_CLOCK_THROTTLE_RATIO,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_m8_temp_warn_c(&self) -> f64 {
+        or_pos_f64(self.m8_temp_warn_c, DEFAULT_M8_TEMP_WARN_C)
+    }
+
+    #[must_use]
+    pub fn resolved_m8_temp_high_c(&self) -> f64 {
+        or_pos_f64(self.m8_temp_high_c, DEFAULT_M8_TEMP_HIGH_C)
+    }
+
+    #[must_use]
+    pub fn resolved_m8_vram_warn_pct(&self) -> f64 {
+        or_pos_f64(self.m8_vram_warn_pct, DEFAULT_M8_VRAM_WARN_PCT)
+    }
+
+    #[must_use]
+    pub fn resolved_m9_disk_queue_warn(&self) -> u32 {
+        or_pos_u32(self.m9_disk_queue_warn, DEFAULT_M9_DISK_QUEUE_WARN)
+    }
+
+    #[must_use]
+    pub fn resolved_m9_disk_latency_warn_ms(&self) -> f64 {
+        or_pos_f64(
+            self.m9_disk_latency_warn_ms,
+            DEFAULT_M9_DISK_LATENCY_WARN_MS,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_m9_disk_busy_warn_pct(&self) -> f64 {
+        or_pos_f64(self.m9_disk_busy_warn_pct, DEFAULT_M9_DISK_BUSY_WARN_PCT)
+    }
+
+    #[must_use]
+    pub fn resolved_m9_vol_free_warn_pct(&self) -> f64 {
+        or_pos_f64(self.m9_vol_free_warn_pct, DEFAULT_M9_VOL_FREE_WARN_PCT)
+    }
+
+    #[must_use]
+    pub fn resolved_m9_vol_free_min_gb(&self) -> f64 {
+        or_pos_f64(self.m9_vol_free_min_gb, DEFAULT_M9_VOL_FREE_MIN_GB)
+    }
+}
+
+impl GeminiGovCfg {
+    #[must_use]
+    pub fn resolved_healthy_all_agents_disk_gb(&self) -> f64 {
+        or_pos_f64(
+            self.healthy_all_agents_disk_gb,
+            DEFAULT_AGENT_HEALTHY_ALL_DISK_GB,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_healthy_uncompressed_cold_mb(&self) -> f64 {
+        or_pos_f64(
+            self.healthy_uncompressed_cold_mb,
+            DEFAULT_AGENT_HEALTHY_UNCOMPRESSED_COLD_MB,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_healthy_reclaimable_safe_mb(&self) -> f64 {
+        or_pos_f64(
+            self.healthy_reclaimable_safe_mb,
+            DEFAULT_AGENT_HEALTHY_RECLAIMABLE_SAFE_MB,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -228,15 +337,10 @@ pub struct MonitoredPluginSpec {
     pub id: String,
     pub kind: String,
     pub dir: String,
-    #[serde(alias = "mcpConfigRel")]
     pub mcp_config_rel: String,
-    #[serde(alias = "serverKey")]
     pub server_key: String,
-    #[serde(alias = "rulesRel")]
     pub rules_rel: String,
-    #[serde(alias = "maxRuleBytes")]
     pub max_rule_bytes: u64,
-    #[serde(alias = "forbiddenEagerTools")]
     pub forbidden_eager_tools: Vec<String>,
     pub enabled: bool,
 }
@@ -297,9 +401,7 @@ pub struct InferenceGovCfg {
     pub enabled: Option<bool>,
     pub endpoint: String,
     pub pid_file: String,
-    #[serde(alias = "cacheDbPath")]
     pub cache_db_path: String,
-    #[serde(alias = "cacheDbFallbackPaths")]
     pub cache_db_fallback_paths: Vec<String>,
     pub max_idle_unload_sec: f64,
     pub auto_unload_on_idle_sec: f64,
@@ -542,13 +644,9 @@ impl RuntimeMonCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CleanBehaviorCfg {
-    #[serde(alias = "queryLockOwners")]
     pub query_lock_owners: bool,
-    #[serde(alias = "delayDeleteOnReboot")]
     pub delay_delete_on_reboot: bool,
-    #[serde(alias = "emptyRecycleBinMinMb")]
     pub empty_recycle_bin_min_mb: u64,
-    #[serde(alias = "coordinateUpdateServices")]
     pub coordinate_update_services: bool,
 }
 
@@ -566,87 +664,46 @@ impl Default for CleanBehaviorCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoGcCfg {
-    #[serde(alias = "autoSafeTier1")]
     pub auto_safe_tier1: bool,
-    #[serde(alias = "tier1MaxItemGb")]
     pub tier1_max_item_gb: f64,
-    #[serde(alias = "tier1MaxItemUnbounded")]
     pub tier1_max_item_unbounded: bool,
-    #[serde(alias = "autoPruneRDriveBelowGb")]
-    pub auto_prune_r_drive_below_gb: f64,
-    #[serde(alias = "governorAutoTrigger")]
+    pub auto_prune_dev_drive_below_gb: f64,
     pub governor_auto_trigger: bool,
-    #[serde(alias = "governorRYellowCooldownHours")]
-    pub governor_r_yellow_cooldown_hours: f64,
-    #[serde(alias = "governorCLowCooldownHours")]
-    pub governor_c_low_cooldown_hours: f64,
-    #[serde(alias = "governorBusyBackoffMinutes")]
+    pub governor_dev_yellow_cooldown_hours: f64,
+    pub governor_system_low_cooldown_hours: f64,
     pub governor_busy_backoff_minutes: f64,
-    #[serde(alias = "watermarkMode")]
     pub watermark_mode: String,
-    #[serde(alias = "watermarkYellowGb")]
     pub watermark_yellow_gb: f64,
-    #[serde(alias = "watermarkRedGb")]
     pub watermark_red_gb: f64,
-    #[serde(alias = "watermarkYellowPct")]
     pub watermark_yellow_pct: f64,
-    #[serde(alias = "watermarkRedPct")]
     pub watermark_red_pct: f64,
-    #[serde(alias = "sccacheCapGreenGb")]
     pub sccache_cap_green_gb: f64,
-    #[serde(alias = "sccacheCapYellowGb")]
     pub sccache_cap_yellow_gb: f64,
-    #[serde(alias = "sccacheCapRedGb")]
     pub sccache_cap_red_gb: f64,
-    #[serde(alias = "sccacheMinFileAgeHours")]
     pub sccache_min_file_age_hours: f64,
-    #[serde(alias = "gradleKeepVersions")]
     pub gradle_keep_versions: usize,
-    #[serde(alias = "openvikingMinFiles")]
     pub openviking_min_files: usize,
-    #[serde(alias = "bootQuietMinutes")]
     pub boot_quiet_minutes: Option<f64>,
-    #[serde(alias = "cargoCapGreenMb")]
     pub cargo_cap_green_mb: u64,
-    #[serde(alias = "cargoCapYellowMb")]
     pub cargo_cap_yellow_mb: u64,
-    #[serde(alias = "cargoCapRedMb")]
     pub cargo_cap_red_mb: u64,
-    #[serde(alias = "cargoSweepDaysGreen")]
     pub cargo_sweep_days_green: u64,
-    #[serde(alias = "cargoSweepDaysPressure")]
     pub cargo_sweep_days_pressure: u64,
-    #[serde(alias = "cargoBucketMinReportMb")]
     pub cargo_bucket_min_report_mb: u64,
-    #[serde(alias = "cargoIncrementalWindowHours")]
     pub cargo_incremental_window_hours: f64,
-    #[serde(alias = "cargoIncrementalKeepSessions")]
     pub cargo_incremental_keep_sessions: usize,
-    #[serde(alias = "dormantMinAgeDays")]
     pub dormant_min_age_days: f64,
-    #[serde(alias = "dormantToolMinMb")]
     pub dormant_tool_min_mb: u64,
-    #[serde(alias = "dormantArtifactMinMb")]
     pub dormant_artifact_min_mb: u64,
-    #[serde(alias = "dormantSkipExtra")]
     pub dormant_skip_extra: Vec<String>,
-    #[serde(alias = "sqliteVacuumMinFreelistPct")]
     pub sqlite_vacuum_min_freelist_pct: f64,
-    #[serde(alias = "sqliteVacuumMinWalMb")]
     pub sqlite_vacuum_min_wal_mb: u64,
-    #[serde(alias = "lzxBlockedSubstringsExtra")]
     pub lzx_blocked_substrings_extra: Vec<String>,
-    #[serde(alias = "watchedDataDrives")]
     pub watched_data_drives: Vec<String>,
-    #[serde(alias = "dataDriveYellowGb")]
     pub data_drive_yellow_gb: f64,
-    #[serde(alias = "dataDriveRedGb")]
     pub data_drive_red_gb: f64,
-    #[serde(alias = "wofAlgorithm")]
     pub wof_algorithm: String,
-    #[serde(alias = "wofEntropySkipThreshold")]
     pub wof_entropy_skip_threshold: f64,
-    #[serde(alias = "compactVhdxNative")]
     pub compact_vhdx_native: bool,
 }
 
@@ -656,10 +713,10 @@ impl Default for AutoGcCfg {
             auto_safe_tier1: false,
             tier1_max_item_gb: DEFAULT_TIER1_MAX_ITEM_GB,
             tier1_max_item_unbounded: false,
-            auto_prune_r_drive_below_gb: DEFAULT_WATERMARK_YELLOW_GB,
+            auto_prune_dev_drive_below_gb: DEFAULT_WATERMARK_YELLOW_GB,
             governor_auto_trigger: false,
-            governor_r_yellow_cooldown_hours: DEFAULT_GOV_R_YELLOW_COOLDOWN_H,
-            governor_c_low_cooldown_hours: DEFAULT_GOV_C_LOW_COOLDOWN_H,
+            governor_dev_yellow_cooldown_hours: DEFAULT_GOV_DEV_YELLOW_COOLDOWN_H,
+            governor_system_low_cooldown_hours: DEFAULT_GOV_SYSTEM_LOW_COOLDOWN_H,
             governor_busy_backoff_minutes: 5.0,
             watermark_mode: "gb".to_owned(),
             watermark_yellow_gb: DEFAULT_WATERMARK_YELLOW_GB,
@@ -743,18 +800,18 @@ impl AutoGcCfg {
     }
 
     #[must_use]
-    pub fn resolved_gov_r_yellow_cooldown_hours(&self) -> f64 {
+    pub fn resolved_gov_dev_yellow_cooldown_hours(&self) -> f64 {
         or_pos_f64(
-            self.governor_r_yellow_cooldown_hours,
-            DEFAULT_GOV_R_YELLOW_COOLDOWN_H,
+            self.governor_dev_yellow_cooldown_hours,
+            DEFAULT_GOV_DEV_YELLOW_COOLDOWN_H,
         )
     }
 
     #[must_use]
-    pub fn resolved_gov_c_low_cooldown_hours(&self) -> f64 {
+    pub fn resolved_gov_system_low_cooldown_hours(&self) -> f64 {
         or_pos_f64(
-            self.governor_c_low_cooldown_hours,
-            DEFAULT_GOV_C_LOW_COOLDOWN_H,
+            self.governor_system_low_cooldown_hours,
+            DEFAULT_GOV_SYSTEM_LOW_COOLDOWN_H,
         )
     }
 
@@ -1043,7 +1100,7 @@ pub struct HttpClientPolicyCfg {
 impl Default for HttpClientPolicyCfg {
     fn default() -> Self {
         Self {
-            user_agent: "PC-Maintenance-Rust/1.0".to_owned(),
+            user_agent: crate::config::catalog::DEFAULT_HTTP_USER_AGENT.to_owned(),
             proxy_bypass: "<local>".to_owned(),
             no_proxy: "localhost,127.0.0.1".to_owned(),
             session_pool_max: 8,
@@ -1055,7 +1112,10 @@ impl Default for HttpClientPolicyCfg {
 impl HttpClientPolicyCfg {
     #[must_use]
     pub fn resolved_user_agent(&self) -> &str {
-        non_empty_trimmed(&self.user_agent, "PC-Maintenance-Rust/1.0")
+        non_empty_trimmed(
+            &self.user_agent,
+            crate::config::catalog::DEFAULT_HTTP_USER_AGENT,
+        )
     }
 
     #[must_use]
@@ -1406,10 +1466,10 @@ impl Default for NetworkProfileCfg {
             upstream_process_names: Vec::new(),
             bridge_process_names: Vec::new(),
             supervisor_mutex: r"Global\MaintNetworkSupervisor".to_owned(),
-            user_daemon_mutex: r"Local\PCMaintUserDaemon".to_owned(),
+            user_daemon_mutex: r"Local\MaintUserDaemon".to_owned(),
             tz_mutex: r"Local\MaintTimezoneCascadeWatcher".to_owned(),
-            user_wake_event: r"Local\PCMaintUserDaemonWake".to_owned(),
-            user_stop_event: r"Local\PCMaintUserDaemonStop".to_owned(),
+            user_wake_event: r"Local\MaintUserDaemonWake".to_owned(),
+            user_stop_event: r"Local\MaintUserDaemonStop".to_owned(),
             sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
             sys_stop_event: r"Global\MaintSysStop".to_owned(),
             sys_tz_sync_event: crate::config::catalog::DEFAULT_SYS_TZ_SYNC_EVENT.to_owned(),
@@ -1444,7 +1504,7 @@ impl NetworkProfileCfg {
             timezone_cascade: true,
             toolchain_tz_override: true,
             dynamic_locale_from_exit: true,
-            proxy_root: r"%LOCALAPPDATA%\PC-Maintenance\network".to_owned(),
+            proxy_root: r"%LOCALAPPDATA%\Maint\network".to_owned(),
             wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
             geoip_endpoints: crate::config::catalog::DEFAULT_GEOIP_ENDPOINTS
                 .iter()
@@ -1463,7 +1523,7 @@ impl NetworkProfileCfg {
             managed_by_user: Some(true),
             doh_guard_standalone: false,
             auto_detect_proxy: true,
-            proxy_root: r"%LOCALAPPDATA%\PC-Maintenance\network".to_owned(),
+            proxy_root: r"%LOCALAPPDATA%\Maint\network".to_owned(),
             ..Self::default()
         }
     }
@@ -1487,10 +1547,10 @@ impl NetworkProfileCfg {
             upstream_process_names: vec!["verge-mihomo".to_owned(), "clash-verge".to_owned()],
             bridge_process_names: vec!["proxybridge_cli".to_owned()],
             supervisor_mutex: r"Global\AntigravityProxyPairSupervisor".to_owned(),
-            user_daemon_mutex: r"Local\PCMaintUserDaemon".to_owned(),
+            user_daemon_mutex: r"Local\MaintUserDaemon".to_owned(),
             tz_mutex: r"Local\AntigravityTimezoneCascadeWatcher".to_owned(),
-            user_wake_event: r"Local\PCMaintUserDaemonWake".to_owned(),
-            user_stop_event: r"Local\PCMaintUserDaemonStop".to_owned(),
+            user_wake_event: r"Local\MaintUserDaemonWake".to_owned(),
+            user_stop_event: r"Local\MaintUserDaemonStop".to_owned(),
             sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
             sys_stop_event: r"Global\MaintSysStop".to_owned(),
             supervisor_task_name: r"\ProxyBridge-Supervisor".to_owned(),
@@ -1529,7 +1589,7 @@ impl NetworkProfileCfg {
 
     #[must_use]
     pub fn resolved_user_daemon_mutex(&self) -> &str {
-        non_empty_trimmed(&self.user_daemon_mutex, r"Local\PCMaintUserDaemon")
+        non_empty_trimmed(&self.user_daemon_mutex, r"Local\MaintUserDaemon")
     }
 
     #[must_use]
@@ -1539,12 +1599,12 @@ impl NetworkProfileCfg {
 
     #[must_use]
     pub fn resolved_user_wake_event(&self) -> &str {
-        non_empty_trimmed(&self.user_wake_event, r"Local\PCMaintUserDaemonWake")
+        non_empty_trimmed(&self.user_wake_event, r"Local\MaintUserDaemonWake")
     }
 
     #[must_use]
     pub fn resolved_user_stop_event(&self) -> &str {
-        non_empty_trimmed(&self.user_stop_event, r"Local\PCMaintUserDaemonStop")
+        non_empty_trimmed(&self.user_stop_event, r"Local\MaintUserDaemonStop")
     }
 
     #[must_use]
@@ -1734,7 +1794,7 @@ impl Default for DaemonScheduleCfg {
             bridge_bind_probe_ms: 500,
             engine_error_chunk_bytes: 4096,
             doh_guard_wait_ms: 600_000,
-            user_daemon_task_name: r"\PC-Maintenance-RuntimeGovernor".to_owned(),
+            user_daemon_task_name: r"\Maint-RuntimeGovernor".to_owned(),
         }
     }
 }
@@ -1830,10 +1890,7 @@ impl DaemonScheduleCfg {
 
     #[must_use]
     pub fn resolved_user_daemon_task_name(&self) -> &str {
-        non_empty_trimmed(
-            &self.user_daemon_task_name,
-            r"\PC-Maintenance-RuntimeGovernor",
-        )
+        non_empty_trimmed(&self.user_daemon_task_name, r"\Maint-RuntimeGovernor")
     }
 }
 
@@ -1911,7 +1968,6 @@ pub struct AgentAdapterSpec {
     pub enabled: bool,
     pub parser: Option<super::session_cfg::AgentParserSpec>,
     pub compression: Option<super::session_cfg::AgentTierPolicySpec>,
-    #[serde(alias = "reclaimRules")]
     pub reclaim_rules: Vec<super::session_cfg::SessionReclaimRuleSpec>,
 }
 
@@ -1921,18 +1977,13 @@ pub struct AgentAdapterSpec {
 pub struct CustomCommandMeasureSpec {
     pub id: String,
     pub label: String,
-    #[serde(alias = "zoneId")]
     pub zone_id: String,
     pub phase: String,
     pub executable: String,
     pub args: Vec<String>,
-    #[serde(alias = "dryRunArgs")]
     pub dry_run_args: Vec<String>,
-    #[serde(alias = "workingDir")]
     pub working_dir: String,
-    #[serde(alias = "timeoutSec")]
     pub timeout_sec: u64,
-    #[serde(alias = "requiresApprove")]
     pub requires_approve: bool,
     pub enabled: bool,
 }
@@ -1959,9 +2010,7 @@ impl Default for CustomCommandMeasureSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CustomProjectMarkerSpec {
-    #[serde(alias = "markerFile")]
     pub marker_file: String,
-    #[serde(alias = "artifactDir")]
     pub artifact_dir: String,
     pub kind: String,
 }
@@ -2002,7 +2051,7 @@ pub struct WslCleanCfg {
     pub keep_vsc_versions: usize,
     #[serde(rename = "keepNvmVersions")]
     pub keep_nvm_versions: usize,
-    #[serde(rename = "cleanOpencodeEvents", alias = "clean_agent_events")]
+    #[serde(rename = "cleanOpencodeEvents")]
     pub clean_opencode_events: bool,
     #[serde(rename = "protectedPrefixes")]
     pub protected_prefixes: Vec<String>,
@@ -2167,7 +2216,7 @@ impl Default for HotReloadCfg {
         Self {
             enabled: true,
             check_interval_sec: 10,
-            user_reload_event: r"Local\PCMaintUserDaemonReload".to_owned(),
+            user_reload_event: r"Local\MaintUserDaemonReload".to_owned(),
             sys_reload_event: r"Global\MaintSysReload".to_owned(),
             watch_ports_json: true,
             rollback_to_lkg_on_invalid: true,
@@ -2183,7 +2232,7 @@ impl HotReloadCfg {
 
     #[must_use]
     pub fn resolved_user_reload_event(&self) -> &str {
-        non_empty_trimmed(&self.user_reload_event, r"Local\PCMaintUserDaemonReload")
+        non_empty_trimmed(&self.user_reload_event, r"Local\MaintUserDaemonReload")
     }
 
     #[must_use]
@@ -2241,7 +2290,7 @@ impl Default for TasksCatalogCfg {
             specs: vec![
                 ScheduledTaskTemplateSpec {
                     id: "runtime_governor".to_owned(),
-                    task_path: r"\PC-Maintenance-RuntimeGovernor".to_owned(),
+                    task_path: r"\Maint-RuntimeGovernor".to_owned(),
                     description: "Windowless Medium-IL RuntimeGovernor & TZ/Proxy Cascade daemon"
                         .to_owned(),
                     target_binary: "maintd-user.exe".to_owned(),
@@ -2252,7 +2301,7 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "boot_mem_probe".to_owned(),
-                    task_path: r"\PC-Maintenance-BootMemProbe".to_owned(),
+                    task_path: r"\Maint-BootMemProbe".to_owned(),
                     description: "Windowless cold-boot memory & startup spike probe (Logon+3m)"
                         .to_owned(),
                     target_binary: "maintd-user.exe".to_owned(),
@@ -2264,7 +2313,7 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "rust_worker_gc".to_owned(),
-                    task_path: r"\PC-Maintenance-RustWorkerGC".to_owned(),
+                    task_path: r"\Maint-RustWorkerGC".to_owned(),
                     description: "Windowless daily low-risk LZX/orphan AutoGC worker".to_owned(),
                     target_binary: "maintd-user.exe".to_owned(),
                     arguments: "--bg-exec autogc --auto-compact-cold --skip-context-audit"
@@ -2276,7 +2325,7 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "junk_scan".to_owned(),
-                    task_path: r"\PC-Maintenance-JunkScan".to_owned(),
+                    task_path: r"\Maint-JunkScan".to_owned(),
                     description: "Windowless weekly full host health audit".to_owned(),
                     target_binary: "maintd-user.exe".to_owned(),
                     arguments: "--bg-exec audit --scope Full --quiet".to_owned(),
@@ -2288,7 +2337,7 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "dns_doh_guard".to_owned(),
-                    task_path: r"\DNS-DoH-Guard".to_owned(),
+                    task_path: r"\Maint-DohGuard".to_owned(),
                     description: "Windowless High-IL DoH wakeup on logon and network change"
                         .to_owned(),
                     target_binary: "maintd-sys.exe".to_owned(),

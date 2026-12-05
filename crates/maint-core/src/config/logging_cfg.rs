@@ -166,9 +166,9 @@ impl Default for LoggingPolicy {
         Self {
             schema: 3,
             updated: String::new(),
-            log_dir: r"%LOCALAPPDATA%\PC-Maintenance\logs".to_owned(),
-            report_dir: r"%LOCALAPPDATA%\PC-Maintenance\reports".to_owned(),
-            incident_dir: r"%LOCALAPPDATA%\PC-Maintenance\logs\incidents".to_owned(),
+            log_dir: r"%LOCALAPPDATA%\Maint\logs".to_owned(),
+            report_dir: r"%LOCALAPPDATA%\Maint\reports".to_owned(),
+            incident_dir: r"%LOCALAPPDATA%\Maint\logs\incidents".to_owned(),
             central_jsonl: "maintenance.jsonl".to_owned(),
             central_text: "maintenance.log".to_owned(),
             max_file_bytes: 2_097_152,

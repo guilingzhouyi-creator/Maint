@@ -7,7 +7,7 @@ use maint_win32::filesystem_ntfs::{
     is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
 use maint_win32::memory_pdh::{
-    query_pid_exe_path, query_process_command_line, round_n, terminate_process_pid,
+    query_process_command_line, query_visible_window_pids, round_n, terminate_process_pid,
     trim_process_working_set_measured, MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
 };
 use maint_win32::network_win::winhttp_request;
@@ -35,11 +35,11 @@ pub struct GovernorOpts<'a> {
 #[serde(default)]
 pub struct PidSamplePoint {
     pub ts: String,
-    #[serde(rename = "priv", alias = "priv_mb")]
+    #[serde(rename = "priv")]
     pub priv_mb: f64,
-    #[serde(rename = "ws", alias = "ws_mb")]
+    #[serde(rename = "ws")]
     pub ws_mb: f64,
-    #[serde(rename = "peak", alias = "peak_mb")]
+    #[serde(rename = "peak")]
     pub peak_mb: f64,
 }
 
@@ -71,12 +71,14 @@ pub struct GovernorState {
     pub last_mem_rescue_signal_utc: Option<String>,
     #[serde(rename = "wsTrimCooldowns")]
     pub ws_trim_cooldowns: BTreeMap<String, String>,
-    #[serde(rename = "lastRFreeGb")]
-    pub last_r_free_gb: Option<f64>,
-    #[serde(rename = "lastRFreeTsUtc")]
-    pub last_r_free_ts_utc: Option<String>,
-    #[serde(rename = "rBurnEmaGbDay")]
-    pub r_burn_ema_gb_day: Option<f64>,
+    #[serde(rename = "wsTrimIdleStreaks")]
+    pub ws_trim_idle_streaks: BTreeMap<String, u32>,
+    #[serde(rename = "lastDevFreeGb")]
+    pub last_dev_free_gb: Option<f64>,
+    #[serde(rename = "lastDevFreeTsUtc")]
+    pub last_dev_free_ts_utc: Option<String>,
+    #[serde(rename = "devBurnEmaGbDay")]
+    pub dev_burn_ema_gb_day: Option<f64>,
     #[serde(rename = "lastCheckedUtc")]
     pub last_checked_utc: Option<String>,
     #[serde(rename = "pidTrackers")]
@@ -261,15 +263,19 @@ pub(super) fn govern_inference_daemon(
             return ("would_unload".to_owned(), 0.0, vram_mb);
         }
         let u_url = format!("{endpoint}/unload");
-        let _ = winhttp_request(
+        match winhttp_request(
             "POST",
             &u_url,
             None,
             None,
             maint_core::config::catalog::DEFAULT_HTTP_UNLOAD_TIMEOUT_MS,
-        );
-        state.last_inf_unload_utc = Some(maint_core::now_iso_utc());
-        return ("unloaded".to_owned(), vram_mb, 0.0);
+        ) {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                state.last_inf_unload_utc = Some(maint_core::now_iso_utc());
+                return ("unloaded".to_owned(), vram_mb, 0.0);
+            }
+            _ => return ("unload_failed".to_owned(), 0.0, vram_mb),
+        }
     }
 
     if loaded_cnt == 0
@@ -320,14 +326,18 @@ pub(super) fn govern_inference_daemon(
                 return ("would_exit_bloat".to_owned(), 0.0, vram_mb);
             }
             let e_url = format!("{endpoint}/exit");
-            let _ = winhttp_request(
+            match winhttp_request(
                 "POST",
                 &e_url,
                 None,
                 None,
                 maint_core::config::catalog::DEFAULT_HTTP_PROBE_TIMEOUT_MS,
-            );
-            return ("exited_bloat".to_owned(), 0.0, 0.0);
+            ) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    return ("exited_bloat".to_owned(), 0.0, 0.0);
+                }
+                _ => return ("exit_failed".to_owned(), 0.0, vram_mb),
+            }
         }
     }
     ("healthy_idle".to_owned(), 0.0, vram_mb)
@@ -472,9 +482,16 @@ pub(super) fn prune_orphans_and_idle_daemons(
     procs: &ProcessTableSoA,
     proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     foreground_pid: Option<u32>,
+    suppress_kills: bool,
     dry_run: bool,
-) -> (usize, f64) {
-    let live_pids: maint_core::FastHashSet<u32> = procs.pids.iter().copied().collect();
+) -> (usize, f64, Vec<String>) {
+    if suppress_kills {
+        return (0, 0.0, Vec::new());
+    }
+    let live_birth_by_pid: maint_core::FastHashMap<u32, u64> = (0..procs.len())
+        .map(|i| (procs.pids[i], procs.create_filetime_100ns[i]))
+        .collect();
+    let visible_pids = query_visible_window_pids();
     let protected = ProtectedProcSet::new(policy);
     let extra_rules: Vec<CompiledOrphanRule> = policy
         .runtime_monitoring
@@ -501,23 +518,38 @@ pub(super) fn prune_orphans_and_idle_daemons(
 
     let mut pruned = 0usize;
     let mut freed_mb = 0.0_f64;
+    let mut labels = Vec::new();
 
     for i in 0..procs.len() {
         let pid = procs.pids[i];
-        if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
+        let ppid = procs.ppids[i];
+        if pid <= 4
+            || pid == self_pid
+            || foreground_pid == Some(pid)
+            || (ppid > 4 && foreground_pid == Some(ppid))
+            || visible_pids.contains(&pid)
+        {
             continue;
         }
-        let ppid = procs.ppids[i];
         let name_lower = procs.names_lower[i].as_str();
         if protected.matches(name_lower) {
             continue;
         }
         let private_mb = f64::from(procs.private_kb[i]) / 1024.0;
-        let orphan_parent = ppid != 0 && !live_pids.contains(&ppid);
-        let age = process_age_minutes(procs.create_filetime_100ns[i]);
+        let child_birth = procs.create_filetime_100ns[i];
+        // Verify parent creation time <= child creation time to guard against Windows PID reuse.
+        let orphan_parent = ppid != 0
+            && live_birth_by_pid
+                .get(&ppid)
+                .is_none_or(|&p_birth| p_birth > child_birth);
+        let age = process_age_minutes(child_birth);
+        let is_idle_now = proc_activity
+            .get(&pid)
+            .is_some_and(|a| a.cpu_pct < 0.2 && a.io_mb_sec < 0.05);
         let is_py = name_lower == "python" || name_lower == "python.exe";
         if is_py
             && orphan_parent
+            && is_idle_now
             && private_mb > max_mcp_priv
             && age > min_age_m
             && is_mcp_worker_python(pid)
@@ -525,6 +557,12 @@ pub(super) fn prune_orphans_and_idle_daemons(
             if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;
                 freed_mb += private_mb;
+                labels.push(format!(
+                    "{}#{}:{}M(mcp_orphan)",
+                    procs.names[i].as_str(),
+                    pid,
+                    round_n(private_mb, 0)
+                ));
             } else if dry_run {
                 pruned += 1;
             }
@@ -533,12 +571,21 @@ pub(super) fn prune_orphans_and_idle_daemons(
         let is_gradle_daemon = (name_lower == "java" || name_lower == "java.exe")
             && private_mb >= 350.0
             && age >= gradle_age_m
-            && query_pid_exe_path(pid)
-                .is_some_and(|exe| exe.to_ascii_lowercase().contains("gradle"));
+            && is_idle_now
+            && query_process_command_line(pid).is_some_and(|cmd| {
+                let cl = cmd.to_ascii_lowercase();
+                cl.contains("org.gradle.launcher.daemon") || cl.contains("gradle-daemon")
+            });
         if is_gradle_daemon {
             if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;
                 freed_mb += private_mb;
+                labels.push(format!(
+                    "{}#{}:{}M(gradle_idle)",
+                    procs.names[i].as_str(),
+                    pid,
+                    round_n(private_mb, 0)
+                ));
             } else if dry_run {
                 pruned += 1;
             }
@@ -557,12 +604,18 @@ pub(super) fn prune_orphans_and_idle_daemons(
             if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;
                 freed_mb += private_mb;
+                labels.push(format!(
+                    "{}#{}:{}M(rule)",
+                    procs.names[i].as_str(),
+                    pid,
+                    round_n(private_mb, 0)
+                ));
             } else if dry_run {
                 pruned += 1;
             }
         }
     }
-    (pruned, round_n(freed_mb, 1))
+    (pruned, round_n(freed_mb, 1), labels)
 }
 
 #[derive(Debug, Clone)]
@@ -640,6 +693,8 @@ pub(super) struct WsTrimExecCtx<'a> {
     pub foreground_pid: Option<u32>,
     pub now_iso: &'a str,
     pub pressure_active: bool,
+    pub commit_pct: f64,
+    pub suppress_ws_trim: bool,
     pub dry_run: bool,
 }
 
@@ -653,13 +708,43 @@ pub(super) fn reclaim_idle_working_sets(
     if !policy.runtime_monitoring.enable_idle_ws_trim || !ctx.pressure_active {
         return (0, 0.0, Vec::new());
     }
+    if ctx.suppress_ws_trim && ctx.commit_pct < 92.0 {
+        return (0, 0.0, Vec::new());
+    }
+    let live_keys: HashSet<String> = (0..procs.len())
+        .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
+        .collect();
     if !state.ws_trim_cooldowns.is_empty() {
-        let live_keys: HashSet<String> = (0..procs.len())
-            .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
-            .collect();
         state.ws_trim_cooldowns.retain(|k, _| live_keys.contains(k));
     }
-    let cands = select_ws_trim_candidates(policy, procs, proc_activity, ctx.foreground_pid, state);
+    if !state.ws_trim_idle_streaks.is_empty() {
+        state
+            .ws_trim_idle_streaks
+            .retain(|k, _| live_keys.contains(k));
+    }
+    let visible_pids = query_visible_window_pids();
+    let raw_cands =
+        select_ws_trim_candidates(policy, procs, proc_activity, ctx.foreground_pid, state);
+    // Exclude multi-monitor visible windows and direct children of visible/foreground hosts.
+    let mut ppid_by_pid =
+        maint_core::FastHashMap::with_capacity_and_hasher(procs.len(), Default::default());
+    for i in 0..procs.len() {
+        ppid_by_pid.insert(procs.pids[i], procs.ppids[i]);
+    }
+    let cands: Vec<WsTrimCandidate> = raw_cands
+        .into_iter()
+        .filter(|c| {
+            if visible_pids.contains(&c.pid) {
+                return false;
+            }
+            if let Some(ppid) = ppid_by_pid.get(&c.pid).copied().filter(|&p| p > 4) {
+                if ctx.foreground_pid == Some(ppid) || visible_pids.contains(&ppid) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
     if cands.is_empty() {
         return (0, 0.0, Vec::new());
     }
@@ -670,14 +755,24 @@ pub(super) fn reclaim_idle_working_sets(
             .collect();
         return (cands.len(), 0.0, labels);
     }
+    let min_streak: u32 = if ctx.commit_pct >= 90.0 { 1 } else { 2 };
     let mut trimmed = 0usize;
     let mut freed_mb = 0.0_f64;
     let mut labels = Vec::new();
     for c in cands {
+        let streak = state
+            .ws_trim_idle_streaks
+            .entry(c.state_key.clone())
+            .or_insert(0);
+        *streak = streak.saturating_add(1);
+        if *streak < min_streak {
+            continue;
+        }
         if let Some(delta_mb) = trim_process_working_set_measured(c.pid) {
             state
                 .ws_trim_cooldowns
-                .insert(c.state_key, ctx.now_iso.to_owned());
+                .insert(c.state_key.clone(), ctx.now_iso.to_owned());
+            state.ws_trim_idle_streaks.remove(&c.state_key);
             trimmed += 1;
             freed_mb += delta_mb;
             labels.push(format!("{}#{}:-{}M", c.name, c.pid, delta_mb));
@@ -926,7 +1021,12 @@ pub(super) fn update_pid_trackers(
         }
         let ws_mb = f64::from(procs.working_set_kb[i]) / 1024.0;
         let peak_ws_mb = f64::from(procs.peak_ws_kb[i]) / 1024.0;
-        let key = format!("{}|{}", procs.pids[i], procs.names[i].as_str());
+        let key = format!(
+            "{}|{}|{}",
+            procs.pids[i],
+            procs.create_filetime_100ns[i],
+            procs.names[i].as_str()
+        );
         alive_keys.insert(key.clone());
         let ring = state.pid_trackers.entry(key.clone()).or_default();
         ring.push(PidSamplePoint {
@@ -962,6 +1062,8 @@ pub(super) struct WslTelemetrySample {
     pub active_ext_conns: u32,
     #[allow(dead_code)]
     pub compute_workers: u32,
+    #[allow(dead_code)]
+    pub zombie_procs: u32,
     pub activity: WslActivityKind,
 }
 
@@ -987,7 +1089,7 @@ pub(super) enum WslActionDecision {
     ShutdownIdle,
 }
 
-const WSL_PROBE_CMD: &str = r#"printf 'LOAD:' && cat /proc/loadavg && printf 'MEM:' && awk '/^(Buffers|Cached|SReclaimable):/{gsub(/:/,"",$1);printf "%s=%s ",$1,$2} END{printf "\n"}' /proc/meminfo && printf 'DOCKER:' && (command -v docker >/dev/null 2>&1 && docker ps -q 2>/dev/null | wc -l || echo 0) && printf 'CONNS:' && (ss -Htan state established 2>/dev/null | awk '$4 !~ /^127\.0\.0\.1:/ && $4 !~ /^\[::1\]:/ && $5 !~ /^127\.0\.0\.1:/ && $5 !~ /^\[::1\]:/ {c++} END{print c+0}') && printf 'PROCS_BEGIN\n' && ps -eo pcpu=,args="#;
+const WSL_PROBE_CMD: &str = r#"printf 'LOAD:' && cat /proc/loadavg && printf 'MEM:' && awk '/^(Buffers|Cached|SReclaimable):/{gsub(/:/,"",$1);printf "%s=%s ",$1,$2} END{printf "\n"}' /proc/meminfo && printf 'DOCKER:' && (command -v docker >/dev/null 2>&1 && docker ps -q 2>/dev/null | wc -l || echo 0) && printf 'CONNS:' && (ss -Htan state established 2>/dev/null | awk '$4 !~ /^127\.0\.0\.1:/ && $4 !~ /^\[::1\]:/ && $5 !~ /^127\.0\.0\.1:/ && $5 !~ /^\[::1\]:/ {c++} END{print c+0}') && printf 'ZOMBIES:' && (ps -eo stat= 2>/dev/null | awk '$1 ~ /^Z/{z++} END{print z+0}') && printf 'PROCS_BEGIN\n' && ps -eo pcpu=,args="#;
 const WSL_DROP_CACHES_CMD: &str = r#"sync && echo 3 > /proc/sys/vm/drop_caches && awk '/^(Buffers|Cached|SReclaimable):/{s+=$2} END{printf "%.1f\n", s/1024}' /proc/meminfo"#;
 
 fn is_wsl_compute_worker_comm(comm_lower: &str) -> bool {
@@ -1041,6 +1143,7 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
     let mut mem_kb = 0.0_f64;
     let mut docker_containers = 0u32;
     let mut active_ext_conns = 0u32;
+    let mut zombie_procs = 0u32;
     let mut in_procs = false;
     let mut compute_workers = 0u32;
     let busy_cpu = cfg.resolved_busy_proc_cpu_pct();
@@ -1074,6 +1177,8 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
                 docker_containers = rest.trim().parse::<u32>().unwrap_or(0);
             } else if let Some(rest) = tr.strip_prefix("CONNS:") {
                 active_ext_conns = rest.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some(rest) = tr.strip_prefix("ZOMBIES:") {
+                zombie_procs = rest.trim().parse::<u32>().unwrap_or(0);
             } else if tr == "PROCS_BEGIN" {
                 in_procs = true;
             }
@@ -1129,6 +1234,7 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
         docker_containers,
         active_ext_conns,
         compute_workers,
+        zombie_procs,
         activity,
     })
 }
@@ -1266,7 +1372,7 @@ pub(super) fn govern_wsl_idle(
                     0.0,
                 );
             }
-            let after_mb = maint_win32::os_env::run_hidden_capture(
+            let drop_res = maint_win32::os_env::run_command_capture_bounded(
                 "wsl.exe",
                 &[
                     "-d",
@@ -1279,11 +1385,15 @@ pub(super) fn govern_wsl_idle(
                     WSL_DROP_CACHES_CMD,
                 ],
                 None,
-            )
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| decode_win_cli_bytes(&out.stdout).trim().parse::<f64>().ok())
-            .unwrap_or(cache_before);
+                std::time::Duration::from_secs(8),
+            );
+            let Some((true, stdout_bytes)) = drop_res else {
+                return ("drop_caches_timeout_or_failed".to_owned(), 0.0);
+            };
+            let after_mb = decode_win_cli_bytes(&stdout_bytes)
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(cache_before);
             let reclaimed_mb = round_n((cache_before - after_mb).max(0.0), 1);
             state.last_wsl_drop_caches_utc = Some(now_iso.to_owned());
             (
@@ -1296,6 +1406,25 @@ pub(super) fn govern_wsl_idle(
             (format!("idle_probe(streak={})", state.wsl_idle_streak), 0.0)
         }
         WslActionDecision::ShutdownIdle => {
+            // Do not blindly issue global `wsl --shutdown` when other unprobed distros are also running.
+            let running_cnt = maint_win32::os_env::run_command_capture_bounded(
+                "wsl.exe",
+                &["-l", "-q", "--running"],
+                None,
+                std::time::Duration::from_secs(4),
+            )
+            .filter(|(ok, _)| *ok)
+            .map(|(_, bytes)| {
+                decode_win_cli_bytes(&bytes)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(1);
+            if running_cnt > 1 {
+                state.wsl_idle_streak = 0;
+                return ("active_other_distro_skip_shutdown".to_owned(), 0.0);
+            }
             state.wsl_idle_streak = state.wsl_idle_streak.saturating_add(1);
             if dry_run {
                 return (

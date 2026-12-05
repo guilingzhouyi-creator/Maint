@@ -428,6 +428,29 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         },
     });
 
+    let sw_cg = Instant::now();
+    let cg_ver = maint_core::read_workspace_version(
+        &maint_core::config::RepoPaths::new(&root).cargo_toml(),
+    )?;
+    let cg_rep = maint_core::evaluate_compat_workspace(&root, cg_ver)?;
+    checks.push(GitGateCheck {
+        name: "compat-gate".to_owned(),
+        ok: cg_rep.ok,
+        skipped: false,
+        duration_ms: sw_cg.elapsed().as_millis() as u64,
+        detail: if cg_rep.ok {
+            format!(
+                "{} files scanned, aliases={}, unregistered_brand={}, unregistered_drive={}, violations=0",
+                cg_rep.scanned_files,
+                cg_rep.metrics.serde_aliases,
+                cg_rep.metrics.unregistered_brand_refs,
+                cg_rep.metrics.unregistered_drive_proxy_keys
+            )
+        } else {
+            format!("{} violation(s)", cg_rep.violations.len())
+        },
+    });
+
     let sw_dv = Instant::now();
     let dv_rep = verify_docs_contract(&root, Some(main_dir))?;
     checks.push(GitGateCheck {

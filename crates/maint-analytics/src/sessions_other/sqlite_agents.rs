@@ -42,7 +42,7 @@ pub fn collect_sqlite_opencode_or_zcode(
     let mut rows = Vec::new();
     let mut cands = AgentCandidates::default();
     let mut new_digests = Vec::new();
-    let mut source_paths: HashMap<String, String> = HashMap::new();
+    let source_paths: HashMap<String, String> = HashMap::new();
     let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
 
     let mut tot_st = dir_stats_full(ctx.base_dir, false);
@@ -397,7 +397,8 @@ pub fn collect_sqlite_opencode_or_zcode(
                 let steps_val = cd_now
                     .and_then(|c| c.get("steps").and_then(Value::as_u64))
                     .unwrap_or(0) as usize;
-                source_paths.insert(sid_s.clone(), db_path.display().to_string());
+                // Shared multi-session SQLite DBs must never be registered as individually removable per-session paths.
+                let _shared_db_ref = &db_path;
                 rows.push(SessionIndexRow {
                     agent: ctx.agent_name.to_owned(),
                     id: sid_s,

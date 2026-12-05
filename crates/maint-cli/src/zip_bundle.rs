@@ -56,7 +56,7 @@ fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()
 }
 
 /// Write a deterministic Deflate-compressed ZIP archive of `src_dir` to `zip_path`
-/// wrapped under `archive_root_prefix` (e.g. `"pc-maintenance-v0.2.0-win64"`).
+/// wrapped under `archive_root_prefix` (e.g. `"maint-v0.2.0-win64"`).
 pub(crate) fn write_directory_zip(
     src_dir: &Path,
     archive_root_prefix: &str,
@@ -188,11 +188,11 @@ mod tests {
         };
         let src = td.path().join("pkg");
         let _ = fs::create_dir_all(src.join("bin"));
-        let sample = b"hello pc-maintenance zip bundler repeated payload ".repeat(16);
+        let sample = b"hello maint zip bundler repeated payload ".repeat(16);
         assert!(fs::write(src.join("bin").join("hello.txt"), &sample).is_ok());
 
         let zip_p = td.path().join("out.zip");
-        let cnt = write_directory_zip(&src, "pc-maint-v0.2.0", &zip_p);
+        let cnt = write_directory_zip(&src, "maint-v0.2.0", &zip_p);
         assert_eq!(cnt.ok(), Some(1));
 
         let Ok(bytes) = fs::read(&zip_p) else {

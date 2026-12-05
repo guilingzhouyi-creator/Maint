@@ -62,7 +62,6 @@ tempfile = "3.27"
 thiserror = "2.0"
 walkdir = "2.5"
 windows = "0.62"
-windows-core = "0.62"
 windows-sys = "0.61"
 winreg = "0.56"
 zstd = "0.14"
@@ -86,6 +85,10 @@ overflow-checks = false
 strip = "symbols"
 panic = "abort"
 
+[profile.release-dev]
+inherits = "release"
+lto = "thin"
+
 [profile.bench]
 lto = "thin"
 codegen-units = 16
@@ -96,33 +99,3 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.maint-analytics]
 opt-level = 3
-[profile.release.package.aho-corasick]
-opt-level = "s"
-[profile.release.package.heck]
-opt-level = "s"
-[profile.release.package.walkdir]
-opt-level = "s"
-[profile.release.package.rayon-core]
-opt-level = "s"
-[profile.release.package.serde]
-opt-level = "s"
-[profile.release.package.serde_json]
-opt-level = "s"
-[profile.release.package.chrono]
-opt-level = "s"
-[profile.release.package.clap]
-opt-level = "s"
-[profile.release.package.clap_builder]
-opt-level = "s"
-[profile.release.package.clap_lex]
-opt-level = "s"
-[profile.release.package.libsqlite3-sys]
-opt-level = "s"
-[profile.release.package.regex]
-opt-level = "s"
-[profile.release.package.zstd-sys]
-opt-level = "s"
-[profile.release.package.fastcdc]
-opt-level = "s"
-[profile.release.package.flate2]
-opt-level = "s"

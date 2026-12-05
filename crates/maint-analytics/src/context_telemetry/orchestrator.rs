@@ -336,9 +336,9 @@ pub fn build_context_analytics(
     if let Some(ref wm) = sys_ctx.watermark {
         if wm != "GREEN" {
             recs.push(format!(
-                "Auto-GC watermark={wm} (C={}GB, R={}GB); run safe GC IDs: {}",
-                sys_ctx.c_free_gb.unwrap_or(0.0),
-                sys_ctx.r_free_gb.unwrap_or(0.0),
+                "Auto-GC watermark={wm} (Sys={}GB, Dev={}GB); run safe GC IDs: {}",
+                sys_ctx.system_free_gb.unwrap_or(0.0),
+                sys_ctx.dev_free_gb.unwrap_or(0.0),
                 sys_ctx.safe_now_ids.join(",")
             ));
         } else if sys_ctx.safe_now_gb.unwrap_or(0.0) >= 1.0 {

@@ -89,7 +89,7 @@ fn acquire_pooled_winhttp_session(
     proxy_bypass: &str,
 ) -> Result<std::sync::Arc<WinHttpHandle>> {
     let ua = if user_agent.trim().is_empty() {
-        "PC-Maintenance-Rust/1.0"
+        maint_core::config::catalog::DEFAULT_HTTP_USER_AGENT
     } else {
         user_agent.trim()
     };

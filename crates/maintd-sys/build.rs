@@ -2,9 +2,5 @@
 mod winres_embed;
 
 fn main() {
-    winres_embed::emit(
-        "maintd-sys.exe",
-        "PC-Maintenance Elevated Supervisor Daemon",
-        true,
-    );
+    winres_embed::emit("maintd-sys.exe", "Elevated Supervisor Daemon (Maint)", true);
 }

@@ -3,9 +3,9 @@ pub mod queries;
 pub mod report;
 
 pub use ingest::{
-    cleanup_superseded_legacy_ledger, ingest_magpie_csv, now_unix_secs, open_ledger,
-    pull_magpie_usage_csv, pull_magpie_usage_incremental, superseded_legacy_ledger_bytes,
-    usage_ledger_db_path, IngestStats,
+    checkpoint_sqlite_wal_file, ingest_magpie_csv, merge_usage_ledger_sqlite, now_unix_secs,
+    open_ledger, pull_magpie_usage_csv, pull_magpie_usage_incremental, usage_ledger_db_path,
+    IngestStats,
 };
 pub use queries::{
     get_session_token_map, upsert_session_rollups, AgentTokenRow, BuiltTokenAnalytics,

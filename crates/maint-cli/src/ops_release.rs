@@ -367,7 +367,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     };
 
     let dist_root = opts.dist_dir.clone().unwrap_or_else(|| rp.dist_dir());
-    let bundle_name = format!("pc-maintenance-v{next_ver}-win64");
+    let bundle_name = format!("maint-v{next_ver}-win64");
     let bundle_dir = dist_root.join(&bundle_name);
     let zip_path = dist_root.join(format!("{bundle_name}.zip"));
     let sums_path = dist_root.join(format!("SHA256SUMS-v{next_ver}.txt"));

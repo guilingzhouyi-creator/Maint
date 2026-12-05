@@ -106,7 +106,9 @@ pub fn collect_workbuddy_or_dsh(
                             && (en_low.ends_with(".jsonl.zstd")
                                 || en_low.ends_with(".jsonl.zst")
                                 || en_low.ends_with(".jsonl")))
-                        || (ep_low.starts_with(&chats_prefix) && en_low.ends_with(".jsonl"))
+                        || (ep_low.starts_with(&chats_prefix)
+                            && (en_low.ends_with(".jsonl") || en_low.ends_with(".json")))
+                        || (ep_low.contains("\\chats\\") && en_low.ends_with(".json"))
                         || (ep_low.contains("\\chatsessions\\")
                             && (en_low.ends_with(".jsonl") || en_low.ends_with(".json")))
                     {
@@ -208,9 +210,11 @@ pub fn collect_workbuddy_or_dsh(
                         || val_f64(c, "effTs") != Some(eff_r)
                 }));
 
-        let mut extracted_meta: Option<(usize, String)> = None;
+        let mut extracted_meta: Option<(usize, String, String)> = None;
         let ws_can = if need_extract {
             let is_zst = fname.ends_with(".zstd") || fname.ends_with(".zst");
+            let is_whole_json =
+                fname.to_ascii_lowercase().ends_with(".json") && l < 32 * 1024 * 1024;
             let (mut u_msgs, mut a_msgs, mut cmds) = (Vec::new(), Vec::new(), Vec::new());
             let mut raw_turns: Vec<RawTurn> = Vec::new();
             let mut exp_cwds = if sm_cwd.is_empty() {
@@ -221,133 +225,239 @@ pub fn collect_workbuddy_or_dsh(
             let mut title_found = sm_title.clone();
             let mut steps_n = 0usize;
             let mut parent_id = String::new();
-            for_each_session_line(&sf, is_zst, |ln| {
-                let t = ln.trim();
-                if t.is_empty() {
-                    return;
-                }
-                steps_n += 1;
-                let Ok(rec) = serde_json::from_str::<Value>(t) else {
-                    return;
-                };
-                if let Some(c) = val_str(&rec, "cwd") {
-                    if !c.is_empty() {
-                        exp_cwds.push(c);
-                    }
-                }
-                if let Some(p_uuid) =
-                    val_str(&rec, "parentUuid").or_else(|| val_str(&rec, "parentSession"))
+            if is_whole_json {
+                if let Ok(doc) = std::fs::read(&sf)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .ok_or(())
                 {
-                    if !p_uuid.is_empty() && parent_id.is_empty() {
-                        parent_id = p_uuid;
-                        is_sub = true;
+                    if let Some(t) = val_str(&doc, "customTitle").or_else(|| val_str(&doc, "title"))
+                    {
+                        if !t.is_empty() {
+                            title_found = t;
+                        }
+                    }
+                    // VS Code Copilot Chat schema (`{"requests": [{"message":{"text"}, "response":[...]}]}`)
+                    if let Some(reqs) = doc.get("requests").and_then(Value::as_array) {
+                        for req in reqs {
+                            steps_n += 1;
+                            let u_txt = req
+                                .pointer("/message/text")
+                                .and_then(Value::as_str)
+                                .map(strip_boilerplate)
+                                .unwrap_or_default();
+                            if !u_txt.is_empty() {
+                                u_msgs.push(redact_secret_text(&u_txt, 450, true));
+                                raw_turns.push(RawTurn {
+                                    role: "user".to_owned(),
+                                    text: u_txt,
+                                    ..Default::default()
+                                });
+                            }
+                            let a_txt = req
+                                .get("response")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|p| p.get("value").and_then(Value::as_str))
+                                        .collect::<Vec<_>>()
+                                        .join("")
+                                })
+                                .map(|s| strip_boilerplate(&s))
+                                .unwrap_or_default();
+                            if !a_txt.is_empty() {
+                                a_msgs.push(a_txt.clone());
+                                raw_turns.push(RawTurn {
+                                    role: "agent".to_owned(),
+                                    text: a_txt,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                    // Gemini CLI schema (`{"messages": [{"type":"user"|"gemini", "content":...}]}`)
+                    if let Some(msgs) = doc.get("messages").and_then(Value::as_array) {
+                        for m in msgs {
+                            steps_n += 1;
+                            let role_raw = val_str(m, "type")
+                                .or_else(|| val_str(m, "role"))
+                                .unwrap_or_default();
+                            let txt = strip_boilerplate(&extract_content_text(m.get("content")));
+                            if !txt.is_empty() {
+                                if role_raw == "user" {
+                                    u_msgs.push(redact_secret_text(&txt, 450, true));
+                                    raw_turns.push(RawTurn {
+                                        role: "user".to_owned(),
+                                        text: txt,
+                                        ..Default::default()
+                                    });
+                                } else {
+                                    a_msgs.push(txt.clone());
+                                    raw_turns.push(RawTurn {
+                                        role: "agent".to_owned(),
+                                        text: txt,
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
-                let rt = val_str(&rec, "type").unwrap_or_default();
-                if rt == "ai-title" {
-                    if let Some(at) = val_str(&rec, "aiTitle") {
-                        if !at.is_empty() {
-                            title_found = at;
+            }
+            if !is_whole_json || steps_n == 0 {
+                for_each_session_line(&sf, is_zst, |ln| {
+                    let t = ln.trim();
+                    if t.is_empty() {
+                        return;
+                    }
+                    steps_n += 1;
+                    let Ok(rec) = serde_json::from_str::<Value>(t) else {
+                        return;
+                    };
+                    if let Some(c) = val_str(&rec, "cwd") {
+                        if !c.is_empty() {
+                            exp_cwds.push(c);
                         }
                     }
-                } else if rt == "message" {
-                    let role = val_str(&rec, "role").unwrap_or_default();
-                    let txt = strip_boilerplate(&extract_content_text(rec.get("content")));
-                    if !txt.is_empty() {
-                        if role == "user" {
-                            u_msgs.push(redact_secret_text(&txt, 450, true));
-                            raw_turns.push(RawTurn {
-                                role: "user".to_owned(),
-                                text: txt,
-                                ..Default::default()
-                            });
-                        } else if role == "assistant" {
-                            a_msgs.push(txt.clone());
-                            raw_turns.push(RawTurn {
-                                role: "agent".to_owned(),
-                                text: txt,
-                                ..Default::default()
-                            });
+                    if let Some(p_uuid) =
+                        val_str(&rec, "parentUuid").or_else(|| val_str(&rec, "parentSession"))
+                    {
+                        if !p_uuid.is_empty() && parent_id.is_empty() {
+                            parent_id = p_uuid;
+                            is_sub = true;
                         }
                     }
-                } else if rt == "function_call" {
-                    let nm = val_str(&rec, "name").unwrap_or_default();
-                    let arg_s = val_str(&rec, "arguments").unwrap_or_default();
-                    if cmds.len() < 20 {
-                        let tail: String = arg_s.chars().take(180).collect();
-                        cmds.push(format!("{nm} {tail}"));
-                    }
-                    let tsum = summarize_tool_call(&nm, Some(&Value::String(arg_s)), "", "");
-                    if raw_turns.last().is_some_and(|l| l.role == "agent") {
-                        if let Some(last) = raw_turns.last_mut() {
-                            last.tools.push(tsum);
+                    let rt = val_str(&rec, "type").unwrap_or_default();
+                    if rt == "ai-title" {
+                        if let Some(at) = val_str(&rec, "aiTitle") {
+                            if !at.is_empty() {
+                                title_found = at;
+                            }
                         }
-                    } else {
-                        raw_turns.push(RawTurn {
-                            role: "agent".to_owned(),
-                            tools: vec![tsum],
-                            ..Default::default()
-                        });
-                    }
-                } else if rt == "session" {
-                    // cwd & parentSession handled above
-                } else if rt == "session/title" {
-                    if let Some(t_val) = rec.get("data").and_then(|d| val_str(d, "title")) {
-                        if !t_val.is_empty() {
-                            title_found = t_val;
+                    } else if rt == "message" {
+                        let role = val_str(&rec, "role").unwrap_or_default();
+                        let txt = strip_boilerplate(&extract_content_text(rec.get("content")));
+                        if !txt.is_empty() {
+                            if role == "user" {
+                                u_msgs.push(redact_secret_text(&txt, 450, true));
+                                raw_turns.push(RawTurn {
+                                    role: "user".to_owned(),
+                                    text: txt,
+                                    ..Default::default()
+                                });
+                            } else if role == "assistant" {
+                                a_msgs.push(txt.clone());
+                                raw_turns.push(RawTurn {
+                                    role: "agent".to_owned(),
+                                    text: txt,
+                                    ..Default::default()
+                                });
+                            }
                         }
-                    }
-                } else if matches!(
-                    rt.as_str(),
-                    "user" | "assistant" | "user/message" | "assistant/message"
-                ) {
-                    let msg = rec
-                        .get("message")
-                        .or_else(|| rec.get("data"))
-                        .unwrap_or(&rec);
-                    let txt = strip_boilerplate(&extract_content_text(
-                        msg.get("content").or_else(|| msg.get("text")),
-                    ));
-                    if !txt.is_empty() {
-                        if rt.starts_with("user") {
-                            u_msgs.push(redact_secret_text(&txt, 450, true));
-                            raw_turns.push(RawTurn {
-                                role: "user".to_owned(),
-                                text: txt,
-                                ..Default::default()
-                            });
+                    } else if rt == "function_call" {
+                        let nm = val_str(&rec, "name").unwrap_or_default();
+                        let arg_s = val_str(&rec, "arguments").unwrap_or_default();
+                        if cmds.len() < 20 {
+                            let tail: String = arg_s.chars().take(180).collect();
+                            cmds.push(format!("{nm} {tail}"));
+                        }
+                        let tsum = summarize_tool_call(&nm, Some(&Value::String(arg_s)), "", "");
+                        if raw_turns.last().is_some_and(|l| l.role == "agent") {
+                            if let Some(last) = raw_turns.last_mut() {
+                                last.tools.push(tsum);
+                            }
                         } else {
-                            a_msgs.push(txt.clone());
                             raw_turns.push(RawTurn {
                                 role: "agent".to_owned(),
-                                text: txt,
+                                tools: vec![tsum],
+                                ..Default::default()
+                            });
+                        }
+                    } else if rt == "session" {
+                        // cwd & parentSession handled above
+                    } else if rt == "session/title" {
+                        if let Some(t_val) = rec.get("data").and_then(|d| val_str(d, "title")) {
+                            if !t_val.is_empty() {
+                                title_found = t_val;
+                            }
+                        }
+                    } else if matches!(
+                        rt.as_str(),
+                        "user" | "assistant" | "user/message" | "assistant/message"
+                    ) {
+                        let msg = rec
+                            .get("message")
+                            .or_else(|| rec.get("data"))
+                            .unwrap_or(&rec);
+                        let txt = strip_boilerplate(&extract_content_text(
+                            msg.get("content").or_else(|| msg.get("text")),
+                        ));
+                        if !txt.is_empty() {
+                            if rt.starts_with("user") {
+                                u_msgs.push(redact_secret_text(&txt, 450, true));
+                                raw_turns.push(RawTurn {
+                                    role: "user".to_owned(),
+                                    text: txt,
+                                    ..Default::default()
+                                });
+                            } else {
+                                a_msgs.push(txt.clone());
+                                raw_turns.push(RawTurn {
+                                    role: "agent".to_owned(),
+                                    text: txt,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if !rt.starts_with("user") {
+                            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                                for blk in arr {
+                                    if blk.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                        let tname =
+                                            blk.get("name").and_then(Value::as_str).unwrap_or("");
+                                        let tin = blk.get("input");
+                                        if !tname.is_empty() {
+                                            let tsum = summarize_tool_call(tname, tin, "", "");
+                                            if let Some(last) =
+                                                raw_turns.last_mut().filter(|l| l.role == "agent")
+                                            {
+                                                last.tools.push(tsum);
+                                            } else {
+                                                raw_turns.push(RawTurn {
+                                                    role: "agent".to_owned(),
+                                                    tools: vec![tsum],
+                                                    ..Default::default()
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if rt == "tool/call" {
+                        let d = rec.get("data").unwrap_or(&Value::Null);
+                        let nm = val_str(d, "name").unwrap_or_default();
+                        let arg_v = d.get("arguments");
+                        if cmds.len() < 20 {
+                            let a_s = arg_v.map(|v| v.to_string()).unwrap_or_default();
+                            let tail: String = a_s.chars().take(180).collect();
+                            cmds.push(format!("{nm} {tail}"));
+                        }
+                        let tsum = summarize_tool_call(&nm, arg_v, "", "");
+                        if raw_turns.last().is_some_and(|l| l.role == "agent") {
+                            if let Some(last) = raw_turns.last_mut() {
+                                last.tools.push(tsum);
+                            }
+                        } else {
+                            raw_turns.push(RawTurn {
+                                role: "agent".to_owned(),
+                                tools: vec![tsum],
                                 ..Default::default()
                             });
                         }
                     }
-                } else if rt == "tool/call" {
-                    let d = rec.get("data").unwrap_or(&Value::Null);
-                    let nm = val_str(d, "name").unwrap_or_default();
-                    let arg_v = d.get("arguments");
-                    if cmds.len() < 20 {
-                        let a_s = arg_v.map(|v| v.to_string()).unwrap_or_default();
-                        let tail: String = a_s.chars().take(180).collect();
-                        cmds.push(format!("{nm} {tail}"));
-                    }
-                    let tsum = summarize_tool_call(&nm, arg_v, "", "");
-                    if raw_turns.last().is_some_and(|l| l.role == "agent") {
-                        if let Some(last) = raw_turns.last_mut() {
-                            last.tools.push(tsum);
-                        }
-                    } else {
-                        raw_turns.push(RawTurn {
-                            role: "agent".to_owned(),
-                            tools: vec![tsum],
-                            ..Default::default()
-                        });
-                    }
-                }
-            });
+                });
+            }
             let mut txts = u_msgs.clone();
             let a_t = a_msgs.len().saturating_sub(6);
             txts.extend(a_msgs[a_t..].iter().cloned());
@@ -375,12 +485,12 @@ pub fn collect_workbuddy_or_dsh(
                     sid.chars().take(16).collect()
                 }
             };
-            extracted_meta = Some((steps_n, parent_id.clone()));
+            extracted_meta = Some((steps_n, parent_id.clone(), title_eff.clone()));
             let digest = DistilledDigest {
                 schema: DISTILL_SCHEMA_VERSION,
                 agent: ctx.agent_name.to_owned(),
                 id: sid.clone(),
-                title: title_eff,
+                title: title_eff.clone(),
                 role: if is_sub { "subagent" } else { "root" }.to_owned(),
                 parent_id,
                 workspace: ws_inf.clone(),
@@ -422,6 +532,7 @@ pub fn collect_workbuddy_or_dsh(
                         "kindHint": art.kind_hint,
                         "workspace": ws_inf,
                         "steps": steps_n,
+                        "title": title_eff,
                     }),
                 );
                 newly_distilled += 1;
@@ -444,12 +555,15 @@ pub fn collect_workbuddy_or_dsh(
         }
         let cd_now = ctx.db_cache.get(&ck);
         let has_mp_dist = ctx.mp_distill_ids.contains(&sid);
-        let (steps_out, parent_out) = extracted_meta.unwrap_or_else(|| {
+        let (steps_out, parent_out, title_out) = extracted_meta.unwrap_or_else(|| {
             (
                 cd_now
                     .and_then(|c| c.get("steps").and_then(Value::as_u64))
                     .unwrap_or(0) as usize,
                 String::new(),
+                cd_now
+                    .and_then(|c| val_str(c, "title"))
+                    .unwrap_or_else(|| sm_title.clone()),
             )
         });
         source_paths.insert(sid.clone(), sf.display().to_string());
@@ -468,7 +582,7 @@ pub fn collect_workbuddy_or_dsh(
             } else {
                 ws_can
             },
-            title: redact_secret_text(&sm_title, 140, true),
+            title: redact_secret_text(&title_out, 140, true),
             steps: steps_out,
             requests: eff_reqs,
             logical_mb: mb_f(l),

@@ -173,7 +173,21 @@ impl<'a> LzxPolicyMatcher<'a> {
 
         let mut adapter_paths = Vec::new();
         let mut adapter_raw_paths = Vec::new();
-        for ad in &policy.agent_adapters {
+        #[cfg(feature = "sqlite-sessions")]
+        let effective_adapters = {
+            let roam_dir = std::env::var("APPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+            crate::sessions_pipeline::resolve_effective_adapters_for_home(
+                Some(policy),
+                home,
+                &roam_dir,
+                None,
+            )
+        };
+        #[cfg(not(feature = "sqlite-sessions"))]
+        let effective_adapters = policy.agent_adapters.clone();
+        for ad in &effective_adapters {
             if !ad.enabled {
                 continue;
             }
@@ -239,7 +253,7 @@ impl<'a> LzxPolicyMatcher<'a> {
                 .is_some_and(|ac| ac.is_match(norm.as_bytes()));
         if in_agent_session_store {
             return !self.home_low.is_empty()
-                && !norm.starts_with(&self.home_low)
+                && !Self::matches_dir_prefix(&norm, &self.home_low)
                 && self.policy.is_protected_path(path);
         }
         self.policy.is_protected_path(path)
@@ -291,6 +305,7 @@ pub(super) fn classify_lzx_source_with_policy(policy: &Policy, home: &Path, raw:
 fn compact_paths_lzx_detailed(
     policy: &Policy,
     home: &Path,
+    out_dir: Option<&Path>,
     paths: &[String],
     log_path: &Path,
 ) -> LzxCompactStats {
@@ -306,6 +321,37 @@ fn compact_paths_lzx_detailed(
     for src in &sources {
         *stats.by_source.entry(src.clone()).or_insert(0) += 1;
     }
+    #[cfg(feature = "sqlite-sessions")]
+    let skip_db = out_dir.and_then(|od| crate::sessions_catalog::open_sessions_catalog(od).ok());
+    #[cfg(feature = "sqlite-sessions")]
+    let skip_known: Vec<bool> = paths
+        .iter()
+        .map(|raw| {
+            let p = Path::new(raw);
+            let Some(ref con) = skip_db else {
+                return false;
+            };
+            if !p.is_file() {
+                return false;
+            }
+            let Ok(meta) = fs::symlink_metadata(p) else {
+                return false;
+            };
+            let mt_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                .unwrap_or(0);
+            let sz = i64::try_from(meta.len()).unwrap_or(0);
+            mt_ns > 0 && crate::sessions_catalog::is_wof_skip_cached(con, p, mt_ns, sz)
+        })
+        .collect();
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let skip_known: Vec<bool> = {
+        let _ = out_dir;
+        vec![false; paths.len()]
+    };
     struct PerPathOut {
         compressed: u64,
         skipped: u64,
@@ -313,6 +359,8 @@ fn compact_paths_lzx_detailed(
         before: u64,
         after: u64,
         log_line: Option<String>,
+        #[cfg_attr(not(feature = "sqlite-sessions"), allow(dead_code))]
+        record_skip: Option<(String, i64, i64, &'static str)>,
     }
     let wof_mode = policy.autogc.resolved_wof_algorithm();
     let entropy_th = policy.autogc.resolved_wof_entropy_threshold();
@@ -321,8 +369,19 @@ fn compact_paths_lzx_detailed(
         crate::compute_guard::run_in_bounded_pool(max_threads, bg_prio, || {
             paths
                 .par_iter()
-                .zip(sources.par_iter())
-                .map(|(raw, src)| {
+                .enumerate()
+                .map(|(i, raw)| {
+                    if skip_known[i] {
+                        return PerPathOut {
+                            compressed: 0,
+                            skipped: 1,
+                            protected: 0,
+                            before: 0,
+                            after: 0,
+                            log_line: None,
+                            record_skip: None,
+                        };
+                    }
                     let p = Path::new(raw);
                     if !p.exists() {
                         return PerPathOut {
@@ -332,6 +391,7 @@ fn compact_paths_lzx_detailed(
                             before: 0,
                             after: 0,
                             log_line: None,
+                            record_skip: None,
                         };
                     }
                     if matcher.is_blocked(p) {
@@ -342,8 +402,10 @@ fn compact_paths_lzx_detailed(
                             before: 0,
                             after: 0,
                             log_line: None,
+                            record_skip: None,
                         };
                     }
+                    let src = &sources[i];
                     let algo = if wof_mode == "adaptive" {
                         let is_db = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
                             e.eq_ignore_ascii_case("db")
@@ -362,7 +424,8 @@ fn compact_paths_lzx_detailed(
                         WofAlgorithm::from_name(wof_mode)
                     };
                     let b = get_dir_stats_fast(p, true).physical_bytes;
-                    let (mut compressed, mut skipped, mut log_line) = (0u64, 0u64, None);
+                    let (mut compressed, mut skipped, mut log_line, mut record_skip) =
+                        (0u64, 0u64, None, None);
                     if p.is_dir() {
                         let sum = compress_path_tree_wof(
                             p,
@@ -380,6 +443,12 @@ fn compact_paths_lzx_detailed(
                     } else if p.is_file() {
                         let meta = fs::symlink_metadata(p).ok();
                         let len = meta.as_ref().map_or(0, fs::Metadata::len);
+                        let mt_ns = meta
+                            .as_ref()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                            .unwrap_or(0);
                         let attrs = {
                             #[cfg(windows)]
                             {
@@ -402,7 +471,17 @@ fn compact_paths_lzx_detailed(
                         {
                             match compress_file_wof(p, algo) {
                                 Ok(true) => compressed = 1,
-                                Ok(false) => skipped = 1,
+                                Ok(false) => {
+                                    skipped = 1;
+                                    if mt_ns > 0 {
+                                        record_skip = Some((
+                                            raw.clone(),
+                                            mt_ns,
+                                            i64::try_from(len).unwrap_or(0),
+                                            "not_beneficial",
+                                        ));
+                                    }
+                                }
                                 Err(e) => {
                                     skipped = 1;
                                     log_line = Some(format!("WARN compact_wof path={raw} err={e}"));
@@ -410,9 +489,21 @@ fn compact_paths_lzx_detailed(
                             }
                         } else {
                             skipped = 1;
+                            if mt_ns > 0 && len >= DEFAULT_LZX_MIN_BYTES {
+                                record_skip = Some((
+                                    raw.clone(),
+                                    mt_ns,
+                                    i64::try_from(len).unwrap_or(0),
+                                    "high_entropy_or_attr",
+                                ));
+                            }
                         }
                     }
-                    let a = get_dir_stats_fast(p, true).physical_bytes;
+                    let a = if compressed > 0 {
+                        get_dir_stats_fast(p, true).physical_bytes
+                    } else {
+                        b
+                    };
                     PerPathOut {
                         compressed,
                         skipped,
@@ -420,6 +511,7 @@ fn compact_paths_lzx_detailed(
                         before: b,
                         after: a,
                         log_line,
+                        record_skip,
                     }
                 })
                 .collect()
@@ -433,6 +525,10 @@ fn compact_paths_lzx_detailed(
         stats.bytes_after = stats.bytes_after.saturating_add(r.after);
         if let Some(ln) = r.log_line {
             append_gc_log(log_path, &ln);
+        }
+        #[cfg(feature = "sqlite-sessions")]
+        if let (Some(ref con), Some((sp, mt_ns, sz, rsn))) = (&skip_db, r.record_skip) {
+            crate::sessions_catalog::record_wof_skip(con, Path::new(&sp), mt_ns, sz, rsn);
         }
     }
     stats.saved_bytes = stats.bytes_before.saturating_sub(stats.bytes_after);
@@ -479,6 +575,7 @@ pub(super) struct AutoGcExecCtx<'a> {
     pub home: &'a Path,
     pub out_dir: &'a Path,
     pub log_file: &'a Path,
+    pub active_zone_set: &'a std::collections::HashSet<crate::scan_zones::ScanZone>,
 }
 
 pub(super) fn execute_candidates_and_lzx(
@@ -493,6 +590,7 @@ pub(super) fn execute_candidates_and_lzx(
         home,
         out_dir,
         log_file,
+        active_zone_set,
     } = *ctx;
     // 6. Execute approved/safe candidates FIRST for Cargo/Sccache/ToolLogs, then run multi-agent session pipeline
     let exec_sw = std::time::Instant::now();
@@ -535,7 +633,7 @@ pub(super) fn execute_candidates_and_lzx(
                 let before_b = get_dir_stats_fast(bkt, true).physical_bytes;
                 if !force_sweep && cap_mb > 0 && before_b <= cap_mb * 1_048_576 {
                     cand.reason = "增量会话裁枝后已低于桶上限，跳过 cargo-sweep".to_owned();
-                    0.0
+                    continue;
                 } else {
                     let sweep_exes = find_path_executables(&["cargo-sweep"]);
                     if let Some(sweep_exe) = sweep_exes.get("cargo-sweep").and_then(|v| v.first()) {
@@ -582,7 +680,7 @@ pub(super) fn execute_candidates_and_lzx(
                     };
                     round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
                 } else {
-                    0.0
+                    continue;
                 }
             }
             "TrimSccacheLru" | "RemovePathsSidecar" => {
@@ -613,7 +711,8 @@ pub(super) fn execute_candidates_and_lzx(
                     .cloned()
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| vec![cand.path.clone()]);
-                let stats = compact_paths_lzx_detailed(policy, home, &target_list, log_file);
+                let stats =
+                    compact_paths_lzx_detailed(policy, home, Some(out_dir), &target_list, log_file);
                 bytes_to_mb1(stats.bytes_before.saturating_sub(stats.bytes_after))
             }
             "SqliteVacuum" => {
@@ -631,20 +730,6 @@ pub(super) fn execute_candidates_and_lzx(
                 }
                 #[cfg(not(feature = "sqlite-sessions"))]
                 continue;
-            }
-            "LegacyLedgerDuplicate" => {
-                #[cfg(feature = "sqlite-sessions")]
-                let freed = Path::new(&cand.path)
-                    .parent()
-                    .and_then(|d| d.parent())
-                    .map(crate::usage_ledger::cleanup_superseded_legacy_ledger)
-                    .unwrap_or(0);
-                #[cfg(not(feature = "sqlite-sessions"))]
-                let freed = 0u64;
-                if freed == 0 {
-                    continue;
-                }
-                round_n(freed as f64 / 1_048_576.0, 2)
             }
             _ => continue,
         };
@@ -689,11 +774,13 @@ pub(super) fn execute_candidates_and_lzx(
     }
     let items_exec_ms = exec_sw.elapsed().as_millis() as u64;
 
-    // 7. Run unified multi-agent session clean + NTFS LZX compression unless targeted to non-session zones only
-    let run_ai_sessions = opts.only_zones.is_empty()
-        || opts
-            .only_zones
-            .contains(&crate::scan_zones::ScanZone::AiAgents);
+    // 7. Run unified multi-agent session clean + NTFS LZX compression when AiAgents zone is active and not filtered out by --ids/--categories.
+    let run_ai_sessions = active_zone_set.contains(&crate::scan_zones::ScanZone::AiAgents)
+        && opts.ids.is_empty()
+        && (opts.categories.is_empty()
+            || opts.categories.iter().any(|c| {
+                c.eq_ignore_ascii_case("AiSessions") || c.eq_ignore_ascii_case("LzxCompact")
+            }));
     let allow_session_exec = !opts.dry_run
         && (opts.approve
             || opts.auto_compact_cold
@@ -741,7 +828,8 @@ pub(super) fn execute_candidates_and_lzx(
                 let mut lzx_stats = LzxCompactStats::default();
                 if allow_session_exec {
                     let lzx_sw = std::time::Instant::now();
-                    lzx_stats = compact_paths_lzx_detailed(policy, home, &paths, log_file);
+                    lzx_stats =
+                        compact_paths_lzx_detailed(policy, home, Some(out_dir), &paths, log_file);
                     lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
                     saved_mb = round_n(lzx_stats.saved_bytes as f64 / 1_048_576.0, 1);
                     ex = true;
