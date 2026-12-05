@@ -8,7 +8,7 @@ use maint_core::config::Policy;
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, punch_zero_ranges_sparse, remove_tree_safe,
+    get_dir_stats_kernel_simple, punch_zero_ranges_sparse, remove_tree_safe,
 };
 use maint_win32::memory_pdh::round_n;
 use maint_win32::ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
@@ -427,7 +427,7 @@ fn compact_paths_lzx_detailed(
                     } else {
                         WofAlgorithm::from_name(wof_mode)
                     };
-                    let b = get_dir_stats_fast(p, true).physical_bytes;
+                    let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
                     let (mut compressed, mut skipped, mut log_line, mut record_skip) =
                         (0u64, 0u64, None, None);
                     if p.is_dir() {
@@ -510,7 +510,7 @@ fn compact_paths_lzx_detailed(
                         }
                     }
                     let a = if compressed > 0 {
-                        get_dir_stats_fast(p, true).physical_bytes
+                        get_dir_stats_kernel_simple(p, true).physical_bytes
                     } else {
                         b
                     };
@@ -640,7 +640,7 @@ pub(super) fn execute_candidates_and_lzx(
                     .get("forceSweep")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let before_b = get_dir_stats_fast(bkt, true).physical_bytes;
+                let before_b = get_dir_stats_kernel_simple(bkt, true).physical_bytes;
                 if !force_sweep && cap_mb > 0 && before_b <= cap_mb * 1_048_576 {
                     cand.reason = "增量会话裁枝后已低于桶上限，跳过 cargo-sweep".to_owned();
                     continue;
@@ -673,18 +673,18 @@ pub(super) fn execute_candidates_and_lzx(
                             }
                         }
                     }
-                    let after_b = get_dir_stats_fast(bkt, true).physical_bytes;
+                    let after_b = get_dir_stats_kernel_simple(bkt, true).physical_bytes;
                     round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
                 }
             }
             "RemoveDir" => {
                 let dir = Path::new(&cand.path);
-                let before_b = get_dir_stats_fast(dir, true).physical_bytes;
+                let before_b = get_dir_stats_kernel_simple(dir, true).physical_bytes;
                 if policy.ensure_unprotected(dir).is_ok()
                     && remove_tree_safe(policy, dir, false).is_ok()
                 {
                     let after_b = if dir.exists() {
-                        get_dir_stats_fast(dir, true).physical_bytes
+                        get_dir_stats_kernel_simple(dir, true).physical_bytes
                     } else {
                         0
                     };
@@ -705,7 +705,7 @@ pub(super) fn execute_candidates_and_lzx(
                                     freed_b.fetch_add(b, Ordering::Relaxed);
                                 }
                             } else if p.is_dir() {
-                                let b = get_dir_stats_fast(p, true).physical_bytes;
+                                let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
                                 if remove_tree_safe(policy, p, false).is_ok() {
                                     freed_b.fetch_add(b, Ordering::Relaxed);
                                 }

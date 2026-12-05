@@ -303,7 +303,9 @@ pub fn collect_antigravity_family(
     };
 
     let scanned: Vec<ScannedUuid> = if all_uuids.len() >= 24 {
-        all_uuids.par_iter().map(scan_one).collect()
+        crate::compute_guard::run_in_default_bounded_pool(|| {
+            all_uuids.par_iter().map(scan_one).collect()
+        })
     } else {
         all_uuids.iter().map(scan_one).collect()
     };

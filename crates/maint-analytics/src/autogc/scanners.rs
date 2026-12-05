@@ -1,8 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_kernel, is_file_locked, list_top_level_entries_win32,
-    KernelDirScanOpts,
+    get_dir_stats_kernel, get_dir_stats_kernel_simple, is_file_locked,
+    list_top_level_entries_win32, KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
@@ -717,7 +717,7 @@ pub(super) fn scan_dormant_project_artifacts(
                     if age_days < min_age_days {
                         return None;
                     }
-                    let bytes = get_dir_stats_fast(&dir, false).logical_bytes;
+                    let bytes = get_dir_stats_kernel_simple(&dir, false).logical_bytes;
                     if bytes < min_bytes {
                         return None;
                     }
@@ -1067,7 +1067,7 @@ pub fn collect_redundant_incremental_sessions(
     let freed: u64 = crate::compute_guard::run_in_default_bounded_pool(|| {
         victims
             .par_iter()
-            .map(|v| get_dir_stats_fast(v, true).physical_bytes)
+            .map(|v| get_dir_stats_kernel_simple(v, true).physical_bytes)
             .sum()
     });
     (freed, victims)
@@ -1202,7 +1202,7 @@ pub(super) fn prune_gradle_old_versions(dir: &Path, keep_n: usize) -> (u64, Vec<
         for ent in rd.flatten() {
             let p = ent.path();
             if p.is_dir() {
-                let st = get_dir_stats_fast(&p, true);
+                let st = get_dir_stats_kernel_simple(&p, true);
                 subs.push((st.max_write_ft, st.physical_bytes, p));
             }
         }

@@ -85,6 +85,24 @@ pub fn to_win32_search_pattern_into(dir: &Path, out: &mut Vec<u16>) {
 }
 
 #[inline]
+fn build_child_extended_wide_vec(dir_wide: &[u16], child_u16: &[u16]) -> Vec<u16> {
+    let prefix_len = if dir_wide.last() == Some(&0) {
+        dir_wide.len().saturating_sub(1)
+    } else {
+        dir_wide.len()
+    };
+    let need_slash = prefix_len > 0 && !dir_wide[..prefix_len].ends_with(&[b'\\' as u16]);
+    let mut out = Vec::with_capacity(prefix_len + usize::from(need_slash) + child_u16.len() + 1);
+    out.extend_from_slice(&dir_wide[..prefix_len]);
+    if need_slash {
+        out.push(b'\\' as u16);
+    }
+    out.extend_from_slice(child_u16);
+    out.push(0);
+    out
+}
+
+#[inline]
 fn append_child_extended_wide(dir_wide: &[u16], child_u16: &[u16], out: &mut Vec<u16>) {
     let prefix_len = if dir_wide.last() == Some(&0) {
         dir_wide.len().saturating_sub(1)
@@ -312,9 +330,11 @@ fn resolve_kernel_entry_sizes(
     if !compute_physical {
         return (logical_eof, logical_eof);
     }
-    let phys = if (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0 {
+    let phys = if (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
+        || (alloc_size > 0 && alloc_size < logical_eof)
+    {
         local_alloc
-    } else if probe_wof && !is_refs && logical_eof >= WOF_PROBE_MIN_BYTES {
+    } else if probe_wof && !is_refs && alloc_size == 0 && logical_eof >= WOF_PROBE_MIN_BYTES {
         append_child_extended_wide(dir_wide, name_u16, child_wide);
         get_physical_file_size_wide(child_wide).unwrap_or(logical_eof)
     } else {
@@ -430,7 +450,21 @@ pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
     get_dir_stats_fast_with_fs(root, compute_physical, is_refs)
 }
 
-/// Kernel directory scanner using `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with optional hardlink `FileId` deduplication and automatic fallback to `FindFirstFileExW`.
+/// Single-pass `NtQueryDirectoryFileEx` directory stats with standard hardlink deduplication (`250_000` FileIds).
+#[must_use]
+pub fn get_dir_stats_kernel_simple(root: &Path, compute_physical: bool) -> DirStats {
+    get_dir_stats_kernel(
+        root,
+        KernelDirScanOpts {
+            compute_physical,
+            probe_wof_physical: compute_physical,
+            dedup_hardlinks: true,
+            max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
+        },
+    )
+}
+
+/// Kernel directory scanner using `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with a native UTF-16 traversal stack, optional hardlink `FileId` deduplication, and automatic fallback to `FindFirstFileExW`.
 #[must_use]
 pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     use maint_core::FastHashSet;
@@ -482,14 +516,13 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     if raw_buf.len() < SCAN_U64S {
         raw_buf.resize(SCAN_U64S, 0);
     }
-    let mut stack = maint_core::global_path_vec_pool().acquire();
-    stack.clear();
-    stack.push(root.to_path_buf());
-    let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
+    let mut stack: Vec<Vec<u16>> = Vec::with_capacity(64);
+    let mut root_wide = maint_core::global_u16_scratch_pool().acquire();
+    to_extended_wide_into(root, &mut root_wide);
+    stack.push(root_wide.clone());
     let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
 
-    while let Some(cur) = stack.pop() {
-        to_extended_wide_into(&cur, &mut dir_wide);
+    while let Some(dir_wide) = stack.pop() {
         // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle is closed cleanly below.
         let handle = unsafe {
             CreateFileW(
@@ -505,7 +538,12 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            let sub = get_dir_stats_fast_with_fs(&cur, opts.compute_physical, is_refs);
+            let trimmed_len = dir_wide
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dir_wide.len());
+            let cur_path = PathBuf::from(String::from_utf16_lossy(&dir_wide[..trimmed_len]));
+            let sub = get_dir_stats_fast_with_fs(&cur_path, opts.compute_physical, is_refs);
             stats.logical_bytes = stats.logical_bytes.saturating_add(sub.logical_bytes);
             stats.physical_bytes = stats.physical_bytes.saturating_add(sub.physical_bytes);
             stats.max_write_ft = stats.max_write_ft.max(sub.max_write_ft);
@@ -562,8 +600,7 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
                         && (entry.file_attributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) == 0;
                     if !is_dot && !skip_entry && !skip_file_link {
                         if (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            let nm = crate::simd_utf16::utf16_decode_orig_lossy(u16_slice);
-                            stack.push(cur.join(nm));
+                            stack.push(build_child_extended_wide_vec(&dir_wide, u16_slice));
                         } else {
                             let sz = u64::try_from(entry.end_of_file).unwrap_or(0);
                             let alloc = u64::try_from(entry.allocation_size).unwrap_or(sz);
@@ -619,7 +656,12 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
             let _ = CloseHandle(handle);
         }
         if failed_unsupported {
-            let sub = get_dir_stats_fast_with_fs(&cur, opts.compute_physical, is_refs);
+            let trimmed_len = dir_wide
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dir_wide.len());
+            let cur_path = PathBuf::from(String::from_utf16_lossy(&dir_wide[..trimmed_len]));
+            let sub = get_dir_stats_fast_with_fs(&cur_path, opts.compute_physical, is_refs);
             stats.logical_bytes = stats.logical_bytes.saturating_add(sub.logical_bytes);
             stats.physical_bytes = stats.physical_bytes.saturating_add(sub.physical_bytes);
             stats.max_write_ft = stats.max_write_ft.max(sub.max_write_ft);
@@ -965,6 +1007,7 @@ fn walk_kernel_worksteal_inner(
     opts: KernelDirScanOpts,
     is_refs: bool,
     workers: usize,
+    bg_priority: bool,
     collect_files: bool,
     dir_filter: Option<DirFilterPredicate<'_>>,
 ) -> (DirStats, Vec<WalkFileMeta>) {
@@ -1021,6 +1064,7 @@ fn walk_kernel_worksteal_inner(
                 let all_stealers = &stealers;
                 let pend = &pending;
                 scope.spawn(move || {
+                    let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
                     const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
                     let mut acc = DirStats::default();
                     let mut out_files = Vec::new();
@@ -1278,6 +1322,8 @@ pub fn walk_files_worksteal(
     workers: usize,
     dir_filter: DirFilterPredicate<'_>,
 ) -> Vec<WalkFileMeta> {
+    let (hint_workers, bg_priority) = crate::hw_guard::win32_scan_hints();
+    let eff_workers = workers.min(hint_workers.max(1)).clamp(1, 8);
     let (_, files) = walk_kernel_worksteal_inner(
         root,
         KernelDirScanOpts {
@@ -1287,7 +1333,8 @@ pub fn walk_files_worksteal(
             max_tracked_file_ids: 0,
         },
         false,
-        workers,
+        eff_workers,
+        bg_priority,
         true,
         Some(dir_filter),
     );
@@ -1298,7 +1345,11 @@ pub fn walk_files_worksteal(
 #[must_use]
 pub fn get_dir_stats_parallel(root: &Path, compute_physical: bool) -> DirStats {
     let is_refs = compute_physical && is_refs_volume_path(root);
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+    let (hint_workers, bg_priority) = crate::hw_guard::win32_scan_hints();
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(1, 8))
+        .min(hint_workers.max(1))
+        .clamp(1, 8);
     let (stats, _) = walk_kernel_worksteal_inner(
         root,
         KernelDirScanOpts {
@@ -1309,6 +1360,7 @@ pub fn get_dir_stats_parallel(root: &Path, compute_physical: bool) -> DirStats {
         },
         is_refs,
         workers,
+        bg_priority,
         false,
         None,
     );
@@ -1619,10 +1671,12 @@ pub const fn align_up_cluster(bytes: u64, cluster_bytes: u64) -> u64 {
 /// Open a read-only `File` with `FILE_FLAG_SEQUENTIAL_SCAN` so the Windows cache manager performs sequential read-ahead.
 pub fn open_file_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-        .open(path)
+        .open(path)?;
+    let _ = crate::hw_guard::apply_file_very_low_io_priority(&f);
+    Ok(f)
 }
 
 #[inline]
@@ -2603,6 +2657,52 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn kernel_entry_size_resolution_handles_wof_allocation_and_nested_utf16_stack() {
+        let (log, phys_uncomp) = resolve_kernel_entry_sizes(
+            0x20,
+            65_536,
+            65_536,
+            true,
+            true,
+            false,
+            &[],
+            &[],
+            &mut Vec::new(),
+        );
+        assert_eq!(log, 65_536);
+        assert_eq!(phys_uncomp, 65_536);
+
+        let (log2, phys_wof) = resolve_kernel_entry_sizes(
+            0x20,
+            754_790,
+            229_376,
+            true,
+            true,
+            false,
+            &[],
+            &[],
+            &mut Vec::new(),
+        );
+        assert_eq!(log2, 754_790);
+        assert_eq!(phys_wof, 229_376);
+
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let deep = td.path().join("lvl1").join("lvl2").join("lvl3_中文目录");
+        if std::fs::create_dir_all(&deep).is_ok() {
+            let p1 = deep.join("large.bin");
+            let p2 = td.path().join("lvl1").join("small.bin");
+            let _ = std::fs::write(&p1, vec![0x5Au8; 16_384]);
+            let _ = std::fs::write(&p2, vec![0x11u8; 512]);
+            let st = get_dir_stats_kernel_simple(td.path(), true);
+            assert_eq!(st.file_count, 2);
+            assert_eq!(st.logical_bytes, 16_896);
+            assert!(st.physical_bytes > 0);
         }
     }
 }

@@ -78,7 +78,7 @@ opt-level = 2
 [profile.release]
 opt-level = "s"
 lto = "fat"
-codegen-units = 16
+codegen-units = 1
 debug = 0
 debug-assertions = false
 overflow-checks = false
@@ -92,8 +92,3 @@ lto = "thin"
 [profile.bench]
 lto = "thin"
 codegen-units = 16
-
-[profile.release.package.maint-win32]
-opt-level = 3
-[profile.release.package.maint-analytics]
-opt-level = 3

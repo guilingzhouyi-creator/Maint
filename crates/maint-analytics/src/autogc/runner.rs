@@ -20,7 +20,9 @@ use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, query_drive_free_gb, query_fixed_volumes};
+use maint_win32::filesystem_ntfs::{
+    get_dir_stats_kernel_simple, query_drive_free_gb, query_fixed_volumes,
+};
 use maint_win32::memory_pdh::{query_power_and_idle_status, round_n, snapshot_process_names};
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sync::NamedMutex;
@@ -609,7 +611,7 @@ fn run_auto_gc_inner(
 
         // 2. Cargo registry\src unpacked cache across CARGO_HOME, <dev_root>\cargo, and ~/.cargo
         for reg_src in discover_cargo_registry_src_roots(&home, dev_root_opt.as_deref()) {
-            let b = get_dir_stats_fast(&reg_src, true).physical_bytes;
+            let b = get_dir_stats_kernel_simple(&reg_src, true).physical_bytes;
             if b > 50 * 1024 * 1024 {
                 let id = alloc_id();
                 candidates.push(AutoGcCandidate {
@@ -658,7 +660,7 @@ fn run_auto_gc_inner(
                 if !dev_breakdown.contains_key("sccache") {
                     let gb = if sub_sc.is_dir() {
                         round_n(
-                            get_dir_stats_fast(&sub_sc, true).physical_bytes as f64
+                            get_dir_stats_kernel_simple(&sub_sc, true).physical_bytes as f64
                                 / 1_073_741_824.0,
                             3,
                         )
@@ -1063,7 +1065,7 @@ fn run_auto_gc_inner(
                     continue;
                 }
                 let (age, dt) = latest_write_age_days(&log_dir, 2);
-                let b = get_dir_stats_fast(&log_dir, false).logical_bytes;
+                let b = get_dir_stats_kernel_simple(&log_dir, false).logical_bytes;
                 if age >= min_days && b > 5 * 1024 * 1024 {
                     let id = alloc_id();
                     let label = if ad.label.trim().is_empty() {

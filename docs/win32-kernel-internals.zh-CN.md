@@ -42,8 +42,8 @@
 
 ### 目录遍历与硬件级硬链接去重
 1. **单遍顶层快速枚举（`list_top_level_entries_win32`）**：仅用一次 `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` 即一次拿到文件名、目录标记、逻辑体积与 `FILETIME`，零额外逐文件 `stat()` 调用，使包含 2.1 万+ 项的 `%TEMP%` 巡检提速 **18.9 倍（`2005 ms` ➔ `106 ms`）**。
-2. **原生 `NtQueryDirectoryFileEx` 遍历（`get_dir_stats_kernel`）**：直连 `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` 与 80 字节精确前缀结构 `FileIdFullDirHeader`，叠加 `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘防误水合守卫与 `FileId`（上限 `250,000`）去重。
-3. **无锁工作窃取树遍历（`walk_kernel_worksteal_inner`）**：基于 `crossbeam_deque::{Injector, Worker}` LIFO 队列与 `spin_loop -> yield_now -> 50 us` 三段退避驱动 `2–8` 工作线程扫描超大目录树。
+2. **原生 `NtQueryDirectoryFileEx` 遍历（`get_dir_stats_kernel`）**：直连 `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` 与 80 字节精确前缀结构 `FileIdFullDirHeader`，配合纯 UTF-16 `\\?\` 目录栈（零 UTF-16↔UTF-8 往返转码）、基于 `AllocationSize < EndOfFile` 的零额外 syscall WOF 判定、`FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘防误水合守卫与 `FileId`（上限 `250,000`）去重。
+3. **无锁工作窃取树遍历（`walk_kernel_worksteal_inner`）**：基于 `crossbeam_deque::{Injector, Worker}` LIFO 队列与三段退避，并发受 `win32_scan_hints()` 约束且每个工作线程均受 `BackgroundThreadPriorityGuard` 降优守护。
 
 ### `< 0.1 ms` USN 游标与单遍 MFT FRN 全卷索引
 - **`< 0.1 ms` 多卷粘性 USN 游标与脏父目录采样（`usn_journal.rs`）**：持续追踪每卷 `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` 与 `usn_watch_prefixes`，并采样脏父目录锚点（`GcRootsIndex` + `sample_dir_hardlink_sharing`）精确跳过无变更干净 Zone。
@@ -73,7 +73,7 @@
 
 - **稳健 AVX2 / SSE2 调度（`simd_utf16.rs`）**：依据运行时 CPU 特性在 256-bit `AVX2`（刻意封顶不碰 `AVX-512` 以防全核降频）与 `SSE2` / 标量实现间切换，加速 Win32 UTF-16 解码与大小写折算。
 - **SPSC 无锁事件环（`event_ring.rs`）与线程亲和守卫**：`LockFreeRing::split()` 提供 `!Sync` `(RingProducer, RingConsumer)` 双端并搭配 QPC 时间戳与 `!Send + !Sync` `NamedMutex` / `BackgroundThreadPriorityGuard`。
-- **硬件感知防抖调度（`compute_guard.rs`）**：基于电池/AC 状态、全屏前景应用检测及带 TTL 缓存的 NVMe SMART 温度（`query_max_nvme_temp_c_cached`）动态限制 Rayon 并行度与后台 I/O 优先级。
+- **硬件与活跃负载感知礼让调度（`compute_guard.rs`、`hw_guard.rs`）**：`ComputeGuard` 综合 AC/电池供电、全屏前台应用、键鼠空闲时间（`user_idle_sec`）、活跃构建进程（`cargo`/`rustc`/`msbuild` 等）与 NVMe SMART 温度实时调整有界线程池及 `win32_scan_hints()`；`ProcessEcoQosGuard`、`ProcessMemoryPriorityGuard`（`MEMORY_PRIORITY_VERY_LOW`）及 `apply_file_very_low_io_priority`（`IoPriorityHintVeryLow`）确保扫描/哈希/熵读绝不抢占活跃进程 RAM 工作集或 NVMe I/O 队列。
 
 ---
 

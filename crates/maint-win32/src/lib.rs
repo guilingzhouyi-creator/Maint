@@ -41,16 +41,19 @@ pub use event_ring::{
 };
 pub use filesystem_ntfs::{
     align_up_cluster, empty_recycle_bin_safe, find_dangling_reparse_points, get_dir_stats_fast,
-    get_dir_stats_kernel, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
-    is_ntfs_or_wof_compressed, is_refs_volume_path, is_rotational_disk, open_file_sequential_read,
-    punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn, query_file_sparse_flag,
-    query_fixed_volumes, query_recycle_bin_bytes, query_volume_cluster_bytes, remove_tree_safe,
-    sample_dir_hardlink_sharing, schedule_delete_on_reboot, stat_file_physical,
-    walk_files_worksteal, CasLinkSample, DirFilterPredicate, DirStats, KernelDirScanOpts,
-    PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
+    get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
+    get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path,
+    is_rotational_disk, open_file_sequential_read, punch_zero_ranges_sparse, query_drive_free_gb,
+    query_file_first_lcn, query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
+    query_volume_cluster_bytes, remove_tree_safe, sample_dir_hardlink_sharing,
+    schedule_delete_on_reboot, stat_file_physical, walk_files_worksteal, CasLinkSample,
+    DirFilterPredicate, DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo,
+    WalkFileMeta,
 };
 pub use hw_guard::{
-    query_max_nvme_temp_c_cached, BackgroundThreadPriorityGuard, ProcessEcoQosGuard,
+    apply_file_very_low_io_priority, query_max_nvme_temp_c_cached, update_win32_scan_hints,
+    win32_scan_hints, BackgroundThreadPriorityGuard, ProcessEcoQosGuard,
+    ProcessMemoryPriorityGuard,
 };
 pub use lock_probe::{query_locking_processes, LockingProcessInfo};
 pub use memory_pdh::{

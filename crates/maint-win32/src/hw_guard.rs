@@ -2,16 +2,21 @@
 
 use crate::os_env::to_wide_nul;
 use crate::wmi_storage::query_physical_disks_health;
+use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FileIoPriorityHintInfo, IoPriorityHintVeryLow, SetFileInformationByHandle,
+    FILE_ATTRIBUTE_NORMAL, FILE_IO_PRIORITY_HINT_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
-    SetThreadPriority, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetCurrentProcess, GetCurrentThread, ProcessMemoryPriority, ProcessPowerThrottling,
+    SetProcessInformation, SetThreadPriority, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
+    MEMORY_PRIORITY_VERY_LOW, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
@@ -103,6 +108,89 @@ impl Drop for ProcessEcoQosGuard {
             }
         }
     }
+}
+
+/// Scoped RAII guard lowering Windows process memory priority (`MEMORY_PRIORITY_VERY_LOW`)
+/// so background daemon/scanner page reads never evict active foreground IDE/app working sets.
+pub struct ProcessMemoryPriorityGuard {
+    active: bool,
+}
+
+impl ProcessMemoryPriorityGuard {
+    #[must_use]
+    pub fn enter(enabled: bool) -> Self {
+        if !enabled {
+            return Self { active: false };
+        }
+        let info = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: MEMORY_PRIORITY_VERY_LOW,
+        };
+        // SAFETY: `GetCurrentProcess()` pseudo-handle + initialized `MEMORY_PRIORITY_INFORMATION`.
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessMemoryPriority,
+                (&raw const info).cast(),
+                std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+            ) != 0
+        };
+        Self { active: ok }
+    }
+}
+
+impl Drop for ProcessMemoryPriorityGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let info = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_NORMAL,
+            };
+            // SAFETY: restores normal process memory priority when guard drops.
+            unsafe {
+                let _ = SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessMemoryPriority,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+                );
+            }
+        }
+    }
+}
+
+/// Apply `IoPriorityHintVeryLow` on an open file handle (`SetFileInformationByHandle`),
+/// yielding disk queue bandwidth cleanly to foreground apps & builds. Best-effort no-op on unsupported handles.
+pub fn apply_file_very_low_io_priority(file: &std::fs::File) -> bool {
+    let info = FILE_IO_PRIORITY_HINT_INFO {
+        PriorityHint: IoPriorityHintVeryLow,
+    };
+    let h = file.as_raw_handle() as HANDLE;
+    // SAFETY: `h` is a valid open `File` handle and `info` is `#[repr(C)]` `FILE_IO_PRIORITY_HINT_INFO`.
+    unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileIoPriorityHintInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        ) != 0
+    }
+}
+
+static WIN32_MAX_SCAN_WORKERS: AtomicUsize = AtomicUsize::new(4);
+static WIN32_BG_IO_PRIORITY: AtomicBool = AtomicBool::new(true);
+
+/// Update shared lock-free scan concurrency and background I/O priority hints evaluated by `ComputeGuard`.
+pub fn update_win32_scan_hints(max_workers: usize, bg_io_priority: bool) {
+    WIN32_MAX_SCAN_WORKERS.store(max_workers.clamp(1, 8), Ordering::Relaxed);
+    WIN32_BG_IO_PRIORITY.store(bg_io_priority, Ordering::Relaxed);
+}
+
+/// Read current shared `(max_workers, bg_io_priority)` hints for parallel Win32 directory walkers.
+#[must_use]
+pub fn win32_scan_hints() -> (usize, bool) {
+    (
+        WIN32_MAX_SCAN_WORKERS.load(Ordering::Relaxed).clamp(1, 8),
+        WIN32_BG_IO_PRIORITY.load(Ordering::Relaxed),
+    )
 }
 
 type NvmeTempCache = RwLock<Option<(Instant, Option<i64>)>>;
@@ -234,5 +322,23 @@ mod tests {
         let _enabled = BackgroundThreadPriorityGuard::enter(true);
         let _eco_off = ProcessEcoQosGuard::enter(false);
         let _eco_on = ProcessEcoQosGuard::enter(true);
+        let _mem_off = ProcessMemoryPriorityGuard::enter(false);
+        let _mem_on = ProcessMemoryPriorityGuard::enter(true);
+        update_win32_scan_hints(2, true);
+        assert_eq!(win32_scan_hints(), (2, true));
+        update_win32_scan_hints(4, true);
+    }
+
+    #[test]
+    fn apply_file_very_low_io_priority_handles_temp_file() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let p = td.path().join("io_prio.bin");
+        if std::fs::write(&p, b"maint-low-io-prio-test").is_ok() {
+            if let Ok(f) = std::fs::File::open(&p) {
+                let _ = apply_file_very_low_io_priority(&f);
+            }
+        }
     }
 }

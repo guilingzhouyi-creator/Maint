@@ -43,8 +43,8 @@
 
 ### Directory Scanning & Deduplication
 - **Top-Level Fast Enumeration (`list_top_level_entries_win32`)**: `FindFirstFileExW(LARGE_FETCH)` collects names, dirs, sizes, and `FILETIME` in one pass (**18.9x** faster on `%TEMP%`: `2005 ms -> 106 ms`).
-- **Kernel `NtQueryDirectoryFileEx` Traversal (`get_dir_stats_kernel`)**: Calls native `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with an exact 80-byte `FileIdFullDirHeader` (preventing trailing short-name truncation), `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` non-hydration safety, and bounded `FileId` dedup across 64 KiB `[u64; 8192]` slabs.
-- **Lock-Free Work-Stealing (`walk_kernel_worksteal_inner`)**: `crossbeam_deque` LIFO queues with adaptive backoff across `2–8` workers for deep trees (`--scan-backend worksteal`).
+- **Kernel `NtQueryDirectoryFileEx` Traversal (`get_dir_stats_kernel`)**: Calls native `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with a pure UTF-16 `\\?\` extended-path stack (`build_child_extended_wide_vec`, zero UTF-16↔UTF-8 roundtrips), exact 80-byte `FileIdFullDirHeader`, zero-syscall WOF detection via `AllocationSize < EndOfFile`, `FILE_ATTR_CLOUD_PLACEHOLDER_MASK` non-hydration safety, and bounded `FileId` dedup across 64 KiB `[u64; 8192]` slabs.
+- **Lock-Free Work-Stealing (`walk_kernel_worksteal_inner`)**: `crossbeam_deque` LIFO queues with adaptive backoff across bounded workers constrained by `win32_scan_hints()` and wrapped in `BackgroundThreadPriorityGuard::enter(bg_priority)`.
 
 ### Zero-Read USN Journal & MFT FRN Whole-Volume Index
 - **`< 0.1 ms` Sticky Multi-Volume USN Mask & Dirty-Parent Sampling (`usn_journal.rs`)**: Tracks per-volume `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` plus custom `usn_watch_prefixes` and samples USN dirty-parent targets (`GcRootsIndex` + `sample_dir_hardlink_sharing`) so unmutated audit/AutoGC zones skip disk I/O safely across volume swaps/shrinks.
@@ -74,7 +74,7 @@
 
 - **Portable Capped SIMD (`simd_utf16.rs`)**: Runtime CPU feature checks select `AVX2` (256-bit `ymm` lanes, deliberately avoiding `AVX-512` to prevent all-core turbo throttling) or `SSE2` (`xmm`) for fast ASCII detection and Win32 UTF-16 case-folding (`SimdDispatchMode::{Auto, Sse2, Scalar}`).
 - **Bounded SPSC Telemetry (`event_ring.rs`) & Thread Affinity (`sync.rs`, `hw_guard.rs`)**: `LockFreeRing::split()` produces `!Sync` `(RingProducer, RingConsumer)` endpoints with QPC timestamps drained by `maintd-sys`; `NamedMutex` and `BackgroundThreadPriorityGuard` enforce `!Send + !Sync`.
-- **Hardware-Aware Concurrency (`compute_guard.rs`)**: `ComputeGuard` reads AC/battery power, foreground fullscreen state, and TTL-cached NVMe SMART temperatures (`query_max_nvme_temp_c_cached`) before sizing Rayon pools (`HardwareGuardMode::ReadOnlyFast` vs `HeavyMutation`).
+- **Hardware-Aware Concurrency, Low I/O & Active Yielding (`compute_guard.rs`, `hw_guard.rs`)**: `ComputeGuard` reads AC/battery power, foreground fullscreen state, `user_idle_sec` input recency, `is_active_build_workload()` processes (`cargo`/`rustc`/`msbuild`/etc.), and TTL-cached NVMe SMART temperatures before sizing bounded Rayon pools and `win32_scan_hints()`. `ProcessEcoQosGuard`, `ProcessMemoryPriorityGuard` (`MEMORY_PRIORITY_VERY_LOW`), and `apply_file_very_low_io_priority` (`FileIoPriorityHintInfo = IoPriorityHintVeryLow`) ensure daemon/dedup/entropy reads never evict active IDE/game pages or compete for NVMe queue depth.
 
 ---
 

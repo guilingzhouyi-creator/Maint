@@ -170,16 +170,16 @@ Evaluated on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, stripped
 
 | Layer | Component / Benchmark | Recorded Baseline | Hard SLA Ceiling | Protected Critical Path |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **8.38 / 3.69 / 2.23 MiB** | 11 / 9 / 4 MB | Isolated stripped PE32+ release footprints |
-| Micro | `query_power_and_idle_status` | **1.00 us** | 250 us | AC/battery, fullscreen & `KUSER_SHARED_DATA` clock |
-| Micro | `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
-| Micro | `query_os_memory_quick` | **36.99 us** | 500 us | Handles, threads, commit peak & system cache |
-| Micro | `snapshot_processes_nt` | **5.62 ms** | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA |
-| Micro | `memcache_3072_report_build` | **9.81 ms** | 90 ms | `memchr` prefiltered SoA OLS + `RunningStats` |
-| Micro | `usage_ledger_query_analytics_1k` | **1.61 ms** | 15 ms | Indexed SQLite WAL multi-window analytics |
-| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **37.85 / 37.01 / 40.04 ms** | 200 / 200 / 300 ms | Synchronous cold-start CLI & JSON-RPC 2.0 handshake |
-| Sandbox / Live | `audit --scope Context` / `Network` / `Security` | **72.77 / 216.02 / 571.55 ms** | 700 / 600 / 1,200 ms | Parallel WMI / COM / Win32 telemetry scopes |
-| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **858.53 / 915.29 / 1,101.85 ms** | 2,000 / 2,600 / 2,500 ms | `NtQueryDirectoryFileEx` + 500 ms PDH overlap |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.56 / 4.53 / 2.72 MiB** | 11 / 9 / 4 MB | Isolated stripped PE32+ release footprints (`opt-level="s"`, `codegen-units=1`) |
+| Micro | `query_power_and_idle_status` | **0.68 us** | 250 us | AC/battery, fullscreen & `KUSER_SHARED_DATA` clock |
+| Micro | `scan_zone_select_interleaved` | **1.82 us** | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
+| Micro | `query_os_memory_quick` | **25.50 us** | 500 us | Handles, threads, commit peak & system cache |
+| Micro | `snapshot_processes_nt` | **4.98 ms** | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA |
+| Micro | `memcache_3072_report_build` | **8.46 ms** | 90 ms | `memchr` prefiltered SoA OLS + `RunningStats` |
+| Micro | `usage_ledger_query_analytics_1k` | **1.34 ms** | 15 ms | Indexed SQLite WAL multi-window analytics |
+| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **29.18 / 29.63 / 30.36 ms** | 200 / 200 / 300 ms | Synchronous cold-start CLI & JSON-RPC 2.0 handshake |
+| Sandbox / Live | `audit --scope Context` / `Network` / `Security` | **41.01 / 175.09 / 427.12 ms** | 700 / 600 / 1,200 ms | Parallel WMI / COM / Win32 telemetry scopes |
+| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **415.12 / 873.89 / 924.14 ms** | 2,000 / 2,600 / 2,500 ms | Native UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH overlap |
 
 > See [`docs/benchmarking.md`](docs/benchmarking.md) for the complete 32-metric baseline table and statistical anti-flake tolerances.
 

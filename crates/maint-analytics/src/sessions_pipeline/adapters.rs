@@ -582,7 +582,8 @@ pub(super) fn collect_reclaim_candidates(
         let eff_bytes = if bytes > 0 {
             bytes
         } else {
-            maint_win32::filesystem_ntfs::get_dir_stats_fast(Path::new(&path), true).physical_bytes
+            maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple(Path::new(&path), true)
+                .physical_bytes
         };
         if eff_bytes == 0 {
             return;

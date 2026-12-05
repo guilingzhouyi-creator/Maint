@@ -214,7 +214,7 @@ pub fn sample_shannon_entropy_windows(path: &Path, len: u64) -> Option<(f64, f64
     if len == 0 {
         return Some((0.0, 0.0));
     }
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::filesystem_ntfs::open_file_sequential_read(path).ok()?;
     let mut hist = [0u32; 256];
     let mut buf = [0u8; 4096];
     let mut total = 0usize;

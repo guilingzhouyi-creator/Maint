@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
 use maint_core::math::round_n;
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
+use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, remove_tree_safe};
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA, WinProcessInfo};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use maint_win32::os_env::run_command_capture_in_cwd_bounded;
@@ -115,7 +115,7 @@ pub fn reclaim_tree_measured(
         if p.is_file() {
             return p.metadata().map(|m| m.len()).unwrap_or(0);
         }
-        let st = get_dir_stats_fast(p, use_physical);
+        let st = get_dir_stats_kernel_simple(p, use_physical);
         if use_physical {
             st.physical_bytes
         } else {

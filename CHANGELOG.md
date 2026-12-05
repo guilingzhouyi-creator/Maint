@@ -7,6 +7,9 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Performance
+- **Binary Size Reduction (`opt-level="s"`, `codegen-units=1`), Zero-Syscall WOF Scans & Low-Interference Hardware Yielding**: Removed crate-wide `opt-level = 3` overrides on `maint-win32`/`maint-analytics` and tightened release `codegen-units = 1` (cutting stripped `maint.exe` `-908 KiB` to `10,020,864 B` and `maintd-user.exe` `-337 KiB` to `4,753,920 B`), skipped redundant `GetCompressedFileSizeW` syscalls on uncompressed NTFS files using `FILE_ID_FULL_DIR_INFORMATION::AllocationSize`, replaced `get_dir_stats_kernel` subdirectory UTF-16↔UTF-8 roundtrips with a native `Vec<u16>` stack, routed heavy analytics scans & `audit-only` session probes cleanly, enforced `IoPriorityHintVeryLow`, `MEMORY_PRIORITY_VERY_LOW` (`ProcessMemoryPriorityGuard`), and `BackgroundThreadPriorityGuard` across work-stealing/session workers, and wired active build workload (`defer_autogc_on_active_build`) + recent user-input (`active_input_throttle_sec`) yielding into `ComputeGuard` (`live_autogc_interleaved_dry` `5,789.55 ms -> 1,654.92 ms`).
+
 ## [0.20.0] - 2026-12-05
 
 ### Added

@@ -4,7 +4,8 @@
 use maint_core::config::HardwareGuardCfg;
 use maint_win32::{
     query_max_nvme_temp_c_cached, query_power_and_idle_status, set_global_simd_mode,
-    BackgroundThreadPriorityGuard, PowerAndIdleStatus,
+    snapshot_process_names, update_win32_scan_hints, BackgroundThreadPriorityGuard,
+    PowerAndIdleStatus,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +21,8 @@ pub struct HardwareGuardEval {
     pub on_ac_power: bool,
     pub power_saver: bool,
     pub fullscreen: bool,
+    pub active_build: bool,
+    pub active_user_input: bool,
 }
 
 static ACTIVE_SCAN_THREADS: AtomicUsize = AtomicUsize::new(4);
@@ -39,12 +42,14 @@ pub fn decide_guard_from_inputs(
     pwr: &PowerAndIdleStatus,
     nvme_max_c: Option<i64>,
     logical_cores: usize,
+    active_build: bool,
     force_ignore: bool,
     is_emergency_red: bool,
 ) -> HardwareGuardEval {
     let hw_ceiling = (logical_cores / 2).clamp(1, 8);
     let max_threads = cfg.max_scan_threads.max(1).min(hw_ceiling);
     let bat_threads = cfg.battery_scan_threads.clamp(1, max_threads);
+    let build_threads = cfg.active_build_scan_threads.clamp(1, max_threads);
 
     if !cfg.enabled || force_ignore {
         return HardwareGuardEval {
@@ -57,12 +62,19 @@ pub fn decide_guard_from_inputs(
             on_ac_power: pwr.on_ac_power,
             power_saver: pwr.power_saver,
             fullscreen: pwr.foreground_fullscreen,
+            active_build: false,
+            active_user_input: false,
         };
     }
 
     let on_battery_or_saver = !pwr.on_ac_power || pwr.power_saver;
     let nvme_over_defer = nvme_max_c.is_some_and(|t| t >= cfg.nvme_temp_defer_c);
     let nvme_over_throttle = nvme_max_c.is_some_and(|t| t >= cfg.nvme_temp_throttle_c);
+    let active_user_input = cfg.active_input_throttle_sec > 0
+        && pwr
+            .user_idle_sec
+            .is_some_and(|idle| idle <= cfg.active_input_throttle_sec);
+    let build_yielding = cfg.defer_autogc_on_active_build && active_build;
 
     let mut eff_threads = max_threads;
     let mut throttles = Vec::new();
@@ -77,6 +89,14 @@ pub fn decide_guard_from_inputs(
     if pwr.foreground_fullscreen {
         eff_threads = eff_threads.min(2);
         throttles.push("fullscreen");
+    }
+    if build_yielding {
+        eff_threads = eff_threads.min(build_threads);
+        throttles.push("active_build");
+    }
+    if active_user_input {
+        eff_threads = eff_threads.min(2);
+        throttles.push("active_input");
     }
     if nvme_over_defer {
         eff_threads = 1;
@@ -106,6 +126,9 @@ pub fn decide_guard_from_inputs(
         } else if cfg.defer_autogc_on_fullscreen && pwr.foreground_fullscreen {
             defer_autogc = true;
             defer_reason = Some("foreground_fullscreen".to_owned());
+        } else if build_yielding {
+            defer_autogc = true;
+            defer_reason = Some("active_build_workload".to_owned());
         }
     }
 
@@ -119,6 +142,8 @@ pub fn decide_guard_from_inputs(
         on_ac_power: pwr.on_ac_power,
         power_saver: pwr.power_saver,
         fullscreen: pwr.foreground_fullscreen,
+        active_build: build_yielding,
+        active_user_input,
     }
 }
 
@@ -149,17 +174,29 @@ pub fn evaluate_hardware_guard_with_mode(
     } else {
         None
     };
+    let active_build = if cfg.enabled
+        && !force_ignore
+        && cfg.defer_autogc_on_active_build
+        && mode == HardwareGuardMode::FullThermal
+    {
+        let procs = snapshot_process_names();
+        is_active_build_workload(&procs)
+    } else {
+        false
+    };
     let logical = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let eval = decide_guard_from_inputs(
         cfg,
         &pwr,
         nvme_max_c,
         logical,
+        active_build,
         force_ignore,
         is_emergency_red,
     );
     ACTIVE_SCAN_THREADS.store(eval.effective_threads, Ordering::Relaxed);
     ACTIVE_BG_PRIORITY.store(eval.background_io_priority, Ordering::Relaxed);
+    update_win32_scan_hints(eval.effective_threads, eval.background_io_priority);
     eval
 }
 
@@ -273,7 +310,7 @@ mod tests {
             foreground_fullscreen: false,
             foreground_pid: None,
         };
-        let eval_ac = decide_guard_from_inputs(&cfg, &ac_ok, Some(42), 32, false, false);
+        let eval_ac = decide_guard_from_inputs(&cfg, &ac_ok, Some(42), 32, false, false, false);
         assert_eq!(eval_ac.effective_threads, 4);
         assert!(!eval_ac.defer_autogc);
         assert!(eval_ac.background_io_priority);
@@ -283,21 +320,47 @@ mod tests {
             battery_pct: Some(62),
             ..ac_ok.clone()
         };
-        let eval_bat = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, false);
+        let eval_bat = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, false, false);
         assert_eq!(eval_bat.effective_threads, 2);
         assert!(eval_bat.defer_autogc);
 
-        let eval_bat_red = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, true);
+        let eval_bat_red = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, false, true);
         assert_eq!(eval_bat_red.effective_threads, 2);
         assert!(!eval_bat_red.defer_autogc);
 
-        let eval_hot = decide_guard_from_inputs(&cfg, &ac_ok, Some(74), 32, false, false);
+        let eval_hot = decide_guard_from_inputs(&cfg, &ac_ok, Some(74), 32, false, false, false);
         assert_eq!(eval_hot.effective_threads, 1);
         assert!(eval_hot.defer_autogc);
 
-        let eval_ignored = decide_guard_from_inputs(&cfg, &bat, Some(74), 32, true, false);
+        let eval_ignored = decide_guard_from_inputs(&cfg, &bat, Some(74), 32, true, true, false);
         assert_eq!(eval_ignored.effective_threads, 4);
         assert!(!eval_ignored.defer_autogc);
         assert!(!eval_ignored.background_io_priority);
+
+        // Active build throttles down to 1 thread and defers AutoGC unless disk hit RED.
+        let eval_build = decide_guard_from_inputs(&cfg, &ac_ok, Some(42), 32, true, false, false);
+        assert_eq!(eval_build.effective_threads, 1);
+        assert!(eval_build.defer_autogc);
+        assert!(eval_build.active_build);
+        assert_eq!(
+            eval_build.defer_reason.as_deref(),
+            Some("active_build_workload")
+        );
+
+        let eval_build_red =
+            decide_guard_from_inputs(&cfg, &ac_ok, Some(42), 32, true, false, true);
+        assert_eq!(eval_build_red.effective_threads, 1);
+        assert!(!eval_build_red.defer_autogc);
+
+        // Recent foreground user input throttles scan concurrency to <= 2 threads.
+        let active_user = PowerAndIdleStatus {
+            user_idle_sec: Some(2),
+            ..ac_ok
+        };
+        let eval_input =
+            decide_guard_from_inputs(&cfg, &active_user, Some(42), 32, false, false, false);
+        assert_eq!(eval_input.effective_threads, 2);
+        assert!(eval_input.active_user_input);
+        assert!(!eval_input.defer_autogc);
     }
 }

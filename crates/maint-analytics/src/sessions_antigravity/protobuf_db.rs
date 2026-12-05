@@ -1,6 +1,6 @@
 use crate::charts::{filetime_to_utc, round_n, val_f64};
 use maint_core::sha256_hex_bytes;
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, stat_file_physical};
+use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, stat_file_physical};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -107,7 +107,7 @@ pub fn dir_stats_full(root: &Path, fast_logical_only: bool) -> CachedDirStats {
     if !root.exists() {
         return CachedDirStats::default();
     }
-    let st = get_dir_stats_fast(root, !fast_logical_only);
+    let st = get_dir_stats_kernel_simple(root, !fast_logical_only);
     let latest_mtime = if st.max_write_ft > 0 {
         let dt = filetime_to_utc(st.max_write_ft);
         dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64 / 1e9)

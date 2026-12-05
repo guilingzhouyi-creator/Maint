@@ -10,8 +10,8 @@ use maint_core::rules::{
 };
 use maint_core::ProbeProjection;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, is_file_locked,
-    list_top_level_entries_win32, KernelDirScanOpts,
+    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
+    is_file_locked, list_top_level_entries_win32, KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::{round_n, WinProcessInfo};
 use rayon::prelude::*;
@@ -47,7 +47,7 @@ fn dir_finding_bytes(p: &Path, use_phys: bool) -> u64 {
     if !p.exists() {
         return 0;
     }
-    let st = get_dir_stats_fast(p, use_phys);
+    let st = get_dir_stats_kernel_simple(p, use_phys);
     if use_phys && st.physical_bytes > 0 {
         st.physical_bytes
     } else {

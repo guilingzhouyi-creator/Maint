@@ -7,7 +7,7 @@ use super::scanners::{
 };
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::PathPrefixTrie;
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, sample_dir_hardlink_sharing};
+use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, sample_dir_hardlink_sharing};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -157,7 +157,7 @@ pub fn evaluate_ecosystem_artifacts(
                 continue;
             }
 
-            let stats = get_dir_stats_fast(&dir, true);
+            let stats = get_dir_stats_kernel_simple(&dir, true);
             if stats.logical_bytes < min_bytes {
                 continue;
             }
@@ -373,7 +373,7 @@ pub fn scan_dead_rust_toolchain_artifacts(
         if age_days < min_age_days {
             continue;
         }
-        let stats = get_dir_stats_fast(&target_dir, false);
+        let stats = get_dir_stats_kernel_simple(&target_dir, false);
         if stats.logical_bytes >= min_bytes {
             hits.push(DeadToolchainBuildHit {
                 path: target_dir,

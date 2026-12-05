@@ -28,9 +28,9 @@
 
 Recorded 5-iteration medians cleanly verified under strict SLA gates (`failCount=0`, `warnCount=0`):
 
-- **Production Stripped Binaries**: `maint.exe` = `8,788,480 B` (max `11 MB`), `maintd-sys.exe` = `2,343,424 B` (max `4 MB`), `maintd-user.exe` = `3,865,600 B` (max `9 MB`).
-- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `1.00 us`, `scan_zone_select_interleaved` = `1.69 us`, `redact_text_mixed_4_lines` = `5.04 us`, `query_os_memory_quick` = `36.99 us`, `snapshot_processes_nt` = `5.62 ms`, `memcache_3072_report_build` = `9.81 ms`, `usage_ledger_query_analytics_1k` = `1,613.50 us`.
-- **Key CLI & LiveHost SLAs**: `cli_help` = `37.85 ms`, `mcp_serve_init_list` = `40.04 ms`, `sandbox_plan_clean` = `858.53 ms` (`<= 2000 ms`), `sandbox_audit_quick` = `1,101.85 ms` (`<= 2500 ms`), `live_audit_security` = `571.55 ms` (`<= 1200 ms`), `live_governor_dry` = `915.29 ms` (`<= 2600 ms`), `live_audit_quick_interleaved` = `1,270.32 ms` (`<= 2500 ms`).
+- **Production Stripped Binaries**: `maint.exe` = `10,020,864 B` (max `11 MB`), `maintd-sys.exe` = `2,852,352 B` (max `4 MB`), `maintd-user.exe` = `4,753,920 B` (max `9 MB`).
+- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `0.68 us`, `scan_zone_select_interleaved` = `1.82 us`, `redact_text_mixed_4_lines` = `3.51 us`, `query_os_memory_quick` = `25.50 us`, `snapshot_processes_nt` = `4.98 ms`, `memcache_3072_report_build` = `8.46 ms`, `usage_ledger_query_analytics_1k` = `1,335.90 us`.
+- **Key CLI & LiveHost SLAs**: `cli_help` = `29.18 ms`, `mcp_serve_init_list` = `30.36 ms`, `sandbox_plan_clean` = `415.12 ms` (`<= 2000 ms`), `sandbox_audit_quick` = `924.14 ms` (`<= 2500 ms`), `live_audit_security` = `427.12 ms` (`<= 1200 ms`), `live_governor_dry` = `873.89 ms` (`<= 2600 ms`), `live_audit_quick_interleaved` = `1,216.31 ms` (`<= 2500 ms`), `live_autogc_interleaved_dry` = `1,654.92 ms` (`<= 6000 ms`).
 
 ---
 

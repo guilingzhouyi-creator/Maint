@@ -582,6 +582,9 @@ fn main() {
     let mut eco_qos = Some(maint_win32::ProcessEcoQosGuard::enter(
         policy.runtime_monitoring.worker_eco_qos,
     ));
+    let mut mem_prio = Some(maint_win32::ProcessMemoryPriorityGuard::enter(
+        policy.runtime_monitoring.worker_eco_qos,
+    ));
     let gov_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gov_done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gov_rec_sec = Arc::new(std::sync::atomic::AtomicU64::new(gov_interval_sec));
@@ -724,6 +727,10 @@ fn main() {
                         .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
                     drop(eco_qos.take());
                     eco_qos = Some(maint_win32::ProcessEcoQosGuard::enter(
+                        policy.runtime_monitoring.worker_eco_qos,
+                    ));
+                    drop(mem_prio.take());
+                    mem_prio = Some(maint_win32::ProcessMemoryPriorityGuard::enter(
                         policy.runtime_monitoring.worker_eco_qos,
                     ));
                     if prev_up != upstream_port

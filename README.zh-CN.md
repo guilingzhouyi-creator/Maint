@@ -170,16 +170,16 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 
 | 层级 | 制品 / 基准指标 | 基线记录值 | 硬性 SLA 上限 | 保护路径说明 |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **8.38 / 3.69 / 2.23 MiB** | 11 / 9 / 4 MB | 特性隔离编译的零调试剥离产物体积 |
-| Micro | `query_power_and_idle_status` | **1.00 us** | 250 us | 电源/全屏与 `KUSER_SHARED_DATA` 时钟 |
-| Micro | `scan_zone_select_interleaved` | **1.69 us** | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 掩码 |
-| Micro | `query_os_memory_quick` | **36.99 us** | 500 us | 系统句柄、线程、提交峰值与缓存统计 |
-| Micro | `snapshot_processes_nt` | **5.62 ms** | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA` |
-| Micro | `memcache_3072_report_build` | **9.81 ms** | 90 ms | `memchr` 预过滤 SoA OLS + `RunningStats` |
-| Micro | `usage_ledger_query_analytics_1k` | **1.61 ms** | 15 ms | WAL SQLite 索引多窗口分析查询 |
-| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **37.85 / 37.01 / 40.04 ms** | 200 / 200 / 300 ms | 同步冷启动 CLI 与 JSON-RPC 2.0 握手 |
-| Sandbox / Live | `audit --scope Context` / `Network` / `Security` | **72.77 / 216.02 / 571.55 ms** | 700 / 600 / 1,200 ms | 并行 WMI / COM / Win32 窄域健康巡检 |
-| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **858.53 / 915.29 / 1,101.85 ms** | 2,000 / 2,600 / 2,500 ms | `NtQueryDirectoryFileEx` 与 500 ms PDH 并发窗口 |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.56 / 4.53 / 2.72 MiB** | 11 / 9 / 4 MB | 单 CGU + `opt-level="s"` 剥离产物体积 |
+| Micro | `query_power_and_idle_status` | **0.68 us** | 250 us | 电源/全屏与 `KUSER_SHARED_DATA` 时钟 |
+| Micro | `scan_zone_select_interleaved` | **1.82 us** | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 掩码 |
+| Micro | `query_os_memory_quick` | **25.50 us** | 500 us | 系统句柄、线程、提交峰值与缓存统计 |
+| Micro | `snapshot_processes_nt` | **4.98 ms** | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA` |
+| Micro | `memcache_3072_report_build` | **8.46 ms** | 90 ms | `memchr` 预过滤 SoA OLS + `RunningStats` |
+| Micro | `usage_ledger_query_analytics_1k` | **1.34 ms** | 15 ms | WAL SQLite 索引多窗口分析查询 |
+| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **29.18 / 29.63 / 30.36 ms** | 200 / 200 / 300 ms | 同步冷启动 CLI 与 JSON-RPC 2.0 握手 |
+| Sandbox / Live | `audit --scope Context` / `Network` / `Security` | **41.01 / 175.09 / 427.12 ms** | 700 / 600 / 1,200 ms | 并行 WMI / COM / Win32 窄域健康巡检 |
+| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **415.12 / 873.89 / 924.14 ms** | 2,000 / 2,600 / 2,500 ms | 原生 UTF-16 `NtQueryDirectoryFileEx` 与 500 ms PDH 并发 |
 
 > 完整 32 项基准矩阵与统计抗抖动阈值请参阅 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
 

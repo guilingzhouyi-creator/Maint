@@ -367,11 +367,16 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
 
     let mut extra_cat_meta: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
     let mut all_new_digests = Vec::new();
+    let check_wof_meta = opts.mode != "audit-only";
     for st in &agent_stats {
         for (sid, spath) in &st.source_paths {
-            let algo_label = match maint_win32::query_wof_backing_state(Path::new(spath)) {
-                maint_win32::WofBackingState::WofBacked(alg) => alg.as_str().to_owned(),
-                _ => String::new(),
+            let algo_label = if check_wof_meta {
+                match maint_win32::query_wof_backing_state(Path::new(spath)) {
+                    maint_win32::WofBackingState::WofBacked(alg) => alg.as_str().to_owned(),
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
             };
             extra_cat_meta.insert((st.agent.clone(), sid.clone()), (spath.clone(), algo_label));
         }

@@ -2499,6 +2499,9 @@ pub struct HardwareGuardCfg {
     pub background_io_priority: bool,
     pub defer_autogc_on_battery: bool,
     pub defer_autogc_on_fullscreen: bool,
+    pub defer_autogc_on_active_build: bool,
+    pub active_input_throttle_sec: u64,
+    pub active_build_scan_threads: usize,
     pub nvme_temp_throttle_c: i64,
     pub nvme_temp_defer_c: i64,
     pub nvme_temp_cache_ttl_sec: f64,
@@ -2514,6 +2517,9 @@ impl Default for HardwareGuardCfg {
             background_io_priority: true,
             defer_autogc_on_battery: true,
             defer_autogc_on_fullscreen: true,
+            defer_autogc_on_active_build: true,
+            active_input_throttle_sec: 5,
+            active_build_scan_threads: 1,
             nvme_temp_throttle_c: 65,
             nvme_temp_defer_c: 72,
             nvme_temp_cache_ttl_sec: 15.0,
@@ -2524,9 +2530,13 @@ impl Default for HardwareGuardCfg {
 
 impl HardwareGuardCfg {
     pub fn validate(&self) -> Result<()> {
-        if self.max_scan_threads == 0 || self.battery_scan_threads == 0 {
+        if self.max_scan_threads == 0
+            || self.battery_scan_threads == 0
+            || self.active_build_scan_threads == 0
+        {
             return Err(MaintError::InvalidConfig(
-                "hardware_guard.max_scan_threads and battery_scan_threads must be >= 1".to_owned(),
+                "hardware_guard.max_scan_threads, battery_scan_threads, and active_build_scan_threads must be >= 1"
+                    .to_owned(),
             ));
         }
         if self.nvme_temp_throttle_c <= 0
