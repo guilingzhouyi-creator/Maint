@@ -1,12 +1,10 @@
 use crate::charts::{filetime_to_utc, round_n, val_f64};
 use maint_core::sha256_hex_bytes;
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, stat_file_physical};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 pub const STATIC_ASSET_DIRS: &[&str] = &[
     "binaries",
@@ -38,13 +36,7 @@ pub fn gb_f(bytes: u64) -> f64 {
 
 #[must_use]
 pub fn is_uuid_name(s: &str) -> bool {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    let rx = RX.get_or_init(|| {
-        Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-            .expect("static regex")
-    });
-    rx.is_match(s)
+    maint_core::is_ascii_uuid(s)
 }
 
 #[must_use]

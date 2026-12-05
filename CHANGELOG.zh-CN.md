@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+### 问题修复与架构纯化（Fixed & Changed）
+- **Win32 ABI、守护进程生命周期、MCP 路由与大模块解耦纯化**：修复 `wof.rs` / `filesystem_ntfs.rs` 中 `FSCTL_GET_EXTERNAL_BACKING` 缺失 `Version` 字段导致的 16B/20B ABI 错位；消除 `maintd-user` 冷启动期 `Instant::now() - Duration` 下溢 Panic；修复 `maintd-sys` 指数退避被 20s USN 微轮询截断及 `--once` 早退并发竞争；修复 `TelemetryPipeListener` `PIPE_NOWAIT` 与 `FILE_FLAG_OVERLAPPED` 契约冲突及 `NamedMutex::acquire` `GetLastError` 覆盖；加固 System32 `nvml.dll` 加载、OS CSPRNG `telemetry_push` 令牌、循环 HTTP 头读取与 SSE 连接原子上限；补齐无 `HostPathEnv` 下的 `Policy::validate()` 浅层与受保护路径校验、IPv6 URL 解析及隔离区跨卷判定；统一 `ConfigSnapshotCache` mtime 命中刷新、`FrnIdHasher` 哈希混洗、`maint` 守护进程探测与 UUID 无正则校验；修复 `mcp_server` 资源订阅通知死分支与 `probe_custom_markers` 只读权限，清理死代码与多余抑制属性，并将 `mcp_server.rs`（`5,389 -> 1,570` 行）和 `config/policy.rs`（`3,330 -> 1,427` 行）拆分为高内聚子模块。
+
 ## [0.20.1] - 2026-12-05
 
 ### 性能优化（Performance）

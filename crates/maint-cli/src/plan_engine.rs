@@ -206,14 +206,23 @@ fn move_to_or_from_quarantine(src: &Path, dst: &Path) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    match fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        // Cross-volume fallback is ONLY safe for `ERROR_NOT_SAME_DEVICE` (Win32 raw OS error 17).
+        Err(err) if err.raw_os_error() == Some(17) => {}
+        Err(err) => return Err(err),
     }
     if meta.is_dir() {
-        copy_dir_recursive(src, dst)?;
+        if let Err(err) = copy_dir_recursive(src, dst) {
+            let _ = fs::remove_dir_all(dst);
+            return Err(err);
+        }
         fs::remove_dir_all(src)?;
     } else {
-        fs::copy(src, dst)?;
+        if let Err(err) = fs::copy(src, dst) {
+            let _ = fs::remove_file(dst);
+            return Err(err);
+        }
         fs::remove_file(src)?;
     }
     Ok(())

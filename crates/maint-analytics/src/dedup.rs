@@ -230,11 +230,9 @@ fn hash32_to_hex(h: &[u8; 32]) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-#[allow(clippy::type_complexity)]
-fn load_edge_cache(
-    dir: Option<&Path>,
-    algo: DedupAlgo,
-) -> FastHashMap<String, (u64, i64, [u8; 32])> {
+type EdgeCacheMap = FastHashMap<String, (u64, i64, [u8; 32])>;
+
+fn load_edge_cache(dir: Option<&Path>, algo: DedupAlgo) -> EdgeCacheMap {
     let Some(d) = dir else {
         return FastHashMap::default();
     };

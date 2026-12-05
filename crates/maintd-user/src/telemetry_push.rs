@@ -6,7 +6,7 @@ use maint_analytics::telemetry_digest::{
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{now_iso_utc, OutPaths};
-use maint_win32::{query_qpc_ticks, TelemetryPipeListener};
+use maint_win32::{fill_csprng_bytes, TelemetryPipeListener};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,6 +16,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_SSE_CLIENTS: usize = 8;
+const MAX_HTTP_CONNS: usize = 32;
+const MAX_HTTP_HDR_BYTES: usize = 16 * 1024;
 
 pub struct PushRuntimeState {
     pub main_dir: PathBuf,
@@ -26,17 +28,32 @@ pub struct PushRuntimeState {
     pub live_pipe: RwLock<Option<String>>,
     pub latest_seq: AtomicU64,
     pub active_sse_clients: AtomicUsize,
+    pub active_http_conns: AtomicUsize,
 }
 
 fn generate_boot_bearer_token() -> String {
+    let mut entropy = [0u8; 32];
+    if fill_csprng_bytes(&mut entropy) {
+        return entropy.iter().map(|b| format!("{b:02x}")).collect();
+    }
     let seed = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}",
         std::process::id(),
-        query_qpc_ticks(),
         now_iso_utc(),
         std::thread::current().name().unwrap_or("maintd")
     );
     maint_core::sha256_hex_bytes(seed.as_bytes())
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub struct PushBusRuntime {
@@ -62,6 +79,7 @@ impl PushBusRuntime {
             live_pipe: RwLock::new(None),
             latest_seq: AtomicU64::new(initial_seq),
             active_sse_clients: AtomicUsize::new(0),
+            active_http_conns: AtomicUsize::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let last_cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
@@ -201,7 +219,10 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
                 }
                 Some(l)
             }
-            Err(_) => None,
+            Err(e) => {
+                eprintln!("[telemetry_push] SSE TcpListener bind {bind_addr} failed: {e}");
+                None
+            }
         }
     } else {
         None
@@ -216,7 +237,10 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
                 }
                 Some(srv)
             }
-            Err(_) => None,
+            Err(e) => {
+                eprintln!("[telemetry_push] TelemetryPipeListener bind {pn} failed: {e}");
+                None
+            }
         }
     } else {
         None
@@ -227,15 +251,25 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
         if let Some(ref l) = listener {
             while let Ok((stream, _)) = l.accept() {
-                if shared.active_sse_clients.load(Ordering::Relaxed) >= MAX_SSE_CLIENTS {
+                if shared
+                    .active_http_conns
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < MAX_HTTP_CONNS).then_some(cur + 1)
+                    })
+                    .is_err()
+                {
                     drop(stream);
                     continue;
                 }
                 let sh = Arc::clone(&shared);
                 let st = Arc::clone(&stop);
-                let _ = std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name("maint-sse-conn".to_owned())
-                    .spawn(move || handle_http_conn(stream, sh, st));
+                    .spawn(move || handle_http_conn(stream, sh, st))
+                    .is_err()
+                {
+                    shared.active_http_conns.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         }
         if last_seq_poll.elapsed() >= Duration::from_millis(800) {
@@ -271,15 +305,53 @@ fn parse_query_param(target: &str, key: &str) -> Option<String> {
     None
 }
 
+fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
+    DigestWindowQuery {
+        preset: parse_query_param(target, "window"),
+        days: parse_query_param(target, "days").and_then(|s| s.parse::<f64>().ok()),
+        hours: parse_query_param(target, "hours").and_then(|s| s.parse::<i64>().ok()),
+        from_utc: parse_query_param(target, "fromUtc"),
+        to_utc: parse_query_param(target, "toUtc"),
+        ..Default::default()
+    }
+}
+
+fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut acc = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_HTTP_HDR_BYTES.saturating_sub(acc.len()));
+                acc.extend_from_slice(&chunk[..take]);
+                if acc.windows(4).any(|w| w == b"\r\n\r\n")
+                    || acc.windows(2).any(|w| w == b"\n\n")
+                    || acc.len() >= MAX_HTTP_HDR_BYTES
+                {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+    (!acc.is_empty()).then(|| String::from_utf8_lossy(&acc).into_owned())
+}
+
 fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
+    struct HttpConnGuard(Arc<PushRuntimeState>);
+    impl Drop for HttpConnGuard {
+        fn drop(&mut self) {
+            self.0.active_http_conns.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let _conn_guard = HttpConnGuard(Arc::clone(&shared));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    if n == 0 {
+    let Some(req_txt) = read_http_request_head(&mut stream) else {
         return;
-    }
-    let req_txt = String::from_utf8_lossy(&buf[..n]);
+    };
     let mut lines = req_txt.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -316,7 +388,10 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
         .map_or(true, |c| c.push.sse_require_bearer);
     if require_auth {
         let expected = format!("Bearer {}", shared.bearer_token);
-        if auth_header.as_deref() != Some(expected.as_str()) {
+        let authorized = auth_header
+            .as_deref()
+            .is_some_and(|hdr| ct_eq_bytes(hdr.as_bytes(), expected.as_bytes()));
+        if !authorized {
             write_http_response(
                 &mut stream,
                 "401 Unauthorized",
@@ -365,14 +440,7 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 );
                 return;
             }
-            let q = DigestWindowQuery {
-                preset: parse_query_param(target, "window"),
-                days: parse_query_param(target, "days").and_then(|s| s.parse::<f64>().ok()),
-                hours: parse_query_param(target, "hours").and_then(|s| s.parse::<i64>().ok()),
-                from_utc: parse_query_param(target, "fromUtc"),
-                to_utc: parse_query_param(target, "toUtc"),
-                ..Default::default()
-            };
+            let q = parse_digest_window_query(target);
             match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
             {
                 Ok(built) => {
@@ -407,14 +475,7 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 );
                 return;
             }
-            let q = DigestWindowQuery {
-                preset: parse_query_param(target, "window"),
-                days: parse_query_param(target, "days").and_then(|s| s.parse::<f64>().ok()),
-                hours: parse_query_param(target, "hours").and_then(|s| s.parse::<i64>().ok()),
-                from_utc: parse_query_param(target, "fromUtc"),
-                to_utc: parse_query_param(target, "toUtc"),
-                ..Default::default()
-            };
+            let q = parse_digest_window_query(target);
             match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
             {
                 Ok(built) => {
@@ -462,14 +523,7 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
         | "/v1/telemetry/snapshot"
         | "/v1/telemetry/curves"
         | "/v1/telemetry/series" => {
-            let q = DigestWindowQuery {
-                preset: parse_query_param(target, "window"),
-                days: parse_query_param(target, "days").and_then(|s| s.parse::<f64>().ok()),
-                hours: parse_query_param(target, "hours").and_then(|s| s.parse::<i64>().ok()),
-                from_utc: parse_query_param(target, "fromUtc"),
-                to_utc: parse_query_param(target, "toUtc"),
-                ..Default::default()
-            };
+            let q = parse_digest_window_query(target);
             match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
             {
                 Ok(built) => {
@@ -528,10 +582,24 @@ fn serve_sse_stream(
     struct ClientGuard(Arc<PushRuntimeState>);
     impl Drop for ClientGuard {
         fn drop(&mut self) {
-            self.0.active_sse_clients.fetch_sub(1, Ordering::Relaxed);
+            self.0.active_sse_clients.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    shared.active_sse_clients.fetch_add(1, Ordering::Relaxed);
+    if shared
+        .active_sse_clients
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_SSE_CLIENTS).then_some(cur + 1)
+        })
+        .is_err()
+    {
+        write_http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"ok":false,"error":"too_many_sse_clients"}"#,
+        );
+        return;
+    }
     let _guard = ClientGuard(Arc::clone(&shared));
 
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\nretry: 3000\n\n";

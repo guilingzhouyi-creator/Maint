@@ -10,9 +10,7 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::{
-    WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
-};
+use windows_sys::Win32::Storage::FileSystem::{WriteFile, PIPE_ACCESS_OUTBOUND};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
@@ -62,6 +60,12 @@ impl NamedMutex {
                 _not_send_sync: std::marker::PhantomData,
             }));
         }
+        // SAFETY: capture WaitForSingleObject last error BEFORE CloseHandle overwrites it.
+        let wait_err = if wait_rc == WAIT_FAILED {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
         // SAFETY: we are not taking ownership so close handle before returning None/Err.
         unsafe {
             CloseHandle(h);
@@ -70,18 +74,16 @@ impl NamedMutex {
             return Ok(None);
         }
         if wait_rc == WAIT_FAILED {
-            // SAFETY: read last error for failed WaitForSingleObject.
-            let code = unsafe { GetLastError() };
             return Err(MaintError::Win32 {
                 api: "WaitForSingleObject",
-                code,
+                code: wait_err,
                 detail: name.to_owned(),
             });
         }
         Ok(None)
     }
 
-    /// Non-blocking single-instance check: returns `Some(guard)` only if mutex did not exist and was acquired immediately.
+    /// Non-blocking mutex acquisition check: returns `Some(guard)` if mutex was acquired immediately with `0ms` wait.
     pub fn acquire_single_instance(name: &str) -> Result<Option<Self>> {
         let Some(guard) = Self::acquire(name, 0)? else {
             return Ok(None);
@@ -340,7 +342,7 @@ impl TelemetryPipeListener {
         let h = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_OUTBOUND,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,

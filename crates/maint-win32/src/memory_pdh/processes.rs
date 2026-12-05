@@ -639,9 +639,9 @@ fn decode_spi_names_compact(
             CompactName::from_str_slice("idle"),
         );
     }
-    let stem = fallback.strip_suffix(".exe").unwrap_or(fallback);
+    let fallback_stem = maint_core::strip_exe_suffix(fallback);
     (
-        CompactName::from_str_slice(stem),
+        CompactName::from_str_slice(fallback_stem),
         CompactName::from(fallback.to_ascii_lowercase()),
     )
 }
@@ -970,7 +970,6 @@ pub struct ProcPerfRates {
     pub top_cpu3: Vec<String>,
     pub top_faults3: Vec<String>,
     pub top_gui3: Vec<String>,
-    pub io_bytes_map: FastHashMap<u32, u64>,
     pub activity_by_pid: FastHashMap<u32, ProcActivity>,
 }
 
@@ -1018,7 +1017,6 @@ fn compute_proc_perf_deltas_iter<'a>(
     let mut cpu_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
     let mut fault_rates = BoundedTopK::<(f64, u32, &str)>::new(3);
     let mut gui_ranks = BoundedTopK::<(u32, u32, u32, u32, &str)>::new(3);
-    let io_bytes_map = FastHashMap::default();
     let mut activity_by_pid = FastHashMap::with_capacity_and_hasher(procs_len, Default::default());
 
     let cmp_rate = |a: &(f64, u32, &str), b: &(f64, u32, &str)| {
@@ -1098,7 +1096,6 @@ fn compute_proc_perf_deltas_iter<'a>(
             .into_iter()
             .map(|(_, gdi, usr, pid, nm)| format!("{nm}#{pid}:G{gdi}+U{usr}"))
             .collect(),
-        io_bytes_map,
         activity_by_pid,
     }
 }

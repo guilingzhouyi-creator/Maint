@@ -1,0 +1,1093 @@
+use super::*;
+use maint_core::capabilities::{build_capability_registry, init_maint_home, ProbeSnapshot};
+
+#[test]
+fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
+    let td = tempfile::tempdir().ok();
+    assert!(td.is_some());
+    let Some(dir) = td else { return };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let reg = build_capability_registry(ProbeSnapshot {
+        maint_home: home.clone(),
+        home_source: "test".to_owned(),
+        out_dir: out_dir.clone(),
+        system_drive: "C:".to_owned(),
+        ..Default::default()
+    });
+    assert!(init_maint_home(&home, &reg, true).is_ok());
+
+    let init_r = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        &home,
+        &out_dir,
+    );
+    assert!(init_r
+        .as_ref()
+        .and_then(|v| v.pointer("/result/capabilities/resources"))
+        .is_some());
+
+    let notif = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        &home,
+        &out_dir,
+    );
+    assert!(notif.is_none());
+
+    // Standard profile dynamically exposes 10-tool surface (including maint_net_config and maint_config).
+    let list_std = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        &home,
+        &out_dir,
+    );
+    let tools_std = list_std
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array);
+    assert_eq!(tools_std.map_or(0, Vec::len), 10);
+    assert!(tools_std.is_some_and(|arr| {
+        arr.iter()
+            .all(|t| t.pointer("/annotations/readOnlyHint").is_some())
+    }));
+
+    // MCP maint_net_config supports preset listing and custom/normalized local_ports persistence.
+    let net_presets = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": "maint_net_config", "arguments": { "action": "list_presets" } }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        net_presets
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/presets"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        4
+    );
+    let net_apply = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_net_config",
+                "arguments": {
+                    "action": "apply_preset",
+                    "preset": "local_ports",
+                    "dryRun": false,
+                    "approve": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        net_apply
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(home.join("config").join("ports.json").is_file());
+
+    // Core profile reduces surface further to 6 tools.
+    let list_core = handle_jsonrpc_value_with_profile(
+        &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Core),
+    );
+    assert_eq!(
+        list_core
+            .as_ref()
+            .and_then(|v| v.pointer("/result/tools"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        6
+    );
+
+    // Resources & Prompts work offline.
+    let res_r = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"maint://config/zones"}}),
+        &home,
+        &out_dir,
+    );
+    assert!(res_r
+        .as_ref()
+        .and_then(|v| v.pointer("/result/contents/0/text"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains("os_temp")));
+
+    let prompt_r = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"maint_routine_checkup","arguments":{"scope":"Full"}}}),
+        &home,
+        &out_dir,
+    );
+    assert!(prompt_r
+        .as_ref()
+        .and_then(|v| v.pointer("/result/messages/0/content/text"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains("Full")));
+
+    // Legacy tool names still dispatch seamlessly via consolidated handler or direct match.
+    let call_r = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "maint_inspect", "arguments": { "target": "capabilities" } }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        call_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Register custom zone safely into policy.local.json when dryRun=false + approve=true.
+    let z_reg = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "register_zone",
+                    "dryRun": false,
+                    "approve": true,
+                    "zone": { "id": "custom_sdk", "label": "Custom SDK", "ttlHours": 12.0 }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        z_reg
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let wsl_res = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "set_wsl_policy",
+                    "dryRun": false,
+                    "approve": true,
+                    "wslPolicy": { "includeInClean": true, "keepVscVersions": 3 }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        wsl_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        wsl_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/wslClean/keepVscVersions"))
+            .and_then(Value::as_u64),
+        Some(3)
+    );
+
+    let ag_get = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "maint_zones", "arguments": { "action": "get_autogc_policy" } }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        ag_get
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/watermarkMode"))
+            .and_then(Value::as_str),
+        Some("gb")
+    );
+
+    let ag_bad = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "set_autogc_policy",
+                    "dryRun": false,
+                    "approve": true,
+                    "autogcPolicy": { "watermarkYellowGb": 20.0, "watermarkRedGb": 30.0 }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        ag_bad
+            .as_ref()
+            .and_then(|v| v.pointer("/result/isError"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let ag_set = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "set_autogc_policy",
+                    "dryRun": false,
+                    "approve": true,
+                    "autogcPolicy": { "watermarkMode": "pct", "watermarkYellowPct": 28.0, "watermarkRedPct": 12.0 }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        ag_set
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ag_set
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/watermarkMode"))
+            .and_then(Value::as_str),
+        Some("pct")
+    );
+    assert!(ag_set
+        .as_ref()
+        .and_then(|v| v.pointer("/result/structuredContent/hotReloadSignaled/user"))
+        .and_then(Value::as_bool)
+        .is_some());
+
+    // Probe arbitrary directory & register/unregister custom AutoGC path via maint_zones.
+    let sample_cache = dir.path().join("custom_sdk_cache");
+    assert!(std::fs::create_dir_all(&sample_cache).is_ok());
+    assert!(std::fs::write(sample_cache.join("blob.bin"), vec![0xABu8; 8192]).is_ok());
+    let probe_r = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "probe_candidate",
+                    "mode": "autogc",
+                    "autogcRule": {
+                        "id": "ag_custom_sdk",
+                        "zoneId": "caches_blindspot",
+                        "category": "CustomAutoGc",
+                        "title": "Custom SDK Cache",
+                        "origin": { "kind": "absolute", "path": sample_cache.display().to_string() },
+                        "matcher": { "kind": "dir_size" },
+                        "actionTier": "T2_CONFIRM",
+                        "actionKind": "RemoveDir",
+                        "safeAuto": false
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        probe_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/evaluation/matchedPhysicalBytes"))
+            .and_then(Value::as_u64),
+        Some(8192)
+    );
+    let ag_reg = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "register_autogc_path",
+                    "dryRun": false,
+                    "approve": true,
+                    "autogcRule": {
+                        "id": "ag_custom_sdk",
+                        "zoneId": "caches_blindspot",
+                        "category": "CustomAutoGc",
+                        "title": "Custom SDK Cache",
+                        "origin": { "kind": "absolute", "path": sample_cache.display().to_string() },
+                        "matcher": { "kind": "dir_size" },
+                        "actionTier": "T2_CONFIRM",
+                        "actionKind": "RemoveDir",
+                        "safeAuto": false
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        ag_reg
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let prot_refused = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "register_autogc_path",
+                    "dryRun": false,
+                    "approve": true,
+                    "autogcRule": {
+                        "id": "bad_sys_root",
+                        "origin": { "kind": "absolute", "path": "C:\\" },
+                        "actionKind": "RemoveDir",
+                        "safeAuto": true
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        prot_refused
+            .as_ref()
+            .and_then(|v| v.pointer("/result/isError"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let disc_r = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": { "action": "discover_autogc_paths", "limit": 5 }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        disc_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Structured tool-level MaintErrorEnvelope on protected apply / missing path.
+    let err_r = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "maint_apply_plan", "arguments": { "planPath": "Z:\\missing\\plan.json" } }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        err_r
+            .as_ref()
+            .and_then(|v| v.pointer("/result/isError"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let unknown_r = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "does_not_exist" }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        unknown_r
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32601)
+    );
+
+    // Dynamic maint_extensions: reject shell wrappers, persist safe adapter & measure, then expose dynamically.
+    let bad_measure = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "upsert_custom_measure",
+                    "dryRun": false,
+                    "approve": true,
+                    "measure": {
+                        "id": "bad_cmd",
+                        "phase": "probe",
+                        "executable": "cmd.exe",
+                        "args": ["/c", "dir"],
+                        "timeoutSec": 10,
+                        "enabled": true
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        bad_measure
+            .as_ref()
+            .and_then(|v| v.pointer("/result/isError"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let reg_ad = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "upsert_adapter",
+                    "dryRun": false,
+                    "approve": true,
+                    "adapter": {
+                        "id": "custom-cli",
+                        "kind": "light",
+                        "store_paths": ["~/.custom-cli"],
+                        "enabled": true
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        reg_ad
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (10 -> 11 tools).
+    let list_dyn = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":32,"method":"tools/list"}),
+        &home,
+        &out_dir,
+    );
+    let tools_dyn = list_dyn
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array);
+    assert_eq!(tools_dyn.map_or(0, Vec::len), 11);
+    assert!(tools_dyn.is_some_and(|arr| {
+        arr.iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
+    }));
+
+    // Explicit dispatch gates: Core rejects Standard/Full-only tools, read-only policy blocks mutations,
+    // and maint_maintain(distill, mode="clean") refuses mutation without dryRun=false + approve=true.
+    let core_net = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "maint_net_config", "arguments": { "action": "get" } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Core),
+    );
+    assert_eq!(
+        core_net
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32601)
+    );
+    let bad_zone = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_maintain",
+                "arguments": { "action": "autogc", "onlyZones": ["Z99_BOGUS"] }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        bad_zone
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+    let null_id_ping = handle_jsonrpc_value(
+        &json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+        &home,
+        &out_dir,
+    );
+    assert!(null_id_ping.is_some());
+
+    // Session governance component policy persisted cleanly via maint_extensions
+    let sg_res = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "set_component_policy",
+                    "component": "session_governance",
+                    "dryRun": false,
+                    "approve": true,
+                    "config": {
+                        "enabled": true,
+                        "adapter_discovery_mode": "auto_present_readonly",
+                        "autogc_distill_mode": "distill",
+                        "parse_cache_max_entries": 4096,
+                        "archive_vault": {
+                            "enabled": true,
+                            "min_cold_days": 30,
+                            "zstd_level": 9
+                        }
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        sg_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Seal a sample file via maint_maintain(action="distill", mode="seal"), inspect archives & IR, and restore
+    let seal_src = dir.path().join("cold-chat.jsonl");
+    let seal_bytes = br#"{"role":"user","text":"Check session catalog search"}
+{"role":"agent","text":"FTS5 unicode61 index and FastCDC archive ready."}
+"#;
+    assert!(std::fs::write(&seal_src, seal_bytes).is_ok());
+
+    let dry_seal = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_maintain",
+                "arguments": {
+                    "action": "distill",
+                    "mode": "seal",
+                    "agent": "codex",
+                    "sessionId": "mcp-sess-1",
+                    "sources": [seal_src.display().to_string()]
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        dry_seal
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/dryRun"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(seal_src.is_file());
+
+    let real_seal = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_maintain",
+                "arguments": {
+                    "action": "distill",
+                    "mode": "seal",
+                    "dryRun": false,
+                    "approve": true,
+                    "agent": "codex",
+                    "sessionId": "mcp-sess-1",
+                    "sources": [seal_src.display().to_string()]
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    let archive_id = real_seal
+        .as_ref()
+        .and_then(|v| v.pointer("/result/structuredContent/archiveId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    assert!(!archive_id.is_empty());
+    assert!(!seal_src.exists());
+
+    let rep_arch = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_reports",
+                "arguments": { "kind": "sessions", "section": "archives", "limit": 10 }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        rep_arch
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/count"))
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    let restore_res = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 54,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_maintain",
+                "arguments": {
+                    "action": "distill",
+                    "mode": "restore",
+                    "dryRun": false,
+                    "approve": true,
+                    "archiveId": archive_id
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        restore_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/verifiedSha256"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        std::fs::read(&seal_src).ok().as_deref(),
+        Some(seal_bytes.as_slice())
+    );
+
+    // Compact Agent-first logs report filters domain & clusters dynamic IPs cleanly.
+    let logs_dir = out_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let now_s = maint_core::now_iso_utc();
+    let seed_jsonl = format!(
+        "{{\"ts\":\"{now_s}\",\"level\":\"WARN\",\"component\":\"maintd-user\",\"event\":\"tz_flap_circuit_open\",\"opId\":\"usr-1\",\"pid\":100,\"elevated\":false,\"message\":\"[TZ_FLAP_CIRCUIT_OPEN] exit ip=198.51.100.1 target=America/New_York cooldown_remaining_sec=120\"}}\n\
+         {{\"ts\":\"{now_s}\",\"level\":\"WARN\",\"component\":\"maintd-user\",\"event\":\"tz_flap_circuit_open\",\"opId\":\"usr-2\",\"pid\":100,\"elevated\":false,\"message\":\"[TZ_FLAP_CIRCUIT_OPEN] exit ip=203.0.113.2 target=Europe/London cooldown_remaining_sec=90\"}}\n"
+    );
+    let _ = std::fs::write(logs_dir.join("maintenance.jsonl"), seed_jsonl);
+    let log_rep = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_reports",
+                "arguments": { "kind": "logs", "section": "agent", "domain": "NET" }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        log_rep
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/uniqClust"))
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        log_rep
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/clusters/0/cnt"))
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+    assert!(log_rep
+        .as_ref()
+        .and_then(|v| v.pointer("/result/structuredContent/extAnoms"))
+        .is_none());
+
+    // MCP host disk presets, governance customization, custom marker upsert/probe, and NTFS dedup flow cleanly.
+    let preset_res = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 56,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": { "action": "apply_disk_preset", "preset": "silent_hygiene", "dryRun": false, "approve": true }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        preset_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/preset"))
+            .and_then(Value::as_str),
+        Some("silent_hygiene")
+    );
+
+    let gov_set = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 57,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_zones",
+                "arguments": {
+                    "action": "set_governance_policy",
+                    "dryRun": false,
+                    "approve": true,
+                    "governancePolicy": {
+                        "hardwareGuard": { "max_scan_threads": 2 }
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        gov_set
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/hardwareGuard/max_scan_threads"))
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+
+    let dedup_dir = dir.path().join("dedup_probe");
+    let _ = std::fs::create_dir_all(&dedup_dir);
+    let _ = std::fs::write(dedup_dir.join("a.bin"), vec![0x77u8; 70 * 1024]);
+    let _ = std::fs::write(dedup_dir.join("b.bin"), vec![0x77u8; 70 * 1024]);
+    let dedup_res = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 58,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_maintain",
+                "arguments": {
+                    "action": "dedup",
+                    "path": dedup_dir.display().to_string(),
+                    "minKb": 64,
+                    "mode": if maint_win32::is_refs_volume_path(&dedup_dir) { "refs_clone" } else { "ntfs_immutable_hardlink" },
+                    "dryRun": false,
+                    "approve": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        dedup_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/duplicateGroups"))
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // Universal config control plane + telemetry_digest extension + resources/subscribe + digest reports/SVG.
+    let cfg_inv = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 59,
+            "method": "tools/call",
+            "params": { "name": "maint_config", "arguments": { "action": "inventory" } }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        cfg_inv
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/targets"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        7
+    );
+
+    let mut subs = BTreeSet::new();
+    let mut last_seq = 0_u64;
+    let (sub_res, _) = process_mcp_request_with_subscriptions(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "resources/subscribe",
+            "params": { "uri": "maint://config/target/policy" }
+        }),
+        &home,
+        &out_dir,
+        None,
+        &mut subs,
+        &mut last_seq,
+    );
+    assert!(sub_res.as_ref().and_then(|v| v.get("result")).is_some());
+
+    let (cfg_patch, notifs) = process_mcp_request_with_subscriptions(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_config",
+                "arguments": {
+                    "action": "patch",
+                    "target": "policy",
+                    "pointer": "/telemetry_digest/default_window",
+                    "value": "rolling_14d",
+                    "dryRun": false,
+                    "approve": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        None,
+        &mut subs,
+        &mut last_seq,
+    );
+    assert_eq!(
+        cfg_patch
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(notifs.iter().any(|n| {
+        n.get("method").and_then(Value::as_str) == Some("notifications/resources/updated")
+            && n.pointer("/params/uri").and_then(Value::as_str)
+                == Some("maint://config/target/policy")
+    }));
+
+    #[cfg(feature = "telemetry-digest")]
+    {
+        let rep_om = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 62,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_reports",
+                    "arguments": { "kind": "digest", "section": "openmetrics", "window": "rolling_7d", "refresh": true }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert!(rep_om
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/openmetrics"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("# EOF")));
+
+        let rep_otlp = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {
+                    "name": "maint_reports",
+                    "arguments": { "kind": "digest", "section": "otlp", "window": "rolling_7d" }
+                }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert!(rep_otlp
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/otlp/resourceMetrics/0"))
+            .is_some());
+
+        let res_schema = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 64,
+                "method": "resources/read",
+                "params": { "uri": "maint://telemetry/schema" }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert!(res_schema
+            .as_ref()
+            .and_then(|v| v.pointer("/result/contents/0/text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("2020-12")));
+
+        let res_asyncapi = handle_jsonrpc_value(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 65,
+                "method": "resources/read",
+                "params": { "uri": "maint://telemetry/asyncapi" }
+            }),
+            &home,
+            &out_dir,
+        );
+        assert!(res_asyncapi
+            .as_ref()
+            .and_then(|v| v.pointer("/result/contents/0/text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("asyncapi: '3.0.0'")));
+    }
+}
+
+#[test]
+fn mcp_extensions_readonly_probe_and_resource_notifications_work() {
+    let mut sub = BTreeSet::new();
+    let mut seq = 0u64;
+    let bad_req = json!({
+        "jsonrpc": "1.0",
+        "id": 90,
+        "method": "resources/subscribe",
+        "params": { "uri": "maint://reports/autogc-latest" }
+    });
+    let td = tempfile::tempdir().ok();
+    assert!(td.is_some());
+    let Some(dir) = td else { return };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let _ = std::fs::create_dir_all(home.join("config"));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let _ = process_mcp_request_with_subscriptions(
+        &bad_req,
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Standard),
+        &mut sub,
+        &mut seq,
+    );
+    assert!(!sub.contains("maint://reports/autogc-latest"));
+
+    sub.insert("maint://reports/autogc-latest".to_owned());
+    let req_mut = json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "tools/call",
+        "params": { "name": "maint_maintain", "arguments": { "action": "autogc", "dryRun": false } }
+    });
+    let resp_mut = json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "result": { "structuredContent": { "ok": true, "dryRun": false } }
+    });
+    let notifs =
+        collect_updated_resource_notifications(&req_mut, Some(&resp_mut), &out_dir, &sub, &mut seq);
+    assert!(notifs.iter().any(|n| {
+        n.pointer("/params/uri").and_then(Value::as_str) == Some("maint://reports/autogc-latest")
+    }));
+
+    let mut pol = Policy::default();
+    pol.mcp.expose_mutation_tools = false;
+    pol.mcp.extensions_exposure = "full_only".to_owned();
+    let _ = write_atomic_utf8(
+        &home.join("config").join("policy.json"),
+        &serde_json::to_string_pretty(&pol).unwrap_or_default(),
+    );
+    let _ = maint_core::pool::global_policy_pool().force_reload(&home);
+    let tools = tool_defs(&compute_exposure_context(
+        &home,
+        Some(McpExposureProfile::Full),
+    ));
+    let ext_enum = tools
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
+        })
+        .and_then(|t| t.pointer("/inputSchema/properties/action/enum"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(ext_enum.iter().any(|v| v.as_str() == Some("show")));
+
+    let probe_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": { "name": "maint_extensions", "arguments": { "action": "probe_custom_markers" } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert!(probe_res.as_ref().and_then(|v| v.get("result")).is_some());
+}

@@ -3,7 +3,7 @@ use crate::sync::NamedEvent;
 use maint_core::error::{MaintError, Result};
 use std::ffi::c_void;
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
 };
@@ -269,7 +269,5 @@ impl Drop for IpInterfaceWatcher {
                 drop(Box::from_raw(self.ctx_raw));
             }
         }
-        let _ = std::mem::size_of::<HMODULE>();
-        let _ = CloseHandle;
     }
 }

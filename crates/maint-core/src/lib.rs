@@ -96,7 +96,7 @@ pub use manual::{
     validate_utf8_no_bom_nl,
 };
 pub use math::{
-    format_utc_iso, now_iso_utc, percent_decode, round_n, select_top_k_unstable_by,
+    format_utc_iso, is_ascii_uuid, now_iso_utc, percent_decode, round_n, select_top_k_unstable_by,
     sort_by_f64_key, sort_f64_by_total, strip_exe_suffix, unix_secs_to_filetime_100ns, BoundedRing,
     BoundedTopK, RunningStats, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
     UNIX_EPOCH_IN_FILETIME_SECS,

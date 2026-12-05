@@ -511,14 +511,27 @@ impl<T> ConfigSnapshotCache<T> {
         }
 
         let content_fp = files_content_sha(watch_paths);
+        let mut refresh_hit: Option<CachedSnapshot<T>> = None;
         if !bypass_stat {
             if let Ok(guard) = self.entries.read() {
                 if let Some(ent) = guard.get(key) {
                     if ent.snapshot.fingerprint == content_fp && !ent.snapshot.loaded_from_lkg {
-                        self.hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(ent.snapshot.clone());
+                        refresh_hit = Some(ent.snapshot.clone());
                     }
                 }
+            }
+            if let Some(snap) = refresh_hit {
+                if let Ok(mut wguard) = self.entries.write() {
+                    if let Some(ent) = wguard.get_mut(key) {
+                        if ent.snapshot.fingerprint == content_fp && !ent.snapshot.loaded_from_lkg {
+                            ent.stat_sig = stat_sig;
+                            self.hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(ent.snapshot.clone());
+                        }
+                    }
+                }
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(snap);
             }
         }
 
@@ -728,61 +741,45 @@ pub fn ports_file_sig(setup_dir: &Path) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Thin non-generic convenience loader for `ports(.local).json` using [`global_ports_cache`].
-#[inline(never)]
-pub fn cached_ports_config(ports_path: &Path) -> Result<Arc<PortsConfig>> {
-    let local_p = local_overlay_path(ports_path);
+fn cached_overlay_file<T: Clone + Send + Sync + 'static>(
+    cache: &ConfigSnapshotCache<T>,
+    base_path: &Path,
+    loader: impl FnOnce(&Path) -> Result<T>,
+) -> Result<Arc<T>> {
+    let local_p = local_overlay_path(base_path);
     if let Some(ref lp) = local_p {
-        global_ports_cache()
-            .get_or_load_with(ports_path, &[ports_path, lp.as_path()], false, || {
-                PortsConfig::load(ports_path)
+        cache
+            .get_or_load_with(base_path, &[base_path, lp.as_path()], false, || {
+                loader(base_path)
             })
             .map(|s| s.value)
     } else {
-        global_ports_cache()
-            .get_or_load_with(ports_path, &[ports_path], false, || {
-                PortsConfig::load(ports_path)
-            })
+        cache
+            .get_or_load_with(base_path, &[base_path], false, || loader(base_path))
             .map(|s| s.value)
     }
+}
+
+/// Thin non-generic convenience loader for `ports(.local).json` using [`global_ports_cache`].
+#[inline(never)]
+pub fn cached_ports_config(ports_path: &Path) -> Result<Arc<PortsConfig>> {
+    cached_overlay_file(global_ports_cache(), ports_path, PortsConfig::load)
 }
 
 /// Thin non-generic convenience loader for `dns-doh-config(.local).json` using [`global_doh_cache`].
 #[inline(never)]
 pub fn cached_doh_config(doh_path: &Path) -> Result<Arc<DnsDohConfig>> {
-    let local_p = local_overlay_path(doh_path);
-    if let Some(ref lp) = local_p {
-        global_doh_cache()
-            .get_or_load_with(doh_path, &[doh_path, lp.as_path()], false, || {
-                DnsDohConfig::load(doh_path)
-            })
-            .map(|s| s.value)
-    } else {
-        global_doh_cache()
-            .get_or_load_with(doh_path, &[doh_path], false, || {
-                DnsDohConfig::load(doh_path)
-            })
-            .map(|s| s.value)
-    }
+    cached_overlay_file(global_doh_cache(), doh_path, DnsDohConfig::load)
 }
 
 /// Thin non-generic convenience loader for `governance-matrix(.local).json` using [`global_governance_cache`].
 #[inline(never)]
 pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatrix>> {
-    let local_p = local_overlay_path(matrix_path);
-    if let Some(ref lp) = local_p {
-        global_governance_cache()
-            .get_or_load_with(matrix_path, &[matrix_path, lp.as_path()], false, || {
-                GovernanceMatrix::load(matrix_path)
-            })
-            .map(|s| s.value)
-    } else {
-        global_governance_cache()
-            .get_or_load_with(matrix_path, &[matrix_path], false, || {
-                GovernanceMatrix::load(matrix_path)
-            })
-            .map(|s| s.value)
-    }
+    cached_overlay_file(
+        global_governance_cache(),
+        matrix_path,
+        GovernanceMatrix::load,
+    )
 }
 
 fn decode_pointer_tokens(pointer: &str) -> Result<Vec<String>> {
@@ -1158,6 +1155,17 @@ mod tests {
         assert!(s2.is_ok());
         assert_eq!(s2.as_ref().map_or(0, |s| s.generation), 1);
         assert!(pool.stats().hits >= 1);
+
+        // Modify file mtime/copy with identical content -> content-hash hit refreshes `stat_sig`,
+        // so the subsequent lookup hits fast stat path without incrementing reloads.
+        let cur_raw = fs::read(cfg_dir.join("policy.json")).unwrap_or_default();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(fs::write(cfg_dir.join("policy.json"), cur_raw).is_ok());
+        let misses_before_touch = pool.stats().misses;
+        let _ = pool.snapshot_for(td.path());
+        let _ = pool.snapshot_for(td.path());
+        assert_eq!(pool.stats().misses, misses_before_touch);
+        assert!(pool.stats().hits >= 3);
 
         // Corrupt policy.local.json and ensure snapshot falls back cleanly to Last-Known-Good.
         assert!(fs::write(cfg_dir.join("policy.local.json"), "{ invalid json").is_ok());

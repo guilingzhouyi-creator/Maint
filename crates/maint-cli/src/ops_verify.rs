@@ -39,7 +39,7 @@ fn contains_dev_leak(raw: &str) -> bool {
         || low.contains("dev-memory")
 }
 
-fn contains_self_test(raw: &str) -> bool {
+pub(crate) fn contains_self_test(raw: &str) -> bool {
     let low = raw.to_ascii_lowercase();
     low.contains("self-test") || low.contains("selftest")
 }

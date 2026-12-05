@@ -7,6 +7,9 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed & Changed
+- **Win32 ABI, Daemon Lifecycle, MCP Routing & Kernel Modularization**: Fixed the 20-byte `FSCTL_GET_EXTERNAL_BACKING` (`WOF_EXTERNAL_INFO` + `FILE_PROVIDER_EXTERNAL_INFO_V1`) query ABI layout across `wof.rs`/`filesystem_ntfs.rs`, eliminated `Instant::now() - Duration` boot-time underflow panics in `maintd-user`, persisted ProxyBridge exponential backoff & ordered `--once` exit before thread spawn in `maintd-sys`, removed `FILE_FLAG_OVERLAPPED` mismatch on `PIPE_NOWAIT` `TelemetryPipeListener` and fixed `NamedMutex::acquire` `GetLastError` capture, enforced System32 `nvml.dll` loading, added CSPRNG bearer generation + full-header HTTP reads + atomic SSE client bounds in `telemetry_push`, validated shallow OS/protected `Policy::validate()` origins without requiring `HostPathEnv`, fixed `[ipv6]` URL parsing and cross-volume-only quarantine fallback (`ERROR_NOT_SAME_DEVICE`), tightened `ConfigSnapshotCache` stat-signature refresh and `FrnIdHasher` mixing, unified resident daemon detection across `agent_ops`/`ops_deploy`, repaired `mcp_server` resource update notifications and `maint_extensions` read-only permissions, removed dead scanner/WSL probe code and redundant `#[allow(...)]` attributes, and modularized `mcp_server.rs` (`5,389 -> 1,570` lines) and `config/policy.rs` (`3,330 -> 1,427` lines) into cohesive submodules.
+
 ## [0.20.1] - 2026-12-05
 
 ### Performance

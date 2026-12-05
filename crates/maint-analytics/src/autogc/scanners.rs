@@ -248,16 +248,6 @@ pub(super) struct LiveCargoProject {
     pub member_subpaths: Vec<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct DormantArtifactHit {
-    pub ecosystem: &'static str,
-    pub pkg_name: String,
-    pub path: PathBuf,
-    pub bytes: u64,
-    pub age_days: f64,
-}
-
 fn is_kondo_skip_dir(name: &str) -> bool {
     if PROJECT_MARKERS
         .iter()
@@ -685,54 +675,6 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
     }
     projects.extend(extra_custom_projects);
     projects
-}
-
-#[allow(dead_code)]
-pub(super) fn scan_dormant_project_artifacts(
-    policy: &Policy,
-    home: &Path,
-    min_age_days: f64,
-    min_bytes: u64,
-) -> Vec<DormantArtifactHit> {
-    let candidates: Vec<_> = discover_dev_projects_kondo(policy, home)
-        .into_iter()
-        .filter(|p| p.ecosystem != "rust" && p.manifest_age_days >= min_age_days)
-        .flat_map(|p| {
-            let eco = p.ecosystem;
-            let pkg = p.pkg_name;
-            p.artifact_dirs
-                .into_iter()
-                .map(move |ad| (eco, pkg.clone(), ad))
-        })
-        .collect();
-    let mut hits: Vec<DormantArtifactHit> =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
-            candidates
-                .into_par_iter()
-                .filter_map(|(eco, pkg, dir)| {
-                    if policy.is_protected_path(&dir) {
-                        return None;
-                    }
-                    let (age_days, _) = latest_write_age_days(&dir, 2);
-                    if age_days < min_age_days {
-                        return None;
-                    }
-                    let bytes = get_dir_stats_kernel_simple(&dir, false).logical_bytes;
-                    if bytes < min_bytes {
-                        return None;
-                    }
-                    Some(DormantArtifactHit {
-                        ecosystem: eco,
-                        pkg_name: pkg,
-                        path: dir,
-                        bytes,
-                        age_days,
-                    })
-                })
-                .collect()
-        });
-    hits.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-    hits
 }
 
 pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<LiveCargoProject> {

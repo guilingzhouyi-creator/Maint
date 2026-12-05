@@ -212,26 +212,7 @@ pub(super) fn query_all_window_stats(
     .map_err(Into::into)
 }
 
-#[cfg(not(test))]
-#[allow(dead_code)]
 pub fn query_window_stats_range(
-    con: &Connection,
-    start_epoch: f64,
-    end_epoch: f64,
-) -> Result<WindowTokenStats> {
-    query_window_stats_range_impl(con, start_epoch, end_epoch)
-}
-
-#[cfg(test)]
-pub fn query_window_stats_range(
-    con: &Connection,
-    start_epoch: f64,
-    end_epoch: f64,
-) -> Result<WindowTokenStats> {
-    query_window_stats_range_impl(con, start_epoch, end_epoch)
-}
-
-fn query_window_stats_range_impl(
     con: &Connection,
     start_epoch: f64,
     end_epoch: f64,
@@ -252,7 +233,6 @@ fn query_window_stats_range_impl(
 pub type TokenBucketRow = (String, i64, i64, i64, f64);
 
 /// Bucket `(bucketKey, requests, inTokens, cacheReadTokens, costUsd)` within `[start_epoch, end_epoch]` using `tz_offset_minutes`.
-#[allow(dead_code)]
 pub fn query_token_buckets_range(
     con: &Connection,
     start_epoch: f64,
@@ -280,7 +260,6 @@ pub fn query_token_buckets_range(
 }
 
 /// Query top agents within `[start_epoch, end_epoch]` ordered by request count & USD cost.
-#[allow(dead_code)]
 pub fn query_top_agents_range(
     con: &Connection,
     start_epoch: f64,

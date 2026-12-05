@@ -1,7 +1,9 @@
 //! Safe immutable NTFS same-volume hardlink deduplication for frozen read-only artifacts.
 //! Never mutates active/locked files or ReFS volumes (which use CoW block cloning instead).
 
-use crate::filesystem_ntfs::{is_file_locked, is_refs_volume_path};
+use crate::filesystem_ntfs::{
+    clear_readonly_attr, is_file_locked, is_refs_volume_path, query_file_identity,
+};
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::sha256_file_raw;
 use std::fs::{self};
@@ -70,6 +72,14 @@ pub fn link_immutable_duplicate_ntfs(
     if c_meta.len() == 0 || c_meta.len() != d_meta.len() {
         return Ok(NtfsImmutableLinkOutcome::Skipped("length_mismatch"));
     }
+    if let (Some(c_id), Some(d_id)) = (
+        query_file_identity(canonical),
+        query_file_identity(duplicate),
+    ) {
+        if c_id == d_id {
+            return Ok(NtfsImmutableLinkOutcome::Skipped("already_hardlinked"));
+        }
+    }
     if is_file_locked(canonical) || is_file_locked(duplicate) {
         return Ok(NtfsImmutableLinkOutcome::Skipped("file_locked"));
     }
@@ -104,12 +114,7 @@ pub fn link_immutable_duplicate_ntfs(
         source,
     })?;
     // Make writable temporarily if needed to move duplicate aside safely.
-    if (d_meta.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0 {
-        let mut perms = d_meta.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(duplicate, perms);
-    }
+    clear_readonly_attr(duplicate, d_meta.file_attributes());
     if let Err(err) = fs::rename(duplicate, &tmp_bak) {
         let _ = fs::remove_file(&tmp_link);
         return Err(MaintError::IoPath {
@@ -178,6 +183,10 @@ mod tests {
             Some(NtfsImmutableLinkOutcome::Linked {
                 saved_bytes: 16 * 1024
             })
+        );
+        assert_eq!(
+            link_immutable_duplicate_ntfs(&a, &b).ok(),
+            Some(NtfsImmutableLinkOutcome::Skipped("already_hardlinked"))
         );
         assert!(fs::metadata(&a).is_ok_and(|m| m.permissions().readonly()));
         assert_eq!(fs::read(&b).map(|v| v.len()).ok(), Some(16 * 1024));

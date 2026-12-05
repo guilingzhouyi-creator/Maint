@@ -115,6 +115,76 @@ pub(crate) fn cmd_schema(
     Ok(0)
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResidentDaemonsSnapshot {
+    pub sys_pids: Vec<u32>,
+    pub user_pids: Vec<u32>,
+    pub sys_mutex_alive: bool,
+    pub user_mutex_alive: bool,
+}
+
+impl ResidentDaemonsSnapshot {
+    pub fn any_alive(&self) -> bool {
+        !self.sys_pids.is_empty()
+            || !self.user_pids.is_empty()
+            || self.sys_mutex_alive
+            || self.user_mutex_alive
+    }
+}
+
+pub(crate) fn canonical_daemon_bin_name(name_lower: &str) -> Option<&'static str> {
+    let base = name_lower.trim();
+    if base == "maintd-sys" || base == "maintd-sys.exe" || base.starts_with("maintd-sys.exe.") {
+        Some("maintd-sys.exe")
+    } else if base == "maintd-user"
+        || base == "maintd-user.exe"
+        || base.starts_with("maintd-user.exe.")
+    {
+        Some("maintd-user.exe")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn discover_resident_daemons(
+    target_home: &Path,
+    pol: &Policy,
+) -> ResidentDaemonsSnapshot {
+    let target_bin_dir = target_home.join(catalog::REL_BIN_DIR);
+    let target_bin_norm =
+        maint_core::config::normalize_win_path(&target_bin_dir).to_ascii_lowercase();
+    let target_bin_prefix = format!("{target_bin_norm}\\");
+    let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
+    let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
+    let mut snap = ResidentDaemonsSnapshot {
+        sys_mutex_alive: NamedMutex::is_existing(sup_mutex),
+        user_mutex_alive: NamedMutex::is_existing(user_mutex),
+        ..Default::default()
+    };
+    for p in snapshot_process_names() {
+        let Some(canon) = canonical_daemon_bin_name(&p.name_lower) else {
+            continue;
+        };
+        let in_target_home = match maint_win32::query_pid_exe_path(p.pid) {
+            Some(exe) if !exe.trim().is_empty() => {
+                let exe_norm =
+                    maint_core::config::normalize_win_path(Path::new(&exe)).to_ascii_lowercase();
+                exe_norm.starts_with(&target_bin_prefix)
+            }
+            _ => target_bin_dir.join(canon).is_file(),
+        };
+        if !in_target_home {
+            continue;
+        }
+        if canon == "maintd-sys.exe" {
+            snap.sys_pids.push(p.pid);
+        } else {
+            snap.user_pids.push(p.pid);
+        }
+    }
+    snap
+}
+
 pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
     let pol = maint_core::global_policy_pool()
         .snapshot_for(main_dir)
@@ -124,17 +194,7 @@ pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Va
     let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
     let sys_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_SYS_STATE));
     let user_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_USER_STATE));
-    let procs = snapshot_process_names();
-    let sys_pids: Vec<u32> = procs
-        .iter()
-        .filter(|p| maint_core::strip_exe_suffix(&p.name_lower) == "maintd-sys")
-        .map(|p| p.pid)
-        .collect();
-    let user_pids: Vec<u32> = procs
-        .iter()
-        .filter(|p| maint_core::strip_exe_suffix(&p.name_lower) == "maintd-user")
-        .map(|p| p.pid)
-        .collect();
+    let daemons = discover_resident_daemons(main_dir, &pol);
 
     json!({
         "ok": true,
@@ -143,15 +203,15 @@ pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Va
         "sysDaemon": {
             "il": "High",
             "mutex": sup_mutex,
-            "mutexAlive": NamedMutex::is_existing(sup_mutex),
-            "pids": sys_pids,
+            "mutexAlive": daemons.sys_mutex_alive,
+            "pids": daemons.sys_pids,
             "snapshot": sys_state,
         },
         "userDaemon": {
             "il": "Medium",
             "mutex": user_mutex,
-            "mutexAlive": NamedMutex::is_existing(user_mutex),
-            "pids": user_pids,
+            "mutexAlive": daemons.user_mutex_alive,
+            "pids": daemons.user_pids,
             "snapshot": user_state,
         }
     })

@@ -169,7 +169,25 @@ fn split_http_url(url: &str) -> Result<(bool, String, u16, String)> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host, port) = if let Some(colon) = host_port.rfind(':') {
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ip6_host, suffix)) = after_open.split_once(']') else {
+            return Err(MaintError::InvalidConfig(format!(
+                "Invalid IPv6 host in URL: {url}"
+            )));
+        };
+        if let Some(p_str) = suffix.strip_prefix(':') {
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| MaintError::InvalidConfig(format!("Invalid port in URL: {url}")))?;
+            (ip6_host, port)
+        } else if suffix.is_empty() {
+            (ip6_host, if https { 443 } else { 80 })
+        } else {
+            return Err(MaintError::InvalidConfig(format!(
+                "Invalid host suffix in URL: {url}"
+            )));
+        }
+    } else if let Some(colon) = host_port.rfind(':') {
         let p_str = &host_port[colon + 1..];
         if let Ok(p) = p_str.parse::<u16>() {
             (&host_port[..colon], p)
@@ -503,5 +521,26 @@ mod tests {
         invalidate_winhttp_sessions();
         let (_, _, active) = winhttp_session_pool_stats();
         assert_eq!(active, 0);
+    }
+
+    #[test]
+    fn split_http_url_handles_ipv6_literals_and_ports() {
+        assert_eq!(
+            split_http_url("https://[::1]:8443/v1/test").ok(),
+            Some((true, "::1".to_owned(), 8443, "/v1/test".to_owned()))
+        );
+        assert_eq!(
+            split_http_url("https://[2001:4860:4860::8888]/dns-query").ok(),
+            Some((
+                true,
+                "2001:4860:4860::8888".to_owned(),
+                443,
+                "/dns-query".to_owned()
+            ))
+        );
+        assert_eq!(
+            split_http_url("http://127.0.0.1:8329/metrics").ok(),
+            Some((false, "127.0.0.1".to_owned(), 8329, "/metrics".to_owned()))
+        );
     }
 }

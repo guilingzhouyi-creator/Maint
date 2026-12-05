@@ -1,6 +1,7 @@
+use crate::agent_ops::discover_resident_daemons;
 #[cfg(feature = "dev-ops")]
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
-use crate::ops_verify::{run_verify_prod, VerifyProdOpts, VerifyProdReport};
+use crate::ops_verify::{contains_self_test, run_verify_prod, VerifyProdOpts, VerifyProdReport};
 use crate::uac_worker::{
     execute_uac_plan_inner, launch_uac_batch_with_worker, GitCommitSpec, SyncPair, UacDoneReport,
     UacPlan,
@@ -8,7 +9,7 @@ use crate::uac_worker::{
 use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
-use maint_core::config::{catalog, expand_env_vars, normalize_win_path};
+use maint_core::config::{catalog, expand_env_vars};
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
@@ -18,7 +19,6 @@ use maint_core::{
     sha256_hex_file, DeploymentLedgerEntry, MaintError, SemVer3, TempSandboxDir,
 };
 use maint_win32::hidden_command;
-use maint_win32::memory_pdh::snapshot_processes;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -216,35 +216,8 @@ fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()>
     Ok(())
 }
 
-fn canonical_daemon_bin_name(name_lower: &str) -> Option<&'static str> {
-    let base = name_lower.trim();
-    if base == "maintd-sys" || base == "maintd-sys.exe" || base.starts_with("maintd-sys.exe.") {
-        Some("maintd-sys.exe")
-    } else if base == "maintd-user"
-        || base == "maintd-user.exe"
-        || base.starts_with("maintd-user.exe.")
-    {
-        Some("maintd-user.exe")
-    } else {
-        None
-    }
-}
-
-fn detect_resident_daemons(target_home: &Path) -> bool {
-    let target_bin_dir = target_home.join(catalog::REL_BIN_DIR);
-    let target_bin_norm = normalize_win_path(&target_bin_dir).to_ascii_lowercase();
-    let target_bin_prefix = format!("{target_bin_norm}\\");
-    let target_procs = snapshot_processes(true);
-    target_procs.iter().any(|p| {
-        let Some(canonical_bin) = canonical_daemon_bin_name(&p.name_lower) else {
-            return false;
-        };
-        if p.exe_path.trim().is_empty() {
-            return target_bin_dir.join(canonical_bin).is_file();
-        }
-        let exe_norm = normalize_win_path(Path::new(&p.exe_path)).to_ascii_lowercase();
-        exe_norm.starts_with(&target_bin_prefix)
-    })
+fn detect_resident_daemons(target_home: &Path, pol: &maint_core::config::Policy) -> bool {
+    discover_resident_daemons(target_home, pol).any_alive()
 }
 
 fn binaries_differ_from_target(stage_shas: &BTreeMap<String, String>, target_home: &Path) -> bool {
@@ -403,7 +376,7 @@ pub(crate) fn run_deploy_rollback(
         .snapshot_for(target_home)
         .map(|s| s.policy)
         .unwrap_or_default();
-    let has_resident_daemons = detect_resident_daemons(target_home);
+    let has_resident_daemons = detect_resident_daemons(target_home, &pol_cfg);
     let plan = UacPlan {
         schema: 2,
         op_id: op_id.clone(),
@@ -550,8 +523,8 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
 
     let src_maint = source_bin_dir.join(catalog::BIN_MAINT_EXE);
     let help_out = hidden_command(&src_maint).arg("--help").output()?;
-    let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
-    if help_txt.contains("self-test") || help_txt.contains("selftest") {
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    if contains_self_test(&help_txt) {
         return Err(MaintError::InvalidConfig(
             "refusing release maint.exe exposing self-test route".to_owned(),
         )
@@ -970,7 +943,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    let has_resident_daemons = detect_resident_daemons(&opts.target_home);
+    let has_resident_daemons = detect_resident_daemons(&opts.target_home, &pol_cfg);
     let binaries_changed = binaries_differ_from_target(&artifact_sha256s, &opts.target_home);
     let need_restart = has_resident_daemons
         && (binaries_changed
@@ -1444,17 +1417,20 @@ mod tests {
     #[test]
     fn canonical_daemon_bin_name_handles_hot_swap_old_sync_suffix() {
         assert_eq!(
-            canonical_daemon_bin_name("maintd-sys.exe"),
+            crate::agent_ops::canonical_daemon_bin_name("maintd-sys.exe"),
             Some("maintd-sys.exe")
         );
         assert_eq!(
-            canonical_daemon_bin_name("maintd-user.exe.38804.old-sync"),
+            crate::agent_ops::canonical_daemon_bin_name("maintd-user.exe.38804.old-sync"),
             Some("maintd-user.exe")
         );
         assert_eq!(
-            canonical_daemon_bin_name("maintd-sys.exe.38804.old-sync"),
+            crate::agent_ops::canonical_daemon_bin_name("maintd-sys.exe.38804.old-sync"),
             Some("maintd-sys.exe")
         );
-        assert_eq!(canonical_daemon_bin_name("maint.exe"), None);
+        assert_eq!(
+            crate::agent_ops::canonical_daemon_bin_name("maint.exe"),
+            None
+        );
     }
 }

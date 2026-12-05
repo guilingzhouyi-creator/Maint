@@ -232,7 +232,7 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    let ms = u32::try_from(timeout.as_millis()).map_or(u32::MAX - 1, |v| v.min(u32::MAX - 1));
     // SAFETY: `child.as_raw_handle()` returns a valid Win32 process handle owned by `Child`.
     let rc = unsafe { WaitForSingleObject(child.as_raw_handle() as _, ms) };
     if rc == WAIT_OBJECT_0 {
@@ -267,11 +267,6 @@ pub fn run_command_capture_in_cwd_bounded(
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn().ok()?;
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(bytes);
-        }
-    }
     let out_h = child.stdout.take();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -280,6 +275,11 @@ pub fn run_command_capture_in_cwd_bounded(
         }
         buf
     });
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(bytes);
+        }
+    }
     let ok = wait_child_bounded(&mut child, timeout);
     let buf = reader.join().unwrap_or_default();
     Some((ok, buf))
@@ -546,6 +546,29 @@ impl PrivilegePort for Win32PrivilegePort {
 /// Append a redacted JSONL + aligned text event guarded by Win32 `CentralLog` named mutex.
 pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
     write_maint_event_with(ev, &Win32LockPort, is_current_process_admin())
+}
+
+/// Fill `out` with cryptographically strong random bytes via Win32 `BCryptGenRandom`.
+#[must_use]
+pub fn fill_csprng_bytes(out: &mut [u8]) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    if out.is_empty() {
+        return true;
+    }
+    let Ok(len) = u32::try_from(out.len()) else {
+        return false;
+    };
+    // SAFETY: `out` provides writable slice of `len` bytes using system-preferred CSPRNG.
+    unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            out.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        ) == 0
+    }
 }
 
 #[cfg(test)]

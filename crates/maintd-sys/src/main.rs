@@ -762,6 +762,21 @@ fn main() {
     let doh_wait_ms_cfg = Arc::new(AtomicU32::new(
         policy.daemon_schedule.resolved_doh_guard_wait_ms(),
     ));
+    const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
+
+    if args.once {
+        if policy.network_profile.enabled {
+            let _ = ensure_doh_tick_with(
+                &setup_dir,
+                &archive_dir,
+                &policy.network_profile,
+                true,
+                true,
+            );
+        }
+        return;
+    }
+
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
 
     if policy.network_profile.enabled {
@@ -798,19 +813,6 @@ fn main() {
         data: None,
     });
     append_svc_log(&svc_log, "INFO", "maintd-sys supervisor online");
-
-    if args.once {
-        if policy.network_profile.enabled {
-            let _ = ensure_doh_tick_with(
-                &setup_dir,
-                &archive_dir,
-                &policy.network_profile,
-                true,
-                true,
-            );
-        }
-        return;
-    }
 
     let mut ports_sig = ports_file_sig(&setup_dir);
     let mut ports_cfg_opt = maint_core::cached_ports_config(
@@ -853,6 +855,7 @@ fn main() {
     let mut fault_notified = false;
     let mut port_down_streak = 0u32;
     let mut stable_hits = 0u32;
+    let mut bridge_retry_not_before: Option<Instant> = None;
     let mut last_port_ready: Option<bool> = None;
     let mut last_hb = Instant::now();
     let mut last_snap = Instant::now();
@@ -989,13 +992,12 @@ fn main() {
                         || prev_br != bridge_port
                         || (prev_en && !bridge_enabled)
                     {
-                        const DEFAULT_BRIDGE_FALLBACK: &[&str] =
-                            &["proxybridge_cli", "proxybridge_cli.exe"];
                         let cur_pids = find_matching_process_pids_ci(
                             &policy.network_profile.bridge_process_names,
                             DEFAULT_BRIDGE_FALLBACK,
                         );
                         stop_all_bridges(&mut child, &cur_pids);
+                        bridge_retry_not_before = None;
                         if prev_en && !bridge_enabled {
                             cleanup_wsl_portproxy_for_setup(
                                 &setup_dir,
@@ -1099,7 +1101,6 @@ fn main() {
             );
             continue;
         }
-        const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
         let generic_upstream_fallbacks = generic_upstream_fallbacks_cached();
         let (upstream_gui_running, bridge_pids) =
             maint_win32::memory_pdh::match_process_names_dual_ci(
@@ -1229,6 +1230,7 @@ fn main() {
         let mut next_wait_ms = base_poll_ms;
         if port_ready {
             port_down_streak = 0;
+            bridge_retry_not_before = None;
             stable_hits = stable_hits.saturating_add(1);
             if stable_hits >= stable_req && (rapid_fails > 0 || fault_notified) {
                 append_svc_log(
@@ -1269,7 +1271,9 @@ fn main() {
                     stop_all_bridges(&mut child, &bridge_pids);
                     std::thread::sleep(Duration::from_millis(1000));
                 }
-                if test_socks5_upstream("127.0.0.1", upstream_port, probe_timeout) {
+                let backoff_ready = bridge_retry_not_before.is_none_or(|t| Instant::now() >= t);
+                if backoff_ready && test_socks5_upstream("127.0.0.1", upstream_port, probe_timeout)
+                {
                     if let (Some(exe), Some(prof)) = (
                         verify_bridge_integrity(
                             &root,
@@ -1319,6 +1323,7 @@ fn main() {
                         );
                         if bound {
                             port_down_streak = 0;
+                            bridge_retry_not_before = None;
                             last_port_ready = Some(true);
                             let bridge_pid = child.as_ref().map_or(0, std::process::Child::id);
                             usn_tracker.record_event(
@@ -1342,6 +1347,8 @@ fn main() {
                                 );
                             }
                             next_wait_ms = (wait_sec * 1000) as u32;
+                            bridge_retry_not_before =
+                                Some(Instant::now() + Duration::from_secs(wait_sec));
                         }
                     } else {
                         append_svc_log(
@@ -1350,6 +1357,7 @@ fn main() {
                             "Missing ProxyBridge_CLI.exe or antigravity.pbprofile",
                         );
                         next_wait_ms = 30_000;
+                        bridge_retry_not_before = Some(Instant::now() + Duration::from_secs(30));
                     }
                 }
             }
@@ -1415,7 +1423,6 @@ fn main() {
     if let Some(jh) = doh_thread {
         let _ = jh.join();
     }
-    const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
     let final_pids = find_matching_process_pids_ci(
         &policy.network_profile.bridge_process_names,
         DEFAULT_BRIDGE_FALLBACK,

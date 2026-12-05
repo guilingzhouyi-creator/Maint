@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetCompressedFileSizeW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_COMPRESSED,
+    CreateFileW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_COMPRESSED,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Ioctl::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-const WOF_PROVIDER_FILE: u32 = 2;
+pub(crate) const WOF_PROVIDER_FILE: u32 = 2;
 const FILE_PROVIDER_COMPRESSION_XPRESS4K: u32 = 0;
 const FILE_PROVIDER_COMPRESSION_LZX: u32 = 1;
 const FILE_PROVIDER_COMPRESSION_XPRESS8K: u32 = 2;
@@ -336,18 +336,8 @@ impl LzxCompressSummary {
 }
 
 fn compressed_file_size(path: &Path) -> u64 {
-    let wide = to_extended_wide(path);
-    let mut high = 0u32;
-    // SAFETY: `wide` is NUL-terminated path and `high` points to valid `u32`.
-    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
-    if low == u32::MAX {
-        // SAFETY: querying last Win32 error immediately after `GetCompressedFileSizeW`.
-        let err = unsafe { GetLastError() };
-        if err != 0 {
-            return std::fs::metadata(path).map_or(0, |m| m.len());
-        }
-    }
-    ((high as u64) << 32) | (low as u64)
+    crate::filesystem_ntfs::get_physical_file_size(path)
+        .unwrap_or_else(|| std::fs::metadata(path).map_or(0, |m| m.len()))
 }
 
 /// Query `FSCTL_QUERY_PERSISTENT_VOLUME_STATE` to detect Windows Dev Drive (`DEV_VOLUME = 0x2000`).
@@ -466,24 +456,18 @@ pub fn query_volume_fs_flags_by_handle(path: &Path) -> Option<(String, u32)> {
     Some((String::from_utf16_lossy(&fs_buf[..end]), flags))
 }
 
+/// Full 20-byte `FSCTL_{GET,SET}_EXTERNAL_BACKING` payload (`WOF_EXTERNAL_INFO` + `FILE_PROVIDER_EXTERNAL_INFO_V1`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct WofBackingQueryOut {
-    wof: WOF_EXTERNAL_INFO,
-    file: WofQueryCompressionInfoV1,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WofQueryCompressionInfoV1 {
-    algorithm: u32,
-    flags: u32,
+pub(crate) struct WofBackingQueryOut {
+    pub(crate) wof: WOF_EXTERNAL_INFO,
+    pub(crate) provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
 }
 
 fn query_handle_wof_algo(h: windows_sys::Win32::Foundation::HANDLE) -> Option<WofAlgorithm> {
     let mut out = WofBackingQueryOut::default();
     let mut ret = 0u32;
-    // SAFETY: valid handle & output buffer for `FSCTL_GET_EXTERNAL_BACKING`.
+    // SAFETY: valid handle & 20-byte `WOF_EXTERNAL_INFO + FILE_PROVIDER_EXTERNAL_INFO_V1` output buffer.
     let ok = unsafe {
         DeviceIoControl(
             h,
@@ -496,8 +480,11 @@ fn query_handle_wof_algo(h: windows_sys::Win32::Foundation::HANDLE) -> Option<Wo
             std::ptr::null_mut(),
         ) != 0
     };
-    if ok && ret >= 16 && out.wof.Provider == WOF_PROVIDER_FILE {
-        WofAlgorithm::from_raw(out.file.algorithm)
+    if ok
+        && ret >= std::mem::size_of::<WofBackingQueryOut>() as u32
+        && out.wof.Provider == WOF_PROVIDER_FILE
+    {
+        WofAlgorithm::from_raw(out.provider.Algorithm)
     } else {
         None
     }
@@ -889,6 +876,19 @@ mod tests {
                 if fs.eq_ignore_ascii_case("NTFS") {
                     assert!(!outcome.compressed);
                     assert!(outcome.reverted_low_gain);
+                }
+            }
+        }
+
+        // Verify 20-byte `FSCTL_GET_EXTERNAL_BACKING` query parity on an LZX-compressed NTFS file.
+        if let Some((fs, _)) = query_volume_fs_flags_by_handle(&target) {
+            if fs.eq_ignore_ascii_case("NTFS") {
+                if let Ok(true) = compress_file_wof(&target, WofAlgorithm::Lzx) {
+                    assert_eq!(
+                        query_wof_backing_state(&target),
+                        WofBackingState::WofBacked(WofAlgorithm::Lzx)
+                    );
+                    assert!(is_ntfs_or_wof_compressed(&target));
                 }
             }
         }

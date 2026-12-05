@@ -7,13 +7,11 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 /// Generate a monotonic-stamped operation identifier (`<prefix>-YYYYMMDD-HHMMSSZ-<4hex>`).
 #[must_use]
@@ -433,38 +431,23 @@ pub fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-struct LineUtcRegexes {
-    json_ts: Regex,
-    any_ts: Regex,
-}
-
-fn line_utc_regexes() -> &'static LineUtcRegexes {
-    static RX: OnceLock<LineUtcRegexes> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| LineUtcRegexes {
-        json_ts: Regex::new(
-            r#""ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))""#,
-        )
-        .expect("static regex"),
-        any_ts: Regex::new(
-            r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?",
-        )
-        .expect("static regex"),
-    })
-}
-
 /// Extract UTC timestamp from JSON/text log line, falling back to `fallback`.
 #[must_use]
 pub fn get_line_utc(line: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
-    let rxs = line_utc_regexes();
-    if let Some(caps) = rxs.json_ts.captures(line) {
+    let json_ts = crate::static_regex!(
+        r#""ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))""#
+    );
+    let any_ts = crate::static_regex!(
+        r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?"
+    );
+    if let Some(caps) = json_ts.captures(line) {
         if let Some(m) = caps.get(1) {
             if let Some(dt) = parse_utc_datetime(m.as_str()) {
                 return dt;
             }
         }
     }
-    if let Some(caps) = rxs.any_ts.captures(line) {
+    if let Some(caps) = any_ts.captures(line) {
         if let Some(base) = caps.get(1) {
             let candidate = match caps.get(2) {
                 Some(tz) => format!("{}{}", base.as_str(), tz.as_str()),

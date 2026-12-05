@@ -33,6 +33,20 @@ pub fn now_iso_utc() -> String {
     format_utc_iso(Utc::now())
 }
 
+/// Zero-allocation ASCII `8-4-4-4-12` UUID/GUID validator shared across cleaners and session scanners.
+#[inline]
+#[must_use]
+pub fn is_ascii_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, &ch)| match i {
+        8 | 13 | 18 | 23 => ch == b'-',
+        _ => ch.is_ascii_hexdigit(),
+    })
+}
+
 /// Strip a trailing ASCII case-insensitive `.exe` suffix from a process/binary name without allocating.
 #[inline]
 #[must_use]

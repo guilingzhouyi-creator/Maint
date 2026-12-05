@@ -550,9 +550,9 @@ fn main() {
         policy.network_profile.resolved_tz_flap_window_sec(),
         policy.network_profile.resolved_tz_flap_cooldown_sec(),
     );
-    let mut last_geo = Instant::now() - std::time::Duration::from_secs(180);
+    let mut last_geo: Option<Instant> = None;
     let mut last_geo_wall = chrono::Utc::now() - chrono::Duration::seconds(180);
-    let mut last_sup_poke = Instant::now() - std::time::Duration::from_secs(120);
+    let mut last_sup_poke: Option<Instant> = None;
     let mut next_gov_at = Instant::now();
     let mut wall_next_gov_at = chrono::Utc::now();
     let mut last_loop_wall = chrono::Utc::now();
@@ -881,8 +881,7 @@ fn main() {
                         tz_stabilizer.reset();
                         pending_tz_stabilizing = false;
                         last_stabilize_log = None;
-                        last_geo =
-                            Instant::now() - std::time::Duration::from_secs(geo_poll_sec * 2);
+                        last_geo = None;
                         last_geo_wall =
                             now_wall - chrono::Duration::seconds((geo_poll_sec * 2) as i64);
                         let msg = format!(
@@ -988,7 +987,7 @@ fn main() {
                         cascade_state_path: &cascade_state_path,
                     });
                     active_cascade_port = active_rt.port;
-                    last_geo = Instant::now() - std::time::Duration::from_secs(geo_poll_sec * 2);
+                    last_geo = None;
                     last_geo_wall = now_wall - chrono::Duration::seconds((geo_poll_sec * 2) as i64);
                 }
             }
@@ -997,14 +996,14 @@ fn main() {
                 && should_nudge_supervisor_on_boot(
                     proxy_proc_alive,
                     started_at.elapsed().as_secs(),
-                    last_sup_poke.elapsed().as_secs(),
+                    last_sup_poke.map_or(u64::MAX, |t| t.elapsed().as_secs()),
                     args.dry_run,
                     || tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
                     || NamedMutex::is_existing(&sup_mutex_name),
                 )
             {
                 let _ = run_scheduled_task(&sup_task_name);
-                last_sup_poke = Instant::now();
+                last_sup_poke = Some(Instant::now());
                 append_user_log_cfg(
                     &tz_log,
                     "INFO",
@@ -1032,10 +1031,11 @@ fn main() {
                 }
 
                 let confirm_iv = policy.network_profile.resolved_tz_confirm_interval_sec();
+                let geo_elapsed = last_geo.map_or(u64::MAX, |t| t.elapsed().as_secs());
                 let geo_due = net_changed
                     || power_resumed
-                    || (pending_tz_stabilizing && last_geo.elapsed().as_secs() >= confirm_iv)
-                    || last_geo.elapsed().as_secs() >= geo_poll_sec
+                    || (pending_tz_stabilizing && geo_elapsed >= confirm_iv)
+                    || geo_elapsed >= geo_poll_sec
                     || (now_wall - last_geo_wall).num_seconds() >= geo_poll_sec as i64;
 
                 if geo_due {
@@ -1150,7 +1150,7 @@ fn main() {
                             }
                         }
                     }
-                    last_geo = Instant::now();
+                    last_geo = Some(Instant::now());
                     last_geo_wall = chrono::Utc::now();
                 }
             }
@@ -1165,7 +1165,7 @@ fn main() {
         if !args.skip_governor
             && !gov_in_flight.load(std::sync::atomic::Ordering::Acquire)
             && (wake_triggered || now_tick >= next_gov_at || now_gov_wall >= wall_next_gov_at)
-            && main_dir.join(r"config\policy.json").is_file()
+            && maint_core::HomePaths::new(&main_dir).policy().is_file()
         {
             let gov_reason = if wake_triggered {
                 "wake"
@@ -1174,44 +1174,7 @@ fn main() {
             } else {
                 "scheduled"
             };
-            if args.once {
-                let rep_res = run_runtime_governor(&GovernorOpts {
-                    main_dir: &main_dir,
-                    out_dir_override: None,
-                    reason: gov_reason,
-                    dry_run: args.dry_run,
-                    force_memcache_report: false,
-                    force_log_distill: false,
-                    skip_wsl: false,
-                    wsl_only: false,
-                    inference_only: false,
-                    immediate_if_idle: false,
-                });
-                let (_, up_min_now, _) = maint_win32::sys_info::query_os_boot_and_uptime();
-                let up_sec_now = (up_min_now * 60.0).max(0.0) as u64;
-                let rec_sec = rep_res
-                    .as_ref()
-                    .map_or(gov_interval_sec, |r| r.recommended_next_sec.max(30));
-                active_gov_iv_sec = compute_boot_adaptive_interval_sec(
-                    boot_spike_win_sec,
-                    up_sec_now,
-                    boot_spike_iv,
-                    rec_sec,
-                );
-                let step = std::time::Duration::from_secs(active_gov_iv_sec);
-                let after_tick = Instant::now();
-                next_gov_at = if wake_triggered
-                    || power_resumed
-                    || after_tick.saturating_duration_since(next_gov_at) >= step
-                {
-                    after_tick + step
-                } else {
-                    next_gov_at + step
-                };
-                wall_next_gov_at =
-                    chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
-                state_changed = true;
-            } else {
+            {
                 gov_in_flight.store(true, std::sync::atomic::Ordering::Release);
                 let g_main_dir = main_dir.clone();
                 let g_dry = args.dry_run;

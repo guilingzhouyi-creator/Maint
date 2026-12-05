@@ -334,7 +334,7 @@ impl std::hash::Hasher for FrnIdHasher {
         }
     }
     fn write_u64(&mut self, i: u64) {
-        self.0 = i;
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     fn finish(&self) -> u64 {
         self.0

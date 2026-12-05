@@ -150,7 +150,6 @@ PROCS_BEGIN
         assert!(sample.is_some());
         if let Some(ref s) = sample {
             assert_eq!(s.activity, super::runtime_guards::WslActivityKind::TrueIdle);
-            assert_eq!(s.compute_workers, 0);
             assert!(s.linux_reclaimable_cache_mb > 2400.0);
         }
         let drop_plan = super::runtime_guards::evaluate_wsl_action_plan(

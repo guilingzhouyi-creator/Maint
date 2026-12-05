@@ -1057,17 +1057,7 @@ pub(super) enum WslActivityKind {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct WslTelemetrySample {
-    #[allow(dead_code)]
-    pub load_1m: f64,
     pub linux_reclaimable_cache_mb: f64,
-    #[allow(dead_code)]
-    pub docker_containers: u32,
-    #[allow(dead_code)]
-    pub active_ext_conns: u32,
-    #[allow(dead_code)]
-    pub compute_workers: u32,
-    #[allow(dead_code)]
-    pub zombie_procs: u32,
     pub activity: WslActivityKind,
 }
 
@@ -1093,7 +1083,7 @@ pub(super) enum WslActionDecision {
     ShutdownIdle,
 }
 
-const WSL_PROBE_CMD: &str = r#"printf 'LOAD:' && cat /proc/loadavg && printf 'MEM:' && awk '/^(Buffers|Cached|SReclaimable):/{gsub(/:/,"",$1);printf "%s=%s ",$1,$2} END{printf "\n"}' /proc/meminfo && printf 'DOCKER:' && (command -v docker >/dev/null 2>&1 && docker ps -q 2>/dev/null | wc -l || echo 0) && printf 'CONNS:' && (ss -Htan state established 2>/dev/null | awk '$4 !~ /^127\.0\.0\.1:/ && $4 !~ /^\[::1\]:/ && $5 !~ /^127\.0\.0\.1:/ && $5 !~ /^\[::1\]:/ {c++} END{print c+0}') && printf 'ZOMBIES:' && (ps -eo stat= 2>/dev/null | awk '$1 ~ /^Z/{z++} END{print z+0}') && printf 'PROCS_BEGIN\n' && ps -eo pcpu=,args="#;
+const WSL_PROBE_CMD: &str = r#"printf 'LOAD:' && cat /proc/loadavg && printf 'MEM:' && awk '/^(Buffers|Cached|SReclaimable):/{gsub(/:/,"",$1);printf "%s=%s ",$1,$2} END{printf "\n"}' /proc/meminfo && printf 'DOCKER:' && (command -v docker >/dev/null 2>&1 && docker ps -q 2>/dev/null | wc -l || echo 0) && printf 'CONNS:' && (ss -Htan state established 2>/dev/null | awk '$4 !~ /^127\.0\.0\.1:/ && $4 !~ /^\[::1\]:/ && $5 !~ /^127\.0\.0\.1:/ && $5 !~ /^\[::1\]:/ {c++} END{print c+0}') && printf 'PROCS_BEGIN\n' && ps -eo pcpu=,args="#;
 const WSL_DROP_CACHES_CMD: &str = r#"sync && echo 3 > /proc/sys/vm/drop_caches && awk '/^(Buffers|Cached|SReclaimable):/{s+=$2} END{printf "%.1f\n", s/1024}' /proc/meminfo"#;
 
 fn is_wsl_compute_worker_comm(comm_lower: &str) -> bool {
@@ -1147,7 +1137,6 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
     let mut mem_kb = 0.0_f64;
     let mut docker_containers = 0u32;
     let mut active_ext_conns = 0u32;
-    let mut zombie_procs = 0u32;
     let mut in_procs = false;
     let mut compute_workers = 0u32;
     let busy_cpu = cfg.resolved_busy_proc_cpu_pct();
@@ -1181,8 +1170,6 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
                 docker_containers = rest.trim().parse::<u32>().unwrap_or(0);
             } else if let Some(rest) = tr.strip_prefix("CONNS:") {
                 active_ext_conns = rest.trim().parse::<u32>().unwrap_or(0);
-            } else if let Some(rest) = tr.strip_prefix("ZOMBIES:") {
-                zombie_procs = rest.trim().parse::<u32>().unwrap_or(0);
             } else if tr == "PROCS_BEGIN" {
                 in_procs = true;
             }
@@ -1233,12 +1220,7 @@ pub(super) fn parse_wsl_telemetry_output(raw: &str, cfg: &WslGovCfg) -> Option<W
         WslActivityKind::TrueIdle
     };
     Some(WslTelemetrySample {
-        load_1m: load_val,
         linux_reclaimable_cache_mb: round_n(mem_kb / 1024.0, 1),
-        docker_containers,
-        active_ext_conns,
-        compute_workers,
-        zombie_procs,
         activity,
     })
 }

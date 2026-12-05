@@ -532,6 +532,108 @@ pub fn resolve_origin_path(spec: &PathOriginSpec, env: &HostPathEnv) -> Option<P
     }
 }
 
+fn resolve_origin_for_validation(
+    spec: &PathOriginSpec,
+    env: Option<&HostPathEnv>,
+) -> Option<PathBuf> {
+    if let Some(env_ref) = env {
+        return resolve_origin_path(spec, env_ref);
+    }
+    match spec {
+        PathOriginSpec::Absolute { path } => {
+            let t = path.trim();
+            (!t.is_empty()).then(|| PathBuf::from(crate::config::expand_env_vars(t)))
+        }
+        PathOriginSpec::WindowsDir { rel } => {
+            let root = PathBuf::from(crate::config::expand_env_vars("%SystemRoot%"));
+            Some(join_rel_segments(&root, rel))
+        }
+        PathOriginSpec::SystemDrive { rel } => {
+            let sd = crate::config::expand_env_vars("%SystemDrive%");
+            let base = if sd.contains('%') || sd.trim().is_empty() {
+                PathBuf::from(r"C:\")
+            } else {
+                PathBuf::from(format!("{}\\", sd.trim().trim_end_matches(['\\', '/'])))
+            };
+            Some(join_rel_segments(&base, rel))
+        }
+        PathOriginSpec::LocalAppData { rel } => std::env::var_os("LOCALAPPDATA")
+            .filter(|s| !s.is_empty())
+            .map(|v| join_rel_segments(&PathBuf::from(v), rel)),
+        PathOriginSpec::LocalAppDataLow { rel } => std::env::var_os("USERPROFILE")
+            .filter(|s| !s.is_empty())
+            .map(|v| join_rel_segments(&PathBuf::from(v).join(r"AppData\LocalLow"), rel)),
+        PathOriginSpec::AppData { rel } => std::env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .map(|v| join_rel_segments(&PathBuf::from(v), rel)),
+        PathOriginSpec::ProgramData { rel } => std::env::var_os("ProgramData")
+            .filter(|s| !s.is_empty())
+            .map(|v| join_rel_segments(&PathBuf::from(v), rel)),
+        PathOriginSpec::UserHome { rel } => std::env::var_os("USERPROFILE")
+            .filter(|s| !s.is_empty())
+            .map(|v| join_rel_segments(&PathBuf::from(v), rel)),
+        PathOriginSpec::DevRoot { .. } => None,
+        PathOriginSpec::ToolCache { key, fallback, sub } => {
+            let from_env = crate::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS
+                .iter()
+                .find(|s| s.cache_key == key)
+                .and_then(|s| std::env::var_os(s.env_var))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let base = from_env.or_else(|| {
+                fallback
+                    .as_deref()
+                    .and_then(|fb| resolve_origin_for_validation(fb, None))
+            })?;
+            Some(if sub.trim().is_empty() {
+                base
+            } else {
+                join_rel_segments(&base, sub)
+            })
+        }
+        PathOriginSpec::EnvVar { key, sub, fallback } => {
+            let from_env = std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let base = from_env.or_else(|| {
+                fallback
+                    .as_deref()
+                    .and_then(|fb| resolve_origin_for_validation(fb, None))
+            })?;
+            Some(if sub.trim().is_empty() {
+                base
+            } else {
+                join_rel_segments(&base, sub)
+            })
+        }
+    }
+}
+
+fn origin_has_parent_dir(spec: &PathOriginSpec) -> bool {
+    let check_str = |s: &str| {
+        Path::new(s)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    };
+    match spec {
+        PathOriginSpec::WindowsDir { rel }
+        | PathOriginSpec::LocalAppData { rel }
+        | PathOriginSpec::LocalAppDataLow { rel }
+        | PathOriginSpec::AppData { rel }
+        | PathOriginSpec::ProgramData { rel }
+        | PathOriginSpec::UserHome { rel }
+        | PathOriginSpec::DevRoot { rel }
+        | PathOriginSpec::SystemDrive { rel } => check_str(rel),
+        PathOriginSpec::ToolCache { fallback, sub, .. }
+        | PathOriginSpec::EnvVar { fallback, sub, .. } => {
+            check_str(sub) || fallback.as_deref().is_some_and(origin_has_parent_dir)
+        }
+        PathOriginSpec::Absolute { path } => {
+            check_str(path) || check_str(&crate::config::expand_env_vars(path))
+        }
+    }
+}
+
 /// Evaluate whether a host [`CapabilityRegistry`] satisfies a declarative capability gate token.
 #[must_use]
 pub fn capability_satisfied(req: &str, caps: &CapabilityRegistry) -> bool {
@@ -850,9 +952,15 @@ where
             )));
         }
         validate_matcher_spec(&r.matcher, &format!("rule `{}`", r.id))?;
-        if r.cleanable {
-            if let (Some(env_ref), Some(origin)) = (env, r.origin.as_ref()) {
-                if let Some(resolved) = resolve_origin_path(origin, env_ref) {
+        if let Some(origin) = r.origin.as_ref() {
+            if origin_has_parent_dir(origin) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "registered rule `{}` origin cannot contain '..'",
+                    r.id
+                )));
+            }
+            if r.cleanable {
+                if let Some(resolved) = resolve_origin_for_validation(origin, env) {
                     if is_shallow_system_root(&resolved) || is_protected(&resolved) {
                         return Err(MaintError::ProtectedPath {
                             path: resolved.display().to_string(),
@@ -910,15 +1018,19 @@ where
             )));
         }
         validate_matcher_spec(&ar.matcher, &format!("autogc rule `{}`", ar.id))?;
-        if let Some(env_ref) = env {
-            if let Some(resolved) = resolve_origin_path(&ar.origin, env_ref) {
-                if (ar.safe_auto || ar.action_kind != "None")
-                    && (is_shallow_system_root(&resolved) || is_protected(&resolved))
-                {
-                    return Err(MaintError::ProtectedPath {
-                        path: resolved.display().to_string(),
-                    });
-                }
+        if origin_has_parent_dir(&ar.origin) {
+            return Err(MaintError::InvalidConfig(format!(
+                "registered autogc rule `{}` origin cannot contain '..'",
+                ar.id
+            )));
+        }
+        if let Some(resolved) = resolve_origin_for_validation(&ar.origin, env) {
+            if (ar.safe_auto || ar.action_kind != "None")
+                && (is_shallow_system_root(&resolved) || is_protected(&resolved))
+            {
+                return Err(MaintError::ProtectedPath {
+                    path: resolved.display().to_string(),
+                });
             }
         }
     }

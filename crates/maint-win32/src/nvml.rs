@@ -67,53 +67,57 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
 
     static NVML_PROCS: OnceLock<Option<NvmlProcs>> = OnceLock::new();
     let procs = NVML_PROCS
-        .get_or_init(|| unsafe {
-            let lib = Library::new("nvml.dll").ok()?;
-            let init = *lib.get::<FnInit>(b"nvmlInit_v2\0").ok()?;
-            let shutdown = *lib.get::<FnShutdown>(b"nvmlShutdown\0").ok()?;
-            let get_cnt = *lib.get::<FnCount>(b"nvmlDeviceGetCount_v2\0").ok()?;
-            let get_handle = *lib
-                .get::<FnHandle>(b"nvmlDeviceGetHandleByIndex_v2\0")
-                .ok()?;
-            let get_name = lib.get::<FnName>(b"nvmlDeviceGetName\0").ok().map(|s| *s);
-            let get_temp = lib
-                .get::<FnTemp>(b"nvmlDeviceGetTemperature\0")
-                .ok()
-                .map(|s| *s);
-            let get_util = lib
-                .get::<FnUtil>(b"nvmlDeviceGetUtilizationRates\0")
-                .ok()
-                .map(|s| *s);
-            let get_mem = lib
-                .get::<FnMem>(b"nvmlDeviceGetMemoryInfo\0")
-                .ok()
-                .map(|s| *s);
-            let get_pwr = lib
-                .get::<FnPower>(b"nvmlDeviceGetPowerUsage\0")
-                .ok()
-                .map(|s| *s);
-            let get_clk = lib
-                .get::<FnClock>(b"nvmlDeviceGetClockInfo\0")
-                .ok()
-                .map(|s| *s);
-            let get_ps = lib
-                .get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0")
-                .ok()
-                .map(|s| *s);
-            Some(NvmlProcs {
-                _lib: lib,
-                init,
-                shutdown,
-                get_cnt,
-                get_handle,
-                get_name,
-                get_temp,
-                get_util,
-                get_mem,
-                get_pwr,
-                get_clk,
-                get_ps,
-            })
+        .get_or_init(|| {
+            let sys32_nvml = crate::os_env::cached_system_root().join(r"System32\nvml.dll");
+            // SAFETY: loads vendor NVML strictly from System32 to avoid CWD/PATH DLL hijacking inside elevated workers.
+            unsafe {
+                let lib = Library::new(sys32_nvml).ok()?;
+                let init = *lib.get::<FnInit>(b"nvmlInit_v2\0").ok()?;
+                let shutdown = *lib.get::<FnShutdown>(b"nvmlShutdown\0").ok()?;
+                let get_cnt = *lib.get::<FnCount>(b"nvmlDeviceGetCount_v2\0").ok()?;
+                let get_handle = *lib
+                    .get::<FnHandle>(b"nvmlDeviceGetHandleByIndex_v2\0")
+                    .ok()?;
+                let get_name = lib.get::<FnName>(b"nvmlDeviceGetName\0").ok().map(|s| *s);
+                let get_temp = lib
+                    .get::<FnTemp>(b"nvmlDeviceGetTemperature\0")
+                    .ok()
+                    .map(|s| *s);
+                let get_util = lib
+                    .get::<FnUtil>(b"nvmlDeviceGetUtilizationRates\0")
+                    .ok()
+                    .map(|s| *s);
+                let get_mem = lib
+                    .get::<FnMem>(b"nvmlDeviceGetMemoryInfo\0")
+                    .ok()
+                    .map(|s| *s);
+                let get_pwr = lib
+                    .get::<FnPower>(b"nvmlDeviceGetPowerUsage\0")
+                    .ok()
+                    .map(|s| *s);
+                let get_clk = lib
+                    .get::<FnClock>(b"nvmlDeviceGetClockInfo\0")
+                    .ok()
+                    .map(|s| *s);
+                let get_ps = lib
+                    .get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0")
+                    .ok()
+                    .map(|s| *s);
+                Some(NvmlProcs {
+                    _lib: lib,
+                    init,
+                    shutdown,
+                    get_cnt,
+                    get_handle,
+                    get_name,
+                    get_temp,
+                    get_util,
+                    get_mem,
+                    get_pwr,
+                    get_clk,
+                    get_ps,
+                })
+            }
         })
         .as_ref()?;
 
@@ -147,6 +151,7 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
             let mut name_buf = [0 as c_char; 96];
             let name = if let Some(gn) = procs.get_name {
                 if gn(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0 {
+                    name_buf[name_buf.len() - 1] = 0;
                     CStr::from_ptr(name_buf.as_ptr())
                         .to_string_lossy()
                         .trim()

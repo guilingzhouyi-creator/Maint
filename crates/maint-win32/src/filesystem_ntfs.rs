@@ -30,7 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Ioctl::{
     FILE_ALLOCATED_RANGE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_EXTERNAL_BACKING,
     FSCTL_GET_REPARSE_POINT, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES,
-    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY, WOF_EXTERNAL_INFO,
+    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
@@ -38,18 +38,42 @@ use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQU
 const DRIVE_FIXED_U32: u32 = 3;
 const WOF_COMPRESSION_LZX: u32 = 1;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WofFileCompressionInfoV1 {
-    algorithm: u32,
-    flags: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WofBackingQueryOut {
-    wof: WOF_EXTERNAL_INFO,
-    file: WofFileCompressionInfoV1,
+fn stat_root_file(
+    root: &Path,
+    meta: &std::fs::Metadata,
+    compute_physical: bool,
+    probe_wof_physical: bool,
+    is_refs: bool,
+) -> (DirStats, Option<WalkFileMeta>) {
+    use std::os::windows::fs::MetadataExt;
+    let mut stats = DirStats::default();
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+        stats.file_count = 1;
+        return (stats, None);
+    }
+    let len = meta.len();
+    stats.logical_bytes = len;
+    stats.physical_bytes = if compute_physical {
+        let need_wof = (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
+            || (probe_wof_physical && !is_refs && len >= WOF_PROBE_MIN_BYTES);
+        if need_wof {
+            get_physical_file_size(root).unwrap_or(len)
+        } else {
+            len
+        }
+    } else {
+        len
+    };
+    stats.file_count = 1;
+    let wf = WalkFileMeta {
+        path: root.to_path_buf(),
+        len,
+        write_ft: meta.last_write_time(),
+        file_id: 0,
+        attributes: attrs,
+    };
+    (stats, Some(wf))
 }
 
 #[inline]
@@ -468,7 +492,6 @@ pub fn get_dir_stats_kernel_simple(root: &Path, compute_physical: bool) -> DirSt
 #[must_use]
 pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
     use maint_core::FastHashSet;
-    use std::os::windows::fs::MetadataExt;
 
     let is_refs = (opts.compute_physical || opts.probe_wof_physical) && is_refs_volume_path(root);
     let mut stats = DirStats::default();
@@ -480,27 +503,14 @@ pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
         return stats;
     }
     if meta.is_file() {
-        let attrs = meta.file_attributes();
-        if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
-            stats.file_count = 1;
-            return stats;
-        }
-        stats.logical_bytes = meta.len();
-        stats.physical_bytes = if opts.compute_physical {
-            let need_wof = (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
-                || (opts.probe_wof_physical
-                    && !is_refs
-                    && stats.logical_bytes >= WOF_PROBE_MIN_BYTES);
-            if need_wof {
-                get_physical_file_size(root).unwrap_or(meta.len())
-            } else {
-                meta.len()
-            }
-        } else {
-            meta.len()
-        };
-        stats.file_count = 1;
-        return stats;
+        let (file_stats, _) = stat_root_file(
+            root,
+            &meta,
+            opts.compute_physical,
+            opts.probe_wof_physical,
+            is_refs,
+        );
+        return file_stats;
     }
     if !meta.is_dir() {
         return stats;
@@ -1021,29 +1031,20 @@ fn walk_kernel_worksteal_inner(
     if is_root_reparse_blocked(root, &meta) {
         return (total_stats, Vec::new());
     }
-    if !meta.is_dir() {
-        let len = meta.len();
-        let phys = if opts.compute_physical {
-            get_physical_file_size(root).unwrap_or(len)
-        } else {
-            len
-        };
-        total_stats.logical_bytes = len;
-        total_stats.physical_bytes = phys;
-        total_stats.file_count = 1;
+    if meta.is_file() {
+        let (file_stats, wf_opt) = stat_root_file(
+            root,
+            &meta,
+            opts.compute_physical,
+            opts.probe_wof_physical,
+            is_refs,
+        );
         let files = if collect_files {
-            use std::os::windows::fs::MetadataExt;
-            vec![WalkFileMeta {
-                path: root.to_path_buf(),
-                len,
-                write_ft: meta.last_write_time(),
-                file_id: 0,
-                attributes: meta.file_attributes(),
-            }]
+            wf_opt.into_iter().collect()
         } else {
             Vec::new()
         };
-        return (total_stats, files);
+        return (file_stats, files);
     }
 
     let worker_cnt = workers.clamp(1, 8);
@@ -1387,7 +1388,7 @@ pub fn find_dangling_reparse_points(
             break;
         }
         let pat = to_win32_search_pattern(&dir);
-        let mut fd: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let mut fd = WIN32_FIND_DATAW::default();
         // SAFETY: `pat` is NUL-terminated UTF-16 pattern, `fd` is zero-initialized `WIN32_FIND_DATAW`.
         let h = unsafe {
             FindFirstFileExW(
@@ -1720,32 +1721,27 @@ pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
     if h == INVALID_HANDLE_VALUE || h.is_null() {
         return false;
     }
-    let mut out = WofBackingQueryOut {
-        wof: WOF_EXTERNAL_INFO {
-            Version: 1,
-            Provider: 0,
-        },
-        file: WofFileCompressionInfoV1::default(),
-    };
+    let _guard = OwnedWinHandle(h);
+    let mut out = crate::wof::WofBackingQueryOut::default();
     let mut bytes_ret = 0u32;
-    // SAFETY: `h` valid handle; output buffer sized cleanly for `WofBackingQueryOut`.
+    // SAFETY: `h` valid handle; output buffer is exact 20-byte `WOF_EXTERNAL_INFO + FILE_PROVIDER_EXTERNAL_INFO_V1`.
     let wof_ok = unsafe {
         DeviceIoControl(
             h,
             FSCTL_GET_EXTERNAL_BACKING,
             std::ptr::null(),
             0,
-            (&mut out as *mut WofBackingQueryOut).cast(),
-            std::mem::size_of::<WofBackingQueryOut>() as u32,
+            (&raw mut out).cast(),
+            std::mem::size_of::<crate::wof::WofBackingQueryOut>() as u32,
             &mut bytes_ret,
             std::ptr::null_mut(),
         ) != 0
     };
-    // SAFETY: always close handle acquired from `CreateFileW`.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    if wof_ok && bytes_ret >= 16 && out.file.algorithm <= WOF_COMPRESSION_LZX + 3 {
+    if wof_ok
+        && bytes_ret >= std::mem::size_of::<crate::wof::WofBackingQueryOut>() as u32
+        && out.wof.Provider == crate::wof::WOF_PROVIDER_FILE
+        && out.provider.Algorithm <= WOF_COMPRESSION_LZX + 3
+    {
         return true;
     }
     std::fs::metadata(path)
@@ -1822,7 +1818,7 @@ pub fn is_file_locked(path: &Path) -> bool {
     unsafe { GetLastError() == ERROR_SHARING_VIOLATION_U32 }
 }
 
-fn clear_readonly_attr(p: &Path, cur_attrs: u32) {
+pub(crate) fn clear_readonly_attr(p: &Path, cur_attrs: u32) {
     if (cur_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         let wide = to_extended_wide(p);
         let cleared = cur_attrs & !FILE_ATTRIBUTE_READONLY;
@@ -1942,9 +1938,7 @@ pub fn remove_tree_safe(policy: &Policy, target: &Path, contents_only: bool) -> 
                     skipped += 1;
                     continue;
                 }
-                if std::fs::remove_dir_all(&p).is_err() {
-                    skipped += remove_dir_tree_clearing_readonly(policy, &p);
-                }
+                skipped += remove_dir_tree_clearing_readonly(policy, &p);
             } else {
                 if policy.is_protected_path(&p) {
                     skipped += 1;
@@ -1957,9 +1951,7 @@ pub fn remove_tree_safe(policy: &Policy, target: &Path, contents_only: bool) -> 
         }
         return Ok(skipped);
     }
-    if std::fs::remove_dir_all(target).is_err() {
-        skipped += remove_dir_tree_clearing_readonly(policy, target);
-    }
+    skipped += remove_dir_tree_clearing_readonly(policy, target);
     Ok(skipped)
 }
 
@@ -2317,8 +2309,10 @@ pub fn query_recycle_bin_bytes(drive_root: Option<&str>) -> Option<(u64, u64)> {
             }
             to_wide_nul(&root)
         });
-    let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
     let ptr = wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
     // SAFETY: `info.cbSize` is initialized and `ptr` is either null or NUL-terminated UTF-16.
     let hr = unsafe { SHQueryRecycleBinW(ptr, &mut info) };
@@ -2445,6 +2439,40 @@ pub fn sample_dir_hardlink_sharing(root: &Path, max_samples: usize) -> CasLinkSa
         }
     }
     out
+}
+
+/// Query NTFS `(dwVolumeSerialNumber, FileIndex)` via `GetFileInformationByHandle` for O(1) hardlink equivalence.
+#[must_use]
+pub(crate) fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let wide = to_extended_wide(path);
+    // SAFETY: read-attributes handle query without modifying file contents or ShareMode blocking.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return None;
+    }
+    let _guard = OwnedWinHandle(h);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `h` valid open handle and `info` stack-allocated output struct.
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) != 0 };
+    if ok {
+        let fid = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((info.dwVolumeSerialNumber, fid))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use windows_sys::Win32::System::Time::{
 /// Read current active Windows TimeZone ID (e.g. `"China Standard Time"`, `"Central Standard Time"`) directly from Win32 API.
 #[must_use]
 pub fn query_current_windows_tz() -> String {
-    let mut dtzi: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut dtzi = DYNAMIC_TIME_ZONE_INFORMATION::default();
     // SAFETY: stack-allocated `DYNAMIC_TIME_ZONE_INFORMATION` out-parameter.
     let rc = unsafe { GetDynamicTimeZoneInformation(&mut dtzi) };
     if rc == u32::MAX {
@@ -266,6 +266,17 @@ const CLDR_WINDOWS_TO_IANA_FALLBACK: &[(&str, &str)] = &[
     ("UTC", "UTC"),
 ];
 
+fn icu_library() -> Option<&'static libloading::Library> {
+    static ICU_LIB: std::sync::OnceLock<Option<libloading::Library>> = std::sync::OnceLock::new();
+    ICU_LIB
+        .get_or_init(|| {
+            let icu_path = crate::os_env::cached_system_root().join(r"System32\icu.dll");
+            // SAFETY: loads Windows built-in System32 ICU DLL read-only when present.
+            unsafe { libloading::Library::new(icu_path).ok() }
+        })
+        .as_ref()
+}
+
 fn encode_utf16_slice(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -283,8 +294,7 @@ fn icu_iana_to_windows_tz(iana: &str) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    // SAFETY: loads Windows built-in System32 ICU DLL read-only when present.
-    let lib = unsafe { libloading::Library::new(r"C:\Windows\System32\icu.dll") }.ok()?;
+    let lib = icu_library()?;
     // SAFETY: queries documented ICU4C `ucal_getWindowsTimeZoneID` symbol.
     let func: libloading::Symbol<'_, FnGetWinId> =
         unsafe { lib.get(b"ucal_getWindowsTimeZoneID\0") }.ok()?;
@@ -319,8 +329,7 @@ fn icu_windows_tz_to_iana(win_tz: &str) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    // SAFETY: loads Windows built-in System32 ICU DLL read-only when present.
-    let lib = unsafe { libloading::Library::new(r"C:\Windows\System32\icu.dll") }.ok()?;
+    let lib = icu_library()?;
     // SAFETY: queries documented ICU4C `ucal_getTimeZoneIDForWindowsID` symbol.
     let func: libloading::Symbol<'_, FnGetIanaId> =
         unsafe { lib.get(b"ucal_getTimeZoneIDForWindowsID\0") }.ok()?;

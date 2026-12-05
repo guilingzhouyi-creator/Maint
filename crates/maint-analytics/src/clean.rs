@@ -108,17 +108,6 @@ pub struct CleanReport {
     pub actions: Vec<CleanActionResult>,
 }
 
-fn is_ascii_guid(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 {
-        return false;
-    }
-    b.iter().enumerate().all(|(i, &ch)| match i {
-        8 | 13 | 18 | 23 => ch == b'-',
-        _ => ch.is_ascii_hexdigit(),
-    })
-}
-
 fn dir_or_file_bytes(p: &Path) -> u64 {
     get_dir_stats_kernel(
         p,
@@ -338,7 +327,7 @@ fn clean_a1_temp(ctx: &mut CleanRunCtx<'_>) {
                 continue;
             };
             let mt = meta.modified().unwrap_or(now_sys);
-            if is_dir && is_ascii_guid(nm) && mt < cut_swap {
+            if is_dir && maint_core::is_ascii_uuid(nm) && mt < cut_swap {
                 let p = ent.path();
                 let sf = p.join("swap.vhdx");
                 if sf.is_file() && !is_file_locked(&sf) {
