@@ -166,5 +166,7 @@ pub const REG_CBS_REBOOT_PENDING_SUBKEY: &str =
 pub const REG_WU_REBOOT_REQUIRED_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
 pub const REG_SESSION_MANAGER_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+pub const REG_POWER_SCHEMES_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
 /// Neutral past calendar anchor date used in Task Scheduler `<StartBoundary>` triggers.
 pub const DEFAULT_TASK_START_DATE: &str = "2025-01-01";

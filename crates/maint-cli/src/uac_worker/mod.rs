@@ -105,6 +105,10 @@ pub struct UacPlan {
     pub remove_stale_drivers: Vec<String>,
     #[serde(rename = "quarantineOrphanMsi")]
     pub quarantine_orphan_msi: Vec<String>,
+    #[serde(rename = "enableLongPaths")]
+    pub enable_long_paths: bool,
+    #[serde(rename = "ignorePendingReboot")]
+    pub ignore_pending_reboot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +175,19 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         || !plan.quarantine_orphan_msi.is_empty();
     if has_destructive_pre_sync {
         policy.require_mutation_safelist()?;
+    }
+    let has_high_risk_servicing =
+        plan.dism_component_cleanup || !plan.remove_stale_drivers.is_empty();
+    if has_high_risk_servicing && !plan.ignore_pending_reboot {
+        let ready = maint_win32::query_os_readiness_telemetry();
+        let (_, blocker) = crate::ops_deploy::evaluate_pending_reboot_guard(
+            ready.pending_reboot,
+            true,
+            plan.ignore_pending_reboot,
+        );
+        if let Some(msg) = blocker {
+            return Err(MaintError::InvalidConfig(msg));
+        }
     }
     let out_override = plan
         .out_dir_override

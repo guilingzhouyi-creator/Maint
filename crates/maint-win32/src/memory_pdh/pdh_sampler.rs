@@ -64,6 +64,7 @@ pub struct PerfSnapshot {
     pub ctx_switches: i64,
     pub gpu_dedicated_bytes: i64,
     pub gpu_shared_bytes: i64,
+    pub gpu_engine_ticks: HashMap<String, (i64, u64)>,
     pub disks: HashMap<String, DiskRawSample>,
 }
 
@@ -96,6 +97,7 @@ enum PdhCounterKey {
     CtxSw,
     GpuDed,
     GpuShr,
+    GpuEngineUtil,
     DiskIdle,
     DiskReadBytes,
     DiskWriteBytes,
@@ -116,6 +118,14 @@ unsafe impl Send for PdhSampler {}
 
 impl PdhSampler {
     pub fn open_system_monitor(include_cpu_and_disk: bool) -> Result<Self> {
+        Self::open_system_monitor_with_opts(include_cpu_and_disk, false)
+    }
+
+    /// Open a PDH monitor query with optional on-demand `\GPU Engine(*)\Utilization Percentage` counters.
+    pub fn open_system_monitor_with_opts(
+        include_cpu_and_disk: bool,
+        include_gpu_engine: bool,
+    ) -> Result<Self> {
         let mut query: PDH_HQUERY = std::ptr::null_mut();
         // SAFETY: output pointer is valid stack location; null datasource selects live system.
         let status = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) };
@@ -257,6 +267,13 @@ impl PdhSampler {
                 ),
             ]);
         }
+        if include_gpu_engine {
+            paths.push((
+                PdhCounterKey::GpuEngineUtil,
+                r"\GPU Engine(*)\Utilization Percentage",
+                true,
+            ));
+        }
 
         let mut counters = Vec::with_capacity(paths.len());
         for (key, path, is_arr) in paths {
@@ -292,6 +309,9 @@ impl PdhSampler {
                     }
                     PdhCounterKey::GpuShr => {
                         snap.gpu_shared_bytes = collect_sum_array(ch, &mut scratch)
+                    }
+                    PdhCounterKey::GpuEngineUtil => {
+                        collect_gpu_engine_array(ch, &mut scratch, &mut snap.gpu_engine_ticks)
                     }
                     _ => collect_disk_array(key, ch, &mut scratch, &mut snap.disks),
                 }
@@ -416,6 +436,63 @@ fn collect_sum_array(ch: PDH_HCOUNTER, scratch: &mut Vec<u64>) -> i64 {
     sum
 }
 
+/// Group per-PID WDDM GPU engine instances by physical engine (`luid_..._phys_..._eng_..._engtype_...`).
+pub(crate) fn gpu_engine_bucket(instance_name: &str) -> &str {
+    if let Some(after_pid) = instance_name.strip_prefix("pid_") {
+        if let Some((_, rest)) = after_pid.split_once('_') {
+            return rest;
+        }
+    }
+    instance_name
+}
+
+fn collect_gpu_engine_array(
+    ch: PDH_HCOUNTER,
+    scratch: &mut Vec<u64>,
+    engines: &mut HashMap<String, (i64, u64)>,
+) {
+    for it in fetch_pdh_array_into(ch, scratch) {
+        if it.szName.is_null() {
+            continue;
+        }
+        // SAFETY: `szName` points to NUL-terminated UTF-16 string stored inside `scratch`.
+        let raw_name = unsafe { crate::os_env::wide_ptr_to_string(it.szName, 1024) };
+        if raw_name.is_empty() {
+            continue;
+        }
+        let bucket = gpu_engine_bucket(&raw_name);
+        let ts = ((it.RawValue.TimeStamp.dwHighDateTime as u64) << 32)
+            | (it.RawValue.TimeStamp.dwLowDateTime as u64);
+        let v = it.RawValue.FirstValue.max(0);
+        let entry = engines.entry(bucket.to_owned()).or_insert((0, ts));
+        entry.0 = entry.0.saturating_add(v);
+        if ts > entry.1 {
+            entry.1 = ts;
+        }
+    }
+}
+
+/// Compute max utilization (%) across active WDDM GPU engine buckets from two `PerfSnapshot` samples.
+#[must_use]
+pub fn compute_gpu_engine_max_pct(t0: &PerfSnapshot, t1: &PerfSnapshot) -> Option<f64> {
+    if t0.gpu_engine_ticks.is_empty() || t1.gpu_engine_ticks.is_empty() {
+        return None;
+    }
+    let mut max_pct: Option<f64> = None;
+    for (eng, &(v1, ts1)) in &t1.gpu_engine_ticks {
+        let Some(&(v0, ts0)) = t0.gpu_engine_ticks.get(eng) else {
+            continue;
+        };
+        if ts1 <= ts0 || v1 < v0 {
+            continue;
+        }
+        let pct = ((v1 - v0) as f64 / (ts1 - ts0) as f64) * 100.0;
+        let clamped = round_n(pct.clamp(0.0, 100.0), 1);
+        max_pct = Some(max_pct.map_or(clamped, |prev| prev.max(clamped)));
+    }
+    max_pct
+}
+
 impl Drop for PdhSampler {
     fn drop(&mut self) {
         if !self.query.is_null() {
@@ -521,6 +598,7 @@ pub struct MemCacheDelta {
     pub pool_paged_mb: f64,
     pub gpu_dedicated_mb: f64,
     pub gpu_shared_mb: f64,
+    pub gpu_engine_max_pct: Option<f64>,
     pub cache_regime: String,
 }
 
@@ -741,6 +819,7 @@ pub fn compute_mem_cache_delta(
         pool_paged_mb: round_n(t1.pool_paged_bytes / m, 1),
         gpu_dedicated_mb: round_n(t1.gpu_dedicated_bytes as f64 / m, 1),
         gpu_shared_mb: round_n(t1.gpu_shared_bytes as f64 / m, 1),
+        gpu_engine_max_pct: compute_gpu_engine_max_pct(t0, t1),
         cache_regime,
     }
 }
@@ -751,5 +830,33 @@ fn nz(v: f64, fallback: f64) -> f64 {
         v
     } else {
         fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_engine_bucket_and_utilization_compute_cleanly() {
+        assert_eq!(
+            gpu_engine_bucket("pid_1234_luid_0x00000000_0x00010A4F_phys_0_eng_0_engtype_3D"),
+            "luid_0x00000000_0x00010A4F_phys_0_eng_0_engtype_3D"
+        );
+        let mut t0 = PerfSnapshot::default();
+        t0.gpu_engine_ticks.insert(
+            "luid_0_phys_0_eng_0_engtype_3D".to_owned(),
+            (1_000_000, 10_000_000),
+        );
+        let mut t1 = PerfSnapshot::default();
+        t1.gpu_engine_ticks.insert(
+            "luid_0_phys_0_eng_0_engtype_3D".to_owned(),
+            (3_500_000, 20_000_000),
+        );
+        assert_eq!(compute_gpu_engine_max_pct(&t0, &t1), Some(25.0));
+        assert_eq!(
+            compute_gpu_engine_max_pct(&PerfSnapshot::default(), &t1),
+            None
+        );
     }
 }

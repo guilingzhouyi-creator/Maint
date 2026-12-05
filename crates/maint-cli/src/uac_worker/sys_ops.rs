@@ -296,6 +296,31 @@ pub(super) fn apply_system_tuning(
         executed.push("TuneMemoryAgent+SystemHygiene:ok".to_owned());
     }
 
+    if plan.enable_long_paths {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let bak_dir = out_dir.join(r"backups\reg");
+        let bak_file = bak_dir.join(format!("{}-longpaths.reg", plan.op_id));
+        if let Err(be) =
+            export_hklm_subkey_backup(maint_win32::constants::REG_FILESYSTEM_SUBKEY, &bak_file)
+        {
+            errors.push(format!("RegBackup LongPathsEnabled: {be}"));
+        } else {
+            match hklm.open_subkey_with_flags(
+                maint_win32::constants::REG_FILESYSTEM_SUBKEY,
+                KEY_READ | KEY_WRITE,
+            ) {
+                Ok(fs_key) => {
+                    if let Err(e) = fs_key.set_value("LongPathsEnabled", &1u32) {
+                        errors.push(format!("Set LongPathsEnabled: {e}"));
+                    } else {
+                        executed.push(format!("EnableLongPaths:1(bak={})", bak_file.display()));
+                    }
+                }
+                Err(e) => errors.push(format!("Open FileSystem registry failed: {e}")),
+            }
+        }
+    }
+
     if snap_touched {
         if let Ok(mut s) = serde_json::to_string_pretty(&snap_obj) {
             s.push('\n');

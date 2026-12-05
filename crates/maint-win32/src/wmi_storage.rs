@@ -402,6 +402,8 @@ fn connect_wmi_namespace(ns_str: &str) -> std::result::Result<IWbemServices, Mai
 }
 
 /// Query hardware storage health from `root\Microsoft\Windows\Storage` (`MSFT_PhysicalDisk`).
+/// Uses direct `IOCTL_STORAGE_QUERY_PROPERTY` NVMe SMART Health Logs first, falling back to
+/// `MSFT_StorageReliabilityCounter` WMI only for drives without native NVMe telemetry (SATA/USB/Virtual).
 #[must_use]
 pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
     let _com = init_com_security_guard();
@@ -416,56 +418,7 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
         read_errors_uncorrected: Option<u64>,
         power_on_hours: Option<u64>,
     }
-    let mut smart_by_id: std::collections::HashMap<String, DiskSmartMetrics> =
-        std::collections::HashMap::new();
-    // SAFETY: optional best-effort read-only WMI query for NVMe/SSD reliability telemetry.
-    unsafe {
-        let wql = BSTR::from("WQL");
-        let rq = BSTR::from(
-            "SELECT DeviceId, Temperature, Wear, ReadErrorsUncorrected, PowerOnHours FROM MSFT_StorageReliabilityCounter",
-        );
-        if let Ok(enm) = svc.ExecQuery(
-            &wql,
-            &rq,
-            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-            None,
-        ) {
-            loop {
-                let mut objs: [Option<IWbemClassObject>; 1] = [None];
-                let mut ret = 0u32;
-                if enm
-                    .Next(crate::constants::WMI_NEXT_TIMEOUT_MS, &mut objs, &mut ret)
-                    .is_err()
-                    || ret == 0
-                {
-                    break;
-                }
-                if let Some(obj) = &objs[0] {
-                    let did = get_prop_str(obj, "DeviceId");
-                    if !did.is_empty() {
-                        let temperature_c = {
-                            let t = get_prop_i64(obj, "Temperature", -999);
-                            (t > -100 && t < 200).then_some(t)
-                        };
-                        let wear_pct = u64::try_from(get_prop_i64(obj, "Wear", -1)).ok();
-                        let read_errors_uncorrected =
-                            u64::try_from(get_prop_i64(obj, "ReadErrorsUncorrected", -1)).ok();
-                        let power_on_hours =
-                            u64::try_from(get_prop_i64(obj, "PowerOnHours", -1)).ok();
-                        smart_by_id.insert(
-                            did,
-                            DiskSmartMetrics {
-                                temperature_c,
-                                wear_pct,
-                                read_errors_uncorrected,
-                                power_on_hours,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
+    // Query MSFT_PhysicalDisk first so NVMe drives can fetch SMART metrics directly via IOCTL without WMI counter query overhead.
     // SAFETY: scoped WMI COM calls strictly read-only with bounded enumerator iteration.
     unsafe {
         let wql = BSTR::from("WQL");
@@ -518,7 +471,14 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
                     _ => "Other",
                 }
                 .to_owned();
-                let smart = smart_by_id.get(&id).copied().unwrap_or_default();
+                let ioctl_smart = if bus == "NVMe" {
+                    id.trim()
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(crate::hw_guard::probe_nvme_smart_ioctl_by_drive)
+                } else {
+                    None
+                };
                 out.push(PhysicalDiskHealth {
                     id,
                     name,
@@ -526,11 +486,85 @@ pub fn query_physical_disks_health() -> Vec<PhysicalDiskHealth> {
                     bus,
                     size_gb: (size_b / 1073741824.0 * 10.0).round() / 10.0,
                     health,
-                    temperature_c: smart.temperature_c,
-                    wear_pct: smart.wear_pct,
-                    read_errors_uncorrected: smart.read_errors_uncorrected,
-                    power_on_hours: smart.power_on_hours,
+                    temperature_c: ioctl_smart.and_then(|s| s.temperature_c),
+                    wear_pct: ioctl_smart.and_then(|s| s.wear_pct),
+                    read_errors_uncorrected: ioctl_smart.and_then(|s| s.media_errors),
+                    power_on_hours: ioctl_smart.and_then(|s| s.power_on_hours),
                 });
+            }
+        }
+    }
+
+    let need_wmi_reliability = out.iter().any(|d| {
+        d.bus != "Virtual"
+            && d.bus != "FileBackedVirtual"
+            && (d.temperature_c.is_none() || d.wear_pct.is_none())
+    });
+    if need_wmi_reliability {
+        let mut smart_by_id: std::collections::HashMap<String, DiskSmartMetrics> =
+            std::collections::HashMap::new();
+        // SAFETY: optional fallback WMI reliability query only for non-NVMe drives or when IOCTL lacked coverage.
+        unsafe {
+            let wql = BSTR::from("WQL");
+            let rq = BSTR::from(
+                "SELECT DeviceId, Temperature, Wear, ReadErrorsUncorrected, PowerOnHours FROM MSFT_StorageReliabilityCounter",
+            );
+            if let Ok(enm) = svc.ExecQuery(
+                &wql,
+                &rq,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            ) {
+                loop {
+                    let mut objs: [Option<IWbemClassObject>; 1] = [None];
+                    let mut ret = 0u32;
+                    if enm
+                        .Next(crate::constants::WMI_NEXT_TIMEOUT_MS, &mut objs, &mut ret)
+                        .is_err()
+                        || ret == 0
+                    {
+                        break;
+                    }
+                    if let Some(obj) = &objs[0] {
+                        let did = get_prop_str(obj, "DeviceId");
+                        if !did.is_empty() {
+                            let temperature_c = {
+                                let t = get_prop_i64(obj, "Temperature", -999);
+                                (t > -100 && t < 200).then_some(t)
+                            };
+                            let wear_pct = u64::try_from(get_prop_i64(obj, "Wear", -1)).ok();
+                            let read_errors_uncorrected =
+                                u64::try_from(get_prop_i64(obj, "ReadErrorsUncorrected", -1)).ok();
+                            let power_on_hours =
+                                u64::try_from(get_prop_i64(obj, "PowerOnHours", -1)).ok();
+                            smart_by_id.insert(
+                                did,
+                                DiskSmartMetrics {
+                                    temperature_c,
+                                    wear_pct,
+                                    read_errors_uncorrected,
+                                    power_on_hours,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for d in &mut out {
+            if let Some(smart) = smart_by_id.get(&d.id) {
+                if d.temperature_c.is_none() {
+                    d.temperature_c = smart.temperature_c;
+                }
+                if d.wear_pct.is_none() {
+                    d.wear_pct = smart.wear_pct;
+                }
+                if d.read_errors_uncorrected.is_none() {
+                    d.read_errors_uncorrected = smart.read_errors_uncorrected;
+                }
+                if d.power_on_hours.is_none() {
+                    d.power_on_hours = smart.power_on_hours;
+                }
             }
         }
     }

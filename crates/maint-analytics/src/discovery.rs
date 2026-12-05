@@ -18,7 +18,8 @@ use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
 use maint_win32::sys_info::{
-    find_path_executables, query_defender_telemetry, query_os_readiness_telemetry,
+    find_path_executables, query_active_power_scheme_name, query_defender_telemetry,
+    query_os_readiness_telemetry,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -380,6 +381,7 @@ pub fn probe_capabilities(
         long_paths_enabled: os_ready.long_paths_enabled,
         developer_mode_enabled: os_ready.developer_mode_enabled,
         pending_reboot: os_ready.pending_reboot,
+        active_power_scheme: query_active_power_scheme_name(),
     };
 
     build_capability_registry(ProbeSnapshot {

@@ -2,7 +2,9 @@ pub mod runner;
 pub mod runtime_guards;
 
 pub use runner::run_runtime_governor;
-pub use runtime_guards::{GovernorOpts, GovernorState, GovernorTickReport, PidSamplePoint};
+pub use runtime_guards::{
+    release_all_eco_throttled_pids, GovernorOpts, GovernorState, GovernorTickReport, PidSamplePoint,
+};
 
 #[cfg(test)]
 mod tests {
@@ -280,6 +282,39 @@ PROCS_BEGIN
             super::runtime_guards::select_ws_trim_candidates(&pol, &soa, &act, Some(3000), &st);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].pid, 6000);
+    }
+
+    #[test]
+    fn govern_idle_eco_qos_restores_pid_reuse_and_foreground_transitions() {
+        let mut pol = maint_core::Policy::default();
+        pol.runtime_monitoring.enable_idle_eco_qos = false;
+        let mut soa = maint_win32::ProcessTableSoA::with_capacity(2);
+        soa.pids.push(7777);
+        soa.ppids.push(100);
+        soa.names.push(maint_core::CompactName::from("node.exe"));
+        soa.names_lower
+            .push(maint_core::CompactName::from("node.exe"));
+        soa.private_kb.push(128 * 1024);
+        soa.working_set_kb.push(128 * 1024);
+        soa.peak_ws_kb.push(128 * 1024);
+        soa.handle_counts.push(10);
+        soa.threads.push(1);
+        soa.page_faults.push(10);
+        soa.create_filetime_100ns.push(130_000_000_000_000_001);
+        soa.cpu_total_ms.push(1.0);
+
+        let act = maint_core::FastHashMap::default();
+        let vis = std::collections::HashSet::new();
+        let mut st = super::GovernorState::default();
+        // Mismatched creation filetime simulates OS PID recycling -> dropped without touching target.
+        st.eco_throttled_pids.push("7777|999".to_owned());
+        st.eco_throttled_pids
+            .push("7777|130000000000000001".to_owned());
+        let (th, res) =
+            super::runtime_guards::govern_idle_eco_qos(&pol, &soa, &act, &mut st, None, &vis, true);
+        assert_eq!(th, 0);
+        assert_eq!(res, 1);
+        assert!(st.eco_throttled_pids.is_empty());
     }
 
     #[test]

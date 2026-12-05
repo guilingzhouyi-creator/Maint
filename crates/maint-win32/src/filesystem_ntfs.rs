@@ -28,7 +28,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FILE_ALLOCATED_RANGE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_GET_EXTERNAL_BACKING,
+    FILE_ALLOCATED_RANGE_BUFFER, FILE_LEVEL_TRIM_OUTPUT, FILE_LEVEL_TRIM_RANGE,
+    FILE_ZERO_DATA_INFORMATION, FSCTL_FILE_LEVEL_TRIM, FSCTL_GET_EXTERNAL_BACKING,
     FSCTL_GET_REPARSE_POINT, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES,
     FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
 };
@@ -2271,6 +2272,7 @@ pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
         });
     }
 
+    let mut trimmed_ranges = Vec::with_capacity(zero_holes.len());
     for (zs, ze) in zero_holes {
         let zinfo = FILE_ZERO_DATA_INFORMATION {
             FileOffset: zs as i64,
@@ -2290,10 +2292,91 @@ pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
                 std::ptr::null_mut(),
             );
         }
+        trimmed_ranges.push((zs, ze));
+    }
+    if !trimmed_ranges.is_empty() {
+        let _ = trim_handle_allocated_ranges(h.0, &trimmed_ranges);
     }
     drop(h);
     let after_phys = get_physical_file_size(path).unwrap_or(before_phys);
     Ok(before_phys.saturating_sub(after_phys))
+}
+
+fn trim_handle_allocated_ranges(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    ranges: &[(u64, u64)],
+) -> u32 {
+    use std::mem::size_of;
+    #[repr(C)]
+    struct FileLevelTrimHdr {
+        key: u32,
+        num_ranges: u32,
+    }
+    const PAGE_ALIGN: u64 = 4096;
+    let aligned: Vec<FILE_LEVEL_TRIM_RANGE> = ranges
+        .iter()
+        .filter_map(|&(start, end)| {
+            let s = (start.saturating_add(PAGE_ALIGN - 1)) & !(PAGE_ALIGN - 1);
+            let e = end & !(PAGE_ALIGN - 1);
+            (e > s).then_some(FILE_LEVEL_TRIM_RANGE {
+                Offset: s,
+                Length: e - s,
+            })
+        })
+        .collect();
+    if aligned.is_empty() {
+        return 0;
+    }
+    let hdr_sz = size_of::<FileLevelTrimHdr>();
+    let mut processed_total = 0u32;
+    for chunk in aligned.chunks(64) {
+        let payload_sz = std::mem::size_of_val(chunk);
+        let mut buf = vec![0u8; hdr_sz + payload_sz];
+        let hdr = FileLevelTrimHdr {
+            key: 0,
+            num_ranges: chunk.len() as u32,
+        };
+        // SAFETY: `buf` is freshly allocated with exact `hdr_sz + payload_sz` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping((&raw const hdr).cast::<u8>(), buf.as_mut_ptr(), hdr_sz);
+            std::ptr::copy_nonoverlapping(
+                chunk.as_ptr().cast::<u8>(),
+                buf.as_mut_ptr().add(hdr_sz),
+                payload_sz,
+            );
+        }
+        let mut out = FILE_LEVEL_TRIM_OUTPUT {
+            NumRangesProcessed: 0,
+        };
+        let mut ret = 0u32;
+        // SAFETY: valid open file handle + aligned `FILE_LEVEL_TRIM` payload; unsupported FS degrades silently.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_FILE_LEVEL_TRIM,
+                buf.as_ptr().cast(),
+                buf.len() as u32,
+                (&raw mut out).cast(),
+                size_of::<FILE_LEVEL_TRIM_OUTPUT>() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            ) != 0
+        };
+        if ok {
+            processed_total = processed_total.saturating_add(out.NumRangesProcessed);
+        }
+    }
+    processed_total
+}
+
+/// Issue `FSCTL_FILE_LEVEL_TRIM` over 4 KiB page-aligned `[start, end)` byte intervals on an open file.
+/// Returns the number of ranges processed by the storage stack (`0` on compressed/EFS/unsupported handles).
+pub fn trim_file_allocated_ranges(file: &std::fs::File, ranges: &[(u64, u64)]) -> u32 {
+    use std::os::windows::io::AsRawHandle;
+    trim_handle_allocated_ranges(
+        file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+        ranges,
+    )
 }
 
 /// Query Recycle Bin total bytes and item count via `SHQueryRecycleBinW` without enumerating `C:\$Recycle.Bin`.

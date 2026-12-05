@@ -212,7 +212,11 @@ pub(super) fn collect_hardware_telemetry(
 
 fn sample_full_or_quick_parallel(is_full: bool) -> RawProbeBundle {
     let sample_ms = if is_full { 2000 } else { 500 };
-    let sampler = PdhSampler::open_system_monitor(true).ok();
+    let sys_dir = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(maint_win32::constants::DEFAULT_SYSTEM_ROOT));
+    let nvml_present = sys_dir.join(r"System32\nvml.dll").is_file();
+    let sampler = PdhSampler::open_system_monitor_with_opts(true, is_full || !nvml_present).ok();
     let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
     let window_start = Instant::now();
 

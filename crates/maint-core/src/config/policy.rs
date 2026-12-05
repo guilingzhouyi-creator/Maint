@@ -534,6 +534,8 @@ pub struct RuntimeMonCfg {
     pub ws_trim_protected_names: Vec<String>,
     pub extra_orphan_rules: Vec<OrphanPruneRuleSpec>,
     pub worker_eco_qos: bool,
+    pub enable_idle_eco_qos: bool,
+    pub eco_qos_target_names: Vec<String>,
 }
 
 impl Default for RuntimeMonCfg {
@@ -583,6 +585,8 @@ impl Default for RuntimeMonCfg {
             ws_trim_protected_names: Vec::new(),
             extra_orphan_rules: Vec::new(),
             worker_eco_qos: true,
+            enable_idle_eco_qos: false,
+            eco_qos_target_names: Vec::new(),
         }
     }
 }

@@ -1330,6 +1330,22 @@ fn main() {
         });
     }
 
+    let gov_state_path = maint_core::OutPaths::new(&out_dir).runtime_governor_state();
+    if let Ok(mut gov_st) = maint_core::sync::read_json_no_bom::<
+        maint_analytics::governor::GovernorState,
+    >(&gov_state_path)
+    {
+        if !gov_st.eco_throttled_pids.is_empty() {
+            let released = maint_analytics::governor::release_all_eco_throttled_pids(&mut gov_st);
+            if released > 0 {
+                if let Ok(mut s) = serde_json::to_string_pretty(&gov_st) {
+                    s.push('\n');
+                    let _ = maint_core::sync::write_atomic_utf8(&gov_state_path, &s);
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "telemetry-digest")]
     let (td_enabled, td_seq, td_ep, td_pipe) = push_bus.snapshot_meta();
     #[cfg(not(feature = "telemetry-digest"))]

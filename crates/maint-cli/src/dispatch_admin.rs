@@ -437,6 +437,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             tune_memory_agent,
             system_hygiene,
             proxy_hardening,
+            enable_long_paths,
             git_commit_msg,
             manual_log_note,
         } => {
@@ -475,6 +476,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     system_hygiene,
                     vhdx_paths: vhdx_path,
                     proxy_hardening,
+                    enable_long_paths,
                     manual_log_note,
                     git_commits,
                     ..Default::default()
@@ -544,6 +546,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             rollback,
             force_restart_daemons,
             no_auto_rollback,
+            ignore_pending_reboot,
         } => {
             let rep = run_deploy(&DeployOpts {
                 source_bin_dir,
@@ -562,6 +565,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 rollback,
                 force_restart_daemons,
                 no_auto_rollback,
+                ignore_pending_reboot,
                 dry_run: g_dry,
             })?;
             if g_fmt.is_some() || g_agent || rep.dry_run {

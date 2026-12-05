@@ -858,6 +858,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             rollback: false,
             force_restart_daemons: false,
             no_auto_rollback: false,
+            ignore_pending_reboot: false,
             dry_run: false,
         })?)
     } else {

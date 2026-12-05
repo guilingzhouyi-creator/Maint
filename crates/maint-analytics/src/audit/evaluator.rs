@@ -482,14 +482,18 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .as_ref()
             .map(|n| n.temp_c.to_string())
             .unwrap_or_else(|| "n/a".to_owned());
+        let gpu_eng_suffix = mc_delta
+            .gpu_engine_max_pct
+            .map(|g| format!(", GpuEng={g:.0}%"))
+            .unwrap_or_default();
         let detail = if nv.is_none() {
             if let Some(pct) = dxgi_max_vram_pct {
-                format!("Temp={temp_disp}C, Vram={pct:.0}%, BadAdp={bad_adp}")
+                format!("Temp={temp_disp}C, Vram={pct:.0}%{gpu_eng_suffix}, BadAdp={bad_adp}")
             } else {
-                format!("Temp={temp_disp}C, BadAdp={bad_adp}")
+                format!("Temp={temp_disp}C{gpu_eng_suffix}, BadAdp={bad_adp}")
             }
         } else {
-            format!("Temp={temp_disp}C, BadAdp={bad_adp}")
+            format!("Temp={temp_disp}C{gpu_eng_suffix}, BadAdp={bad_adp}")
         };
         emit("CON-GPU-01", gpu_ok, gpu_esc, detail);
 

@@ -1,8 +1,8 @@
 use crate::constants::{
     REG_APPMODEL_UNLOCK_SUBKEY, REG_CBS_REBOOT_PENDING_SUBKEY, REG_DEFENDER_EXCL_PATHS_SUBKEY,
     REG_DEFENDER_EXCL_PROCS_SUBKEY, REG_DEFENDER_RTP_SUBKEY, REG_DEFENDER_SCAN_SUBKEY,
-    REG_FILESYSTEM_SUBKEY, REG_SESSION_MANAGER_SUBKEY, REG_SESSION_POWER_SUBKEY,
-    REG_SYSMAIN_SERVICE_SUBKEY, REG_WU_REBOOT_REQUIRED_SUBKEY,
+    REG_FILESYSTEM_SUBKEY, REG_POWER_SCHEMES_SUBKEY, REG_SESSION_MANAGER_SUBKEY,
+    REG_SESSION_POWER_SUBKEY, REG_SYSMAIN_SERVICE_SUBKEY, REG_WU_REBOOT_REQUIRED_SUBKEY,
 };
 use crate::memory_pdh::round_n;
 use crate::network_win::{query_service_state, WinServiceState};
@@ -549,6 +549,47 @@ pub fn query_os_readiness_telemetry() -> OsReadinessTelemetry {
     }
 }
 
+/// Map canonical Windows Power Scheme GUIDs to concise human-readable scheme labels.
+#[must_use]
+pub fn canonical_power_scheme_label(guid: &str) -> String {
+    let norm = guid.trim().trim_matches(['{', '}']).to_ascii_lowercase();
+    match norm.as_str() {
+        "381b4222-f694-41f0-9685-ff5bb260df2e" => "Balanced".to_owned(),
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" => "HighPerformance".to_owned(),
+        "a1841308-3541-4fab-bc81-f71556f20b4a" => "PowerSaver".to_owned(),
+        "e9a42b02-d5df-448d-aa00-03f14749eb61" => "UltimatePerformance".to_owned(),
+        other if !other.is_empty() => format!("Custom({other})"),
+        _ => "Unknown".to_owned(),
+    }
+}
+
+/// Read the active Windows power scheme name without spawning `powercfg.exe` or COM.
+#[must_use]
+pub fn query_active_power_scheme_name() -> Option<String> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let root = hklm
+        .open_subkey_with_flags(REG_POWER_SCHEMES_SUBKEY, KEY_READ)
+        .ok()?;
+    let guid: String = root.get_value("ActivePowerScheme").ok()?;
+    if guid.trim().is_empty() {
+        return None;
+    }
+    let label = canonical_power_scheme_label(&guid);
+    if !label.starts_with("Custom(") {
+        return Some(label);
+    }
+    let sub_name = guid.trim().trim_matches(['{', '}']);
+    if let Ok(sub) = root.open_subkey_with_flags(sub_name, KEY_READ) {
+        if let Ok(friendly) = sub.get_value::<String, _>("FriendlyName") {
+            let trimmed = friendly.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('@') {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    Some(label)
+}
+
 /// Launch `exe` with `runas` UAC elevation via `ShellExecuteExW` and return child exit code after bounded wait.
 pub fn shell_execute_elevated(exe: &Path, args: &str, timeout_ms: u32) -> Result<i32> {
     let mut wverb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
@@ -991,5 +1032,14 @@ mod tests {
             r"\??\C:\temp\old.dll".to_owned()
         ]));
         let _ = query_os_readiness_telemetry();
+        assert_eq!(
+            canonical_power_scheme_label("{381B4222-F694-41F0-9685-FF5BB260DF2E}"),
+            "Balanced"
+        );
+        assert_eq!(
+            canonical_power_scheme_label("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
+            "HighPerformance"
+        );
+        let _ = query_active_power_scheme_name();
     }
 }

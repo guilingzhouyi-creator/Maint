@@ -1,8 +1,8 @@
 use super::runtime_guards::{
-    build_governor_spike_record, govern_inference_daemon, govern_wsl_idle, hours_since, load_state,
-    minutes_since, process_age_minutes, prune_orphans_and_idle_daemons, reclaim_idle_working_sets,
-    run_temp_micro_hygiene, update_pid_trackers, GovernorOpts, GovernorSpikeInput,
-    GovernorTickReport, WsTrimExecCtx, WslHostContext,
+    build_governor_spike_record, govern_idle_eco_qos, govern_inference_daemon, govern_wsl_idle,
+    hours_since, load_state, minutes_since, process_age_minutes, prune_orphans_and_idle_daemons,
+    reclaim_idle_working_sets, run_temp_micro_hygiene, update_pid_trackers, GovernorOpts,
+    GovernorSpikeInput, GovernorTickReport, WsTrimExecCtx, WslHostContext,
 };
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
@@ -16,6 +16,7 @@ use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
+use maint_win32::memory_pdh::query_visible_window_pids;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists, round_n,
@@ -110,6 +111,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 orphans_pruned: 0,
                 ws_trimmed_count: 0,
                 ws_trimmed_mb: 0.0,
+                eco_throttled_count: 0,
+                eco_restored_count: 0,
                 wsl_reclaimed_mb: wsl_action.1,
                 mem_rescue_signaled: false,
                 temp_hygiene_mb: 0.0,
@@ -279,6 +282,16 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 data: None,
             });
         }
+        let visible_pids = query_visible_window_pids();
+        let (eco_throttled_count, eco_restored_count) = govern_idle_eco_qos(
+            &policy,
+            &procs_soa,
+            &perf_rates.activity_by_pid,
+            &mut state,
+            pwr_idle.foreground_pid,
+            &visible_pids,
+            opts.dry_run,
+        );
         let temp_hyg_mb = run_temp_micro_hygiene(&policy, &procs_soa, &mut state, opts.dry_run);
         let leak_alerts = update_pid_trackers(&policy, &procs_soa, &mut state, &now_iso);
         let (wsl_action, wsl_reclaimed_mb) = if opts.skip_wsl {
@@ -1069,6 +1082,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             orphans_pruned,
             ws_trimmed_count,
             ws_trimmed_mb,
+            eco_throttled_count,
+            eco_restored_count,
             wsl_reclaimed_mb,
             mem_rescue_signaled,
             temp_hygiene_mb: temp_hyg_mb,

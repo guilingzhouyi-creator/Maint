@@ -43,6 +43,7 @@ pub(crate) struct DeployOpts {
     pub rollback: bool,
     pub force_restart_daemons: bool,
     pub no_auto_rollback: bool,
+    pub ignore_pending_reboot: bool,
     pub dry_run: bool,
 }
 
@@ -64,6 +65,40 @@ pub(crate) struct DeployReport {
     pub uac: Option<UacDoneReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyProdReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Evaluate OS pending reboot readiness before running deploy / servicing steps.
+/// Returns `(warnings, blocking_reason)` separating routine advisory notices from high-risk guards.
+pub(crate) fn evaluate_pending_reboot_guard(
+    pending_reboot: bool,
+    has_high_risk_os_ops: bool,
+    ignore_pending_reboot: bool,
+) -> (Vec<String>, Option<String>) {
+    if !pending_reboot {
+        return (Vec::new(), None);
+    }
+    if ignore_pending_reboot {
+        return (
+            vec![
+                "OS reports pending reboot; proceeding due to --ignore-pending-reboot.".to_owned(),
+            ],
+            None,
+        );
+    }
+    if has_high_risk_os_ops {
+        return (
+            Vec::new(),
+            Some(
+                "OS reports pending reboot (CBS / Windows Update / PendingFileRenameOperations); reboot before running high-risk servicing operations or pass --ignore-pending-reboot".to_owned(),
+            ),
+        );
+    }
+    (
+        vec!["OS reports pending reboot (CBS / Windows Update / PendingFileRenameOperations); reboot recommended after deployment.".to_owned()],
+        None,
+    )
 }
 
 pub(crate) fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
@@ -403,6 +438,7 @@ pub(crate) fn run_deploy_rollback(
             plan,
             uac: None,
             verify: None,
+            warnings: Vec::new(),
         });
     }
 
@@ -484,6 +520,7 @@ pub(crate) fn run_deploy_rollback(
         plan,
         uac: Some(uac),
         verify: Some(verify),
+        warnings: Vec::new(),
     })
 }
 
@@ -496,6 +533,9 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             opts.dry_run,
         );
     }
+    let os_ready = maint_win32::query_os_readiness_telemetry();
+    let (deploy_warnings, _) =
+        evaluate_pending_reboot_guard(os_ready.pending_reboot, false, opts.ignore_pending_reboot);
 
     let cur_exe = std::env::current_exe()?;
     let source_bin_dir = opts
@@ -1055,6 +1095,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             plan,
             uac: None,
             verify: None,
+            warnings: deploy_warnings,
         });
     }
 
@@ -1183,6 +1224,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         plan,
         uac: Some(uac),
         verify: Some(verify),
+        warnings: deploy_warnings,
     })
 }
 
@@ -1432,5 +1474,23 @@ mod tests {
             crate::agent_ops::canonical_daemon_bin_name("maint.exe"),
             None
         );
+    }
+
+    #[test]
+    fn pending_reboot_guard_separates_advisory_warning_from_high_risk_block() {
+        let (w_clear, b_clear) = evaluate_pending_reboot_guard(false, true, false);
+        assert!(w_clear.is_empty() && b_clear.is_none());
+
+        let (w_routine, b_routine) = evaluate_pending_reboot_guard(true, false, false);
+        assert_eq!(w_routine.len(), 1);
+        assert!(b_routine.is_none());
+
+        let (w_high, b_high) = evaluate_pending_reboot_guard(true, true, false);
+        assert!(w_high.is_empty());
+        assert!(b_high.is_some());
+
+        let (w_ovr, b_ovr) = evaluate_pending_reboot_guard(true, true, true);
+        assert_eq!(w_ovr.len(), 1);
+        assert!(b_ovr.is_none());
     }
 }

@@ -105,6 +105,8 @@ pub struct WindowsOptimizationCapability {
     pub developer_mode_enabled: Option<bool>,
     #[serde(rename = "pendingReboot", default)]
     pub pending_reboot: bool,
+    #[serde(rename = "activePowerScheme", default)]
+    pub active_power_scheme: Option<String>,
 }
 
 /// Parse `%USERPROFILE%\.wslconfig` INI settings for generalized WSL2 memory/VHD optimization telemetry.

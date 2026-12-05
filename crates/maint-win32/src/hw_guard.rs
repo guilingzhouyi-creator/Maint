@@ -12,13 +12,18 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_IO_PRIORITY_HINT_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
+use windows_sys::Win32::System::Ioctl::{
+    NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme,
+    StorageDeviceProtocolSpecificProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
+};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, ProcessMemoryPriority, ProcessPowerThrottling,
-    SetProcessInformation, SetThreadPriority, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
-    MEMORY_PRIORITY_VERY_LOW, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    GetCurrentProcess, GetCurrentThread, OpenProcess, ProcessMemoryPriority,
+    ProcessPowerThrottling, SetProcessInformation, SetThreadPriority, MEMORY_PRIORITY_INFORMATION,
+    MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, THREAD_MODE_BACKGROUND_BEGIN,
+    THREAD_MODE_BACKGROUND_END,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -175,6 +180,69 @@ pub fn apply_file_very_low_io_priority(file: &std::fs::File) -> bool {
     }
 }
 
+struct OwnedProcHandle(HANDLE);
+
+impl Drop for OwnedProcHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: closes handle opened via `OpenProcess`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Toggle Windows 11 Efficiency Mode (EcoQoS + `MEMORY_PRIORITY_LOW`) for an external background PID.
+/// Returns `false` cleanly on protected/elevated processes without requesting elevated privileges.
+#[must_use]
+pub fn set_process_eco_qos_and_mem_priority(pid: u32, enable: bool) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    // SAFETY: `OpenProcess(PROCESS_SET_INFORMATION)` is scoped strictly to process QoS/memory hints.
+    let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    let _guard = OwnedProcHandle(h);
+    let p_state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enable {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    // SAFETY: `h` is a valid handle opened with `PROCESS_SET_INFORMATION`; `p_state` is initialized.
+    let qos_ok = unsafe {
+        SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&raw const p_state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        ) != 0
+    };
+    let mem_info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: if enable {
+            MEMORY_PRIORITY_LOW
+        } else {
+            MEMORY_PRIORITY_NORMAL
+        },
+    };
+    // SAFETY: best-effort memory priority hint paired with EcoQoS throttling.
+    let mem_ok = unsafe {
+        SetProcessInformation(
+            h,
+            ProcessMemoryPriority,
+            (&raw const mem_info).cast(),
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        ) != 0
+    };
+    qos_ok || mem_ok
+}
+
 static WIN32_MAX_SCAN_WORKERS: AtomicUsize = AtomicUsize::new(4);
 static WIN32_BG_IO_PRIORITY: AtomicBool = AtomicBool::new(true);
 
@@ -196,6 +264,137 @@ pub fn win32_scan_hints() -> (usize, bool) {
 type NvmeTempCache = RwLock<Option<(Instant, Option<i64>)>>;
 static NVME_TEMP_CACHE: OnceLock<NvmeTempCache> = OnceLock::new();
 static NVME_REFRESH_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+/// Direct NVMe SMART Health Log (Log Page `0x02`) snapshot via `IOCTL_STORAGE_QUERY_PROPERTY`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvmeSmartHealthSample {
+    pub temperature_c: Option<i64>,
+    pub wear_pct: Option<u64>,
+    pub power_on_hours: Option<u64>,
+    pub media_errors: Option<u64>,
+}
+
+/// Parse 512-byte NVMe SMART / Health Information Log (NVMe Spec Log Page `0x02`).
+#[must_use]
+pub fn parse_nvme_health_info_log(buf: &[u8]) -> Option<NvmeSmartHealthSample> {
+    if buf.len() < 192 {
+        return None;
+    }
+    let kelvin = u16::from_le_bytes([buf[1], buf[2]]);
+    let temperature_c = if kelvin > 200 {
+        let c = i64::from(kelvin) - 273;
+        ((-20..=125).contains(&c) && c != 0).then_some(c)
+    } else {
+        None
+    };
+    let wear_pct = Some(u64::from(buf[5]));
+    let mut poh_bytes = [0u8; 16];
+    poh_bytes.copy_from_slice(&buf[128..144]);
+    let poh_u128 = u128::from_le_bytes(poh_bytes);
+    let power_on_hours = u64::try_from(poh_u128).ok();
+    let mut err_bytes = [0u8; 16];
+    err_bytes.copy_from_slice(&buf[160..176]);
+    let err_u128 = u128::from_le_bytes(err_bytes);
+    let media_errors = u64::try_from(err_u128).ok();
+    Some(NvmeSmartHealthSample {
+        temperature_c,
+        wear_pct,
+        power_on_hours,
+        media_errors,
+    })
+}
+
+/// Query NVMe SMART Health Log (`0x02`) directly over `\\.\PhysicalDrive{drive_idx}` without WMI overhead.
+#[must_use]
+pub fn probe_nvme_smart_ioctl_by_drive(drive_idx: u32) -> Option<NvmeSmartHealthSample> {
+    #[repr(C)]
+    struct NvmeLogQuery {
+        query_prefix: [u32; 2], // PropertyId, QueryType matching STORAGE_PROPERTY_QUERY up to AdditionalParameters
+        protocol: STORAGE_PROTOCOL_SPECIFIC_DATA,
+        payload: [u8; 512],
+    }
+
+    let proto_sz = std::mem::size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32;
+    let mut req = NvmeLogQuery {
+        query_prefix: [
+            StorageDeviceProtocolSpecificProperty as u32,
+            PropertyStandardQuery as u32,
+        ],
+        protocol: STORAGE_PROTOCOL_SPECIFIC_DATA {
+            ProtocolType: ProtocolTypeNvme,
+            DataType: NVMeDataTypeLogPage as u32,
+            ProtocolDataRequestValue: 2, // NVMe Log Page 0x02: SMART / Health Information
+            ProtocolDataRequestSubValue: 0,
+            ProtocolDataOffset: proto_sz,
+            ProtocolDataLength: 512,
+            FixedProtocolReturnData: 0,
+            ProtocolDataRequestSubValue2: 0,
+            ProtocolDataRequestSubValue3: 0,
+            ProtocolDataRequestSubValue4: 0,
+        },
+        payload: [0u8; 512],
+    };
+    // Ensure compiler never trims unused `STORAGE_PROPERTY_QUERY` import mismatch.
+    const _: () = assert!(
+        std::mem::size_of::<STORAGE_PROPERTY_QUERY>() <= 16
+            && std::mem::offset_of!(STORAGE_PROPERTY_QUERY, AdditionalParameters) == 8
+    );
+
+    let dev = format!(r"\\.\PhysicalDrive{drive_idx}");
+    let w = to_wide_nul(std::path::Path::new(&dev));
+    // SAFETY: metadata-only open (`dwDesiredAccess = 0`) on physical drive for read-only storage property query.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return None;
+    }
+    let mut ret = 0u32;
+    let req_sz = std::mem::size_of::<NvmeLogQuery>() as u32;
+    // SAFETY: `req` holds contiguous `[PropertyId, QueryType, STORAGE_PROTOCOL_SPECIFIC_DATA, payload]`; in/out shares descriptor buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const req).cast(),
+            req_sz,
+            (&raw mut req).cast(),
+            req_sz,
+            &mut ret,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    // SAFETY: closes handle opened above.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if !ok {
+        return None;
+    }
+    let desc_hdr = std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
+    let data_off = req.protocol.ProtocolDataOffset as usize;
+    let data_len = req.protocol.ProtocolDataLength as usize;
+    let raw_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const req).cast::<u8>(),
+            (ret as usize).min(req_sz as usize),
+        )
+    };
+    let start = desc_hdr.saturating_add(data_off);
+    let end = start.saturating_add(data_len);
+    if data_len < 192 || end > raw_bytes.len() {
+        return None;
+    }
+    parse_nvme_health_info_log(&raw_bytes[start..end])
+}
 
 /// Primary sub-millisecond NVMe/disk thermal probe using `IOCTL_STORAGE_QUERY_PROPERTY`
 /// (`StorageDeviceTemperatureProperty = 49`) over `\\.\PhysicalDrive0..7` (no WMI overhead).
@@ -340,5 +539,32 @@ mod tests {
                 let _ = apply_file_very_low_io_priority(&f);
             }
         }
+    }
+
+    #[test]
+    fn nvme_health_log_parser_and_eco_qos_guard_reject_invalid_bounds() {
+        let mut raw = [0u8; 512];
+        // 318 K -> 45 C, wear 7%, 1234h power-on, 2 media errors.
+        let k_bytes = 318u16.to_le_bytes();
+        raw[1] = k_bytes[0];
+        raw[2] = k_bytes[1];
+        raw[5] = 7;
+        raw[128..144].copy_from_slice(&1234u128.to_le_bytes());
+        raw[160..176].copy_from_slice(&2u128.to_le_bytes());
+        let parsed = parse_nvme_health_info_log(&raw);
+        assert_eq!(
+            parsed,
+            Some(NvmeSmartHealthSample {
+                temperature_c: Some(45),
+                wear_pct: Some(7),
+                power_on_hours: Some(1234),
+                media_errors: Some(2),
+            })
+        );
+        assert_eq!(parse_nvme_health_info_log(&raw[..64]), None);
+        assert!(!set_process_eco_qos_and_mem_priority(0, true));
+        assert!(!set_process_eco_qos_and_mem_priority(4, false));
+        let self_pid = std::process::id();
+        let _ = set_process_eco_qos_and_mem_priority(self_pid, false);
     }
 }

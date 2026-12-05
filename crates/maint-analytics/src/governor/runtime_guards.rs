@@ -6,6 +6,7 @@ use maint_core::config::{expand_env_vars, Policy, WslGovCfg};
 use maint_win32::filesystem_ntfs::{
     is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
+use maint_win32::hw_guard::set_process_eco_qos_and_mem_priority;
 use maint_win32::memory_pdh::{
     query_process_command_line, query_visible_window_pids, round_n, terminate_process_pid,
     trim_process_working_set_measured, MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
@@ -87,6 +88,8 @@ pub struct GovernorState {
     pub last_checked_utc: Option<String>,
     #[serde(rename = "pidTrackers")]
     pub pid_trackers: BTreeMap<String, maint_core::BoundedRing<PidSamplePoint, 12>>,
+    #[serde(rename = "ecoThrottledPids")]
+    pub eco_throttled_pids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +122,10 @@ pub struct GovernorTickReport {
     pub ws_trimmed_count: usize,
     #[serde(rename = "wsTrimmedMb")]
     pub ws_trimmed_mb: f64,
+    #[serde(rename = "ecoThrottledCount")]
+    pub eco_throttled_count: usize,
+    #[serde(rename = "ecoRestoredCount")]
+    pub eco_restored_count: usize,
     #[serde(rename = "wslReclaimedMb")]
     pub wsl_reclaimed_mb: f64,
     #[serde(rename = "memRescueSignaled")]
@@ -783,6 +790,145 @@ pub(super) fn reclaim_idle_working_sets(
         }
     }
     (trimmed, round_n(freed_mb, 1), labels)
+}
+
+fn parse_pid_key(k: &str) -> Option<(u32, u64)> {
+    let (p, ft) = k.split_once('|')?;
+    Some((p.parse::<u32>().ok()?, ft.parse::<u64>().ok()?))
+}
+
+/// Bidirectionally govern external background PIDs with Windows EcoQoS + `MEMORY_PRIORITY_LOW`:
+/// restores any tracked PID that exited, resumed CPU/IO activity, became visible/foreground, or
+/// when `enable_idle_eco_qos` is disabled; only applies EcoQoS to conservative idle candidates.
+pub(super) fn govern_idle_eco_qos(
+    policy: &Policy,
+    procs: &ProcessTableSoA,
+    proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
+    state: &mut GovernorState,
+    foreground_pid: Option<u32>,
+    visible_pids: &HashSet<u32>,
+    dry_run: bool,
+) -> (usize, usize) {
+    let mut row_by_pid: maint_core::FastHashMap<u32, usize> =
+        maint_core::FastHashMap::with_capacity_and_hasher(procs.len(), Default::default());
+    let mut ppid_by_pid: maint_core::FastHashMap<u32, u32> =
+        maint_core::FastHashMap::with_capacity_and_hasher(procs.len(), Default::default());
+    for i in 0..procs.len() {
+        row_by_pid.insert(procs.pids[i], i);
+        ppid_by_pid.insert(procs.pids[i], procs.ppids[i]);
+    }
+    let is_protected_tree = |pid: u32| -> bool {
+        if foreground_pid == Some(pid) || visible_pids.contains(&pid) {
+            return true;
+        }
+        if let Some(ppid) = ppid_by_pid.get(&pid).copied().filter(|&p| p > 4) {
+            if foreground_pid == Some(ppid) || visible_pids.contains(&ppid) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut restored_count = 0usize;
+    let enabled = policy.runtime_monitoring.enable_idle_eco_qos;
+    let mut kept_keys = Vec::with_capacity(state.eco_throttled_pids.len());
+    for key in state.eco_throttled_pids.drain(..) {
+        let Some((pid, ft)) = parse_pid_key(&key) else {
+            continue;
+        };
+        let Some(&idx) = row_by_pid.get(&pid) else {
+            continue;
+        };
+        if procs.create_filetime_100ns[idx] != ft {
+            continue; // PID was recycled by the OS; never modify an unrelated process
+        }
+        let active = proc_activity.get(&pid).is_some_and(|act| {
+            act.cpu_pct >= 0.2 || act.io_mb_sec >= 0.05 || act.faults_per_sec >= 25.0
+        });
+        if !enabled || active || is_protected_tree(pid) {
+            if dry_run || set_process_eco_qos_and_mem_priority(pid, false) {
+                restored_count += 1;
+            }
+        } else {
+            kept_keys.push(key);
+        }
+    }
+    state.eco_throttled_pids = kept_keys;
+
+    if !enabled {
+        return (0, restored_count);
+    }
+
+    let target_filters: Vec<String> = policy
+        .runtime_monitoring
+        .eco_qos_target_names
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let self_pid = std::process::id();
+    let protected = ProtectedProcSet::new(policy);
+    let min_age_m = policy
+        .runtime_monitoring
+        .resolved_ws_trim_min_idle_minutes();
+    let max_pids = policy
+        .runtime_monitoring
+        .resolved_ws_trim_max_pids_per_tick();
+    let mut throttled_count = 0usize;
+
+    for i in 0..procs.len() {
+        if throttled_count >= max_pids {
+            break;
+        }
+        let pid = procs.pids[i];
+        if pid <= 4 || pid == self_pid || is_protected_tree(pid) {
+            continue;
+        }
+        let name_lower = procs.names_lower[i].as_str();
+        if name_lower.contains("vmmem") || protected.matches(name_lower) {
+            continue;
+        }
+        if !target_filters.is_empty()
+            && !target_filters
+                .iter()
+                .any(|f| name_lower == f || name_lower.starts_with(f))
+        {
+            continue;
+        }
+        let state_key = format!("{pid}|{}", procs.create_filetime_100ns[i]);
+        if state.eco_throttled_pids.iter().any(|k| k == &state_key) {
+            continue;
+        }
+        if process_age_minutes(procs.create_filetime_100ns[i]) < min_age_m {
+            continue;
+        }
+        let Some(act) = proc_activity.get(&pid) else {
+            continue;
+        };
+        if act.cpu_pct >= 0.2 || act.io_mb_sec >= 0.05 || act.faults_per_sec >= 25.0 {
+            continue;
+        }
+        if !dry_run && set_process_eco_qos_and_mem_priority(pid, true) {
+            state.eco_throttled_pids.push(state_key);
+            throttled_count += 1;
+        } else if dry_run {
+            throttled_count += 1;
+        }
+    }
+    (throttled_count, restored_count)
+}
+
+/// Restore normal QoS & memory priority for every tracked process before daemon exit.
+pub fn release_all_eco_throttled_pids(state: &mut GovernorState) -> usize {
+    let mut restored = 0usize;
+    for key in state.eco_throttled_pids.drain(..) {
+        if let Some((pid, _)) = parse_pid_key(&key) {
+            if set_process_eco_qos_and_mem_priority(pid, false) {
+                restored += 1;
+            }
+        }
+    }
+    restored
 }
 
 pub(super) fn run_temp_micro_hygiene(

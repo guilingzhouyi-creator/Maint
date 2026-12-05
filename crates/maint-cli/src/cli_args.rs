@@ -325,6 +325,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         proxy_hardening: bool,
         #[arg(long)]
+        enable_long_paths: bool,
+        #[arg(long)]
         git_commit_msg: Option<String>,
         #[arg(long)]
         manual_log_note: Option<String>,
@@ -372,6 +374,8 @@ pub(crate) enum Cmd {
         force_restart_daemons: bool,
         #[arg(long)]
         no_auto_rollback: bool,
+        #[arg(long)]
+        ignore_pending_reboot: bool,
     },
     #[cfg(feature = "dev-ops")]
     /// Increment three-part SemVer (auto PATCH or explicit MINOR/MAJOR), verify, build stripped PE32+ bins, and package ZIP + SHA256SUMS

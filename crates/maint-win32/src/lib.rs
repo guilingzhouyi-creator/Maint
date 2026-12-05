@@ -46,13 +46,14 @@ pub use filesystem_ntfs::{
     is_rotational_disk, open_file_sequential_read, punch_zero_ranges_sparse, query_drive_free_gb,
     query_file_first_lcn, query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
     query_volume_cluster_bytes, remove_tree_safe, sample_dir_hardlink_sharing,
-    schedule_delete_on_reboot, stat_file_physical, walk_files_worksteal, CasLinkSample,
-    DirFilterPredicate, DirStats, KernelDirScanOpts, PhysicalFileStat, VolumeSpaceInfo,
-    WalkFileMeta,
+    schedule_delete_on_reboot, stat_file_physical, trim_file_allocated_ranges,
+    walk_files_worksteal, CasLinkSample, DirFilterPredicate, DirStats, KernelDirScanOpts,
+    PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
 };
 pub use hw_guard::{
-    apply_file_very_low_io_priority, query_max_nvme_temp_c_cached, update_win32_scan_hints,
-    win32_scan_hints, BackgroundThreadPriorityGuard, ProcessEcoQosGuard,
+    apply_file_very_low_io_priority, parse_nvme_health_info_log, probe_nvme_smart_ioctl_by_drive,
+    query_max_nvme_temp_c_cached, set_process_eco_qos_and_mem_priority, update_win32_scan_hints,
+    win32_scan_hints, BackgroundThreadPriorityGuard, NvmeSmartHealthSample, ProcessEcoQosGuard,
     ProcessMemoryPriorityGuard,
 };
 pub use lock_probe::{query_locking_processes, LockingProcessInfo};
@@ -114,7 +115,8 @@ pub use simd_utf16::{
 };
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, TelemetryPipeListener, Win32LockPort};
 pub use sys_info::{
-    enable_ctrl_c_handler, find_path_executables, install_shutdown_event, query_defender_telemetry,
+    canonical_power_scheme_label, enable_ctrl_c_handler, find_path_executables,
+    install_shutdown_event, query_active_power_scheme_name, query_defender_telemetry,
     query_hiberboot_enabled, query_os_boot_and_uptime, query_os_readiness_telemetry,
     query_pagefile_usage, query_recent_system_events, query_sysmain_state,
     query_system_events_with, scan_path_executable_collisions,
