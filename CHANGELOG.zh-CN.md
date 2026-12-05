@@ -6,9 +6,15 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-05
+
 ### 新增能力（Added）
 - **跨代理泛化动态探测、`icu.dll` 通用时区联动、工具链时区探针覆写与防抖动断路器（`auto_proxy`）**：解除 `maintd-user` / `maintd-sys` 对 ProxyBridge 与 Clash 进程名的强制绑定，新增多协议代理/TUN 运行时动态发现（`discover_active_proxy_runtime`、`ProxyTransportKind`：`Http`/`Socks5`/`Mixed`/`Pac`/`TunnelOrDirect`）、支持 IPv4/IPv6/域名与 `Transfer-Encoding: chunked` 解码的纯 Rust RFC 1928 `socks5_http_get` 与三模式 `probe_exit_geoip`（`ExitInfo`）、`IpInterfaceWatcher` 网络接口瞬时重探唤醒、`C:\Windows\System32\icu.dll` 全量 IANA↔Windows 时区双向映射（`resolve_iana_to_windows_tz`），以及中权限借道高权限 `maintd-sys`（`Global\MaintSysTzSync` + `state\tz-sync-request.json`）跨权限同步系统时区。新增无厂商绑定预设 `auto_proxy`（同步接入首次安装 `NetworkManagementDisclosure`、`init` 与 MCP `maint_net_config`）、切换防抖滞回与滑动窗口断路器 `TzSwitchStabilizer`（防止频繁切节点触发时区/Locale 震荡）、两层工具链时区冲突探针与自动覆写（`evaluate_tz_conflicts_for_mode`、`HKCU\Environment\TZ`/`WSLENV`/`/etc/timezone` 巡检及显式 `maint tz-probe [--deep]`、MCP `maint_inspect("tz_probe")` 与审计字段 `toolchainTzProbe`/`activeProxyRuntime`），并通过 `state\env-tz-baseline.json` 在代理退出、切回中立模式、守护退出与 `maint doh restore --full` 时无损还原 OS 时区、Locale/`Geo\Nation`、`HKCU\Environment\TZ` 与 WSL 时区。
 - **面向 Agent 高可读低 Token 日志体系与 `NET` 签名聚类（`maint_reports`）**：仅在关键状态跃迁与修复时写入结构化 `MaintEvent`（`proxy_runtime_up`、`proxy_runtime_down`、`tz_commit`、`tz_flap_circuit_open`、`toolchain_tz_conflict_repaired`、`tz_baseline_restored`、`sys_tz_sync`）并消除稳态/过渡日志刷屏；在 `redaction` 将网络/时区事件收敛至 `NET` 域并折叠动态非环回 IPv4（`<IP>`）与冷却/端口数值以确保同一异常原因跨出口 IP 聚合为单簇；新增 `format_logs_agent_summary_value` 省略空数组/零告警域并压缩单瞬时跨度，同时在 MCP `maint_reports(kind="logs")` 开放 `section="agent"|"trace"`、`domain`/`level`/`component`/`opId` 过滤与默认 `compact=true` 输出。
+
+- **network,tz,logs**: add vendor-agnostic proxy/TUN discovery, ICU timezone cascade, anti-flap breaker, and agent-compact logging (`bd5d956`)
+  - Add ProxyTransportKind (Http/Socks5/Mixed/Pac/TunnelOrDirect) dynamic proxy discovery, pure-Rust RFC 1928 socks5_http_get (IPv4/IPv6 + chunked HTTP), IpInterfaceWatcher instant wake, Windows icu.dll IANA<->Windows TZ lookup, High-IL maintd-sys Global\\MaintSysTzSync delegation, TzSwitchStabilizer hysteresis + circuit breaker, EnvTzBaseline capture/restore, maint tz-probe [--deep] / MCP tz_probe & auto_proxy preset, and agent-compact NET log clustering.
+  - Verified: cargo fmt --check, dual clippy -D warnings, 230/230 workspace tests, docs-verify (47 files, 214/214), changelog lint, tz-probe --deep, and report logs --agent-summary.
 
 ### 问题修复（Fixed）
 - **修复无 ProxyBridge 场景下 `CON-PORT-04` 误报及后台时区修复边界**：在 `NetworkSectionReport` 新增 `proxyBridgeExpected`，避免 `auto_proxy`/`local_ports` 等非桥接代理在 `CON-PORT-04` 误判离线，并在 `Quick`/`Network` 域直报 `toolchainTzProbe` 活跃时区冲突；守护后台纠偏屏蔽父进程继承 `TZ` 变量并遵循 `toolchain_tz_override` 开关；对挂起中的 `tz-sync-request.json` 去重避免重复唤醒高权限进程，同时完善 `::1` 纯 IPv6 回环监听与 `nekobox`/`hiddify`/`v2ray`/`xray` TUN 适配器识别。
