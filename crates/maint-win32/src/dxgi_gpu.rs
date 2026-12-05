@@ -2,8 +2,10 @@ use crate::constants::REG_DISPLAY_CLASS_SUBKEY;
 use crate::os_env::wide_slice_to_string;
 use crate::wmi_storage::{query_video_controllers, VideoAdapterStatus};
 use std::collections::BTreeMap;
+use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
@@ -73,11 +75,30 @@ pub fn query_video_adapters_fast() -> Vec<VideoAdapterStatus> {
                 })
                 .unwrap_or_default();
             let vram_mb = (desc.DedicatedVideoMemory as f64 / 1_048_576.0).round() as u64;
+            let (vram_used_mb, vram_budget_mb) = adapter
+                .cast::<IDXGIAdapter3>()
+                .ok()
+                .and_then(|a3| {
+                    let mut mem = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    // SAFETY: `a3` is a valid `IDXGIAdapter3` COM interface; `mem` is stack-allocated.
+                    unsafe { a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut mem) }
+                        .ok()
+                        .filter(|_| mem.Budget > 0)
+                        .map(|_| {
+                            (
+                                Some((mem.CurrentUsage as f64 / 1_048_576.0).round() as u64),
+                                Some((mem.Budget as f64 / 1_048_576.0).round() as u64),
+                            )
+                        })
+                })
+                .unwrap_or((None, None));
             out.push(VideoAdapterStatus {
                 name,
                 driver,
                 status: "OK".to_owned(),
                 vram_mb,
+                vram_used_mb,
+                vram_budget_mb,
             });
         }
     }
@@ -96,6 +117,10 @@ mod tests {
         let adapters = query_video_adapters_fast();
         for a in &adapters {
             assert!(!a.name.trim().is_empty());
+            if let Some(budget) = a.vram_budget_mb {
+                assert!(budget > 0);
+                assert!(a.vram_used_mb.is_some());
+            }
         }
     }
 }

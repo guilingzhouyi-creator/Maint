@@ -457,10 +457,23 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .iter()
             .filter(|a| !a.status.eq_ignore_ascii_case("OK"))
             .count();
+        let dxgi_max_vram_pct = adapters_v
+            .iter()
+            .filter_map(|a| match (a.vram_used_mb, a.vram_budget_mb) {
+                (Some(used), Some(budget)) if budget > 0 => {
+                    Some((used as f64 / budget as f64) * 100.0)
+                }
+                _ => None,
+            })
+            .fold(None::<f64>, |acc, pct| {
+                Some(acc.map_or(pct, |prev| prev.max(pct)))
+            });
         let gpu_ok = bad_adp == 0
-            && nv
-                .as_ref()
-                .is_none_or(|n| f64::from(n.temp_c) < gpu_warn_c && n.vram_used_pct < vram_warn);
+            && if let Some(n) = nv.as_ref() {
+                f64::from(n.temp_c) < gpu_warn_c && n.vram_used_pct < vram_warn
+            } else {
+                dxgi_max_vram_pct.is_none_or(|pct| pct < vram_warn)
+            };
         let gpu_esc = nv
             .as_ref()
             .is_some_and(|n| f64::from(n.temp_c) >= gpu_high_c)
@@ -469,12 +482,16 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .as_ref()
             .map(|n| n.temp_c.to_string())
             .unwrap_or_else(|| "n/a".to_owned());
-        emit(
-            "CON-GPU-01",
-            gpu_ok,
-            gpu_esc,
-            format!("Temp={temp_disp}C, BadAdp={bad_adp}"),
-        );
+        let detail = if nv.is_none() {
+            if let Some(pct) = dxgi_max_vram_pct {
+                format!("Temp={temp_disp}C, Vram={pct:.0}%, BadAdp={bad_adp}")
+            } else {
+                format!("Temp={temp_disp}C, BadAdp={bad_adp}")
+            }
+        } else {
+            format!("Temp={temp_disp}C, BadAdp={bad_adp}")
+        };
+        emit("CON-GPU-01", gpu_ok, gpu_esc, detail);
 
         let disk_q_lim = policy.thresholds.resolved_m9_disk_queue_warn();
         let disk_lat_lim = policy.thresholds.resolved_m9_disk_latency_warn_ms();

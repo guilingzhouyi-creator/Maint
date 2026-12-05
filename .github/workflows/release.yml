@@ -64,11 +64,6 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo registry & release builds
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-win64
-
       - name: Verify release tag SemVer, annotated tag object, and Cargo/CHANGELOG parity
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh

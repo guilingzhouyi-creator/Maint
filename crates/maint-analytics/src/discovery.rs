@@ -17,7 +17,9 @@ use maint_win32::memory_pdh::{
 use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
-use maint_win32::sys_info::{find_path_executables, query_defender_telemetry};
+use maint_win32::sys_info::{
+    find_path_executables, query_defender_telemetry, query_os_readiness_telemetry,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -353,6 +355,7 @@ pub fn probe_capabilities(
     toolchains.sort();
 
     let defender = query_defender_telemetry();
+    let os_ready = query_os_readiness_telemetry();
     let mem_comp_running = procs_soa
         .names_lower
         .iter()
@@ -374,6 +377,9 @@ pub fn probe_capabilities(
         wsl_config_present,
         wsl_auto_memory_reclaim,
         wsl_sparse_vhd_configured,
+        long_paths_enabled: os_ready.long_paths_enabled,
+        developer_mode_enabled: os_ready.developer_mode_enabled,
+        pending_reboot: os_ready.pending_reboot,
     };
 
     build_capability_registry(ProbeSnapshot {

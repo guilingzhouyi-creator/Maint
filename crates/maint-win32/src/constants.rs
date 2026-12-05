@@ -158,5 +158,13 @@ pub const REG_SESSION_ENV_SUBKEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 pub const REG_RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 pub const REG_RUNONCE_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
+pub const REG_FILESYSTEM_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\FileSystem";
+pub const REG_APPMODEL_UNLOCK_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
+pub const REG_CBS_REBOOT_PENDING_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending";
+pub const REG_WU_REBOOT_REQUIRED_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
+pub const REG_SESSION_MANAGER_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
 /// Neutral past calendar anchor date used in Task Scheduler `<StartBoundary>` triggers.
 pub const DEFAULT_TASK_START_DATE: &str = "2025-01-01";

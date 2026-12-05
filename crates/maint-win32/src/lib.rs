@@ -115,11 +115,12 @@ pub use simd_utf16::{
 pub use sync::{with_named_mutex, NamedEvent, NamedMutex, TelemetryPipeListener, Win32LockPort};
 pub use sys_info::{
     enable_ctrl_c_handler, find_path_executables, install_shutdown_event, query_defender_telemetry,
-    query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage,
-    query_recent_system_events, query_sysmain_state, query_system_events_with,
-    scan_path_executable_collisions, scan_path_executable_collisions_with, shell_execute_elevated,
-    stop_requested, DefenderTelemetry, EventChannelQuerySpec, EventLogSample, PathCollisionGroup,
-    PathShadowAudit, ReliabilityEventSummary,
+    query_hiberboot_enabled, query_os_boot_and_uptime, query_os_readiness_telemetry,
+    query_pagefile_usage, query_recent_system_events, query_sysmain_state,
+    query_system_events_with, scan_path_executable_collisions,
+    scan_path_executable_collisions_with, shell_execute_elevated, stop_requested,
+    DefenderTelemetry, EventChannelQuerySpec, EventLogSample, OsReadinessTelemetry,
+    PathCollisionGroup, PathShadowAudit, ReliabilityEventSummary,
 };
 pub use sys_store_audit::{
     collect_active_class_inf_names, collect_registered_msi_packages, diff_orphaned_msi_files,

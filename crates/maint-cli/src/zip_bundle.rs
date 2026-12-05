@@ -204,7 +204,7 @@ mod tests {
         let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
         assert_eq!(uncomp_sz, sample.len());
         let name = String::from_utf8_lossy(&bytes[30..30 + name_len]);
-        assert_eq!(name, "pc-maint-v0.2.0/bin/hello.txt");
+        assert_eq!(name, "maint-v0.2.0/bin/hello.txt");
 
         let payload_start = 30 + name_len;
         let payload = &bytes[payload_start..payload_start + comp_sz];

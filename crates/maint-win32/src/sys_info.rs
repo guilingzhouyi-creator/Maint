@@ -1,6 +1,8 @@
 use crate::constants::{
-    REG_DEFENDER_EXCL_PATHS_SUBKEY, REG_DEFENDER_EXCL_PROCS_SUBKEY, REG_DEFENDER_RTP_SUBKEY,
-    REG_DEFENDER_SCAN_SUBKEY, REG_SESSION_POWER_SUBKEY, REG_SYSMAIN_SERVICE_SUBKEY,
+    REG_APPMODEL_UNLOCK_SUBKEY, REG_CBS_REBOOT_PENDING_SUBKEY, REG_DEFENDER_EXCL_PATHS_SUBKEY,
+    REG_DEFENDER_EXCL_PROCS_SUBKEY, REG_DEFENDER_RTP_SUBKEY, REG_DEFENDER_SCAN_SUBKEY,
+    REG_FILESYSTEM_SUBKEY, REG_SESSION_MANAGER_SUBKEY, REG_SESSION_POWER_SUBKEY,
+    REG_SYSMAIN_SERVICE_SUBKEY, REG_WU_REBOOT_REQUIRED_SUBKEY,
 };
 use crate::memory_pdh::round_n;
 use crate::network_win::{query_service_state, WinServiceState};
@@ -31,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, MSG, SW_SHOWNORMAL, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
     WNDCLASSEXW, WS_OVERLAPPED,
 };
-use winreg::enums::HKEY_LOCAL_MACHINE;
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
 const SYSTEM_PAGEFILE_INFORMATION_CLASS: SYSTEM_INFORMATION_CLASS = 18;
@@ -496,6 +498,57 @@ pub fn query_defender_telemetry() -> DefenderTelemetry {
     out
 }
 
+/// Read-only OS developer & servicing readiness signals (LongPaths, Developer Mode, Pending Reboot).
+#[derive(Debug, Clone, Default)]
+pub struct OsReadinessTelemetry {
+    pub long_paths_enabled: Option<bool>,
+    pub developer_mode_enabled: Option<bool>,
+    pub pending_reboot: bool,
+}
+
+#[must_use]
+pub fn is_pending_file_rename_nonempty(entries: &[String]) -> bool {
+    entries.iter().any(|s| !s.trim().is_empty())
+}
+
+/// Probe Win32 long paths, Developer Mode, and CBS/Windows Update/Session Manager pending reboot flags.
+#[must_use]
+pub fn query_os_readiness_telemetry() -> OsReadinessTelemetry {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let long_paths_enabled = hklm
+        .open_subkey_with_flags(REG_FILESYSTEM_SUBKEY, KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("LongPathsEnabled").ok())
+        .map(|v| v != 0);
+    let developer_mode_enabled = hklm
+        .open_subkey_with_flags(REG_APPMODEL_UNLOCK_SUBKEY, KEY_READ)
+        .ok()
+        .and_then(|k| {
+            k.get_value::<u32, _>("AllowDevelopmentWithoutDevLicense")
+                .ok()
+        })
+        .map(|v| v != 0);
+    let cbs_pending = hklm
+        .open_subkey_with_flags(REG_CBS_REBOOT_PENDING_SUBKEY, KEY_READ)
+        .is_ok();
+    let wu_pending = hklm
+        .open_subkey_with_flags(REG_WU_REBOOT_REQUIRED_SUBKEY, KEY_READ)
+        .is_ok();
+    let rename_pending = hklm
+        .open_subkey_with_flags(REG_SESSION_MANAGER_SUBKEY, KEY_READ)
+        .ok()
+        .and_then(|k| {
+            k.get_value::<Vec<String>, _>("PendingFileRenameOperations")
+                .ok()
+        })
+        .is_some_and(|entries| is_pending_file_rename_nonempty(&entries));
+    OsReadinessTelemetry {
+        long_paths_enabled,
+        developer_mode_enabled,
+        pending_reboot: cbs_pending || wu_pending || rename_pending,
+    }
+}
+
 /// Launch `exe` with `runas` UAC elevation via `ShellExecuteExW` and return child exit code after bounded wait.
 pub fn shell_execute_elevated(exe: &Path, args: &str, timeout_ms: u32) -> Result<i32> {
     let mut wverb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
@@ -924,5 +977,19 @@ mod tests {
         if !reg_procs_readable {
             assert_ne!(tel.exclusion_procs_count, Some(0));
         }
+    }
+
+    #[test]
+    fn os_readiness_telemetry_and_rename_helper_behave_deterministically() {
+        assert!(!is_pending_file_rename_nonempty(&[]));
+        assert!(!is_pending_file_rename_nonempty(&[
+            "".to_owned(),
+            "  ".to_owned()
+        ]));
+        assert!(is_pending_file_rename_nonempty(&[
+            "".to_owned(),
+            r"\??\C:\temp\old.dll".to_owned()
+        ]));
+        let _ = query_os_readiness_telemetry();
     }
 }

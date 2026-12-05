@@ -373,6 +373,34 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
                     "warnings",
                 ],
             ),
+            (
+                "cargo-clippy-user-daemon",
+                vec![
+                    "clippy",
+                    "-p",
+                    "maintd-user",
+                    "--features",
+                    "mimalloc-alloc",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
+                "cargo-clippy-sys-daemon",
+                vec![
+                    "clippy",
+                    "-p",
+                    "maintd-sys",
+                    "--features",
+                    "mimalloc-alloc",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
         ] {
             checks.push(run_step_cmd(&root, label, "cargo", &extra_args)?);
         }
@@ -399,6 +427,48 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
             "cargo",
             &["test", "--doc", "--workspace"],
         )?);
+        if full {
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-test-analytics-minimal",
+                "cargo",
+                &[
+                    "test",
+                    "-p",
+                    "maint-analytics",
+                    "--no-default-features",
+                    "--lib",
+                ],
+            )?);
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-nextest-cli-testing",
+                "cargo",
+                &[
+                    "nextest",
+                    "run",
+                    "-p",
+                    "maint-cli",
+                    "--features",
+                    "testing",
+                    "--no-fail-fast",
+                ],
+            )?);
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-nextest-cli-devops",
+                "cargo",
+                &[
+                    "nextest",
+                    "run",
+                    "-p",
+                    "maint-cli",
+                    "--features",
+                    "dev-ops",
+                    "--no-fail-fast",
+                ],
+            )?);
+        }
     } else {
         checks.push(run_step_cmd(
             &root,

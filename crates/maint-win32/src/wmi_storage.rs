@@ -49,6 +49,10 @@ pub struct VideoAdapterStatus {
     pub driver: String,
     pub status: String,
     pub vram_mb: u64,
+    #[serde(rename = "vramUsedMb", skip_serializing_if = "Option::is_none")]
+    pub vram_used_mb: Option<u64>,
+    #[serde(rename = "vramBudgetMb", skip_serializing_if = "Option::is_none")]
+    pub vram_budget_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -572,6 +576,8 @@ pub fn query_video_controllers() -> Vec<VideoAdapterStatus> {
                     driver: get_prop_str(obj, "DriverVersion"),
                     status: get_prop_str(obj, "Status"),
                     vram_mb: (ram as f64 / 1_048_576.0).round() as u64,
+                    vram_used_mb: None,
+                    vram_budget_mb: None,
                 });
             }
         }

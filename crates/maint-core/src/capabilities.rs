@@ -99,6 +99,12 @@ pub struct WindowsOptimizationCapability {
     pub wsl_auto_memory_reclaim: Option<String>,
     #[serde(rename = "wslSparseVhdConfigured", default)]
     pub wsl_sparse_vhd_configured: Option<bool>,
+    #[serde(rename = "longPathsEnabled", default)]
+    pub long_paths_enabled: Option<bool>,
+    #[serde(rename = "developerModeEnabled", default)]
+    pub developer_mode_enabled: Option<bool>,
+    #[serde(rename = "pendingReboot", default)]
+    pub pending_reboot: bool,
 }
 
 /// Parse `%USERPROFILE%\.wslconfig` INI settings for generalized WSL2 memory/VHD optimization telemetry.
