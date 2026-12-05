@@ -7,13 +7,32 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-05
+
 ### Added
 - **Headless Open Telemetry Kernel & Standardized Wire Bus (`telemetry_digest`, `telemetry_push`)**: Enforced zero SVG/UI rendering inside `Maint` crates while introducing optional configurable-window multi-volume statistics (`telemetry_digest` / `deploy --with-statistics` / `maint digest [--export-spec <json|openmetrics|otlp-json>]` / `maint_reports(kind="digest")`, generic `byVolumeGb` attribution) paired with `maintd-user`'s open telemetry push/scrape bus: bounded **CNCF CloudEvents v1.0** `analytics/push-stream.jsonl`, opt-in loopback `127.0.0.1` HTTP/1.1 (**OpenMetrics 1.0** `/metrics`, **OTLP/HTTP JSON** `/v1/otlp/metrics`, **WHATWG SSE** `/v1/telemetry/{snapshot,series,schema,asyncapi,stream}` with per-boot Bearer auth & `Last-Event-ID`), Current-User SDDL Named Pipe `\\.\pipe\MaintTelemetryV1`, Webhooks, **JSON Schema 2020-12**, and **AsyncAPI 3.0**.
 - **Universal 7-Config Control Plane & MCP 2.0 `outputSchema` / Subscriptions (`maint config` / `maint_config`)**: Exposed RFC 6901 JSON Pointer (`list`/`get`/`schema`/`set`/`patch`/`reset_overlay`) management over all 7 core configuration targets (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`) writing atomically into `.local.json` overlays with automatic backups, immutable critical `protected_prefixes` & non-weakening safety bounds, `ConfigSnapshotCache` hot-reload, MCP `outputSchema` + `structuredContent`, and `resources/subscribe` (`notifications/resources/updated`).
 - **Silent Eco-Aware AutoGC, Dual-FS Hardlink Dedup & Runway Forecasting**: Added ReFS event-driven `RefsDirWatcher` (`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`), NTFS USN dirty-parent sampling, multi-ecosystem `GcRootsIndex` anchoring, `FileId` CAS hardlink physical accounting, measured WOF (`compress_file_wof_measured`), opted-in `immutable_dedup_roots` NTFS hardlink deduplication alongside ReFS CoW extent cloning, and multi-volume EMA `RunwayForecast`.
 
+- **telemetry,config,gc**: add headless open telemetry bus, 7-config control plane, and silent AutoGC (`d3f7f8f`)
+  - Enforce zero SVG/UI rendering inside Maint crates; add optional telemetry_digest, maint digest --export-spec, CNCF CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, WHATWG SSE, Current-User SDDL Named Pipe, JSON Schema 2020-12, and AsyncAPI 3.0.
+  - Expose RFC 6901 JSON Pointer maint config / maint_config over all 7 config targets with .local.json overlay backups, immutable critical protected_prefixes/non-weakening bounds guards, MCP outputSchema/structuredContent, and resources/subscribe.
+  - Add ReFS RefsDirWatcher (ReadDirectoryChangesW + OVERLAPPED + CancelIoEx), NTFS USN dirty-parent sampling, multi-ecosystem GcRootsIndex, FileId CAS physical accounting, measured WOF, immutable_dedup_roots NTFS hardlink dedup, and multi-volume EMA RunwayForecast.
+- **compat,migrate,gc**: enforce CompatGate, retire legacy shims onto Maint, and upgrade GC/distillation (`d699397`)
+  - Add CompatGate SSOT registry (maint-core::compat), maint-dev compat {inventory|audit|gate}, bilingual docs/compat-policy, and CI/preflight/ssot_drift fail-closed enforcement.
+  - Add idempotent, WAL-safe, SHA-256 verified host migrator (maint migrate) with ACL/UAC fallback and task migration.
+  - Retire runtime legacy storage shims, purge all 131 serde aliases, unify Maint paths/IPC/tasks/schemas, and include latest AutoGC, memory GC, and session distillation refinements.
+  - Verified: cargo fmt, 6x clippy -D warnings, nextest (221/221), doctests, compat gate (203 files, 0 violations), docs-verify (51 files, 238/238), cargo deny check, live C:\Maintenance deploy + idempotent migrate.
+
 ### Changed
 - **Documentation Refresh & Jargon Cleanup**: Updated all bilingual root guides, technical architecture specs, Win32 kernel internals, agent telemetry contracts, compatibility policies, and benchmarking guides to `v0.20.0`, replaced internal development shorthand with clear engineering terminology, updated diagrams from `%LOCALAPPDATA%\PC-Maintenance` to `%LOCALAPPDATA%\Maint` and `maint-vX.Y.Z-win64.zip`, and fixed minor doc typography.
+
+### Documentation
+- refresh bilingual documentation to v0.20.0 and purge internal jargon (`2a80425`)
+  - Update AGENTS.md, README.{md,zh-CN.md}, guides, and docs/ specs to v0.20.0 architecture.
+  - Purge opaque internal milestone jargon and update diagrams/asset names to %LOCALAPPDATA%\\Maint and maint-vX.Y.Z-win64.zip.
+  - Seed bilingual Unreleased changelog entries cleanly ahead of v0.20.0.
+- unify branding onto Maint and add bilingual docs hub (`f4f160c`)
 
 ## [0.19.0] - 2026-12-05
 

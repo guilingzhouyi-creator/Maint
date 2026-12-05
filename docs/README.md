@@ -25,7 +25,7 @@
 | **End Users & Workstation Admins** | [`../README.md`](../README.md) | [`../CHANGELOG.md`](../CHANGELOG.md) · [`../SUPPORT.md`](../SUPPORT.md) |
 | **AI Coding Agents & MCP Clients** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.md`](agent-guide.md) | [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |
 | **Core Contributors & Systems Engineers** | [`config-driven-architecture.md`](config-driven-architecture.md) | [`win32-kernel-internals.md`](win32-kernel-internals.md) · [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
-| **Performance & Release Maintainers** | [`benchmarking.md`](benchmarking.md) | [`evolution-and-architecture.md`](evolution-and-architecture.md) · [`releases/v0.19.0.md`](releases/v0.19.0.md) |
+| **Performance & Release Maintainers** | [`benchmarking.md`](benchmarking.md) | [`evolution-and-architecture.md`](evolution-and-architecture.md) · [`releases/v0.20.0.md`](releases/v0.20.0.md) |
 
 ---
 

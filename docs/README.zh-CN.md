@@ -25,7 +25,7 @@
 | **桌面用户与系统管理员** | [`../README.zh-CN.md`](../README.zh-CN.md) | [`../CHANGELOG.zh-CN.md`](../CHANGELOG.zh-CN.md) · [`../SUPPORT.zh-CN.md`](../SUPPORT.zh-CN.md) |
 | **AI Coding Agent 与 MCP 客户端** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.zh-CN.md`](agent-guide.zh-CN.md) | [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) |
 | **核心贡献者与内核研发** | [`config-driven-architecture.zh-CN.md`](config-driven-architecture.zh-CN.md) | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) · [`../CONTRIBUTING.zh-CN.md`](../CONTRIBUTING.zh-CN.md) |
-| **性能与发版维护者** | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) | [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) · [`releases/v0.19.0.md`](releases/v0.19.0.md) |
+| **性能与发版维护者** | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) | [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) · [`releases/v0.20.0.md`](releases/v0.20.0.md) |
 
 ---
 
