@@ -2,7 +2,7 @@
 
 [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
-Thank you for using `pc-maintenance-rs`. Use the right channel below so maintainers and community contributors can respond effectively.
+Thank you for using `Maint`. Use the right channel below so maintainers and community contributors can respond effectively.
 
 | Topic | Where to Go | What to Include |
 | :--- | :--- | :--- |

@@ -1,10 +1,10 @@
 # 配置驱动架构与泛化中立设计（Config-Driven Architecture）
 
-[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
+[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-04（`v0.16.0`）
+> 最后验证：2026-12-05（`v0.19.0`）
 
-`pc-maintenance-rs` 能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
+`Maint`（仓库历史标识 `pc-maintenance-rs`）能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 
 ---
 
@@ -41,11 +41,13 @@ flowchart LR
     Disclose -->|"默认 / --network-mode ask"| Neutral["neutral 预设<br/>network_profile.enabled = false"]
     Disclose -->|"--network-mode skip"| Neutral
     Disclose -->|"--network-mode managed / local_ports"| LocalPorts["local_ports 预设<br/>通用环回端口 + DoH 守卫"]
+    Disclose -->|"--network-preset auto_proxy"| AutoProxy["auto_proxy 预设<br/>无厂商绑定探测 + ICU 时区联动"]
     Disclose -->|"--network-preset proxypair_doh"| ProxyPair["proxypair_doh 预设<br/>桥接进程 + 上游核心 + WinDivert + DoH"]
     Neutral -.->|"运行时动态切换"| McpNet["MCP maint_net_config<br/>(list_presets / apply_preset / set_config)"]
 ```
 
-- **首次安装透明公示**：`init --discover` 扫描当前活跃 TCP 监听端口并输出 `NetworkManagementDisclosure`（同时体现在 `capabilities` 响应中），明确询问用户或 Agent 是否需要接管本机端口契约与 DoH，或继续保持默认中立不干涉态。
+- **首次安装透明公示与 O(1) 端口规范化**：`init --discover` 扫描当前活跃 TCP 监听端口并输出 `NetworkManagementDisclosure` 与 65,536 槽位 O(1) `NormalizedPortMap`（同时体现在 `capabilities` 与 `audit`），明确询问用户或 Agent 是否需要启用规范化端口段与代理/时区契约，或继续保持默认中立不干涉态。
+- **无厂商绑定 `auto_proxy` 与出口时区联动预设**：`NetworkProfileCfg::preset_auto_proxy()` 基于 `KNOWN_PROXY_STACK_SPECS` 动态识别 HTTP/SOCKS5/Mixed/PAC/TUN 代理，经纯 Rust RFC 1928 GeoIP 探测结合 `icu.dll` 自动联动 OS 时区、区域格式与 `HKCU\Environment\TZ`/WSL，并配备迟滞断路器与 `state/env-tz-baseline.json` 退出无损还原。
 - **专有默认值下沉预设**：任何具体的桥接文件名、DoH 提供商模板与客户端路径均仅出现在命名预设构造器（`preset_local_ports()`、`preset_proxypair()`）及运行时 `ports.json` 中，核心默认值保持干净。
 - **表驱动契约校验**：借助 `ClientPortBinding`（`JsonField` / `YamlKey` / `CliFlag` / `EnvVar` / `RegValue`）与 `DohGuardPolicyCfg`，`net-verify`、`maintd-sys` 与 `maintd-user` 通过配置表检查各类代理栈而不依赖写死的分支。
 

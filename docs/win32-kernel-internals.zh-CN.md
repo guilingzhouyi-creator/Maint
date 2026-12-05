@@ -1,10 +1,10 @@
 # Win32 / NT 内核原语与高性能实现详解
 
-> [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
+> [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-04（`v0.16.0`）
+> 最后验证：2026-12-05（`v0.19.0`）
 >
-> 项目中全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk 与 x86_64 SIMD 指令集。
+> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk、`icu.dll`、IP Helper 与 x86_64 SIMD 指令集。
 
 ---
 
@@ -92,3 +92,5 @@
 | `sys_store_audit.rs` | `MsiEnumProductsExW`、`SetupGetInfDriverStoreLocationW` | T3 MSI 与 `oem*.inf` 孤立包审计 | 主路径零 `pnputil.exe` 外部进程 |
 | `reg_helpers.rs` | `RegOpenKeyExW`（`Uninstall`、`App Paths`、`Services`） | 多源已安装应用足迹核验 | 避免误杀有效桌面应用的本地缓存 |
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) 内联指令 | 高速 ASCII 校验与 UTF-16 大小写折算 | 封顶 `AVX2`，规避 AVX-512 全核降频 |
+| `tz_lookup.rs` | `icu.dll`（`ucal_getWindowsTimeZoneID`）、`SetDynamicTimeZoneInformation` | 动态 IANA↔Windows 时区映射与 OS 同步 | 原生覆盖 400+ 时区；经 `Global\MaintSysTzSync` 触发 High-IL 同步 |
+| `network_win/` | `GetExtendedTcpTable`、`NotifyIpInterfaceChange` | 无厂商绑定代理/TUN 发现与路由即时唤醒 | 即时感知网卡/TUN 切换并附纯 Rust RFC 1928 SOCKS5 探测 |

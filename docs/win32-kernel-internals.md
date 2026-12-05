@@ -1,10 +1,10 @@
 # Win32 / NT Kernel Internals & High-Performance Systems Design
 
-[English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
+[English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-04 (`v0.16.0`)
+> Last Verified: 2026-12-05 (`v0.19.0`)
 >
-> All OS-specific Windows code lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, and x86_64 SIMD intrinsics.
+> All OS-specific Windows code in **`Maint`** (repository `pc-maintenance-rs`) lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, `icu.dll`, IP Helper, and x86_64 SIMD intrinsics.
 
 ---
 
@@ -93,3 +93,5 @@
 | `sys_store_audit.rs` | `MsiEnumProductsExW`, `SetupGetInfDriverStoreLocationW` | T3 MSI & `oem*.inf` DriverStore orphan audit | Zero `pnputil.exe` subprocesses on primary path |
 | `reg_helpers.rs` | `RegOpenKeyExW` (`Uninstall`, `App Paths`, `Services`) | Multi-source installed app footprinting | Prevents false-positive AppData orphan flags |
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) intrinsics | Fast ASCII check & UTF-16 case-fold | Capped at `AVX2` (avoids AVX-512 throttling) |
+| `tz_lookup.rs` | `icu.dll` (`ucal_getWindowsTimeZoneID`), `SetDynamicTimeZoneInformation` | Dynamic IANA↔Windows TZ resolution & OS sync | Covers ~400+ zones natively; High-IL `Global\MaintSysTzSync` bridge |
+| `network_win/` | `GetExtendedTcpTable`, `NotifyIpInterfaceChange` | Vendor-agnostic proxy/TUN discovery & route wakeups | Instant TUN/proxy switch wakeup + pure-Rust RFC 1928 SOCKS5 |

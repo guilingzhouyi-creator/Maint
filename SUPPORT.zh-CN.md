@@ -2,7 +2,7 @@
 
 [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)
 
-欢迎使用 `pc-maintenance-rs`。为提高排查与协作效率，请根据问题类型选择对应渠道：
+欢迎使用 `Maint`。为提高排查与协作效率，请根据问题类型选择对应渠道：
 
 | 场景类别 | 推荐渠道 | 建议附带信息 |
 | :--- | :--- | :--- |

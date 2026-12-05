@@ -1,10 +1,10 @@
 # Agent 遥测、CLI、MCP 与治理契约文档
 
-[English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
+[English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 `pc-maintenance-rs`（`v0.16.0`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 **`Maint`**（`v0.19.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-04（`v0.16.0`）
+> 最后验证：2026-12-05（`v0.19.0`）
 
 ---
 

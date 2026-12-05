@@ -2,7 +2,7 @@
 
 > [English](CHANGELOG.md) · [简体中文更新日志](CHANGELOG.zh-CN.md) · [README](README.md) · [简体中文简介](README.zh-CN.md)
 
-All notable user-facing improvements and engineering milestones in `pc-maintenance-rs` are documented in this file.
+All notable user-facing improvements and engineering milestones in `Maint` *(formerly `pc-maintenance-rs`)* are documented in this file.
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]

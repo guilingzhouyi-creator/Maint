@@ -1,10 +1,10 @@
 # Config-Driven Architecture & Machine-Agnostic Generalization
 
-[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
+[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.16.0`)
+> Last Verified: 2026-12-05 (`v0.19.0`)
 >
-> `pc-maintenance-rs` runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
+> `Maint` (repository `pc-maintenance-rs`) runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
 ---
 
@@ -41,11 +41,13 @@ flowchart LR
     Disclose -->|"Default / --network-mode ask"| Neutral["neutral preset<br/>network_profile.enabled = false"]
     Disclose -->|"--network-mode skip"| Neutral
     Disclose -->|"--network-mode managed / local_ports"| LocalPorts["local_ports preset<br/>Generic loopbacks + DoH policy"]
+    Disclose -->|"--network-preset auto_proxy"| AutoProxy["auto_proxy preset<br/>Vendor-agnostic proxy/TUN + ICU TZ cascade"]
     Disclose -->|"--network-preset proxypair_doh"| ProxyPair["proxypair_doh preset<br/>Bridge + Upstream + WinDivert + DoH"]
     Neutral -.->|"Runtime Reconfigure"| McpNet["MCP maint_net_config<br/>(list_presets / apply_preset / set_config)"]
 ```
 
-- **First-Install Transparency**: `init --discover` inventories listening TCP sockets (emitting `NetworkManagementDisclosure` in both `InitReport` and `capabilities`) and asks whether the user/agent wants normalized port & DNS/DoH governance or wants `pc-maintenance-rs` to leave host networking untouched.
+- **First-Install Transparency & Normalized Port Table**: `init --discover` inventories listening TCP sockets (emitting `NetworkManagementDisclosure` + O(1) `NormalizedPortMap` across 65,536 ports in `InitReport`, `capabilities`, and `audit`) and asks whether the user/agent wants normalized port & DNS/DoH governance or wants `Maint` to keep host networking untouched.
+- **Vendor-Agnostic `auto_proxy` & Timezone Cascade Preset**: `NetworkProfileCfg::preset_auto_proxy()` enables dynamic discovery across HTTP/SOCKS5/Mixed/PAC/TUN stacks (`KNOWN_PROXY_STACK_SPECS`), RFC 1928 GeoIP probing, Windows `icu.dll` IANA↔Windows timezone cascade with hysteresis (`TzSwitchStabilizer`), toolchain `TZ` / WSL sync, and lossless `state/env-tz-baseline.json` restoration on exit.
 - **Preset Convergence vs. Core Neutrality**: Site-specific client names, DoH provider URLs, and port assignments live inside named builders (`preset_local_ports()`, `preset_proxypair()`) or user-supplied JSON via `maint_net_config`—never inside `Policy::default()`.
 - **Table-Driven Validation**: `ClientPortBinding` (`JsonField`, `YamlKey`, `CliFlag`, `EnvVar`, `RegValue`) and `DohGuardPolicyCfg` let `net-verify`, `maintd-sys::supervisor`, and `maintd-user::cascade` enforce heterogeneous network stacks through data rather than hardcoded process names.
 

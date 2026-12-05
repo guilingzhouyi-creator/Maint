@@ -4,7 +4,7 @@
 
 ## Architectural Trust Boundaries
 
-`pc-maintenance-rs` enforces explicit privilege separation, fail-closed path guards, and reversible remediation semantics:
+`Maint` enforces explicit privilege separation, fail-closed path guards, and reversible remediation semantics:
 
 1. **Dual-IL Privilege Split**:
    - `maintd-user.exe` executes strictly at **Medium Integrity Level** (standard user privilege) for OS/PDH telemetry, EcoQoS process governance, log/session distillation, and AutoGC candidate preparation.

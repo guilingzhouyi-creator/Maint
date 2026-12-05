@@ -1,10 +1,12 @@
-# `pc-maintenance-rs`
+# `Maint`
 
-> **Fast, Reversible, Zero-Panic Windows 10/11 Maintenance Kernel, Silent Background Governor & Native AI Agent (MCP 2.0) Control Plane.**
+> **Fast, Reversible, Zero-Panic Windows 10/11 Maintenance Kernel, Silent Background Governor, Vendor-Agnostic Network Orchestrator & Native AI Agent (MCP 2.0) Control Plane.**
 >
-> Last Verified: 2026-12-04 (`v0.16.0` / Stages 36–39)
+> **What `Maint` means:** POSIX shorthand for **Maintenance** (`maint.exe` CLI / `maintd-*` daemons) and **M**achine-agnostic, **A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(formerly `pc-maintenance-rs`)*.
+>
+> Last Verified: 2026-12-05 (`v0.19.0`)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
 [![CI](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml)
 [![Security](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml)
@@ -18,18 +20,19 @@
 
 ---
 
-## Why `pc-maintenance-rs`?
+## What Problems Does `Maint` Solve?
 
-Keeping a Windows developer workstation healthy usually falls back on brittle PowerShell/WMI scripts that suffer from four structural bottlenecks: `1–2s` CLR cold-start delays, mixed elevated/user side effects with no rollback safety, repetitive whole-SSD sweeps that accelerate flash wear, and unstructured text logs unusable by local AI coding agents.
+Keeping a Windows developer workstation healthy usually falls back on brittle PowerShell/WMI scripts, ad-hoc disk cleaners, and hard-coded proxy hacks that suffer from five structural bottlenecks: `1–2s` CLR cold-start delays, mixed elevated/user side effects with no rollback safety, repetitive SSD sweeps accelerating flash wear, environment/timezone drift across proxy networks, and noisy text logs unusable by AI coding agents.
 
-`pc-maintenance-rs` replaces that stack with a **6-crate Pure-Rust kernel** organized around four practical user guarantees:
+`Maint` replaces that stack with a **6-crate Pure-Rust kernel** organized around five practical guarantees:
 
 | Pillar | What You Get Out of the Box |
 | :--- | :--- |
 | **Safe, Reversible Cleanup** | Dry-run by default (`plan -> apply --approve -> rollback`). Deletions move into a 30-minute SHA-256 quarantine manifest and never touch `PathPrefixTrie`-protected directories, cloud placeholders, or live hardlinks. |
 | **SSD Wear & Thermal Protection** | 4-zone interleaved AutoGC scheduling + `< 0.1 ms` NTFS USN Change Journal cursors skip clean volumes, while `ComputeGuard` throttles heavy compression/hashing on battery, fullscreen apps, or warm NVMe drives. |
 | **Silent Dual-IL Governance** | Windowless Medium-IL `maintd-user.exe` (`EcoQoS`, `3s/9s` adaptive guardian, `0..15m` boot spike capture) and optional High-IL `maintd-sys.exe` eliminate Task Scheduler console flashes and ad-hoc UAC prompts. |
-| **AI-Native MCP 2.0 & Analytics** | Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full` schema-cached profiles with strict mutation gates), deterministic exit codes, credential-redacted session distillation, and SQLite WAL token/usage ledgers. |
+| **AI-Native MCP 2.0 & Sessions** | Cold-start stdio `maint mcp-serve` (`Core`/`Standard`/`Full`), token-compact log clustering (`report logs --agent-summary`), 4-tier lossless AI session archive (SQLite FTS5 + FastCDC/Zstd `.maintpack`), and WAL usage ledgers. |
+| **Vendor-Agnostic Network & TZ Continuity** | Opt-in `auto_proxy` preset & `O(1) NormalizedPortMap` discover HTTP/SOCKS5/Mixed/WinINET/TUN proxies, cascade OS/`HKCU TZ`/WSL timezones via Windows `icu.dll` with anti-flap circuit breakers, and restore pre-entry baselines cleanly on exit. |
 
 - **Production binaries** (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`): stripped PE32+ binaries (`DebugDirectory == 0`, zero `.pdb`, zero `self-test` routes, zero developer tooling).
 - **Developer & release binary** (`maint-dev.exe`, gated behind `--features dev-ops`): isolates `release`, `bench`, `changelog`, and `git` workflows outside production homes.
@@ -38,19 +41,19 @@ Keeping a Windows developer workstation healthy usually falls back on brittle Po
 
 ## Core Design Principles & Generalization Boundary
 
-`pc-maintenance-rs` cleanly separates **Machine-Agnostic Core Behavior** from **Optional Site Presets / Local Overlays**:
+`Maint` cleanly separates **Machine-Agnostic Core Behavior** from **Optional Site Presets / Local Overlays**:
 
 1. **Neutral Out-of-the-Box Defaults**:
    - Ships with `network_profile.enabled = false` (`neutral` preset) and empty site paths (`dev_drive_root = ""`, `manual_path = ""`).
    - Running `maint init --discover` inspects local volumes, ReFS Dev Drives, WSL distros, GPUs, toolchains (`cargo`/`go`/`node`/`bun`/`dotnet`/`uv`/etc.), active listening ports, and AI coding stores without modifying unrelated services.
 2. **First-Install Port & Network Stack Disclosure**:
-   - During setup, `NetworkManagementDisclosure` inventories active listening sockets and lets users or agents explicitly choose `ask` (default notice), `skip`, `managed` / `--network-preset local_ports`, or `--network-preset proxypair_doh` via CLI (`maint init --network-mode ...`) or MCP (`maint_net_config`).
+   - During setup, `NetworkManagementDisclosure` inventories active listening sockets into an O(1) `NormalizedPortMap` and lets users or agents explicitly choose `ask` (default notice), `skip`, `--network-preset auto_proxy`, `managed` / `--network-preset local_ports`, or `--network-preset proxypair_doh` via CLI (`maint init --network-mode ...`) or MCP (`maint_net_config`).
 3. **Host Overlay Inheritance (`*.local.json`)**:
    - Host-specific Dev Drive roots, extra protected paths, custom `RecognitionZoneSpec` / `RegisteredRuleSpec` / `AutoGcPathRuleSpec` definitions, port contracts (`ports.json`), and optional integrations (proxies, WSL tweaks, local inference endpoints, memory bridges) reside strictly in `<MAINT_HOME>\config\policy.local.json`. Absent optional tools degrade cleanly to `SKIPPED`.
 
 ---
 
-## Key Engineering Highlights (`v0.16.0` / Stages 27–39)
+## Key Engineering Highlights (`v0.19.0`)
 
 - **Dual-Integrity Level (Dual-IL) Daemons & Shared Runtime (`daemon_rt`)**:
   - `maintd-user.exe` (Medium IL): windowless (`#![windows_subsystem = "windows"]`) dual-speed (`3s` active / `9s` idle) guardian, fixed-anchor `RuntimeGovernor` (`60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle), `0..15m` boot spike envelope, `WM_QUERYENDSESSION`/`PBT_APMSUSPEND` shutdown persistence, and `ProcessEcoQosGuard`.
@@ -65,8 +68,10 @@ Keeping a Windows developer workstation healthy usually falls back on brittle Po
 - **Hardened Kernel Concurrency, >64-Core Topology & Zero-Stall Win32 IO**:
   - Splits `LockFreeRing` into `!Sync` SPSC `(RingProducer, RingConsumer)` halves, enforces `< 4 GiB` chunked ReFS cloning, TOCTOU-free `punch_zero_ranges_sparse`, mounted Dev Drive resolution (`GetVolumePathNameW`), locally pinned OneDrive vs NTFS Junction differentiation (`FSCTL_GET_REPARSE_POINT`), sticky multi-volume USN cursors, multi-distro WSL pruning, and `LocalAppDataLow` / AI model / multi-profile browser / crash dump hygiene.
   - Queries Dev Drives cleanly via pure Win32 volume handles (zero WMI overhead), bounds all WMI/`reg.exe`/`netsh.exe`/`wsl.exe` calls with hard timeouts, validates UDP DNS TXID+peer and PDH `CStatus`, deduplicates single-audit crawls, caches `GetLogicalProcessorInformationEx` (>64 cores) & NVML/rotational/cluster state under `OnceLock`, and persists `RuntimeGovernor` PDH samplers.
-- **Hardened Agent-Native CLI, Unified SSOT & Cold-Start MCP 2.0**:
-  - Enforces typed `ActionTier` across all `22` `CON-*` constraints (`CON-DISK-01` unified onto `T2_USER_APPROVAL_GATED`), single-source `REG_*`/`EXE_*`/`TASK_*` & timeout constants, `maint_core::static_regex!`, typed `#[derive(Serialize)]` hotpaths, semantic exit codes (`0`, `1`, `10`, `20`, `30`), dynamic `capabilities`/`schema`, cached `maint mcp-serve` tool surfaces (`Core` / `Standard` / `Full`) with strict mutation gates, and automated bilingual changelog lints.
+- **Vendor-Agnostic Multi-Proxy Discovery, `icu.dll` Timezone Cascade & Toolchain TZ Probe (`v0.17.0 – v0.19.0`)**:
+  - Zero vendor lock-in: `discover_active_proxy_runtime` detects HTTP, SOCKS5 (pure-Rust RFC 1928 + chunked HTTP), Mixed, WinINET/PAC, and TUN/VPN adapters paired with `IpInterfaceWatcher` instant route-change waking and 65,536-slot O(1) `NormalizedPortMap`.
+  - Universal timezone continuity: maps arbitrary exit IANA zones via Windows `icu.dll` (`resolve_iana_to_windows_tz`), delegates High-IL OS sync (`Global\MaintSysTzSync`), dampens rapid node switches with `TzSwitchStabilizer` hysteresis + circuit breaker, repairs OS/HKCU `TZ`/WSL conflicts (`maint tz-probe [--deep]`), and deterministically restores `state\env-tz-baseline.json` on exit.
+  - Token-compact AI observability: 4-tier lossless AI session vault (SQLite FTS5 + FastCDC/Zstd `.maintpack`) and transition-only structured `MaintEvent`s with `NET` IP/cooldown signature clustering (`maint_reports(kind="logs", section="agent"|"trace")`).
 
 ---
 
@@ -94,14 +99,14 @@ flowchart LR
 
 ## Comparison with Related Open-Source Ecosystems
 
-Rather than competing with interactive tweakers or pure monitoring dashboards, `pc-maintenance-rs` synthesizes proven cleanup and systems-inspection algorithms into one config-driven, reversible, agent-ready Windows daemon & CLI stack:
+Rather than competing with interactive tweakers or pure monitoring dashboards, `Maint` synthesizes proven cleanup, network governance, and systems-inspection algorithms into one config-driven, reversible, agent-ready Windows daemon & CLI stack:
 
 | Project / Tool | Primary Domain | Privilege & Safety Model | Disk / Algorithm Strategy | Automation & Agent Surface |
 | :--- | :--- | :--- | :--- | :--- |
 | **`ChrisTitusTech/winutil`** / **`Win11Debloat`** | Interactive PowerShell/WPF tweaking & debloating | Elevated script execution; system restore undo | One-shot app/registry passes | Human interactive UI/CLI; no resident daemon or MCP |
 | **`BleachBit`** / **`CompactGUI`** / **`Czkawka`** / **`kondo`** | Cache cleanup, WOF compression, dedup, build pruning | Foreground user/admin GUI or CLI tools | CleanerML rules, WOF entropy skip, edge hashes, tree prune | Standalone single-purpose tools; no unified PDH telemetry |
 | **`windows_exporter`** / **`bottom`** | Windows host metrics export / terminal resource viewer | Read-only telemetry | Continuous scraping / TUI refresh | Prometheus endpoint or TUI; no remediation or session ledger |
-| **`pc-maintenance-rs`** | **End-to-end Windows host maintenance, governance & AI telemetry** | **Dual-IL split, dry-run default, `PathPrefixTrie`, 30m SHA-256 quarantine + `rollback`** | **Synthesizes CleanerML + `kondo` + `Czkawka` (`blake3`/ReFS CoW) + `CompactGUI` entropy + 4-Zone USN/MFT FRN** | **Cold-start stdio MCP 2.0 (`Core|Standard|Full`), typed JSONL, boot spike envelope, SQLite session & token ledger** |
+| **`Maint`** | **End-to-end Windows host maintenance, network/TZ continuity & AI telemetry** | **Dual-IL split, dry-run default, `PathPrefixTrie`, 30m SHA-256 quarantine + `rollback`** | **Synthesizes CleanerML + `kondo` + `Czkawka` (`blake3`/ReFS CoW) + `CompactGUI` entropy + 4-Zone USN/MFT FRN** | **Cold-start stdio MCP 2.0 (`Core|Standard|Full`), compact JSONL, boot spike envelope, SQLite FTS5 & `.maintpack` cold vault** |
 
 ---
 
@@ -184,9 +189,10 @@ Evaluated on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, stripped
 | `crates/maint-cli` | Production `maint.exe` CLI, `uac-batch`, `deploy`, `verify-prod`, `mcp-serve` + dev-gated `maint-dev.exe` (`release`/`bench`/`changelog`/`git`) |
 | `crates/maintd-user` | Windowless Medium-IL guardian (`3s`/`9s` backoff, `EcoQoS` governor, lifecycle pump) |
 | `crates/maintd-sys` | Windowless High-IL supervisor (`NotifyIpInterfaceChange` DoH guard, `LockFreeRing` telemetry, UAC batching) |
+| [`docs/README.md`](docs/README.md) · [`docs/README.zh-CN.md`](docs/README.zh-CN.md) | **Unified Bilingual Documentation Hub & Reading Map** |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **User-Readable Bilingual Release Notes & History** |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.md`](docs/agent-guide.md) | **AI Agent Repository Orientation** ([中文版](docs/agent-guide.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Phase 0 → Stage 35** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Era 1 → Era 7 (`v0.1.0 – v0.19.0`)** Evolution Chronicle ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | Neutral Default, Presets, First-Install Disclosure & Generic Pools ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, WOF Entropy, Restart Manager, VHDX & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Dynamic MCP & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |

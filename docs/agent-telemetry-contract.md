@@ -1,10 +1,10 @@
 # Agent Telemetry, CLI, MCP & Protocol Contract
 
-[English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
+[English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for `pc-maintenance-rs` (`v0.16.0`).
+Canonical protocol specification for **`Maint`** (`v0.19.0`, repository `pc-maintenance-rs`).
 
-> Last Verified: 2026-12-04 (`v0.16.0`)
+> Last Verified: 2026-12-05 (`v0.19.0`)
 
 ---
 

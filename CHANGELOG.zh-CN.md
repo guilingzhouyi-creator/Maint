@@ -2,7 +2,7 @@
 
 > [English Changelog](CHANGELOG.md) · [简体中文更新日志](CHANGELOG.zh-CN.md) · [项目主页 (中文)](README.zh-CN.md) · [README (EN)](README.md)
 
-本文件以面向终端用户与开发者的清晰可读结构，完整记录 `pc-maintenance-rs` 自 `v0.1.0` 起全部版本的**新增能力（Added）、安全与协议加固（Security）、问题修复（Fixed）、性能优化（Performance）、架构演进与调整（Changed）以及文档/CI 建设（Documentation & CI）**。完整 Git Diff 与基准指标档案另见 [`docs/releases/`](docs/releases/)。
+本文件以面向终端用户与开发者的清晰可读结构，完整记录 **Maint** *(前身 `pc-maintenance-rs`)* 自 `v0.1.0` 起全部版本的**新增能力（Added）、安全与协议加固（Security）、问题修复（Fixed）、性能优化（Performance）、架构演进与调整（Changed）以及文档/CI 建设（Documentation & CI）**。完整 Git Diff 与基准指标档案另见 [`docs/releases/`](docs/releases/)。
 
 ## [Unreleased]
 

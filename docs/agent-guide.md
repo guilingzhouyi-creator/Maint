@@ -1,16 +1,16 @@
 # AI Coding Agent Repository Guide
 
-[English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
+[English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.16.0`)
+> Last Verified: 2026-12-05 (`v0.19.0`)
 >
-> Equip autonomous coding agents and MCP clients with an exact mental model of **`pc-maintenance-rs`**: crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
+> Equip autonomous coding agents and MCP clients with an exact mental model of **`Maint`** (repository `pc-maintenance-rs`): crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
 
 ---
 
 ## 1. Repository Purpose in Plain Terms
 
-`pc-maintenance-rs` solves two coupled problems on Windows 10/11 developer workstations:
+`Maint` solves two coupled problems on Windows 10/11 developer workstations:
 
 1. **Deterministic Host Operations Without Script Bloat or SSD Wear**:
    - Replaces slow PowerShell/WMI loops with native Win32/NT Rust binaries tracking boot spikes, memory pools, GPU VRAM, Dev Drives, zoned caches, WOF/dedup, stale drivers/MSIs, and opt-in DoH rules.

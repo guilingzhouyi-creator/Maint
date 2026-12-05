@@ -1,10 +1,10 @@
-# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 39 / v0.16.0`)
+# Architecture & Engineering Evolution Chronicle (`Phase 0 → Stage 42 / v0.19.0`)
 
-> [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
+> [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-04 (`v0.16.0`)
+> Last Verified: 2026-12-05 (`v0.19.0`)
 >
-> How `pc-maintenance-rs` evolved from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel powered by native NT/IOCTL primitives, AVX2/SoA telemetry pipelines, and a cold-start MCP 2.0 control plane.
+> How `Maint` (formerly `pc-maintenance-rs`) evolved across seven architectural eras from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel and vendor-agnostic proxy/timezone orchestrator.
 
 ---
 
@@ -18,8 +18,9 @@ flowchart TB
     P20["Era 4 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub Cleaner Synthesis + USN Cursor + Monorepo Cargo Attribution<br/>maint-dev Isolation (-48% PE Diet) + Neutral Config-Driven Network + LockFreeRing"]
     P26["Era 5 · Stages 26–35 (v0.13.0 – v0.15.0)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + Slack RollingStore + Reserved7 I/O + Hardened MCP 2.0 + Indexed WAL SQLite"]
     P36["Era 6 · Stages 36–39 (v0.16.0)<br/>SPSC LockFreeRing + <4GiB ReFS + Fail-Closed Plans & Daemons<br/>Sticky Multi-Vol USN + Pure-Win32 DevDrive + >64-Core CPU + Unified SSOT & ActionTier"]
+    P40["Era 7 · Stages 40–42 (v0.17.0 – v0.19.0)<br/>4-Tier Lossless AI Session Vault + SQLite FTS5 + FastCDC .maintpack<br/>O(1) NormalizedPortMap + Vendor-Agnostic Proxy/ICU TZ Cascade + Agent-Compact NET Logs"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40
 ```
 
 ### 6-Crate Workspace Boundary
@@ -124,8 +125,17 @@ flowchart TB
    - Replaced `MSFT_Volume` WMI queries with pure Win32 volume flags, bounded WMI (`5_000 ms`) & `reg.exe`/`netsh.exe`/`wsl.exe` timeouts, added WinHTTP error propagation, UDP DNS TXID+peer checks, pre-`VACUUM` SQLite WAL checkpoints, `QueryServiceStatusEx` service polling, `s-1-1-0` MSI dynamic buffer sizing, PDH `CStatus` checks, audit crawl deduplication, persistent `GOV_PDH_SAMPLER`, >64-core `GetLogicalProcessorInformationEx`, and single-flight/OnceLock hardware caches.
 4. **Workspace SSOT Convergence & Semantic Errors (Stage 39)**:
    - Introduced typed `ActionTier`, converged `REG_*`/`EXE_*`/`TASK_*`/timeout constants, unified dual defaults (`runtime_trend_max_rows`, `CON-LOG-01`, `ThresholdsCfg::resolved_*`), added `maint_core::static_regex!`, converted manifest/report builders to typed `#[derive(Serialize)]`, mapped deploy/release config failures onto semantic `MaintError` exit codes (`20`/`30`), and expanded `ssot_drift` parity tests.
-5. **Config-Driven 4-Tier Lossless AI Session Storage & Catalog Architecture (Stage 40 / Unreleased)**:
-   - Replaced hardcoded assistant store probing and personal noise filters with SSOT `agent_catalog.default.json` + `SessionGovernanceCfg`; added SQLite WAL-safe `XPRESS4K` / `LZX` WOF tiering + `FSCTL_GET_EXTERNAL_BACKING` + 3-window entropy, reversible quarantine reclamation, `sessions-catalog.sqlite` (LRU parse cache + FTS5 `unicode61` search + `v_normalized_sessions`), `sessions-ir.jsonl` gateway IR export, FastCDC + trained Zstd `.maintpack` cold vault with lossless SHA-256 rollback, and end-to-end MCP/CLI integration.
+
+---
+
+### Era 7 · Stages 40–42 (`v0.17.0 – v0.19.0`): 4-Tier Lossless AI Sessions, Normalized Networking & ICU Timezone Continuity
+
+1. **Config-Driven 4-Tier Lossless AI Session Vault (`v0.17.0` · Stage 40)**:
+   - Replaced hardcoded assistant paths with declarative `agent_catalog.default.json` + `SessionGovernanceCfg`; added SQLite WAL-safe `XPRESS4K`/`LZX` WOF compression, reversible quarantine reclamation, `sessions-catalog.sqlite` (LRU + FTS5 `unicode61`), open `sessions-ir.jsonl` gateway IR, and FastCDC + trained Zstd `.maintpack` cold vaults with SHA-256 rollback.
+2. **O(1) Port Normalization & Cascade/DoH/Audit Fixes (`v0.17.1 – v0.18.0` · Stage 41)**:
+   - Closed `#12–#15` (`Cascade UP/DOWN` `.curlrc` safety, safe IPv6/loopback `maint doh restore`, High-IL WSL `PortProxy` + firewall teardown, `Quick`-scope `CON-PORT-04` hygiene); introduced `KNOWN_PROXY_STACK_SPECS` + O(1) 65,536-slot `NormalizedPortMap` to expose scattered user ports cleanly without vendor lock-in.
+3. **Vendor-Agnostic Proxy/TUN, `icu.dll` Timezone Cascade & Agent-Compact Logs (`v0.19.0` · Stage 42)**:
+   - Added `ProxyTransportKind` discovery (`Http`/`Socks5`/`Mixed`/`Pac`/`TunnelOrDirect`), pure-Rust RFC 1928 SOCKS5 GeoIP probe, `IpInterfaceWatcher`, Windows `icu.dll` IANA↔Windows TZ resolution with High-IL `maintd-sys` sync (`Global\MaintSysTzSync`), `TzSwitchStabilizer` hysteresis + circuit breaker, two-tier toolchain `TZ`/WSL probe (`maint tz-probe [--deep]`), lossless `env-tz-baseline.json` restore, and Agent-compact `NET` log clustering.
 
 ---
 
@@ -139,6 +149,7 @@ flowchart TB
 | Era 4 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` split, neutral network preset, USN cursor, `LockFreeRing` | `maintd-user` `-47.8%`; `snapshot_processes` `-66%` |
 | Era 5 | Stages 26–35 | `v0.13.0–0.15.0` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, `Reserved7` I/O, hardened MCP 2.0, O(1) LRU & SQLite indexes | `os_temp` `18.9x`; zero per-tick I/O thread spawns; `sandbox_plan_clean` `-56.6%` |
 | Era 6 | Stages 36–39 | `v0.16.0` | SPSC `LockFreeRing`, `<4GiB` ReFS clone, sticky multi-vol USN, pure-Win32 DevDrive, >64-core CPU, SSOT `ActionTier` & `static_regex!` | Zero unbounded WMI/CLI hangs; single-pass audit crawls; `190` workspace tests passing |
+| Era 7 | Stages 40–42 | `v0.17.0–v0.19.0` | 4-tier FTS5 + FastCDC session vault, O(1) `NormalizedPortMap`, `auto_proxy` + `icu.dll` TZ cascade + `TzSwitchStabilizer`, `NET` log clustering | Zero Clash/ProxyBridge lock-in; sub-ms port classification; `216` active tests + `maint` unification |
 
 ## Core Design Invariants (Do Not Regress)
 

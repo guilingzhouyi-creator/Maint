@@ -1,16 +1,16 @@
 # AI Coding Agent 仓库导读手册
 
-[English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
+[English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [文档中心](README.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-04（`v0.16.0`）
+> 最后验证：2026-12-05（`v0.19.0`）
 
-本手册旨在让任意 AI Coding Agent 与 MCP 客户端在首次接触 **`pc-maintenance-rs`** 时，能够在几秒内准确理解：**这个仓库解决什么问题、各个二进制和 Crate 的职责边界、通用中立架构如何运作、以及哪些操作安全只读 vs 必须走审批可逆流**。
+本手册旨在让任意 AI Coding Agent 与 MCP 客户端在首次接触 **`Maint`**（仓库历史标识 `pc-maintenance-rs`）时，能够在几秒内准确理解：**这个仓库解决什么问题、各个二进制和 Crate 的职责边界、通用中立架构如何运作、以及哪些操作安全只读 vs 必须走审批可逆流**。
 
 ---
 
 ## 1. 仓库核心定位与用途
 
-`pc-maintenance-rs` 为 Windows 10/11 x64 工作站与个人 AI 基础设施解决两类核心痛点：
+`Maint` 为 Windows 10/11 x64 工作站与个人 AI 基础设施解决两类核心痛点：
 
 1. **零脚本冗余的原生 Windows 运维与磁盘治理内核**：
    彻底替代冷启动缓慢的 PowerShell/WMI 维护脚本，通过纯 Rust 直接调用 Win32/NT 内核与 IOCTL 接口，完成开机尖峰监测、系统内存/句柄归因、GPU 显存监测、ReFS Dev Drive 水位调控、4-Zone 防伤盘缓存清理、WOF 无损压缩、块级去重、废弃驱动/Installer 隔离以及可选本机网络/DoH 守卫。

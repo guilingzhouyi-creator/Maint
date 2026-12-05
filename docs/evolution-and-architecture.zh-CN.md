@@ -1,10 +1,10 @@
-# 架构与工程演进编年史（`Phase 0 → Stage 39 / v0.16.0`）
+# 架构与工程演进编年史（`Phase 0 → Stage 42 / v0.19.0`）
 
-> [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
+> [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-04（`v0.16.0`）
+> 最后验证：2026-12-05（`v0.19.0`）
 >
-> 讲述 `pc-maintenance-rs` 如何从早期散落的 PowerShell 维护脚本，经由五个大型演进时代，一步步重构为零外部 Shim、双完整性级别隔离、可跨机器通用部署、直接驱动 NT/IOCTL 与 SIMD/SoA 原语的 Rust 系统内核与 Agent 遥测底座。
+> 讲述 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，经由七个大型演进纪元，一步步重构为零外部 Shim、Dual-IL 双权限隔离、无厂商绑定代理与出口时区连续性编排、直驱 NT/IOCTL 与 SIMD/SoA 原语的 Rust 系统内核。
 
 ---
 
@@ -18,8 +18,9 @@ flowchart TB
     P20["第四纪元 · Stages 20–25 (v0.9.0 – v0.12.0)<br/>GitHub 清理算法融汇 + USN 游标 + Monorepo Cargo 归因<br/>maint-dev 隔离（-48% 瘦身）+ 中立网络栈公示 + LockFreeRing"]
     P26["第五纪元 · Stages 26–35 (v0.13.0 – v0.15.0)<br/>WOF 香农熵预跳 + Restart Manager + 原生 VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + 惰性 RollingStore + Reserved7 I/O + 加固 MCP 2.0 + 索引 WAL SQLite"]
     P36["第六纪元 · Stages 36–39 (v0.16.0)<br/>SPSC 无锁环 + <4GiB ReFS + Fail-Closed 计划与桥接<br/>多卷粘性 USN + 纯 Win32 DevDrive + >64 核拓扑 + ActionTier 与 SSOT 收口"]
+    P40["第七纪元 · Stages 40–42 (v0.17.0 – v0.19.0)<br/>四级无损 AI 会话 Vault + FTS5 + FastCDC .maintpack<br/>O(1) 端口规范化表 + 无厂商代理/ICU 时区联动 + Agent 紧凑 NET 日志"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40
 ```
 
 ### 六大 Workspace Crate 边界分层
@@ -124,8 +125,17 @@ flowchart TB
    - 以纯 Win32 句柄接口重写 `query_volumes_devdrive_info` 摆脱 WMI 开销；统一为 WMI（`5_000 ms`）及 `reg.exe`/`netsh.exe`/`wsl.exe` 设硬上限；严格传递 WinHTTP 读取错与 UDP DNS 事务 ID/来源 IP 验证、SQLite `VACUUM` 前置 WAL 检查点、`QueryServiceStatusEx` 就地轮询、`s-1-1-0` 多账户 MSI 扩容枚举及 PDH `CStatus` 核验；合并 `audit` 与 `governor` 冗余遍历并持久化 `GOV_PDH_SAMPLER`，升级 `GetLogicalProcessorInformationEx`（>64 核）与单飞硬件/MFT 缓存。
 4. **工作区 SSOT 常量统一、强类型与语义错误体系（Stage 39）**：
    - 确立强类型 `ActionTier`（统一 `CON-DISK-01` 至 `T2_USER_APPROVAL_GATED`），收口 `REG_*`/`EXE_*`/`TASK_*` 与阈值/超时配置，消除 `runtime_trend_max_rows`/`CON-LOG-01`/`:3435`/`ThresholdsCfg` 分歧默认值，提供 `maint_core::static_regex!` 宏、强类型 `#[derive(Serialize)]` 报告与构建清单、语义 `MaintError` 部署异常映射（`20`/`30`），并扩充 `ssot_drift` 校验套件。
-5. **配置驱动四级无损 AI 会话压缩、全文目录与超冷存档（Stage 40 / Unreleased）**：
-   - 以声明式 SSOT `agent_catalog.default.json` 与 `SessionGovernanceCfg` 彻底消除助手目录与私人噪点硬编码；落地 L1（WAL 检查点避让 + `XPRESS4K`/`LZX` + 3 窗口熵采样）、L2（可回滚派生冗余隔离）、L3（`sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl` 网关规范化 IR 流）及 L4（`FastCDC` + 训练 Zstd 字典 `.maintpack` 超冷封存与 SHA-256 一键无损还原），全链路接入现有 MCP 工具与 `maint_plan` 计划引擎。
+
+---
+
+### 第七纪元 · Stages 40–42（`v0.17.0 – v0.19.0`）：四级无损 AI 会话 Vault、O(1) 端口规范化与通用代理/时区连续性
+
+1. **配置驱动四级无损 AI 会话存储与目录索引（`v0.17.0` · Stage 40）**：
+   - 以声明式 `agent_catalog.default.json` 与 `SessionGovernanceCfg` 消除助手目录与私人噪点硬编码；落地 WAL 避让 `XPRESS4K`/`LZX` WOF 压缩、可回滚隔离、`sessions-catalog.sqlite`（LRU + FTS5 `unicode61`）、开放 `sessions-ir.jsonl` 网关导出以及 FastCDC + 训练 Zstd 字典 `.maintpack` 超冷封存与 SHA-256 一键无损还原。
+2. **O(1) 端口规范化表与网络治理闭环（`v0.17.1 – v0.18.0` · Stage 41）**：
+   - 关闭 `#12–#15` 缺陷（多行 `.curlrc` 保护、安全 IPv6/环回 `maint doh restore`、High-IL WSL `PortProxy` + 防火墙回收、`Quick` 巡检 `CON-PORT-04` 卫生覆盖）；引入 `KNOWN_PROXY_STACK_SPECS` 与 O(1) 65,536 槽位 `NormalizedPortMap`，将零散用户端口与自定义协议段规范化呈现且不锁定厂商。
+3. **无厂商绑定代理/TUN、`icu.dll` 时区联动与 Agent 紧凑日志（`v0.19.0` · Stage 42）**：
+   - 新增 `ProxyTransportKind`（`Http`/`Socks5`/`Mixed`/`Pac`/`TunnelOrDirect`）运行时发现、纯 Rust RFC 1928 SOCKS5 GeoIP 探测、`IpInterfaceWatcher` 路由变更即时唤醒、Windows `icu.dll` IANA↔Windows 时区解析与 High-IL `maintd-sys` 协同（`Global\MaintSysTzSync`）、`TzSwitchStabilizer` 防抖断路器、双层工具链时区探针覆写（`maint tz-probe [--deep]`）、`env-tz-baseline.json` 无损恢复及 `NET` 签名聚类紧凑日志。
 
 ---
 
@@ -139,6 +149,7 @@ flowchart TB
 | 第四纪元 | Stages 20–25 | `v0.9.0–0.12.0` | `maint-dev` 剥离、中立网络栈公示、USN 游标、`LockFreeRing` | `maintd-user` `-47.8%`；进程快照 `-66%` |
 | 第五纪元 | Stages 26–35 | `v0.13.0–0.15.0` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、`Reserved7` I/O、MCP 加固、O(1) LRU 与 SQLite 索引 | `os_temp` `18.9x`；零额外 I/O 采集线程；`sandbox_plan_clean` 降 `56.6%` |
 | 第六纪元 | Stages 36–39 | `v0.16.0` | SPSC 无锁环、分块 ReFS、粘性多卷 USN、纯 Win32 DevDrive、>64 核拓扑、`ActionTier` 与 SSOT 收口 | 全 WMI/子进程零无限阻塞；单遍审计去重；全工作区 190 项测试通过 |
+| 第七纪元 | Stages 40–42 | `v0.17.0–v0.19.0` | 四级 FTS5 + FastCDC 会话归档、O(1) `NormalizedPortMap`、`auto_proxy` + `icu.dll` 时区联动 + `TzSwitchStabilizer`、`NET` 日志聚类 | 零 Clash/ProxyBridge 绑定；亚毫秒端口分类；216 项活跃测试与 `Maint` 统一命名 |
 
 ## 不可退化的五大核心架构不变式
 

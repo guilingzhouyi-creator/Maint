@@ -1,16 +1,16 @@
-# AI Agent Repository Guide (`AGENTS.md`)
+# AI Agent Repository Guide — `Maint` (`AGENTS.md`)
 
-[Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
+[Docs Hub](docs/README.md) · [Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-04 (`v0.16.0`)
+> Last Verified: 2026-12-05 (`v0.19.0`)
 
-This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
+This file tells autonomous coding agents **what `Maint` is** *(short for Maintenance & Machine-agnostic AI-native Infrastructure & Network Telemetry; formerly `pc-maintenance-rs`)*, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
 
 ---
 
 ## 1. What This Repository Is
 
-`pc-maintenance-rs` is a **Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, and local governance system** paired with an **AI coding-agent CLI and cold-start stdio MCP 2.0 interface**.
+`Maint` is a **Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, vendor-agnostic network/timezone orchestration, and local governance system** paired with an **AI coding-agent CLI and cold-start stdio MCP 2.0 interface**.
 
 ### What It Does
 1. **System & Storage Health Auditing (`audit`, `capabilities`)**: Samples Windows kernel memory/handle/CPU/DPC/GPU/disk telemetry via `NtQuerySystemInformation` & PDH without requiring Administrator privileges, probes 4 orthogonal filesystem zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) + custom user zones, and checks 22 `CON-*` governance constraints.
@@ -40,20 +40,24 @@ This file tells autonomous coding agents **what `pc-maintenance-rs` is**, **how 
 ## 3. Repository & Documentation Map
 
 ```text
-pc-maintenance-rs/
+Maint/
+├── README.{md,zh-CN.md}                     # Project overview, quick start & benchmarks
+├── AGENTS.md                                # Root agent guide & non-negotiable invariants
+├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release history
 ├── crates/
 │   ├── maint-core/       # OS-agnostic SSOT Policy/Overlays, ProbeIR, PrefixTrie, RollingStore, BoundedRing/TopK/LRU, Pools, PAL
-│   ├── maint-win32/      # Native Win32/NT/MFT FRN/USN/PDH/COM/WMI/WOF/RestartManager/VHDX/NVML/SIMD UTF-16 & shared daemon_rt
-│   ├── maint-analytics/  # Scoped Audit, 4-Zone AutoGC, Governor, blake3/ReFS Dedup, Sessions SQLite, Memcache SoA/OLS
-│   ├── maint-cli/        # maint.exe CLI, plan engine, MCP 2.0 server, deploy/verify-prod/uac-batch, plus maint-dev.exe
-│   ├── maintd-user/      # Windowless Medium-IL guardian daemon
-│   └── maintd-sys/       # Windowless High-IL supervisor daemon
+│   ├── maint-win32/      # Native Win32/NT/MFT FRN/USN/PDH/COM/WMI/WOF/RestartManager/VHDX/NVML/ICU TZ/SOCKS5 & daemon_rt
+│   ├── maint-analytics/  # Scoped Audit, 4-Zone AutoGC, Governor, blake3/ReFS Dedup, Sessions FTS5, Agent-compact Logs
+│   ├── maint-cli/        # maint.exe CLI (`tz-probe`, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`) + maint-dev.exe
+│   ├── maintd-user/      # Windowless Medium-IL guardian daemon (proxy/TUN discovery, TZ stabilizer & EcoQoS)
+│   └── maintd-sys/       # Windowless High-IL supervisor daemon (`Global\MaintSysTzSync` + DoH guard)
 ├── benches/baseline.json # 32-metric 3-layer regression baseline (Binary / Micro / SandboxCLI / LiveHost)
 ├── docs/
+│   ├── README.{md,zh-CN.md}                    # Bilingual documentation hub & reading map
 │   ├── agent-guide.{md,zh-CN.md}               # Agent operating playbook & repository semantics
-│   ├── evolution-and-architecture.{md,zh-CN.md}# Phase 0 -> Stage 39 chronicle & design trade-offs
-│   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, presets, overlays, ProbeIR & pools
-│   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL & SIMD deep dive
+│   ├── evolution-and-architecture.{md,zh-CN.md}# Era 1 -> Era 7 (`v0.1.0 .. v0.19.0`) chronicle & design trade-offs
+│   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, `auto_proxy`/presets, overlays, ProbeIR & pools
+│   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL, `icu.dll` & SIMD deep dive
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs
 │   ├── benchmarking.{md,zh-CN.md}              # 3-layer benchmark & anti-flake rules
 │   └── releases/                               # Immutable SemVer release dossiers (v0.2.0..vX.Y.Z)

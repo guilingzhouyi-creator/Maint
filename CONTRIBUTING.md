@@ -1,8 +1,8 @@
-# Contributing to `pc-maintenance-rs`
+# Contributing to `Maint`
 
-[English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [AI Agent Guide](AGENTS.md)
+[English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [AI Agent Guide](AGENTS.md) · [Docs Hub](docs/README.md)
 
-Thank you for contributing to `pc-maintenance-rs`. Because this project operates as a dual-privilege Windows maintenance kernel, storage governor, and AI agent telemetry backend, changes are held to strict reliability, safety, and zero-regression standards.
+Thank you for contributing to **Maint** *(formerly `pc-maintenance-rs`)*. Because this project operates as a dual-privilege Windows maintenance kernel, storage governor, and AI agent telemetry backend, changes are held to strict reliability, safety, and zero-regression standards.
 
 ---
 
