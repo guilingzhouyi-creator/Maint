@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **无头开放遥测内核与标准化推送/抓取总线（`telemetry_digest`、`telemetry_push`）**：严守内核零 SVG/UI 渲染原则，上线可选周期统计组件（支持 7 天或自定义窗口、`byVolumeGb` 多卷归因、`maint digest [--export-spec <json|openmetrics|otlp-json>]`、`deploy --with-statistics` 与 MCP `maint_reports(kind="digest")`），并在 `maintd-user` 新增标准化开放推送总线：有界 **CNCF CloudEvents v1.0** 事件流（`analytics/push-stream.jsonl`）、可选回环 HTTP/1.1（**OpenMetrics 1.0** `/metrics`、**OTLP/HTTP JSON** `/v1/otlp/metrics`、**WHATWG SSE** `/v1/telemetry/*` + 每启动轮换 Bearer Token + `Last-Event-ID`）、当前用户 SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`、CloudEvents Webhook、**JSON Schema 2020-12** 与 **AsyncAPI 3.0**。
+- **7 配置统一控制面与 MCP 2.0 `outputSchema` / 资源订阅（`maint config` / `maint_config`）**：以 RFC 6901 JSON Pointer（`list`/`get`/`schema`/`set`/`patch`/`reset_overlay`）统一纳管全部 7 类核心配置（`policy`、`logging_policy`、`ports`、`dns_doh`、`agent_catalog`、`governance_matrix`、`elevation_registry`），仅向 `.local.json` 覆盖层原子落盘并留存备份，严锁核心防误删前缀与不可削弱阈值，同步提供 MCP `outputSchema` / `structuredContent` 与 `resources/subscribe`（`notifications/resources/updated`）。
+- **静默生态感知 AutoGC、双文件系统去重与卷寿命预测**：引入事件驱动 ReFS `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）、NTFS USN 脏父目录采样、多生态 `GcRootsIndex` 锚定、`FileId` CAS 硬链接物理体积记账、实测有效回缩率 WOF（`compress_file_wof_measured`）、NTFS `immutable_dedup_roots` 硬链接去重与 ReFS CoW 克隆，以及多卷指数移动平均 `RunwayForecast`。
+
+### 架构调整与文档（Changed）
+- **全套文档库同步升级与内部术语清理**：将双语根目录文档、演进编年史、配置架构、Win32 内核详解、Agent/MCP 契约与基准指南全面更新至 `v0.20.0`，清理不透明内部开发黑话与口语词汇，将架构图状态根目录及发行包命名统一为 `%LOCALAPPDATA%\Maint` 与 `maint-vX.Y.Z-win64.zip`。
+
 ## [0.19.0] - 2026-12-05
 
 ### 新增能力（Added）

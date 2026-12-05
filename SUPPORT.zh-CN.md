@@ -16,7 +16,7 @@
 
 ```powershell
 # 1. 核验发行包 SLSA 溯源签名与本机生产完整性
-gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
+gh attestation verify maint-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
 .\maint.exe verify-prod --home <MAINT_HOME>
 
 # 2. 导出脱敏只读诊断摘要

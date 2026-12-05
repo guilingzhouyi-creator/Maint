@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-05 (`v0.19.0`)
+> Last Verified: 2026-12-05 (`v0.20.0`)
 >
 > `Maint` (repository `pc-maintenance-rs`) runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -32,7 +32,7 @@ Every `<MAINT_HOME>\config\` directory separates **portable baseline defaults** 
 
 ## 2. Neutral Network Defaults & First-Install Disclosure
 
-Earlier scripts coupled host maintenance directly to a specific local proxy/DoH stack. Stages 22–23 refactored networking into a purely config-driven subsystem:
+Earlier scripts coupled host maintenance directly to a specific local proxy/DoH stack. Since `v0.11.0`, networking has operated as a purely config-driven subsystem:
 
 ```mermaid
 flowchart LR
@@ -89,6 +89,8 @@ Users and coding agents can extend zones, audit rules, AutoGC paths, agent adapt
 - **MCP (`maint_zones` + on-demand `maint_extensions`)**:
   - `maint_zones` supports `validate`, `probe_candidate`, `discover_autogc_paths`, `register_zone`, `register_rule`, `register_autogc_path`, and `set_wsl_policy` / `set_autogc_policy`.
   - `maint_extensions` dynamically activates in `Standard` when extensions are configured (or via `extensions_exposure = "always"`), supporting `discover_optional`, `apply_discovered`, `upsert_adapter`/`toggle_adapter`, `upsert_custom_measure` (blocking `cmd`/`powershell`/`pwsh`/shell metacharacters), and `set_component_policy` (including `session_governance`)—every write defaulting to `dryRun: true` + `approve: true` with `PathPrefixTrie`, read-only SQL `SELECT` validation (`validate_readonly_select_sql`), & `validate()` protection.
+- **`maint_config` & `maint config` Universal 7-Config Control Plane**: Exposes RFC 6901 JSON Pointer (`list`, `get`, `schema`, `set`, `patch`, `reset_overlay`) management over all 7 SSOT configuration targets (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`), persisting only into `.local.json` overlays with automatic timestamped backups, immutable critical `protected_prefixes` & non-weakening safety bounds, `ConfigSnapshotCache` reload, and MCP `notifications/resources/updated`.
+- **Headless Optional `telemetry_digest` & Open Telemetry Bus (`maint digest` / `telemetry_push`)**: Opt-in component (`--with-statistics` or `maint_extensions`) computing configurable-window multi-volume trend curves (`byVolumeGb`) without any in-kernel SVG/UI rendering, paired with CNCF CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, JSON Schema 2020-12, and AsyncAPI 3.0 contracts.
 - **4-Tier Lossless-First AI Session Storage Lifecycle (`agent_catalog.default.json` + `session_governance`)**:
   - Zero hardcoded agent names, personal noise keywords, or external gateway paths in core Rust code: present agent stores on disk are discovered in read-only mode when `adapter_discovery_mode = "auto_present_readonly"`, governed declaratively across L1 (SQLite-safe `XPRESS4K` / sequential `LZX` WOF with WAL & entropy guards), L2 (reversible `QuarantineClean`), L3 (`sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl` IR export), and L4 (FastCDC + trained Zstd `.maintpack` cold vault with SHA-256 round-trip verification and 1-click rollback).
 - **Opt-In Memory & WSL Reclamation Overlays (`policy.local.json`)**:

@@ -2,7 +2,7 @@
 
 [Docs Hub](docs/README.md) · [Detailed Agent Guide (EN)](docs/agent-guide.md) · [AI Agent 仓库导读（简体中文）](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-05 (`v0.19.0`)
+> Last Verified: 2026-12-05 (`v0.20.0`)
 
 This file tells autonomous coding agents **what `Maint` is** *(short for Maintenance & Machine-agnostic AI-native Infrastructure & Network Telemetry; formerly `pc-maintenance-rs`)*, **how its binaries and crates fit together**, and **what invariants must never be violated** when inspecting, operating, or modifying this repository.
 
@@ -13,12 +13,12 @@ This file tells autonomous coding agents **what `Maint` is** *(short for Mainten
 `Maint` is a **Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, vendor-agnostic network/timezone orchestration, and local governance system** paired with an **AI coding-agent CLI and cold-start stdio MCP 2.0 interface**.
 
 ### What It Does
-1. **System & Storage Health Auditing (`audit`, `capabilities`)**: Samples Windows kernel memory/handle/CPU/DPC/GPU/disk telemetry via `NtQuerySystemInformation` & PDH without requiring Administrator privileges, probes 4 orthogonal filesystem zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) + custom user zones, and checks 22 `CON-*` governance constraints.
-2. **Safe Reversible Cleanup & Deduplication (`plan`, `apply`, `rollback`, `clean`, `autogc`, `dedup`)**: Identifies aged temp artifacts, compiler/package-manager caches, stale virtual environments, WOF-compressible cold trees (with Shannon entropy skipping), duplicate files (`blake3`/`sha256` + ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` block cloning), and read-only `DriverStore`/`MSI` orphans—moving cleanable targets to a 30m-TTL SHA-256 quarantine rather than blind deletion.
-3. **Dual-IL Background Governance (`maintd-user.exe`, `maintd-sys.exe`)**:
-   - `maintd-user.exe` (Medium IL): windowless guardian running fixed-anchor `RuntimeGovernor` (`EcoQoS` throttled) and session/boot-spike telemetry.
+1. **System & Storage Health Auditing (`audit`, `capabilities`, `digest`)**: Samples Windows kernel memory/handle/CPU/DPC/GPU/disk telemetry via `NtQuerySystemInformation` & PDH without requiring Administrator privileges, probes 4 orthogonal filesystem zones (`os_temp`, `dev_drive`, `ai_agents`, `caches_blindspot`) + custom user zones, and checks 22 `CON-*` governance constraints. Optional `telemetry_digest` (`--with-statistics`) synthesizes 7-day/custom-window multi-volume trend curves without UI rendering.
+2. **Safe Reversible Cleanup & Deduplication (`plan`, `apply`, `rollback`, `clean`, `autogc`, `dedup`)**: Identifies aged temp artifacts, compiler/package-manager caches, stale virtual environments, WOF-compressible cold trees (with Shannon entropy skipping), duplicate files (`blake3`/`sha256` + ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` / NTFS `immutable_dedup_roots` hardlink dedup), sparse zero-hole punching, and read-only `DriverStore`/`MSI` orphans—moving cleanable targets to a 30m-TTL SHA-256 quarantine rather than blind deletion.
+3. **Dual-IL Background & Telemetry Bus (`maintd-user.exe`, `maintd-sys.exe`)**:
+   - `maintd-user.exe` (Medium IL): windowless guardian running fixed-anchor `RuntimeGovernor` (`EcoQoS` throttled), silent low-interference AutoGC + ReFS `RefsDirWatcher`, and headless standardized telemetry push/scrape endpoints (**CloudEvents v1.0** JSONL/Webhook/SDDL Named Pipe `\\.\pipe\MaintTelemetryV1`, loopback **OpenMetrics 1.0**, **OTLP/HTTP JSON**, WHATWG **SSE**).
    - `maintd-sys.exe` (High IL, optional): manages normalized network port/proxy/DoH policies only when the user opts into a managed preset.
-4. **AI Session & Token Analytics (`context`, `distill`, `report`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex) and records usage metrics in `%LOCALAPPDATA%\Maint\analytics\sessions\usage-ledger.sqlite`.
+4. **AI Session Analytics & Config Control Plane (`context`, `distill`, `report`, `config`)**: Safely reads supported coding-assistant stores (redacting tokens/secrets via `Aho-Corasick` / regex), records usage metrics in `%LOCALAPPDATA%\Maint\analytics\sessions\usage-ledger.sqlite`, and manages all 7 configuration targets via RFC 6901 JSON Pointer overlays (`maint config` / MCP `maint_config`) with non-weakening safety bounds.
 5. **Machine-Agnostic Generalization**: Core defaults (`policy.json`) are **strictly neutral** (`network_profile.enabled = false`, empty host-specific paths). Host customizations belong in `<MAINT_HOME>\config\policy.local.json` and `ports.json`, discovered via `maint init --discover` with explicit **first-install network port disclosure**.
 
 ---
@@ -48,14 +48,14 @@ Maint/
 │   ├── maint-core/       # OS-agnostic SSOT Policy/Overlays, ProbeIR, PrefixTrie, RollingStore, BoundedRing/TopK/LRU, Pools, PAL
 │   ├── maint-win32/      # Native Win32/NT/MFT FRN/USN/PDH/COM/WMI/WOF/RestartManager/VHDX/NVML/ICU TZ/SOCKS5 & daemon_rt
 │   ├── maint-analytics/  # Scoped Audit, 4-Zone AutoGC, Governor, blake3/ReFS Dedup, Sessions FTS5, Agent-compact Logs
-│   ├── maint-cli/        # maint.exe CLI (`tz-probe`, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`) + maint-dev.exe
-│   ├── maintd-user/      # Windowless Medium-IL guardian daemon (proxy/TUN discovery, TZ stabilizer & EcoQoS)
+│   ├── maint-cli/        # maint.exe CLI (`config`, `digest`, `migrate`, `tz-probe`, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`) + maint-dev.exe
+│   ├── maintd-user/      # Windowless Medium-IL guardian daemon (AutoGC, ReFS watcher, proxy/TZ stabilizer, CloudEvents/OTLP/OpenMetrics bus)
 │   └── maintd-sys/       # Windowless High-IL supervisor daemon (`Global\MaintSysTzSync` + DoH guard)
 ├── benches/baseline.json # 32-metric 3-layer regression baseline (Binary / Micro / SandboxCLI / LiveHost)
 ├── docs/
 │   ├── README.{md,zh-CN.md}                    # Bilingual documentation hub & reading map
 │   ├── agent-guide.{md,zh-CN.md}               # Agent operating playbook & repository semantics
-│   ├── evolution-and-architecture.{md,zh-CN.md}# Era 1 -> Era 7 (`v0.1.0 .. v0.19.0`) chronicle & design trade-offs
+│   ├── evolution-and-architecture.{md,zh-CN.md}# Architectural chronicle (`v0.1.0 .. v0.20.0`) & design trade-offs
 │   ├── config-driven-architecture.{md,zh-CN.md}# Neutral default, `auto_proxy`/presets, overlays, ProbeIR & pools
 │   ├── win32-kernel-internals.{md,zh-CN.md}    # Windows kernel, IOCTL, Dual-IL, `icu.dll` & SIMD deep dive
 │   ├── agent-telemetry-contract.{md,zh-CN.md}  # CLI flags, exit codes, MCP profiles & 22 CON-* IDs
@@ -79,4 +79,4 @@ Maint/
 5. **Bidirectional SSOT & Compatibility Sunset Gates**:
    - `CONSTRAINT_SPECS` (`crates/maint-analytics/src/audit/rules.rs`) must match `governance-matrix.json` (`ssot_drift` tests enforce 1:1 parity across all `22` `CON-*` IDs).
    - `COMPAT_REGISTRY` & `CURRENT_COMPAT_BUDGET` (`crates/maint-core/src/compat.rs`) strictly prohibit unregistered `#[serde(alias)]`, legacy `PC-Maintenance`/`PCMaint` runtime refs, host-specific drive/proxy JSON keys, and expired shims (`maint-dev compat gate` fails closed in `ssot_drift`, `git preflight`, and CI).
-   - Never relax `maxUs` / `maxMs` / `maxBytes` in `benches/baseline.json` to mask slowdowns, and keep docs compatible with `maint docs-verify` (UTF-8 without BOM, zero local file-scheme URIs, zero placeholder markers).
+   - Never add SVG/chart/UI rendering inside `Maint` crates (keep all telemetry buses purely headless data contracts), never weaken critical `protected_prefixes`/non-weakening `config` bounds, never relax `maxUs` / `maxMs` / `maxBytes` in `benches/baseline.json`, and keep docs passing `maint docs-verify` (UTF-8 without BOM, zero local file-scheme URIs, zero placeholder markers).

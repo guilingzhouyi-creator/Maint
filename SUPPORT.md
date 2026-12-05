@@ -16,7 +16,7 @@ Thank you for using `Maint`. Use the right channel below so maintainers and comm
 
 ```powershell
 # 1. Verify binary & SLSA/PE integrity (on official release downloads)
-gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
+gh attestation verify maint-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
 .\maint.exe verify-prod --home <MAINT_HOME>
 
 # 2. Gather redacted machine-readable diagnostics

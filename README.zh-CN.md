@@ -4,7 +4,7 @@
 >
 > **`Maint` 含义：** 既是系统维护（**Maintenance**）的工程简写，也代表 **M**achine-agnostic、**A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(前身仓库标识 `pc-maintenance-rs`)*。
 >
-> 最后验证：2026-12-05（`v0.19.0`）
+> 最后验证：2026-12-05（`v0.20.0`）
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [文档中心](docs/README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 
@@ -31,7 +31,7 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
 | **安全、可后悔的磁盘清理** | 默认只读 Dry-Run（`plan -> apply --approve -> rollback`）。删除目标自动迁入 30 分钟 TTL SHA-256 隔离箱，严守 `PathPrefixTrie` 白名单护栏，绝不误伤云盘离线存根与活硬链接。 |
 | **SSD 防磨损与热功耗保护** | 4-Zone 轮巡 AutoGC + `< 0.1 ms` NTFS USN 日志游标自动跳过无变更卷；`ComputeGuard` 在电池供电、全屏前台应用或 NVMe 高温时自动降载并发哈希与压缩。 |
 | **无闪窗双权限静默守护** | Medium-IL 无窗口 `maintd-user.exe`（`EcoQoS`、`3s/9s` 自适应退避、`0..15m` 开机尖峰捕获）与可选 High-IL `maintd-sys.exe` 协同分工，彻底告别计划任务弹黑窗与频繁 UAC 弹窗。 |
-| **Agent 原生 MCP 2.0 与会话金库** | 冷启动 stdio `maint mcp-serve`（`Core`/`Standard`/`Full` 权限门控）、高精简 Token 日志聚类（`report logs --agent-summary`）、四级无损 AI 会话归档（SQLite FTS5 + FastCDC/Zstd `.maintpack`）与用量台账。 |
+| **Agent 原生 MCP 2.0 与开放遥测总线** | 冷启动 stdio `maint mcp-serve`（`Core`/`Standard`/`Full`）支持 `outputSchema` 与 `resources/subscribe`、覆盖 7 大配置的 `maint_config` 控制面、可选 `telemetry_digest` 统计与零 UI 渲染 **CloudEvents v1.0 / OpenMetrics 1.0 / OTLP JSON / SSE / SDDL 命名管道** 数据流。 |
 | **跨代理时区联动与退出还原** | 可选 `auto_proxy` 与 `O(1) NormalizedPortMap` 自动识别 HTTP/SOCKS5/Mixed/WinINET/TUN 代理，结合 `icu.dll` 与防抖断路器同步 OS/`HKCU TZ`/WSL 时区与工具链探针，代理退出严格按 `env-tz-baseline.json` 无损复原。 |
 
 - **生产运行域**（`maint.exe`、`maintd-user.exe`、`maintd-sys.exe`）：零调试符号 PE32+ 二进制（`DebugDirectory == 0`、零 `.pdb`、零 `self-test` 路由、零开发发布代码）。
@@ -53,7 +53,7 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
 
 ---
 
-## 核心工程能力（`v0.19.0`）
+## 核心工程能力（`v0.20.0`）
 
 - **双完整性级别（Dual-IL）守护与共享运行时（`daemon_rt`）**：
   - `maintd-user.exe`（Medium IL）：`windows` 无窗口子系统、双速退避（活跃 `3s` / 闲置 `9s`）守护、固定锚点 `RuntimeGovernor`（开机窗口 `60s–180s`、高压 `120s`、常态 `300s`、电池/全屏闲置 `600s`）、`0..15m` 开机峰值包络、`WM_QUERYENDSESSION`/`PBT_APMSUSPEND` 关机落盘与 `ProcessEcoQosGuard`。
@@ -68,10 +68,15 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
 - **内核并发安全、>64 核拓扑感知与全无界阻塞消除**：
   - 将 `LockFreeRing` 拆分为 `!Sync` `(RingProducer, RingConsumer)`，补全 `< 4 GiB` 分块 ReFS 克隆、无 TOCTOU 的 `punch_zero_ranges_sparse`、基于 `GetVolumePathNameW` 的挂载 Dev Drive 探测、`FSCTL_GET_REPARSE_POINT` 区分本地 OneDrive 与 Junction、多卷粘性 USN 游标、多 WSL 发行版清理，以及 `LocalAppDataLow` / AI 模型 / 多配置浏览器 / 系统转储全盘覆盖。
   - 以纯 Win32 卷句柄重写 Dev Drive 探测摆脱 WMI 开销，统一为 WMI / `reg.exe` / `netsh.exe` / `wsl.exe` 设定硬超时，校验 UDP DNS 事务 ID/来源 IP 与 PDH `CStatus`，合并审计冗余遍历并持久化 `RuntimeGovernor` PDH 采样器，同时基于 `OnceLock` 缓存 `GetLogicalProcessorInformationEx`（>64 核）/ NVML / 旋转盘 / 簇大小与单飞刷新。
-- **跨代理泛化发现、`icu.dll` 时区联动与高精简 Agent 日志（`v0.17.0 – v0.19.0`）**：
+- **跨代理泛化发现、`icu.dll` 时区联动与高精简 Agent 日志**：
   - 彻底摆脱 Clash / ProxyBridge 硬绑定：`discover_active_proxy_runtime` 动态识别 HTTP、SOCKS5（纯 Rust RFC 1928 + Chunked 解码）、Mixed、WinINET/PAC 与 TUN 虚拟网卡，配合 `IpInterfaceWatcher` 瞬时重探及 65,536 槽位 `NormalizedPortMap`。
   - 全球时区协同与冲突自愈：通过 Windows 原生 `icu.dll` 解析全球出口 IANA 时区，中权限守护借道 `Global\MaintSysTzSync` 委派系统写时区，内置 `TzSwitchStabilizer` 防抖滞回与断路器、两层工具链时区冲突探针（`maint tz-probe [--deep]`），退出自动按 `state\env-tz-baseline.json` 还原原状。
   - AI 会话金库与低 Token 遥测：四级无损 AI 会话存储生命周期（SQLite FTS5 + `.maintpack`）与关键跃迁单发 `MaintEvent`，结合 `NET` 域动态出口 IP/冷却聚类将高频告警高密度压缩直供 MCP `maint_reports`。
+- **静默生态感知 AutoGC、双文件系统去重与寿命预测（`v0.20.0`）**：
+  - 低干扰常驻 AutoGC 结合 ReFS `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）、NTFS USN 脏父目录采样、多生态 `GcRootsIndex` 根锚定、`FileId` CAS 硬链接物理体积精准记账、实测有效回缩率 WOF（`compress_file_wof_measured`）、`immutable_dedup_roots` NTFS 硬链接去重与 ReFS CoW 克隆，以及多卷指数移动平均 `RunwayForecast`。
+- **无头开放遥测内核与 7 配置统一控制面（`v0.20.0`）**：
+  - 严守内核零 SVG/UI 渲染原则（可选 `telemetry_digest` / `--with-statistics` 仅输出通用 `byVolumeGb` 统计、趋势曲线与 `maint digest --export-spec`）；`maintd-user` 通过回环 HTTP / WHATWG SSE（每启动轮换 Bearer Token）、SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`、Webhook 与 OTLP Collector 推送 **CNCF CloudEvents v1.0 / OpenMetrics 1.0 / OTLP/HTTP JSON / JSON Schema 2020-12 / AsyncAPI 3.0** 标准流。
+  - 新增 `maint config` 与 MCP `maint_config`（搭配 MCP `outputSchema`、`structuredContent` 与 `resources/subscribe`），以 RFC 6901 JSON Pointer 原子管理全部 7 类核心配置的 `.local.json` 覆盖层并锁定不可削弱安全边界；配合 `CompatGate` 与 `maint migrate` 完成 `%LOCALAPPDATA%\Maint` 与 `\Maint-*` 无损收敛。
 
 ---
 
@@ -92,7 +97,8 @@ flowchart LR
         UserD["maintd-user.exe (Medium IL)<br/>3s/9s 守护 + EcoQoS Governor"] --> Analytics
         SysD["maintd-sys.exe (High IL, 可选)<br/>网络监管 + DoH 守卫 + LockFreeRing"] --> Win32
     end
-    Analytics -->|"原子 RollingStore JSONL + WAL SQLite"| State["%LOCALAPPDATA%\\PC-Maintenance"]
+    Analytics -->|"原子 RollingStore JSONL + WAL SQLite"| State["%LOCALAPPDATA%\\Maint"]
+    UserD -->|"CloudEvents v1.0 / OpenMetrics 1.0 / OTLP JSON / SSE"| Consumers["外部消费端 / 仪表盘 / 采集器"]
 ```
 
 ---
@@ -106,7 +112,7 @@ flowchart LR
 | **`winutil`** / **`Win11Debloat`** | 交互式 PowerShell 系统调优/去预装 | 全局提权脚本；依赖还原点恢复 | 一次性注册表与包操作 | 面向人类界面；无常驻调速、无 MCP |
 | **`BleachBit`** / **`CompactGUI`** / **`Czkawka`** / **`kondo`** | 缓存清理、WOF 压缩、重复文件、工程构建产物清理 | 独立桌面工具或前台 CLI | CleanerML 规则、香农熵跳扫、边缘哈希、前缀剪枝 | 单一工具各自孤立；无统一 PDH/USN 编排与策略覆盖层 |
 | **`windows_exporter`** / **`bottom`** | Windows 指标导出 / 终端监视器 | 纯只读监控 | 指标抓取 / TUI 刷新 | 面向后端监控栈或人工终端；不提供自愈与清理 |
-| **`Maint`** | **端侧系统维护、跨代理时区联动与 AI 遥测统一内核** | **Dual-IL 分权 + 默认 Dry-Run + `PathPrefixTrie` 闭环 + 30m SHA-256 隔离与一键 `rollback`** | **融合 CleanerML + `kondo` + `Czkawka`（`blake3`/ReFS CoW）+ `CompactGUI` 熵预跳 + 4-Zone USN/MFT FRN** | **冷启动 stdio MCP 2.0（`Core|Standard|Full`）、精简日志聚类、SQLite FTS5 与 `.maintpack` 会话金库** |
+| **`Maint`** | **端侧系统维护、跨代理时区联动与开放遥测统一内核** | **Dual-IL 分权 + 默认 Dry-Run + `PathPrefixTrie` 防误删 + 30m SHA-256 隔离与一键 `rollback`** | **融合 CleanerML + `kondo` + `Czkawka`（`blake3`/ReFS CoW/NTFS 硬链接）+ `CompactGUI` 熵预跳 + 4-Zone USN/MFT FRN** | **冷启动 stdio MCP 2.0（`outputSchema`/`subscribe`）、7 配置控制面、CloudEvents/OpenMetrics/OTLP 总线与 `.maintpack` 会话金库** |
 
 ---
 
@@ -114,9 +120,9 @@ flowchart LR
 
 ### 方式一：终端用户 5 分钟极速体验（下载预编译 Release 包）
 
-1. 前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载最新 `pc-maintenance-vX.Y.Z-win64.zip` 与 `SHA256SUMS-vX.Y.Z.txt`（可选用 GitHub CLI 校验构建溯源）：
+1. 前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载最新 `maint-vX.Y.Z-win64.zip` 与 `SHA256SUMS-vX.Y.Z.txt`（可选用 GitHub CLI 校验构建溯源）：
    ```powershell
-   gh attestation verify pc-maintenance-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
+   gh attestation verify maint-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
    ```
 2. 解压至独立目录（如 `C:\Maintenance`），以只读方式自动探测本机硬件、Dev Drive、工具链与 AI 助手存储：
    ```powershell
@@ -126,7 +132,7 @@ flowchart LR
    # 可选：查看本机能力画像与监听端口公示
    .\bin\maint.exe --home C:\Maintenance capabilities --format jsonl
    ```
-3. 执行首次亚秒级巡检，并体验「先生成计划、审批执行、一键回滚」零风险清理闭环：
+3. 执行首次亚秒级巡检，并体验「先生成计划、审批执行、一键回滚」零风险清理流程：
    ```powershell
    .\bin\maint.exe --home C:\Maintenance audit --scope Quick --no-wsl --agent-summary
    .\bin\maint.exe --home C:\Maintenance plan --target clean --out .\clean-plan.json
@@ -153,7 +159,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 .\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 .\target\release\maint-dev.exe release --follow-commits --run-bench --git-commit --git-tag
-.\target\release\maint.exe deploy --source-bin-dir dist\pc-maintenance-vX.Y.Z-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-vX.Y.Z-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 ---
@@ -192,9 +198,10 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 | [`docs/README.zh-CN.md`](docs/README.zh-CN.md) · [`docs/README.md`](docs/README.md) | **中英双语文档中心总索引与阅读地图** |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **面向用户可读的中英双语更新日志与版本亮点** |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md) | **AI Agent 专读指南**：用途速览、命令选择、只读/写边界与架构地图（[English](docs/agent-guide.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **Era 1 → Era 7（`v0.1.0 – v0.19.0`）完整演进编年史**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
-| [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **配置驱动、泛化中立默认、预设模板与泛型内核原语**（[English](docs/config-driven-architecture.md)） |
-| [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、WOF 熵、Restart Manager、VHDX、SIMD 与并发（[English](docs/win32-kernel-internals.md)） |
-| [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、MCP 动态 Profile、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整演进编年史（`v0.1.0 – v0.20.0`）**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
+| [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **配置驱动、7 大覆盖层、泛化中立默认与泛型内核原语**（[English](docs/config-driven-architecture.md)） |
+| [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、ReFS 监听、WOF 熵、命名管道与 SIMD（[English](docs/win32-kernel-internals.md)） |
+| [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、无头开放总线、MCP 2.0、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |
+| [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) | **干净基线 `CompatGate`（`T1–T4` 棘轮门禁）与 `maint migrate`**（[English](docs/compat-policy.md)） |
 | [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | **三层防退化基准门禁指南**（[English](docs/benchmarking.md)） |
 | [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) · [`SUPPORT.zh-CN.md`](SUPPORT.zh-CN.md) · [`CODE_OF_CONDUCT.zh-CN.md`](CODE_OF_CONDUCT.zh-CN.md) | 贡献规范、双完整性安全边界、社区支持与行为准则（[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support](SUPPORT.md)） |

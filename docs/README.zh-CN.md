@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [项目主页 README](../README.zh-CN.md) · [更新日志](../CHANGELOG.zh-CN.md)
 >
-> 最后验证：2026-12-05（`v0.19.0`）
+> 最后验证：2026-12-05（`v0.20.0`）
 >
 > **Maint**（前身项目标识 `pc-maintenance-rs`）技术文档总览：涵盖设计初衷、双权限安全模型、泛化中立架构、Win32/NT 内核原语、Agent MCP 协议与全部历史版本档案。
 
@@ -45,7 +45,7 @@ Maint/
     ├── agent-guide.{md,zh-CN.md}            # Agent 操作手册（T0 只读 -> T1/T3 可逆变更）
     ├── agent-telemetry-contract.{md,zh-CN.md} # 退出码、CLI/MCP 接口契约与 22 条 CON-* 规则
     ├── config-driven-architecture.{md,zh-CN.md} # 中立默认、auto_proxy/预设、ProbeIR 与对象池
-    ├── evolution-and-architecture.{md,zh-CN.md} # Era 1 -> Era 7 (v0.1.0 .. v0.19.0) 演进编年史
+    ├── evolution-and-architecture.{md,zh-CN.md} # 完整架构演进编年史 (v0.1.0 .. v0.20.0)
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
     ├── compat-policy.{md,zh-CN.md}          # 兼容性最大阈值清理门禁、T1-T4 棘轮上限与 maint migrate
     ├── benchmarking.{md,zh-CN.md}           # 三层防退化基准门禁与 SLA 基线

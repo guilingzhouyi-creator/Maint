@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-05（`v0.19.0`）
+> 最后验证：2026-12-05（`v0.20.0`）
 >
 > **`Maint`**（仓库历史标识 `pc-maintenance-rs`）全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk、`icu.dll`、IP Helper 与 x86_64 SIMD 指令集。
 
@@ -12,7 +12,7 @@
 
 | 组件 | 完整性级别 | 子系统与入口 | 核心职责与信任边界 |
 | :--- | :--- | :--- | :--- |
-| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | 常驻用户态守护（`3s/9s` 退避、`RuntimeGovernor`、开机峰值包络、WSL 三态探针与闲置工作集修剪、`--bg-exec` 计划任务跳板） |
+| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | 常驻用户态守护（`3s/9s` 退避、`RuntimeGovernor`、静默 AutoGC 与 `RefsDirWatcher`、开机峰值包络、HTTP/SSE/命名管道无头遥测总线、`--bg-exec` 计划任务跳板） |
 | `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | 可选网络监管、事件驱动 DoH 守卫（`NotifyIpInterfaceChange`）、零参数 `Global\MaintSysMemRescue` 独立验权低优 Standby 清理、`LockFreeRing` 排空、`--bg-doh-nudge` |
 | `maint.exe uac-batch` | **High IL**（单次 UAC） | 提权白名单批处理 | 仅运行静态白名单验证的 `UacPlan` 动作（`sys_ops.rs` / `fs_ops.rs`），伴随影子同步与备份 |
 
@@ -46,14 +46,15 @@
 3. **无锁工作窃取树遍历（`walk_kernel_worksteal_inner`）**：基于 `crossbeam_deque::{Injector, Worker}` LIFO 队列与 `spin_loop -> yield_now -> 50 us` 三段退避驱动 `2–8` 工作线程扫描超大目录树。
 
 ### `< 0.1 ms` USN 游标与单遍 MFT FRN 全卷索引
-- **`< 0.1 ms` 多卷粘性 USN 增量游标（`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`）**：持续追踪每卷 `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` 与自定义 `usn_watch_prefixes`，安全应对卷回卷与扩容缩容变化并零读跳过干净 Zone。
+- **`< 0.1 ms` 多卷粘性 USN 游标与脏父目录采样（`usn_journal.rs`）**：持续追踪每卷 `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` 与 `usn_watch_prefixes`，并采样脏父目录锚点（`GcRootsIndex` + `sample_dir_hardlink_sharing`）精确跳过无变更干净 Zone。
+- **事件驱动 ReFS 目录监听器（`RefsDirWatcher` · `ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）**：针对不使用经典 NTFS USN 日志的 ReFS Dev Drive，采用轻量异步重叠 I/O 监听目录变更，退出时经 `CancelIoEx` 安全回收句柄，静默触发低干扰增量 AutoGC。
 - **单遍 MFT FRN 全卷索引与单飞缓存（`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`）**：在高权限 NTFS 卷最多流式枚举 `1_500_000` 条 `MFT_ENUM_DATA_V0` 记录并加入单飞锁与目录 FRN 路径记忆化，遇 ReFS（带 O(1) 无锁盘符缓存）或 Medium IL 自动回落 `walk_files_worksteal`。
 - **挂载 Dev Drive、云盘钉选识别与簇缓存**：基于 `GetVolumePathNameW` 识别目录挂载点 Dev Drive，`FSCTL_GET_REPARSE_POINT` 放行本地固定的 OneDrive 目录而拦截联接点；同时采用 `OnceLock` A–Z 定长数组 O(1) 缓存 `is_rotational_disk` 与 `query_volume_cluster_bytes`。
 
 ### 无损压缩、稀疏打孔、CoW 去重与原生 VHDX
-- **泛化 WOF、ReFS 短路与香农熵预跳（`wof.rs`）**：通过 `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` 统管 `Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx` 与只读 `CompactOS` 状态探测，支持 O(1) ReFS 短路与已压缩预跳过；压缩前执行零堆 4 KiB 香农熵采样（默认阈值 `7.6 bits/byte`）跳过高熵文件。
+- **泛化实测 WOF 压缩、ReFS 短路与香农熵预跳（`wof.rs`）**：通过 `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)`（`compress_file_wof_measured`）统管 `Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx` 与只读 `CompactOS` 探测，支持 O(1) ReFS 短路、4 KiB 香农熵采样（`> 7.6 bits/byte` 跳扫）与实测物理回缩校验。
 - **无 TOCTOU 稀疏零区打孔（`punch_zero_ranges_sparse`）**：单独占句柄贯穿 `FSCTL_QUERY_ALLOCATED_RANGES`（含 `ERROR_MORE_DATA` 分页）与 `FSCTL_SET_ZERO_DATA`，仅存在有效零洞时才设置 `FSCTL_SET_SPARSE`。
-- **分块 ReFS 块级 CoW 去重（`refs_clone.rs`）**：`maint dedup` 经「精确体积 -> 4 KiB 首尾边缘 -> 8 KiB `known_full` -> 全量 `blake3|sha256`」（配合 `250_000` 上限边缘缓存淘汰）精确筛重；`FSCTL_DUPLICATE_EXTENTS_TO_FILE` 按 `< 4 GiB` 分块校验卷序列号与唯一 `FileId` 安全共享物理簇。
+- **分块 ReFS CoW 与 NTFS 硬链接去重（`refs_clone.rs`）**：`maint dedup` 经「精确体积 -> 4 KiB 首尾边缘 -> 8 KiB `known_full` -> 全量 `blake3|sha256`」（配合 `250_000` 边缘缓存）精确筛重；ReFS 卷按 `< 4 GiB` 分块调用 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 共享簇，已配置的不可变路径 `immutable_dedup_roots` 则可在 NTFS 安全执行硬链接归并。
 - **原生 `virtdisk.dll` 离线 VHDX 压缩（`vhd_compact.rs`）**：直接绑定 `OpenVirtualDisk` + `CompactVirtualDisk`，在不生成任何 `diskpart` 脚本的情况下安全压紧 WSL2 / Docker 虚拟磁盘空洞。
 
 ---
@@ -94,3 +95,4 @@
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) 内联指令 | 高速 ASCII 校验与 UTF-16 大小写折算 | 封顶 `AVX2`，规避 AVX-512 全核降频 |
 | `tz_lookup.rs` | `icu.dll`（`ucal_getWindowsTimeZoneID`）、`SetDynamicTimeZoneInformation` | 动态 IANA↔Windows 时区映射与 OS 同步 | 原生覆盖 400+ 时区；经 `Global\MaintSysTzSync` 触发 High-IL 同步 |
 | `network_win/` | `GetExtendedTcpTable`、`NotifyIpInterfaceChange` | 无厂商绑定代理/TUN 发现与路由即时唤醒 | 即时感知网卡/TUN 切换并附纯 Rust RFC 1928 SOCKS5 探测 |
+| `telemetry_bus.rs` | `CreateNamedPipeW`、当前用户 SDDL ACL、`ReadDirectoryChangesW` | `\\.\pipe\MaintTelemetryV1` 推送与 `RefsDirWatcher` | SDDL 进程隔离与 `CancelIoEx` 安全取消重叠 I/O |

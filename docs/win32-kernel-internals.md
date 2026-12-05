@@ -2,7 +2,7 @@
 
 [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-05 (`v0.19.0`)
+> Last Verified: 2026-12-05 (`v0.20.0`)
 >
 > All OS-specific Windows code in **`Maint`** (repository `pc-maintenance-rs`) lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, `icu.dll`, IP Helper, and x86_64 SIMD intrinsics.
 
@@ -12,7 +12,7 @@
 
 | Component | Integrity Level | Entry / Subsystem | Responsibility & Boundary |
 | :--- | :--- | :--- | :--- |
-| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | Always-on user guardian (`3s/9s` backoff, `RuntimeGovernor`, boot spike envelope, WSL 3-state probe + idle working-set trim, `--bg-exec` Scheduled Task host) |
+| `maintd-user.exe` | **Medium IL** | `#![windows_subsystem = "windows"]` | Always-on user guardian (`3s/9s` backoff, `RuntimeGovernor`, silent AutoGC + `RefsDirWatcher`, boot spike envelope, headless telemetry bus via HTTP/SSE/Named Pipe, `--bg-exec` Scheduled Task host) |
 | `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | Opt-in network supervisor, event-driven DoH guard (`NotifyIpInterfaceChange`), zero-arg `Global\MaintSysMemRescue` self-verified Low-Prio Standby purge, `LockFreeRing` drainer, `--bg-doh-nudge` |
 | `maint.exe uac-batch` | **High IL** (single UAC) | Console invoked elevated | Allowlisted `UacPlan` executor (`sys_ops.rs`, `fs_ops.rs`) writing into shadow staging with backup |
 
@@ -47,14 +47,15 @@
 - **Lock-Free Work-Stealing (`walk_kernel_worksteal_inner`)**: `crossbeam_deque` LIFO queues with adaptive backoff across `2–8` workers for deep trees (`--scan-backend worksteal`).
 
 ### Zero-Read USN Journal & MFT FRN Whole-Volume Index
-- **`< 0.1 ms` Sticky Multi-Volume USN Mask (`query_ntfs_usn_head` + `FSCTL_QUERY_USN_JOURNAL`)**: Tracks per-volume `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` plus custom `usn_watch_prefixes` so unmutated audit/AutoGC zones skip disk I/O safely across volume swaps/shrinks.
+- **`< 0.1 ms` Sticky Multi-Volume USN Mask & Dirty-Parent Sampling (`usn_journal.rs`)**: Tracks per-volume `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` plus custom `usn_watch_prefixes` and samples USN dirty-parent targets (`GcRootsIndex` + `sample_dir_hardlink_sharing`) so unmutated audit/AutoGC zones skip disk I/O safely across volume swaps/shrinks.
+- **Event-Driven ReFS Directory Watcher (`RefsDirWatcher` · `ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`)**: Because ReFS Dev Drives do not rely on classic NTFS USN semantics, `maintd-user` subscribes to lightweight asynchronous directory-change notifications (`FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_DIR_NAME`) with bounded `CancelIoEx` teardown to trigger low-interference incremental AutoGC cleanly.
 - **Single-Pass MFT FRN Volume Index & Shared Cache (`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`)**: Enumerates up to `1_500_000` `MFT_ENUM_DATA_V0` records directly on elevated NTFS volumes with directory FRN path memoization and single-flight locking, caching drive-level snapshots across `audit` / `dedup` while degrading transparently to lock-free ReFS-cached work-stealing on ReFS or Medium IL.
 - **Mounted Dev Drive, Cloud Pins & Cluster Sizing (`GetVolumePathNameW`, `FSCTL_GET_REPARSE_POINT`, `open_file_sequential_read`)**: Distinguishes locally pinned OneDrive directories from NTFS Junctions, resolves mounted Dev Drives via `GetVolumePathNameW`, opens `maint dedup` hash streams with `FILE_FLAG_SEQUENTIAL_SCAN`, and caches O(1) `A–Z` rotational & `GetDiskFreeSpaceW` cluster arrays (`is_rotational_disk`, `query_volume_cluster_bytes`).
 
 ### Compression, Sparse Hole Punching, Dedup & VHDX
-- **Generalized WOF (`wof.rs`)**: Invokes `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` supporting `WofAlgorithm::{Xpress4k, Xpress8k, Xpress16k, Lzx}` with O(1) ReFS short-circuit and already-compressed pre-skip + read-only `query_compact_os_status`. Before writing, `should_skip_wof_file_with_entropy` computes zero-heap 4 KiB Shannon entropy ($H = -\sum p_i \log_2 p_i$); files exceeding `wof_entropy_skip_threshold` (default `7.6 bits/byte`, e.g., `.zip`, `.zst`, `.pack`, media) are skipped immediately.
+- **Generalized & Measured WOF (`wof.rs`)**: Invokes `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` (`compress_file_wof_measured`) supporting `WofAlgorithm::{Xpress4k, Xpress8k, Xpress16k, Lzx}` with O(1) ReFS short-circuit and already-compressed pre-skip + read-only `query_compact_os_status`. Before writing, `should_skip_wof_file_with_entropy` computes zero-heap 4 KiB Shannon entropy ($H = -\sum p_i \log_2 p_i$); files exceeding `wof_entropy_skip_threshold` (default `7.6 bits/byte`, e.g., `.zip`, `.zst`, `.pack`, media) are skipped immediately.
 - **TOCTOU-Safe Sparse Zero-Range Punching (`punch_zero_ranges_sparse`)**: Holds one exclusive handle through `FSCTL_QUERY_ALLOCATED_RANGES` (`ERROR_MORE_DATA` pagination) and `FSCTL_SET_ZERO_DATA`, calling `FSCTL_SET_SPARSE` only when verified zero holes exist.
-- **Chunked ReFS CoW Deduplication (`refs_clone.rs`)**: `maint dedup` stages candidates (`exact size -> 4 KiB edge -> 8 KiB known_full -> full blake3|sha256`, bounded `250_000`-entry edge cache, skipping `.git/`, protected prefixes, reparse points, and hardlinked `FileId`s). With `--refs-clone --approve` on ReFS volumes, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` chunks transfers `< 4 GiB` cleanly after verifying matching volume serials and distinct `FileId`s.
+- **Chunked ReFS CoW & NTFS Hardlink Deduplication (`refs_clone.rs`)**: `maint dedup` stages candidates (`exact size -> 4 KiB edge -> 8 KiB known_full -> full blake3|sha256`, bounded `250_000`-entry edge cache, skipping `.git/`, protected prefixes, reparse points, and hardlinked `FileId`s). With `--refs-clone --approve`, ReFS volumes share clusters via chunked `< 4 GiB` `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, while opted-in `immutable_dedup_roots` on NTFS safely hardlink identical immutable artifacts cleanly.
 - **Native VHDX Compaction (`vhd_compact.rs`)**: Binds directly to `virtdisk.dll` (`OpenVirtualDisk` + `CompactVirtualDisk(COMPACT_VIRTUAL_DISK_FLAG_NONE)`), freeing trailing WSL2 / Docker virtual disk slack without invoking brittle `diskpart.exe` scripts.
 
 ---
@@ -95,3 +96,4 @@
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) intrinsics | Fast ASCII check & UTF-16 case-fold | Capped at `AVX2` (avoids AVX-512 throttling) |
 | `tz_lookup.rs` | `icu.dll` (`ucal_getWindowsTimeZoneID`), `SetDynamicTimeZoneInformation` | Dynamic IANA↔Windows TZ resolution & OS sync | Covers ~400+ zones natively; High-IL `Global\MaintSysTzSync` bridge |
 | `network_win/` | `GetExtendedTcpTable`, `NotifyIpInterfaceChange` | Vendor-agnostic proxy/TUN discovery & route wakeups | Instant TUN/proxy switch wakeup + pure-Rust RFC 1928 SOCKS5 |
+| `telemetry_bus.rs` | `CreateNamedPipeW`, SDDL ACL (`O:SY` / current-user SID), `ReadDirectoryChangesW` | `\\.\pipe\MaintTelemetryV1` push + `RefsDirWatcher` | Current-user SDDL isolation + bounded `CancelIoEx` overlap |

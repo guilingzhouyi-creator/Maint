@@ -7,6 +7,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Headless Open Telemetry Kernel & Standardized Wire Bus (`telemetry_digest`, `telemetry_push`)**: Enforced zero SVG/UI rendering inside `Maint` crates while introducing optional configurable-window multi-volume statistics (`telemetry_digest` / `deploy --with-statistics` / `maint digest [--export-spec <json|openmetrics|otlp-json>]` / `maint_reports(kind="digest")`, generic `byVolumeGb` attribution) paired with `maintd-user`'s open telemetry push/scrape bus: bounded **CNCF CloudEvents v1.0** `analytics/push-stream.jsonl`, opt-in loopback `127.0.0.1` HTTP/1.1 (**OpenMetrics 1.0** `/metrics`, **OTLP/HTTP JSON** `/v1/otlp/metrics`, **WHATWG SSE** `/v1/telemetry/{snapshot,series,schema,asyncapi,stream}` with per-boot Bearer auth & `Last-Event-ID`), Current-User SDDL Named Pipe `\\.\pipe\MaintTelemetryV1`, Webhooks, **JSON Schema 2020-12**, and **AsyncAPI 3.0**.
+- **Universal 7-Config Control Plane & MCP 2.0 `outputSchema` / Subscriptions (`maint config` / `maint_config`)**: Exposed RFC 6901 JSON Pointer (`list`/`get`/`schema`/`set`/`patch`/`reset_overlay`) management over all 7 core configuration targets (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`) writing atomically into `.local.json` overlays with automatic backups, immutable critical `protected_prefixes` & non-weakening safety bounds, `ConfigSnapshotCache` hot-reload, MCP `outputSchema` + `structuredContent`, and `resources/subscribe` (`notifications/resources/updated`).
+- **Silent Eco-Aware AutoGC, Dual-FS Hardlink Dedup & Runway Forecasting**: Added ReFS event-driven `RefsDirWatcher` (`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`), NTFS USN dirty-parent sampling, multi-ecosystem `GcRootsIndex` anchoring, `FileId` CAS hardlink physical accounting, measured WOF (`compress_file_wof_measured`), opted-in `immutable_dedup_roots` NTFS hardlink deduplication alongside ReFS CoW extent cloning, and multi-volume EMA `RunwayForecast`.
+
+### Changed
+- **Documentation Refresh & Jargon Cleanup**: Updated all bilingual root guides, technical architecture specs, Win32 kernel internals, agent telemetry contracts, compatibility policies, and benchmarking guides to `v0.20.0`, replaced internal development shorthand with clear engineering terminology, updated diagrams from `%LOCALAPPDATA%\PC-Maintenance` to `%LOCALAPPDATA%\Maint` and `maint-vX.Y.Z-win64.zip`, and fixed minor doc typography.
+
 ## [0.19.0] - 2026-12-05
 
 ### Added
