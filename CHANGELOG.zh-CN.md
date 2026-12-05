@@ -6,8 +6,15 @@
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-05
+
 ### 性能优化（Performance）
 - **体积压缩（`opt-level="s"` + 单 CGU）、零系统调用 WOF 探测裁剪与活跃进程/低优礼让**：移除对 `maint-win32`/`maint-analytics` 的整包 `opt-level = 3` 覆盖并收紧 `[profile.release] codegen-units = 1`（`maint.exe` 体积直降 `-908 KiB` 至 `10,020,864 B`、`maintd-user.exe` 降 `-337 KiB` 至 `4,753,920 B`）；利用 `FILE_ID_FULL_DIR_INFORMATION::AllocationSize` 免除未压缩 NTFS 文件逐个 `GetCompressedFileSizeW` 系统调用并改用原生 `Vec<u16>` 目录栈消除 UTF-16↔UTF-8 往返转码；打通 `IoPriorityHintVeryLow`、`ProcessMemoryPriorityGuard`（`MEMORY_PRIORITY_VERY_LOW`）与工作窃取/会话线程后台优先级守护，并将活跃构建进程与近期键鼠交互感知礼让接入 `ComputeGuard`（`live_autogc_interleaved_dry` 由 `5,789.55 ms` 降至 `1,654.92 ms`）。
+- **win32,analytics,build**: slim release binaries, zero-syscall WOF scans, and active-workload yielding (`821c4ec`)
+  - Remove per-crate opt-level=3 overrides and set release codegen-units=1, shrinking maint.exe from 10.93 MB to 10.02 MB (-8.3%) and maintd-user.exe from 5.09 MB to 4.75 MB (-6.6%) while improving bench throughput.
+  - Skip redundant GetCompressedFileSizeW syscalls via FileIdFullDirectoryInformation AllocationSize < EndOfFile checks, replace UTF-16/PathBuf roundtrips with a native extended-path UTF-16 stack, bound session parallelism, and skip WOF probes in audit-only mode.
+  - Enforce IoPriorityHintVeryLow on sequential reads, MEMORY_PRIORITY_VERY_LOW in maintd-user, and lock-free BackgroundThreadPriorityGuard scan hints across parallel NTFS walkers.
+  - Wire defer_autogc_on_active_build, active_input_throttle_sec, and active_build_scan_threads into ComputeGuard and refresh baseline.json + bilingual documentation.
 
 ## [0.20.0] - 2026-12-05
 

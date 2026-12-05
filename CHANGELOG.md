@@ -7,8 +7,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-05
+
 ### Performance
 - **Binary Size Reduction (`opt-level="s"`, `codegen-units=1`), Zero-Syscall WOF Scans & Low-Interference Hardware Yielding**: Removed crate-wide `opt-level = 3` overrides on `maint-win32`/`maint-analytics` and tightened release `codegen-units = 1` (cutting stripped `maint.exe` `-908 KiB` to `10,020,864 B` and `maintd-user.exe` `-337 KiB` to `4,753,920 B`), skipped redundant `GetCompressedFileSizeW` syscalls on uncompressed NTFS files using `FILE_ID_FULL_DIR_INFORMATION::AllocationSize`, replaced `get_dir_stats_kernel` subdirectory UTF-16↔UTF-8 roundtrips with a native `Vec<u16>` stack, routed heavy analytics scans & `audit-only` session probes cleanly, enforced `IoPriorityHintVeryLow`, `MEMORY_PRIORITY_VERY_LOW` (`ProcessMemoryPriorityGuard`), and `BackgroundThreadPriorityGuard` across work-stealing/session workers, and wired active build workload (`defer_autogc_on_active_build`) + recent user-input (`active_input_throttle_sec`) yielding into `ComputeGuard` (`live_autogc_interleaved_dry` `5,789.55 ms -> 1,654.92 ms`).
+- **win32,analytics,build**: slim release binaries, zero-syscall WOF scans, and active-workload yielding (`821c4ec`)
+  - Remove per-crate opt-level=3 overrides and set release codegen-units=1, shrinking maint.exe from 10.93 MB to 10.02 MB (-8.3%) and maintd-user.exe from 5.09 MB to 4.75 MB (-6.6%) while improving bench throughput.
+  - Skip redundant GetCompressedFileSizeW syscalls via FileIdFullDirectoryInformation AllocationSize < EndOfFile checks, replace UTF-16/PathBuf roundtrips with a native extended-path UTF-16 stack, bound session parallelism, and skip WOF probes in audit-only mode.
+  - Enforce IoPriorityHintVeryLow on sequential reads, MEMORY_PRIORITY_VERY_LOW in maintd-user, and lock-free BackgroundThreadPriorityGuard scan hints across parallel NTFS walkers.
+  - Wire defer_autogc_on_active_build, active_input_throttle_sec, and active_build_scan_threads into ComputeGuard and refresh baseline.json + bilingual documentation.
 
 ## [0.20.0] - 2026-12-05
 
