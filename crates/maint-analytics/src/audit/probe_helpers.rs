@@ -228,11 +228,23 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
     let emergency = c_free < c_full || dev_red;
     let force_all = opts.scope == AuditScope::Full || opts.all_zones;
     let zones = effective_recognition_zones(policy);
-    let sys_usn_head =
-        crate::scan_zones::resolve_system_usn_head(&policy.resolved_system_drive(), out_dir);
+    let vol_drives: Vec<String> = volumes.iter().map(|v| v.drive.clone()).collect();
+    let vol_usn_heads = crate::scan_zones::resolve_volume_usn_heads(
+        &vol_drives,
+        &policy.resolved_system_drive(),
+        out_dir,
+    );
+    let sys_usn_head = vol_usn_heads
+        .get(&crate::scan_zones::normalize_volume_usn_key(
+            &policy.resolved_system_drive(),
+        ))
+        .copied()
+        .or_else(|| {
+            crate::scan_zones::resolve_system_usn_head(&policy.resolved_system_drive(), out_dir)
+        });
     let dirty_prefixes = resolve_system_usn_dirty_prefixes(out_dir);
     let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
-    let sel = crate::scan_zones::select_dynamic_zones_with_dirty_prefixes(
+    let sel = crate::scan_zones::select_dynamic_zones_with_dirty_prefixes_and_volumes(
         &zone_store.audit,
         &mut zone_store.next_audit_cursor,
         &zones,
@@ -250,6 +262,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
         },
         dirty_zone_mask,
         &dirty_prefixes,
+        Some(&vol_usn_heads),
     );
     let active_set = sel.scan_id_set();
     let zone_sw = Instant::now();
@@ -282,6 +295,7 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
                 usn_journal_id: sys_usn_head.map(|u| u.journal_id),
                 usn_next: sys_usn_head.map(|u| u.next_usn),
                 usn_lowest_valid: sys_usn_head.map(|u| u.lowest_valid_usn),
+                volume_usn_heads: vol_usn_heads.clone(),
                 findings: z_items,
                 ..Default::default()
             },

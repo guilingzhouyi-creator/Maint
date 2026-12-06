@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "version": "0.22.0",
+  "previousVersion": "0.21.0",
+  "releaseDate": "2026-12-06",
+  "generatedAtUtc": "2026-12-06T09:58:43Z",
+  "sourceRange": "v0.21.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **Pure-Rust Cargo Artifact-Graph Pruner & Multi-Ecosystem Awareness (`maint-core`, `maint-analytics`)**: Added native `prune_cargo_target_native` (`AutoGcCfg.cargo_pruner_mode = \"native\"`, `prune_in_repo_targets = true`, `preserve_cargo_binaries = true`) protecting active `.fingerprint/` hashes and top-level `.exe`/`.dll` artifacts while pruning stale `incremental/`, `deps/`, `build/`, `.fingerprint/`, `doc/`, `examples/`, and `tmp/` trees across both root and `<target-triple>/<profile>` layouts without external subprocess overhead; routed in-repo `<repo>/target` diagnostics through `CargoSweep`; added incremental collection across `<target-triple>/<profile>/incremental` and custom profiles; and expanded catalog/monorepo awareness (`global.json`, `settings.gradle*`, `Directory.Build.props`, `.turbo`, `.vite`, `.parcel-cache`, `.ruff_cache`, `.mypy_cache`, `clangd\\index`, `Zig`, `Cypress\\Cache`, `Docker\\wsl\\disk`, Visual Studio `ComponentModelCache`, and `T3_ELEVATED_BATCH` `VhdxCompact` observation).\n- **Generic Zero-Copy Win32 Kernel Traversal & `FileSystemPort` Adapter (`maint-core`, `maint-win32`, `maint-analytics`)**: Upgraded NTFS/ReFS kernel enumeration to `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation`, 128-bit `file_id_128` + `reparse_point_tag`, falling back cleanly through `FileIdFull` and `FindFirstFileExW`), exposed generic zero-allocation `DirVisitSink` (`walk_kernel_tree_with<S>`) and `Win32KernelFsPort`, extended `DirEntryMeta` with `physical_bytes` / `file_attributes` / `file_id_128`, added `PathTrieArena::push_path_str`, `files_share_same_extents`, `query_file_allocated_ranges`, and typed `AutoGcAction` dispatch.\n\n### Performance\n- **Low-Overhead Deduplication (`MDED04`), Multi-Volume USN Cache & Single-Pass AutoGC (`maint-win32`, `maint-analytics`)**: Upgraded duplicate screening to stream directly from `walk_kernel_tree_with` into `PathTrieArena` with 128-bit `(volume_serial, file_id_128)` hardlink dedup, 3-point `4 KiB` (`head + mid + tail`) partial hashing (`MDED04` cache format skipping full re-opens `<= 12 KiB`), `SparseAllocatedReader` zero-hole streaming over `FILE_ATTR_SPARSE_U32` extents, `files_share_same_extents` guard (`alreadySharedFiles`) preventing ReFS CoW inflation, and `link_immutable_duplicate_ntfs_preverified` eliminating duplicate full-file SHA-256 reads; added `resolve_volume_usn_heads` per-volume USN tracking and bucket-granular Cargo cache reuse; restored 128-bit hardlink dedup in `get_dir_stats_parallel`, parallel `walk_kernel_tree_with` WOF cold sweeps (`compress_path_tree_wof_with_age` + real attributes + EFS/cloud guards), enlarged `RefsDirWatcher` buffers to `64 KiB`, and eliminated redundant directory walks across `cargo_buckets`, `ecosystem`, `runner`, and `probe_engine`.\n\n### Changed\n- **Completed `v0.22.0` Compatibility Sunset Ratchet (`maint-core::compat`, `maint-cli::ops_migrate`)**: Physically retired the `v0.19` legacy migration shims (`COMPAT-MIGRATE-*`) on schedule and ratcheted `CURRENT_COMPAT_BUDGET.max_registered_migrator_hits` to `0`, keeping `maint migrate` focused on canonical SQLite WAL checkpoints, task convergence, and SHA-256 verified directory sync.",
+  "commits": [],
+  "changes": {
+    "sinceTag": "v0.21.0",
+    "toRef": "HEAD",
+    "commitCount": 0,
+    "filesChanged": 0,
+    "insertions": 0,
+    "deletions": 0,
+    "areas": []
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 10320896,
+      "sha256": "61ee55a9bacc421cea5507ccff99e5583a918bb59b1348b51633e2f6e302fc1a",
+      "prevBytes": 10231296,
+      "prevSource": "v0.21.0",
+      "deltaBytes": 89600,
+      "deltaPct": 0.88
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2886656,
+      "sha256": "df7505dc039a25099b7483b2d830b0a37942e881303f57247593937db2178947",
+      "prevBytes": 2884608,
+      "prevSource": "v0.21.0",
+      "deltaBytes": 2048,
+      "deltaPct": 0.07
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4993536,
+      "sha256": "2506a176490b895792fb7787f40b80704d580274d3e451697a55ac39322ea85a",
+      "prevBytes": 4887552,
+      "prevSource": "v0.21.0",
+      "deltaBytes": 105984,
+      "deltaPct": 2.17
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 10020864.0,
+        "current": 10320896.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 3.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2852352.0,
+        "current": 2886656.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 1.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 4753920.0,
+        "current": 4993536.0,
+        "maxSla": 9000000.0,
+        "deltaPct": 5.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "boot_snapshot_envelope_merge",
+        "unit": "us",
+        "baseline": 6633.5,
+        "current": 5306.9,
+        "maxSla": 35000.0,
+        "deltaPct": -20.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 5794.3,
+        "current": 2735.3,
+        "maxSla": 25000.0,
+        "deltaPct": -52.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_nt",
+        "unit": "us",
+        "baseline": 4975.05,
+        "current": 1766.7,
+        "maxSla": 50000.0,
+        "deltaPct": -64.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 160.97,
+        "current": 174.12,
+        "maxSla": 300.0,
+        "deltaPct": 8.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 924.14,
+        "current": 886.68,
+        "maxSla": 2500.0,
+        "deltaPct": -4.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 186.74,
+        "current": 187.04,
+        "maxSla": 2500.0,
+        "deltaPct": 0.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 415.12,
+        "current": 398.56,
+        "maxSla": 2000.0,
+        "deltaPct": -4.0,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 2055
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 29020
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 274
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "271 passed, 0 failed, 0 ignored across 9 active suites (14 total test targets)",
+      "durationMs": 97278
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 287031
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.22.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=0)",
+      "durationMs": 53295
+    }
+  ]
+}

@@ -189,7 +189,7 @@ pub fn read_usn_dirty_parents(
     let h = open_volume_handle(drive)?;
     let mut query = READ_USN_JOURNAL_DATA_V0 {
         StartUsn: since_usn,
-        ReasonMask: 0xFFFF_FFFF,
+        ReasonMask: crate::constants::USN_REASON_DISK_MUTATION_MASK,
         ReturnOnlyOnClose: 0,
         Timeout: 0,
         BytesToWaitFor: 0,
@@ -266,22 +266,22 @@ pub fn read_usn_dirty_parents(
                 frns.insert(rec.ParentFileReferenceNumber);
             }
             records_read += 1;
-            if records_read >= rec_cap || frns.len() >= 256 {
+            if records_read >= rec_cap || frns.len() >= 1024 {
                 break;
             }
             off += rlen;
         }
-        if records_read >= rec_cap || frns.len() >= 256 || valid_bytes < buf_bytes / 2 {
+        if records_read >= rec_cap || frns.len() >= 1024 || valid_bytes < buf_bytes / 2 {
             break;
         }
     }
 
     let mut wide_buf = maint_core::global_u16_scratch_pool().acquire();
     let mut dirty_set: BTreeSet<String> = BTreeSet::new();
-    for &frn in frns.iter().take(96) {
+    for &frn in frns.iter().take(256) {
         if let Some(p) = resolve_dir_frn_path(h, frn, &mut wide_buf) {
             dirty_set.insert(p);
-            if dirty_set.len() >= 64 {
+            if dirty_set.len() >= 128 {
                 break;
             }
         }
@@ -291,7 +291,7 @@ pub fn read_usn_dirty_parents(
         let _ = CloseHandle(h);
     }
 
-    let incomplete = records_read >= rec_cap || frns.len() >= 256;
+    let incomplete = records_read >= rec_cap || frns.len() >= 1024;
     Some(UsnDirtySummary {
         journal_id,
         next_usn: cur_usn,
@@ -451,7 +451,21 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, opts: MftEnumOptions) -> Option<Vec
             if rlen < 60 || off + rlen > valid_bytes {
                 break;
             }
-            if rec.MajorVersion == 2 && (rec.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            if rec.MajorVersion == 2 {
+                let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                let skip_cloud =
+                    (rec.FileAttributes & crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0;
+                let skip_reparse =
+                    is_dir && (rec.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                if skip_cloud || skip_reparse {
+                    seen_records += 1;
+                    if seen_records >= rec_cap {
+                        hit_rec_cap = true;
+                        break;
+                    }
+                    off += rlen;
+                    continue;
+                }
                 let fn_off = rec.FileNameOffset as usize;
                 let fn_bytes = rec.FileNameLength as usize;
                 if fn_off >= 60 && off + fn_off + fn_bytes <= valid_bytes && fn_bytes >= 2 {
@@ -692,7 +706,7 @@ pub struct RefsDirWatcher {
     dir_handle: HANDLE,
     event_handle: HANDLE,
     overlapped: std::pin::Pin<Box<windows_sys::Win32::System::IO::OVERLAPPED>>,
-    buffer: std::pin::Pin<Box<[u32; 4096]>>,
+    buffer: std::pin::Pin<Box<[u32; 16_384]>>,
     pending_read: bool,
 }
 
@@ -740,7 +754,7 @@ impl RefsDirWatcher {
             dir_handle,
             event_handle,
             overlapped,
-            buffer: Box::pin([0u32; 4096]),
+            buffer: Box::pin([0u32; 16_384]),
             pending_read: false,
         };
         if !watcher.arm_read() {
@@ -850,15 +864,25 @@ impl RefsDirWatcher {
                 let fn_bytes = info.FileNameLength as usize;
                 if fn_off + fn_bytes <= max_bytes && fn_bytes >= 2 {
                     let wchar_cnt = fn_bytes / 2;
-                    let mut wide = Vec::with_capacity(wchar_cnt);
-                    for i in 0..wchar_cnt {
-                        wide.push(u16::from_le_bytes([
-                            view[fn_off + i * 2],
-                            view[fn_off + i * 2 + 1],
-                        ]));
-                    }
-                    let rel = String::from_utf16_lossy(&wide);
-                    let full = self.root.join(&rel);
+                    let name_ptr = view.as_ptr().wrapping_add(fn_off);
+                    let rel_compact = if (name_ptr as usize).is_multiple_of(2) {
+                        // SAFETY: even UTF-16 slice bounded inside `view` and 2-byte aligned.
+                        let wslice = unsafe {
+                            std::slice::from_raw_parts(name_ptr.cast::<u16>(), wchar_cnt)
+                        };
+                        crate::simd_utf16::utf16_decode_compact(wslice)
+                    } else {
+                        let mut scratch = [0u16; 260];
+                        let take = wchar_cnt.min(scratch.len());
+                        for (i, slot) in scratch[..take].iter_mut().enumerate() {
+                            *slot = u16::from_le_bytes([
+                                view[fn_off + i * 2],
+                                view[fn_off + i * 2 + 1],
+                            ]);
+                        }
+                        crate::simd_utf16::utf16_decode_compact(&scratch[..take])
+                    };
+                    let full = self.root.join(rel_compact.as_str());
                     let dir_str = full
                         .parent()
                         .unwrap_or(&self.root)

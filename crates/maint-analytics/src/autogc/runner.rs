@@ -6,16 +6,16 @@ use super::rules::{build_candidate, CandidateSpec};
 use super::scanners::{
     append_gc_log, collect_sccache_lru_candidates, discover_cargo_registry_src_roots,
     discover_dev_projects_kondo, evaluate_dev_watermark, evaluate_watched_data_drives,
-    latest_write_age_days, prune_gradle_old_versions, scan_dormant_tools,
-    scan_r_drive_breakdown_skip, sccache_cap_for_watermark, DiscoveredProject,
+    prune_gradle_old_versions, scan_dormant_tools, scan_r_drive_breakdown_skip,
+    sccache_cap_for_watermark, DiscoveredProject,
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent};
 use crate::scan_zones::{
-    build_usn_dirty_zone_mask, resolve_system_usn_dirty_prefixes,
-    select_dynamic_zones_with_dirty_prefixes, ScanZone, ScanZoneCacheStore, ZoneAutoGcCacheEntry,
-    ZoneProbeInput,
+    build_usn_dirty_zone_mask, resolve_system_usn_dirty_prefixes, resolve_volume_usn_heads,
+    select_dynamic_zones_with_dirty_prefixes_and_volumes, ScanZone, ScanZoneCacheStore,
+    ZoneAutoGcCacheEntry, ZoneProbeInput,
 };
 use chrono::Utc;
 use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
@@ -474,7 +474,12 @@ fn run_auto_gc_inner(
         || (policy.scan_zones.defer_on_battery && !pwr_idle.on_ac_power)
         || (policy.scan_zones.defer_on_active_fullscreen && pwr_idle.foreground_fullscreen);
     let mut zone_store = ScanZoneCacheStore::load(out_dir);
-    let sys_usn_head = crate::scan_zones::resolve_system_usn_head(&sys_drv, out_dir);
+    let vol_drives: Vec<String> = vols.iter().map(|v| v.drive.clone()).collect();
+    let vol_usn_heads = resolve_volume_usn_heads(&vol_drives, &sys_drv, out_dir);
+    let sys_usn_head = vol_usn_heads
+        .get(&crate::scan_zones::normalize_volume_usn_key(&sys_drv))
+        .copied()
+        .or_else(|| crate::scan_zones::resolve_system_usn_head(&sys_drv, out_dir));
     let dirty_prefixes = resolve_system_usn_dirty_prefixes(out_dir);
     let dirty_zone_mask = build_usn_dirty_zone_mask(&dirty_prefixes, policy);
     let zones = crate::clean_catalog::effective_recognition_zones(policy);
@@ -486,7 +491,7 @@ fn run_auto_gc_inner(
         && data_watermark == "GREEN"
         && !opts.force_cargo_sweep
         && !opts.include_dormant_scan;
-    let zone_sel = select_dynamic_zones_with_dirty_prefixes(
+    let zone_sel = select_dynamic_zones_with_dirty_prefixes_and_volumes(
         &zone_store.autogc,
         &mut zone_store.next_autogc_cursor,
         &zones,
@@ -504,6 +509,7 @@ fn run_auto_gc_inner(
         },
         dirty_zone_mask,
         &dirty_prefixes,
+        Some(&vol_usn_heads),
     );
     let active_zone_ids: std::collections::HashSet<String> = if has_explicit_zones {
         opts.only_zones
@@ -585,38 +591,55 @@ fn run_auto_gc_inner(
             Vec::new()
         };
 
+    let prev_dev_zone = zone_store
+        .autogc
+        .get(maint_core::rules::ZONE_DEV_DRIVE)
+        .cloned();
+    let mut cargo_bucket_bytes_map: BTreeMap<String, u64> = prev_dev_zone
+        .as_ref()
+        .map(|z| z.cargo_bucket_bytes.clone())
+        .unwrap_or_default();
+
     // 1. Cargo buckets + parallel DevDrive breakdown + dead compiler fingerprint check
     if want_zone(maint_core::rules::ZONE_DEV_DRIVE) {
         let dev_opt_ref = dev_root_opt.as_deref();
-        let (bd_map, (bucket_cands, bucket_sidecar, cargo_bd)) = std::thread::scope(|s| {
-            let h_bd = s.spawn(move || {
-                scan_r_drive_breakdown_skip(dev_opt_ref, &["cargo-build", "sccache"])
+        let dirty_ref = dirty_prefixes.as_slice();
+        let prev_dev_ref = prev_dev_zone.as_ref();
+        let (bd_map, (bucket_cands, bucket_sidecar, cargo_bd, bucket_bytes_fresh)) =
+            std::thread::scope(|s| {
+                let h_bd = s.spawn(move || {
+                    scan_r_drive_breakdown_skip(dev_opt_ref, &["cargo-build", "sccache"])
+                });
+                let mut local_bd = BTreeMap::new();
+                let mut local_bucket_bytes = BTreeMap::new();
+                let mut local_cands = Vec::new();
+                let mut local_sidecar = BTreeMap::new();
+                let scan_ctx = CargoBucketScanCtx {
+                    policy,
+                    autogc: eff_autogc,
+                    opts,
+                    home: &home,
+                    dev_root_opt: dev_opt_ref,
+                    dev_tag,
+                    watermark: &watermark,
+                    cargo_busy,
+                    shared_kondo_projects: Some(&shared_kondo_projects),
+                    usn_dirty_prefixes: dirty_ref,
+                    cached_dev_zone: prev_dev_ref,
+                };
+                let mut scan_out = CargoBucketScanOut {
+                    dev_breakdown: &mut local_bd,
+                    bucket_bytes: &mut local_bucket_bytes,
+                    candidates: &mut local_cands,
+                    sidecar: &mut local_sidecar,
+                };
+                scan_cargo_buckets_into(&scan_ctx, &mut scan_out, &mut alloc_id);
+                (
+                    h_bd.join().unwrap_or_default(),
+                    (local_cands, local_sidecar, local_bd, local_bucket_bytes),
+                )
             });
-            let mut local_bd = BTreeMap::new();
-            let mut local_cands = Vec::new();
-            let mut local_sidecar = BTreeMap::new();
-            let scan_ctx = CargoBucketScanCtx {
-                policy,
-                autogc: eff_autogc,
-                opts,
-                home: &home,
-                dev_root_opt: dev_opt_ref,
-                dev_tag,
-                watermark: &watermark,
-                cargo_busy,
-                shared_kondo_projects: Some(&shared_kondo_projects),
-            };
-            let mut scan_out = CargoBucketScanOut {
-                dev_breakdown: &mut local_bd,
-                candidates: &mut local_cands,
-                sidecar: &mut local_sidecar,
-            };
-            scan_cargo_buckets_into(&scan_ctx, &mut scan_out, &mut alloc_id);
-            (
-                h_bd.join().unwrap_or_default(),
-                (local_cands, local_sidecar, local_bd),
-            )
-        });
+        cargo_bucket_bytes_map = bucket_bytes_fresh;
         dev_breakdown = bd_map;
         for (k, v) in cargo_bd {
             dev_breakdown.insert(k, v);
@@ -816,45 +839,59 @@ fn run_auto_gc_inner(
             if !root_p.is_dir() || policy.is_protected_path(&root_p) {
                 continue;
             }
-            let mut cold_wof_files = Vec::new();
-            let mut sparse_files = Vec::new();
-            let mut total_cold_bytes = 0u64;
-            let mut stack = vec![(root_p.clone(), 0usize)];
-            while let Some((cur, depth)) = stack.pop() {
-                if depth > 6 {
-                    continue;
-                }
-                let Ok(rd) = fs::read_dir(&cur) else {
-                    continue;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    let Ok(meta) = fs::symlink_metadata(&p) else {
-                        continue;
-                    };
-                    if maint_win32::metadata_is_reparse_or_symlink(&meta)
-                        || policy.is_protected_path(&p)
+            #[derive(Default)]
+            struct ColdAssetLocal {
+                cold_wof_files: Vec<String>,
+                sparse_files: Vec<(PathBuf, u64)>,
+                total_cold_bytes: u64,
+            }
+            struct ColdAssetSink<'a> {
+                policy: &'a Policy,
+                cutoff_ft: u64,
+                min_sparse_bytes: u64,
+                auto_sparse: bool,
+                root_is_refs: bool,
+                root_comps: usize,
+                out: std::sync::Mutex<ColdAssetLocal>,
+            }
+            impl maint_win32::DirVisitSink for ColdAssetSink<'_> {
+                type Local = ColdAssetLocal;
+
+                fn should_enter_dir(
+                    &self,
+                    _local: &mut Self::Local,
+                    entry: &maint_win32::KernelEntryRef<'_>,
+                ) -> bool {
+                    use std::os::windows::ffi::OsStringExt;
+                    if (entry.attributes & maint_win32::constants::FILE_ATTR_REPARSE_POINT_U32) != 0
                     {
-                        continue;
+                        return false;
                     }
-                    if meta.is_dir() {
-                        stack.push((p, depth + 1));
-                        continue;
+                    let p = entry
+                        .parent_dir
+                        .join(std::ffi::OsString::from_wide(entry.name_u16));
+                    let depth = p.components().count().saturating_sub(self.root_comps);
+                    depth <= 6 && !self.policy.is_protected_path(&p)
+                }
+
+                fn on_file(
+                    &self,
+                    local: &mut Self::Local,
+                    entry: &maint_win32::KernelEntryRef<'_>,
+                ) {
+                    use std::os::windows::ffi::OsStringExt;
+                    if entry.last_write_ft == 0 || entry.last_write_ft > self.cutoff_ft {
+                        return;
                     }
-                    if !meta.is_file() {
-                        continue;
+                    let p = entry
+                        .parent_dir
+                        .join(std::ffi::OsString::from_wide(entry.name_u16));
+                    if self.policy.is_protected_path(&p) {
+                        return;
                     }
-                    let age_days = meta
-                        .modified()
-                        .ok()
-                        .and_then(|mt| mt.elapsed().ok())
-                        .map_or(0.0, |d| d.as_secs_f64() / 86_400.0);
-                    if age_days < min_cold_age_days {
-                        continue;
-                    }
-                    let len = meta.len();
-                    if eff_autogc.auto_sparse_punch_cold
-                        && len >= min_sparse_bytes
+                    let len = entry.logical_eof;
+                    if self.auto_sparse
+                        && len >= self.min_sparse_bytes
                         && matches!(
                             p.extension()
                                 .and_then(|s| s.to_str())
@@ -862,26 +899,76 @@ fn run_auto_gc_inner(
                                 .as_deref(),
                             Some("vhdx" | "img" | "log" | "raw" | "bak")
                         )
-                        && !maint_win32::is_file_locked(&p)
+                        && !maint_win32::filesystem_ntfs::is_file_locked(&p)
                     {
-                        sparse_files.push((p.clone(), len));
+                        local.sparse_files.push((p.clone(), len));
                     }
-                    if len >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES
-                        && !maint_win32::filesystem_ntfs::is_refs_volume_path(&p)
-                        && !maint_win32::is_ntfs_or_wof_compressed(&p)
+                    let already_packed = (entry.attributes
+                        & (maint_win32::constants::FILE_ATTR_COMPRESSED_U32
+                            | maint_win32::constants::FILE_ATTR_ENCRYPTED_U32))
+                        != 0
+                        || entry.reparse_tag == maint_win32::constants::IO_REPARSE_TAG_WOF_U32;
+                    if !self.root_is_refs
+                        && !already_packed
+                        && len >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES
                         && !maint_win32::wof::should_skip_lzx_file(
                             &p,
                             len,
-                            0,
+                            entry.attributes,
                             maint_win32::wof::DEFAULT_LZX_MIN_BYTES,
                         )
-                        && !maint_win32::is_file_locked(&p)
+                        && !maint_win32::filesystem_ntfs::is_file_locked(&p)
                     {
-                        total_cold_bytes = total_cold_bytes.saturating_add(len);
-                        cold_wof_files.push(p.display().to_string());
+                        local.total_cold_bytes = local.total_cold_bytes.saturating_add(len);
+                        local.cold_wof_files.push(p.display().to_string());
+                    }
+                }
+
+                fn merge(&self, locals: Vec<Self::Local>) {
+                    if let Ok(mut g) = self.out.lock() {
+                        for item in locals {
+                            g.cold_wof_files.extend(item.cold_wof_files);
+                            g.sparse_files.extend(item.sparse_files);
+                            g.total_cold_bytes =
+                                g.total_cold_bytes.saturating_add(item.total_cold_bytes);
+                        }
                     }
                 }
             }
+            let cutoff_ft = if min_cold_age_days <= 0.0 {
+                u64::MAX
+            } else {
+                let cutoff_unix =
+                    Utc::now().timestamp() - (min_cold_age_days * 86_400.0).round().max(0.0) as i64;
+                (cutoff_unix.max(0) as u64)
+                    .saturating_add(11_644_473_600)
+                    .saturating_mul(10_000_000)
+            };
+            let sink = ColdAssetSink {
+                policy,
+                cutoff_ft,
+                min_sparse_bytes,
+                auto_sparse: eff_autogc.auto_sparse_punch_cold,
+                root_is_refs: maint_win32::filesystem_ntfs::is_refs_volume_path(&root_p),
+                root_comps: root_p.components().count(),
+                out: std::sync::Mutex::new(ColdAssetLocal::default()),
+            };
+            maint_win32::walk_kernel_tree_with(
+                &root_p,
+                maint_win32::filesystem_ntfs::KernelDirScanOpts {
+                    compute_physical: false,
+                    probe_wof_physical: false,
+                    dedup_hardlinks: true,
+                    max_tracked_file_ids: 100_000,
+                },
+                0,
+                true,
+                &sink,
+            );
+            let collected = sink.out.into_inner().unwrap_or_default();
+            let cold_wof_files = collected.cold_wof_files;
+            let sparse_files = collected.sparse_files;
+            let total_cold_bytes = collected.total_cold_bytes;
             if !cold_wof_files.is_empty() {
                 let id = alloc_id();
                 sidecar.insert(id.clone(), cold_wof_files.clone());
@@ -1004,6 +1091,58 @@ fn run_auto_gc_inner(
                 }
             }
         }
+
+        // 4c-2. Docker Desktop & WSL2 `.vhdx` virtual disk sparse/compaction visibility (T3 elevated batch advisory)
+        let (vhdx_list, _) = crate::audit::net_sec::discover_host_vhdx_and_largest_wsl(&localapp);
+        for v in vhdx_list {
+            let Some(vp_str) = v.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let vp = Path::new(vp_str);
+            if !vp.is_file() || policy.is_protected_path(vp) {
+                continue;
+            }
+            let phy_b = vp.metadata().map_or(0, |m| {
+                maint_win32::filesystem_ntfs::get_physical_file_size(vp).unwrap_or(m.len())
+            });
+            if phy_b < 512 * 1024 * 1024 {
+                continue;
+            }
+            let alloc_sum = maint_win32::query_file_allocated_ranges(vp, phy_b)
+                .map_or(phy_b, |ranges| ranges.into_iter().map(|(_, l)| l).sum());
+            let est_hole = phy_b.saturating_sub(alloc_sum).max(phy_b / 10);
+            let locked = maint_win32::filesystem_ntfs::is_file_locked(vp);
+            let kind_lbl = v.get("kind").and_then(Value::as_str).unwrap_or("vhdx");
+            let id = alloc_id();
+            candidates.push(build_candidate(CandidateSpec {
+                id,
+                category: "VhdxCompact",
+                title: format!(
+                    "虚拟磁盘膨胀观测 ({kind_lbl}: {})",
+                    vp.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("ext4.vhdx")
+                ),
+                path: vp,
+                total_bytes_for_display: phy_b,
+                reclaimable_bytes: est_hole,
+                safe_auto: false,
+                locked,
+                reason: if locked {
+                    "虚拟磁盘正在使用中，需先执行 `wsl --shutdown` 后再压缩或稀疏释放".to_owned()
+                } else {
+                    "T3 手动确认项: 可在 `wsl --shutdown` 后执行稀疏打洞 / Optimize-VHD 收缩"
+                        .to_owned()
+                },
+                action_kind: "VhdxCompact",
+                action_meta: json!({
+                    "kind": kind_lbl,
+                    "physicalGb": round_n(phy_b as f64 / 1_073_741_824.0, 2),
+                    "allocatedBytes": alloc_sum,
+                    "tier": "T3_ELEVATED_BATCH",
+                }),
+            }));
+        }
     }
 
     // 4b. Evaluate user-registered AutoGC custom path rules (`policy.registered_autogc_paths`)
@@ -1083,8 +1222,15 @@ fn run_auto_gc_inner(
                 if !log_dir.is_dir() {
                     continue;
                 }
-                let (age, dt) = latest_write_age_days(&log_dir, 2);
-                let b = get_dir_stats_kernel_simple(&log_dir, false).logical_bytes;
+                let st = get_dir_stats_kernel_simple(&log_dir, false);
+                let b = st.logical_bytes;
+                let (age, dt) = if st.max_write_ft > 0 {
+                    let dt = maint_win32::filetime_to_datetime_utc(st.max_write_ft);
+                    let age = ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0;
+                    (age, dt)
+                } else {
+                    (0.0, Utc::now())
+                };
                 if age >= min_days && b > 5 * 1024 * 1024 {
                     let id = alloc_id();
                     let label = if ad.label.trim().is_empty() {
@@ -1151,30 +1297,67 @@ fn run_auto_gc_inner(
         );
         for h in eco_hits {
             let id = alloc_id();
+            let is_rust_surgical = h.ecosystem == "rust-target";
             candidates.push(build_candidate(CandidateSpec {
                 id,
-                category: "DormantProjectArtifact",
-                title: format!(
-                    "休眠项目依赖 ({}): {}",
-                    h.ecosystem,
-                    h.path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&h.pkg_name)
-                ),
+                category: if is_rust_surgical {
+                    "IncrementalPrune"
+                } else {
+                    "DormantProjectArtifact"
+                },
+                title: if is_rust_surgical {
+                    format!(
+                        "仓库内 target 原生精剪: {}",
+                        h.path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&h.pkg_name)
+                    )
+                } else {
+                    format!(
+                        "休眠项目依赖 ({}): {}",
+                        h.ecosystem,
+                        h.path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&h.pkg_name)
+                    )
+                },
                 path: &h.path,
                 total_bytes_for_display: h.logical_bytes,
                 reclaimable_bytes: h.effective_reclaimable_bytes,
-                safe_auto: h.safe_auto,
-                locked: false,
+                safe_auto: if is_rust_surgical {
+                    !cargo_busy && h.safe_auto
+                } else {
+                    h.safe_auto
+                },
+                locked: is_rust_surgical && cargo_busy,
                 reason: h.reason,
-                action_kind: "RemoveDir",
-                action_meta: json!({
-                    "ecosystem": h.ecosystem,
-                    "package": h.pkg_name,
-                    "ageDays": h.age_days,
-                    "casHardlinked": h.cas_hardlinked,
-                }),
+                action_kind: if is_rust_surgical {
+                    "CargoSweep"
+                } else {
+                    "RemoveDir"
+                },
+                action_meta: if is_rust_surgical {
+                    json!({
+                        "ecosystem": h.ecosystem,
+                        "package": h.pkg_name,
+                        "ageDays": h.age_days,
+                        "capMb": eff_autogc.resolved_cargo_cap_mb(&watermark),
+                        "days": (eff_autogc.resolved_dormant_min_age_days().round() as u64).max(7),
+                        "forceSweep": h.age_days >= eff_autogc.resolved_dormant_min_age_days(),
+                        "preserveBinaries": eff_autogc.preserve_cargo_binaries,
+                        "keepIncremental": eff_autogc.resolved_cargo_incremental_keep_sessions(),
+                    })
+                } else {
+                    json!({
+                        "ecosystem": h.ecosystem,
+                        "package": h.pkg_name,
+                        "ageDays": h.age_days,
+                        "casHardlinked": h.cas_hardlinked,
+                    })
+                },
             }));
         }
     }
@@ -1308,8 +1491,14 @@ fn run_auto_gc_inner(
                     usn_journal_id: sys_usn_head.map(|u| u.journal_id),
                     usn_next: sys_usn_head.map(|u| u.next_usn),
                     usn_lowest_valid: sys_usn_head.map(|u| u.lowest_valid_usn),
+                    volume_usn_heads: vol_usn_heads.clone(),
                     dev_breakdown: if z == maint_core::rules::ZONE_DEV_DRIVE {
                         dev_breakdown.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    cargo_bucket_bytes: if z == maint_core::rules::ZONE_DEV_DRIVE {
+                        cargo_bucket_bytes_map.clone()
                     } else {
                         BTreeMap::new()
                     },

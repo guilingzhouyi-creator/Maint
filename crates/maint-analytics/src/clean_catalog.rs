@@ -1383,6 +1383,95 @@ pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
             ..Default::default()
         },
         RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Visual Studio ComponentModelCache".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Microsoft\VisualStudio".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: r"(?i)^(packages|backup|settings)$".to_owned(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "Visual Studio 本地 MEF/组件缓存观测".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "clangd / LLVM 索引缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"clangd\index".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 14,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "否".to_owned(),
+            action_tier: "T1_USER_AUTO_SAFE".to_owned(),
+            cleanable: true,
+            min_report_bytes: 32 * 1024 * 1024,
+            lock_procs: vec!["clangd.exe".to_owned()],
+            note: ">14 天 clangd 编译索引碎片，可在下次打开自动重建".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_DEV_DRIVE.to_owned(),
+            name: "Zig 全局编译缓存 (LocalAppData\\zig)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: "zig".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::AgedEntries {
+                min_age_days: 30,
+                exclude_regex: String::new(),
+                stale_swap_vhdx_hours: None,
+            },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            lock_procs: vec!["zig.exe".to_owned()],
+            note: ">30 天 Zig 全局编译缓存".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Cypress 二进制缓存".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Cypress\Cache".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::KeepNewestSubdirs { keep: 1 },
+            approval: "是".to_owned(),
+            action_tier: "T2_CONFIRM".to_owned(),
+            cleanable: true,
+            min_report_bytes: 64 * 1024 * 1024,
+            note: "保留最新 1 版 Cypress 运行时，清理历史旧版".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
+            id: "A4".to_owned(),
+            zone_id: ZONE_CACHES_BLINDSPOT.to_owned(),
+            name: "Docker Desktop WSL 磁盘镜像 (docker_data.vhdx)".to_owned(),
+            origin: Some(PathOriginSpec::LocalAppData {
+                rel: r"Docker\wsl\disk".to_owned(),
+            }),
+            matcher: RuleMatcherSpec::DirSize,
+            approval: "只报告".to_owned(),
+            action_tier: "T0_REPORT".to_owned(),
+            cleanable: false,
+            min_report_bytes: 256 * 1024 * 1024,
+            note: "Docker Desktop WSL 虚拟磁盘体积观测（支持关闭 Docker 后提权压缩）".to_owned(),
+            ..Default::default()
+        },
+        RegisteredRuleSpec {
             id: "A1".to_owned(),
             zone_id: ZONE_OS_TEMP.to_owned(),
             name: "系统错误报告队列 (ProgramData\\WER\\ReportQueue)".to_owned(),

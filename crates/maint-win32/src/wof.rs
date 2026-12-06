@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::filesystem_ntfs::{
     is_file_locked, is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, to_extended_wide,
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
 use crate::os_env::{cached_system_root, to_wide_nul, OwnedWinHandle};
 use maint_core::error::{MaintError, Result};
@@ -10,9 +11,10 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_DELETE_EXTERNAL_BACKING,
@@ -147,13 +149,27 @@ const LZX_SKIP_EXTENSIONS: &[&str] = &[
     "br",
     "woff2",
     "pdf",
+    "zstd",
+    "lz4",
+    "whl",
+    "jar",
+    "nupkg",
+    "apk",
+    "tgz",
+    "txz",
+    "parquet",
+    "gguf",
+    "safetensors",
+    "heic",
+    "jxl",
+    "pack",
     "sqlite-wal",
     "db-wal",
     "sqlite-shm",
     "db-shm",
 ];
 
-/// CompactGUI-aligned prefilter: skip `< min_bytes`, compressed/sparse/reparse files, and high-entropy extensions.
+/// CompactGUI-aligned prefilter: skip `< min_bytes`, compressed/sparse/reparse/encrypted/cloud files, and high-entropy extensions.
 #[must_use]
 pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u64) -> bool {
     if len < min_bytes
@@ -161,6 +177,7 @@ pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u
             & (FILE_ATTRIBUTE_REPARSE_POINT
                 | crate::constants::FILE_ATTR_COMPRESSED_U32
                 | crate::constants::FILE_ATTR_SPARSE_U32
+                | crate::constants::FILE_ATTR_ENCRYPTED_U32
                 | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK))
             != 0
     {
@@ -553,6 +570,18 @@ pub fn compress_file_wof_measured(
     algo: WofAlgorithm,
     min_savings_pct: Option<f64>,
 ) -> Result<WofCompressOutcome> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = meta.file_attributes();
+        let blocked = FILE_ATTRIBUTE_REPARSE_POINT
+            | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK
+            | crate::constants::FILE_ATTR_SPARSE_U32
+            | crate::constants::FILE_ATTR_ENCRYPTED_U32
+            | crate::constants::FILE_ATTR_COMPRESSED_U32;
+        if !meta.is_file() || meta.permissions().readonly() || (attrs & blocked) != 0 {
+            return Ok(WofCompressOutcome::default());
+        }
+    }
     if sqlite_has_active_sidecar(path) || is_file_locked(path) {
         return Ok(WofCompressOutcome::default());
     }
@@ -566,7 +595,7 @@ pub fn compress_file_wof_measured(
             FILE_SHARE_READ,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_SEQUENTIAL_SCAN,
             std::ptr::null_mut(),
         )
     };
@@ -580,6 +609,7 @@ pub fn compress_file_wof_measured(
         });
     }
     let _guard = OwnedWinHandle(h);
+    let _ = crate::hw_guard::apply_handle_very_low_io_priority(h);
     if is_handle_wof_backed(h) {
         return Ok(WofCompressOutcome {
             before_phys,
@@ -708,88 +738,143 @@ pub fn compress_path_tree_wof(
     prefilter_incompressible: bool,
     entropy_threshold: Option<f64>,
 ) -> LzxCompressSummary {
-    let mut summary = LzxCompressSummary::default();
+    compress_path_tree_wof_with_age(
+        root,
+        min_bytes,
+        0.0,
+        algo,
+        prefilter_incompressible,
+        entropy_threshold,
+        None,
+    )
+}
+
+struct WofTreeSink {
+    min_bytes: u64,
+    max_write_ft_cutoff: Option<u64>,
+    algo: WofAlgorithm,
+    prefilter_incompressible: bool,
+    entropy_threshold: Option<f64>,
+    min_savings_pct: Option<f64>,
+    out: std::sync::Mutex<LzxCompressSummary>,
+}
+
+impl DirVisitSink for WofTreeSink {
+    type Local = LzxCompressSummary;
+
+    #[inline]
+    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+        if (entry.attributes & FILE_ATTRIBUTE_READONLY) != 0 {
+            return;
+        }
+        if let Some(cutoff) = self.max_write_ft_cutoff {
+            if entry.last_write_ft > cutoff {
+                local.files_skipped += 1;
+                return;
+            }
+        }
+        let nm = crate::simd_utf16::utf16_decode_orig_lossy(entry.name_u16);
+        let p = entry.parent_dir.join(nm);
+        if entry.logical_eof < self.min_bytes
+            || (self.prefilter_incompressible
+                && should_skip_wof_file_with_entropy(
+                    &p,
+                    entry.logical_eof,
+                    entry.attributes,
+                    self.min_bytes,
+                    self.entropy_threshold,
+                ))
+            || is_ntfs_or_wof_compressed_with_attrs(&p, Some(entry.attributes))
+        {
+            local.files_skipped += 1;
+            return;
+        }
+        local.files_scanned += 1;
+        match compress_file_wof_measured(&p, self.algo, self.min_savings_pct) {
+            Ok(out) if out.compressed => {
+                local.files_compressed += 1;
+                local.bytes_before = local.bytes_before.saturating_add(out.before_phys);
+                local.bytes_after = local.bytes_after.saturating_add(out.after_phys);
+            }
+            Ok(out) => {
+                local.files_skipped += 1;
+                local.bytes_before = local.bytes_before.saturating_add(out.before_phys);
+                local.bytes_after = local.bytes_after.saturating_add(out.before_phys);
+            }
+            _ => {
+                local.files_skipped += 1;
+            }
+        }
+    }
+
+    fn merge(&self, locals: Vec<Self::Local>) {
+        let mut agg = LzxCompressSummary::default();
+        for l in locals {
+            agg.files_scanned += l.files_scanned;
+            agg.files_compressed += l.files_compressed;
+            agg.files_skipped += l.files_skipped;
+            agg.bytes_before = agg.bytes_before.saturating_add(l.bytes_before);
+            agg.bytes_after = agg.bytes_after.saturating_add(l.bytes_after);
+        }
+        if let Ok(mut guard) = self.out.lock() {
+            *guard = agg;
+        }
+    }
+}
+
+/// Parallel work-stealing [`WofAlgorithm`] tree compressor with cold-age threshold, background I/O priority,
+/// attribute/entropy prefilters, and optional low-gain auto-reversion (`min_savings_pct`).
+#[must_use]
+pub fn compress_path_tree_wof_with_age(
+    root: &Path,
+    min_bytes: u64,
+    min_age_days: f64,
+    algo: WofAlgorithm,
+    prefilter_incompressible: bool,
+    entropy_threshold: Option<f64>,
+    min_savings_pct: Option<f64>,
+) -> LzxCompressSummary {
     if !root.exists() || is_refs_volume_path(root) {
-        return summary;
+        return LzxCompressSummary::default();
     }
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > 48 {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            #[cfg(windows)]
-            let meta_res = entry.metadata();
-            #[cfg(not(windows))]
-            let meta_res = std::fs::symlink_metadata(&p);
-            let Ok(meta) = meta_res else {
-                continue;
-            };
-            let attrs = {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    meta.file_attributes()
-                }
-                #[cfg(not(windows))]
-                {
-                    0u32
-                }
-            };
-            if (attrs
-                & (FILE_ATTRIBUTE_REPARSE_POINT
-                    | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK))
-                != 0
-            {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push((p, depth + 1));
-                continue;
-            }
-            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                || !meta.is_file()
-                || meta.permissions().readonly()
-            {
-                continue;
-            }
-            if meta.len() < min_bytes
-                || (prefilter_incompressible
-                    && should_skip_wof_file_with_entropy(
-                        &p,
-                        meta.len(),
-                        attrs,
-                        min_bytes,
-                        entropy_threshold,
-                    ))
-                || is_ntfs_or_wof_compressed_with_attrs(&p, Some(attrs))
-            {
-                summary.files_skipped += 1;
-                continue;
-            }
-            summary.files_scanned += 1;
-            match compress_file_wof_measured(&p, algo, None) {
-                Ok(out) if out.compressed => {
-                    summary.files_compressed += 1;
-                    summary.bytes_before = summary.bytes_before.saturating_add(out.before_phys);
-                    summary.bytes_after = summary.bytes_after.saturating_add(out.after_phys);
-                }
-                Ok(out) => {
-                    summary.files_skipped += 1;
-                    summary.bytes_before = summary.bytes_before.saturating_add(out.before_phys);
-                    summary.bytes_after = summary.bytes_after.saturating_add(out.before_phys);
-                }
-                _ => {
-                    summary.files_skipped += 1;
-                }
-            }
-        }
-    }
-    summary
+    let max_write_ft_cutoff = if min_age_days > 0.0 {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let age_secs = (min_age_days * 86_400.0).round() as u64;
+        let cutoff_unix = now_unix.saturating_sub(age_secs);
+        Some(
+            cutoff_unix
+                .saturating_add(11_644_473_600)
+                .saturating_mul(10_000_000),
+        )
+    } else {
+        None
+    };
+    let (hint_workers, bg_priority) = crate::hw_guard::win32_scan_hints();
+    let workers = (hint_workers / 2).clamp(1, 4);
+    let sink = WofTreeSink {
+        min_bytes,
+        max_write_ft_cutoff,
+        algo,
+        prefilter_incompressible,
+        entropy_threshold,
+        min_savings_pct,
+        out: std::sync::Mutex::new(LzxCompressSummary::default()),
+    };
+    walk_kernel_tree_with(
+        root,
+        KernelDirScanOpts {
+            compute_physical: false,
+            probe_wof_physical: false,
+            dedup_hardlinks: false,
+            max_tracked_file_ids: 0,
+        },
+        workers,
+        bg_priority,
+        &sink,
+    );
+    sink.out.into_inner().unwrap_or_default()
 }
 
 #[cfg(test)]

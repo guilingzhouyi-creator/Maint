@@ -85,6 +85,32 @@ pub struct DirEntryMeta {
     pub is_dir: bool,
     pub size_bytes: u64,
     pub modified_utc: DateTime<Utc>,
+    /// Optional physical on-disk footprint when available from kernel enumeration.
+    pub physical_bytes: Option<u64>,
+    /// Raw OS file attributes bitmask (`0` when synthesized in tests/POSIX).
+    pub file_attributes: u32,
+    /// 128-bit volume-local file identifier (`0` when unavailable).
+    pub file_id_128: u128,
+}
+
+impl DirEntryMeta {
+    #[must_use]
+    pub fn simple(
+        name: String,
+        is_dir: bool,
+        size_bytes: u64,
+        modified_utc: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            name,
+            is_dir,
+            size_bytes,
+            modified_utc,
+            physical_bytes: None,
+            file_attributes: 0,
+            file_id_128: 0,
+        }
+    }
 }
 
 /// Read-only filesystem metadata probe abstraction for testable cleaners and scanners.
@@ -138,14 +164,18 @@ impl FileSystemPort for StdFileSystemPort {
                 continue;
             }
             #[cfg(windows)]
-            {
+            let file_attributes = {
                 use std::os::windows::fs::MetadataExt;
                 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                let attrs = meta.file_attributes();
                 // Skip NTFS Junctions & reparse points (`is_symlink()` alone returns false for Junctions on Windows).
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                     continue;
                 }
-            }
+                attrs
+            };
+            #[cfg(not(windows))]
+            let file_attributes = 0_u32;
             let modified_utc = meta
                 .modified()
                 .ok()
@@ -156,6 +186,9 @@ impl FileSystemPort for StdFileSystemPort {
                 is_dir: meta.is_dir(),
                 size_bytes: meta.len(),
                 modified_utc,
+                physical_bytes: None,
+                file_attributes,
+                file_id_128: 0,
             });
         }
         Ok(out)
@@ -257,12 +290,16 @@ pub mod testing {
                 .replace('/', "\\")
                 .trim_end_matches('\\')
                 .to_ascii_lowercase();
-            self.dirs.lock().entry(key).or_default().push(DirEntryMeta {
-                name: name.to_owned(),
-                is_dir,
-                size_bytes,
-                modified_utc,
-            });
+            self.dirs
+                .lock()
+                .entry(key)
+                .or_default()
+                .push(DirEntryMeta::simple(
+                    name.to_owned(),
+                    is_dir,
+                    size_bytes,
+                    modified_utc,
+                ));
         }
     }
 

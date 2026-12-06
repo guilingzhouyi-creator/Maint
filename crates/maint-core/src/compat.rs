@@ -67,73 +67,17 @@ impl CompatBudgetCeiling {
 /// zero runtime aliases, zero unregistered brand/drive/storage shims, and strictly bounded
 /// migration-only rules confined to `ops_migrate.rs`.
 pub const CURRENT_COMPAT_BUDGET: CompatBudgetCeiling = CompatBudgetCeiling {
-    milestone: "v0.20.0-clean-baseline",
+    milestone: "v0.22.0-sunset-complete",
     max_serde_aliases: 0,
     max_unregistered_brand_refs: 0,
     max_unregistered_drive_proxy_keys: 0,
     max_unregistered_storage_shims: 0,
-    max_registered_migrator_hits: 96,
+    max_registered_migrator_hits: 0,
     max_expired_entries: 0,
 };
 
-/// Single Source of Truth registry for all active temporary compatibility/migration allowances.
-pub const COMPAT_REGISTRY: &[CompatEntry] = &[
-    CompatEntry {
-        id: "COMPAT-MIGRATE-LEGACY-HOST",
-        category: CompatCategory::LegacyBrand,
-        introduced_ver: SemVer3::new(0, 19, 0),
-        max_ttl_minors: 3,
-        sunset_ver: SemVer3::new(0, 22, 0),
-        owner_module: "crates/maint-cli/src/ops_migrate.rs",
-        target_replacement: "%LOCALAPPDATA%\\Maint + \\Maint-* tasks + Local\\Maint* IPC",
-        cleanup_procedure: "Run `maint migrate --approve` across user fleet, verify zero `%LOCALAPPDATA%\\PC-Maintenance` hosts remain, remove source constants from `ops_migrate.rs`, and remove this registry entry.",
-        allowed_files: &["crates/maint-cli/src/ops_migrate.rs"],
-        patterns: &[
-            "PC-Maintenance",
-            "pc-maintenance",
-            "PCMaint",
-            "pcmaint",
-        ],
-        max_hits: 48,
-    },
-    CompatEntry {
-        id: "COMPAT-MIGRATE-LEGACY-STORAGE",
-        category: CompatCategory::DataStorage,
-        introduced_ver: SemVer3::new(0, 19, 0),
-        max_ttl_minors: 3,
-        sunset_ver: SemVer3::new(0, 22, 0),
-        owner_module: "crates/maint-cli/src/ops_migrate.rs",
-        target_replacement: "analytics/sessions/usage-ledger.sqlite + sessions-catalog.sqlite::session_parse_cache",
-        cleanup_procedure: "After fleet migration converges, retire flat `usage-ledger.sqlite` and `extraction-cache.json` import routines from `ops_migrate.rs`.",
-        allowed_files: &["crates/maint-cli/src/ops_migrate.rs"],
-        patterns: &["extraction-cache.json", "usage-ledger.sqlite"],
-        max_hits: 16,
-    },
-    CompatEntry {
-        id: "COMPAT-MIGRATE-LEGACY-KEYS",
-        category: CompatCategory::SchemaContract,
-        introduced_ver: SemVer3::new(0, 19, 0),
-        max_ttl_minors: 3,
-        sunset_ver: SemVer3::new(0, 22, 0),
-        owner_module: "crates/maint-cli/src/ops_migrate.rs",
-        target_replacement: "Normalized snake_case Policy (`auto_prune_dev_drive_below_gb`, `governor_dev_yellow_cooldown_hours`, `governor_system_low_cooldown_hours`)",
-        cleanup_procedure: "Once all local `policy*.json` files are rewritten by `maint migrate`, delete legacy camelCase/drive-key translation table from `ops_migrate.rs`.",
-        allowed_files: &["crates/maint-cli/src/ops_migrate.rs"],
-        patterns: &[
-            "auto_prune_r_drive_below_gb",
-            "governor_r_yellow_cooldown_hours",
-            "governor_c_low_cooldown_hours",
-            "autoPruneRDriveBelowGb",
-            "governorRYellowCooldownHours",
-            "governorCLowCooldownHours",
-            "cFreeBeforeGb",
-            "cFreeAfterGb",
-            "rFreeBeforeGb",
-            "rFreeAfterGb",
-        ],
-        max_hits: 32,
-    },
-];
+/// Single Source of Truth registry for all active temporary compatibility/migration allowances (ratcheted empty at `v0.22.0`).
+pub const COMPAT_REGISTRY: &[CompatEntry] = &[];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -323,6 +267,20 @@ pub fn evaluate_compat_workspace(
     repo_root: &Path,
     current_ver: SemVer3,
 ) -> Result<CompatAuditReport> {
+    evaluate_compat_workspace_with_spec(
+        repo_root,
+        current_ver,
+        COMPAT_REGISTRY,
+        CURRENT_COMPAT_BUDGET,
+    )
+}
+
+fn evaluate_compat_workspace_with_spec(
+    repo_root: &Path,
+    current_ver: SemVer3,
+    registry_spec: &[CompatEntry],
+    budget: CompatBudgetCeiling,
+) -> Result<CompatAuditReport> {
     if !repo_root.is_dir() {
         return Err(MaintError::InvalidConfig(format!(
             "repository root does not exist: {}",
@@ -330,17 +288,17 @@ pub fn evaluate_compat_workspace(
         )));
     }
     let files = collect_repo_scan_files(repo_root);
-    let allowed_brand: BTreeSet<&str> = COMPAT_REGISTRY
+    let allowed_brand: BTreeSet<&str> = registry_spec
         .iter()
         .filter(|e| e.category == CompatCategory::LegacyBrand)
         .flat_map(|e| e.allowed_files.iter().copied())
         .collect();
-    let allowed_storage: BTreeSet<&str> = COMPAT_REGISTRY
+    let allowed_storage: BTreeSet<&str> = registry_spec
         .iter()
         .filter(|e| e.category == CompatCategory::DataStorage)
         .flat_map(|e| e.allowed_files.iter().copied())
         .collect();
-    let allowed_schema: BTreeSet<&str> = COMPAT_REGISTRY
+    let allowed_schema: BTreeSet<&str> = registry_spec
         .iter()
         .filter(|e| e.category == CompatCategory::SchemaContract)
         .flat_map(|e| e.allowed_files.iter().copied())
@@ -384,8 +342,8 @@ pub fn evaluate_compat_workspace(
                 });
             }
 
-            // Track hits for registered COMPAT_REGISTRY entries on their allowed files.
-            for entry in COMPAT_REGISTRY {
+            // Track hits for registered registry entries on their allowed files.
+            for entry in registry_spec {
                 if entry.allowed_files.contains(&rel.as_str()) {
                     for pat in entry.patterns {
                         if (*pat == "pc-maintenance" || *pat == "PC-Maintenance")
@@ -476,8 +434,8 @@ pub fn evaluate_compat_workspace(
         }
     }
 
-    let mut registry = Vec::with_capacity(COMPAT_REGISTRY.len());
-    for entry in COMPAT_REGISTRY {
+    let mut registry = Vec::with_capacity(registry_spec.len());
+    for entry in registry_spec {
         let hits = entry_hits.get(entry.id).copied().unwrap_or(0);
         let expired = current_ver >= entry.sunset_ver && hits > 0;
         if expired {
@@ -526,7 +484,7 @@ pub fn evaluate_compat_workspace(
         });
     }
 
-    if metrics.registered_migrator_hits > CURRENT_COMPAT_BUDGET.max_registered_migrator_hits {
+    if metrics.registered_migrator_hits > budget.max_registered_migrator_hits {
         violations.push(CompatViolation {
             code: "GLOBAL_MIGRATOR_BUDGET_EXCEEDED",
             dimension: "GlobalBudget",
@@ -535,8 +493,7 @@ pub fn evaluate_compat_workspace(
             pattern: "max_registered_migrator_hits".to_owned(),
             message: format!(
                 "Registered migrator hits {} exceeded ceiling {}",
-                metrics.registered_migrator_hits,
-                CURRENT_COMPAT_BUDGET.max_registered_migrator_hits
+                metrics.registered_migrator_hits, budget.max_registered_migrator_hits
             ),
             remediation:
                 "Consolidate or retire legacy migration constants rather than expanding budget."
@@ -544,13 +501,13 @@ pub fn evaluate_compat_workspace(
         });
     }
 
-    let ok = violations.is_empty() && CURRENT_COMPAT_BUDGET.satisfied_by(&metrics);
+    let ok = violations.is_empty() && budget.satisfied_by(&metrics);
 
     Ok(CompatAuditReport {
         ok,
         current_version: current_ver.to_string(),
         scanned_files: files.len(),
-        budget: CURRENT_COMPAT_BUDGET,
+        budget,
         metrics,
         registry,
         violations,
@@ -632,12 +589,41 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
         )
         .is_ok());
 
+        let synthetic_registry = [CompatEntry {
+            id: "COMPAT-TEST-SUNSET",
+            category: CompatCategory::LegacyBrand,
+            introduced_ver: SemVer3::new(0, 19, 0),
+            max_ttl_minors: 3,
+            sunset_ver: SemVer3::new(0, 22, 0),
+            owner_module: "crates/maint-cli/src/ops_migrate.rs",
+            target_replacement: "%LOCALAPPDATA%\\Maint",
+            cleanup_procedure: "Remove test fixture constant.",
+            allowed_files: &["crates/maint-cli/src/ops_migrate.rs"],
+            patterns: &["PC-Maintenance"],
+            max_hits: 8,
+        }];
+
+        let synthetic_budget = CompatBudgetCeiling {
+            max_registered_migrator_hits: 8,
+            ..CURRENT_COMPAT_BUDGET
+        };
+
         // Before sunset (v0.20.0): PASS
-        let rep_ok = evaluate_compat_workspace(sb.path(), SemVer3::new(0, 20, 0));
+        let rep_ok = evaluate_compat_workspace_with_spec(
+            sb.path(),
+            SemVer3::new(0, 20, 0),
+            &synthetic_registry,
+            synthetic_budget,
+        );
         assert!(rep_ok.as_ref().is_ok_and(|r| r.ok));
 
         // At sunset (v0.22.0) while legacy constants remain: FAIL (expired)
-        let rep_exp = evaluate_compat_workspace(sb.path(), SemVer3::new(0, 22, 0));
+        let rep_exp = evaluate_compat_workspace_with_spec(
+            sb.path(),
+            SemVer3::new(0, 22, 0),
+            &synthetic_registry,
+            synthetic_budget,
+        );
         assert!(rep_exp
             .as_ref()
             .is_ok_and(|r| !r.ok && r.metrics.expired_entries >= 1));

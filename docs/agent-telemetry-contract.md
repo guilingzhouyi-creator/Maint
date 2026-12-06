@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for **`Maint`** (`v0.21.0`, repository `pc-maintenance-rs`).
+Canonical protocol specification for **`Maint`** (`v0.22.0`, repository `pc-maintenance-rs`).
 
-> Last Verified: 2026-12-06 (`v0.21.0`)
+> Last Verified: 2026-12-06 (`v0.22.0`)
 
 ---
 
@@ -44,7 +44,7 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 | **Discovery & Schema** | `init [--discover] [--force] [--network-mode ask\|managed\|skip\|preset] [--network-preset <NAME>]`, `capabilities`, `schema [cmd]` | Neutral bootstrap, first-install port/stack disclosure, live hardware/toolchain/store registry |
 | **Audit & Reports** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`, `report <memcache\|gc\|logs>`, `digest [--export-spec <json\|openmetrics\|otlp-json>]`, `context` | Sub-second scoped telemetry, zoned findings, headless 7d/custom-window analytics (`byVolumeGb`), `A16`/`A17` DriverStore & MSI orphan audits (`Full` elevated), nullable `defenderExclusionPathsCount: Option<usize>` |
 | **Plan & Safe Cleanup** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`, `apply --plan <FILE> [--approve]`, `rollback --plan <FILE>` | 30m-TTL SHA-256 reversible quarantine execution (`<out_dir>\quarantine\<planId>\rollback.json`) |
-| **Maintenance & Dedup** | `clean [--categories ...] [--max-temp-days N] [--wsl]`, `autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`, `dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`, `governor [--once] [--wsl-only] [--inference-only]` | Zoned AutoGC, WOF entropy & measured compression, ReFS CoW + NTFS `immutable_dedup_roots` hardlink dedup, dotless Dev Drive & `TOOLCHAIN_CACHE_ENV_KEYS` guards, single-pass MFT FRN / work-stealing `dedup`, runtime governor |
+| **Maintenance & Dedup** | `clean [--categories ...] [--max-temp-days N] [--wsl]`, `autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`, `dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`, `governor [--once] [--wsl-only] [--inference-only]` | Zoned AutoGC, native Cargo fingerprint-graph pruner, per-volume NTFS USN & bucket cache invalidation, WOF entropy/age/measured compression, ReFS CoW extent-share guard & NTFS immutable hardlink dedup (`MDED04` 3-point partial hash + sparse range streaming), Docker/WSL2 `VhdxCompact`, dotless Dev Drive guards |
 | **Extensibility & Daemons** | `config <list\|get\|schema\|set\|patch\|reset-overlay>`, `zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`, `daemon <status\|reload>`, `tasks <status\|install\|uninstall>` | Unified 7-config JSON Pointer overlay control plane (`.local.json` + non-weakening bounds), dynamic custom zones/rules, daemon hot-reload, windowless COM tasks |
 | **Network, Ops & MCP** | `net-verify`, `tz-probe [--deep]`, `docs-verify`, `migrate [--dry-run \| --approve] [--skip-tasks]`, `doh <check\|ensure\|apply\|restore\|nudge\|status>`, `harden`, `uac-batch <--plan <FILE> \| flags>`, `deploy [--with-statistics \| --without-statistics]`, `verify-prod`, `releases <list\|show>`, `distill`, `token-ledger`, `manual <log\|snapshot\|archive>`, `sync-devmem`, `mcp-serve [--profile core\|standard\|full]` | Generic proxy/timezone probe, idempotent WAL-safe host/data/task migration, optional network/DoH enforcement, allowlisted T3 elevation, atomic prod rollout ledger, stdio MCP 2.0 |
 

@@ -110,12 +110,103 @@ pub const AUTOGC_RULES: &[AutoGcRuleSpec] = &[
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
+        category: "VhdxCompact",
+        action_tier: "T3_ELEVATED_BATCH",
+        default_action_kind: "VhdxCompact",
+        auto_safe_eligible: false,
+    },
+    AutoGcRuleSpec {
         category: "CustomAutoGc",
         action_tier: "T2_CONFIRM",
         default_action_kind: "RemovePathsSidecar",
         auto_safe_eligible: true,
     },
 ];
+
+/// Typed dispatch action decoded from [`AutoGcCandidate`] (`actionKind` + `actionMeta`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoGcAction {
+    None,
+    CargoSweep {
+        manifest_dir: String,
+        cap_mb: u64,
+        days: u64,
+        force_sweep: bool,
+        preserve_binaries: bool,
+        keep_incremental: usize,
+    },
+    RemoveDir,
+    TrimSccacheLru,
+    RemovePathsSidecar,
+    CompactNtfsPaths,
+    RefsBlockClone,
+    NtfsImmutableHardlink,
+    SparseZeroPunch,
+    SqliteVacuum,
+    VhdxCompact,
+}
+
+impl AutoGcAction {
+    #[must_use]
+    pub fn from_candidate(cand: &AutoGcCandidate, policy: &maint_core::config::Policy) -> Self {
+        match cand.action_kind.as_str() {
+            "CargoSweep" => {
+                let manifest_dir = cand
+                    .action_meta
+                    .get("manifestDir")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let cap_mb = cand
+                    .action_meta
+                    .get("capMb")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let days = cand
+                    .action_meta
+                    .get("days")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(14);
+                let force_sweep = cand
+                    .action_meta
+                    .get("forceSweep")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let preserve_binaries = cand
+                    .action_meta
+                    .get("preserveBinaries")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(policy.autogc.preserve_cargo_binaries);
+                let keep_incremental = cand
+                    .action_meta
+                    .get("keepIncremental")
+                    .and_then(Value::as_u64)
+                    .map_or_else(
+                        || policy.autogc.resolved_cargo_incremental_keep_sessions(),
+                        |v| v as usize,
+                    );
+                Self::CargoSweep {
+                    manifest_dir,
+                    cap_mb,
+                    days,
+                    force_sweep,
+                    preserve_binaries,
+                    keep_incremental,
+                }
+            }
+            "RemoveDir" => Self::RemoveDir,
+            "TrimSccacheLru" => Self::TrimSccacheLru,
+            "RemovePathsSidecar" => Self::RemovePathsSidecar,
+            "CompactNtfsPaths" => Self::CompactNtfsPaths,
+            "RefsBlockClone" => Self::RefsBlockClone,
+            "NtfsImmutableHardlink" => Self::NtfsImmutableHardlink,
+            "SparseZeroPunch" => Self::SparseZeroPunch,
+            "SqliteVacuum" => Self::SqliteVacuum,
+            "VhdxCompact" => Self::VhdxCompact,
+            _ => Self::None,
+        }
+    }
+}
 
 pub(crate) struct CandidateSpec<'a> {
     pub id: String,

@@ -53,6 +53,20 @@ pub const FILE_ATTR_RECALL_ON_DATA_ACCESS_U32: u32 = 0x0040_0000;
 /// Reparse tags used to separate NTFS Junctions/Symlinks from OneDrive/Cloud Files placeholders.
 pub const IO_REPARSE_TAG_MOUNT_POINT_U32: u32 = 0xA000_0003;
 pub const IO_REPARSE_TAG_SYMLINK_U32: u32 = 0xA000_000C;
+pub const IO_REPARSE_TAG_DEDUP_U32: u32 = 0x8000_0013;
+pub const IO_REPARSE_TAG_WOF_U32: u32 = 0x8000_0017;
+pub const IO_REPARSE_TAG_APPEXECLINK_U32: u32 = 0x8000_001B;
+pub const FILE_ATTR_ENCRYPTED_U32: u32 = 0x0000_4000;
+/// USN mutation reasons capturing structural & content changes while filtering out read/close/EA/ACL noise.
+pub const USN_REASON_DISK_MUTATION_MASK: u32 = 0x0000_0001 // USN_REASON_DATA_OVERWRITE
+    | 0x0000_0002 // USN_REASON_DATA_EXTEND
+    | 0x0000_0004 // USN_REASON_DATA_TRUNCATION
+    | 0x0000_0100 // USN_REASON_FILE_CREATE
+    | 0x0000_0200 // USN_REASON_FILE_DELETE
+    | 0x0000_1000 // USN_REASON_RENAME_OLD_NAME
+    | 0x0000_2000 // USN_REASON_RENAME_NEW_NAME
+    | 0x0001_0000 // USN_REASON_HARD_LINK_CHANGE
+    | 0x0002_0000; // USN_REASON_COMPRESSION_CHANGE
 pub const IO_REPARSE_TAG_CLOUD_FAMILY_MASK: u32 = 0xFFFF_0FFF;
 pub const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
 /// Mask identifying OneDrive/iCloud/ProjFS cloud placeholders that must not be hydrated on stats/dedup.
@@ -67,7 +81,8 @@ pub const fn is_cloud_reparse_tag(tag: u32) -> bool {
 }
 
 /// True when a file/directory entry is a symlink/junction OR an unpinned/dehydrated cloud placeholder
-/// that must NOT be traversed or opened for content hashing, while permitting locally pinned OneDrive directories.
+/// that must NOT be traversed or opened for content hashing, while permitting locally pinned OneDrive
+/// directories as well as transparent WOF/Dedup local data-backing filters.
 #[inline]
 #[must_use]
 pub const fn is_link_or_cloud_dehydrated(attrs: u32, reparse_tag: u32) -> bool {
@@ -77,7 +92,13 @@ pub const fn is_link_or_cloud_dehydrated(attrs: u32, reparse_tag: u32) -> bool {
     if (attrs & FILE_ATTR_REPARSE_POINT_U32) == 0 {
         return false;
     }
-    if reparse_tag == IO_REPARSE_TAG_MOUNT_POINT_U32 || reparse_tag == IO_REPARSE_TAG_SYMLINK_U32 {
+    if reparse_tag == IO_REPARSE_TAG_WOF_U32 || reparse_tag == IO_REPARSE_TAG_DEDUP_U32 {
+        return false;
+    }
+    if reparse_tag == IO_REPARSE_TAG_MOUNT_POINT_U32
+        || reparse_tag == IO_REPARSE_TAG_SYMLINK_U32
+        || reparse_tag == IO_REPARSE_TAG_APPEXECLINK_U32
+    {
         return true;
     }
     if is_cloud_reparse_tag(reparse_tag) {

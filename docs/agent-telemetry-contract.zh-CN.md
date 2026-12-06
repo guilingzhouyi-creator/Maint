@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 **`Maint`**（`v0.21.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 **`Maint`**（`v0.22.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-06（`v0.21.0`）
+> 最后验证：2026-12-06（`v0.22.0`）
 
 ---
 
@@ -44,7 +44,7 @@
 | **自发现与自省** | `init [--discover] [--force] [--network-mode ask\|managed\|skip\|preset] [--network-preset <NAME>]`、`capabilities`、`schema [cmd]` | 中立默认初始化、首次安装端口/网络栈公示、实时硬件/工具链/商店能力感知 |
 | **巡检与报告** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--json-only] [--include-context] [--all-zones]`、`report <memcache\|gc\|logs>`、`digest [--export-spec <json\|openmetrics\|otlp-json>]`、`context` | 亚秒级窄域与区域化体检、无头多卷开放趋势摘要（`byVolumeGb`）；高权限 `Full` 覆盖 `A16`/`A17`；`defenderExclusionPathsCount` 遵循 `Option<usize>` 可空约定 |
 | **计划与隔离回滚** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`、`apply --plan <FILE> [--approve]`、`rollback --plan <FILE>` | 30 分钟 TTL SHA-256 指纹可逆隔离（`<out_dir>\quarantine\<planId>\rollback.json`） |
-| **清理、压缩与去重** | `clean`、`autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理、WOF 香农熵与实测回缩压缩、ReFS CoW 与 NTFS `immutable_dedup_roots` 硬链接去重、无点号 Dev Drive 与工具链保护、单遍 MFT FRN 去重 |
+| **清理、压缩与去重** | `clean`、`autogc [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--algo blake3\|sha256] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理、原生 Cargo 指纹图精剪、多卷 NTFS USN 与桶级缓存失效、WOF 香农熵/冷龄/实测回缩压缩、ReFS 共享区段校验与 NTFS 硬链接去重（`MDED04` 三点边采样 + 稀疏区间流式哈希）、Docker/WSL2 `VhdxCompact` 观测 |
 | **配置、扩展与守护** | `config <list\|get\|schema\|set\|patch\|reset-overlay>`、`zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`、`daemon <status\|reload>`、`tasks <status\|install\|uninstall>` | 7 大配置统一 JSON Pointer 控制面（`.local.json` 覆盖层 + 不可削弱安全门限）、免重编译 Zone/规则、热更新与无窗口任务 |
 | **网络、运维与 MCP** | `net-verify`、`tz-probe [--deep]`、`docs-verify`、`migrate [--dry-run \| --approve] [--skip-tasks]`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy [--with-statistics \| --without-statistics]`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 泛化代理/时区冲突探针、幂等 WAL 安全目录/账本/计划任务一键迁移、可选网络/DoH 守卫、白名单提权批处理、现网原子部署台账、同步 stdio MCP 2.0 |
 

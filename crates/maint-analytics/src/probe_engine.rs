@@ -11,11 +11,10 @@ use maint_core::rules::resolve_origin_path;
 use maint_core::{
     evaluate_rule_matcher_pure_with_opts, AutoGcPathRuleSpec, HostPathEnv, MatchedLeaf,
     PathOriginSpec, ProbeEvaluation, ProbeProjection, RegisteredRuleSpec, RuleEvalOpts,
-    RuleEvaluatorPort, RuleMatcherSpec, StdFileSystemPort, SystemClockPort, ZONE_CACHES_BLINDSPOT,
-    ZONE_DEV_DRIVE,
+    RuleEvaluatorPort, RuleMatcherSpec, SystemClockPort, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE,
 };
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_kernel, query_recycle_bin_bytes, KernelDirScanOpts,
+    get_dir_stats_kernel, query_recycle_bin_bytes, KernelDirScanOpts, Win32KernelFsPort,
 };
 use maint_win32::memory_pdh::round_n;
 use serde::{Deserialize, Serialize};
@@ -268,7 +267,7 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
             }
             _ => {
                 let mut ev = evaluate_rule_matcher_pure_with_opts(
-                    &StdFileSystemPort,
+                    &Win32KernelFsPort,
                     &SystemClockPort,
                     Some(ori),
                     matcher,
@@ -280,7 +279,8 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                     },
                 )?;
                 let kopts = self.kernel_opts();
-                // Upgrade directory leaf physical sizes using Win32 kernel FileId dedup stats when victims are directories.
+                // Upgrade directory leaf physical sizes using Win32 kernel FileId dedup stats when victims are directories,
+                // reusing already-fetched Win32KernelFsPort file sizes when victims are files.
                 if ev.is_dir
                     && !ev.victim_paths.is_empty()
                     && matches!(
@@ -290,17 +290,30 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                             | RuleMatcherSpec::AgedEntries { .. }
                     )
                 {
-                    let mut phys_sum = 0u64;
                     let mut log_sum = 0u64;
+                    let mut phys_sum = 0u64;
                     let mut dedup_saved = 0u64;
                     for (idx, vp) in ev.victim_paths.iter().enumerate() {
-                        let st = get_dir_stats_kernel(Path::new(vp), kopts);
-                        log_sum = log_sum.saturating_add(st.logical_bytes);
-                        phys_sum = phys_sum.saturating_add(st.physical_bytes);
-                        dedup_saved = dedup_saved.saturating_add(st.hardlink_saved_bytes);
-                        if let Some(sample) = ev.sample_targets.get_mut(idx) {
-                            sample.logical_bytes = st.logical_bytes;
-                            sample.physical_bytes = st.physical_bytes;
+                        let sample_is_dir = ev.sample_targets.get(idx).map(|s| s.is_dir);
+                        let is_dir_victim = sample_is_dir.unwrap_or_else(|| Path::new(vp).is_dir());
+                        if is_dir_victim {
+                            let st = get_dir_stats_kernel(Path::new(vp), kopts);
+                            log_sum = log_sum.saturating_add(st.logical_bytes);
+                            phys_sum = phys_sum.saturating_add(st.physical_bytes);
+                            dedup_saved = dedup_saved.saturating_add(st.hardlink_saved_bytes);
+                            if let Some(sample) = ev.sample_targets.get_mut(idx) {
+                                sample.logical_bytes = st.logical_bytes;
+                                sample.physical_bytes = st.physical_bytes;
+                            }
+                        } else if let Some(sample) = ev.sample_targets.get(idx) {
+                            log_sum = log_sum.saturating_add(sample.logical_bytes);
+                            phys_sum = phys_sum.saturating_add(sample.physical_bytes);
+                        } else if let Some(pb) =
+                            maint_win32::filesystem_ntfs::get_physical_file_size(Path::new(vp))
+                        {
+                            let lb = Path::new(vp).metadata().map_or(pb, |m| m.len());
+                            log_sum = log_sum.saturating_add(lb);
+                            phys_sum = phys_sum.saturating_add(pb);
                         }
                     }
                     ev.matched_logical_bytes = log_sum;
@@ -723,17 +736,30 @@ pub fn discover_autogc_candidate_paths(
                 continue;
             }
             let slug = sanitize_id_slug(&format!("{}_{}", h.ecosystem, h.pkg_name));
+            let is_rust_target = h.ecosystem == "rust-target";
             let suggested_rule = AutoGcPathRuleSpec {
                 id: slug,
                 zone_id: ZONE_DEV_DRIVE.to_owned(),
-                category: "DormantProjectArtifact".to_owned(),
+                category: if is_rust_target {
+                    "IncrementalPrune".to_owned()
+                } else {
+                    "DormantProjectArtifact".to_owned()
+                },
                 title: format!("{} 沉睡构建产物 ({})", h.ecosystem, h.pkg_name),
                 origin: PathOriginSpec::Absolute {
                     path: h.path.display().to_string(),
                 },
                 matcher: RuleMatcherSpec::DirSize,
-                action_tier: "T2_CONFIRM".to_owned(),
-                action_kind: "RemoveDir".to_owned(),
+                action_tier: if is_rust_target {
+                    "T1_USER_AUTO_SAFE".to_owned()
+                } else {
+                    "T2_CONFIRM".to_owned()
+                },
+                action_kind: if is_rust_target {
+                    "CargoSweep".to_owned()
+                } else {
+                    "RemoveDir".to_owned()
+                },
                 safe_auto: h.safe_auto,
                 min_reclaim_mb: (h.effective_reclaimable_bytes / 1_048_576).max(32),
                 trigger_watermark: "YELLOW".to_owned(),

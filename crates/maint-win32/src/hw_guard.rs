@@ -162,14 +162,15 @@ impl Drop for ProcessMemoryPriorityGuard {
     }
 }
 
-/// Apply `IoPriorityHintVeryLow` on an open file handle (`SetFileInformationByHandle`),
-/// yielding disk queue bandwidth cleanly to foreground apps & builds. Best-effort no-op on unsupported handles.
-pub fn apply_file_very_low_io_priority(file: &std::fs::File) -> bool {
+/// Apply `IoPriorityHintVeryLow` on a raw Win32 `HANDLE`, yielding disk queue bandwidth to foreground I/O.
+pub(crate) fn apply_handle_very_low_io_priority(h: HANDLE) -> bool {
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return false;
+    }
     let info = FILE_IO_PRIORITY_HINT_INFO {
         PriorityHint: IoPriorityHintVeryLow,
     };
-    let h = file.as_raw_handle() as HANDLE;
-    // SAFETY: `h` is a valid open `File` handle and `info` is `#[repr(C)]` `FILE_IO_PRIORITY_HINT_INFO`.
+    // SAFETY: `h` is a valid open handle and `info` is `#[repr(C)]` `FILE_IO_PRIORITY_HINT_INFO`.
     unsafe {
         SetFileInformationByHandle(
             h,
@@ -178,6 +179,12 @@ pub fn apply_file_very_low_io_priority(file: &std::fs::File) -> bool {
             std::mem::size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
         ) != 0
     }
+}
+
+/// Apply `IoPriorityHintVeryLow` on an open file handle (`SetFileInformationByHandle`),
+/// yielding disk queue bandwidth cleanly to foreground apps & builds. Best-effort no-op on unsupported handles.
+pub fn apply_file_very_low_io_priority(file: &std::fs::File) -> bool {
+    apply_handle_very_low_io_priority(file.as_raw_handle() as HANDLE)
 }
 
 struct OwnedProcHandle(HANDLE);

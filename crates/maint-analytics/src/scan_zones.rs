@@ -96,6 +96,7 @@ pub struct ZoneAuditCacheEntry {
     pub usn_journal_id: Option<u64>,
     pub usn_next: Option<i64>,
     pub usn_lowest_valid: Option<i64>,
+    pub volume_usn_heads: BTreeMap<String, UsnJournalHead>,
     pub findings: Vec<AuditFinding>,
 }
 
@@ -110,7 +111,9 @@ pub struct ZoneAutoGcCacheEntry {
     pub usn_journal_id: Option<u64>,
     pub usn_next: Option<i64>,
     pub usn_lowest_valid: Option<i64>,
+    pub volume_usn_heads: BTreeMap<String, UsnJournalHead>,
     pub dev_breakdown: BTreeMap<String, f64>,
+    pub cargo_bucket_bytes: BTreeMap<String, u64>,
     pub candidates: Vec<AutoGcCandidate>,
     pub sidecar: BTreeMap<String, Vec<String>>,
 }
@@ -269,12 +272,84 @@ pub fn resolve_system_usn_dirty_prefixes(out_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Normalize drive prefix (`R:\` / `R:` -> `R:`) for per-volume USN map keys.
+#[must_use]
+pub fn normalize_volume_usn_key(drive: &str) -> String {
+    drive
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_uppercase()
+}
+
+/// Resolve NTFS USN journal heads across all active fixed drives (`C:`, `D:`, `R:`, ...).
+///
+/// ReFS volumes naturally return `None` from `FSCTL_QUERY_USN_JOURNAL` and are omitted from the map;
+/// the system drive falls back to High-IL `maintd-sys` telemetry when queried from Medium-IL.
+#[must_use]
+pub fn resolve_volume_usn_heads(
+    drives: &[String],
+    sys_drive: &str,
+    out_dir: &Path,
+) -> BTreeMap<String, UsnJournalHead> {
+    let mut out = BTreeMap::new();
+    let sys_key = normalize_volume_usn_key(sys_drive);
+    for raw in drives {
+        let key = normalize_volume_usn_key(raw);
+        if key.is_empty() || out.contains_key(&key) {
+            continue;
+        }
+        if let Some(head) = query_ntfs_usn_head(&key) {
+            out.insert(key, head);
+        } else if key == sys_key {
+            if let Some(head) = resolve_system_usn_head(sys_drive, out_dir) {
+                out.insert(key, head);
+            }
+        }
+    }
+    if !sys_key.is_empty() && !out.contains_key(&sys_key) {
+        if let Some(head) = resolve_system_usn_head(sys_drive, out_dir) {
+            out.insert(sys_key, head);
+        }
+    }
+    out
+}
+
+/// Return whether a Cargo bucket or project artifact path overlaps any USN dirty directory prefix.
+#[must_use]
+pub fn is_bucket_dirty_by_usn(bucket_path: &Path, dirty_prefixes: &[String]) -> bool {
+    if dirty_prefixes.is_empty() {
+        return false;
+    }
+    let bkt_norm = maint_core::config::normalize_win_path(bucket_path).to_ascii_lowercase();
+    if bkt_norm.is_empty() {
+        return false;
+    }
+    let bkt_trimmed = bkt_norm.trim_end_matches('\\');
+    dirty_prefixes.iter().any(|raw| {
+        let p = raw.trim().replace('/', "\\").to_ascii_lowercase();
+        let p_trimmed = p.trim_end_matches('\\');
+        if p_trimmed.is_empty() {
+            return false;
+        }
+        p_trimmed == bkt_trimmed
+            || p_trimmed
+                .strip_prefix(bkt_trimmed)
+                .is_some_and(|rest| rest.starts_with('\\'))
+            || bkt_trimmed
+                .strip_prefix(p_trimmed)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
 pub trait ZoneMetaView {
     fn scanned_utc(&self) -> &str;
     fn prev_system_free(&self) -> Option<f64>;
     fn prev_dev_free(&self) -> Option<f64>;
     fn prev_usn_journal_id(&self) -> Option<u64>;
     fn prev_usn_next(&self) -> Option<i64>;
+    fn prev_volume_usn_heads(&self) -> Option<&BTreeMap<String, UsnJournalHead>> {
+        None
+    }
 }
 
 impl ZoneMetaView for ZoneAuditCacheEntry {
@@ -293,6 +368,9 @@ impl ZoneMetaView for ZoneAuditCacheEntry {
     fn prev_usn_next(&self) -> Option<i64> {
         self.usn_next
     }
+    fn prev_volume_usn_heads(&self) -> Option<&BTreeMap<String, UsnJournalHead>> {
+        Some(&self.volume_usn_heads)
+    }
 }
 
 impl ZoneMetaView for ZoneAutoGcCacheEntry {
@@ -310,6 +388,9 @@ impl ZoneMetaView for ZoneAutoGcCacheEntry {
     }
     fn prev_usn_next(&self) -> Option<i64> {
         self.usn_next
+    }
+    fn prev_volume_usn_heads(&self) -> Option<&BTreeMap<String, UsnJournalHead>> {
+        Some(&self.volume_usn_heads)
     }
 }
 
@@ -342,6 +423,11 @@ const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
     (r"\.cargo", ZONE_BIT_DEV_DRIVE),
     (r"\sccache", ZONE_BIT_DEV_DRIVE),
     (r"\cargo_target", ZONE_BIT_DEV_DRIVE),
+    (r"\cargo-build", ZONE_BIT_DEV_DRIVE),
+    (r"\target", ZONE_BIT_DEV_DRIVE),
+    (r"\node_modules", ZONE_BIT_DEV_DRIVE),
+    (r"\.turbo", ZONE_BIT_DEV_DRIVE),
+    (r"\.vite", ZONE_BIT_DEV_DRIVE),
     (r"\.gradle", ZONE_BIT_DEV_DRIVE),
     (r"\vcpkg", ZONE_BIT_DEV_DRIVE),
     (r"\.nuget", ZONE_BIT_DEV_DRIVE),
@@ -355,6 +441,8 @@ const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
     (r"\.cursor", ZONE_BIT_AI_AGENTS),
     (r"\.windsurf", ZONE_BIT_AI_AGENTS),
     (r"\opencode", ZONE_BIT_AI_AGENTS),
+    (r"\huggingface", ZONE_BIT_AI_AGENTS),
+    (r"\ollama", ZONE_BIT_AI_AGENTS),
     // Caches & Blindspots zone
     (r"\nvidia", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\amd\dxcache", ZONE_BIT_CACHES_BLINDSPOT),
@@ -374,6 +462,12 @@ const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
     (r"\pip\", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\uv\cache", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\pnpm", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\yarn", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\.m2", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\.conda", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\docker", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\wsl", ZONE_BIT_CACHES_BLINDSPOT),
+    (r"\_bazel_", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\jetbrains", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\deriveddatacache", ZONE_BIT_CACHES_BLINDSPOT),
     (r"\winget", ZONE_BIT_CACHES_BLINDSPOT),
@@ -473,6 +567,32 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
     dirty_zone_mask: u32,
     dirty_prefixes: &[String],
 ) -> DynamicZoneSelection {
+    select_dynamic_zones_with_dirty_prefixes_and_volumes(
+        cache,
+        cursor,
+        zones,
+        caps,
+        input,
+        dirty_zone_mask,
+        dirty_prefixes,
+        None,
+    )
+}
+
+/// Select dynamic recognition zones using bitmask hits, custom [`RecognitionZoneSpec::usn_watch_prefixes`],
+/// and per-volume NTFS USN heads across all mounted fixed volumes.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
+    cache: &BTreeMap<String, T>,
+    cursor: &mut usize,
+    zones: &[RecognitionZoneSpec],
+    caps: Option<&CapabilityRegistry>,
+    input: &ZoneProbeInput<'_>,
+    dirty_zone_mask: u32,
+    dirty_prefixes: &[String],
+    volume_usn_heads: Option<&BTreeMap<String, UsnJournalHead>>,
+) -> DynamicZoneSelection {
     let mut eligible: Vec<&RecognitionZoneSpec> = Vec::with_capacity(zones.len());
     let mut skipped_by_cap: Vec<String> = Vec::new();
     for z in zones.iter().filter(|z| z.enabled) {
@@ -569,7 +689,7 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
                     });
                 let zone_dirty_hit =
                     ((dirty_zone_mask & zone_id_dirty_bit(&zone.id)) != 0) || custom_prefix_hit;
-                let (usn_advanced, quiet, usn_byte_churn) = if !zone.uses_dev_drive {
+                let (mut usn_advanced, mut quiet, mut usn_byte_churn) = if !zone.uses_dev_drive {
                     match (
                         input.system_usn_head,
                         ent.prev_usn_journal_id(),
@@ -591,6 +711,44 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
                         (Some(_), Some(_), Some(_)) => (true, false, true),
                         _ => (true, false, false),
                     }
+                } else if let (Some(cur_vols), Some(prev_vols)) =
+                    (volume_usn_heads, ent.prev_volume_usn_heads())
+                {
+                    let mut adv = custom_prefix_hit || zone_dirty_hit;
+                    let mut all_quiet = !zone_dirty_hit && !d_vol;
+                    let mut churn = false;
+                    let mut matched_non_sys = false;
+                    for (drv, prev_head) in prev_vols {
+                        if let Some(cur_head) = cur_vols.get(drv) {
+                            matched_non_sys = true;
+                            if cur_head.journal_id != prev_head.journal_id
+                                || cur_head.next_usn < prev_head.next_usn
+                                || cur_head.lowest_valid_usn > prev_head.next_usn
+                            {
+                                adv = true;
+                                all_quiet = false;
+                                churn = true;
+                            } else {
+                                let delta = cur_head.next_usn.saturating_sub(prev_head.next_usn);
+                                if delta >= 4096 {
+                                    adv = true;
+                                    all_quiet = false;
+                                }
+                                if delta >= 64 * 1024 * 1024 {
+                                    churn = true;
+                                }
+                            }
+                        }
+                    }
+                    if matched_non_sys {
+                        (adv, all_quiet, churn)
+                    } else {
+                        (
+                            custom_prefix_hit || zone_dirty_hit,
+                            !zone_dirty_hit && !d_vol,
+                            false,
+                        )
+                    }
                 } else {
                     // Dev Drives are commonly ReFS (no NTFS USN journal): rely on explicit prefix hits or volume delta rather than faking permanent USN churn.
                     (
@@ -599,6 +757,24 @@ pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
                         false,
                     )
                 };
+                if !zone.uses_dev_drive {
+                    if let (Some(cur_vols), Some(prev_vols)) =
+                        (volume_usn_heads, ent.prev_volume_usn_heads())
+                    {
+                        for (drv, prev_head) in prev_vols {
+                            if let Some(cur_head) = cur_vols.get(drv) {
+                                if cur_head.journal_id != prev_head.journal_id
+                                    || cur_head.next_usn < prev_head.next_usn
+                                    || cur_head.lowest_valid_usn > prev_head.next_usn
+                                {
+                                    usn_advanced = true;
+                                    quiet = false;
+                                    usn_byte_churn = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 let dirty_wake =
                     zone_dirty_hit && elapsed >= EMERGENCY_CACHE_FLOOR_H && usn_advanced;
                 (elapsed, d_vol, quiet, usn_byte_churn || dirty_wake)
@@ -959,5 +1135,78 @@ mod tests {
         assert_eq!(sel.scan_zones, vec![ScanZone::AiAgents]);
         assert!(sel.cached_zones.contains(&ScanZone::OsTemp));
         assert!(sel.cached_zones.contains(&ScanZone::CachesBlindspot));
+    }
+
+    #[test]
+    fn per_volume_usn_detects_non_system_volume_rotation_and_bucket_dirtiness() {
+        let now = Utc::now();
+        let cfg = ScanZoneCfg::default();
+        let mut cache: BTreeMap<String, ZoneAutoGcCacheEntry> = BTreeMap::new();
+        let mut prev_vols = BTreeMap::new();
+        prev_vols.insert(
+            "D:".to_owned(),
+            UsnJournalHead {
+                journal_id: 901,
+                next_usn: 100_000,
+                lowest_valid_usn: 0,
+            },
+        );
+        for z in ScanZone::all() {
+            cache.insert(
+                z.as_str().to_owned(),
+                ZoneAutoGcCacheEntry {
+                    scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
+                    system_free_gb: Some(150.0),
+                    dev_free_gb: Some(80.0),
+                    volume_usn_heads: prev_vols.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cur_vols = BTreeMap::new();
+        cur_vols.insert(
+            "D:".to_owned(),
+            UsnJournalHead {
+                journal_id: 901,
+                next_usn: 100_000 + 80 * 1024 * 1024,
+                lowest_valid_usn: 0,
+            },
+        );
+        let zones = builtin_recognition_zones(&cfg);
+        let mut cursor = 0usize;
+        let sel = select_dynamic_zones_with_dirty_prefixes_and_volumes(
+            &cache,
+            &mut cursor,
+            &zones,
+            None,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                system_free_gb: 150.0,
+                dev_free_gb: Some(80.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+                system_usn_head: None,
+            },
+            0,
+            &[],
+            Some(&cur_vols),
+        );
+        assert!(sel.scan_zone_ids.contains(&ZONE_DEV_DRIVE.to_owned()));
+
+        let dirty = vec![r"R:\cargo-build\proj-a\debug".to_owned()];
+        assert!(is_bucket_dirty_by_usn(
+            Path::new(r"R:\cargo-build\proj-a"),
+            &dirty
+        ));
+        assert!(!is_bucket_dirty_by_usn(
+            Path::new(r"R:\cargo-build\proj-b"),
+            &dirty
+        ));
+        let policy = maint_core::config::Policy::default();
+        let mask = build_usn_dirty_zone_mask(&[r"C:\Users\u\.m2\repository".to_owned()], &policy);
+        assert_ne!(mask & ZONE_BIT_CACHES_BLINDSPOT, 0);
     }
 }

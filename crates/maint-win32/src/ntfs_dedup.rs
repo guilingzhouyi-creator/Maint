@@ -2,7 +2,8 @@
 //! Never mutates active/locked files or ReFS volumes (which use CoW block cloning instead).
 
 use crate::filesystem_ntfs::{
-    clear_readonly_attr, is_file_locked, is_refs_volume_path, query_file_identity,
+    clear_readonly_attr, is_file_locked, is_refs_volume_path, normalized_drive_prefix_upper,
+    query_file_identity,
 };
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::sha256_file_raw;
@@ -20,31 +21,44 @@ pub enum NtfsImmutableLinkOutcome {
     Skipped(&'static str),
 }
 
-fn normalized_drive_prefix(p: &Path) -> Option<String> {
-    let abs = std::path::absolute(p).ok()?;
-    let s = abs.to_string_lossy();
-    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let b = clean.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        Some(format!("{}:", (b[0] as char).to_ascii_uppercase()))
-    } else {
-        None
-    }
-}
-
 /// Replace `duplicate` with a hard link to `canonical` after enforcing same-volume NTFS,
 /// unlock, byte-for-byte SHA-256 equality, and `FILE_ATTRIBUTE_READONLY` guards.
 pub fn link_immutable_duplicate_ntfs(
     canonical: &Path,
     duplicate: &Path,
 ) -> Result<NtfsImmutableLinkOutcome> {
+    link_immutable_duplicate_ntfs_impl(canonical, duplicate, None)
+}
+
+/// Variant of [`link_immutable_duplicate_ntfs`] for callers (such as 3-stage `dedup`) that already
+/// completed a full cryptographic hash verification: skips the redundant second SHA-256 pass while
+/// still verifying `len` and both `last_write_time` stamps immediately before linking.
+pub fn link_immutable_duplicate_ntfs_preverified(
+    canonical: &Path,
+    duplicate: &Path,
+    expected_len: u64,
+    canonical_write_ft: u64,
+    duplicate_write_ft: u64,
+) -> Result<NtfsImmutableLinkOutcome> {
+    link_immutable_duplicate_ntfs_impl(
+        canonical,
+        duplicate,
+        Some((expected_len, canonical_write_ft, duplicate_write_ft)),
+    )
+}
+
+fn link_immutable_duplicate_ntfs_impl(
+    canonical: &Path,
+    duplicate: &Path,
+    preverified: Option<(u64, u64, u64)>,
+) -> Result<NtfsImmutableLinkOutcome> {
     if canonical == duplicate {
         return Ok(NtfsImmutableLinkOutcome::Skipped("same_path"));
     }
-    let Some(c_drv) = normalized_drive_prefix(canonical) else {
+    let Some(c_drv) = normalized_drive_prefix_upper(canonical) else {
         return Ok(NtfsImmutableLinkOutcome::Skipped("unrecognized_src_drive"));
     };
-    let Some(d_drv) = normalized_drive_prefix(duplicate) else {
+    let Some(d_drv) = normalized_drive_prefix_upper(duplicate) else {
         return Ok(NtfsImmutableLinkOutcome::Skipped("unrecognized_dst_drive"));
     };
     if !c_drv.eq_ignore_ascii_case(&d_drv) {
@@ -62,10 +76,13 @@ pub fn link_immutable_duplicate_ntfs(
         path: duplicate.to_path_buf(),
         source,
     })?;
+    let blocked_mask = FILE_ATTRIBUTE_REPARSE_POINT
+        | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK
+        | crate::constants::FILE_ATTR_ENCRYPTED_U32;
     if !c_meta.is_file()
         || !d_meta.is_file()
-        || (c_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        || (d_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (c_meta.file_attributes() & blocked_mask) != 0
+        || (d_meta.file_attributes() & blocked_mask) != 0
     {
         return Ok(NtfsImmutableLinkOutcome::Skipped("non_regular_or_reparse"));
     }
@@ -84,10 +101,19 @@ pub fn link_immutable_duplicate_ntfs(
         return Ok(NtfsImmutableLinkOutcome::Skipped("file_locked"));
     }
 
-    let (c_hash, c_hashed_len) = sha256_file_raw(canonical)?;
-    let (d_hash, d_hashed_len) = sha256_file_raw(duplicate)?;
-    if c_hashed_len != d_hashed_len || c_hash != d_hash {
-        return Ok(NtfsImmutableLinkOutcome::Skipped("content_mismatch"));
+    let verified_fresh = matches!(
+        preverified,
+        Some((exp_len, exp_c_ft, exp_d_ft))
+            if exp_len == c_meta.len()
+                && exp_c_ft == c_meta.last_write_time()
+                && exp_d_ft == d_meta.last_write_time()
+    );
+    if !verified_fresh {
+        let (c_hash, c_hashed_len) = sha256_file_raw(canonical)?;
+        let (d_hash, d_hashed_len) = sha256_file_raw(duplicate)?;
+        if c_hashed_len != d_hashed_len || c_hash != d_hash {
+            return Ok(NtfsImmutableLinkOutcome::Skipped("content_mismatch"));
+        }
     }
 
     // Freeze canonical target as read-only before linking so normal writers cannot mutate shared link data.
@@ -190,5 +216,26 @@ mod tests {
         );
         assert!(fs::metadata(&a).is_ok_and(|m| m.permissions().readonly()));
         assert_eq!(fs::read(&b).map(|v| v.len()).ok(), Some(16 * 1024));
+
+        // Preverified hardlink validates metadata & timestamp atomically without re-hashing
+        let d = root.join("d.bin");
+        let _ = fs::write(&d, vec![0x5A; 16 * 1024]);
+        let m_a = fs::metadata(&a).ok();
+        let m_d = fs::metadata(&d).ok();
+        if let (Some(ma), Some(md)) = (m_a, m_d) {
+            assert_eq!(
+                link_immutable_duplicate_ntfs_preverified(
+                    &a,
+                    &d,
+                    ma.len(),
+                    ma.last_write_time(),
+                    md.last_write_time(),
+                )
+                .ok(),
+                Some(NtfsImmutableLinkOutcome::Linked {
+                    saved_bytes: 16 * 1024
+                })
+            );
+        }
     }
 }

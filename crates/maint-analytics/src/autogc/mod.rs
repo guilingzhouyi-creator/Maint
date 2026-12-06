@@ -1,4 +1,5 @@
-mod cargo_buckets;
+pub mod cargo_buckets;
+pub mod cargo_pruner;
 pub mod ecosystem;
 pub mod executors;
 pub mod rules;
@@ -522,5 +523,103 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].pkg_name, "my-engine");
         assert!(hits[0].safe_auto);
+    }
+
+    #[test]
+    fn multi_module_monorepo_discovers_nested_dotnet_gradle_turbo_and_python_caches() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let mono = td.path().join("mono");
+        let dotnet_sub = mono.join("services/api");
+        let gradle_sub = mono.join("android/app");
+        let py_sub = mono.join("ml/worker");
+        let _ = fs::create_dir_all(dotnet_sub.join("bin/Debug"));
+        let _ = fs::create_dir_all(dotnet_sub.join("obj/Debug"));
+        let _ = fs::create_dir_all(gradle_sub.join(".gradle"));
+        let _ = fs::create_dir_all(mono.join(".turbo/cache"));
+        let _ = fs::create_dir_all(py_sub.join(".ruff_cache"));
+        let _ = fs::write(mono.join("global.json"), "{}");
+        let _ = fs::write(mono.join("settings.gradle.kts"), "");
+        let _ = fs::write(dotnet_sub.join("api.csproj"), "<Project/>");
+        let _ = fs::write(
+            dotnet_sub.join("bin/Debug/api.dll"),
+            vec![1u8; 2 * 1_048_576],
+        );
+        let _ = fs::write(gradle_sub.join(".gradle/cache.bin"), vec![2u8; 1_048_576]);
+        let _ = fs::write(mono.join(".turbo/cache/t.dat"), vec![3u8; 1_048_576]);
+        let _ = fs::write(py_sub.join("pyproject.toml"), "[project]");
+        let _ = fs::write(py_sub.join(".ruff_cache/r.dat"), vec![4u8; 1_048_576]);
+
+        let pol = maint_core::config::Policy {
+            code_roots: vec![td.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let found = super::scanners::discover_dev_projects_kondo(&pol, td.path());
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| {
+                p.root_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        assert!(names.contains(&"mono".to_owned()), "names={names:?}");
+        assert!(names.contains(&"api".to_owned()), "names={names:?}");
+        assert!(names.contains(&"worker".to_owned()), "names={names:?}");
+    }
+
+    #[test]
+    fn cross_target_incremental_sessions_collected_and_in_repo_target_pruned_safely() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let repo = td.path().join("rust-app");
+        let tgt = repo.join("target");
+        let prof = tgt.join("aarch64-unknown-linux-gnu").join("debug");
+        let incr_old = prof.join("incremental").join("crate_x-0001");
+        let incr_new = prof.join("incremental").join("crate_x-0002");
+        let fp_old = prof.join(".fingerprint").join("crate_x-aaaa000011112222");
+        let fp_new = prof.join(".fingerprint").join("crate_x-bbbb333344445555");
+        let deps = prof.join("deps");
+        let _ = fs::create_dir_all(&incr_old);
+        let _ = fs::create_dir_all(&incr_new);
+        let _ = fs::create_dir_all(&fp_old);
+        let _ = fs::create_dir_all(&fp_new);
+        let _ = fs::create_dir_all(&deps);
+        let _ = fs::write(repo.join("Cargo.toml"), "[package]\nname=\"rust-app\"");
+        let _ = fs::write(incr_old.join("dep.bin"), vec![0x11u8; 2 * 1_048_576]);
+        let _ = fs::write(incr_new.join("dep.bin"), vec![0x22u8; 64 * 1024]);
+        let _ = fs::write(
+            deps.join("libcrate_x-aaaa000011112222.rlib"),
+            vec![0x33u8; 2 * 1_048_576],
+        );
+        let _ = fs::write(prof.join("rust-app.exe"), b"MZ");
+
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        let _ = maint_win32::set_dir_modified(&incr_old, old_time);
+        let _ = maint_win32::set_dir_modified(&fp_old, old_time);
+
+        let (freed, victims) =
+            super::scanners::collect_redundant_incremental_sessions(&tgt, 1.0, 1);
+        assert!(freed > 0);
+        assert!(
+            victims.iter().any(|p| p == &incr_old),
+            "victims={victims:?}"
+        );
+
+        let pol = maint_core::config::Policy {
+            code_roots: vec![td.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let (hits, _) =
+            super::evaluate_ecosystem_artifacts(&pol, td.path(), 0.0, 512 * 1024, false);
+        assert!(
+            hits.iter()
+                .any(|h| h.ecosystem == "rust-target" && h.safe_auto),
+            "hits={:?}",
+            hits.iter().map(|h| &h.ecosystem).collect::<Vec<_>>()
+        );
     }
 }

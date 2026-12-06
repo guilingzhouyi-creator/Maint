@@ -358,17 +358,18 @@ pub fn evaluate_rule_matcher_pure_with_opts(
                     eval.skipped_protected += 1;
                     continue;
                 }
-                let sz = if h.is_dir {
-                    if opts.compute_victim_sizes {
+                let (sz, phys) = if h.is_dir {
+                    let ds = if opts.compute_victim_sizes {
                         dir_logical_size_pal(fs, &child)
                     } else {
                         0
-                    }
+                    };
+                    (ds, ds)
                 } else {
-                    h.size_bytes
+                    (h.size_bytes, h.physical_bytes.unwrap_or(h.size_bytes))
                 };
                 eval.matched_logical_bytes = eval.matched_logical_bytes.saturating_add(sz);
-                eval.matched_physical_bytes = eval.matched_physical_bytes.saturating_add(sz);
+                eval.matched_physical_bytes = eval.matched_physical_bytes.saturating_add(phys);
                 eval.hit_count += 1;
                 let p_str = child.display().to_string();
                 if eval.sample_targets.len() < 10 {
@@ -376,7 +377,7 @@ pub fn evaluate_rule_matcher_pure_with_opts(
                         path: p_str.clone(),
                         is_dir: h.is_dir,
                         logical_bytes: sz,
-                        physical_bytes: sz,
+                        physical_bytes: phys,
                         age_days: entry_age_days(now, h.modified_utc),
                     });
                 }

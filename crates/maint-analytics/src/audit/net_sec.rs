@@ -56,7 +56,7 @@ use walkdir::WalkDir;
 
 const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
 
-pub(super) fn discover_host_vhdx_and_largest_wsl(
+pub(crate) fn discover_host_vhdx_and_largest_wsl(
     localapp: &str,
 ) -> (Vec<Value>, Option<(PathBuf, f64, f64)>) {
     let mut seen = HashSet::new();

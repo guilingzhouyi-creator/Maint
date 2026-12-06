@@ -4,7 +4,8 @@ mod common;
 
 use common::BenchRunner;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, KernelDirScanOpts,
+    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, walk_kernel_tree_with,
+    DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
 use maint_win32::memory_pdh::{
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
@@ -83,6 +84,33 @@ fn main() {
         }
         runner.run("worksteal_dir_stats_deep_tree", 3, 20, || {
             get_dir_stats_parallel(td.path(), true).physical_bytes
+        });
+        struct BenchCountingSink(std::sync::atomic::AtomicU64);
+        impl DirVisitSink for BenchCountingSink {
+            type Local = u64;
+            fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                *local = local.saturating_add(entry.physical_bytes);
+            }
+            fn merge(&self, locals: Vec<Self::Local>) {
+                let tot: u64 = locals.into_iter().sum();
+                self.0.fetch_add(tot, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        runner.run("kernel_walk_dir_visit_sink", 3, 20, || {
+            let sink = BenchCountingSink(std::sync::atomic::AtomicU64::new(0));
+            walk_kernel_tree_with(
+                td.path(),
+                KernelDirScanOpts {
+                    compute_physical: true,
+                    probe_wof_physical: false,
+                    dedup_hardlinks: true,
+                    max_tracked_file_ids: 1024,
+                },
+                0,
+                false,
+                &sink,
+            );
+            sink.0.load(std::sync::atomic::Ordering::Relaxed)
         });
     }
 

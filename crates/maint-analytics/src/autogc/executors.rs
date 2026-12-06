@@ -1,9 +1,9 @@
+use super::rules::AutoGcAction;
 use super::runner::{AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts};
 use super::scanners::append_gc_log;
 use crate::gc::{gc_drive_key, GcLedgerItem};
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use chrono::{DateTime, Duration, Utc};
 use maint_core::config::Policy;
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
@@ -16,7 +16,8 @@ use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{
-    compress_file_wof_measured, compress_path_tree_wof, WofAlgorithm, DEFAULT_LZX_MIN_BYTES,
+    compress_file_wof_measured, compress_path_tree_wof_with_age, WofAlgorithm,
+    DEFAULT_LZX_MIN_BYTES,
 };
 use rayon::prelude::*;
 #[cfg(feature = "sqlite-sessions")]
@@ -424,12 +425,14 @@ fn compact_paths_lzx_detailed(
                     let (mut compressed, mut skipped, mut log_line, mut record_skip) =
                         (0u64, 0u64, None, None);
                     if p.is_dir() {
-                        let sum = compress_path_tree_wof(
+                        let sum = compress_path_tree_wof_with_age(
                             p,
                             DEFAULT_LZX_MIN_BYTES,
+                            policy.autogc.resolved_wof_cold_min_age_days(),
                             algo,
                             true,
                             Some(entropy_th),
+                            Some(policy.autogc.resolved_wof_min_savings_pct()),
                         );
                         compressed = sum.files_compressed;
                         skipped = sum.files_skipped;
@@ -607,70 +610,65 @@ pub(super) fn execute_candidates_and_lzx(
         if !can_execute_candidate(opts, policy, cand) {
             continue;
         }
-        let recl_mb: f64 = match cand.action_kind.as_str() {
-            "CargoSweep" => {
+        let action = AutoGcAction::from_candidate(cand, policy);
+        let recl_mb: f64 = match action {
+            AutoGcAction::CargoSweep {
+                manifest_dir: mf_dir,
+                cap_mb,
+                days,
+                force_sweep,
+                preserve_binaries,
+                keep_incremental,
+            } => {
                 let bkt = Path::new(&cand.path);
                 if policy.ensure_unprotected(bkt).is_err() {
                     continue;
                 }
-                let mf_dir = cand
-                    .action_meta
-                    .get("manifestDir")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let cap_mb = cand
-                    .action_meta
-                    .get("capMb")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let days = cand
-                    .action_meta
-                    .get("days")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(14);
-                let force_sweep = cand
-                    .action_meta
-                    .get("forceSweep")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 let before_b = get_dir_stats_kernel_simple(bkt, true).physical_bytes;
                 if !force_sweep && cap_mb > 0 && before_b <= cap_mb * 1_048_576 {
-                    cand.reason = "增量会话裁枝后已低于桶上限，跳过 cargo-sweep".to_owned();
+                    cand.reason = "增量会话裁枝后已低于桶上限，跳过 Cargo 裁枝".to_owned();
                     continue;
                 } else {
-                    let sweep_exes = find_path_executables(&["cargo-sweep"]);
-                    if let Some(sweep_exe) = sweep_exes.get("cargo-sweep").and_then(|v| v.first()) {
-                        let arg_owned = cargo_sweep_args(cap_mb, days, force_sweep);
-                        let arg_refs: Vec<&str> = arg_owned.iter().map(String::as_str).collect();
-                        let _ = run_command_in_bounded(
-                            Path::new(sweep_exe),
-                            &arg_refs,
-                            (!mf_dir.is_empty()).then_some(Path::new(mf_dir)),
-                            &[("CARGO_TARGET_DIR", bkt)],
-                            StdDuration::from_secs(90),
-                        );
-                    } else {
-                        // Fallback: prune incremental shards > N days cleanly
-                        let incr = bkt.join("debug").join("incremental");
-                        if incr.is_dir() && policy.ensure_unprotected(&incr).is_ok() {
-                            let cut = Utc::now() - Duration::days(days as i64);
-                            if let Ok(rd) = fs::read_dir(&incr) {
-                                for ent in rd.flatten() {
-                                    let p = ent.path();
-                                    if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
-                                        if DateTime::<Utc>::from(mt) < cut {
-                                            let _ = remove_tree_safe(policy, &p, false);
-                                        }
-                                    }
-                                }
-                            }
+                    let use_external =
+                        policy.autogc.resolved_cargo_pruner_mode() == "external_sweep";
+                    let mut ran_external = false;
+                    if use_external {
+                        let sweep_exes = find_path_executables(&["cargo-sweep"]);
+                        if let Some(sweep_exe) =
+                            sweep_exes.get("cargo-sweep").and_then(|v| v.first())
+                        {
+                            let arg_owned = cargo_sweep_args(cap_mb, days, force_sweep);
+                            let arg_refs: Vec<&str> =
+                                arg_owned.iter().map(String::as_str).collect();
+                            let _ = run_command_in_bounded(
+                                Path::new(sweep_exe),
+                                &arg_refs,
+                                (!mf_dir.is_empty()).then_some(Path::new(&mf_dir)),
+                                &[("CARGO_TARGET_DIR", bkt)],
+                                StdDuration::from_secs(90),
+                            );
+                            ran_external = true;
                         }
+                    }
+                    if !ran_external {
+                        let _ = super::cargo_pruner::prune_cargo_target_native(
+                            policy,
+                            bkt,
+                            super::cargo_pruner::NativeCargoPruneOpts {
+                                cap_mb,
+                                max_age_days: days,
+                                force_age_prune: force_sweep || cap_mb == 0,
+                                preserve_binaries,
+                                keep_incremental_sessions: keep_incremental,
+                                dry_run: false,
+                            },
+                        );
                     }
                     let after_b = get_dir_stats_kernel_simple(bkt, true).physical_bytes;
                     round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
                 }
             }
-            "RemoveDir" => {
+            AutoGcAction::RemoveDir => {
                 let dir = Path::new(&cand.path);
                 let before_b = get_dir_stats_kernel_simple(dir, true).physical_bytes;
                 if policy.ensure_unprotected(dir).is_ok()
@@ -686,7 +684,7 @@ pub(super) fn execute_candidates_and_lzx(
                     continue;
                 }
             }
-            "TrimSccacheLru" | "RemovePathsSidecar" => {
+            AutoGcAction::TrimSccacheLru | AutoGcAction::RemovePathsSidecar => {
                 let freed_b = AtomicU64::new(0);
                 if let Some(paths) = sidecar.get(&cand.id) {
                     paths.par_iter().for_each(|raw| {
@@ -708,7 +706,7 @@ pub(super) fn execute_candidates_and_lzx(
                 }
                 bytes_to_mb1(freed_b.load(Ordering::Relaxed))
             }
-            "CompactNtfsPaths" => {
+            AutoGcAction::CompactNtfsPaths => {
                 let target_list: Vec<String> = sidecar
                     .get(&cand.id)
                     .cloned()
@@ -718,7 +716,7 @@ pub(super) fn execute_candidates_and_lzx(
                     compact_paths_lzx_detailed(policy, home, Some(out_dir), &target_list, log_file);
                 bytes_to_mb1(stats.bytes_before.saturating_sub(stats.bytes_after))
             }
-            "RefsBlockClone" => {
+            AutoGcAction::RefsBlockClone => {
                 let mut pairs_reclaimed = 0u64;
                 if let Some(paths) = sidecar.get(&cand.id) {
                     if let Some(src_s) = paths.first() {
@@ -740,7 +738,7 @@ pub(super) fn execute_candidates_and_lzx(
                 }
                 bytes_to_mb1(pairs_reclaimed)
             }
-            "NtfsImmutableHardlink" => {
+            AutoGcAction::NtfsImmutableHardlink => {
                 let mut pairs_reclaimed = 0u64;
                 if let Some(paths) = sidecar.get(&cand.id) {
                     if let Some(src_s) = paths.first() {
@@ -762,7 +760,7 @@ pub(super) fn execute_candidates_and_lzx(
                 }
                 bytes_to_mb1(pairs_reclaimed)
             }
-            "SparseZeroPunch" => {
+            AutoGcAction::SparseZeroPunch => {
                 let target_list: Vec<String> = sidecar
                     .get(&cand.id)
                     .cloned()
@@ -779,7 +777,21 @@ pub(super) fn execute_candidates_and_lzx(
                 }
                 bytes_to_mb1(saved)
             }
-            "SqliteVacuum" => {
+            AutoGcAction::VhdxCompact => {
+                let p = Path::new(&cand.path);
+                if policy.ensure_unprotected(p).is_ok()
+                    && p.is_file()
+                    && !maint_win32::filesystem_ntfs::is_file_locked(p)
+                {
+                    let Ok(freed) = punch_zero_ranges_sparse(p, 1024 * 1024) else {
+                        continue;
+                    };
+                    bytes_to_mb1(freed)
+                } else {
+                    continue;
+                }
+            }
+            AutoGcAction::SqliteVacuum => {
                 #[cfg(feature = "sqlite-sessions")]
                 match crate::sqlite_maint::inspect_and_vacuum_sqlite(
                     &crate::sqlite_maint::SqliteMaintOpts {
@@ -795,7 +807,7 @@ pub(super) fn execute_candidates_and_lzx(
                 #[cfg(not(feature = "sqlite-sessions"))]
                 continue;
             }
-            _ => continue,
+            AutoGcAction::None => continue,
         };
         cand.executed = true;
         cand.reclaimable_bytes = 0;

@@ -163,13 +163,36 @@ pub const PROJECT_MARKERS: &[ProjectMarkerSpec] = &[
         ecosystem: "node",
         manifest_names: &["package.json"],
         manifest_exts: &[],
-        artifact_dirs: &["node_modules", ".next", "dist", ".nuxt"],
+        artifact_dirs: &[
+            "node_modules",
+            ".next",
+            "dist",
+            ".nuxt",
+            ".turbo",
+            ".vite",
+            ".parcel-cache",
+            ".svelte-kit",
+            ".astro",
+            ".nx",
+            ".angular",
+            ".rspack",
+        ],
     },
     ProjectMarkerSpec {
         ecosystem: "python",
-        manifest_names: &["pyproject.toml"],
+        manifest_names: &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
         manifest_exts: &[],
-        artifact_dirs: &[".venv", "venv", ".pytest_cache", "__pycache__", "dist"],
+        artifact_dirs: &[
+            ".venv",
+            "venv",
+            ".pytest_cache",
+            "__pycache__",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".tox",
+            ".nox",
+            "dist",
+        ],
     },
     ProjectMarkerSpec {
         ecosystem: "gradle",
@@ -197,9 +220,15 @@ pub const PROJECT_MARKERS: &[ProjectMarkerSpec] = &[
     },
     ProjectMarkerSpec {
         ecosystem: "cmake",
-        manifest_names: &["CMakeLists.txt"],
+        manifest_names: &["CMakeLists.txt", "CMakePresets.json"],
         manifest_exts: &[],
         artifact_dirs: &["build", "out", "cmake-build-debug", "cmake-build-release"],
+    },
+    ProjectMarkerSpec {
+        ecosystem: "bazel",
+        manifest_names: &["WORKSPACE", "WORKSPACE.bazel", "MODULE.bazel"],
+        manifest_exts: &[],
+        artifact_dirs: &["bazel-bin", "bazel-out", "bazel-testlogs"],
     },
     ProjectMarkerSpec {
         ecosystem: "unreal",
@@ -340,8 +369,7 @@ fn is_kondo_monorepo_frontend_src(dir: &Path) -> bool {
 }
 
 fn dir_has_leaf_project_marker(dir: &Path) -> bool {
-    // Prune compiled/single-ecosystem leaves cleanly while allowing `package.json` / `pyproject.toml`
-    // polyglot monorepos to keep descending for nested Cargo/Go/Gradle/Zig subprojects.
+    // Allow workspace/solution/multi-module parent containers to keep descending for nested subprojects.
     let cargo = dir.join("Cargo.toml");
     if cargo.is_file() {
         let is_ws = fs::read_to_string(&cargo)
@@ -349,10 +377,37 @@ fn dir_has_leaf_project_marker(dir: &Path) -> bool {
             .unwrap_or(false);
         return !is_ws;
     }
+    if dir.join("settings.gradle").is_file()
+        || dir.join("settings.gradle.kts").is_file()
+        || dir.join("global.json").is_file()
+        || dir.join("Directory.Build.props").is_file()
+    {
+        return false;
+    }
+    if let Some(pom) = dir.join("pom.xml").is_file().then(|| dir.join("pom.xml")) {
+        let is_parent = fs::read_to_string(&pom)
+            .map(|s| s.contains("<modules>"))
+            .unwrap_or(false);
+        return !is_parent;
+    }
+    if let Some(cmake) = dir
+        .join("CMakeLists.txt")
+        .is_file()
+        .then(|| dir.join("CMakeLists.txt"))
+    {
+        let has_subdirs = fs::read_to_string(&cmake)
+            .map(|s| s.to_ascii_lowercase().contains("add_subdirectory"))
+            .unwrap_or(false);
+        return !has_subdirs;
+    }
     PROJECT_MARKERS
         .iter()
-        .filter(|spec| !matches!(spec.ecosystem, "rust" | "node" | "python"))
-        .any(|spec| spec.manifest_names.iter().any(|m| dir.join(m).is_file()))
+        .filter(|spec| !matches!(spec.ecosystem, "rust" | "node" | "python" | "bazel"))
+        .any(|spec| {
+            spec.manifest_names.iter().any(|m| {
+                !matches!(*m, "global.json" | "Directory.Build.props") && dir.join(m).is_file()
+            })
+        })
 }
 
 fn parse_cargo_manifest_info(mf: &Path, fallback: &str) -> (String, bool) {
@@ -951,49 +1006,71 @@ pub fn collect_redundant_incremental_sessions(
     let cutoff = Utc::now() - Duration::seconds((min_age_hours.max(0.0) * 3600.0) as i64);
     let tmp_cutoff = Utc::now() - Duration::hours(24);
 
-    if let Ok(rd_prof) = fs::read_dir(bucket) {
-        for prof_ent in rd_prof.flatten() {
-            let prof_p = prof_ent.path();
-            if prof_ent
-                .file_type()
-                .map_or(true, |t| !t.is_dir() || t.is_symlink())
-            {
+    fn collect_incremental_from_dir(
+        incr_dir: &Path,
+        cutoff: DateTime<Utc>,
+        keep_n: usize,
+        victims: &mut Vec<PathBuf>,
+    ) {
+        if !incr_dir.is_dir() {
+            return;
+        }
+        let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> = BTreeMap::new();
+        if let Ok(rd_sess) = fs::read_dir(incr_dir) {
+            for ent in rd_sess.flatten() {
+                if ent
+                    .file_type()
+                    .map_or(true, |t| !t.is_dir() || t.is_symlink())
+                {
+                    continue;
+                }
+                let sp = ent.path();
+                let nm = ent.file_name().to_string_lossy().into_owned();
+                let stem = nm
+                    .rsplit_once('-')
+                    .map_or(nm.as_str(), |(s, _)| s)
+                    .to_owned();
+                let dt = ent
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                by_crate.entry(stem).or_default().push((dt, sp));
+            }
+        }
+        for (_stem, mut list) in by_crate {
+            list.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (dt, sp) in list.into_iter().skip(keep_n) {
+                if dt < cutoff {
+                    victims.push(sp);
+                }
+            }
+        }
+    }
+
+    for profile in ["debug", "release"] {
+        let incr_dir = bucket.join(profile).join("incremental");
+        collect_incremental_from_dir(&incr_dir, cutoff, keep_n, &mut victims);
+    }
+    // Cross-compile `<target-triple>/<profile>/incremental` and custom root profiles
+    if let Ok(rd_triple) = fs::read_dir(bucket) {
+        for ent in rd_triple.flatten() {
+            let tp = ent.path();
+            if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
                 continue;
             }
-            let incr_dir = prof_p.join("incremental");
-            if incr_dir.is_dir() {
-                let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> = BTreeMap::new();
-                if let Ok(rd_sess) = fs::read_dir(&incr_dir) {
-                    for ent in rd_sess.flatten() {
-                        if ent
-                            .file_type()
-                            .map_or(true, |t| !t.is_dir() || t.is_symlink())
-                        {
-                            continue;
-                        }
-                        let sp = ent.path();
-                        let nm = ent.file_name().to_string_lossy().into_owned();
-                        let stem = nm
-                            .rsplit_once('-')
-                            .map_or(nm.as_str(), |(s, _)| s)
-                            .to_owned();
-                        let dt = ent
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .map(DateTime::<Utc>::from)
-                            .unwrap_or_else(Utc::now);
-                        by_crate.entry(stem).or_default().push((dt, sp));
-                    }
-                }
-                for mut list in by_crate.into_values() {
-                    list.sort_by_key(|a| std::cmp::Reverse(a.0));
-                    for (dt, sp) in list.into_iter().skip(keep_n) {
-                        if dt < cutoff {
-                            victims.push(sp);
-                        }
-                    }
-                }
+            let tnm = ent.file_name().to_string_lossy().into_owned();
+            if matches!(tnm.as_str(), "debug" | "release" | "tmp" | ".fingerprint") {
+                continue;
+            }
+            let direct_incr = tp.join("incremental");
+            if direct_incr.is_dir() {
+                collect_incremental_from_dir(&direct_incr, cutoff, keep_n, &mut victims);
+            }
+            for profile in ["debug", "release"] {
+                let incr_dir = tp.join(profile).join("incremental");
+                collect_incremental_from_dir(&incr_dir, cutoff, keep_n, &mut victims);
             }
         }
     }
@@ -1387,7 +1464,15 @@ pub(crate) fn scan_dormant_tools(
                 if stats.logical_bytes < min_bytes {
                     return None;
                 }
-                let (age_days, dt) = latest_write_age_days(&p, 3);
+                let dt = if stats.max_write_ft > 0 {
+                    maint_win32::filetime_to_datetime_utc(stats.max_write_ft)
+                } else {
+                    latest_write_age_days(&p, 3).1
+                };
+                let age_days = maint_win32::round_n(
+                    ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+                    1,
+                );
                 if age_days < min_age_days {
                     return None;
                 }

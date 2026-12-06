@@ -43,16 +43,19 @@ pub use event_ring::{
 };
 pub use filesystem_ntfs::{
     align_up_cluster, check_no_pdbs_in, collect_pdb_files_in, empty_recycle_bin_safe,
-    find_dangling_reparse_points, get_dir_stats_fast, get_dir_stats_kernel,
-    get_dir_stats_kernel_simple, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
-    is_ntfs_or_wof_compressed, is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path,
-    is_rotational_disk, move_cross_volume_safe, open_file_sequential_read, probe_binary_version,
-    probe_cli_version, punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn,
-    query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
-    query_volume_cluster_bytes, remove_tree_safe, sample_dir_hardlink_sharing,
+    files_share_same_extents, filetime_to_datetime_utc, find_dangling_reparse_points,
+    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
+    get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed,
+    is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, is_rotational_disk,
+    move_cross_volume_safe, normalized_drive_prefix_upper, normalized_drive_root_upper,
+    open_file_sequential_read, probe_binary_version, probe_cli_version, punch_zero_ranges_sparse,
+    query_drive_free_gb, query_file_allocated_ranges, query_file_extents_lcns,
+    query_file_first_lcn, query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
+    query_volume_cluster_bytes, query_volume_serial, remove_tree_safe, sample_dir_hardlink_sharing,
     schedule_delete_on_reboot, stat_file_physical, trim_file_allocated_ranges,
-    walk_files_worksteal, CasLinkSample, DirFilterPredicate, DirStats, KernelDirScanOpts,
-    PhysicalFileStat, VolumeSpaceInfo, WalkFileMeta,
+    walk_files_worksteal, walk_kernel_tree_with, CasLinkSample, DirFilterPredicate, DirStats,
+    DirVisitSink, FileExtentSlice, KernelDirScanOpts, KernelEntryRef, PhysicalFileStat,
+    VolumeSpaceInfo, WalkFileMeta, Win32KernelFsPort,
 };
 pub use hw_guard::{
     apply_file_very_low_io_priority, parse_nvme_health_info_log, probe_nvme_smart_ioctl_by_drive,
@@ -93,7 +96,10 @@ pub use network_win::{
     IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport, ProxyHygieneSnapshot,
     ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow, WinServiceState,
 };
-pub use ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
+pub use ntfs_dedup::{
+    link_immutable_duplicate_ntfs, link_immutable_duplicate_ntfs_preverified,
+    NtfsImmutableLinkOutcome,
+};
 pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
 pub use os_env::{
     decode_win_cli_bytes, decode_win_cli_bytes_with_codepages, enable_utf8_console,
@@ -162,11 +168,11 @@ pub use wmi_storage::{
 };
 pub use wof::{
     compress_file_lzx, compress_file_wof, compress_file_wof_measured, compress_path_tree_lzx,
-    compress_path_tree_lzx_filtered, compress_path_tree_wof, query_compact_os_status,
-    query_volume_fs_flags_by_handle, query_wof_backing_state, sample_shannon_entropy,
-    sample_shannon_entropy_windows, should_skip_lzx_file, should_skip_wof_file_with_entropy,
-    sqlite_has_active_sidecar, LzxCompressSummary, WofAlgorithm, WofBackingState,
-    WofCompressOutcome, DEFAULT_LZX_MIN_BYTES, DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
+    compress_path_tree_lzx_filtered, compress_path_tree_wof, compress_path_tree_wof_with_age,
+    query_compact_os_status, query_volume_fs_flags_by_handle, query_wof_backing_state,
+    sample_shannon_entropy, sample_shannon_entropy_windows, should_skip_lzx_file,
+    should_skip_wof_file_with_entropy, sqlite_has_active_sidecar, LzxCompressSummary, WofAlgorithm,
+    WofBackingState, WofCompressOutcome, DEFAULT_LZX_MIN_BYTES, DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
 };
 
 #[cfg(test)]

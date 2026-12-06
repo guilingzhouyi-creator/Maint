@@ -388,7 +388,12 @@ impl PathTrieArena {
     /// Insert a full or relative path under optional `base`, splitting cleanly on Windows/POSIX separators.
     pub fn push_path(&mut self, base: Option<PathNodeId>, path: &Path) -> PathNodeId {
         let raw = path.to_string_lossy();
-        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        self.push_path_str(base, &raw)
+    }
+
+    /// Zero-`PathBuf` string-slice path insertion under optional `base`, splitting cleanly on separators.
+    pub fn push_path_str(&mut self, base: Option<PathNodeId>, raw: &str) -> PathNodeId {
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw);
         let mut cur = base;
         if let Some(unc) = trimmed.strip_prefix(r"\\") {
             let mut first = true;

@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-06
+
+### 新增能力（Added）
+- **纯 Rust Cargo 产物图精剪器与多生态深度感知（`maint-core`、`maint-analytics`）**：新增原生 `prune_cargo_target_native`（默认 `cargo_pruner_mode = "native"`、`prune_in_repo_targets = true`、`preserve_cargo_binaries = true`），依据 `.fingerprint/` 活跃 16 位哈希与顶层 `.exe`/`.dll` 保护规则，在根目录及交叉编译 `<target-triple>/<profile>` 下按优先级精剪过期 `incremental/`、`deps/`、`build/`、`.fingerprint/`、`doc/`、`examples/` 与 `tmp/`，无需额外子进程；仓库内 `target` 统一走 `CargoSweep` 原生精剪策略，扩展交叉/自定义 Profile 增量会话收集，并补齐多模块 Monorepo 下探（`global.json`、`settings.gradle*`、`Directory.Build.props`）及 `.turbo`/`.vite`/`.parcel-cache`/`.ruff_cache`/`.mypy_cache`/`clangd\index`/`Zig`/`Cypress\Cache`/`Docker\wsl\disk`/Visual Studio `ComponentModelCache` 与 `T3_ELEVATED_BATCH` `VhdxCompact` 观测。
+- **泛型零拷贝 Win32 内核遍历抽象与扩展 `FileSystemPort`（`maint-core`、`maint-win32`、`maint-analytics`）**：将内核枚举升级至 `NtQueryDirectoryFileEx`（`FileIdExtdDirectoryInformation`，原生获取 128 位 `file_id_128` 与 `reparse_point_tag` 并逐级回落至 `FileIdFull`/`FindFirstFileExW`）；提供泛型 `DirVisitSink`（`walk_kernel_tree_with<S>`）与 `Win32KernelFsPort`，扩展 `DirEntryMeta` 物理大小/属性/128 位 ID、新增 `PathTrieArena::push_path_str`、`files_share_same_extents`、`query_file_allocated_ranges` 与强类型 `AutoGcAction` 分发。
+
+### 性能优化（Performance）
+- **新一代去重引擎（`MDED04`）、多卷 USN 桶级失效与单遍历 AutoGC（`maint-win32`、`maint-analytics`）**：去重流水线直接从 `walk_kernel_tree_with` 流式入池 `PathTrieArena`，基于 `(volume_serial, file_id_128)` 识别硬链接，将边哈希升级为 `4 KiB` 头/中/尾三点采样（`MDED04`，`<= 12 KiB` 免二次打开），引入 `SparseAllocatedReader` 按已分配区段跳过稀疏空洞零读、ReFS `files_share_same_extents`（`alreadySharedFiles`）防虚高统计，以及 `link_immutable_duplicate_ntfs_preverified` 消除重复全盘 SHA-256；新增多卷 `resolve_volume_usn_heads` 与未变动 Cargo 桶缓存复用；恢复 `get_dir_stats_parallel` 硬链接去重、将冷资产扫描与 `compress_path_tree_wof_with_age` 并行化（透传真实文件属性与 EFS/云端按需文件防线）、`RefsDirWatcher` 缓冲扩容至 `64 KiB` 并合并多处冗余目录重扫。
+
+### 架构与变更（Changed）
+- **按期完成 `v0.22.0` 兼容层日落收口（`maint-core::compat`、`maint-cli::ops_migrate`）**：如期退役 `v0.19` 遗留迁移兼容常量（`COMPAT-MIGRATE-*`）并将 `CURRENT_COMPAT_BUDGET.max_registered_migrator_hits` 棘轮收紧至 `0`，`maint migrate` 聚焦规范 SQLite WAL 落盘、计划任务对齐与 SHA-256 校验目录合并。
+
 ## [0.21.0] - 2026-12-06
 
 ### 新增能力（Added）

@@ -1,12 +1,15 @@
-use crate::filesystem_ntfs::{is_refs_volume_path, to_extended_wide};
-use crate::os_env::{to_wide_nul, OwnedWinHandle as OwnedHandle};
+use crate::filesystem_ntfs::{
+    files_share_same_extents, is_refs_volume_path, normalized_drive_root_upper,
+    query_volume_cluster_bytes, to_extended_wide,
+};
+use crate::os_env::OwnedWinHandle as OwnedHandle;
 use maint_core::error::{MaintError, Result};
 use std::path::Path;
 use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_WRITE_DATA, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_WRITE_DATA, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -21,51 +24,17 @@ pub enum RefsCloneOutcome {
     SkippedUnsupported(&'static str),
 }
 
-fn normalized_drive_root(path: &Path) -> Option<String> {
-    let abs = std::path::absolute(path).ok()?;
-    let s = abs.to_string_lossy();
-    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let b = clean.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
-    } else {
-        None
-    }
-}
-
-fn query_cluster_bytes(drive_root: &str) -> Option<u64> {
-    let wide = to_wide_nul(drive_root);
-    let mut spc = 0u32;
-    let mut bps = 0u32;
-    let mut free_clusters = 0u32;
-    let mut total_clusters = 0u32;
-    // SAFETY: `wide` is NUL-terminated drive root path; out pointers point to local `u32`s.
-    let ok = unsafe {
-        GetDiskFreeSpaceW(
-            wide.as_ptr(),
-            &mut spc,
-            &mut bps,
-            &mut free_clusters,
-            &mut total_clusters,
-        )
-    };
-    if ok == 0 || spc == 0 || bps == 0 {
-        None
-    } else {
-        Some(u64::from(spc).saturating_mul(u64::from(bps)))
-    }
-}
-
 /// Zero-copy ReFS Copy-on-Write block clone (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`):
 /// shares physical allocation clusters from `src` into equal-length `dst` while keeping independent paths.
-/// Safely returns `SkippedUnsupported` on non-ReFS volumes (e.g., NTFS), cross-drive pairs, or reparse points.
+/// Safely returns `SkippedUnsupported` on non-ReFS volumes (e.g., NTFS), cross-drive pairs, cloud placeholders,
+/// encrypted/sparse files, or files already sharing physical extents.
 pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcome> {
-    let Some(src_drv) = normalized_drive_root(src) else {
+    let Some(src_drv) = normalized_drive_root_upper(src) else {
         return Ok(RefsCloneOutcome::SkippedUnsupported(
             "unrecognized_src_drive",
         ));
     };
-    let Some(dst_drv) = normalized_drive_root(dst) else {
+    let Some(dst_drv) = normalized_drive_root_upper(dst) else {
         return Ok(RefsCloneOutcome::SkippedUnsupported(
             "unrecognized_dst_drive",
         ));
@@ -76,9 +45,7 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
     if !is_refs_volume_path(src) {
         return Ok(RefsCloneOutcome::SkippedUnsupported("not_refs_volume"));
     }
-    let Some(cluster_bytes) = query_cluster_bytes(&src_drv) else {
-        return Ok(RefsCloneOutcome::SkippedUnsupported("unknown_cluster_size"));
-    };
+    let cluster_bytes = query_volume_cluster_bytes(src);
 
     let src_meta = std::fs::symlink_metadata(src).map_err(|source| MaintError::IoPath {
         path: src.to_path_buf(),
@@ -90,10 +57,14 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
     })?;
     {
         use std::os::windows::fs::MetadataExt;
+        let blocked_mask = FILE_ATTRIBUTE_REPARSE_POINT
+            | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK
+            | crate::constants::FILE_ATTR_SPARSE_U32
+            | crate::constants::FILE_ATTR_ENCRYPTED_U32;
         if !src_meta.is_file()
             || !dst_meta.is_file()
-            || (src_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (dst_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (src_meta.file_attributes() & blocked_mask) != 0
+            || (dst_meta.file_attributes() & blocked_mask) != 0
         {
             return Ok(RefsCloneOutcome::SkippedUnsupported("not_regular_files"));
         }
@@ -103,6 +74,11 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
     if len == 0 || len != dst_meta.len() {
         return Ok(RefsCloneOutcome::SkippedUnsupported(
             "size_mismatch_or_empty",
+        ));
+    }
+    if files_share_same_extents(src, dst) {
+        return Ok(RefsCloneOutcome::SkippedUnsupported(
+            "already_shared_extents",
         ));
     }
 
@@ -115,7 +91,7 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
             FILE_SHARE_READ | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_SEQUENTIAL_SCAN,
             std::ptr::null_mut(),
         )
     };
@@ -123,6 +99,7 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
         return Ok(RefsCloneOutcome::SkippedUnsupported("open_src_failed"));
     }
     let src_h = OwnedHandle(src_raw);
+    let _ = crate::hw_guard::apply_handle_very_low_io_priority(src_h.0);
 
     let dst_w = to_extended_wide(dst);
     // SAFETY: `dst_w` is NUL-terminated extended UTF-16 path; requests write-data for extent remapping.
@@ -133,7 +110,7 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
             FILE_SHARE_READ | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_SEQUENTIAL_SCAN,
             std::ptr::null_mut(),
         )
     };
@@ -141,6 +118,7 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
         return Ok(RefsCloneOutcome::SkippedUnsupported("open_dst_failed"));
     }
     let dst_h = OwnedHandle(dst_raw);
+    let _ = crate::hw_guard::apply_handle_very_low_io_priority(dst_h.0);
 
     let mut src_info = BY_HANDLE_FILE_INFORMATION::default();
     let mut dst_info = BY_HANDLE_FILE_INFORMATION::default();

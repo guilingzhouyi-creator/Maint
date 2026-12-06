@@ -74,6 +74,12 @@ pub struct AutoGcCfg {
     pub wof_cold_compress_roots: Vec<String>,
     pub wof_cold_min_age_days: f64,
     pub wof_min_savings_pct: f64,
+    /// `"native"` (in-process `.fingerprint` graph pruner, default) or `"external_sweep"`.
+    pub cargo_pruner_mode: String,
+    /// When `true` (default), include in-repo `<code_root>\target` directories in surgical incremental/cap pruning.
+    pub prune_in_repo_targets: bool,
+    /// When `true` (default), keep top-level `<profile>\*.exe` and `*.dll` artifacts untouched during Cargo pruning.
+    pub preserve_cargo_binaries: bool,
     pub gc_protected_roots: Vec<String>,
 }
 
@@ -130,6 +136,9 @@ impl Default for AutoGcCfg {
             wof_cold_compress_roots: Vec::new(),
             wof_cold_min_age_days: 3.0,
             wof_min_savings_pct: 10.0,
+            cargo_pruner_mode: "native".to_owned(),
+            prune_in_repo_targets: true,
+            preserve_cargo_binaries: true,
             gc_protected_roots: Vec::new(),
         }
     }
@@ -490,6 +499,19 @@ impl AutoGcCfg {
             )));
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn resolved_cargo_pruner_mode(&self) -> &'static str {
+        if self
+            .cargo_pruner_mode
+            .trim()
+            .eq_ignore_ascii_case("external_sweep")
+        {
+            "external_sweep"
+        } else {
+            "native"
+        }
     }
 
     #[must_use]

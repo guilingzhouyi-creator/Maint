@@ -24,10 +24,13 @@ pub(super) struct CargoBucketScanCtx<'a> {
     pub watermark: &'a str,
     pub cargo_busy: bool,
     pub shared_kondo_projects: Option<&'a [DiscoveredProject]>,
+    pub usn_dirty_prefixes: &'a [String],
+    pub cached_dev_zone: Option<&'a crate::scan_zones::ZoneAutoGcCacheEntry>,
 }
 
 pub(super) struct CargoBucketScanOut<'a> {
     pub dev_breakdown: &'a mut BTreeMap<String, f64>,
+    pub bucket_bytes: &'a mut BTreeMap<String, u64>,
     pub candidates: &'a mut Vec<AutoGcCandidate>,
     pub sidecar: &'a mut BTreeMap<String, Vec<String>>,
 }
@@ -48,8 +51,11 @@ pub(super) fn scan_cargo_buckets_into(
         watermark,
         cargo_busy,
         shared_kondo_projects,
+        usn_dirty_prefixes,
+        cached_dev_zone,
     } = *ctx;
     let dev_breakdown = &mut *out.dev_breakdown;
+    let bucket_bytes_out = &mut *out.bucket_bytes;
     let candidates = &mut *out.candidates;
     let sidecar = &mut *out.sidecar;
     let live_projects = shared_kondo_projects
@@ -86,6 +92,60 @@ pub(super) fn scan_cargo_buckets_into(
             }
         }
     }
+    let can_reuse_clean_buckets = !opts.force_cargo_sweep
+        && watermark == "GREEN"
+        && !usn_dirty_prefixes.is_empty()
+        && cached_dev_zone.is_some_and(|ent| {
+            !ent.cargo_bucket_bytes.is_empty()
+                && chrono::DateTime::parse_from_rfc3339(&ent.scanned_utc).is_ok_and(|dt| {
+                    (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours() < 12
+                })
+        });
+    let mut dirty_buckets: Vec<PathBuf> = Vec::with_capacity(buckets.len());
+    let mut cached_reused_bytes = 0u64;
+    for bkt in buckets {
+        let key = maint_core::config::normalize_win_path(&bkt).to_ascii_lowercase();
+        if can_reuse_clean_buckets
+            && !crate::scan_zones::is_bucket_dirty_by_usn(&bkt, usn_dirty_prefixes)
+        {
+            if let Some(cached_b) = cached_dev_zone.and_then(|ent| ent.cargo_bucket_bytes.get(&key))
+            {
+                cached_reused_bytes = cached_reused_bytes.saturating_add(*cached_b);
+                bucket_bytes_out.insert(key, *cached_b);
+                if let Some(ent) = cached_dev_zone {
+                    for cached_c in &ent.candidates {
+                        if Path::new(&cached_c.path)
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&bkt.to_string_lossy())
+                        {
+                            let mut cloned = cached_c.clone();
+                            let old_id = cloned.id.clone();
+                            let new_id = alloc_id();
+                            cloned.id = new_id.clone();
+                            cloned.locked = cargo_busy;
+                            if cargo_busy {
+                                cloned.safe_auto = false;
+                            }
+                            if let Some(paths) = ent.sidecar.get(&old_id) {
+                                sidecar.insert(new_id.clone(), paths.clone());
+                                if let Some(meta_obj) = cloned.action_meta.as_object_mut() {
+                                    if meta_obj.contains_key("sidecarRef") {
+                                        meta_obj.insert(
+                                            "sidecarRef".to_owned(),
+                                            json!(format!("autogc-paths.json#{new_id}")),
+                                        );
+                                    }
+                                }
+                            }
+                            candidates.push(cloned);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        dirty_buckets.push(bkt);
+    }
     let hw = crate::compute_guard::evaluate_hardware_guard(
         &policy.hardware_guard,
         opts.ignore_hw_guard,
@@ -98,7 +158,7 @@ pub(super) fn scan_cargo_buckets_into(
         hw.effective_threads,
         hw.background_io_priority,
         || {
-            buckets
+            dirty_buckets
                 .into_par_iter()
                 .map(|bkt| {
                     let b_stats = get_dir_stats_kernel(
@@ -123,7 +183,15 @@ pub(super) fn scan_cargo_buckets_into(
                         &live_projects,
                         dev_low.as_deref(),
                     );
-                    let (age_days, _) = latest_write_age_days(&bkt, 2);
+                    let age_days = if b_stats.max_write_ft > 0 {
+                        let dt = maint_win32::filetime_to_datetime_utc(b_stats.max_write_ft);
+                        round_n(
+                            ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+                            1,
+                        )
+                    } else {
+                        latest_write_age_days(&bkt, 2).0
+                    };
                     let is_orphan = matched.is_none() && age_days >= 3.0;
                     let inc_res = if !is_orphan {
                         collect_redundant_incremental_sessions(&bkt, inc_window_h, inc_keep)
@@ -148,7 +216,8 @@ pub(super) fn scan_cargo_buckets_into(
         },
     );
 
-    let cargo_build_tot_bytes: u64 = scanned_buckets.iter().map(|(phys, _)| *phys).sum();
+    let cargo_build_tot_bytes: u64 = cached_reused_bytes
+        .saturating_add(scanned_buckets.iter().map(|(phys, _)| *phys).sum::<u64>());
     // Apply soft 4 GiB per-bucket target when cumulative cargo-build exceeds 16 GiB across buckets.
     let cap_mb = if cargo_build_tot_bytes > 16 * 1_073_741_824 {
         base_cap_mb.min(red_soft_cap_mb)
@@ -162,6 +231,8 @@ pub(super) fn scan_cargo_buckets_into(
         else {
             continue;
         };
+        let bkt_key = maint_core::config::normalize_win_path(&bkt).to_ascii_lowercase();
+        bucket_bytes_out.insert(bkt_key, b_stats.physical_bytes);
         let tot_gb = round_n(b_stats.physical_bytes as f64 / 1_073_741_824.0, 2);
         let tot_mb = round_n(b_stats.physical_bytes as f64 / 1_048_576.0, 1);
 
@@ -220,6 +291,8 @@ pub(super) fn scan_cargo_buckets_into(
                         "targetDir": bkt.display().to_string(),
                         "days": sweep_days,
                         "forceSweep": opts.force_cargo_sweep,
+                        "preserveBinaries": autogc.preserve_cargo_binaries,
+                        "keepIncremental": inc_keep,
                     }),
                     executed: false,
                 });

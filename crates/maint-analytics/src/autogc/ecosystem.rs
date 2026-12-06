@@ -118,7 +118,7 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
 
     let mut items = Vec::new();
     for proj in projects {
-        if proj.ecosystem == "rust" {
+        if proj.ecosystem == "rust" && !policy.autogc.prune_in_repo_targets {
             continue;
         }
         let custom_spec = proj
@@ -130,8 +130,76 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
         let min_bytes = custom_spec
             .and_then(|c| c.min_mb)
             .map_or(default_min_bytes, |mb| mb.saturating_mul(1_048_576));
-        let marker_safe_auto = custom_spec.is_some_and(|c| c.safe_auto);
+        let marker_safe_auto = custom_spec.is_some_and(|c| c.safe_auto)
+            || matches!(proj.ecosystem, "python" | "node" | "llvm")
+                && proj.artifact_dirs.iter().any(|d| {
+                    d.file_name().and_then(|n| n.to_str()).is_some_and(|nm| {
+                        matches!(
+                            nm,
+                            ".mypy_cache"
+                                | ".ruff_cache"
+                                | ".pytest_cache"
+                                | "__pycache__"
+                                | ".turbo"
+                                | ".vite"
+                                | ".parcel-cache"
+                        )
+                    })
+                });
         let allow_auto = marker_safe_auto || policy.autogc.auto_clean_dormant_artifacts;
+
+        if proj.ecosystem == "rust" {
+            // In-repo `target/` dirs: run safe surgical incremental & aged-artifact analysis via NativeCargoPruner.
+            for dir in &proj.artifact_dirs {
+                if !dir.is_dir() || policy.is_protected_path(dir) || gc_roots.is_protected(dir) {
+                    continue;
+                }
+                let stats = get_dir_stats_kernel_simple(dir, true);
+                if stats.logical_bytes < min_bytes {
+                    continue;
+                }
+                let age_days = if stats.max_write_ft > 0 {
+                    let dt = maint_win32::filetime_to_datetime_utc(stats.max_write_ft);
+                    ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0
+                } else {
+                    latest_write_age_days(dir, 2).0
+                };
+                if let Ok(prune_rep) = super::cargo_pruner::prune_cargo_target_native(
+                    policy,
+                    dir,
+                    super::cargo_pruner::NativeCargoPruneOpts {
+                        cap_mb: policy.autogc.resolved_cargo_cap_mb("YELLOW"),
+                        max_age_days: (min_age.round() as u64).max(7),
+                        force_age_prune: age_days >= min_age,
+                        preserve_binaries: policy.autogc.preserve_cargo_binaries,
+                        keep_incremental_sessions: policy
+                            .autogc
+                            .resolved_cargo_incremental_keep_sessions(),
+                        dry_run: true,
+                    },
+                ) {
+                    if prune_rep.reclaimed_bytes >= min_bytes.min(32 * 1024 * 1024) {
+                        items.push(EnrichedDormantArtifact {
+                            ecosystem: "rust-target",
+                            pkg_name: proj.pkg_name.clone(),
+                            path: dir.clone(),
+                            logical_bytes: stats.logical_bytes,
+                            effective_reclaimable_bytes: prune_rep.reclaimed_bytes,
+                            age_days,
+                            cas_hardlinked: false,
+                            safe_auto: true,
+                            reason: format!(
+                                "rust '{}' 仓库内 target 原生指纹图可安全精剪 {:.1} MB ({} 项，保留活跃可执行体)",
+                                proj.pkg_name,
+                                prune_rep.reclaimed_bytes as f64 / 1_048_576.0,
+                                prune_rep.pruned_entries
+                            ),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
 
         if !include_non_auto && !marker_safe_auto {
             continue;
@@ -153,13 +221,20 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
                     continue;
                 }
             }
-            let (age_days, _) = latest_write_age_days(dir, 2);
-            if age_days < min_age {
-                continue;
-            }
-
             let stats = get_dir_stats_kernel_simple(dir, true);
             if stats.logical_bytes < min_bytes {
+                continue;
+            }
+            let age_days = if stats.max_write_ft > 0 {
+                let dt = maint_win32::filetime_to_datetime_utc(stats.max_write_ft);
+                maint_win32::round_n(
+                    ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+                    1,
+                )
+            } else {
+                latest_write_age_days(dir, 2).0
+            };
+            if age_days < min_age {
                 continue;
             }
 

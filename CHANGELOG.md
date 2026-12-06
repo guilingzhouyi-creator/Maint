@@ -7,6 +7,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-06
+
+### Added
+- **Pure-Rust Cargo Artifact-Graph Pruner & Multi-Ecosystem Awareness (`maint-core`, `maint-analytics`)**: Added native `prune_cargo_target_native` (`AutoGcCfg.cargo_pruner_mode = "native"`, `prune_in_repo_targets = true`, `preserve_cargo_binaries = true`) protecting active `.fingerprint/` hashes and top-level `.exe`/`.dll` artifacts while pruning stale `incremental/`, `deps/`, `build/`, `.fingerprint/`, `doc/`, `examples/`, and `tmp/` trees across both root and `<target-triple>/<profile>` layouts without external subprocess overhead; routed in-repo `<repo>/target` diagnostics through `CargoSweep`; added incremental collection across `<target-triple>/<profile>/incremental` and custom profiles; and expanded catalog/monorepo awareness (`global.json`, `settings.gradle*`, `Directory.Build.props`, `.turbo`, `.vite`, `.parcel-cache`, `.ruff_cache`, `.mypy_cache`, `clangd\index`, `Zig`, `Cypress\Cache`, `Docker\wsl\disk`, Visual Studio `ComponentModelCache`, and `T3_ELEVATED_BATCH` `VhdxCompact` observation).
+- **Generic Zero-Copy Win32 Kernel Traversal & `FileSystemPort` Adapter (`maint-core`, `maint-win32`, `maint-analytics`)**: Upgraded NTFS/ReFS kernel enumeration to `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation`, 128-bit `file_id_128` + `reparse_point_tag`, falling back cleanly through `FileIdFull` and `FindFirstFileExW`), exposed generic zero-allocation `DirVisitSink` (`walk_kernel_tree_with<S>`) and `Win32KernelFsPort`, extended `DirEntryMeta` with `physical_bytes` / `file_attributes` / `file_id_128`, added `PathTrieArena::push_path_str`, `files_share_same_extents`, `query_file_allocated_ranges`, and typed `AutoGcAction` dispatch.
+
+### Performance
+- **Low-Overhead Deduplication (`MDED04`), Multi-Volume USN Cache & Single-Pass AutoGC (`maint-win32`, `maint-analytics`)**: Upgraded duplicate screening to stream directly from `walk_kernel_tree_with` into `PathTrieArena` with 128-bit `(volume_serial, file_id_128)` hardlink dedup, 3-point `4 KiB` (`head + mid + tail`) partial hashing (`MDED04` cache format skipping full re-opens `<= 12 KiB`), `SparseAllocatedReader` zero-hole streaming over `FILE_ATTR_SPARSE_U32` extents, `files_share_same_extents` guard (`alreadySharedFiles`) preventing ReFS CoW inflation, and `link_immutable_duplicate_ntfs_preverified` eliminating duplicate full-file SHA-256 reads; added `resolve_volume_usn_heads` per-volume USN tracking and bucket-granular Cargo cache reuse; restored 128-bit hardlink dedup in `get_dir_stats_parallel`, parallel `walk_kernel_tree_with` WOF cold sweeps (`compress_path_tree_wof_with_age` + real attributes + EFS/cloud guards), enlarged `RefsDirWatcher` buffers to `64 KiB`, and eliminated redundant directory walks across `cargo_buckets`, `ecosystem`, `runner`, and `probe_engine`.
+
+### Changed
+- **Completed `v0.22.0` Compatibility Sunset Ratchet (`maint-core::compat`, `maint-cli::ops_migrate`)**: Physically retired the `v0.19` legacy migration shims (`COMPAT-MIGRATE-*`) on schedule and ratcheted `CURRENT_COMPAT_BUDGET.max_registered_migrator_hits` to `0`, keeping `maint migrate` focused on canonical SQLite WAL checkpoints, task convergence, and SHA-256 verified directory sync.
+
 ## [0.21.0] - 2026-12-06
 
 ### Added

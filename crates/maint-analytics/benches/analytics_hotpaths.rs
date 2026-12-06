@@ -260,4 +260,38 @@ fn main() {
     runner.run_batched("usn_dirty_zone_mask_ac_100", 10, 40, 200, || {
         build_usn_dirty_zone_mask(&sample_dirty, &dirty_pol)
     });
+
+    if let Ok(td) = tempfile::tempdir() {
+        let tgt = td.path().join("target");
+        let prof = tgt.join("x86_64-pc-windows-msvc").join("debug");
+        let _ = std::fs::create_dir_all(prof.join(".fingerprint"));
+        let _ = std::fs::create_dir_all(prof.join("deps"));
+        let _ = std::fs::create_dir_all(prof.join("incremental"));
+        for i in 0..40usize {
+            let hash = format!("{i:016x}");
+            let _ = std::fs::create_dir_all(
+                prof.join(".fingerprint")
+                    .join(format!("crate_{i:02}-{hash}")),
+            );
+            let _ = std::fs::write(
+                prof.join("deps")
+                    .join(format!("libcrate_{i:02}-{hash}.rlib")),
+                vec![0x11u8; 4096],
+            );
+        }
+        let pol = maint_core::config::Policy::default();
+        let prune_opts = maint_analytics::autogc::cargo_pruner::NativeCargoPruneOpts {
+            cap_mb: 1024,
+            max_age_days: 14,
+            force_age_prune: true,
+            preserve_binaries: true,
+            keep_incremental_sessions: 2,
+            dry_run: true,
+        };
+        runner.run("native_cargo_pruner_fingerprint_graph", 3, 15, || {
+            maint_analytics::autogc::cargo_pruner::prune_cargo_target_native(&pol, &tgt, prune_opts)
+                .map(|r| r.protected_hashes + r.pruned_entries)
+                .unwrap_or(0)
+        });
+    }
 }

@@ -5,11 +5,15 @@ use maint_core::{
     FastHashMap, FastHashSet, GuardedTarget, PathNodeId, PathTrieArena, SymId,
 };
 use maint_win32::filesystem_ntfs::{
-    is_file_locked, is_refs_volume_path, is_rotational_disk, open_file_sequential_read,
-    query_file_first_lcn, walk_files_worksteal, WalkFileMeta,
+    files_share_same_extents, is_file_locked, is_refs_volume_path, is_rotational_disk,
+    open_file_sequential_read, query_file_allocated_ranges, query_file_first_lcn,
+    query_volume_serial, walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
 use maint_win32::memory_pdh::round_n;
-use maint_win32::ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
+use maint_win32::ntfs_dedup::{
+    link_immutable_duplicate_ntfs, link_immutable_duplicate_ntfs_preverified,
+    NtfsImmutableLinkOutcome,
+};
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::{
     enum_ntfs_mft_frn_index_with_opts, is_current_process_admin, MftEnumOptions, VolumeScanBackend,
@@ -141,6 +145,8 @@ pub struct DedupReport {
     pub scanned_files: usize,
     #[serde(rename = "hardlinksSkipped", default)]
     pub hardlinks_skipped: usize,
+    #[serde(rename = "alreadySharedFiles", default)]
+    pub already_shared_files: usize,
     #[serde(rename = "cloudPlaceholdersSkipped", default)]
     pub cloud_placeholders_skipped: usize,
     #[serde(rename = "sizeBuckets")]
@@ -175,11 +181,12 @@ pub struct DedupReport {
 }
 
 const EDGE_WINDOW: usize = 4096;
+const TRIPLE_EDGE_LIMIT: u64 = (EDGE_WINDOW * 3) as u64;
 const EDGE_CACHE_FILE_BLAKE3: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN;
 const EDGE_CACHE_FILE_SHA256: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_SHA256_BIN;
 const LEGACY_EDGE_CACHE_BIN: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN;
 const LEGACY_EDGE_CACHE_JSON: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON;
-const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED03";
+const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED04";
 const EDGE_CACHE_MAX_ENTRIES: usize = 250_000;
 
 fn edge_cache_file_name(algo: DedupAlgo) -> &'static str {
@@ -192,7 +199,9 @@ fn edge_cache_file_name(algo: DedupAlgo) -> &'static str {
 #[derive(Debug, Clone, Copy)]
 struct FileCandidate {
     len: u64,
+    alloc_bytes: u64,
     write_ft: u64,
+    attributes: u32,
     node: PathNodeId,
 }
 
@@ -371,15 +380,29 @@ fn hash_slice_with(bytes: &[u8], algo: DedupAlgo) -> [u8; 32] {
     }
 }
 
-fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
-    let mut f = open_file_sequential_read(path)?;
+fn hash_file_stream_with(
+    path: &Path,
+    len: u64,
+    attributes: u32,
+    algo: DedupAlgo,
+) -> std::io::Result<[u8; 32]> {
+    let f = open_file_sequential_read(path)?;
+    if (attributes & maint_win32::constants::FILE_ATTR_SPARSE_U32) != 0 && len > 0 {
+        if let Some(ranges) = query_file_allocated_ranges(path, len) {
+            return hash_reader_with(SparseAllocatedReader::new(f, len, ranges), algo);
+        }
+    }
+    hash_reader_with(f, algo)
+}
+
+fn hash_reader_with<R: Read>(mut reader: R, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
     match algo {
-        DedupAlgo::Sha256 => sha256_reader_raw(f).map(|(d, _)| d),
+        DedupAlgo::Sha256 => sha256_reader_raw(reader).map(|(d, _)| d),
         DedupAlgo::Blake3 => {
             let mut hasher = blake3::Hasher::new();
             let mut buf = maint_core::global_io_buffer_pool().acquire();
             loop {
-                let n = f.read(&mut buf)?;
+                let n = reader.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -387,6 +410,70 @@ fn hash_file_stream_with(path: &Path, algo: DedupAlgo) -> std::io::Result<[u8; 3
             }
             Ok(*hasher.finalize().as_bytes())
         }
+    }
+}
+
+struct SparseAllocatedReader<R> {
+    reader: R,
+    total_len: u64,
+    ranges: Vec<(u64, u64)>,
+    range_idx: usize,
+    cursor: u64,
+    seeked_to: Option<u64>,
+}
+
+impl<R> SparseAllocatedReader<R> {
+    fn new(reader: R, total_len: u64, ranges: Vec<(u64, u64)>) -> Self {
+        Self {
+            reader,
+            total_len,
+            ranges,
+            range_idx: 0,
+            cursor: 0,
+            seeked_to: None,
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for SparseAllocatedReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() || self.cursor >= self.total_len {
+            return Ok(0);
+        }
+        while self.range_idx < self.ranges.len() {
+            let (off, rlen) = self.ranges[self.range_idx];
+            let end = off.saturating_add(rlen).min(self.total_len);
+            if end <= self.cursor {
+                self.range_idx += 1;
+                continue;
+            }
+            if self.cursor < off {
+                let gap = (off - self.cursor).min(dst.len() as u64) as usize;
+                dst[..gap].fill(0);
+                self.cursor += gap as u64;
+                return Ok(gap);
+            }
+            if self.seeked_to != Some(self.cursor) {
+                self.reader.seek(SeekFrom::Start(self.cursor))?;
+            }
+            let want = (end - self.cursor).min(dst.len() as u64) as usize;
+            let n = self.reader.read(&mut dst[..want])?;
+            if n == 0 {
+                // Short read at allocated range end -> advance cursor cleanly via zero pad if needed.
+                let pad = want;
+                dst[..pad].fill(0);
+                self.cursor += pad as u64;
+                self.seeked_to = None;
+                return Ok(pad);
+            }
+            self.cursor += n as u64;
+            self.seeked_to = Some(self.cursor);
+            return Ok(n);
+        }
+        let rem = (self.total_len - self.cursor).min(dst.len() as u64) as usize;
+        dst[..rem].fill(0);
+        self.cursor += rem as u64;
+        Ok(rem)
     }
 }
 
@@ -404,19 +491,25 @@ fn read_chunk_full<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<u
 
 fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
     let mut f = open_file_sequential_read(path)?;
-    if len <= (EDGE_WINDOW * 2) as u64 {
-        let mut buf = [0u8; EDGE_WINDOW * 2];
+    if len <= TRIPLE_EDGE_LIMIT {
+        let mut buf = [0u8; EDGE_WINDOW * 3];
         let want = (len as usize).min(buf.len());
         let read = read_chunk_full(&mut f, &mut buf[..want])?;
         return Ok(hash_slice_with(&buf[..read], algo));
     }
-    let mut buf = [0u8; 8 + EDGE_WINDOW * 2];
+    let mut buf = [0u8; 8 + EDGE_WINDOW * 3];
     buf[..8].copy_from_slice(&len.to_le_bytes());
     let n_head = read_chunk_full(&mut f, &mut buf[8..8 + EDGE_WINDOW])?;
+    let mid_start = (len / 2).saturating_sub((EDGE_WINDOW / 2) as u64);
+    f.seek(SeekFrom::Start(mid_start))?;
+    let n_mid = read_chunk_full(&mut f, &mut buf[8 + n_head..8 + n_head + EDGE_WINDOW])?;
     let tail_start = len.saturating_sub(EDGE_WINDOW as u64);
     f.seek(SeekFrom::Start(tail_start))?;
-    let n_tail = read_chunk_full(&mut f, &mut buf[8 + n_head..8 + n_head + EDGE_WINDOW])?;
-    Ok(hash_slice_with(&buf[..8 + n_head + n_tail], algo))
+    let n_tail = read_chunk_full(
+        &mut f,
+        &mut buf[8 + n_head + n_mid..8 + n_head + n_mid + EDGE_WINDOW],
+    )?;
+    Ok(hash_slice_with(&buf[..8 + n_head + n_mid + n_tail], algo))
 }
 
 fn is_excluded_dedup_dir(name: &str) -> bool {
@@ -456,7 +549,118 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             VolumeScanBackend::WorkstealDirWalk => false,
         };
     let mut scan_backend_used = "worksteal_dir_walk";
-    let walked: Vec<WalkFileMeta> = if try_mft {
+    let mut arena = PathTrieArena::with_capacity(1024);
+    let mut candidates: Vec<FileCandidate> = Vec::new();
+    let mut seen_file_ids: FastHashSet<(u32, u128)> =
+        FastHashSet::with_capacity_and_hasher(4096, Default::default());
+    let mut scanned_files = 0usize;
+    let mut hardlinks_skipped = 0usize;
+    let mut cloud_placeholders_skipped = 0usize;
+
+    let mut run_dir_walk = || {
+        #[derive(Default)]
+        struct WalkLocal {
+            cloud_skipped: usize,
+            files: Vec<(String, u64, u64, u32, u32, u128)>,
+        }
+        struct DedupWalkSink<'a> {
+            policy: &'a Policy,
+            min_bytes: u64,
+            out: std::sync::Mutex<WalkLocal>,
+        }
+        impl DirVisitSink for DedupWalkSink<'_> {
+            type Local = WalkLocal;
+
+            fn should_enter_dir(
+                &self,
+                _local: &mut Self::Local,
+                entry: &KernelEntryRef<'_>,
+            ) -> bool {
+                use std::os::windows::ffi::OsStringExt;
+                let name = std::ffi::OsString::from_wide(entry.name_u16);
+                let name_str = name.to_string_lossy();
+                if is_excluded_dedup_dir(&name_str) {
+                    return false;
+                }
+                let p = entry.parent_dir.join(&name);
+                !self.policy.is_protected_path(&p)
+            }
+
+            fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                if (entry.attributes & maint_win32::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK)
+                    != 0
+                {
+                    local.cloud_skipped += 1;
+                    return;
+                }
+                if entry.logical_eof < self.min_bytes {
+                    return;
+                }
+                use std::os::windows::ffi::OsStringExt;
+                let p = entry
+                    .parent_dir
+                    .join(std::ffi::OsString::from_wide(entry.name_u16));
+                if self.policy.is_protected_path(&p) {
+                    return;
+                }
+                local.files.push((
+                    p.to_string_lossy().into_owned(),
+                    entry.logical_eof,
+                    entry.last_write_ft,
+                    entry.attributes,
+                    entry.volume_serial,
+                    entry.file_id_128,
+                ));
+            }
+
+            fn merge(&self, locals: Vec<Self::Local>) {
+                if let Ok(mut g) = self.out.lock() {
+                    for l in locals {
+                        g.cloud_skipped += l.cloud_skipped;
+                        g.files.extend(l.files);
+                    }
+                }
+            }
+        }
+        let sink = DedupWalkSink {
+            policy,
+            min_bytes,
+            out: std::sync::Mutex::new(WalkLocal::default()),
+        };
+        walk_kernel_tree_with(
+            &opts.root,
+            KernelDirScanOpts {
+                compute_physical: false,
+                probe_wof_physical: false,
+                dedup_hardlinks: false,
+                max_tracked_file_ids: 0,
+            },
+            hw.effective_threads,
+            hw.background_io_priority,
+            &sink,
+        );
+        let collected = sink.out.into_inner().unwrap_or_default();
+        cloud_placeholders_skipped += collected.cloud_skipped;
+        candidates.reserve(collected.files.len());
+        seen_file_ids.reserve(collected.files.len());
+        for (p_str, len, write_ft, attributes, vol_ser, fid_128) in collected.files {
+            if fid_128 != 0 && !seen_file_ids.insert((vol_ser, fid_128)) {
+                hardlinks_skipped += 1;
+                continue;
+            }
+            scanned_files += 1;
+            let node = arena.push_path_str(None, &p_str);
+            candidates.push(FileCandidate {
+                len,
+                alloc_bytes: len,
+                write_ft,
+                attributes,
+                node,
+            });
+        }
+    };
+
+    if try_mft {
         if let Some(mft_entries) = enum_ntfs_mft_frn_index_with_opts(
             &opts.root,
             MftEnumOptions {
@@ -466,7 +670,9 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             60.0,
         ) {
             scan_backend_used = "mft_usn_enum";
-            crate::compute_guard::run_in_bounded_pool(
+            let vol_ser = query_volume_serial(&opts.root);
+            type MftWalkItem = (String, u64, u64, u32, u128);
+            let mft_walked: Vec<Option<MftWalkItem>> = crate::compute_guard::run_in_bounded_pool(
                 hw.effective_threads,
                 hw.background_io_priority,
                 || {
@@ -478,13 +684,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                                 & maint_win32::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK)
                                 != 0
                             {
-                                return Some(WalkFileMeta {
-                                    path: e.path,
-                                    len: 0,
-                                    write_ft: 0,
-                                    file_id: e.frn,
-                                    attributes: e.attributes,
-                                });
+                                return Some(None);
                             }
                             let excluded = e
                                 .path
@@ -497,56 +697,44 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                             if !meta.is_file() || meta.len() < min_bytes {
                                 return None;
                             }
-                            Some(WalkFileMeta {
-                                path: e.path,
-                                len: meta.len(),
-                                write_ft: meta.last_write_time(),
-                                file_id: e.frn,
-                                attributes: e.attributes,
-                            })
+                            Some(Some((
+                                e.path.to_string_lossy().into_owned(),
+                                meta.len(),
+                                meta.last_write_time(),
+                                e.attributes,
+                                u128::from(e.frn),
+                            )))
                         })
                         .collect()
                 },
-            )
-        } else {
-            walk_files_worksteal(&opts.root, hw.effective_threads, &|nm, p| {
-                !is_excluded_dedup_dir(nm) && !policy.is_protected_path(p)
-            })
+            );
+            candidates.reserve(mft_walked.len());
+            seen_file_ids.reserve(mft_walked.len());
+            for item in mft_walked {
+                match item {
+                    None => cloud_placeholders_skipped += 1,
+                    Some((p_str, len, write_ft, attributes, fid_128)) => {
+                        if fid_128 != 0 && !seen_file_ids.insert((vol_ser, fid_128)) {
+                            hardlinks_skipped += 1;
+                            continue;
+                        }
+                        scanned_files += 1;
+                        let node = arena.push_path_str(None, &p_str);
+                        candidates.push(FileCandidate {
+                            len,
+                            alloc_bytes: len,
+                            write_ft,
+                            attributes,
+                            node,
+                        });
+                    }
+                }
+            }
+        } else if opts.root.is_dir() {
+            run_dir_walk();
         }
     } else if opts.root.is_dir() {
-        walk_files_worksteal(&opts.root, hw.effective_threads, &|nm, p| {
-            !is_excluded_dedup_dir(nm) && !policy.is_protected_path(p)
-        })
-    } else {
-        Vec::new()
-    };
-
-    let mut arena = PathTrieArena::with_capacity(walked.len().max(16));
-    let mut candidates: Vec<FileCandidate> = Vec::with_capacity(walked.len());
-    let mut seen_file_ids: FastHashSet<u64> =
-        FastHashSet::with_capacity_and_hasher(walked.len().min(65_536), Default::default());
-    let mut scanned_files = 0usize;
-    let mut hardlinks_skipped = 0usize;
-    let mut cloud_placeholders_skipped = 0usize;
-    for f in walked {
-        if f.is_cloud_placeholder() {
-            cloud_placeholders_skipped += 1;
-            continue;
-        }
-        if f.len < min_bytes {
-            continue;
-        }
-        if f.file_id != 0 && !seen_file_ids.insert(f.file_id) {
-            hardlinks_skipped += 1;
-            continue;
-        }
-        scanned_files += 1;
-        let node = arena.push_path(None, &f.path);
-        candidates.push(FileCandidate {
-            len: f.len,
-            write_ft: f.write_ft,
-            node,
-        });
+        run_dir_walk();
     }
 
     // Stage 1: Flat-sort duplicate size buckets (`partition_duplicates_by`).
@@ -556,20 +744,68 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let mut path_scratch = String::with_capacity(128);
     let mut sym_scratch: Vec<SymId> = Vec::with_capacity(16);
     for (_, grp) in size_groups {
-        for cand in grp {
+        for mut cand in grp {
             arena.materialize_into(cand.node, &mut path_scratch, &mut sym_scratch);
             let pb = PathBuf::from(&path_scratch);
+            if (cand.attributes & maint_win32::constants::FILE_ATTR_SPARSE_U32) != 0 {
+                if let Some(ranges) = query_file_allocated_ranges(&pb, cand.len) {
+                    cand.alloc_bytes = ranges
+                        .into_iter()
+                        .map(|(_, l)| l)
+                        .sum::<u64>()
+                        .min(cand.len);
+                }
+            }
             let key_low = path_scratch.to_ascii_lowercase();
             size_candidates.push((cand, pb, key_low));
         }
     }
 
     const LCN_UNQUERIED: u64 = u64::MAX - 1;
-    // Stage 2: Parallel 4 KiB head+tail partial hash + per-algo compact binary edge cache.
+    #[derive(Clone)]
+    struct Stage2Entry {
+        len: u64,
+        alloc_bytes: u64,
+        write_ft: u64,
+        attributes: u32,
+        ph: [u8; 32],
+        path: PathBuf,
+        lcn: u64,
+    }
+    struct Stage2Job {
+        len: u64,
+        alloc_bytes: u64,
+        write_ft: u64,
+        attributes: u32,
+        path: PathBuf,
+        mtime_ft: i64,
+        key_low: String,
+        lcn: u64,
+    }
+    struct Stage2Hashed {
+        len: u64,
+        alloc_bytes: u64,
+        write_ft: u64,
+        attributes: u32,
+        ph: [u8; 32],
+        path: PathBuf,
+        mtime_ft: i64,
+        key_low: String,
+        lcn: u64,
+    }
+    struct PartialCandidate {
+        len: u64,
+        path: PathBuf,
+        lcn: u64,
+        alloc_bytes: u64,
+        write_ft: u64,
+        attributes: u32,
+        known_full: Option<[u8; 32]>,
+    }
+    // Stage 2: Parallel 4 KiB head+mid+tail partial hash + per-algo compact binary edge cache.
     let mut edge_cache = load_edge_cache(opts.cache_dir.as_deref(), opts.algo);
-    let mut cached_hits: Vec<(u64, [u8; 32], PathBuf, u64)> =
-        Vec::with_capacity(size_candidates.len());
-    let mut to_hash: Vec<(u64, PathBuf, i64, String, u64)> = Vec::new();
+    let mut cached_hits: Vec<Stage2Entry> = Vec::with_capacity(size_candidates.len());
+    let mut to_hash: Vec<Stage2Job> = Vec::new();
     let mut live_keys: FastHashSet<String> = FastHashSet::with_capacity_and_hasher(
         size_candidates.len().min(65_536),
         Default::default(),
@@ -581,7 +817,15 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         let mtime_ft = cand.write_ft.min(i64::MAX as u64) as i64;
         if let Some(&(c_len, c_mt, c_hash)) = edge_cache.get(&key_low) {
             if c_len == cand.len && c_mt == mtime_ft {
-                cached_hits.push((cand.len, c_hash, pb, LCN_UNQUERIED));
+                cached_hits.push(Stage2Entry {
+                    len: cand.len,
+                    alloc_bytes: cand.alloc_bytes,
+                    write_ft: cand.write_ft,
+                    attributes: cand.attributes,
+                    ph: c_hash,
+                    path: pb,
+                    lcn: LCN_UNQUERIED,
+                });
                 continue;
             }
         }
@@ -590,13 +834,22 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         } else {
             0
         };
-        to_hash.push((cand.len, pb, mtime_ft, key_low, lcn));
+        to_hash.push(Stage2Job {
+            len: cand.len,
+            alloc_bytes: cand.alloc_bytes,
+            write_ft: cand.write_ft,
+            attributes: cand.attributes,
+            path: pb,
+            mtime_ft,
+            key_low,
+            lcn,
+        });
     }
     if is_hdd && to_hash.len() > 1 {
-        to_hash.sort_unstable_by(|a, b| a.4.cmp(&b.4).then_with(|| a.3.cmp(&b.3)));
+        to_hash.sort_unstable_by(|a, b| a.lcn.cmp(&b.lcn).then_with(|| a.key_low.cmp(&b.key_low)));
     } else if to_hash.len() > 1 {
         // Group SSD I/O by physical volume/prefix order for page-cache locality.
-        to_hash.sort_unstable_by(|a, b| a.3.cmp(&b.3));
+        to_hash.sort_unstable_by(|a, b| a.key_low.cmp(&b.key_low));
     }
 
     let io_threads = if is_hdd {
@@ -605,38 +858,62 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         hw.effective_threads
     };
     let algo = opts.algo;
-    let fresh_hits: Vec<(u64, [u8; 32], PathBuf, i64, String, u64)> =
+    let fresh_hits: Vec<Stage2Hashed> =
         crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             to_hash
                 .into_par_iter()
-                .filter_map(|(sz, p, mt, key_low, lcn)| {
-                    let ph = partial_hash_file(&p, sz, algo).ok()?;
-                    Some((sz, ph, p, mt, key_low, lcn))
+                .filter_map(|job| {
+                    let ph = partial_hash_file(&job.path, job.len, algo).ok()?;
+                    Some(Stage2Hashed {
+                        len: job.len,
+                        alloc_bytes: job.alloc_bytes,
+                        write_ft: job.write_ft,
+                        attributes: job.attributes,
+                        ph,
+                        path: job.path,
+                        mtime_ft: job.mtime_ft,
+                        key_low: job.key_low,
+                        lcn: job.lcn,
+                    })
                 })
                 .collect()
         });
     let cache_dirty = !fresh_hits.is_empty() && opts.cache_dir.is_some();
-    for (sz, ph, p, mt, key_low, lcn) in fresh_hits {
+    for h in fresh_hits {
         if opts.cache_dir.is_some() {
-            edge_cache.insert(key_low, (sz, mt, ph));
+            edge_cache.insert(h.key_low, (h.len, h.mtime_ft, h.ph));
         }
-        cached_hits.push((sz, ph, p, lcn));
+        cached_hits.push(Stage2Entry {
+            len: h.len,
+            alloc_bytes: h.alloc_bytes,
+            write_ft: h.write_ft,
+            attributes: h.attributes,
+            ph: h.ph,
+            path: h.path,
+            lcn: h.lcn,
+        });
     }
     if cache_dirty {
         save_edge_cache(opts.cache_dir.as_deref(), algo, &edge_cache, &live_keys);
     }
 
-    type PartialBucketEntry = ((u64, [u8; 32]), (PathBuf, u64));
+    type PartialVal = (PathBuf, u64, u64, u64, u32);
+    type PartialBucketEntry = ((u64, [u8; 32]), PartialVal);
     let partial_keyed: Vec<PartialBucketEntry> = cached_hits
         .into_iter()
-        .map(|(sz, ph, p, lcn)| ((sz, ph), (p, lcn)))
+        .map(|s| {
+            (
+                (s.len, s.ph),
+                (s.path, s.lcn, s.alloc_bytes, s.write_ft, s.attributes),
+            )
+        })
         .collect();
     let partial_groups = group_sorted_collisions(partial_keyed);
     let partial_buckets = partial_groups.len();
-    let mut partial_candidates: Vec<(u64, PathBuf, u64, Option<[u8; 32]>)> = Vec::new();
+    let mut partial_candidates: Vec<PartialCandidate> = Vec::new();
     for ((sz, ph), grp) in partial_groups {
-        let known_full = (sz <= (EDGE_WINDOW * 2) as u64).then_some(ph);
-        for (p, known_lcn) in grp {
+        let known_full = (sz <= TRIPLE_EDGE_LIMIT).then_some(ph);
+        for (p, known_lcn, alloc_b, wft, attrs) in grp {
             let lcn = if is_hdd && known_full.is_none() {
                 if known_lcn == LCN_UNQUERIED {
                     query_file_first_lcn(&p).unwrap_or(u64::MAX)
@@ -646,27 +923,36 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             } else {
                 0
             };
-            partial_candidates.push((sz, p, lcn, known_full));
+            partial_candidates.push(PartialCandidate {
+                len: sz,
+                path: p,
+                lcn,
+                alloc_bytes: alloc_b,
+                write_ft: wft,
+                attributes: attrs,
+                known_full,
+            });
         }
     }
     if is_hdd && partial_candidates.len() > 1 {
-        partial_candidates.sort_unstable_by_key(|x| x.2);
+        partial_candidates.sort_unstable_by_key(|x| x.lcn);
     } else if partial_candidates.len() > 1 {
-        partial_candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        partial_candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
 
     // Stage 3: Parallel full-file verification (`BLAKE3` / `SHA-256`) + flat collision grouping.
-    // Files `<= EDGE_WINDOW` (`4 KiB`) were completely read and hashed in Stage 2, skipping redundant open/read.
-    let full_keyed: Vec<((u64, [u8; 32]), PathBuf)> =
+    // Files `<= TRIPLE_EDGE_LIMIT` (`12 KiB`) were completely read and hashed in Stage 2, skipping redundant open/read.
+    type FullGroupVal = (PathBuf, u64, u64);
+    let full_keyed: Vec<((u64, [u8; 32]), FullGroupVal)> =
         crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             partial_candidates
                 .into_par_iter()
-                .filter_map(|(sz, p, _, known_full)| {
-                    let digest = match known_full {
+                .filter_map(|c| {
+                    let digest = match c.known_full {
                         Some(d) => d,
-                        None => hash_file_stream_with(&p, algo).ok()?,
+                        None => hash_file_stream_with(&c.path, c.len, c.attributes, algo).ok()?,
                     };
-                    Some(((sz, digest), p))
+                    Some(((c.len, digest), (c.path, c.alloc_bytes, c.write_ft)))
                 })
                 .collect()
         });
@@ -674,6 +960,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
 
     let mut groups: Vec<DedupGroup> = Vec::with_capacity(full_groups.len());
     let mut duplicate_files = 0usize;
+    let mut already_shared_files = 0usize;
     let mut reclaimable_bytes = 0u64;
     let mut cloned_files = 0usize;
     let mut cloned_bytes = 0u64;
@@ -698,11 +985,26 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         .collect();
     let immutable_trie = maint_core::PathPrefixTrie::compile(&immutable_root_strs);
 
-    for ((file_bytes, digest_raw), mut paths) in full_groups {
-        paths.sort();
-        let dup_cnt = paths.len() - 1;
+    for ((file_bytes, digest_raw), mut entries) in full_groups {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let (canonical_p, _, canonical_wft) = entries[0].clone();
+        let mut unshared_dups: Vec<(PathBuf, u64, u64)> = Vec::with_capacity(entries.len() - 1);
+        for (dup_p, dup_alloc, dup_wft) in entries.into_iter().skip(1) {
+            if is_refs && files_share_same_extents(&canonical_p, &dup_p) {
+                already_shared_files += 1;
+                *skipped_reasons
+                    .entry("already_shared_extents".to_owned())
+                    .or_insert(0) += 1;
+                continue;
+            }
+            unshared_dups.push((dup_p, dup_alloc, dup_wft));
+        }
+        if unshared_dups.is_empty() {
+            continue;
+        }
+        let dup_cnt = unshared_dups.len();
         duplicate_files += dup_cnt;
-        let grp_recl = file_bytes.saturating_mul(dup_cnt as u64);
+        let grp_recl: u64 = unshared_dups.iter().map(|(_, alloc_b, _)| *alloc_b).sum();
         reclaimable_bytes = reclaimable_bytes.saturating_add(grp_recl);
 
         if !opts.dry_run && effective_mode != DedupExecutionMode::DryRun {
@@ -721,9 +1023,8 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                     .entry("use_refs_clone_on_refs".to_owned())
                     .or_insert(0) += dup_cnt;
             } else {
-                let src = &paths[0];
-                for dup in paths.iter().skip(1) {
-                    let validated = GuardedTarget::new((src.as_path(), dup.as_path()))
+                for (dup_p, _, dup_wft) in &unshared_dups {
+                    let validated = GuardedTarget::new((canonical_p.as_path(), dup_p.as_path()))
                         .validate_with(|(s, d)| {
                             if policy.is_protected_path(s) || policy.is_protected_path(d) {
                                 return Err("protected_path");
@@ -763,7 +1064,18 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                                     }
                                 }
                             } else {
-                                match link_immutable_duplicate_ntfs(s, d) {
+                                let res = if canonical_wft > 0 && *dup_wft > 0 {
+                                    link_immutable_duplicate_ntfs_preverified(
+                                        s,
+                                        d,
+                                        file_bytes,
+                                        canonical_wft,
+                                        *dup_wft,
+                                    )
+                                } else {
+                                    link_immutable_duplicate_ntfs(s, d)
+                                };
+                                match res {
                                     Ok(NtfsImmutableLinkOutcome::Linked { saved_bytes }) => {
                                         linked_files += 1;
                                         linked_bytes = linked_bytes.saturating_add(saved_bytes);
@@ -784,6 +1096,11 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             }
         }
 
+        let mut group_paths = Vec::with_capacity(1 + unshared_dups.len());
+        group_paths.push(canonical_p.display().to_string());
+        for (dp, _, _) in unshared_dups {
+            group_paths.push(dp.display().to_string());
+        }
         let hex_buf = hash32_to_hex(&digest_raw);
         groups.push(DedupGroup {
             sha256: if algo == DedupAlgo::Sha256 {
@@ -795,7 +1112,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             digest_algo: algo.as_str().to_owned(),
             file_bytes,
             reclaimable_bytes: grp_recl,
-            paths: paths.iter().map(|p| p.display().to_string()).collect(),
+            paths: group_paths,
         });
     }
 
@@ -821,6 +1138,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         min_bytes,
         scanned_files,
         hardlinks_skipped,
+        already_shared_files,
         cloud_placeholders_skipped,
         size_buckets,
         partial_buckets,
@@ -962,5 +1280,39 @@ mod tests {
                 assert_eq!(lr.execution_mode, "ntfs_immutable_hardlink");
             }
         }
+    }
+
+    #[test]
+    fn dedup_3point_partial_hash_catches_middle_diff_above_12kb() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let p_a = td.path().join("a.bin");
+        let p_b = td.path().join("b.bin");
+        let p_small = td.path().join("small.bin");
+        let len = 24 * 1024usize;
+        let a = vec![0x55u8; len];
+        let mut b = a.clone();
+        b[len / 2] = 0xAA;
+        assert!(fs::write(&p_a, &a).is_ok());
+        assert!(fs::write(&p_b, &b).is_ok());
+        assert!(fs::write(&p_small, vec![0x33u8; 10 * 1024]).is_ok());
+
+        let h_a = partial_hash_file(&p_a, len as u64, DedupAlgo::Blake3);
+        let h_b = partial_hash_file(&p_b, len as u64, DedupAlgo::Blake3);
+        assert!(h_a.is_ok() && h_b.is_ok());
+        assert_ne!(
+            h_a.ok(),
+            h_b.ok(),
+            "3-point edge sample must differentiate mid block"
+        );
+
+        let ph_small = partial_hash_file(&p_small, 10 * 1024, DedupAlgo::Blake3);
+        let full_small = hash_file_stream_with(&p_small, 10 * 1024, 0, DedupAlgo::Blake3);
+        assert_eq!(
+            ph_small.ok(),
+            full_small.ok(),
+            "<=12KiB must match full stream hash"
+        );
     }
 }
