@@ -1,6 +1,5 @@
 pub use maint_core::math::round_n;
-pub use maint_core::{BoundedTopK, CompactName, FastHashMap};
-use std::collections::HashMap;
+pub use maint_core::{BoundedTopK, CompactName, FastHashMap, FastHashSet};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
@@ -164,8 +163,8 @@ impl ProcessTableSoA {
 
     /// Index rows by PID for O(1) lookup without copying the table into AoS records.
     #[must_use]
-    pub fn build_pid_index(&self) -> HashMap<u32, usize> {
-        let mut idx = HashMap::with_capacity(self.pids.len());
+    pub fn build_pid_index(&self) -> FastHashMap<u32, usize> {
+        let mut idx = FastHashMap::with_capacity_and_hasher(self.pids.len(), Default::default());
         for (i, &pid) in self.pids.iter().enumerate() {
             idx.insert(pid, i);
         }
@@ -204,7 +203,7 @@ impl ProcessTableSoA {
     #[must_use]
     pub fn to_win_process_infos_with_io(
         &self,
-        io_bytes_t1: &HashMap<u32, u64>,
+        io_bytes_t1: &FastHashMap<u32, u64>,
     ) -> Vec<WinProcessInfo> {
         let mut out = self.to_win_process_infos();
         for p in &mut out {
@@ -562,8 +561,9 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
     out
 }
 
-fn collect_toolhelp_ppid_map() -> HashMap<u32, (u32, String)> {
-    let mut ppid_map: HashMap<u32, (u32, String)> = HashMap::with_capacity(384);
+fn collect_toolhelp_ppid_map() -> FastHashMap<u32, (u32, String)> {
+    let mut ppid_map: FastHashMap<u32, (u32, String)> =
+        FastHashMap::with_capacity_and_hasher(384, Default::default());
     // SAFETY: snapshot read-only process list; closed at end of block.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if !snap.is_null() && snap != (-1isize as HANDLE) {
@@ -647,7 +647,7 @@ fn decode_spi_names_compact(
 }
 
 fn for_each_nt_process_record(
-    ppid_map: Option<&HashMap<u32, (u32, String)>>,
+    ppid_map: Option<&FastHashMap<u32, (u32, String)>>,
     mut on_rec: impl FnMut(u32, u32, CompactName, CompactName, &SYSTEM_PROCESS_INFORMATION, u64, f64),
 ) {
     let mut u64_buf = maint_core::global_aligned_u64_pool().acquire();
@@ -754,7 +754,7 @@ pub fn snapshot_processes_soa() -> ProcessTableSoA {
     table
 }
 
-fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<WinProcessInfo> {
+fn query_nt_processes(ppid_map: Option<&FastHashMap<u32, (u32, String)>>) -> Vec<WinProcessInfo> {
     let mut result = Vec::with_capacity(384);
     for_each_nt_process_record(
         ppid_map,
@@ -786,19 +786,19 @@ fn query_nt_processes(ppid_map: Option<&HashMap<u32, (u32, String)>>) -> Vec<Win
 
 /// Enumerate PIDs owning at least one visible top-level window (fast `MainWindowHandle != 0` equivalent).
 #[must_use]
-pub fn query_visible_window_pids() -> std::collections::HashSet<u32> {
-    let mut set = std::collections::HashSet::with_capacity(64);
+pub fn query_visible_window_pids() -> FastHashSet<u32> {
+    let mut set: FastHashSet<u32> = FastHashSet::with_capacity_and_hasher(64, Default::default());
     unsafe extern "system" fn enum_cb(
         hwnd: windows_sys::Win32::Foundation::HWND,
         lparam: windows_sys::Win32::Foundation::LPARAM,
     ) -> i32 {
-        // SAFETY: callback lparam passes non-null `&mut HashSet<u32>` owned by stack frame above.
+        // SAFETY: callback lparam passes non-null `&mut FastHashSet<u32>` owned by stack frame above.
         unsafe {
             if IsWindowVisible(hwnd) != 0 {
                 let mut pid = 0u32;
                 let _ = GetWindowThreadProcessId(hwnd, &mut pid);
                 if pid > 4 {
-                    let set_ref = &mut *(lparam as *mut std::collections::HashSet<u32>);
+                    let set_ref = &mut *(lparam as *mut FastHashSet<u32>);
                     set_ref.insert(pid);
                 }
             }
@@ -807,10 +807,7 @@ pub fn query_visible_window_pids() -> std::collections::HashSet<u32> {
     }
     // SAFETY: `set` lives on stack for entire synchronous `EnumWindows` execution.
     unsafe {
-        let _ = EnumWindows(
-            Some(enum_cb),
-            (&mut set as *mut std::collections::HashSet<u32>) as isize,
-        );
+        let _ = EnumWindows(Some(enum_cb), (&mut set as *mut FastHashSet<u32>) as isize);
     }
     set
 }

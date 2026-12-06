@@ -851,11 +851,34 @@ pub fn validate_matcher_spec(matcher: &RuleMatcherSpec, label: &str) -> Result<(
 /// Case-insensitive wildcard matcher supporting `*` and `?`.
 #[must_use]
 pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern
-        .trim()
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let trimmed = pattern.trim();
+    if trimmed.is_ascii() && text.is_ascii() {
+        let pat = trimmed.as_bytes();
+        let txt = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_idx, mut match_idx) = (None, 0usize);
+        while ti < txt.len() {
+            if pi < pat.len() && (pat[pi] == b'?' || pat[pi].eq_ignore_ascii_case(&txt[ti])) {
+                pi += 1;
+                ti += 1;
+            } else if pi < pat.len() && pat[pi] == b'*' {
+                star_idx = Some(pi);
+                match_idx = ti;
+                pi += 1;
+            } else if let Some(si) = star_idx {
+                pi = si + 1;
+                match_idx += 1;
+                ti = match_idx;
+            } else {
+                return false;
+            }
+        }
+        while pi < pat.len() && pat[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == pat.len();
+    }
+    let pat: Vec<char> = trimmed.chars().map(|c| c.to_ascii_lowercase()).collect();
     let txt: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_idx, mut match_idx) = (None, 0usize);

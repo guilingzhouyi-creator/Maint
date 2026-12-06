@@ -150,14 +150,21 @@ fn lookup_env_ci(target: &str) -> Option<String> {
     if let Ok(v) = std::env::var(target) {
         return Some(v);
     }
-    for (k, v) in std::env::vars_os() {
-        if let Some(ks) = k.to_str() {
-            if ks.eq_ignore_ascii_case(target) {
-                return Some(v.to_string_lossy().into_owned());
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        for (k, v) in std::env::vars_os() {
+            if let Some(ks) = k.to_str() {
+                if ks.eq_ignore_ascii_case(target) {
+                    return Some(v.to_string_lossy().into_owned());
+                }
             }
         }
+        None
     }
-    None
 }
 
 /// Expand leading `~/`, `~\`, `$HOME`, `%USERPROFILE%`, and `%VAR%` environment placeholders into a normalized `PathBuf`.

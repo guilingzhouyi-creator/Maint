@@ -560,6 +560,8 @@ fn main() {
     let mut last_geo: Option<Instant> = None;
     let mut last_geo_wall = chrono::Utc::now() - chrono::Duration::seconds(180);
     let mut last_sup_poke: Option<Instant> = None;
+    let mut last_tz_reconcile: Option<Instant> = None;
+    let mut last_tz_reconcile_iana: Option<String> = None;
     let mut next_gov_at = Instant::now();
     let mut wall_next_gov_at = chrono::Utc::now();
     let mut last_loop_wall = chrono::Utc::now();
@@ -1022,19 +1024,26 @@ fn main() {
 
             if last_clash_state == Some(true) && tz_cascade_enabled {
                 if let Some(active_iana) = tz_stabilizer.active_iana().map(str::to_owned) {
-                    reconcile_toolchain_tz_conflicts(TzConflictReconcileCtx {
-                        expected_exit_iana: &active_iana,
-                        toolchain_tz_override: policy.network_profile.toolchain_tz_override,
-                        wsl_distro: wsl_distro.as_deref(),
-                        sys_tz_sync_event: &sys_tz_sync_event,
-                        archive_dir: &archive_dir,
-                        main_dir: &main_dir,
-                        out_dir: &out_dir,
-                        log_path: &tz_log,
-                        last_file_tz: &mut last_wsl_file_tz,
-                        last_live_tz: &mut last_wsl_live_tz,
-                        dry_run: args.dry_run,
-                    });
+                    let need_reconcile = state_changed
+                        || last_tz_reconcile_iana.as_deref() != Some(active_iana.as_str())
+                        || last_tz_reconcile.is_none_or(|t| t.elapsed().as_secs() >= 30);
+                    if need_reconcile {
+                        reconcile_toolchain_tz_conflicts(TzConflictReconcileCtx {
+                            expected_exit_iana: &active_iana,
+                            toolchain_tz_override: policy.network_profile.toolchain_tz_override,
+                            wsl_distro: wsl_distro.as_deref(),
+                            sys_tz_sync_event: &sys_tz_sync_event,
+                            archive_dir: &archive_dir,
+                            main_dir: &main_dir,
+                            out_dir: &out_dir,
+                            log_path: &tz_log,
+                            last_file_tz: &mut last_wsl_file_tz,
+                            last_live_tz: &mut last_wsl_live_tz,
+                            dry_run: args.dry_run,
+                        });
+                        last_tz_reconcile = Some(Instant::now());
+                        last_tz_reconcile_iana = Some(active_iana);
+                    }
                 }
 
                 let confirm_iv = policy.network_profile.resolved_tz_confirm_interval_sec();

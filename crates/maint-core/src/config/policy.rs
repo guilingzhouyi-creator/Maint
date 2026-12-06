@@ -1170,10 +1170,16 @@ impl Policy {
         compiled
     }
 
+    /// Expose compiled `PathPrefixTrie` once for hot directory walkers so callers avoid per-path fingerprint checks.
+    #[must_use]
+    pub fn compiled_protected_trie(&self) -> Arc<PathPrefixTrie> {
+        self.resolve_protected_trie()
+    }
+
     /// Check whether `candidate` falls inside any `protected_prefixes` directory or matches one verbatim.
     #[must_use]
     pub fn is_protected_path(&self, candidate: &Path) -> bool {
-        if normalize_win_path(candidate).is_empty() {
+        if is_candidate_empty_fast(candidate) {
             return true;
         }
         if self.protected_prefixes.is_empty() {
@@ -1186,7 +1192,7 @@ impl Policy {
     /// Check whether `candidate` is a parent directory containing any `protected_prefixes` descendant.
     #[must_use]
     pub fn is_ancestor_of_protected(&self, candidate: &Path) -> bool {
-        if normalize_win_path(candidate).is_empty() {
+        if is_candidate_empty_fast(candidate) {
             return true;
         }
         if self.protected_prefixes.is_empty() {
@@ -1338,6 +1344,24 @@ where
         }
     }
     Ok(())
+}
+
+#[inline]
+fn is_candidate_empty_fast(candidate: &Path) -> bool {
+    let os = candidate.as_os_str();
+    if os.is_empty() {
+        return true;
+    }
+    if let Some(s) = os.to_str() {
+        let t = s.trim();
+        t.strip_prefix(r"\\?\")
+            .or_else(|| t.strip_prefix("//?/"))
+            .unwrap_or(t)
+            .trim_matches(['\\', '/'])
+            .is_empty()
+    } else {
+        normalize_win_path(candidate).is_empty()
+    }
 }
 
 #[cfg(test)]

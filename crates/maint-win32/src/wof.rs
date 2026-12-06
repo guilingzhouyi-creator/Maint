@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::filesystem_ntfs::{
-    is_file_locked, is_ntfs_or_wof_compressed, is_refs_volume_path, to_extended_wide,
+    is_file_locked, is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, to_extended_wide,
 };
 use crate::os_env::{cached_system_root, to_wide_nul, OwnedWinHandle};
 use maint_core::error::{MaintError, Result};
@@ -10,10 +10,9 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_COMPRESSED,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_DELETE_EXTERNAL_BACKING,
@@ -554,7 +553,7 @@ pub fn compress_file_wof_measured(
     algo: WofAlgorithm,
     min_savings_pct: Option<f64>,
 ) -> Result<WofCompressOutcome> {
-    if path.exists() && (sqlite_has_active_sidecar(path) || is_file_locked(path)) {
+    if sqlite_has_active_sidecar(path) || is_file_locked(path) {
         return Ok(WofCompressOutcome::default());
     }
     let before_phys = compressed_file_size(path);
@@ -723,7 +722,11 @@ pub fn compress_path_tree_wof(
         };
         for entry in rd.flatten() {
             let p = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            #[cfg(windows)]
+            let meta_res = entry.metadata();
+            #[cfg(not(windows))]
+            let meta_res = std::fs::symlink_metadata(&p);
+            let Ok(meta) = meta_res else {
                 continue;
             };
             let attrs = {
@@ -754,35 +757,34 @@ pub fn compress_path_tree_wof(
             {
                 continue;
             }
-            if (attrs & FILE_ATTRIBUTE_COMPRESSED) != 0 || is_ntfs_or_wof_compressed(&p) {
-                summary.files_skipped += 1;
-                continue;
-            }
-            if (prefilter_incompressible
-                && should_skip_wof_file_with_entropy(
-                    &p,
-                    meta.len(),
-                    attrs,
-                    min_bytes,
-                    entropy_threshold,
-                ))
-                || meta.len() < min_bytes
+            if meta.len() < min_bytes
+                || (prefilter_incompressible
+                    && should_skip_wof_file_with_entropy(
+                        &p,
+                        meta.len(),
+                        attrs,
+                        min_bytes,
+                        entropy_threshold,
+                    ))
+                || is_ntfs_or_wof_compressed_with_attrs(&p, Some(attrs))
             {
                 summary.files_skipped += 1;
                 continue;
             }
             summary.files_scanned += 1;
-            let before = compressed_file_size(&p);
-            summary.bytes_before = summary.bytes_before.saturating_add(before);
-            match compress_file_wof(&p, algo) {
-                Ok(true) => {
+            match compress_file_wof_measured(&p, algo, None) {
+                Ok(out) if out.compressed => {
                     summary.files_compressed += 1;
-                    summary.bytes_after =
-                        summary.bytes_after.saturating_add(compressed_file_size(&p));
+                    summary.bytes_before = summary.bytes_before.saturating_add(out.before_phys);
+                    summary.bytes_after = summary.bytes_after.saturating_add(out.after_phys);
+                }
+                Ok(out) => {
+                    summary.files_skipped += 1;
+                    summary.bytes_before = summary.bytes_before.saturating_add(out.before_phys);
+                    summary.bytes_after = summary.bytes_after.saturating_add(out.before_phys);
                 }
                 _ => {
                     summary.files_skipped += 1;
-                    summary.bytes_after = summary.bytes_after.saturating_add(before);
                 }
             }
         }
@@ -793,6 +795,7 @@ pub fn compress_path_tree_wof(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filesystem_ntfs::is_ntfs_or_wof_compressed;
 
     #[test]
     fn compress_file_lzx_handles_compressible_file_and_missing_path() {

@@ -694,27 +694,49 @@ static REFS_DRIVE_CACHE: [std::sync::atomic::AtomicU8; 26] =
 #[must_use]
 pub fn is_refs_volume_path(path: &Path) -> bool {
     use std::sync::atomic::Ordering;
+    if let Some(s) = path.as_os_str().to_str() {
+        let clean = s.strip_prefix(NT_EXTENDED_PREFIX).unwrap_or(s);
+        let b = clean.as_bytes();
+        let is_plain_root = (b.len() == 2 || (b.len() == 3 && matches!(b[2], b'\\' | b'/')))
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':';
+        if is_plain_root {
+            let drv_upper = b[0].to_ascii_uppercase();
+            let idx = (drv_upper - b'A') as usize;
+            match REFS_DRIVE_CACHE[idx].load(Ordering::Relaxed) {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
+            let root_w = [u16::from(drv_upper), u16::from(b':'), u16::from(b'\\'), 0];
+            let is_refs = query_vol_fs_is_refs(&root_w);
+            REFS_DRIVE_CACHE[idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
+            return is_refs;
+        }
+    }
+
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let path_w = to_wide_nul(&abs);
+    let mut path_w = maint_core::global_u16_scratch_pool().acquire();
+    to_wide_nul_into(&abs.to_string_lossy(), &mut path_w);
     let mut vol_buf = [0u16; MAX_PATH as usize + 16];
     // SAFETY: `path_w` is NUL-terminated UTF-16 path; `vol_buf` receives volume mount root (including `C:\Mount\`).
     let vol_ok = unsafe {
         GetVolumePathNameW(path_w.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32) != 0
     };
+    drop(path_w);
     let vol_end = if vol_ok {
         vol_buf.iter().position(|&c| c == 0).unwrap_or(0)
     } else {
         0
     };
-    let (use_mount_wide, slot_idx_opt): (Vec<u16>, Option<usize>) = if vol_ok && vol_end >= 3 {
+    if vol_ok && vol_end >= 3 {
         let is_plain_drive = vol_end == 3
             && vol_buf[0] < 128
             && (vol_buf[0] as u8).is_ascii_alphabetic()
             && vol_buf[1] == b':' as u16
             && vol_buf[2] == b'\\' as u16;
         let slot = if is_plain_drive {
-            let ch = (vol_buf[0] as u8 as char).to_ascii_uppercase();
-            let idx = (ch as u8 - b'A') as usize;
+            let idx = ((vol_buf[0] as u8).to_ascii_uppercase() - b'A') as usize;
             match REFS_DRIVE_CACHE[idx].load(Ordering::Relaxed) {
                 1 => return false,
                 2 => return true,
@@ -724,31 +746,39 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
         } else {
             None
         };
-        (vol_buf[..=vol_end].to_vec(), slot)
-    } else {
-        let s = abs.to_string_lossy();
-        let clean = s.strip_prefix(NT_EXTENDED_PREFIX).unwrap_or(&s);
-        let b = clean.as_bytes();
-        if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-            return false;
+        let is_refs = query_vol_fs_is_refs(&vol_buf[..=vol_end]);
+        if let Some(slot_idx) = slot {
+            REFS_DRIVE_CACHE[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
         }
-        let drv_upper = (b[0] as char).to_ascii_uppercase();
-        let slot_idx = (drv_upper as u8 - b'A') as usize;
-        match REFS_DRIVE_CACHE[slot_idx].load(Ordering::Relaxed) {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-        (
-            vec![drv_upper as u16, b':' as u16, b'\\' as u16, 0],
-            Some(slot_idx),
-        )
-    };
+        return is_refs;
+    }
+
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(NT_EXTENDED_PREFIX).unwrap_or(&s);
+    let b = clean.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let drv_upper = b[0].to_ascii_uppercase();
+    let slot_idx = (drv_upper - b'A') as usize;
+    match REFS_DRIVE_CACHE[slot_idx].load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let root_w = [u16::from(drv_upper), u16::from(b':'), u16::from(b'\\'), 0];
+    let is_refs = query_vol_fs_is_refs(&root_w);
+    REFS_DRIVE_CACHE[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
+    is_refs
+}
+
+#[inline]
+fn query_vol_fs_is_refs(mount_wide_nul: &[u16]) -> bool {
     let mut fs_buf = [0u16; 32];
-    // SAFETY: `use_mount_wide` is NUL-terminated UTF-16 volume root/mount path; `fs_buf` receives filesystem name.
+    // SAFETY: `mount_wide_nul` is NUL-terminated UTF-16 volume root/mount path; `fs_buf` receives filesystem name.
     let ok = unsafe {
         GetVolumeInformationW(
-            use_mount_wide.as_ptr(),
+            mount_wide_nul.as_ptr(),
             std::ptr::null_mut(),
             0,
             std::ptr::null_mut(),
@@ -758,16 +788,18 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
             fs_buf.len() as u32,
         )
     };
-    let is_refs = if ok == 0 {
-        false
-    } else {
-        let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
-        String::from_utf16_lossy(&fs_buf[..len]).eq_ignore_ascii_case("ReFS")
-    };
-    if let Some(slot_idx) = slot_idx_opt {
-        REFS_DRIVE_CACHE[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
+    if ok == 0 {
+        return false;
     }
-    is_refs
+    let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+    crate::simd_utf16::utf16_eq_ignore_ascii_case(&fs_buf[..len], b"refs")
+}
+
+#[inline]
+fn to_wide_nul_into(s: &str, out: &mut Vec<u16>) {
+    out.clear();
+    out.extend(s.encode_utf16());
+    out.push(0);
 }
 
 fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool) -> DirStats {
@@ -1384,16 +1416,17 @@ pub fn find_dangling_reparse_points(
         return hits;
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut pat_w: Vec<u16> = Vec::with_capacity(260);
     while let Some((dir, depth)) = stack.pop() {
         if hits.len() >= max_hits {
             break;
         }
-        let pat = to_win32_search_pattern(&dir);
+        to_win32_search_pattern_into(&dir, &mut pat_w);
         let mut fd = WIN32_FIND_DATAW::default();
-        // SAFETY: `pat` is NUL-terminated UTF-16 pattern, `fd` is zero-initialized `WIN32_FIND_DATAW`.
+        // SAFETY: `pat_w` is NUL-terminated UTF-16 pattern, `fd` is zero-initialized `WIN32_FIND_DATAW`.
         let h = unsafe {
             FindFirstFileExW(
-                pat.as_ptr(),
+                pat_w.as_ptr(),
                 FindExInfoBasic,
                 (&raw mut fd).cast(),
                 FindExSearchNameMatch,
@@ -1695,17 +1728,51 @@ fn get_physical_file_size_wide(wide_nul: &[u16]) -> Option<u64> {
     Some(((high as u64) << 32) | (low as u64))
 }
 
-/// Query compressed on-disk NTFS size via `GetCompressedFileSizeW`.
+/// Query compressed on-disk NTFS size via `GetCompressedFileSizeW` using a stack fast path for `<= 250` char paths.
 #[must_use]
 pub fn get_physical_file_size(path: &Path) -> Option<u64> {
+    if let Some(s) = path.as_os_str().to_str() {
+        if !s.contains('/') && s.len() <= 250 {
+            let mut buf = [0u16; 260];
+            let mut n = 0usize;
+            let (prefix, tail) = if let Some(unc_tail) = s.strip_prefix(r"\\") {
+                if s.starts_with(NT_EXTENDED_PREFIX) {
+                    ("", s)
+                } else {
+                    (NT_EXTENDED_UNC_PREFIX, unc_tail)
+                }
+            } else if !s.starts_with(NT_EXTENDED_PREFIX) && s.len() >= 2 && s.as_bytes()[1] == b':'
+            {
+                (NT_EXTENDED_PREFIX, s)
+            } else {
+                ("", s)
+            };
+            let mut fit = true;
+            for u in prefix.encode_utf16().chain(tail.encode_utf16()) {
+                if n >= 259 {
+                    fit = false;
+                    break;
+                }
+                buf[n] = u;
+                n += 1;
+            }
+            if fit {
+                buf[n] = 0;
+                return get_physical_file_size_wide(&buf[..=n]);
+            }
+        }
+    }
     let mut w = maint_core::global_u16_scratch_pool().acquire();
     to_extended_wide_into(path, &mut w);
     get_physical_file_size_wide(&w)
 }
 
-/// Detect whether file uses NTFS compression or WOF (`LZX` / compact.exe `/exe:*`) backing.
+/// Detect whether file uses NTFS compression or WOF using caller-provided `dwFileAttributes` to avoid extra `stat`.
 #[must_use]
-pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
+pub fn is_ntfs_or_wof_compressed_with_attrs(path: &Path, known_attrs: Option<u32>) -> bool {
+    if known_attrs.is_some_and(|a| (a & FILE_ATTRIBUTE_COMPRESSED) != 0) {
+        return true;
+    }
     let w = to_extended_wide(path);
     // SAFETY: opens file metadata handle with zero data-lock share conflict.
     let h = unsafe {
@@ -1745,12 +1812,21 @@ pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
     {
         return true;
     }
+    if known_attrs.is_some() {
+        return false;
+    }
     std::fs::metadata(path)
         .map(|m| {
             use std::os::windows::fs::MetadataExt;
             (m.file_attributes() & FILE_ATTRIBUTE_COMPRESSED) != 0
         })
         .unwrap_or(false)
+}
+
+/// Detect whether file uses NTFS compression or WOF (`LZX` / compact.exe `/exe:*`) backing.
+#[must_use]
+pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
+    is_ntfs_or_wof_compressed_with_attrs(path, None)
 }
 
 fn lexically_normalize_abs(path: &Path) -> std::io::Result<PathBuf> {

@@ -139,25 +139,25 @@ pub fn save_maint_boot_snapshot_entry(
     let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_BOOT_SNAPSHOTS);
     with_named_mutex(&mtx_name, 1500, || {
         let mut raw_lines: Vec<String> = Vec::new();
-        let mut by_boot: BTreeMap<String, Value> = BTreeMap::new();
+        let mut by_boot: BTreeMap<i64, (String, Value)> = BTreeMap::new();
 
         let mut insert_row = |mut row: Value| {
             let b_iso = format_boot_iso(row.get("bootTimeUtc"));
             if b_iso.is_empty() {
                 return;
             }
-            let b_dt = parse_utc_flex(&b_iso);
-            // Cluster +/-60s bootTimeUtc jitter (GetTickCount64 / fast-startup variance) into a single canonical row.
-            let existing_key = b_dt.and_then(|dt| {
-                by_boot.keys().find_map(|k| {
-                    let kdt = parse_utc_flex(k)?;
-                    let diff = (dt - kdt).num_seconds().abs();
-                    (diff <= 60).then(|| k.clone())
-                })
-            });
-            let target_key = existing_key.unwrap_or_else(|| b_iso.clone());
+            let Some(b_dt) = parse_utc_flex(&b_iso) else {
+                return;
+            };
+            let ts = b_dt.timestamp();
+            // Cluster +/-60s bootTimeUtc jitter (GetTickCount64 / fast-startup variance) in O(log N) via BTreeMap range.
+            let existing_ts = by_boot.range((ts - 60)..=(ts + 60)).next().map(|(&k, _)| k);
+            let cluster_ts = existing_ts.unwrap_or(ts);
+            let target_iso = existing_ts
+                .and_then(|k| by_boot.get(&k).map(|(iso, _)| iso.clone()))
+                .unwrap_or(b_iso);
             if let Some(obj) = row.as_object_mut() {
-                obj.insert("bootTimeUtc".to_owned(), Value::String(target_key.clone()));
+                obj.insert("bootTimeUtc".to_owned(), Value::String(target_iso.clone()));
                 if obj.contains_key("capturedAt") {
                     let cap_iso = format_boot_iso(obj.get("capturedAt"));
                     if !cap_iso.is_empty() {
@@ -165,12 +165,12 @@ pub fn save_maint_boot_snapshot_entry(
                     }
                 }
             }
-            match by_boot.remove(&target_key) {
-                Some(cur) => {
-                    by_boot.insert(target_key, merge_boot_snapshot_rows(cur, row));
+            match by_boot.remove(&cluster_ts) {
+                Some((iso, cur)) => {
+                    by_boot.insert(cluster_ts, (iso, merge_boot_snapshot_rows(cur, row)));
                 }
                 None => {
-                    by_boot.insert(target_key, row);
+                    by_boot.insert(cluster_ts, (target_iso, row));
                 }
             }
         };
@@ -190,7 +190,7 @@ pub fn save_maint_boot_snapshot_entry(
             insert_row(ent.clone());
         }
 
-        let mut ordered: Vec<(String, Value)> = by_boot.into_iter().collect();
+        let mut ordered: Vec<(String, Value)> = by_boot.into_values().collect();
         if keep_days > 0 && ordered.len() > max_rows {
             let cut_iso = (Utc::now() - Duration::days(keep_days))
                 .format("%Y-%m-%dT%H:%M:%SZ")
@@ -344,7 +344,11 @@ pub fn invoke_maint_log_retention(
         }
 
         let junk_rx = junk_legacy_rx();
-        for dir_path in [&log_dir, &rep_dir] {
+        let rb_keep_secs = cfg.rollback_backup_keep_days * 86_400;
+        let hot_gz_secs = 86_400i64;
+        let mut loose_root_gzs: Vec<(PathBuf, String, u64, DateTime<Utc>)> = Vec::new();
+        for (dir_idx, dir_path) in [&log_dir, &rep_dir].into_iter().enumerate() {
+            let is_root_log = dir_idx == 0;
             let Ok(rd) = std::fs::read_dir(dir_path) else {
                 continue;
             };
@@ -353,14 +357,8 @@ pub fn invoke_maint_log_retention(
                 if !p.is_file() {
                     continue;
                 }
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                if !matches!(ext, "log" | "md" | "txt" | "json" | "jsonl") {
-                    continue;
-                }
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if is_prot(name) {
-                    continue;
-                }
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 let Ok(meta) = ent.metadata() else { continue };
                 let mt_utc = meta
                     .modified()
@@ -368,6 +366,38 @@ pub fn invoke_maint_log_retention(
                     .unwrap_or(now_utc);
                 let age_secs = (now_utc - mt_utc).num_seconds();
                 let f_len = meta.len();
+
+                if is_root_log && name.starts_with("boot-opt-backup-") {
+                    if ext == "json" && age_secs > comp_secs {
+                        if let Ok(Some((_, sv))) = compress_file_to_gz(&p, true) {
+                            compressed += 1;
+                            saved_bytes += sv;
+                        }
+                    } else if ext == "gz"
+                        && age_secs > rb_keep_secs
+                        && std::fs::remove_file(&p).is_ok()
+                    {
+                        reclaimed += 1;
+                        saved_bytes += f_len;
+                    }
+                    continue;
+                }
+
+                if is_prot(name) {
+                    continue;
+                }
+
+                if is_root_log && ext == "gz" {
+                    if age_secs > hot_gz_secs {
+                        let name_owned = name.to_owned();
+                        loose_root_gzs.push((p, name_owned, f_len, mt_utc));
+                    }
+                    continue;
+                }
+
+                if !matches!(ext, "log" | "md" | "txt" | "json" | "jsonl") {
+                    continue;
+                }
                 if name == "junk-latest.md" || (age_secs > rec_leg_secs && junk_rx.is_match(name)) {
                     if std::fs::remove_file(&p).is_ok() {
                         reclaimed += 1;
@@ -381,41 +411,6 @@ pub fn invoke_maint_log_retention(
                     if let Ok(Some((_, sv))) = compress_file_to_gz(&p, true) {
                         compressed += 1;
                         saved_bytes += sv;
-                    }
-                }
-            }
-        }
-
-        // boot-opt-backup-* retention
-        let rb_keep_secs = cfg.rollback_backup_keep_days * 86_400;
-        if let Ok(rd) = std::fs::read_dir(&log_dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !name.starts_with("boot-opt-backup-") {
-                    continue;
-                }
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                let Ok(meta) = ent.metadata() else { continue };
-                let age_secs = (now_utc
-                    - meta
-                        .modified()
-                        .map(DateTime::<Utc>::from)
-                        .unwrap_or(now_utc))
-                .num_seconds();
-                if ext == "json" && age_secs > comp_secs {
-                    if let Ok(Some((_, sv))) = compress_file_to_gz(&p, true) {
-                        compressed += 1;
-                        saved_bytes += sv;
-                    }
-                } else if ext == "gz" && age_secs > rb_keep_secs {
-                    let f_len = meta.len();
-                    if std::fs::remove_file(&p).is_ok() {
-                        reclaimed += 1;
-                        saved_bytes += f_len;
                     }
                 }
             }
@@ -468,29 +463,11 @@ pub fn invoke_maint_log_retention(
         }
 
         // Consolidate loose rotated/compressed .gz shards from root logs/ (>1d old) into logs/archive/
-        let hot_gz_secs = 86_400i64;
-        if let Ok(rd) = std::fs::read_dir(&log_dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_file() || p.extension().and_then(|s| s.to_str()) != Some("gz") {
-                    continue;
-                }
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if is_prot(name) || name.starts_with("boot-opt-backup-") {
-                    continue;
-                }
-                let Ok(meta) = ent.metadata() else { continue };
-                let mt_utc = meta
-                    .modified()
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or(now_utc);
-                if (now_utc - mt_utc).num_seconds() <= hot_gz_secs {
-                    continue;
-                }
-                let _ = std::fs::create_dir_all(&arch_sub_dir);
-                let dest = arch_sub_dir.join(name);
+        if !loose_root_gzs.is_empty() {
+            let _ = std::fs::create_dir_all(&arch_sub_dir);
+            for (p, name, src_len, mt_utc) in loose_root_gzs {
+                let dest = arch_sub_dir.join(&name);
                 if dest.exists() {
-                    let src_len = meta.len();
                     let dest_meta = std::fs::metadata(&dest).ok();
                     let dest_mt = dest_meta
                         .as_ref()
@@ -511,49 +488,12 @@ pub fn invoke_maint_log_retention(
             }
         }
 
-        // Reclaim expired .gz (7d normal eviction; preserve +-adjacent_days around incident hits up to ceiling)
+        // Single-pass: reclaim expired .gz (7d normal eviction; preserve +-adjacent_days) + collect storage cap state
         let seal_windows = collect_anomaly_seal_windows(&inc_dir, cfg.distill.adjacent_days);
         let seal_ceil_secs = cfg
             .rollback_backup_keep_days
             .max(lc.reclaim_compressed_after_days)
             * 86_400;
-        for gz_dir in [&log_dir, &arch_sub_dir, &rep_dir] {
-            let Ok(rd) = std::fs::read_dir(gz_dir) else {
-                continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_file() || p.extension().and_then(|s| s.to_str()) != Some("gz") {
-                    continue;
-                }
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if is_prot(name) || name.starts_with("boot-opt-backup-") {
-                    continue;
-                }
-                let Ok(meta) = ent.metadata() else { continue };
-                let mt_utc = meta
-                    .modified()
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or(now_utc);
-                let age_secs = (now_utc - mt_utc).num_seconds();
-                let file_day = parse_log_utc_date(&p, mt_utc);
-                let sealed = is_date_sealed_by_anomaly(file_day, &seal_windows);
-                let expired = if sealed {
-                    age_secs > seal_ceil_secs
-                } else {
-                    age_secs > rec_gz_secs
-                };
-                if expired {
-                    let f_len = meta.len();
-                    if std::fs::remove_file(&p).is_ok() {
-                        reclaimed += 1;
-                        saved_bytes += f_len;
-                    }
-                }
-            }
-        }
-
-        // Storage cap enforcement on non-protected .gz archives (evict unsealed oldest first, sealed last)
         let max_cap_bytes = (lc.max_total_storage_mb * 1_048_576.0) as u64;
         let mut all_stored: Vec<(bool, std::time::SystemTime, u64, PathBuf)> = Vec::new();
         let mut cur_sum = 0u64;
@@ -568,15 +508,32 @@ pub fn invoke_maint_log_retention(
                 }
                 let Ok(meta) = ent.metadata() else { continue };
                 let len = meta.len();
-                cur_sum = cur_sum.saturating_add(len);
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 let is_gz = p.extension().and_then(|s| s.to_str()) == Some("gz");
                 if is_gz && !is_prot(name) {
                     let mt = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                     let mt_utc = DateTime::<Utc>::from(mt);
-                    let sealed =
-                        is_date_sealed_by_anomaly(parse_log_utc_date(&p, mt_utc), &seal_windows);
+                    let file_day = parse_log_utc_date(&p, mt_utc);
+                    let sealed = is_date_sealed_by_anomaly(file_day, &seal_windows);
+                    if !name.starts_with("boot-opt-backup-") {
+                        let age_secs = (now_utc - mt_utc).num_seconds();
+                        let expired = if sealed {
+                            age_secs > seal_ceil_secs
+                        } else {
+                            age_secs > rec_gz_secs
+                        };
+                        if expired {
+                            if std::fs::remove_file(&p).is_ok() {
+                                reclaimed += 1;
+                                saved_bytes += len;
+                            }
+                            continue;
+                        }
+                    }
+                    cur_sum = cur_sum.saturating_add(len);
                     all_stored.push((sealed, mt, len, p));
+                } else {
+                    cur_sum = cur_sum.saturating_add(len);
                 }
             }
         }

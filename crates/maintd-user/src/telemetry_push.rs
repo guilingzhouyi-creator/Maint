@@ -12,8 +12,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_SSE_CLIENTS: usize = 8;
 const MAX_HTTP_CONNS: usize = 32;
@@ -40,6 +40,18 @@ pub struct PushRuntimeState {
     pub latest_seq: AtomicU64,
     pub active_sse_clients: AtomicUsize,
     pub active_http_conns: AtomicUsize,
+    pub push_wake: (Mutex<u64>, Condvar),
+}
+
+fn read_stream_file_sig(out_dir: &std::path::Path) -> Option<(u64, u128)> {
+    let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
+    let meta = std::fs::metadata(&stream_p).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_ns))
 }
 
 fn generate_boot_bearer_token() -> String {
@@ -71,7 +83,7 @@ pub struct PushBusRuntime {
     shared: Arc<PushRuntimeState>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
-    last_cfg_json: String,
+    last_cfg: TelemetryDigestCfg,
 }
 
 impl PushBusRuntime {
@@ -91,15 +103,15 @@ impl PushBusRuntime {
             latest_seq: AtomicU64::new(initial_seq),
             active_sse_clients: AtomicUsize::new(0),
             active_http_conns: AtomicUsize::new(0),
+            push_wake: (Mutex::new(0), Condvar::new()),
         });
         let stop = Arc::new(AtomicBool::new(false));
-        let last_cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
 
         let mut rt = Self {
             shared,
             stop,
             worker: None,
-            last_cfg_json,
+            last_cfg: cfg.clone(),
         };
         if cfg.enabled && cfg.push.enabled && (cfg.push.sse_enabled || cfg.push.named_pipe_enabled)
         {
@@ -109,11 +121,10 @@ impl PushBusRuntime {
     }
 
     pub fn reconcile(&mut self, cfg: &TelemetryDigestCfg) {
-        let next_json = serde_json::to_string(cfg).unwrap_or_default();
-        if next_json == self.last_cfg_json {
+        if cfg == &self.last_cfg {
             return;
         }
-        self.last_cfg_json = next_json;
+        self.last_cfg = cfg.clone();
         self.stop_worker();
         if let Ok(mut w) = self.shared.cfg.write() {
             *w = cfg.clone();
@@ -166,6 +177,10 @@ impl PushBusRuntime {
             ) {
                 if outcome.emitted {
                     self.shared.latest_seq.store(outcome.seq, Ordering::Relaxed);
+                    if let Ok(mut gen) = self.shared.push_wake.0.lock() {
+                        *gen = gen.wrapping_add(1);
+                        self.shared.push_wake.1.notify_all();
+                    }
                 }
             }
         }
@@ -198,6 +213,10 @@ impl PushBusRuntime {
 
     fn stop_worker(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(mut gen) = self.shared.push_wake.0.lock() {
+            *gen = gen.wrapping_add(1);
+            self.shared.push_wake.1.notify_all();
+        }
         if let Some(jh) = self.worker.take() {
             let _ = jh.join();
         }
@@ -258,6 +277,7 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
     };
 
     let mut pipe_last_seq = read_latest_push_seq(&shared.out_dir);
+    let mut last_stream_sig = read_stream_file_sig(&shared.out_dir);
     let mut last_seq_poll = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if let Some(ref l) = listener {
@@ -278,19 +298,29 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
             }
         }
         if last_seq_poll.elapsed() >= Duration::from_millis(800) {
-            let cur_seq = read_latest_push_seq(&shared.out_dir);
-            shared.latest_seq.store(cur_seq, Ordering::Relaxed);
-            if let Some(ref mut ps) = pipe_srv {
-                let _ = ps.poll_connected();
-                if cur_seq > pipe_last_seq {
-                    let missed = read_push_stream_since(&shared.out_dir, pipe_last_seq, 32);
-                    for ev in missed {
-                        if let Ok(line) = serde_json::to_string(&ev) {
-                            let _ = ps.try_push_line(&line);
+            let cur_sig = read_stream_file_sig(&shared.out_dir);
+            if cur_sig != last_stream_sig {
+                last_stream_sig = cur_sig;
+                let cur_seq = read_latest_push_seq(&shared.out_dir);
+                shared.latest_seq.store(cur_seq, Ordering::Relaxed);
+                if let Some(ref mut ps) = pipe_srv {
+                    let _ = ps.poll_connected();
+                    if cur_seq > pipe_last_seq {
+                        let missed = read_push_stream_since(&shared.out_dir, pipe_last_seq, 32);
+                        for ev in missed {
+                            if let Ok(line) = serde_json::to_string(&ev) {
+                                let _ = ps.try_push_line(&line);
+                            }
+                            pipe_last_seq = pipe_last_seq.max(ev.maintseq);
                         }
-                        pipe_last_seq = pipe_last_seq.max(ev.maintseq);
                     }
                 }
+                if let Ok(mut gen) = shared.push_wake.0.lock() {
+                    *gen = gen.wrapping_add(1);
+                    shared.push_wake.1.notify_all();
+                }
+            } else if let Some(ref mut ps) = pipe_srv {
+                let _ = ps.poll_connected();
             }
             last_seq_poll = Instant::now();
         }
@@ -352,6 +382,8 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
         }
     }
     let _conn_guard = HttpConnGuard(Arc::clone(&shared));
+    // Windows Winsock accepted sockets inherit listener non-blocking mode; restore blocking before setting timeouts to avoid a 100% CPU WouldBlock spin.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Some(req_txt) = read_http_request_head(&mut stream) else {
@@ -609,19 +641,34 @@ fn serve_sse_stream(
 
     let mut cursor = last_event_id.unwrap_or(0);
     let mut last_hb = Instant::now();
+    let mut last_stream_sig: Option<(u64, u128)> = None;
+    let mut first_pass = true;
+    let mut seen_wake_gen = shared.push_wake.0.lock().map(|g| *g).unwrap_or(0);
     while !stop.load(Ordering::Acquire) {
-        let frames = read_push_stream_since(&shared.out_dir, cursor, 64);
-        for ev in frames {
-            cursor = cursor.max(ev.maintseq);
-            let data = serde_json::to_string(&ev).unwrap_or_default();
-            let frame = format!(
-                "id: {}\nevent: {}\ndata: {}\n\n",
-                ev.maintseq, ev.event_type, data
-            );
-            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                return;
+        let cur_sig = read_stream_file_sig(&shared.out_dir);
+        let cur_gen = shared
+            .push_wake
+            .0
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(seen_wake_gen);
+        if first_pass || cur_sig != last_stream_sig || cur_gen != seen_wake_gen {
+            first_pass = false;
+            last_stream_sig = cur_sig;
+            seen_wake_gen = cur_gen;
+            let frames = read_push_stream_since(&shared.out_dir, cursor, 64);
+            for ev in frames {
+                cursor = cursor.max(ev.maintseq);
+                let data = serde_json::to_string(&ev).unwrap_or_default();
+                let frame = format!(
+                    "id: {}\nevent: {}\ndata: {}\n\n",
+                    ev.maintseq, ev.event_type, data
+                );
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    return;
+                }
+                last_hb = Instant::now();
             }
-            last_hb = Instant::now();
         }
         if last_hb.elapsed() >= Duration::from_secs(15) {
             if stream.write_all(b": heartbeat\n\n").is_err() || stream.flush().is_err() {
@@ -629,7 +676,16 @@ fn serve_sse_stream(
             }
             last_hb = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if let Ok(guard) = shared.push_wake.0.lock() {
+            if *guard == seen_wake_gen && !stop.load(Ordering::Acquire) {
+                let _ = shared
+                    .push_wake
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(500));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 }
 
@@ -734,6 +790,24 @@ mod tests {
             let mut r4 = String::new();
             let _ = s4.read_to_string(&mut r4);
             assert!(r4.contains("resourceMetrics"));
+        }
+
+        // 3. Delayed + split client writes must wait cleanly in blocking mode rather than failing/spinning.
+        if let Ok(mut s5) = TcpStream::connect(host_port) {
+            std::thread::sleep(Duration::from_millis(120));
+            let part1 = b"GET /v1/telemetry/health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+            let part2 = format!("Authorization: Bearer {tok}\r\n\r\n");
+            let _ = s5.write_all(part1);
+            let _ = s5.flush();
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = s5.write_all(part2.as_bytes());
+            let _ = s5.flush();
+            let mut r5 = String::new();
+            let _ = s5.read_to_string(&mut r5);
+            assert!(
+                r5.contains("200 OK"),
+                "delayed chunked request failed: {r5}"
+            );
         }
     }
 }

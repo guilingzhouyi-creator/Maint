@@ -127,7 +127,11 @@ impl FileSystemPort for StdFileSystemPort {
         })?;
         let mut out = Vec::new();
         for ent in rd.flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(ent.path()) else {
+            #[cfg(windows)]
+            let meta_res = ent.metadata();
+            #[cfg(not(windows))]
+            let meta_res = std::fs::symlink_metadata(ent.path());
+            let Ok(meta) = meta_res else {
                 continue;
             };
             if meta.file_type().is_symlink() {

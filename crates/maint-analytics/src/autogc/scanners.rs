@@ -355,10 +355,11 @@ fn dir_has_leaf_project_marker(dir: &Path) -> bool {
         .any(|spec| spec.manifest_names.iter().any(|m| dir.join(m).is_file()))
 }
 
-fn parse_cargo_pkg_name(mf: &Path, fallback: &str) -> String {
+fn parse_cargo_manifest_info(mf: &Path, fallback: &str) -> (String, bool) {
     let Ok(raw) = fs::read_to_string(mf) else {
-        return fallback.to_owned();
+        return (fallback.to_owned(), false);
     };
+    let is_ws = raw.contains("[workspace]");
     let mut in_pkg = false;
     for line in raw.lines() {
         let tr = line.trim();
@@ -370,12 +371,12 @@ fn parse_cargo_pkg_name(mf: &Path, fallback: &str) -> String {
             if let Some((_, rhs)) = tr.split_once('=') {
                 let clean = rhs.trim().trim_matches('"').trim_matches('\'');
                 if !clean.is_empty() {
-                    return clean.to_owned();
+                    return (clean.to_owned(), is_ws);
                 }
             }
         }
     }
-    fallback.to_owned()
+    (fallback.to_owned(), is_ws)
 }
 
 fn file_age_days(p: &Path) -> f64 {
@@ -645,10 +646,10 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(spec.ecosystem);
-        let pkg_name = if spec.ecosystem == "rust" {
-            parse_cargo_pkg_name(&mf_path, fallback)
+        let (pkg_name, is_ws) = if spec.ecosystem == "rust" {
+            parse_cargo_manifest_info(&mf_path, fallback)
         } else {
-            fallback.to_owned()
+            (fallback.to_owned(), false)
         };
         let artifact_dirs = spec
             .artifact_dirs
@@ -656,13 +657,6 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             .map(|d| parent.join(d))
             .filter(|p| p.is_dir())
             .collect();
-        let is_ws = if spec.ecosystem == "rust" {
-            fs::read_to_string(&mf_path)
-                .map(|s| s.contains("[workspace]"))
-                .unwrap_or(false)
-        } else {
-            false
-        };
         projects.push(DiscoveredProject {
             ecosystem: spec.ecosystem,
             pkg_name,
@@ -677,13 +671,12 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
     projects
 }
 
-pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<LiveCargoProject> {
-    let rust_projs: Vec<DiscoveredProject> = discover_dev_projects_kondo(policy, home)
-        .into_iter()
-        .filter(|p| p.ecosystem == "rust")
-        .collect();
-    let mut out: Vec<LiveCargoProject> = rust_projs
+pub(super) fn build_live_cargo_projects_from(
+    discovered: &[DiscoveredProject],
+) -> Vec<LiveCargoProject> {
+    let mut out: Vec<LiveCargoProject> = discovered
         .iter()
+        .filter(|p| p.ecosystem == "rust")
         .map(|p| {
             let norm = maint_core::config::normalize_win_path(&p.root_dir).to_ascii_lowercase();
             let mut members = HashSet::new();
@@ -719,6 +712,10 @@ pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<
         }
     }
     out
+}
+
+pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<LiveCargoProject> {
+    build_live_cargo_projects_from(&discover_dev_projects_kondo(policy, home))
 }
 
 fn collect_crates_from_profile_dir(profile_dir: &Path, seen: &mut HashSet<String>) {
@@ -866,22 +863,23 @@ fn match_root_from_dep_files(
         })
 }
 
-pub(super) fn resolve_bucket_workspace_hint(
+pub(super) fn resolve_bucket_workspace_hint_with_crates(
     bucket: &Path,
     projects: &[LiveCargoProject],
     dev_drive_low: Option<&str>,
-) -> Option<(String, PathBuf)> {
+) -> (Option<(String, PathBuf)>, Vec<String>) {
     if projects.is_empty() {
-        return None;
+        return (None, bucket_top_level_crates(bucket));
     }
     if let Some(hit) = match_root_from_dep_files(bucket, projects, dev_drive_low) {
-        return Some(hit);
+        return (Some(hit), Vec::new());
     }
-    let crates_set: HashSet<String> = bucket_top_level_crates(bucket).into_iter().collect();
-    if crates_set.is_empty() {
-        return None;
+    let crates_vec = bucket_top_level_crates(bucket);
+    if crates_vec.is_empty() {
+        return (None, Vec::new());
     }
-    projects
+    let crates_set: HashSet<&str> = crates_vec.iter().map(String::as_str).collect();
+    let matched = projects
         .iter()
         .filter_map(|proj| {
             let hits = proj
@@ -892,7 +890,21 @@ pub(super) fn resolve_bucket_workspace_hint(
             (hits > 0).then_some((hits, proj.is_workspace, proj))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, _, p)| (p.pkg_name.clone(), p.root_dir.clone()))
+        .map(|(_, _, p)| (p.pkg_name.clone(), p.root_dir.clone()));
+    if matched.is_some() {
+        (matched, Vec::new())
+    } else {
+        (None, crates_vec)
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn resolve_bucket_workspace_hint(
+    bucket: &Path,
+    projects: &[LiveCargoProject],
+    dev_drive_low: Option<&str>,
+) -> Option<(String, PathBuf)> {
+    resolve_bucket_workspace_hint_with_crates(bucket, projects, dev_drive_low).0
 }
 
 pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateTime<Utc>) {

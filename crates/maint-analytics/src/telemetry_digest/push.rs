@@ -71,17 +71,107 @@ pub fn read_latest_push_seq(out_dir: &Path) -> u64 {
 
 /// Read CloudEvents v1.0 frames with `maintseq > after_seq` (capped at `limit`) for SSE `Last-Event-ID` or tailing consumers.
 #[must_use]
+/// Read CNCF CloudEvents since `after_seq` by scanning the JSONL tail in bounded chunks.
 pub fn read_push_stream_since(
     out_dir: &Path,
     after_seq: u64,
     limit: usize,
 ) -> Vec<TelemetryCloudEventV1> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let max_items = limit.clamp(1, 500);
     let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    let rows = RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 0).read_all();
-    rows.into_iter()
-        .filter(|e| e.maintseq > after_seq)
-        .take(limit.clamp(1, 500))
-        .collect()
+    let Ok(mut file) = std::fs::File::open(&stream_p) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if file_len == 0 {
+        return Vec::new();
+    }
+
+    const CHUNK_BYTES: u64 = 64 * 1024;
+    let mut pos = file_len;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut rev_events: Vec<TelemetryCloudEventV1> = Vec::new();
+    let mut chunk_buf = Vec::with_capacity(CHUNK_BYTES as usize);
+
+    'chunks: while pos > 0 {
+        let start = pos.saturating_sub(CHUNK_BYTES);
+        let len = (pos - start) as usize;
+        chunk_buf.resize(len, 0);
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut chunk_buf).is_err() {
+            break;
+        }
+        pos = start;
+
+        let mut segment = if carry.is_empty() {
+            std::mem::take(&mut chunk_buf)
+        } else {
+            let mut joined = Vec::with_capacity(len + carry.len());
+            joined.extend_from_slice(&chunk_buf);
+            joined.extend_from_slice(&carry);
+            carry.clear();
+            joined
+        };
+
+        let search_from = if pos > 0 {
+            match segment.iter().position(|&b| b == b'\n') {
+                Some(nl_idx) => {
+                    carry.extend_from_slice(&segment[..nl_idx]);
+                    nl_idx + 1
+                }
+                None => {
+                    carry = segment;
+                    continue;
+                }
+            }
+        } else {
+            0
+        };
+
+        for raw in segment[search_from..].rsplit(|&b| b == b'\n') {
+            let mut trimmed = raw;
+            if let Some(&b'\r') = trimmed.last() {
+                trimmed = &trimmed[..trimmed.len() - 1];
+            }
+            if pos == 0 {
+                trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+            }
+            if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_slice::<TelemetryCloudEventV1>(trimmed) else {
+                continue;
+            };
+            if ev.maintseq <= after_seq {
+                break 'chunks;
+            }
+            rev_events.push(ev);
+        }
+        segment.clear();
+        chunk_buf = segment;
+    }
+
+    if !carry.is_empty() {
+        let mut trimmed = carry.as_slice();
+        if let Some(&b'\r') = trimmed.last() {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        }
+        trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+        if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+            if let Ok(ev) = serde_json::from_slice::<TelemetryCloudEventV1>(trimmed) {
+                if ev.maintseq > after_seq {
+                    rev_events.push(ev);
+                }
+            }
+        }
+    }
+
+    rev_events.reverse();
+    rev_events.truncate(max_items);
+    rev_events
 }
 
 fn normalize_ce_type(raw: &str) -> String {
@@ -252,4 +342,57 @@ pub fn emit_telemetry_push_event(
         otlp_attempted: otlp_att,
         otlp_succeeded: otlp_ok,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_push_stream_since_tail_scan_respects_after_seq_and_limit() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let stream_p = OutPaths::new(td.path()).telemetry_push_stream_jsonl();
+        if let Some(par) = stream_p.parent() {
+            let _ = std::fs::create_dir_all(par);
+        }
+        let mut lines = String::with_capacity(64 * 1024);
+        for seq in 1..=350u64 {
+            let ev = TelemetryCloudEventV1 {
+                specversion: "1.0".to_owned(),
+                id: format!("ce-{seq:04}"),
+                source: "urn:maint:host-kernel".to_owned(),
+                event_type: "dev.maint.telemetry.digest.ready.v1".to_owned(),
+                subject: format!("subject-padding-{}", "x".repeat(160)),
+                time: "2026-12-06T00:00:00Z".to_owned(),
+                datacontenttype: "application/json".to_owned(),
+                dataschema: "maint://telemetry/schema".to_owned(),
+                maintseq: seq,
+                data: TelemetryCloudEventDataV1 {
+                    window_kind: "1h".to_owned(),
+                    window_label: "last 1h".to_owned(),
+                    kpis: Default::default(),
+                    series_ids: vec!["cpu".to_owned()],
+                    delta_highlights: vec!["ok".to_owned()],
+                },
+            };
+            if let Ok(js) = serde_json::to_string(&ev) {
+                lines.push_str(&js);
+                lines.push('\n');
+            }
+        }
+        assert!(std::fs::write(&stream_p, lines).is_ok());
+
+        let got_tail = read_push_stream_since(td.path(), 346, 50);
+        assert_eq!(
+            got_tail.iter().map(|e| e.maintseq).collect::<Vec<_>>(),
+            vec![347, 348, 349, 350]
+        );
+        assert!(read_push_stream_since(td.path(), 350, 50).is_empty());
+
+        let got_limited = read_push_stream_since(td.path(), 10, 5);
+        assert_eq!(
+            got_limited.iter().map(|e| e.maintseq).collect::<Vec<_>>(),
+            vec![11, 12, 13, 14, 15]
+        );
+    }
 }

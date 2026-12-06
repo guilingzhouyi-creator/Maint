@@ -103,16 +103,17 @@ pub struct EnrichedDormantArtifact {
 
 /// Inspect non-Rust & custom build artifacts while enforcing `GcRootsIndex`, `protect_if_present`,
 /// and `pnpm`/`uv` external hardlink (`nNumberOfLinks > 1`) accounting so CAS stores aren't over-counted.
+/// Evaluate dormant non-Rust project artifacts against a pre-discovered kondo project slice.
 #[must_use]
-pub fn evaluate_ecosystem_artifacts(
+pub fn evaluate_ecosystem_artifacts_with_projects(
     policy: &Policy,
     home: &Path,
+    projects: &[DiscoveredProject],
     default_min_age_days: f64,
     default_min_bytes: u64,
     include_non_auto: bool,
 ) -> (Vec<EnrichedDormantArtifact>, usize) {
-    let projects = discover_dev_projects_kondo(policy, home);
-    let gc_roots = GcRootsIndex::build(policy, home, &projects);
+    let gc_roots = GcRootsIndex::build(policy, home, projects);
     let root_count = gc_roots.root_count();
 
     let mut items = Vec::new();
@@ -139,8 +140,8 @@ pub fn evaluate_ecosystem_artifacts(
             continue;
         }
 
-        for dir in proj.artifact_dirs {
-            if !dir.is_dir() || policy.is_protected_path(&dir) || gc_roots.is_protected(&dir) {
+        for dir in &proj.artifact_dirs {
+            if !dir.is_dir() || policy.is_protected_path(dir) || gc_roots.is_protected(dir) {
                 continue;
             }
             if let Some(cs) = custom_spec {
@@ -152,18 +153,18 @@ pub fn evaluate_ecosystem_artifacts(
                     continue;
                 }
             }
-            let (age_days, _) = latest_write_age_days(&dir, 2);
+            let (age_days, _) = latest_write_age_days(dir, 2);
             if age_days < min_age {
                 continue;
             }
 
-            let stats = get_dir_stats_kernel_simple(&dir, true);
+            let stats = get_dir_stats_kernel_simple(dir, true);
             if stats.logical_bytes < min_bytes {
                 continue;
             }
 
             let cas_sample = if matches!(proj.ecosystem, "node" | "python") {
-                sample_dir_hardlink_sharing(&dir, 24)
+                sample_dir_hardlink_sharing(dir, 24)
             } else {
                 Default::default()
             };
@@ -207,7 +208,7 @@ pub fn evaluate_ecosystem_artifacts(
             items.push(EnrichedDormantArtifact {
                 ecosystem: proj.ecosystem,
                 pkg_name: proj.pkg_name.clone(),
-                path: dir,
+                path: dir.clone(),
                 logical_bytes: stats.logical_bytes,
                 effective_reclaimable_bytes: effective_recl,
                 age_days,
@@ -219,6 +220,25 @@ pub fn evaluate_ecosystem_artifacts(
     }
     items.sort_by_key(|a| std::cmp::Reverse(a.effective_reclaimable_bytes));
     (items, root_count)
+}
+
+#[must_use]
+pub fn evaluate_ecosystem_artifacts(
+    policy: &Policy,
+    home: &Path,
+    default_min_age_days: f64,
+    default_min_bytes: u64,
+    include_non_auto: bool,
+) -> (Vec<EnrichedDormantArtifact>, usize) {
+    let projects = discover_dev_projects_kondo(policy, home);
+    evaluate_ecosystem_artifacts_with_projects(
+        policy,
+        home,
+        &projects,
+        default_min_age_days,
+        default_min_bytes,
+        include_non_auto,
+    )
 }
 
 /// Candidate Cargo `.rustc_info.json` / `.fingerprint` stale-toolchain build dir (`cargo-sweep` inspired).
@@ -317,9 +337,10 @@ fn rustc_info_matches_installed(info_raw: &str, installed: &BTreeSet<String>) ->
 /// Detect `<dev_root>\cargo-build\**` or `<project>\target` directories whose `.rustc_info.json`
 /// references an uninstalled/superseded Rust compiler version and have gone idle (`>= min_age_days`).
 #[must_use]
-pub fn scan_dead_rust_toolchain_artifacts(
+pub fn scan_dead_rust_toolchain_artifacts_with_projects(
     policy: &Policy,
     home: &Path,
+    projects: &[DiscoveredProject],
     min_age_days: f64,
     min_bytes: u64,
 ) -> Vec<DeadToolchainBuildHit> {
@@ -330,11 +351,11 @@ pub fn scan_dead_rust_toolchain_artifacts(
     }
 
     let mut roots_to_check: Vec<PathBuf> = Vec::new();
-    for proj in discover_dev_projects_kondo(policy, home) {
+    for proj in projects {
         if proj.ecosystem == "rust" {
-            for ad in proj.artifact_dirs {
+            for ad in &proj.artifact_dirs {
                 if ad.is_dir() {
-                    roots_to_check.push(ad);
+                    roots_to_check.push(ad.clone());
                 }
             }
         }
@@ -385,6 +406,23 @@ pub fn scan_dead_rust_toolchain_artifacts(
     }
     hits.sort_by_key(|h| std::cmp::Reverse(h.bytes));
     hits
+}
+
+#[must_use]
+pub fn scan_dead_rust_toolchain_artifacts(
+    policy: &Policy,
+    home: &Path,
+    min_age_days: f64,
+    min_bytes: u64,
+) -> Vec<DeadToolchainBuildHit> {
+    let projects = discover_dev_projects_kondo(policy, home);
+    scan_dead_rust_toolchain_artifacts_with_projects(
+        policy,
+        home,
+        &projects,
+        min_age_days,
+        min_bytes,
+    )
 }
 
 #[cfg(test)]

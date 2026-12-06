@@ -7,6 +7,17 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.4] - 2026-12-06
+
+### Fixed
+- **Daemon Winsock SSE Busy-Spin & Poll Idle Draw (`maintd-user`, `maintd-sys`)**: Restored blocking socket semantics (`stream.set_nonblocking(false)`) before applying timeouts in `maintd-user::telemetry_push::handle_http_conn` so accepted Windows Winsock connections no longer inherit non-blocking mode from the listener and spin inside `WouldBlock` read loops; replaced full `RollingStore::read_all()` SSE tail polling with bounded reverse chunk scans (`read_push_stream_since`) gated by `(file_len, mtime_ns)` metadata signatures and explicit `Condvar` wakeup; replaced JSON config-diff serialization in `PushBusRuntime::reconcile` with direct `PartialEq` comparison; debounced unchanged `reconcile_toolchain_tz_conflicts` checks to 30 seconds; and relaxed the 20-second USN micro-poll clamp when proxy bridge supervision is disabled (`!bridge_enabled`).
+
+### Performance
+- **Low-Syscall Win32 Probes, Single-Pass AutoGC & Zero-Alloc Core Guards (`maint-core`, `maint-win32`, `maint-analytics`)**: Replaced per-candidate path normalization in `Policy` with stack `is_candidate_empty_fast` + `FastHashMap` `PathPrefixTrie` and `(ptr, len)` env bypass; skipped duplicate `RollingStore::append_*` reads (`<= 4 MiB`); avoided redundant `symlink_metadata` lookups in `StdFileSystemPort::read_dir_entries`; added stack `[u16; 260]` fast path for `get_physical_file_size`, drive-root bypass + slice ReFS check, early cheap `meta.len() < min_bytes` & entropy filtering before WOF probing in `compress_path_tree_wof`, lookup-before-alloc `FastHashMap` sampling in `PdhSampler`, and `FastHashMap`/`FastHashSet` indexing in `processes.rs`; shared a single `discover_dev_projects_kondo` sweep and single-pass `Cargo.toml` parse across AutoGC (`cargo_buckets`, dead-toolchain, ecosystem), eliminated triple `EnumWindows` and duplicate log distillation/directory sweeps across `governor`, `logs/distill`, and `logs/retention` (`BTreeMap<i64, _>` O(N log N) boot-snapshot clustering); and batched `supervisor::forward_engine_errors` writes with `VecDeque` + `FastHashSet` dirty-prefix tracking.
+
+### Changed
+- **Repository `.gitignore` Hygiene**: Added workspace-wide ignore coverage in [`.gitignore`](.gitignore) for Rust debug/coverage artifacts, `crates/maint-core/fuzz/{target,corpus,artifacts}`, local `.local.json` configuration overlays, IDE/assistant directories (including `.vscode/`), temporary logs/reports/quarantine folders, and OS metadata files.
+
 ## [0.20.3] - 2026-12-06
 
 ### Security

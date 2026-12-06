@@ -6,9 +6,7 @@ use super::runtime_guards::{
 };
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
-use crate::logs::{
-    invoke_maint_log_distill, invoke_maint_log_retention, save_maint_boot_snapshot_entry,
-};
+use crate::logs::{invoke_maint_log_retention, save_maint_boot_snapshot_entry};
 use crate::memcache::{build_maint_mem_cache_report, save_maint_runtime_trend_entry};
 use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64};
@@ -220,11 +218,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             &mut state,
             opts.dry_run,
         );
+        let visible_pids = query_visible_window_pids();
         let (orphans_pruned, mem_recl_mb, orphan_labels) = prune_orphans_and_idle_daemons(
             &policy,
             &procs_soa,
             &perf_rates.activity_by_pid,
             pwr_idle.foreground_pid,
+            &visible_pids,
             suppress_heavy,
             opts.dry_run,
         );
@@ -257,6 +257,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             &mut state,
             WsTrimExecCtx {
                 foreground_pid: pwr_idle.foreground_pid,
+                visible_pids: &visible_pids,
                 now_iso: &now_iso,
                 pressure_active: ws_pressure,
                 commit_pct: os_mem.commit_pct,
@@ -282,7 +283,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 data: None,
             });
         }
-        let visible_pids = query_visible_window_pids();
         let (eco_throttled_count, eco_restored_count) = govern_idle_eco_qos(
             &policy,
             &procs_soa,
@@ -841,7 +841,6 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     (Utc::now() - DateTime::<Utc>::from(mt)).num_minutes() as f64 >= ld_iv_h * 60.0
                 });
         let log_distill_ran = if !opts.dry_run && need_ld {
-            let _ = invoke_maint_log_distill(Some(&out_dir), opts.main_dir, false);
             let _ = invoke_maint_log_retention(Some(&out_dir), opts.main_dir, false);
             true
         } else {
@@ -921,9 +920,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             }
         }
         let r_burn_gb_day = state.dev_burn_ema_gb_day;
-        let build_busy_now = crate::compute_guard::is_active_build_workload(
-            &maint_win32::memory_pdh::snapshot_process_names(),
-        );
+        let build_busy_now = crate::compute_guard::is_active_build_workload_soa(&procs_soa);
         if !opts.dry_run && policy.autogc.governor_auto_trigger && !hw_eval.defer_autogc {
             let c_free_val = c_free.unwrap_or(999.0);
             let r_size_opt = if policy.autogc.normalized_watermark_mode() == "pct" {

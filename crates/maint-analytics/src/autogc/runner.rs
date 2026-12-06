@@ -1,11 +1,13 @@
 use super::cargo_buckets::{scan_cargo_buckets_into, CargoBucketScanCtx, CargoBucketScanOut};
-use super::ecosystem::{evaluate_ecosystem_artifacts, scan_dead_rust_toolchain_artifacts};
+use super::ecosystem::{
+    evaluate_ecosystem_artifacts_with_projects, scan_dead_rust_toolchain_artifacts_with_projects,
+};
 use super::rules::{build_candidate, CandidateSpec};
 use super::scanners::{
     append_gc_log, collect_sccache_lru_candidates, discover_cargo_registry_src_roots,
-    evaluate_dev_watermark, evaluate_watched_data_drives, latest_write_age_days,
-    prune_gradle_old_versions, scan_dormant_tools, scan_r_drive_breakdown_skip,
-    sccache_cap_for_watermark,
+    discover_dev_projects_kondo, evaluate_dev_watermark, evaluate_watched_data_drives,
+    latest_write_age_days, prune_gradle_old_versions, scan_dormant_tools,
+    scan_r_drive_breakdown_skip, sccache_cap_for_watermark, DiscoveredProject,
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
@@ -571,6 +573,17 @@ fn run_auto_gc_inner(
         id
     };
 
+    let has_safe_custom_markers = policy.custom_project_markers.iter().any(|m| m.safe_auto);
+    let want_eco = opts.include_dormant_scan
+        || eff_autogc.auto_clean_dormant_artifacts
+        || has_safe_custom_markers;
+    let shared_kondo_projects: Vec<DiscoveredProject> =
+        if want_zone(maint_core::rules::ZONE_DEV_DRIVE) || want_eco {
+            discover_dev_projects_kondo(policy, &home)
+        } else {
+            Vec::new()
+        };
+
     // 1. Cargo buckets + parallel DevDrive breakdown + dead compiler fingerprint check
     if want_zone(maint_core::rules::ZONE_DEV_DRIVE) {
         let dev_opt_ref = dev_root_opt.as_deref();
@@ -590,6 +603,7 @@ fn run_auto_gc_inner(
                 dev_tag,
                 watermark: &watermark,
                 cargo_busy,
+                shared_kondo_projects: Some(&shared_kondo_projects),
             };
             let mut scan_out = CargoBucketScanOut {
                 dev_breakdown: &mut local_bd,
@@ -710,9 +724,13 @@ fn run_auto_gc_inner(
         // 3b. Dead uninstalled Rust compiler `.rustc_info.json` artifact detection (`cargo-sweep` inspired)
         let min_tc_days =
             eff_autogc.resolved_cargo_sweep_days(&watermark, opts.force_cargo_sweep) as f64;
-        for dead_tc in
-            scan_dead_rust_toolchain_artifacts(policy, &home, min_tc_days, 128 * 1_048_576)
-        {
+        for dead_tc in scan_dead_rust_toolchain_artifacts_with_projects(
+            policy,
+            &home,
+            &shared_kondo_projects,
+            min_tc_days,
+            128 * 1_048_576,
+        ) {
             let p_str = dead_tc.path.display().to_string();
             if candidates
                 .iter()
@@ -1120,15 +1138,12 @@ fn run_auto_gc_inner(
             }));
         }
     }
-    let has_safe_custom_markers = policy.custom_project_markers.iter().any(|m| m.safe_auto);
-    if opts.include_dormant_scan
-        || eff_autogc.auto_clean_dormant_artifacts
-        || has_safe_custom_markers
-    {
+    if want_eco {
         let include_non_auto = opts.include_dormant_scan;
-        let (eco_hits, _gc_roots_cnt) = evaluate_ecosystem_artifacts(
+        let (eco_hits, _gc_roots_cnt) = evaluate_ecosystem_artifacts_with_projects(
             policy,
             &home,
+            &shared_kondo_projects,
             eff_autogc.resolved_dormant_min_age_days(),
             eff_autogc.resolved_dormant_artifact_min_mb() * 1_048_576,
             include_non_auto,

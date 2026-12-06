@@ -15,7 +15,7 @@ pub struct DistillSummary {
     pub structured_index: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IncidentMeta {
     pub id: String,
@@ -34,7 +34,7 @@ pub struct IncidentMeta {
     pub mtime_utc: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct DistillStatsEntry {
     #[serde(rename = "hitsRaw")]
@@ -45,7 +45,7 @@ pub(super) struct DistillStatsEntry {
     pub(super) updated_utc: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct DistillIndex {
     pub(super) schema: u32,
@@ -57,7 +57,7 @@ pub(super) struct DistillIndex {
     pub(super) extracted_stats: BTreeMap<String, DistillStatsEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct IncidentsIndex {
     pub(super) schema: u32,

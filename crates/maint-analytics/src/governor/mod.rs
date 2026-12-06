@@ -304,7 +304,7 @@ PROCS_BEGIN
         soa.cpu_total_ms.push(1.0);
 
         let act = maint_core::FastHashMap::default();
-        let vis = std::collections::HashSet::new();
+        let vis = maint_core::FastHashSet::default();
         let mut st = super::GovernorState::default();
         // Mismatched creation filetime simulates OS PID recycling -> dropped without touching target.
         st.eco_throttled_pids.push("7777|999".to_owned());

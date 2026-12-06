@@ -1,8 +1,9 @@
 use super::rules::{build_candidate, CandidateSpec};
 use super::runner::{AutoGcCandidate, AutoGcOpts};
 use super::scanners::{
-    bucket_top_level_crates, collect_redundant_incremental_sessions, discover_live_cargo_projects,
-    is_bucket_locked, latest_write_age_days, resolve_bucket_workspace_hint,
+    build_live_cargo_projects_from, collect_redundant_incremental_sessions,
+    discover_live_cargo_projects, is_bucket_locked, latest_write_age_days,
+    resolve_bucket_workspace_hint_with_crates, DiscoveredProject,
 };
 use maint_core::config::{AutoGcCfg, Policy};
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel, KernelDirScanOpts};
@@ -22,6 +23,7 @@ pub(super) struct CargoBucketScanCtx<'a> {
     pub dev_tag: &'a str,
     pub watermark: &'a str,
     pub cargo_busy: bool,
+    pub shared_kondo_projects: Option<&'a [DiscoveredProject]>,
 }
 
 pub(super) struct CargoBucketScanOut<'a> {
@@ -45,11 +47,14 @@ pub(super) fn scan_cargo_buckets_into(
         dev_tag,
         watermark,
         cargo_busy,
+        shared_kondo_projects,
     } = *ctx;
     let dev_breakdown = &mut *out.dev_breakdown;
     let candidates = &mut *out.candidates;
     let sidecar = &mut *out.sidecar;
-    let live_projects = discover_live_cargo_projects(policy, home);
+    let live_projects = shared_kondo_projects
+        .map(build_live_cargo_projects_from)
+        .unwrap_or_else(|| discover_live_cargo_projects(policy, home));
     let Some(cargo_build_root) = dev_root_opt
         .map(|d| d.join("cargo-build"))
         .filter(|p| p.is_dir())
@@ -113,19 +118,17 @@ pub(super) fn scan_cargo_buckets_into(
                         .strip_prefix(&cargo_build_root)
                         .map(|r| r.display().to_string())
                         .unwrap_or_else(|_| bkt.display().to_string());
-                    let matched =
-                        resolve_bucket_workspace_hint(&bkt, &live_projects, dev_low.as_deref());
+                    let (matched, crates_list) = resolve_bucket_workspace_hint_with_crates(
+                        &bkt,
+                        &live_projects,
+                        dev_low.as_deref(),
+                    );
                     let (age_days, _) = latest_write_age_days(&bkt, 2);
                     let is_orphan = matched.is_none() && age_days >= 3.0;
                     let inc_res = if !is_orphan {
                         collect_redundant_incremental_sessions(&bkt, inc_window_h, inc_keep)
                     } else {
                         (0, Vec::new())
-                    };
-                    let crates_list = if matched.is_none() {
-                        bucket_top_level_crates(&bkt)
-                    } else {
-                        Vec::new()
                     };
                     (
                         b_stats.physical_bytes,
@@ -341,7 +344,7 @@ fn push_incremental_prune_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autogc::scanners::LiveCargoProject;
+    use crate::autogc::scanners::{resolve_bucket_workspace_hint, LiveCargoProject};
     use std::collections::HashSet;
 
     #[test]

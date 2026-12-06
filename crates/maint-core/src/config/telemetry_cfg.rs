@@ -5,7 +5,7 @@ pub const DEFAULT_DIGEST_PIPE_NAME: &str = r"\\.\pipe\MaintTelemetryV1";
 pub const DEFAULT_DIGEST_SSE_BIND: &str = "127.0.0.1";
 pub const DEFAULT_DIGEST_SSE_PORT: u16 = 34020;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DigestWebhookSpec {
     pub id: String,
@@ -31,7 +31,7 @@ impl Default for DigestWebhookSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OtlpEndpointSpec {
     pub id: String,
@@ -53,7 +53,7 @@ impl Default for OtlpEndpointSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DigestPushCfg {
     pub enabled: bool,
@@ -181,7 +181,7 @@ impl DigestPushCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetryDigestCfg {
     pub enabled: bool,

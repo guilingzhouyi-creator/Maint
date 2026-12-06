@@ -1,5 +1,7 @@
 use maint_core::config::{expand_env_vars, NetworkProfileCfg, SupervisorPolicyCfg};
-use maint_core::logging::{append_rotating_component_log, rotate_log_file};
+use maint_core::logging::{
+    append_rotating_component_lines, append_rotating_component_log, rotate_log_file,
+};
 use maint_core::pool::global_policy_pool;
 use maint_core::sha256_hex_file;
 use maint_core::sync::write_atomic_utf8;
@@ -285,11 +287,22 @@ pub(crate) fn forward_engine_errors(
     if let Ok(n) = f.read(&mut pooled[..take]) {
         *offset += n as u64;
         let text = String::from_utf8_lossy(&pooled[..n]);
-        for line in text.lines() {
-            let t = line.trim();
-            if !t.is_empty() {
-                append_svc_log(svc_log, "WARN", &format!("[ENGINE] {t}"));
-            }
+        let batch: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("[ENGINE] {t}"))
+            .collect();
+        if !batch.is_empty() {
+            let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+            append_rotating_component_lines(
+                svc_log,
+                "maintd-sys",
+                "WARN",
+                refs,
+                2 * 1024 * 1024,
+                6,
+            );
         }
     }
 }

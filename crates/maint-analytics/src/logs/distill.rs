@@ -63,20 +63,22 @@ pub fn invoke_maint_log_distill(
     with_named_mutex(&mtx_name, 1500, || {
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut seen_stats: HashMap<String, DistillStatsEntry> = HashMap::new();
-        if let Ok(parsed) = maint_core::sync::read_json_no_bom::<DistillIndex>(&idx_path) {
-            for k in parsed.extracted_days {
+        let prev_idx = maint_core::sync::read_json_no_bom::<DistillIndex>(&idx_path).ok();
+        if let Some(ref parsed) = prev_idx {
+            for k in &parsed.extracted_days {
                 seen_keys.insert(k.to_ascii_lowercase());
             }
-            for (k, v) in parsed.extracted_stats {
-                seen_stats.insert(k.to_ascii_lowercase(), v);
+            for (k, v) in &parsed.extracted_stats {
+                seen_stats.insert(k.to_ascii_lowercase(), v.clone());
             }
         }
 
         let mut inc_meta_map: BTreeMap<String, IncidentMeta> = BTreeMap::new();
-        if let Ok(parsed) = maint_core::sync::read_json_no_bom::<IncidentsIndex>(&s_idx_path) {
-            for im in parsed.incidents {
+        let prev_s_idx = maint_core::sync::read_json_no_bom::<IncidentsIndex>(&s_idx_path).ok();
+        if let Some(ref parsed) = prev_s_idx {
+            for im in &parsed.incidents {
                 if !im.id.is_empty() {
-                    inc_meta_map.insert(im.id.to_ascii_lowercase(), im);
+                    inc_meta_map.insert(im.id.to_ascii_lowercase(), im.clone());
                 }
             }
         }
@@ -570,25 +572,43 @@ pub fn invoke_maint_log_distill(
         for (k, v) in seen_stats {
             stats_btree.insert(k, v);
         }
-        let idx_out = DistillIndex {
-            schema: 2,
-            updated_utc: now_iso.clone(),
-            extracted_days,
-            extracted_stats: stats_btree,
-        };
-        let mut idx_json = serde_json::to_string_pretty(&idx_out)?;
-        idx_json.push('\n');
-        write_atomic_utf8(&idx_path, &idx_json)?;
+        let idx_unchanged = idx_path.is_file()
+            && prev_idx.as_ref().is_some_and(|p| {
+                p.schema == 2
+                    && p.extracted_days == extracted_days
+                    && p.extracted_stats == stats_btree
+            });
+        if !idx_unchanged {
+            let idx_out = DistillIndex {
+                schema: 2,
+                updated_utc: now_iso.clone(),
+                extracted_days,
+                extracted_stats: stats_btree,
+            };
+            let mut idx_json = serde_json::to_string_pretty(&idx_out)?;
+            idx_json.push('\n');
+            write_atomic_utf8(&idx_path, &idx_json)?;
+        }
 
-        let s_idx_out = IncidentsIndex {
-            schema: 3,
-            updated_utc: now_iso,
-            total_bundles: live_meta.len(),
-            incidents: live_meta,
-        };
-        let mut s_idx_json = serde_json::to_string_pretty(&s_idx_out)?;
-        s_idx_json.push('\n');
-        write_atomic_utf8(&s_idx_path, &s_idx_json)?;
+        let s_idx_unchanged = s_idx_path.is_file()
+            && prev_s_idx.as_ref().is_some_and(|p| {
+                p.schema == 3 && p.total_bundles == live_meta.len() && p.incidents == live_meta
+            });
+        if s_idx_unchanged {
+            if let Ok(f) = std::fs::File::options().write(true).open(&s_idx_path) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+        } else {
+            let s_idx_out = IncidentsIndex {
+                schema: 3,
+                updated_utc: now_iso,
+                total_bundles: live_meta.len(),
+                incidents: live_meta,
+            };
+            let mut s_idx_json = serde_json::to_string_pretty(&s_idx_out)?;
+            s_idx_json.push('\n');
+            write_atomic_utf8(&s_idx_path, &s_idx_json)?;
+        }
 
         Ok(())
     })?;

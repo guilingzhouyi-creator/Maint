@@ -1,13 +1,14 @@
 //! O(depth) component-wise prefix trie for `policy.protected_prefixes` checks.
 
 use crate::config::{expand_env_vars, normalize_win_path};
-use std::collections::{BTreeSet, HashMap};
+use crate::FastHashMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Default, Clone)]
 struct TrieNode {
     terminal: bool,
-    children: HashMap<String, TrieNode>,
+    children: FastHashMap<String, TrieNode>,
 }
 
 /// Case-insensitive (ASCII-folded) component prefix trie compiled from `Policy.protected_prefixes`.
@@ -17,6 +18,8 @@ pub struct PathPrefixTrie {
     fingerprint: u64,
     non_empty_prefixes: usize,
     watched_env_keys: Vec<String>,
+    raw_ptr: usize,
+    raw_len: usize,
 }
 
 fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -105,11 +108,19 @@ impl PathPrefixTrie {
             fingerprint,
             non_empty_prefixes,
             watched_env_keys,
+            raw_ptr: raw_prefixes.as_ptr() as usize,
+            raw_len: raw_prefixes.len(),
         }
     }
 
     #[must_use]
     pub fn matches_current(&self, raw_prefixes: &[String]) -> bool {
+        if self.watched_env_keys.is_empty()
+            && self.raw_ptr == raw_prefixes.as_ptr() as usize
+            && self.raw_len == raw_prefixes.len()
+        {
+            return true;
+        }
         compute_prefixes_fingerprint(raw_prefixes, &self.watched_env_keys) == self.fingerprint
     }
 

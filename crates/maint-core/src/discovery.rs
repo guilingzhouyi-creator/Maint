@@ -1,4 +1,4 @@
-use crate::config::{expand_env_vars, Policy};
+use crate::config::expand_env_vars;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -111,8 +111,8 @@ pub fn resolve_out_dir_from_home(main_dir: &Path, override_out: Option<&Path>) -
     if let Some(ov) = override_out {
         return PathBuf::from(expand_env_vars(&ov.to_string_lossy()));
     }
-    if let Ok(pol) = Policy::load_from_main_dir(main_dir) {
-        return pol.resolved_output_dir();
+    if let Ok(snap) = crate::pool::global_policy_pool().snapshot_for(main_dir) {
+        return snap.policy.resolved_output_dir();
     }
     if let Ok(localapp) = std::env::var("LOCALAPPDATA") {
         if !localapp.trim().is_empty() {

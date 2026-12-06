@@ -2,7 +2,7 @@ use crate::os_env::with_wide_nul;
 use maint_core::config::RuntimeMonCfg;
 use maint_core::error::{MaintError, Result};
 pub use maint_core::math::round_n;
-use std::collections::HashMap;
+use maint_core::FastHashMap;
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW,
     PdhGetRawCounterValue, PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA,
@@ -64,8 +64,8 @@ pub struct PerfSnapshot {
     pub ctx_switches: i64,
     pub gpu_dedicated_bytes: i64,
     pub gpu_shared_bytes: i64,
-    pub gpu_engine_ticks: HashMap<String, (i64, u64)>,
-    pub disks: HashMap<String, DiskRawSample>,
+    pub gpu_engine_ticks: FastHashMap<String, (i64, u64)>,
+    pub disks: FastHashMap<String, DiskRawSample>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,28 +446,71 @@ pub(crate) fn gpu_engine_bucket(instance_name: &str) -> &str {
     instance_name
 }
 
+fn decode_wide_ptr_ascii_or_string(
+    ptr: *const u16,
+    ascii_buf: &mut [u8; 256],
+) -> std::result::Result<&str, String> {
+    if ptr.is_null() {
+        return Ok("");
+    }
+    let mut len = 0usize;
+    let mut is_ascii = true;
+    while len < 1024 {
+        // SAFETY: `ptr` points to NUL-terminated UTF-16 string inside PDH scratch buffer.
+        let ch = unsafe { *ptr.add(len) };
+        if ch == 0 {
+            break;
+        }
+        if ch < 0x80 && len < ascii_buf.len() {
+            ascii_buf[len] = ch as u8;
+        } else {
+            is_ascii = false;
+            break;
+        }
+        len += 1;
+    }
+    if is_ascii && len < ascii_buf.len() {
+        // SAFETY: all bytes copied into `ascii_buf[..len]` are `< 0x80` (valid ASCII/UTF-8).
+        if let Ok(s) = std::str::from_utf8(&ascii_buf[..len]) {
+            return Ok(s);
+        }
+    }
+    // SAFETY: fallback to full UTF-16 decoding for non-ASCII or `>=256` length names.
+    Err(unsafe { crate::os_env::wide_ptr_to_string(ptr, 1024) })
+}
+
 fn collect_gpu_engine_array(
     ch: PDH_HCOUNTER,
     scratch: &mut Vec<u64>,
-    engines: &mut HashMap<String, (i64, u64)>,
+    engines: &mut FastHashMap<String, (i64, u64)>,
 ) {
+    let mut ascii_buf = [0u8; 256];
     for it in fetch_pdh_array_into(ch, scratch) {
         if it.szName.is_null() {
             continue;
         }
-        // SAFETY: `szName` points to NUL-terminated UTF-16 string stored inside `scratch`.
-        let raw_name = unsafe { crate::os_env::wide_ptr_to_string(it.szName, 1024) };
+        let owned_name;
+        let raw_name = match decode_wide_ptr_ascii_or_string(it.szName, &mut ascii_buf) {
+            Ok(s) => s,
+            Err(s) => {
+                owned_name = s;
+                &owned_name
+            }
+        };
         if raw_name.is_empty() {
             continue;
         }
-        let bucket = gpu_engine_bucket(&raw_name);
+        let bucket = gpu_engine_bucket(raw_name);
         let ts = ((it.RawValue.TimeStamp.dwHighDateTime as u64) << 32)
             | (it.RawValue.TimeStamp.dwLowDateTime as u64);
         let v = it.RawValue.FirstValue.max(0);
-        let entry = engines.entry(bucket.to_owned()).or_insert((0, ts));
-        entry.0 = entry.0.saturating_add(v);
-        if ts > entry.1 {
-            entry.1 = ts;
+        if let Some(entry) = engines.get_mut(bucket) {
+            entry.0 = entry.0.saturating_add(v);
+            if ts > entry.1 {
+                entry.1 = ts;
+            }
+        } else {
+            engines.insert(bucket.to_owned(), (v, ts));
         }
     }
 }
@@ -525,27 +568,38 @@ fn collect_disk_array(
     key: PdhCounterKey,
     ch: PDH_HCOUNTER,
     scratch: &mut Vec<u64>,
-    disks: &mut HashMap<String, DiskRawSample>,
+    disks: &mut FastHashMap<String, DiskRawSample>,
 ) {
+    let mut ascii_buf = [0u8; 256];
     for it in fetch_pdh_array_into(ch, scratch) {
         if it.szName.is_null() {
             continue;
         }
-        // SAFETY: `szName` points to NUL-terminated UTF-16 string stored inside `scratch`.
-        let name = unsafe { crate::os_env::wide_ptr_to_string(it.szName, 1024) };
+        let owned_name;
+        let name = match decode_wide_ptr_ascii_or_string(it.szName, &mut ascii_buf) {
+            Ok(s) => s,
+            Err(s) => {
+                owned_name = s;
+                &owned_name
+            }
+        };
         if name.is_empty() || name == "_Total" {
             continue;
         }
         let ts = ((it.RawValue.TimeStamp.dwHighDateTime as u64) << 32)
             | (it.RawValue.TimeStamp.dwLowDateTime as u64);
-        let entry = if let Some(existing) = disks.get_mut(&name) {
-            existing
-        } else {
-            let key_clone = name.clone();
-            disks.entry(key_clone).or_insert_with(|| DiskRawSample {
-                name,
-                ..Default::default()
-            })
+        if !disks.contains_key(name) {
+            let owned = name.to_owned();
+            disks.insert(
+                owned.clone(),
+                DiskRawSample {
+                    name: owned,
+                    ..Default::default()
+                },
+            );
+        }
+        let Some(entry) = disks.get_mut(name) else {
+            continue;
         };
         entry.ts_100ns = ts;
         match key {

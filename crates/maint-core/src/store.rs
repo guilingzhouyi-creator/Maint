@@ -259,37 +259,61 @@ where
         } else {
             self.max_rows.saturating_add(self.compaction_slack)
         };
+        let mut raw_bytes: Option<Vec<u8>> = None;
         if let Ok(mut f) = File::open(&self.path) {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             if len > 0 {
-                let mut last_byte = [0u8; 1];
-                let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
-                    && f.read_exact(&mut last_byte).is_ok()
-                    && last_byte[0] == b'\n';
-                if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
-                    let mut lf_count = 0usize;
-                    let mut buf = crate::pool::global_io_buffer_pool().acquire();
-                    while let Ok(n) = f.read(&mut buf) {
-                        if n == 0 {
-                            break;
+                // Single read into pooled/reusable vector: counts newlines and avoids double `fs::read` on compaction.
+                let mut content = Vec::new();
+                if len <= 4 * 1024 * 1024 && f.read_to_end(&mut content).is_ok() {
+                    let ends_lf = content.last().copied() == Some(b'\n');
+                    if ends_lf {
+                        let lf_count = memchr::memchr_iter(b'\n', &content).count();
+                        if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
+                            drop(f);
+                            let mut af = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&self.path)?;
+                            af.write_all(line.as_bytes())?;
+                            af.write_all(b"\n")?;
+                            return Ok(lf_count + 1);
                         }
-                        lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
                     }
-                    if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
-                        drop(f);
-                        let mut af = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&self.path)?;
-                        af.write_all(line.as_bytes())?;
-                        af.write_all(b"\n")?;
-                        return Ok(lf_count + 1);
+                    raw_bytes = Some(content);
+                } else {
+                    let mut last_byte = [0u8; 1];
+                    let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
+                        && f.read_exact(&mut last_byte).is_ok()
+                        && last_byte[0] == b'\n';
+                    if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
+                        let mut lf_count = 0usize;
+                        let mut buf = crate::pool::global_io_buffer_pool().acquire();
+                        while let Ok(n) = f.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
+                            if append_cap > 0 && lf_count >= append_cap {
+                                break;
+                            }
+                        }
+                        if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
+                            drop(f);
+                            let mut af = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&self.path)?;
+                            af.write_all(line.as_bytes())?;
+                            af.write_all(b"\n")?;
+                            return Ok(lf_count + 1);
+                        }
                     }
                 }
             }
         }
         // Single-allocation raw compaction using `memchr` reverse newline scan (no `Vec<String>` + `.join`).
-        let raw_bytes = fs::read(&self.path).unwrap_or_default();
+        let raw_bytes = raw_bytes.unwrap_or_else(|| fs::read(&self.path).unwrap_or_default());
         let clean_bytes = raw_bytes
             .strip_prefix(b"\xEF\xBB\xBF")
             .unwrap_or(&raw_bytes);
@@ -341,27 +365,30 @@ where
         F: FnOnce(&T) -> bool,
     {
         if self.path.is_file() {
-            let tail = self.read_tail(1);
-            if let Some(last) = tail.last() {
-                if should_replace_last(last) {
-                    let raw = fs::read(&self.path).unwrap_or_default();
-                    let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-                    let trimmed = clean.strip_suffix(b"\n").unwrap_or(clean);
-                    let prefix_end = memchr::memchr_iter(b'\n', trimmed)
-                        .next_back()
-                        .map_or(0, |idx| idx + 1);
-                    let line = serde_json::to_string(item)?;
-                    let prefix = String::from_utf8_lossy(&trimmed[..prefix_end]);
-                    let mut out = String::with_capacity(prefix.len() + line.len() + 2);
-                    out.push_str(&prefix);
-                    if !out.is_empty() && !out.ends_with('\n') {
+            if let Ok(raw) = fs::read(&self.path) {
+                let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+                let trimmed = clean.strip_suffix(b"\n").unwrap_or(clean);
+                let last_start = memchr::memchr_iter(b'\n', trimmed)
+                    .next_back()
+                    .map_or(0, |idx| idx + 1);
+                let last_slice = trimmed[last_start..]
+                    .strip_suffix(b"\r")
+                    .unwrap_or(&trimmed[last_start..]);
+                if let Ok(last) = serde_json::from_slice::<T>(last_slice) {
+                    if should_replace_last(&last) {
+                        let line = serde_json::to_string(item)?;
+                        let prefix = String::from_utf8_lossy(&trimmed[..last_start]);
+                        let mut out = String::with_capacity(prefix.len() + line.len() + 2);
+                        out.push_str(&prefix);
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str(&line);
                         out.push('\n');
+                        let rows = memchr::memchr_iter(b'\n', out.as_bytes()).count();
+                        write_atomic_utf8(&self.path, &out)?;
+                        return Ok((rows, true));
                     }
-                    out.push_str(&line);
-                    out.push('\n');
-                    let rows = memchr::memchr_iter(b'\n', out.as_bytes()).count();
-                    write_atomic_utf8(&self.path, &out)?;
-                    return Ok((rows, true));
                 }
             }
         }
@@ -442,6 +469,24 @@ mod tests {
         assert_eq!(
             store2.read_all().iter().map(|r| r.id).collect::<Vec<_>>(),
             vec![2]
+        );
+
+        // Exercise slack append + single-read compaction + in-place tail replacement
+        let slack_path = td.path().join("slack.jsonl");
+        let store3 = RollingStore::<SampleRow>::new(&slack_path, 3).with_compaction_slack(2);
+        for id in 1..=6 {
+            assert!(store3.append_capped(&SampleRow { id, ts: now }).is_ok());
+        }
+        assert_eq!(
+            store3.read_all().iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+        let rep =
+            store3.append_or_replace_last_capped(&SampleRow { id: 60, ts: now }, |r| r.id == 6);
+        assert!(matches!(rep, Ok((3, true))));
+        assert_eq!(
+            store3.read_tail(1).iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![60]
         );
     }
 }

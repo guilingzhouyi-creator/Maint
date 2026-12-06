@@ -8,8 +8,8 @@ use maint_win32::filesystem_ntfs::{
 };
 use maint_win32::hw_guard::set_process_eco_qos_and_mem_priority;
 use maint_win32::memory_pdh::{
-    query_process_command_line, query_visible_window_pids, round_n, terminate_process_pid,
-    trim_process_working_set_measured, MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
+    query_process_command_line, round_n, terminate_process_pid, trim_process_working_set_measured,
+    MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
 };
 use maint_win32::network_win::winhttp_request;
 use maint_win32::os_env::decode_win_cli_bytes;
@@ -493,6 +493,7 @@ pub(super) fn prune_orphans_and_idle_daemons(
     procs: &ProcessTableSoA,
     proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     foreground_pid: Option<u32>,
+    visible_pids: &maint_core::FastHashSet<u32>,
     suppress_kills: bool,
     dry_run: bool,
 ) -> (usize, f64, Vec<String>) {
@@ -502,7 +503,6 @@ pub(super) fn prune_orphans_and_idle_daemons(
     let live_birth_by_pid: maint_core::FastHashMap<u32, u64> = (0..procs.len())
         .map(|i| (procs.pids[i], procs.create_filetime_100ns[i]))
         .collect();
-    let visible_pids = query_visible_window_pids();
     let protected = ProtectedProcSet::new(policy);
     let extra_rules: Vec<CompiledOrphanRule> = policy
         .runtime_monitoring
@@ -702,6 +702,7 @@ pub(super) fn select_ws_trim_candidates(
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WsTrimExecCtx<'a> {
     pub foreground_pid: Option<u32>,
+    pub visible_pids: &'a maint_core::FastHashSet<u32>,
     pub now_iso: &'a str,
     pub pressure_active: bool,
     pub commit_pct: f64,
@@ -733,7 +734,7 @@ pub(super) fn reclaim_idle_working_sets(
             .ws_trim_idle_streaks
             .retain(|k, _| live_keys.contains(k));
     }
-    let visible_pids = query_visible_window_pids();
+    let visible_pids = ctx.visible_pids;
     let raw_cands =
         select_ws_trim_candidates(policy, procs, proc_activity, ctx.foreground_pid, state);
     // Exclude multi-monitor visible windows and direct children of visible/foreground hosts.
@@ -806,7 +807,7 @@ pub(super) fn govern_idle_eco_qos(
     proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     state: &mut GovernorState,
     foreground_pid: Option<u32>,
-    visible_pids: &HashSet<u32>,
+    visible_pids: &maint_core::FastHashSet<u32>,
     dry_run: bool,
 ) -> (usize, usize) {
     let mut row_by_pid: maint_core::FastHashMap<u32, usize> =

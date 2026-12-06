@@ -142,6 +142,31 @@ pub fn write_maint_event_with(
     })
 }
 
+/// Append a batch of formatted component daemon log lines in a single rotation check + file append.
+pub fn append_rotating_component_lines<'a, I>(
+    log_path: &Path,
+    component: &str,
+    level: &str,
+    msgs: I,
+    rotate_bytes: u64,
+    keep_files: usize,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    use std::fmt::Write;
+    let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
+    let pid = std::process::id();
+    let mut buf = String::new();
+    for msg in msgs {
+        let _ = writeln!(buf, "{ts} [{level:<5}] [{component}] [{pid}] {msg}");
+    }
+    if buf.is_empty() {
+        return;
+    }
+    let _ = rotate_log_file(log_path, rotate_bytes.max(4096), keep_files.max(1), true);
+    let _ = append_raw(log_path, buf.as_bytes());
+}
+
 /// Append a formatted component daemon log line with bounded size rotation (`rotate_log_file`).
 pub fn append_rotating_component_log(
     log_path: &Path,
@@ -151,13 +176,14 @@ pub fn append_rotating_component_log(
     rotate_bytes: u64,
     keep_files: usize,
 ) {
-    let _ = rotate_log_file(log_path, rotate_bytes.max(4096), keep_files.max(1), true);
-    let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
-    let line = format!(
-        "{ts} [{level:<5}] [{component}] [{}] {msg}\n",
-        std::process::id()
+    append_rotating_component_lines(
+        log_path,
+        component,
+        level,
+        std::iter::once(msg),
+        rotate_bytes,
+        keep_files,
     );
-    let _ = append_raw(log_path, line.as_bytes());
 }
 
 pub fn append_raw(path: &Path, bytes: &[u8]) -> Result<()> {

@@ -237,7 +237,8 @@ struct UsnTelemetryBatch {
 struct UsnDirtyTracker {
     prev_heads: std::collections::HashMap<String, maint_win32::usn_journal::UsnJournalHead>,
     refs_watchers: Vec<(String, maint_win32::RefsDirWatcher)>,
-    sticky_dirty_prefixes: Vec<(String, u8)>,
+    sticky_dirty_prefixes: std::collections::VecDeque<(String, u8)>,
+    sticky_dirty_set: maint_core::FastHashSet<String>,
     ring: maint_win32::LockFreeRing<maint_win32::KernelEventSample, 64>,
 }
 
@@ -246,7 +247,8 @@ impl UsnDirtyTracker {
         Self {
             prev_heads: std::collections::HashMap::new(),
             refs_watchers: Vec::new(),
-            sticky_dirty_prefixes: Vec::new(),
+            sticky_dirty_prefixes: std::collections::VecDeque::with_capacity(128),
+            sticky_dirty_set: Default::default(),
             ring: maint_win32::LockFreeRing::new(),
         }
     }
@@ -371,23 +373,34 @@ impl UsnDirtyTracker {
             );
         }
         // Decay existing sticky prefixes independently per tick so old unrelated prefixes expire naturally.
-        self.sticky_dirty_prefixes.retain_mut(|(_, ttl)| {
+        self.sticky_dirty_prefixes.retain_mut(|(prefix, ttl)| {
             *ttl = ttl.saturating_sub(1);
-            *ttl > 0
+            if *ttl == 0 {
+                self.sticky_dirty_set.remove(&prefix.to_ascii_lowercase());
+                false
+            } else {
+                true
+            }
         });
         if any_wrap_or_dirty {
             for p in newly_dirty {
-                if let Some((_, ttl)) = self
-                    .sticky_dirty_prefixes
-                    .iter_mut()
-                    .find(|(x, _)| x.eq_ignore_ascii_case(&p))
-                {
-                    *ttl = 6;
+                let p_low = p.to_ascii_lowercase();
+                if self.sticky_dirty_set.contains(&p_low) {
+                    if let Some((_, ttl)) = self
+                        .sticky_dirty_prefixes
+                        .iter_mut()
+                        .find(|(x, _)| x.eq_ignore_ascii_case(&p))
+                    {
+                        *ttl = 6;
+                    }
                 } else {
                     if self.sticky_dirty_prefixes.len() >= 128 {
-                        self.sticky_dirty_prefixes.remove(0);
+                        if let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front() {
+                            self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
+                        }
                     }
-                    self.sticky_dirty_prefixes.push((p, 6));
+                    self.sticky_dirty_set.insert(p_low);
+                    self.sticky_dirty_prefixes.push_back((p, 6));
                 }
             }
         }
@@ -1047,7 +1060,8 @@ fn main() {
             state_changed = true;
         }
         if !bridge_enabled {
-            let need_micro_usn = last_usn_micro.elapsed().as_secs() >= USN_MICRO_POLL_SEC;
+            let idle_usn_sec = snap_interval_sec.max(USN_MICRO_POLL_SEC);
+            let need_micro_usn = last_usn_micro.elapsed().as_secs() >= idle_usn_sec;
             if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || need_micro_usn
             {
                 let (telem, dirty_hit) =
@@ -1091,13 +1105,15 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
+            let idle_wait_ms =
+                stable_poll_ms.min(idle_usn_sec.saturating_mul(1000).min(u32::MAX as u64) as u32);
             (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
                 &mem_rescue_ev,
                 &tz_sync_ev,
-                stable_poll_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),
+                idle_wait_ms,
             );
             continue;
         }

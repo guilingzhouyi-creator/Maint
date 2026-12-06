@@ -9,7 +9,6 @@ use crate::FastHashMap;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -412,28 +411,26 @@ impl<T> Clone for CachedSnapshot<T> {
 
 #[derive(Debug)]
 struct CachedSnapshotEntry<T> {
-    stat_sig: String,
+    stat_sig: u128,
     snapshot: CachedSnapshot<T>,
 }
 
 impl<T> Clone for CachedSnapshotEntry<T> {
     fn clone(&self) -> Self {
         Self {
-            stat_sig: self.stat_sig.clone(),
+            stat_sig: self.stat_sig,
             snapshot: self.snapshot.clone(),
         }
     }
 }
 
-/// Non-generic multi-file stat fingerprint helper (prevents generic monomorphization bloat).
+/// Non-generic multi-file stat fingerprint helper (zero heap allocation, avoids monomorphization bloat).
 #[inline(never)]
 #[must_use]
-fn files_stat_sig(paths: &[&Path]) -> String {
-    let mut out = String::with_capacity(paths.len() * 28);
-    for (idx, p) in paths.iter().enumerate() {
-        if idx > 0 {
-            out.push('|');
-        }
+fn files_stat_sig(paths: &[&Path]) -> u128 {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    for p in paths {
         match fs::metadata(p) {
             Ok(m) => {
                 let ns = m
@@ -441,12 +438,15 @@ fn files_stat_sig(paths: &[&Path]) -> String {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_nanos());
-                let _ = write!(out, "{}:{ns}", m.len());
+                hash = (hash ^ u128::from(m.len())).wrapping_mul(PRIME);
+                hash = (hash ^ ns ^ 0xA5A5).wrapping_mul(PRIME);
             }
-            Err(_) => out.push_str("missing"),
+            Err(_) => {
+                hash = (hash ^ 0x55AA_DEAD_BEEF).wrapping_mul(PRIME);
+            }
         }
     }
-    out
+    hash
 }
 
 /// Non-generic multi-file SHA-256 fingerprint helper.

@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [0.20.4] - 2026-12-06
+
+### 问题修复（Fixed）
+- **守护进程 Winsock SSE 空转与空载轮询降噪（`maintd-user`、`maintd-sys`）**：在 `maintd-user::telemetry_push::handle_http_conn` 应用超时前显式恢复阻塞模式（`stream.set_nonblocking(false)`），修复 Windows Winsock 下接受连接继承监听器非阻塞属性导致 `WouldBlock` 死循环跑满 CPU 的缺陷；将 SSE 增量拉取（`read_push_stream_since`）从全量 `RollingStore::read_all()` 改为基于 `(file_len, mtime_ns)` 文件签名门控与 `Condvar` 唤醒的有界逆向分块尾扫；将 `PushBusRuntime::reconcile` 序列化对比替换为 `PartialEq` 结构体直比；对稳态 `reconcile_toolchain_tz_conflicts` 增加 30 秒防抖（电源恢复、网络或时区变化立即旁路）；并在未启用代理桥接托管时（`!bridge_enabled`）放宽 `USN_MICRO_POLL_SEC`（20 秒）等待上限，按 `snap_interval_sec` 休眠。
+
+### 性能优化（Performance）
+- **Win32 低系统调用探测、AutoGC 单次遍历与零分配核心守卫（`maint-core`、`maint-win32`、`maint-analytics`）**：在 `Policy` 中以零分配 `is_candidate_empty_fast` 与 `FastHashMap` `PathPrefixTrie`（含 `(ptr, len)` 环境变量空集旁路）消除候选路径归一化开销；优化 `RollingStore::append_*`（`<= 4 MiB` 免二次全量读取）、`glob_match_ci` ASCII 快速路径、`lookup_env_ci` 直查及 `StdFileSystemPort::read_dir_entries` 免冗余 `symlink_metadata` 系统调用；为 `get_physical_file_size` 增加栈 `[u16; 260]` 快速路径，在 `compress_path_tree_wof` 中前置廉价体积/熵阈值过滤再执行 WOF/NTFS 属性探测，为 `PdhSampler` 与 `processes.rs` 切换 `get_mut` 前置查表及 `FastHashMap`/`FastHashSet`；在 AutoGC 中跨 `cargo_buckets`、废旧工具链与生态清理共享单次 `discover_dev_projects_kondo` 遍历与 `Cargo.toml` 单遍解析；消除 `governor` 中 3 次重复 `EnumWindows`、重复 `snapshot_process_names()` 与重复日志提炼调用；将 `save_maint_boot_snapshot_entry` 聚簇复杂度优化为基于 `BTreeMap<i64, _>` 区间检索的 O(N log N)，合并 `logs/retention` 冗余目录遍历，跳过无变更的 `distill` 索引重写，并合并 `supervisor::forward_engine_errors` 批量写盘与 `VecDeque` + `FastHashSet` 脏前缀跟踪。
+
+### 架构与变更（Changed）
+- **仓库 `.gitignore` 工程卫生规范**：完善 [`.gitignore`](.gitignore)，全面忽略 Rust 调试/覆盖率产物、`crates/maint-core/fuzz/{target,corpus,artifacts}`、本机 `.local.json` 配置覆盖文件、IDE 与辅助工具目录（含 `.vscode/`）、运行期日志/报告/隔离目录及系统残留文件。
+
 ## [0.20.3] - 2026-12-06
 
 ### 安全加固（Security）

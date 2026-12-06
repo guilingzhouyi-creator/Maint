@@ -200,26 +200,38 @@ pub fn evaluate_hardware_guard_with_mode(
     eval
 }
 
+#[inline]
+fn is_build_tool_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower.trim_end_matches(".exe"),
+        "cargo"
+            | "rustc"
+            | "cargo-clippy"
+            | "clippy-driver"
+            | "cl"
+            | "link"
+            | "lld-link"
+            | "msbuild"
+            | "ninja"
+            | "vite"
+            | "tsc"
+            | "webpack"
+    )
+}
+
 /// Return `true` when active compiler, linker, or bundler workloads are running in the foreground/background.
 #[must_use]
 pub fn is_active_build_workload(procs: &[maint_win32::WinProcessName]) -> bool {
-    procs.iter().any(|p| {
-        matches!(
-            p.name_lower.trim_end_matches(".exe"),
-            "cargo"
-                | "rustc"
-                | "cargo-clippy"
-                | "clippy-driver"
-                | "cl"
-                | "link"
-                | "lld-link"
-                | "msbuild"
-                | "ninja"
-                | "vite"
-                | "tsc"
-                | "webpack"
-        )
-    })
+    procs.iter().any(|p| is_build_tool_name(&p.name_lower))
+}
+
+/// Return `true` when active compiler, linker, or bundler workloads are present in [`maint_win32::ProcessTableSoA`].
+#[must_use]
+pub fn is_active_build_workload_soa(procs: &maint_win32::ProcessTableSoA) -> bool {
+    procs
+        .names_lower
+        .iter()
+        .any(|nm| is_build_tool_name(nm.as_str()))
 }
 
 /// Evaluate live power, fullscreen, and cached NVMe thermal sensors, updating shared SIMD & pool limits.
