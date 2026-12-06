@@ -51,6 +51,22 @@ flowchart LR
 - **专有默认值下沉预设**：任何具体的桥接文件名、DoH 提供商模板与客户端路径均仅出现在命名预设构造器（`preset_local_ports()`、`preset_proxypair()`）及运行时 `ports.json` 中，核心默认值保持干净。
 - **表驱动契约校验**：借助 `ClientPortBinding`（`JsonField` / `YamlKey` / `CliFlag` / `EnvVar` / `RegValue`）与 `DohGuardPolicyCfg`，`net-verify`、`maintd-sys` 与 `maintd-user` 通过配置表检查各类代理栈而不依赖写死的分支。
 
+### 可选 HTTPS 连通性探测
+
+所有网络预设默认关闭 `network_profile.https_probe`。在本机策略覆盖层开启后，探针通过显式 HTTP CONNECT 代理发起仅用于观测的 HTTPS 请求。应用网络预设时会保留探针配置。代理必须使用环回 IP 和非零端口，例如 `127.0.0.1:8329` 或 `[::1]:8329`，遵循 `CON-PORT-03` 的环回网络边界。
+
+| 字段 | 默认值和校验规则 |
+|---|---|
+| `enabled` | `false` |
+| `proxy` | 默认空。开启时必填。 |
+| `targets` | 默认空。开启时填写 1–4 个目标。每个目标的 `id`（1–64 个 ASCII 字母、数字、`_` 或 `-`）和 `url` 均须唯一。URL 使用 `https://` 和完整 DNS 域名，可含端口和路径。拒绝凭据、IP 字面量、环回目标、查询串和片段。 |
+| `interval_secs` | `60` 秒，范围为 `30`–`600` 秒 |
+| `failure_threshold` | 连续 `3` 次采样失败，必须为正数 |
+| `recovery_threshold` | 连续 `2` 次采样可达，必须为正数 |
+| `slow_threshold_ms` | 默认不设置。填写时必须为正数。 |
+
+先用 `maint config patch --dry-run --target policy --pointer /network_profile/https_probe --json-value …` 校验覆盖配置，再通过 `--approve` 写入。使用 `maint daemon reload` 刷新用户守护进程。
+
 ---
 
 ## 3. `maint-core` 中的泛型核心原语

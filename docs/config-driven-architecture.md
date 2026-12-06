@@ -51,6 +51,23 @@ flowchart LR
 - **Preset Convergence vs. Core Neutrality**: Site-specific client names, DoH provider URLs, and port assignments live inside named builders (`preset_local_ports()`, `preset_proxypair()`) or user-supplied JSON via `maint_net_config`—never inside `Policy::default()`.
 - **Table-Driven Validation**: `ClientPortBinding` (`JsonField`, `YamlKey`, `CliFlag`, `EnvVar`, `RegValue`) and `DohGuardPolicyCfg` let `net-verify`, `maintd-sys::supervisor`, and `maintd-user::cascade` enforce heterogeneous network stacks through data rather than hardcoded process names.
 
+### Optional HTTPS connectivity probe
+
+- **Neutral Default & Local Opt-In**: `network_profile.https_probe` is disabled by default across all presets; enable it in `policy.local.json` for observation-only HTTPS checks via an explicit HTTP CONNECT proxy.
+- **Preset Preservation & Loopback Boundary**: Applying a network preset preserves local probe settings, while `proxy` must use a loopback IP and nonzero port (e.g., `127.0.0.1:8329` or `[::1]:8329`) aligned with `CON-PORT-03`.
+
+| Field | Default and validation |
+|---|---|
+| `enabled` | `false` |
+| `proxy` | Empty. Required when enabled. |
+| `targets` | Empty. Provide one to four entries when enabled, each with a unique `id` (1–64 ASCII letters, digits, `_`, or `-`) and unique `url`. URLs use `https://` and a DNS FQDN, with an optional port and path. Credentials, IP literals, loopback targets, query strings, and fragments are rejected. |
+| `interval_secs` | `60`, range `30`–`600` seconds |
+| `failure_threshold` | `3` consecutive failed samples. Must be positive. |
+| `recovery_threshold` | `2` consecutive reachable samples. Must be positive. |
+| `slow_threshold_ms` | Unset. Must be positive when supplied. |
+
+- **Overlay Patch & Reload**: Validate changes with `maint config patch --dry-run --target policy --pointer /network_profile/https_probe --json-value …`, persist via `--approve`, and apply live with `maint daemon reload`.
+
 ---
 
 ## 3. Generic Kernel Primitives (`maint-core`)

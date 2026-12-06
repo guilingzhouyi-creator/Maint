@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **可选仅观测 HTTPS 出站代理探针（`network_profile.https_probe`）**：在 `maint-core`、`maint-win32` 与 `maintd-user` 新增默认关闭（`enabled = false`、`targets = []`）且跨预设保留的显式 HTTP CONNECT 代理 HTTPS 连通性探针；传输层基于 `WINHTTP_FLAG_ASYNC` 强制 8 秒总超时、禁用重定向/自动认证/Cookies，识别代理 `407` 并核验 `WINHTTP_OPTION_SERVER_CERT_CONTEXT`（防止将 `CONNECT 502` 误判为目标响应）；用户守护进程提供非重叠后台采样、按目标独立防抖故障/恢复/慢链路事件与 `daemon-user-state.json` `httpsProbe` 状态快照（仅用于观测，不触发代理或 DNS 改动）。
+
 ### 问题修复与架构纯化（Fixed & Changed）
 - **Win32 ABI、守护进程生命周期、MCP 路由与大模块解耦纯化**：修复 `wof.rs` / `filesystem_ntfs.rs` 中 `FSCTL_GET_EXTERNAL_BACKING` 缺失 `Version` 字段导致的 16B/20B ABI 错位；消除 `maintd-user` 冷启动期 `Instant::now() - Duration` 下溢 Panic；修复 `maintd-sys` 指数退避被 20s USN 微轮询截断及 `--once` 早退并发竞争；修复 `TelemetryPipeListener` `PIPE_NOWAIT` 与 `FILE_FLAG_OVERLAPPED` 契约冲突及 `NamedMutex::acquire` `GetLastError` 覆盖；加固 System32 `nvml.dll` 加载、OS CSPRNG `telemetry_push` 令牌、循环 HTTP 头读取与 SSE 连接原子上限；补齐无 `HostPathEnv` 下的 `Policy::validate()` 浅层与受保护路径校验、IPv6 URL 解析及隔离区跨卷判定；统一 `ConfigSnapshotCache` mtime 命中刷新、`FrnIdHasher` 哈希混洗、`maint` 守护进程探测与 UUID 无正则校验；修复 `mcp_server` 资源订阅通知死分支与 `probe_custom_markers` 只读权限，清理死代码与多余抑制属性，并将 `mcp_server.rs`（`5,389 -> 1,570` 行）和 `config/policy.rs`（`3,330 -> 1,427` 行）拆分为高内聚子模块。
 - **CI 修复、本地左移门禁对齐与跨厂商 Win32 感知增强**：修复 `maint-cli --features dev-ops` 下 `zip_bundle` 单元测试 ZIP 路径断言错误，并移除 `.github/workflows/release.yml` 中的 `Swatinem/rust-cache` 以彻底消除 `zizmor` `cache-poisoning` 安全告警；将 `maint-dev git push --full` 门禁补齐至与 `.github/workflows/ci.yml` 100% 对齐的 5 矩阵 Clippy 与多特性测试配置；通过 `IDXGIAdapter3::QueryVideoMemoryInfo` 为 `dxgi_gpu.rs` 增加零 WMI 跨厂商实时显存占用/预算感知并接入 `CON-GPU-01`，同时在 `WindowsOptimizationCapability` 中新增 `LongPathsEnabled`、开发者模式与待重启（Pending Reboot）就绪态探测。

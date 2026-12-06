@@ -379,6 +379,8 @@ pub struct NetworkProfileCfg {
     pub http_client: HttpClientPolicyCfg,
     pub doh_policy: DohGuardPolicyCfg,
     pub supervisor_policy: SupervisorPolicyCfg,
+    /// Opt-in, observation-only HTTPS requests through a loopback HTTP proxy.
+    pub https_probe: HttpsProbeCfg,
 }
 
 impl Default for NetworkProfileCfg {
@@ -426,6 +428,7 @@ impl Default for NetworkProfileCfg {
             http_client: HttpClientPolicyCfg::default(),
             doh_policy: DohGuardPolicyCfg::default(),
             supervisor_policy: SupervisorPolicyCfg::default(),
+            https_probe: HttpsProbeCfg::default(),
         }
     }
 }

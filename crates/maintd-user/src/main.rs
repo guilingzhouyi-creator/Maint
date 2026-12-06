@@ -5,6 +5,7 @@
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cascade;
+mod https_probe;
 #[cfg(feature = "telemetry-digest")]
 mod telemetry_push;
 
@@ -97,7 +98,7 @@ impl Args {
                     out.main_dir = Some(PathBuf::from(v));
                 }
                 "-V" | "--version" => {
-                    return Err(format!("maintd-user {}", env!("CARGO_PKG_VERSION")))
+                    return Err(format!("maintd-user {}", env!("CARGO_PKG_VERSION")));
                 }
                 "-h" | "--help" => {
                     return Err("maintd-user [--once] [--dry-run] [--skip-governor] [--root-dir PATH] [--home PATH] [--main-dir PATH] [--bg-exec ...]".to_owned());
@@ -161,6 +162,7 @@ struct UserStateSnap<'a> {
     telemetry_push_seq: u64,
     telemetry_push_endpoint: Option<String>,
     telemetry_pipe_name: Option<String>,
+    https_probe: Option<&'a [https_probe::TargetState]>,
 }
 
 #[derive(Serialize)]
@@ -206,6 +208,8 @@ struct UserStateRecord<'a> {
     telemetry_push_endpoint: Option<String>,
     #[serde(rename = "telemetryPipeName")]
     telemetry_pipe_name: Option<String>,
+    #[serde(rename = "httpsProbe", skip_serializing_if = "Option::is_none")]
+    https_probe: Option<&'a [https_probe::TargetState]>,
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -234,6 +238,7 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         telemetry_push_seq: snap.telemetry_push_seq,
         telemetry_push_endpoint: snap.telemetry_push_endpoint.clone(),
         telemetry_pipe_name: snap.telemetry_pipe_name.clone(),
+        https_probe: snap.https_probe,
     };
     write_daemon_state_json(path, &rec);
 }
@@ -512,6 +517,7 @@ fn main() {
     let push_meta = || push_bus.snapshot_meta();
     #[cfg(not(feature = "telemetry-digest"))]
     let push_meta = || -> (bool, u64, Option<String>, Option<String>) { (false, 0, None, None) };
+    let mut https_probe = https_probe::Runtime::default();
     let (td_enabled, td_seq, td_ep, td_pipe) = push_meta();
     write_user_state_snapshot(
         &state_path,
@@ -533,6 +539,7 @@ fn main() {
             telemetry_push_seq: td_seq,
             telemetry_push_endpoint: td_ep,
             telemetry_pipe_name: td_pipe,
+            https_probe: https_probe.snapshot(),
         },
     );
     let mut down_count = 0u32;
@@ -1216,6 +1223,43 @@ fn main() {
             }
         }
 
+        let probe_cfg = &policy.network_profile.https_probe;
+        state_changed |= https_probe.tick(
+            (!args.dry_run && policy.network_profile.enabled && probe_cfg.enabled)
+                .then_some(probe_cfg),
+            cfg_generation,
+            power_resumed,
+            |transitions, target| {
+                let rotate_bytes = policy.network_profile.resolved_user_log_rotate_bytes();
+                let keep_files = policy.network_profile.resolved_user_log_keep_files();
+                if let Some(sample) = target.log_sample() {
+                    append_user_log_cfg(&tz_log, "INFO", &sample, rotate_bytes, keep_files);
+                }
+                for transition in transitions.into_iter().flatten() {
+                    let event = transition.event();
+                    let level = transition.level();
+                    let data = serde_json::to_value(target).ok();
+                    let message = format!("event={event} target={}", target.id());
+                    append_user_log_cfg(
+                        &tz_log,
+                        level.as_str(),
+                        &message,
+                        rotate_bytes,
+                        keep_files,
+                    );
+                    let _ = write_maint_event(MaintEvent {
+                        out_dir: Some(&out_dir),
+                        main_dir: &main_dir,
+                        component: "maintd-user",
+                        event,
+                        message: &message,
+                        level,
+                        op_id: &op_id,
+                        data: data.as_ref(),
+                    });
+                }
+            },
+        );
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
             #[cfg(feature = "telemetry-digest")]
             push_bus.maybe_refresh_digest(false, "scheduled_digest");
@@ -1243,6 +1287,7 @@ fn main() {
                     telemetry_push_seq: td_seq,
                     telemetry_push_endpoint: td_ep,
                     telemetry_pipe_name: td_pipe,
+                    https_probe: https_probe.snapshot(),
                 },
             );
             last_snap = Instant::now();
@@ -1291,6 +1336,7 @@ fn main() {
             let clamped = u32::try_from(rem_ms).unwrap_or(u32::MAX).max(500);
             wait_ms = wait_ms.min(clamped);
         }
+        let wait_ms = https_probe.clamp_wait(wait_ms);
         let _keep_eco_qos = &eco_qos;
         let wait_rc = NamedEvent::wait_any(
             &[
@@ -1350,6 +1396,7 @@ fn main() {
     let (td_enabled, td_seq, td_ep, td_pipe) = push_bus.snapshot_meta();
     #[cfg(not(feature = "telemetry-digest"))]
     let (td_enabled, td_seq, td_ep, td_pipe) = (false, 0, None, None);
+    https_probe.shutdown();
     let clean_ts = now_iso_utc();
     write_user_state_snapshot(
         &state_path,
@@ -1371,6 +1418,7 @@ fn main() {
             telemetry_push_seq: td_seq,
             telemetry_push_endpoint: td_ep,
             telemetry_pipe_name: td_pipe,
+            https_probe: https_probe.snapshot(),
         },
     );
     append_user_log_cfg(

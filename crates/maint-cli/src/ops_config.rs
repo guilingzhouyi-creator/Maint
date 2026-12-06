@@ -548,6 +548,72 @@ mod tests {
     use maint_core::TempSandboxDir;
 
     #[test]
+    fn config_patch_validates_https_probe_before_persisting() -> Result<()> {
+        let sandbox = TempSandboxDir::create("maint_https_probe_config")?;
+        let home = sandbox.path();
+        let dir = home.join("config");
+        std::fs::create_dir(&dir)?;
+        let policy = Policy {
+            protected_prefixes: vec![
+                r"C:\Windows".to_owned(),
+                r"C:\Program Files".to_owned(),
+                r"C:\Maintenance".to_owned(),
+            ],
+            ..Policy::default()
+        };
+        std::fs::write(dir.join("policy.json"), serde_json::to_vec(&policy)?)?;
+        let pointer = Some("/network_profile/https_probe");
+        let overlay = dir.join("policy.local.json");
+        let result = config_patch_or_set(
+            home,
+            "policy",
+            pointer,
+            json!({"enabled": true, "proxy": "192.0.2.1:8329"}),
+            true,
+            false,
+            true,
+        );
+        match result {
+            Err(MaintError::InvalidConfig(message))
+                if message.contains("network_profile.https_probe.proxy") => {}
+            Err(err) => return Err(err),
+            Ok(_) => {
+                return Err(MaintError::InvalidConfig(
+                    "non-loopback probe proxy was accepted".to_owned(),
+                ))
+            }
+        }
+        if overlay.exists() {
+            return Err(MaintError::InvalidConfig(
+                "invalid probe patch wrote the overlay".to_owned(),
+            ));
+        }
+
+        let valid = json!({
+            "enabled": true,
+            "proxy": "127.0.0.1:8329",
+            "targets": [{"id": "media", "url": "https://media.example.org/check"}]
+        });
+        config_patch_or_set(home, "policy", pointer, valid.clone(), false, true, true)?;
+        if overlay.exists() {
+            return Err(MaintError::InvalidConfig(
+                "probe patch dry run wrote the overlay".to_owned(),
+            ));
+        }
+        config_patch_or_set(home, "policy", pointer, valid, true, false, true)?;
+        if !Policy::load_from_main_dir(home)?
+            .network_profile
+            .https_probe
+            .enabled
+        {
+            return Err(MaintError::InvalidConfig(
+                "approved probe patch did not enable the probe".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn universal_config_inventory_patch_guard_and_reset_work() {
         let sb = TempSandboxDir::create("maint_ops_config").ok();
         let Some(sb) = sb else {

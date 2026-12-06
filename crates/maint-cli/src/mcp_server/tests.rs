@@ -69,6 +69,17 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             .map_or(0, Vec::len),
         4
     );
+    let probe = json!({
+        "enabled": true,
+        "proxy": "127.0.0.1:8329",
+        "targets": [{"id": "media", "url": "https://media.example.org/check"}]
+    });
+    let overlay_path = home.join("config").join("policy.local.json");
+    assert!(std::fs::write(
+        &overlay_path,
+        json!({"network_profile": {"https_probe": probe}}).to_string()
+    )
+    .is_ok());
     let net_apply = handle_jsonrpc_value(
         &json!({
             "jsonrpc": "2.0",
@@ -95,6 +106,15 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         Some(true)
     );
     assert!(home.join("config").join("ports.json").is_file());
+    let overlay = maint_core::sync::read_json_no_bom::<Value>(&overlay_path).ok();
+    assert_eq!(
+        overlay
+            .as_ref()
+            .and_then(|v| v.pointer("/network_profile/https_probe")),
+        Some(&probe)
+    );
+    let effective = Policy::load_from_main_dir(&home).ok();
+    assert!(effective.is_some_and(|policy| policy.network_profile.https_probe.enabled));
 
     // Core profile reduces surface further to 6 tools.
     let list_core = handle_jsonrpc_value_with_profile(

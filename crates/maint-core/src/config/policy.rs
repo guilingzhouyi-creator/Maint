@@ -15,10 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 mod autogc_cfg;
+mod https_probe_cfg;
 mod network_profile_cfg;
 mod runtime_cfg;
 
 pub use autogc_cfg::*;
+pub use https_probe_cfg::{parse_https_probe_target, HttpsProbeCfg, HttpsProbeTarget};
 pub use network_profile_cfg::*;
 pub use runtime_cfg::*;
 pub const DEFAULT_WATERMARK_YELLOW_GB: f64 = 35.0;
@@ -753,6 +755,7 @@ impl Policy {
         self.hardware_guard.validate()?;
         self.session_governance.validate()?;
         self.telemetry_digest.validate()?;
+        self.network_profile.https_probe.validate()?;
         for (name, v) in [
             ("thresholds.m1_healthy_gb", t.m1_healthy_gb),
             ("thresholds.m1_full_gb", t.m1_full_gb),

@@ -1302,6 +1302,9 @@ pub(super) fn handle_maint_net_config(
                         ));
                     }
                 }
+                // The probe is selected separately from the networking preset.
+                simulated.network_profile.https_probe =
+                    current_policy.network_profile.https_probe.clone();
             } else {
                 if let Some(ssot) = args.get("networkSsotPath").and_then(Value::as_str) {
                     simulated.network_ssot_path = ssot.trim().to_owned();
@@ -1362,21 +1365,35 @@ pub(super) fn handle_maint_net_config(
             let doh_path = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
 
             if mutated {
-                let mut patches = vec![
-                    ("network_ssot_path", json!(simulated.network_ssot_path)),
-                    (
-                        "network_profile",
-                        serde_json::to_value(&simulated.network_profile)
-                            .map_err(MaintError::from)?,
-                    ),
-                ];
+                let mut patches = vec![(
+                    "network_ssot_path".to_owned(),
+                    json!(simulated.network_ssot_path),
+                )];
+                if let Value::Object(mut fields) =
+                    serde_json::to_value(&simulated.network_profile).map_err(MaintError::from)?
+                {
+                    if action == "apply_preset"
+                        || args.pointer("/networkProfile/https_probe").is_none()
+                    {
+                        fields.remove("https_probe");
+                    }
+                    patches.extend(
+                        fields
+                            .into_iter()
+                            .map(|(key, value)| (format!("/network_profile/{key}"), value)),
+                    );
+                }
                 if !simulated.process_families.is_empty() || args.get("processFamilies").is_some() {
                     patches.push((
-                        "process_families",
+                        "process_families".to_owned(),
                         serde_json::to_value(&simulated.process_families)
                             .map_err(MaintError::from)?,
                     ));
                 }
+                let patches: Vec<_> = patches
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.clone()))
+                    .collect();
                 let _ = maint_core::pool::update_policy_local_overlay(main_dir, &patches)?;
 
                 if let Some(ref pc) = next_ports_opt {

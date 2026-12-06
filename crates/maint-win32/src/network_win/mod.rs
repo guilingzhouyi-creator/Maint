@@ -7,6 +7,8 @@ pub mod proxy_hygiene;
 pub mod services;
 pub mod winhttp;
 
+pub use winhttp::probe_https_headers;
+
 pub use adapters_routes::{
     query_active_adapters, query_best_ipv4_interface_index, query_default_routes, DefaultRouteRow,
     NetworkAdapterInfo,
