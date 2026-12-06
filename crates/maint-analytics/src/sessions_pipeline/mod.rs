@@ -12,6 +12,17 @@ use adapters::{
 };
 use report::{build_unified_reports_and_summary, ReportBuildInput};
 
+use crate::autogc::executors::{
+    compact_paths_lzx_detailed, session_reclaim_category_for, LzxCompactStats,
+};
+use crate::gc::{
+    build_maint_gc_trend_report, gc_drive_key, write_maint_gc_event, GcLedgerEvent, GcLedgerItem,
+};
+use crate::session_lifecycle::{
+    evaluate_session_lifecycle_due, load_session_lifecycle_state, run_devmem_sync_bridge,
+    save_session_lifecycle_state, SessionLifecycleState,
+};
+use crate::sessions_archive::seal_cold_session;
 use crate::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, load_parse_cache_lru, open_sessions_catalog,
     save_parse_cache_lru, upsert_digests_fts_batch, upsert_session_catalog_rows,
@@ -23,11 +34,24 @@ use crate::usage_ledger::{
 };
 use maint_core::config::{GeminiGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
-use maint_core::sync::write_atomic_utf8;
+use maint_core::math::round_n;
+use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedReclaimExecItem {
+    pub rule_id: String,
+    pub agent: String,
+    pub path: String,
+    pub mb: f64,
+    pub action_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archive_id: String,
+}
 
 pub struct UnifiedPipelineOpts<'a> {
     pub mode: &'a str,
@@ -93,6 +117,12 @@ pub struct UnifiedCliSummary {
     pub reclaim_executed_count: usize,
     #[serde(rename = "reclaimExecutedMb")]
     pub reclaim_executed_mb: f64,
+    #[serde(
+        rename = "reclaimExecutedItems",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub reclaim_executed_items: Vec<UnifiedReclaimExecItem>,
     #[serde(rename = "ftsIndexedCount")]
     pub fts_indexed_count: usize,
     #[serde(rename = "irExportedCount")]
@@ -124,12 +154,48 @@ fn purge_expired_session_quarantines(q_base: &Path, ttl_days: u32) {
     }
 }
 
+fn matches_session_filters(
+    agent: &str,
+    rule_id: &str,
+    target_agents: &[String],
+    include_rules: &[String],
+    exclude_rules: &[String],
+) -> bool {
+    if !target_agents.is_empty()
+        && !target_agents
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(agent))
+    {
+        return false;
+    }
+    if !include_rules.is_empty()
+        && !include_rules.iter().any(|r| {
+            rule_id
+                .to_ascii_lowercase()
+                .contains(&r.trim().to_ascii_lowercase())
+        })
+    {
+        return false;
+    }
+    if exclude_rules.iter().any(|r| {
+        rule_id
+            .to_ascii_lowercase()
+            .contains(&r.trim().to_ascii_lowercase())
+    }) {
+        return false;
+    }
+    true
+}
+
 fn quarantine_safe_reclaim_candidates(
     out_dir: &Path,
     main_dir: Option<&Path>,
     policy: Option<&Policy>,
     candidates: &[ReclaimCandidateItem],
-) -> (usize, f64) {
+    target_agents: &[String],
+    include_rules: &[String],
+    exclude_rules: &[String],
+) -> (usize, f64, Vec<UnifiedReclaimExecItem>, Option<PathBuf>) {
     let q_base = OutPaths::new(out_dir).quarantine_dir();
     if let Some(pol) = policy {
         purge_expired_session_quarantines(
@@ -139,14 +205,24 @@ fn quarantine_safe_reclaim_candidates(
     }
     let mut count = 0usize;
     let mut bytes = 0u64;
-    let run_id = format!(
-        "session-clean-{}",
-        chrono::Utc::now().format("%Y%m%d%H%M%S")
-    );
+    let mut exec_items = Vec::new();
+    let run_id = format!("session-clean-{}", maint_core::utc_compact_iso_stamp());
     let q_root = q_base.join(&run_id);
     let mut receipt_items = Vec::new();
     for (idx, item) in candidates.iter().enumerate() {
         if !item.safe_auto || item.action_kind != "QuarantineClean" {
+            continue;
+        }
+        if item.require_distilled && !item.distilled_verified {
+            continue;
+        }
+        if !matches_session_filters(
+            &item.agent,
+            &item.rule_id,
+            target_agents,
+            include_rules,
+            exclude_rules,
+        ) {
             continue;
         }
         let src = Path::new(&item.path);
@@ -178,19 +254,28 @@ fn quarantine_safe_reclaim_candidates(
         if move_cross_volume_safe(src, &dst).is_ok() {
             count += 1;
             bytes = bytes.saturating_add(item.bytes);
+            exec_items.push(UnifiedReclaimExecItem {
+                rule_id: item.rule_id.clone(),
+                agent: item.agent.clone(),
+                path: item.path.clone(),
+                mb: round_n(item.bytes as f64 / 1_048_576.0, 2),
+                action_kind: item.action_kind.clone(),
+                archive_id: String::new(),
+            });
             receipt_items.push(serde_json::json!({
                 "stepId": format!("R{idx:03}"),
+                "itemKind": "quarantine",
                 "originalPath": item.path,
                 "quarantinedPath": dst.display().to_string(),
                 "actionKind": "QuarantineClean",
             }));
         }
     }
-    if !receipt_items.is_empty() {
+    let receipt_path = if !receipt_items.is_empty() {
         let mut receipt = serde_json::json!({
             "schemaVersion": 1,
             "planId": run_id,
-            "appliedAtUtc": chrono::Utc::now().to_rfc3339(),
+            "appliedAtUtc": maint_core::now_iso_utc(),
             "items": receipt_items,
         });
         if let Some(md) = main_dir {
@@ -201,18 +286,33 @@ fn quarantine_safe_reclaim_candidates(
                 );
             }
         }
+        let rp = q_root.join("rollback.json");
         if let Ok(raw) = serde_json::to_string_pretty(&receipt) {
-            let _ = write_atomic_utf8(&q_root.join("rollback.json"), &raw);
+            let _ = write_atomic_utf8(&rp, &raw);
         }
-    }
+        Some(rp)
+    } else {
+        None
+    };
     (
         count,
-        maint_core::math::round_n(bytes as f64 / 1_048_576.0, 2),
+        round_n(bytes as f64 / 1_048_576.0, 2),
+        exec_items,
+        receipt_path,
     )
 }
 
 /// Unified multi-agent session governance, V3 distillation, SQLite token ledger & report generator.
 pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCliSummary> {
+    run_unified_pipeline_filtered(opts, &[], &[], &[])
+}
+
+pub(crate) fn run_unified_pipeline_filtered(
+    opts: &UnifiedPipelineOpts<'_>,
+    target_agents: &[String],
+    include_rules: &[String],
+    exclude_rules: &[String],
+) -> Result<UnifiedCliSummary> {
     let now_ts = now_unix_secs();
     let cfg = opts.policy_cfg;
     let hot_days = if cfg.hot_window_days > 0 {
@@ -245,7 +345,15 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         .unwrap_or_else(|_| opts.home.join("AppData").join("Roaming"));
 
     let adapters =
-        resolve_effective_adapters_for_home(opts.policy, opts.home, &roam_app, opts.main_dir);
+        resolve_effective_adapters_for_home(opts.policy, opts.home, &roam_app, opts.main_dir)
+            .into_iter()
+            .filter(|ad| {
+                target_agents.is_empty()
+                    || target_agents
+                        .iter()
+                        .any(|f| f.trim().eq_ignore_ascii_case(&ad.id))
+            })
+            .collect::<Vec<_>>();
     let active_gw = opts
         .policy
         .and_then(|p| p.session_governance.active_gateway());
@@ -403,19 +511,24 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         opts.home,
         &roam_app,
         now_ts,
+        &all_rows,
         &agent_stats,
         &ra_cands,
     );
-    let (reclaim_executed_count, reclaim_executed_mb) = if opts.mode == "clean" {
-        quarantine_safe_reclaim_candidates(
-            opts.out_dir,
-            opts.main_dir,
-            opts.policy,
-            &reclaim_candidates,
-        )
-    } else {
-        (0, 0.0)
-    };
+    let (reclaim_executed_count, reclaim_executed_mb, reclaim_executed_items, _) =
+        if opts.mode == "clean" {
+            quarantine_safe_reclaim_candidates(
+                opts.out_dir,
+                opts.main_dir,
+                opts.policy,
+                &reclaim_candidates,
+                target_agents,
+                include_rules,
+                exclude_rules,
+            )
+        } else {
+            (0, 0.0, Vec::new(), None)
+        };
 
     build_unified_reports_and_summary(ReportBuildInput {
         mode: opts.mode,
@@ -433,8 +546,729 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         reclaim_candidates,
         reclaim_executed_count,
         reclaim_executed_mb,
+        reclaim_executed_items,
         fts_indexed_count,
         ir_exported_count,
         cold_archive_count: cold_archives.iter().filter(|a| a.state == "sealed").count(),
     })
+}
+
+pub struct SessionLifecycleOpts<'a> {
+    pub main_dir: &'a Path,
+    pub home: &'a Path,
+    pub out_dir: &'a Path,
+    pub policy: &'a Policy,
+    pub dry_run: bool,
+    pub approve: bool,
+    pub lifecycle_auto: bool,
+    pub force_interval: bool,
+    pub skip_magpie: bool,
+    pub full_ledger_sync: bool,
+    pub skip_ledger_write: bool,
+    pub mode_override: Option<&'a str>,
+    pub target_agents: &'a [String],
+    pub reclaim_categories: &'a [String],
+    pub include_l1_compact: Option<bool>,
+    pub include_l4_seal: Option<bool>,
+    pub sync_devmem: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLifecycleReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub persisted: bool,
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+    pub status: String,
+    pub mode: String,
+    pub preset: String,
+    pub sessions_total: usize,
+    pub distilled_total: usize,
+    pub newly_distilled: usize,
+    pub l1_candidate_files: usize,
+    pub l1_compressed_files: u64,
+    pub l1_saved_mb: f64,
+    pub l2_candidate_count: usize,
+    pub l2_candidate_mb: f64,
+    pub l2_reclaimed_count: usize,
+    pub l2_reclaimed_mb: f64,
+    pub l4_candidate_count: usize,
+    pub l4_candidate_mb: f64,
+    pub l4_sealed_count: usize,
+    pub l4_saved_mb: f64,
+    pub devmem_synced: bool,
+    pub devmem_status: String,
+    pub rollback_receipt: Option<String>,
+    pub preview_l2_items: Vec<ReclaimCandidateItem>,
+    pub preview_l4_items: Vec<ReclaimCandidateItem>,
+    pub executed_items: Vec<UnifiedReclaimExecItem>,
+    pub warnings: Vec<String>,
+}
+
+fn filter_effective_lists<'a>(
+    policy_agents: &'a [String],
+    policy_inc: &'a [String],
+    override_agents: &'a [String],
+    override_inc: &'a [String],
+) -> (&'a [String], &'a [String]) {
+    let eff_agents = if !override_agents.is_empty() {
+        override_agents
+    } else {
+        policy_agents
+    };
+    let eff_inc = if !override_inc.is_empty() {
+        override_inc
+    } else {
+        policy_inc
+    };
+    (eff_agents, eff_inc)
+}
+
+fn select_bounded_l4_seal_candidates<'a>(
+    cands: &'a [ReclaimCandidateItem],
+    policy: &Policy,
+    target_agents: &[String],
+    include_rules: &[String],
+    exclude_rules: &[String],
+) -> Vec<&'a ReclaimCandidateItem> {
+    let lc = &policy.session_governance.auto_lifecycle;
+    let min_age = f64::from(lc.resolved_seal_min_age_days());
+    let max_items = lc.resolved_seal_max_items_per_run();
+    let max_mb = lc.resolved_seal_max_mb_per_run();
+    let req_distill = lc.seal_require_distilled;
+    let mut picked = Vec::new();
+    let mut acc_mb = 0.0_f64;
+    for item in cands {
+        if item.action_kind != "SealColdArchive" {
+            continue;
+        }
+        if item.age_days < min_age {
+            continue;
+        }
+        if req_distill && !item.distilled_verified {
+            continue;
+        }
+        if !matches_session_filters(
+            &item.agent,
+            &item.rule_id,
+            target_agents,
+            include_rules,
+            exclude_rules,
+        ) {
+            continue;
+        }
+        let p = Path::new(&item.path);
+        if !p.exists() || policy.ensure_unprotected(p).is_err() {
+            continue;
+        }
+        if picked.len() >= max_items || (acc_mb + item.mb > max_mb && !picked.is_empty()) {
+            break;
+        }
+        acc_mb += item.mb;
+        picked.push(item);
+    }
+    picked
+}
+
+/// Execute or preview the unified opt-in AI session lifecycle (L3 distill + L1 WOF + L2 quarantine + bounded L4 seal + optional devmem sync).
+pub fn run_session_lifecycle_tick(
+    opts: &SessionLifecycleOpts<'_>,
+) -> Result<SessionLifecycleReport> {
+    let lc = &opts.policy.session_governance.auto_lifecycle;
+    let preset = opts
+        .policy
+        .session_governance
+        .detected_lifecycle_preset()
+        .to_owned();
+    let eff_mode = opts
+        .mode_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lc.resolved_mode());
+    let (eff_agents, eff_inc) = filter_effective_lists(
+        &lc.target_agents,
+        &lc.include_reclaim_rules,
+        opts.target_agents,
+        opts.reclaim_categories,
+    );
+    let eff_exc = &lc.exclude_reclaim_rules;
+
+    let want_l1 = opts.include_l1_compact.unwrap_or(lc.auto_l1_wof_compact);
+    let want_l2 = match eff_mode {
+        "clean" | "clean_and_seal" => opts.include_l4_seal.map_or_else(
+            || !opts.lifecycle_auto || lc.auto_l2_quarantine_clean || opts.mode_override.is_some(),
+            |_| true,
+        ),
+        _ => opts.lifecycle_auto && lc.auto_l2_quarantine_clean,
+    };
+    let want_l4 = opts.include_l4_seal.unwrap_or(
+        (lc.auto_l4_cold_seal || eff_mode == "clean_and_seal")
+            && opts.policy.session_governance.archive_vault.enabled,
+    );
+    let want_devmem = opts.sync_devmem.unwrap_or(lc.auto_sync_devmem);
+
+    let effective_dry_run = opts.dry_run || !opts.approve;
+    if opts.lifecycle_auto && !lc.enabled && opts.mode_override.is_none() && !effective_dry_run {
+        return Ok(SessionLifecycleReport {
+            ok: true,
+            dry_run: effective_dry_run,
+            persisted: false,
+            skipped: true,
+            skipped_reason: Some(
+                "session_governance.auto_lifecycle.enabled is false (opt-in)".to_owned(),
+            ),
+            status: "SKIPPED_DISABLED".to_owned(),
+            mode: eff_mode.to_owned(),
+            preset,
+            sessions_total: 0,
+            distilled_total: 0,
+            newly_distilled: 0,
+            l1_candidate_files: 0,
+            l1_compressed_files: 0,
+            l1_saved_mb: 0.0,
+            l2_candidate_count: 0,
+            l2_candidate_mb: 0.0,
+            l2_reclaimed_count: 0,
+            l2_reclaimed_mb: 0.0,
+            l4_candidate_count: 0,
+            l4_candidate_mb: 0.0,
+            l4_sealed_count: 0,
+            l4_saved_mb: 0.0,
+            devmem_synced: false,
+            devmem_status: "SKIPPED".to_owned(),
+            rollback_receipt: None,
+            preview_l2_items: Vec::new(),
+            preview_l4_items: Vec::new(),
+            executed_items: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
+    let due_status = evaluate_session_lifecycle_due(opts.out_dir, opts.policy);
+    if !effective_dry_run && opts.lifecycle_auto && !opts.force_interval && !due_status.due {
+        return Ok(SessionLifecycleReport {
+            ok: true,
+            dry_run: false,
+            persisted: false,
+            skipped: true,
+            skipped_reason: Some(format!(
+                "cooldown active ({:.2}h remaining until {:?})",
+                due_status.hours_until_next_run, due_status.next_eligible_utc
+            )),
+            status: "SKIPPED_COOLDOWN".to_owned(),
+            mode: eff_mode.to_owned(),
+            preset,
+            sessions_total: 0,
+            distilled_total: 0,
+            newly_distilled: 0,
+            l1_candidate_files: 0,
+            l1_compressed_files: 0,
+            l1_saved_mb: 0.0,
+            l2_candidate_count: 0,
+            l2_candidate_mb: 0.0,
+            l2_reclaimed_count: 0,
+            l2_reclaimed_mb: 0.0,
+            l4_candidate_count: 0,
+            l4_candidate_mb: 0.0,
+            l4_sealed_count: 0,
+            l4_saved_mb: 0.0,
+            devmem_synced: false,
+            devmem_status: "SKIPPED".to_owned(),
+            rollback_receipt: None,
+            preview_l2_items: Vec::new(),
+            preview_l4_items: Vec::new(),
+            executed_items: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
+    let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_DISTILL);
+    let sw = std::time::Instant::now();
+    maint_win32::sync::with_named_mutex(&mtx, 15_000, || {
+        let pipeline_mode = if effective_dry_run || eff_mode == "audit" || eff_mode == "audit-only"
+        {
+            "audit-only"
+        } else if want_l2 {
+            "clean"
+        } else {
+            "distill"
+        };
+        let summary = run_unified_pipeline_filtered(
+            &UnifiedPipelineOpts {
+                mode: pipeline_mode,
+                home: opts.home,
+                out_dir: opts.out_dir,
+                policy_cfg: &opts.policy.gemini_governance,
+                main_dir: Some(opts.main_dir),
+                policy: Some(opts.policy),
+                skip_magpie: opts.skip_magpie,
+                magpie_csv_file: None,
+                full_ledger_sync: opts.full_ledger_sync,
+            },
+            eff_agents,
+            eff_inc,
+            eff_exc,
+        )?;
+
+        let mut warnings = Vec::new();
+        let l1_cap = lc.resolved_l1_compact_max_files_per_run();
+        let l1_paths: Vec<String> = summary
+            .lzx_pending_paths
+            .iter()
+            .take(l1_cap)
+            .cloned()
+            .collect();
+        let preview_l2: Vec<ReclaimCandidateItem> = if want_l2 {
+            summary
+                .reclaim_candidates
+                .iter()
+                .filter(|item| {
+                    item.safe_auto
+                        && item.action_kind == "QuarantineClean"
+                        && (!item.require_distilled || item.distilled_verified)
+                        && matches_session_filters(
+                            &item.agent,
+                            &item.rule_id,
+                            eff_agents,
+                            eff_inc,
+                            eff_exc,
+                        )
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let preview_l4: Vec<ReclaimCandidateItem> = if want_l4 {
+            select_bounded_l4_seal_candidates(
+                &summary.reclaim_candidates,
+                opts.policy,
+                eff_agents,
+                eff_inc,
+                eff_exc,
+            )
+            .into_iter()
+            .cloned()
+            .collect()
+        } else {
+            Vec::new()
+        };
+
+        if effective_dry_run {
+            let l2_mb = round_n(preview_l2.iter().map(|i| i.mb).sum::<f64>(), 2);
+            let l4_mb = round_n(preview_l4.iter().map(|i| i.mb).sum::<f64>(), 2);
+            return Ok(SessionLifecycleReport {
+                ok: true,
+                dry_run: true,
+                persisted: false,
+                skipped: false,
+                skipped_reason: None,
+                status: "DRY_RUN".to_owned(),
+                mode: eff_mode.to_owned(),
+                preset,
+                sessions_total: summary.sessions_total,
+                distilled_total: summary.distilled_total,
+                newly_distilled: summary.newly_distilled,
+                l1_candidate_files: if want_l1 { l1_paths.len() } else { 0 },
+                l1_compressed_files: 0,
+                l1_saved_mb: if want_l1 {
+                    summary.lzx_est_saved_mb
+                } else {
+                    0.0
+                },
+                l2_candidate_count: preview_l2.len(),
+                l2_candidate_mb: l2_mb,
+                l2_reclaimed_count: 0,
+                l2_reclaimed_mb: 0.0,
+                l4_candidate_count: preview_l4.len(),
+                l4_candidate_mb: l4_mb,
+                l4_sealed_count: 0,
+                l4_saved_mb: 0.0,
+                devmem_synced: false,
+                devmem_status: if want_devmem && opts.policy.memory_bridge_active() {
+                    "WOULD_SYNC".to_owned()
+                } else {
+                    "SKIPPED".to_owned()
+                },
+                rollback_receipt: None,
+                preview_l2_items: preview_l2,
+                preview_l4_items: preview_l4,
+                executed_items: Vec::new(),
+                warnings,
+            });
+        }
+
+        let mut executed_items = summary.reclaim_executed_items.clone();
+        let outp = OutPaths::new(opts.out_dir);
+        let log_file = outp.logs_dir().join(format!(
+            "session-lifecycle-{}.log",
+            maint_core::utc_compact_iso_stamp()
+        ));
+        let mut l1_stats = LzxCompactStats::default();
+        if want_l1 && !l1_paths.is_empty() {
+            l1_stats = compact_paths_lzx_detailed(
+                opts.policy,
+                opts.home,
+                Some(opts.out_dir),
+                &l1_paths,
+                &log_file,
+            );
+        }
+        let l1_saved_mb = round_n(l1_stats.saved_bytes as f64 / 1_048_576.0, 2);
+
+        let mut l4_sealed_count = 0usize;
+        let mut l4_saved_bytes = 0u64;
+        let mut rollback_receipt_path: Option<String> = None;
+        let mut seal_rollback_entries = Vec::new();
+        if want_l4 && !preview_l4.is_empty() {
+            for (idx, item) in preview_l4.iter().enumerate() {
+                let p = Path::new(&item.path);
+                let sid = if item.session_id.is_empty() {
+                    p.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("cold-{idx:03}"))
+                } else {
+                    item.session_id.clone()
+                };
+                match seal_cold_session(
+                    opts.out_dir,
+                    &item.agent,
+                    &sid,
+                    &[p.to_path_buf()],
+                    &opts.policy.session_governance.archive_vault,
+                    true,
+                    |cp| opts.policy.is_protected_path(cp),
+                ) {
+                    Ok(receipt) if receipt.removed_originals => {
+                        let net_saved = receipt.raw_bytes.saturating_sub(receipt.packed_bytes);
+                        l4_sealed_count += 1;
+                        l4_saved_bytes = l4_saved_bytes.saturating_add(net_saved);
+                        executed_items.push(UnifiedReclaimExecItem {
+                            rule_id: item.rule_id.clone(),
+                            agent: item.agent.clone(),
+                            path: item.path.clone(),
+                            mb: round_n(net_saved as f64 / 1_048_576.0, 2),
+                            action_kind: "SealColdArchive".to_owned(),
+                            archive_id: receipt.archive_id.clone(),
+                        });
+                        seal_rollback_entries.push(serde_json::json!({
+                            "stepId": format!("SEAL{idx:03}"),
+                            "itemKind": "sealed_archive",
+                            "originalPath": item.path,
+                            "quarantinedPath": "",
+                            "archiveId": receipt.archive_id,
+                        }));
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("seal {} failed: {e}", item.path)),
+                }
+            }
+            if !seal_rollback_entries.is_empty() {
+                let seal_run_id = format!("session-seal-{}", maint_core::utc_compact_iso_stamp());
+                let rp = outp
+                    .quarantine_dir()
+                    .join(&seal_run_id)
+                    .join("rollback.json");
+                let receipt_doc = serde_json::json!({
+                    "schemaVersion": 1,
+                    "planId": seal_run_id,
+                    "appliedAtUtc": maint_core::now_iso_utc(),
+                    "maintHome": opts.main_dir.display().to_string(),
+                    "items": seal_rollback_entries,
+                });
+                if let Ok(raw) = serde_json::to_string_pretty(&receipt_doc) {
+                    if write_atomic_utf8(&rp, &raw).is_ok() {
+                        rollback_receipt_path = Some(rp.display().to_string());
+                    }
+                }
+            }
+        }
+        let l4_saved_mb = round_n(l4_saved_bytes as f64 / 1_048_576.0, 2);
+
+        let total_reclaimed_mb =
+            round_n(l1_saved_mb + summary.reclaim_executed_mb + l4_saved_mb, 2);
+        if !opts.skip_ledger_write && total_reclaimed_mb >= 0.1 {
+            let sys_drv = opts.policy.resolved_system_drive();
+            let mut by_drive: BTreeMap<String, f64> = BTreeMap::new();
+            let mut by_cat: BTreeMap<String, f64> = BTreeMap::new();
+            let mut ledger_items = Vec::new();
+            if l1_saved_mb > 0.0 {
+                let drv =
+                    gc_drive_key(l1_paths.first().map(String::as_str).unwrap_or(""), &sys_drv);
+                *by_drive.entry(drv.clone()).or_insert(0.0) += l1_saved_mb;
+                *by_cat.entry("AgentNtfsCompact".to_owned()).or_insert(0.0) += l1_saved_mb;
+                ledger_items.push(GcLedgerItem {
+                    id: "SL-L1".to_owned(),
+                    cat: "AgentNtfsCompact".to_owned(),
+                    drive: drv,
+                    mb: l1_saved_mb,
+                    target: l1_paths.first().cloned().unwrap_or_default(),
+                });
+            }
+            for (idx, it) in executed_items.iter().enumerate() {
+                if it.mb <= 0.0 {
+                    continue;
+                }
+                let drv = gc_drive_key(&it.path, &sys_drv);
+                let cat = session_reclaim_category_for(&it.rule_id, &it.action_kind);
+                *by_drive.entry(drv.clone()).or_insert(0.0) += it.mb;
+                *by_cat.entry(cat.clone()).or_insert(0.0) += it.mb;
+                ledger_items.push(GcLedgerItem {
+                    id: format!("SL-{:02}", idx + 1),
+                    cat,
+                    drive: drv,
+                    mb: it.mb,
+                    target: it.path.clone(),
+                });
+            }
+            let op_id = format!("distill-{}", maint_core::utc_compact_iso_stamp());
+            let _ = write_maint_gc_event(
+                opts.out_dir,
+                opts.main_dir,
+                GcLedgerEvent {
+                    schema: 1,
+                    event_id: format!("distill|{op_id}"),
+                    ts: maint_core::now_iso_utc(),
+                    day: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                    source: "distill".to_owned(),
+                    mode: eff_mode.to_owned(),
+                    op_id,
+                    log_ref: format!(
+                        r"logs\{}",
+                        log_file
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("session-lifecycle.log")
+                    ),
+                    realm: "DISK".to_owned(),
+                    disk_reclaimed_mb: total_reclaimed_mb,
+                    by_drive_mb: by_drive,
+                    by_category_mb: by_cat,
+                    items: ledger_items,
+                    ..Default::default()
+                },
+            );
+            let _ = build_maint_gc_trend_report(opts.out_dir, opts.main_dir, false);
+        }
+
+        let prev_state = load_session_lifecycle_state(opts.out_dir);
+        let mut devmem_synced = false;
+        let mut devmem_status = "SKIPPED".to_owned();
+        let mut last_devmem_sync_utc = prev_state.last_devmem_sync_utc.clone();
+        let mut last_devmem_ok = prev_state.last_devmem_ok;
+        if want_devmem
+            && opts.policy.memory_bridge_active()
+            && (opts.force_interval || due_status.devmem_due || summary.newly_distilled > 0)
+        {
+            let max_ins = opts.policy.dev_memory_sync.max_insert_per_run.max(1);
+            match run_devmem_sync_bridge(
+                opts.main_dir,
+                opts.out_dir,
+                opts.policy,
+                true,
+                false,
+                false,
+                max_ins,
+            ) {
+                Ok(out) => {
+                    devmem_status = out.status;
+                    devmem_synced = out.ok && !out.skipped;
+                    if devmem_synced {
+                        last_devmem_sync_utc = Some(maint_core::now_iso_utc());
+                    }
+                    last_devmem_ok = Some(out.ok);
+                    if !out.ok && !out.stderr.trim().is_empty() {
+                        warnings.push(format!("devmem sync failed: {}", out.stderr.trim()));
+                    }
+                }
+                Err(e) => {
+                    devmem_status = "ERROR".to_owned();
+                    last_devmem_ok = Some(false);
+                    warnings.push(format!("devmem sync error: {e}"));
+                }
+            }
+        }
+
+        let iv_secs = (lc.resolved_interval_hours() * 3600.0).round() as i64;
+        let next_eligible = (chrono::Utc::now() + chrono::Duration::seconds(iv_secs))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let next_state = SessionLifecycleState {
+            schema: 1,
+            last_run_utc: Some(maint_core::now_iso_utc()),
+            last_mode: eff_mode.to_owned(),
+            last_preset: preset.clone(),
+            last_status: if warnings.is_empty() {
+                "OK".to_owned()
+            } else {
+                "WARN".to_owned()
+            },
+            last_duration_ms: sw.elapsed().as_millis() as u64,
+            last_distilled_new: summary.newly_distilled,
+            last_distilled_total: summary.distilled_total,
+            last_l1_compressed_files: l1_stats.compressed_files,
+            last_l1_saved_mb: l1_saved_mb,
+            last_l2_reclaimed_count: summary.reclaim_executed_count,
+            last_l2_reclaimed_mb: summary.reclaim_executed_mb,
+            last_l4_sealed_count: l4_sealed_count,
+            last_l4_saved_mb: l4_saved_mb,
+            last_devmem_sync_utc,
+            last_devmem_ok,
+            next_eligible_utc: Some(next_eligible),
+            last_warnings: warnings.clone(),
+        };
+        let _ = save_session_lifecycle_state(opts.out_dir, &next_state);
+
+        Ok(SessionLifecycleReport {
+            ok: true,
+            dry_run: false,
+            persisted: true,
+            skipped: false,
+            skipped_reason: None,
+            status: next_state.last_status,
+            mode: eff_mode.to_owned(),
+            preset,
+            sessions_total: summary.sessions_total,
+            distilled_total: summary.distilled_total,
+            newly_distilled: summary.newly_distilled,
+            l1_candidate_files: if want_l1 { l1_paths.len() } else { 0 },
+            l1_compressed_files: l1_stats.compressed_files,
+            l1_saved_mb,
+            l2_candidate_count: summary.reclaim_candidates.len(),
+            l2_candidate_mb: round_n(
+                summary.reclaim_candidates.iter().map(|c| c.mb).sum::<f64>(),
+                2,
+            ),
+            l2_reclaimed_count: summary.reclaim_executed_count,
+            l2_reclaimed_mb: summary.reclaim_executed_mb,
+            l4_candidate_count: preview_l4.len(),
+            l4_candidate_mb: round_n(preview_l4.iter().map(|c| c.mb).sum::<f64>(), 2),
+            l4_sealed_count,
+            l4_saved_mb,
+            devmem_synced,
+            devmem_status,
+            rollback_receipt: rollback_receipt_path,
+            preview_l2_items: Vec::new(),
+            preview_l4_items: Vec::new(),
+            executed_items,
+            warnings,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::config::{AgentAdapterSpec, SessionLifecyclePreset};
+    use tempfile::tempdir;
+
+    #[test]
+    fn lifecycle_tick_respects_opt_in_default_and_fail_closed_l4_seal_guard() {
+        let Ok(td) = tempdir() else { return };
+        let main_dir = td.path().join("home_cfg");
+        let user_home = td.path().join("user");
+        let out_dir = td.path().join("out");
+        assert!(std::fs::create_dir_all(main_dir.join("config")).is_ok());
+        assert!(std::fs::create_dir_all(user_home.join(".codex").join(".tmp")).is_ok());
+        assert!(std::fs::create_dir_all(&out_dir).is_ok());
+
+        let def_pol = Policy::default();
+        let skipped = run_session_lifecycle_tick(&SessionLifecycleOpts {
+            main_dir: &main_dir,
+            home: &user_home,
+            out_dir: &out_dir,
+            policy: &def_pol,
+            dry_run: false,
+            approve: true,
+            lifecycle_auto: true,
+            force_interval: false,
+            skip_magpie: true,
+            full_ledger_sync: false,
+            skip_ledger_write: true,
+            mode_override: None,
+            target_agents: &[],
+            reclaim_categories: &[],
+            include_l1_compact: None,
+            include_l4_seal: None,
+            sync_devmem: Some(false),
+        })
+        .ok();
+        assert!(skipped
+            .as_ref()
+            .is_some_and(|r| r.skipped && r.status == "SKIPPED_DISABLED"));
+
+        let mut pol = Policy::default();
+        pol.session_governance = maint_core::config::SessionGovernanceCfg::preset(
+            &pol.session_governance,
+            SessionLifecyclePreset::FullLifecycleVault,
+        );
+        pol.agent_adapters = vec![AgentAdapterSpec {
+            id: "codex".to_owned(),
+            kind: "codex".to_owned(),
+            store_paths: vec![user_home.join(".codex").display().to_string()],
+            enabled: true,
+            ..Default::default()
+        }];
+        let cands = vec![
+            ReclaimCandidateItem {
+                rule_id: "agy.subagent_archived".to_owned(),
+                agent: "antigravity".to_owned(),
+                title: "undistilled cold".to_owned(),
+                path: user_home.join(".codex").display().to_string(),
+                bytes: 4096,
+                mb: 0.01,
+                action_kind: "SealColdArchive".to_owned(),
+                tier: "T2_USER_APPROVAL_GATED".to_owned(),
+                safe_auto: false,
+                session_id: "u1".to_owned(),
+                age_days: 45.0,
+                require_distilled: true,
+                distilled_verified: false,
+            },
+            ReclaimCandidateItem {
+                rule_id: "agy.subagent_archived".to_owned(),
+                agent: "antigravity".to_owned(),
+                title: "distilled cold".to_owned(),
+                path: user_home.join(".codex").display().to_string(),
+                bytes: 4096,
+                mb: 0.01,
+                action_kind: "SealColdArchive".to_owned(),
+                tier: "T2_USER_APPROVAL_GATED".to_owned(),
+                safe_auto: false,
+                session_id: "u2".to_owned(),
+                age_days: 45.0,
+                require_distilled: true,
+                distilled_verified: true,
+            },
+        ];
+        let filtered = select_bounded_l4_seal_candidates(&cands, &pol, &[], &[], &[]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].session_id, "u2");
+
+        let dry = run_session_lifecycle_tick(&SessionLifecycleOpts {
+            main_dir: &main_dir,
+            home: &user_home,
+            out_dir: &out_dir,
+            policy: &pol,
+            dry_run: true,
+            approve: false,
+            lifecycle_auto: true,
+            force_interval: false,
+            skip_magpie: true,
+            full_ledger_sync: false,
+            skip_ledger_write: true,
+            mode_override: None,
+            target_agents: &[],
+            reclaim_categories: &[],
+            include_l1_compact: None,
+            include_l4_seal: None,
+            sync_devmem: Some(false),
+        })
+        .ok();
+        assert!(dry
+            .as_ref()
+            .is_some_and(|r| r.dry_run && r.status == "DRY_RUN"));
+    }
 }

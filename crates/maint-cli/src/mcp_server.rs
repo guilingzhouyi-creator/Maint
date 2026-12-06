@@ -30,11 +30,15 @@ use maint_analytics::plan_engine::{
     PlanBuildOpts, PlanTarget, SessionLifecycleOpts,
 };
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
+use maint_analytics::session_lifecycle::evaluate_session_lifecycle_due;
 use maint_analytics::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
     search_sessions_fts,
 };
-use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
+use maint_analytics::sessions_pipeline::{
+    resolve_effective_adapters_for_home, run_session_lifecycle_tick, run_unified_pipeline,
+    SessionLifecycleOpts as SessionLifecycleTickOpts, UnifiedPipelineOpts,
+};
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::{
     build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_digest_report,
@@ -455,6 +459,21 @@ fn read_mcp_resource(
                 )
             })?;
             Ok(("text/markdown".to_owned(), txt))
+        }
+        "maint://analytics/session-lifecycle" => {
+            let due = evaluate_session_lifecycle_due(out_dir, &pol);
+            let payload = json!({
+                "ok": true,
+                "detectedPreset": pol.session_governance.detected_lifecycle_preset(),
+                "lifecycleStatus": due,
+                "sessionGovernance": pol.session_governance,
+                "geminiGovernance": pol.gemini_governance,
+                "devMemorySync": pol.dev_memory_sync,
+                "memoryBridge": pol.memory_bridge,
+            });
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize session lifecycle error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
         }
         "maint://analytics/sessions-ir" => {
             let paths = OutPaths::new(out_dir);
@@ -1270,7 +1289,13 @@ fn dispatch_tool_call_inner(
             if !ctx.expose_mutations
                 && !matches!(
                     act,
-                    "list" | "show" | "discover_optional" | "probe_custom_markers"
+                    "list"
+                        | "show"
+                        | "discover_optional"
+                        | "probe_custom_markers"
+                        | "get_session_lifecycle"
+                        | "list_session_presets"
+                        | "preview_session_lifecycle"
                 )
             {
                 return Err(DispatchErr::Protocol(
@@ -1279,7 +1304,7 @@ fn dispatch_tool_call_inner(
                         .to_owned(),
                 ));
             }
-            handle_maint_extensions(args, main_dir, ctx.default_dry_run)
+            handle_maint_extensions(args, main_dir, out_dir, ctx.default_dry_run)
         }
         "maint_config" => {
             let a: ActionPrecheckArgs = parse_typed_args(args)?;
@@ -1317,7 +1342,7 @@ fn dispatch_tool_call_inner(
                         ));
                     }
                 };
-                return handle_maint_extensions(&json!({ "action": act }), main_dir, true);
+                return handle_maint_extensions(&json!({ "action": act }), main_dir, out_dir, true);
             }
             let mapped = match target {
                 "capabilities" => "maint_capabilities",
@@ -1737,7 +1762,11 @@ fn collect_updated_resource_notifications(
                     }
                 }
                 "maint_extensions" => {
-                    for u in ["maint://config/extensions", "maint://config/target/policy"] {
+                    for u in [
+                        "maint://config/extensions",
+                        "maint://config/target/policy",
+                        "maint://analytics/session-lifecycle",
+                    ] {
                         if subscribed_uris.contains(u) {
                             notify_uris.insert(u.to_owned());
                         }

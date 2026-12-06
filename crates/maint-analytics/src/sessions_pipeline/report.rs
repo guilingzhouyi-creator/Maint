@@ -39,6 +39,7 @@ pub(super) struct ReportBuildInput<'a> {
     pub reclaim_candidates: Vec<ReclaimCandidateItem>,
     pub reclaim_executed_count: usize,
     pub reclaim_executed_mb: f64,
+    pub reclaim_executed_items: Vec<super::UnifiedReclaimExecItem>,
     pub fts_indexed_count: usize,
     pub ir_exported_count: usize,
     pub cold_archive_count: usize,
@@ -545,6 +546,7 @@ pub(super) fn build_unified_reports_and_summary(
         reclaim_candidates: inp.reclaim_candidates,
         reclaim_executed_count: inp.reclaim_executed_count,
         reclaim_executed_mb: inp.reclaim_executed_mb,
+        reclaim_executed_items: inp.reclaim_executed_items,
         fts_indexed_count: inp.fts_indexed_count,
         ir_exported_count: inp.ir_exported_count,
     })

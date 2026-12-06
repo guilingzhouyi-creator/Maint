@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-06 (`v0.23.0`)
+> Last Verified: 2026-12-06 (`v0.24.0`)
 >
 > Equip autonomous coding agents and MCP clients with an exact mental model of **`Maint`** (repository `pc-maintenance-rs`): crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
 
@@ -25,7 +25,7 @@
 
 | Binary | When an Agent Uses It | Key Commands |
 | :--- | :--- | :--- |
-| **`maint.exe`** | Everyday host discovery, inspection, config overlays, safe cleanup, telemetry digest, MCP server | `init`, `capabilities`, `schema`, `audit`, `config`, `digest`, `plan`, `apply`, `rollback`, `autogc`, `clean`, `dedup`, `zones`, `daemon`, `tasks`, `report`, `migrate`, `mcp-serve`, `deploy`, `verify-prod`, `releases` |
+| **`maint.exe`** | Everyday host discovery, inspection, config overlays, safe cleanup, telemetry digest, MCP server | `init`, `capabilities`, `schema`, `audit`, `config`, `digest`, `plan`, `apply`, `rollback`, `autogc`, `clean`, `dedup`, `distill`, `zones`, `daemon`, `tasks`, `report`, `migrate`, `mcp-serve`, `deploy`, `verify-prod`, `releases` |
 | **`maint-dev.exe`** | Repo maintenance, compat sunset gates, benchmarking, changelog lint, git hooks/push gates, and cutting releases (`--features dev-ops`) | `compat`, `bench`, `release [--reuse-prebuilt-bins]`, `changelog <preview\|sync\|lint\|lint-commit\|notes\|report>`, `git <install-hooks\|preflight\|push\|status\|sync-labels\|triage>` |
 | **`maintd-user.exe`** | Spawned invisibly by Task Scheduler (`windows` subsystem) | Guardian loop, `RuntimeGovernor` (`EcoQoS`), ReFS `RefsDirWatcher`, headless telemetry bus (`CloudEvents`/`OpenMetrics`/`OTLP`/`SSE`), `--bg-exec` trampoline |
 | **`maintd-sys.exe`** | Spawned invisibly at High IL (`windows` subsystem) | Opt-in network supervisor, `NotifyIpInterfaceChange` DoH guard, `--bg-doh-nudge` |

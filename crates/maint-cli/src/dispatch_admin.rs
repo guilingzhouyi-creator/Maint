@@ -42,7 +42,7 @@ use maint_win32::doh::{
     apply_proxy_hardening_with, ensure_doh_tick_with, restore_dns_baseline_with,
     set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohRestoreOpts,
 };
-use maint_win32::os_env::{decode_win_cli_bytes, is_current_process_admin};
+use maint_win32::os_env::is_current_process_admin;
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::find_path_executables;
 use serde_json::{json, Value};
@@ -103,91 +103,37 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let policy = maint_core::global_policy_pool()
                 .snapshot_for(main_dir)?
                 .policy;
-            let local_script = main_dir.join(maint_core::config::catalog::REL_DEVMEM_BRIDGE);
-            let script_opt = policy
-                .resolved_memory_bridge_script(main_dir)
-                .or_else(|| local_script.is_file().then_some(local_script.clone()));
-            let py_raw = expand_env_vars(&policy.memory_bridge.python_bin);
-            let py_trimmed = py_raw.trim();
-            let venv_py = policy
-                .resolved_dev_drive()
-                .map(|d| d.join(r"dev-memory\.venv\Scripts\python.exe"))
-                .filter(|p| p.is_file());
-            let py_cmd = if py_trimmed.is_empty() || py_trimmed.eq_ignore_ascii_case("python") {
-                venv_py.map_or_else(|| "python".to_owned(), |p| p.display().to_string())
-            } else {
-                py_trimmed.to_owned()
-            };
-            let py_is_path = py_cmd.contains('\\') || py_cmd.contains('/');
-            let Some(script) = script_opt else {
-                if !g_quiet {
-                    print_value(
-                        &json!({"ok":true,"status":"SKIPPED","reason":"memory_bridge disabled or script missing"}),
-                        g_fmt,
-                        true,
-                    )?;
-                }
-                return Ok(0);
-            };
-            if py_is_path && !Path::new(&py_cmd).is_file() {
-                if !g_quiet {
-                    print_value(
-                        &json!({"ok":true,"status":"SKIPPED","reason":"memory_bridge python_bin missing"}),
-                        g_fmt,
-                        true,
-                    )?;
-                }
-                return Ok(0);
-            }
-            let pol_p = maint_core::HomePaths::new(main_dir).policy();
-            let mut cmd = maint_win32::hidden_command(&py_cmd);
-            cmd.env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .arg(&script)
-                .arg("--out-dir")
-                .arg(&out_dir)
-                .arg("--policy-json")
-                .arg(&pol_p)
-                .arg("--max-insert")
-                .arg(max_insert.to_string());
-            if (apply || g_approve) && !g_dry {
-                cmd.arg("--apply");
-            }
-            if all_repos {
-                cmd.arg("--all-repos");
-            }
-            if wake_gpu {
-                cmd.arg("--wake-gpu");
-            }
-            let out = cmd.output()?;
-            let stdout_s = decode_win_cli_bytes(&out.stdout);
-            let stderr_s = decode_win_cli_bytes(&out.stderr);
-            let combined = if stderr_s.trim().is_empty() {
-                stdout_s.clone()
-            } else {
-                format!("{stdout_s}\n[stderr]\n{stderr_s}")
-            };
-            let _ = write_atomic_utf8(
-                &out_dir.join(maint_core::config::catalog::REL_DEVMEM_SYNC_LAST_LOG),
-                &combined,
-            );
+            let res = maint_analytics::session_lifecycle::run_devmem_sync_bridge(
+                main_dir,
+                &out_dir,
+                &policy,
+                (apply || g_approve) && !g_dry,
+                all_repos,
+                wake_gpu,
+                max_insert as usize,
+            )?;
             if !g_quiet {
-                if json_only {
-                    let rep_p =
-                        out_dir.join(maint_core::config::catalog::REL_DEVMEM_SYNC_LATEST_JSON);
-                    if out.status.success() && rep_p.is_file() {
-                        println!("{}", fs::read_to_string(&rep_p)?);
-                    } else if !stdout_s.trim().is_empty() {
-                        println!("{}", stdout_s.trim());
+                if res.skipped {
+                    print_value(
+                        &serde_json::from_str::<Value>(&res.stdout)
+                            .unwrap_or_else(|_| json!({"ok":true,"status":res.status})),
+                        g_fmt,
+                        true,
+                    )?;
+                } else if json_only {
+                    if let Some(ref rep) = res.report {
+                        println!("{}", serde_json::to_string_pretty(rep)?);
+                    } else if !res.stdout.trim().is_empty() {
+                        println!("{}", res.stdout.trim());
                     }
-                } else if !stdout_s.trim().is_empty() {
-                    println!("{}", stdout_s.trim());
+                } else if !res.stdout.trim().is_empty() {
+                    println!("{}", res.stdout.trim());
                 }
             }
-            if !out.status.success() && !stderr_s.trim().is_empty() {
-                eprintln!("{}", stderr_s.trim());
+            if !res.ok && !res.stderr.trim().is_empty() {
+                eprintln!("{}", res.stderr.trim());
             }
-            Ok(if out.status.success() { 0 } else { 1 })
+            Ok(if res.ok { 0 } else { 1 })
         }
         Cmd::NetVerify { setup_dir } => {
             let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());

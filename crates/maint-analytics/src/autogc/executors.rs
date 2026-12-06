@@ -3,7 +3,7 @@ use super::runner::{AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts};
 use super::scanners::append_gc_log;
 use crate::gc::{gc_drive_key, GcLedgerItem};
 #[cfg(feature = "sqlite-sessions")]
-use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
+use crate::sessions_pipeline::{run_unified_pipeline_filtered, UnifiedPipelineOpts};
 use maint_core::config::Policy;
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
@@ -271,14 +271,14 @@ pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Pat
 }
 
 #[derive(Debug, Default)]
-struct LzxCompactStats {
-    saved_bytes: u64,
-    compressed_files: u64,
-    skipped_files: u64,
-    skipped_protected: u64,
-    bytes_before: u64,
-    bytes_after: u64,
-    by_source: BTreeMap<String, usize>,
+pub(crate) struct LzxCompactStats {
+    pub saved_bytes: u64,
+    pub compressed_files: u64,
+    pub skipped_files: u64,
+    pub skipped_protected: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub by_source: BTreeMap<String, usize>,
 }
 
 pub(super) fn classify_lzx_source(raw: &str) -> &'static str {
@@ -297,7 +297,7 @@ pub(super) fn classify_lzx_source_with_policy(policy: &Policy, home: &Path, raw:
     LzxPolicyMatcher::new(policy, home).classify_source(raw)
 }
 
-fn compact_paths_lzx_detailed(
+pub(crate) fn compact_paths_lzx_detailed(
     policy: &Policy,
     home: &Path,
     out_dir: Option<&Path>,
@@ -583,6 +583,26 @@ pub(super) struct AutoGcExecCtx<'a> {
     pub active_zone_ids: &'a FastHashSet<String>,
 }
 
+#[cfg(feature = "sqlite-sessions")]
+pub(crate) fn session_reclaim_category_for(rule_id: &str, action_kind: &str) -> String {
+    match rule_id {
+        "agy.logs_chunks" | "session.logs_chunks" => "GeminiLogsChunks".to_owned(),
+        "agy.transcript_full" | "session.transcript_full" => "GeminiTranscriptFull".to_owned(),
+        "agy.sysgen_shards" | "session.sysgen_shards" => "GeminiSysGenShards".to_owned(),
+        "agy.scratch" | "session.scratch_targets" => "GeminiScratch".to_owned(),
+        "agy.old_bin" | "session.old_bin" => "GeminiOldBin".to_owned(),
+        "agy.brain_media" | "session.brain_media" => "GeminiBrainMedia".to_owned(),
+        "zcode.rollout_old" | "session.rollout_logs" | "session.electron_cache" => {
+            "ZCodeCacheAndRollout".to_owned()
+        }
+        "magpie.request_archive_prune" | "gateway.request_archive_prune" => {
+            "MagpieArchivePrune".to_owned()
+        }
+        _ if action_kind == "SealColdArchive" => "AgentColdSeal".to_owned(),
+        _ => "SessionReclaim".to_owned(),
+    }
+}
+
 pub(super) fn execute_candidates_and_lzx(
     ctx: &AutoGcExecCtx<'_>,
     candidates: &mut Vec<AutoGcCandidate>,
@@ -861,8 +881,19 @@ pub(super) fn execute_candidates_and_lzx(
             || opts.auto_compact_cold
             || opts.auto_safe_tier1
             || policy.autogc.auto_safe_tier1);
+    let lc = &policy.session_governance.auto_lifecycle;
+    let use_auto_lc =
+        lc.enabled && lc.sync_with_autogc_ai_zone && allow_session_exec && !opts.compact_only;
     let pipe_mode = if allow_session_exec && !opts.compact_only {
-        policy.session_governance.resolved_autogc_distill_mode()
+        if use_auto_lc {
+            match lc.resolved_mode() {
+                "clean" | "clean_and_seal" => "clean",
+                _ if lc.auto_l2_quarantine_clean => "clean",
+                other => other,
+            }
+        } else {
+            policy.session_governance.resolved_autogc_distill_mode()
+        }
     } else {
         "audit-only"
     };
@@ -871,17 +902,100 @@ pub(super) fn execute_candidates_and_lzx(
     let mut lzx_exec_ms = 0u64;
     #[cfg(feature = "sqlite-sessions")]
     if run_ai_sessions {
-        if let Ok(pr) = run_unified_pipeline(&UnifiedPipelineOpts {
-            mode: pipe_mode,
-            home,
-            out_dir,
-            policy_cfg: &policy.gemini_governance,
-            main_dir: Some(opts.main_dir),
-            policy: Some(policy),
-            skip_magpie: false,
-            magpie_csv_file: None,
-            full_ledger_sync: false,
-        }) {
+        let pipe_res = if use_auto_lc {
+            run_unified_pipeline_filtered(
+                &UnifiedPipelineOpts {
+                    mode: pipe_mode,
+                    home,
+                    out_dir,
+                    policy_cfg: &policy.gemini_governance,
+                    main_dir: Some(opts.main_dir),
+                    policy: Some(policy),
+                    skip_magpie: false,
+                    magpie_csv_file: None,
+                    full_ledger_sync: false,
+                },
+                &lc.target_agents,
+                &lc.include_reclaim_rules,
+                &lc.exclude_reclaim_rules,
+            )
+        } else {
+            run_unified_pipeline_filtered(
+                &UnifiedPipelineOpts {
+                    mode: pipe_mode,
+                    home,
+                    out_dir,
+                    policy_cfg: &policy.gemini_governance,
+                    main_dir: Some(opts.main_dir),
+                    policy: Some(policy),
+                    skip_magpie: false,
+                    magpie_csv_file: None,
+                    full_ledger_sync: false,
+                },
+                &[],
+                &[],
+                &[],
+            )
+        };
+        if let Ok(pr) = pipe_res {
+            if pr.reclaim_executed_count > 0 && pr.reclaim_executed_mb > 0.0 {
+                let sys_drv = policy.resolved_system_drive();
+                let mut cat_mb: BTreeMap<String, (f64, String, usize)> = BTreeMap::new();
+                for it in &pr.reclaim_executed_items {
+                    let cn = session_reclaim_category_for(&it.rule_id, &it.action_kind);
+                    let entry = cat_mb
+                        .entry(cn)
+                        .or_insert_with(|| (0.0, it.path.clone(), 0));
+                    entry.0 += it.mb;
+                    entry.2 += 1;
+                }
+                for (cn, (mb, sample_path, cnt)) in cat_mb {
+                    let mb_r = round_n(mb, 2);
+                    if mb_r <= 0.0 {
+                        continue;
+                    }
+                    let cid = alloc_id();
+                    let drv = gc_drive_key(&sample_path, &sys_drv);
+                    total_reclaimed_mb += mb_r;
+                    *by_drive.entry(drv.clone()).or_insert(0.0) += mb_r;
+                    *by_cat.entry(cn.clone()).or_insert(0.0) += mb_r;
+                    ledger_items.push(GcLedgerItem {
+                        id: cid.clone(),
+                        cat: cn.clone(),
+                        drive: drv,
+                        mb: mb_r,
+                        target: sample_path.clone(),
+                    });
+                    executed.push(AutoGcExecutedEntry {
+                        id: cid.clone(),
+                        status: "EXECUTED".to_owned(),
+                        reclaimed_mb: mb_r,
+                    });
+                    append_gc_log(
+                        log_file,
+                        &format!("EXECUTED [{cid}] 会话冗余可逆隔离 {cn} ({cnt} 项) | reclaimed={mb_r:.1} MB"),
+                    );
+                    candidates.push(AutoGcCandidate {
+                        id: cid,
+                        category: cn,
+                        title: format!("多助手会话冗余隔离 ({cnt} 项)"),
+                        path: sample_path,
+                        total_bytes: Some((mb_r * 1_048_576.0) as u64),
+                        total_gb: round_n(mb_r / 1024.0, 2),
+                        total_mb: mb_r,
+                        reclaimable_bytes: 0,
+                        reclaimable_gb: 0.0,
+                        reclaimable_mb: 0.0,
+                        safe_auto: true,
+                        locked: false,
+                        soft_locked: false,
+                        reason: "已完成 L3 蒸馏核验与可逆 QuarantineClean 隔离".to_owned(),
+                        action_kind: "RemovePathsSidecar".to_owned(),
+                        action_meta: json!({ "itemCount": cnt }),
+                        executed: true,
+                    });
+                }
+            }
             let mut paths = pr.lzx_pending_paths.clone();
             if paths.is_empty() {
                 let sess_json = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
@@ -894,6 +1008,8 @@ pub(super) fn execute_candidates_and_lzx(
                     }
                 }
             }
+            let allow_l1_exec = allow_session_exec
+                && (!use_auto_lc || lc.auto_l1_wof_compact || opts.auto_compact_cold);
             if !paths.is_empty() {
                 let est_mb = round_n(pr.lzx_est_saved_mb.max(pr.other_compact_est_save_mb), 1);
                 let id = alloc_id();
@@ -901,7 +1017,7 @@ pub(super) fn execute_candidates_and_lzx(
                 let mut ex = false;
                 let mut saved_mb = 0.0;
                 let mut lzx_stats = LzxCompactStats::default();
-                if allow_session_exec {
+                if allow_l1_exec {
                     let lzx_sw = std::time::Instant::now();
                     lzx_stats =
                         compact_paths_lzx_detailed(policy, home, Some(out_dir), &paths, log_file);

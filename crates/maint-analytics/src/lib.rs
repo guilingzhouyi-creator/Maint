@@ -16,6 +16,7 @@ pub mod memcache;
 pub mod plan_engine;
 pub mod probe_engine;
 pub mod scan_zones;
+pub mod session_lifecycle;
 #[cfg(feature = "sqlite-sessions")]
 pub mod sessions_antigravity;
 #[cfg(feature = "sqlite-sessions")]

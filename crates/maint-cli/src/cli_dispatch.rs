@@ -20,7 +20,10 @@ use maint_analytics::plan_engine::{
     apply_plan_file, build_plan_from_scan, rollback_plan_file, run_session_lifecycle_op,
     SessionLifecycleOpts,
 };
-use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
+use maint_analytics::sessions_pipeline::{
+    run_session_lifecycle_tick, run_unified_pipeline,
+    SessionLifecycleOpts as SessionLifecycleTickOpts, UnifiedPipelineOpts,
+};
 use maint_core::capabilities::{init_maint_home_with_network, NetworkInitMode};
 use maint_core::config::OutPaths;
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
@@ -548,6 +551,12 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
         ),
         Cmd::Distill {
             mode,
+            lifecycle_auto,
+            force_interval,
+            reclaim_categories,
+            include_l1_compact,
+            include_l4_seal,
+            sync_devmem,
             skip_magpie,
             full_ledger_sync,
             json_only,
@@ -584,6 +593,43 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 })?;
                 if !g_quiet {
                     print_value(&res, g_fmt, json_only || g_agent)?;
+                }
+                return Ok(0);
+            }
+            if lifecycle_auto
+                || force_interval
+                || !reclaim_categories.is_empty()
+                || include_l1_compact.is_some()
+                || include_l4_seal.is_some()
+                || sync_devmem.is_some()
+            {
+                let target_agents: Vec<String> = agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_owned()])
+                    .unwrap_or_default();
+                let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                    main_dir,
+                    home: &home,
+                    out_dir: &out_dir,
+                    policy: &policy,
+                    dry_run: g_dry,
+                    approve: g_approve,
+                    lifecycle_auto,
+                    force_interval,
+                    skip_magpie,
+                    full_ledger_sync,
+                    skip_ledger_write: false,
+                    mode_override: (!lifecycle_auto).then_some(eff_mode),
+                    target_agents: &target_agents,
+                    reclaim_categories: &reclaim_categories,
+                    include_l1_compact,
+                    include_l4_seal,
+                    sync_devmem,
+                })?;
+                if !g_quiet {
+                    print_value(&rep, g_fmt, json_only || g_agent)?;
                 }
                 return Ok(0);
             }

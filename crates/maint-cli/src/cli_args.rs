@@ -232,6 +232,18 @@ pub(crate) enum Cmd {
         #[arg(long, default_value = "clean")]
         mode: String,
         #[arg(long)]
+        lifecycle_auto: bool,
+        #[arg(long)]
+        force_interval: bool,
+        #[arg(long, value_delimiter = ',')]
+        reclaim_categories: Vec<String>,
+        #[arg(long)]
+        include_l1_compact: Option<bool>,
+        #[arg(long)]
+        include_l4_seal: Option<bool>,
+        #[arg(long)]
+        sync_devmem: Option<bool>,
+        #[arg(long)]
         skip_magpie: bool,
         #[arg(long)]
         full_ledger_sync: bool,

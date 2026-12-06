@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **可选 AI 会话蒸馏与自动化磁盘回收闭环（`maint-core`、`maint-analytics`、`maint-cli`、`maintd-user`）**：新增默认关闭的 `SessionAutoLifecycleCfg`（全部自治开关默认 `false`）、单助手与单规则细粒度覆写层 `AdapterOverrideSpec` / `ReclaimRuleOverrideSpec`、四档声明式生命周期预设 `SessionLifecyclePreset`（`disabled_readonly` / `distill_and_lzx` / `balanced_hygiene` / `full_lifecycle_vault`），以及跨特征隔离的 `session_lifecycle` 状态机（`state/session-lifecycle-state.json`）与共享记忆桥 `run_devmem_sync_bridge`；统一 `run_session_lifecycle_tick` 串联 Dialogue-V3 L3 蒸馏、有界 L1 NTFS WOF 压缩、过滤后 L2 `QuarantineClean` 可逆隔离、严格校验 `distilled_verified` 的有界 L4 FastCDC+Zstd `.maintpack` 冷封存、`GcLedgerEvent` 账本与 AutoGC `ai_agents` / `maintd-user` 无窗口后台周期触发（`maint distill --lifecycle-auto`）。
+- **高定制化 MCP 会话生命周期与组件策略控制面（`maint-cli::mcp_server`）**：扩展 `maint_extensions` 支持 `mergeObjects` 局部 JSON 深合并（默认 `true`）与 `session_auto_lifecycle` / `gemini_governance` 组件，新增 T0 只读查询与演练动作（`get_session_lifecycle`、`list_session_presets`、`preview_session_lifecycle`）及双门控配置变更动作（`apply_session_preset`、`set_session_lifecycle`、`upsert_adapter_rule`、`remove_adapter_rule`）；补齐 `maint_maintain(action="distill")` 生命周期参数透传、`maint_reports(kind="sessions")` `lifecycleStatus` 字段与可订阅资源 `maint://analytics/session-lifecycle`。
+
+### 文档完善（Documentation）
+- **双语契约与导读同步（`docs/`、`AGENTS.md`、`README*.md`）**：同步更新 [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md)、[`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md)、[`docs/agent-guide.md`](docs/agent-guide.md)、[`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md)、`README*.md` 与 `AGENTS.md`，对齐可选会话生命周期控制面、`maint distill`、`maint://analytics/session-lifecycle` 与 `v0.24.0` 口径。
+
 ## [0.23.0] - 2026-12-06
 
 ### 新增能力（Added）

@@ -92,6 +92,13 @@ fn maint_maintain_properties(ctx: &McpExposureContext) -> Value {
         "archiveId": { "type": "string" },
         "query": { "type": "string" },
         "sources": { "type": "array", "items": { "type": "string" } },
+        "lifecycleAuto": { "type": "boolean", "default": false },
+        "forceInterval": { "type": "boolean", "default": false },
+        "agents": { "type": "array", "items": { "type": "string" } },
+        "reclaimCategories": { "type": "array", "items": { "type": "string" } },
+        "includeL1Compact": { "type": "boolean" },
+        "includeL4Seal": { "type": "boolean" },
+        "syncDevmem": { "type": "boolean" },
         "reason": { "type": "string", "default": "mcp" }
     });
     if let Value::Object(m) = part1 {
@@ -504,10 +511,25 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "probe_custom_markers",
                     "upsert_custom_marker",
                     "remove_custom_marker",
-                    "set_component_policy"
+                    "set_component_policy",
+                    "get_session_lifecycle",
+                    "set_session_lifecycle",
+                    "list_session_presets",
+                    "apply_session_preset",
+                    "upsert_adapter_rule",
+                    "remove_adapter_rule",
+                    "preview_session_lifecycle"
                 ])
             } else {
-                json!(["list", "show", "discover_optional", "probe_custom_markers"])
+                json!([
+                    "list",
+                    "show",
+                    "discover_optional",
+                    "probe_custom_markers",
+                    "get_session_lifecycle",
+                    "list_session_presets",
+                    "preview_session_lifecycle"
+                ])
             };
             let ext_annotations = if ctx.expose_mutations {
                 annotations_mut(false, true)
@@ -517,7 +539,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             tools.push(json!({
                 "name": "maint_extensions",
                 "title": "Manage Agent Adapters & Optional Extensions",
-                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, telemetry_digest), and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, gemini_governance, telemetry_digest), per-adapter reclaim/compression rules, session lifecycle presets, and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
                 "annotations": ext_annotations,
                 "inputSchema": {
                     "type": "object",
@@ -530,6 +552,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "id": { "type": "string" },
                         "enabled": { "type": "boolean" },
                         "force": { "type": "boolean", "default": false },
+                        "mergeObjects": { "type": "boolean", "default": true },
                         "adapter": { "type": "object" },
                         "measure": { "type": "object" },
                         "customMarker": { "type": "object" },
@@ -541,11 +564,33 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                                 "inference_governance",
                                 "dev_memory_sync",
                                 "session_governance",
+                                "session_auto_lifecycle",
+                                "gemini_governance",
                                 "telemetry_digest",
                                 "extras"
                             ]
                         },
                         "config": { "type": "object" },
+                        "sessionPolicy": { "type": "object" },
+                        "preset": {
+                            "type": "string",
+                            "enum": [
+                                "disabled_readonly",
+                                "distill_and_lzx",
+                                "balanced_hygiene",
+                                "full_lifecycle_vault"
+                            ]
+                        },
+                        "adapterId": { "type": "string" },
+                        "ruleId": { "type": "string" },
+                        "adapterOverride": { "type": "object" },
+                        "ruleOverride": { "type": "object" },
+                        "extraRule": { "type": "object" },
+                        "agents": { "type": "array", "items": { "type": "string" } },
+                        "reclaimCategories": { "type": "array", "items": { "type": "string" } },
+                        "includeL1Compact": { "type": "boolean" },
+                        "includeL4Seal": { "type": "boolean" },
+                        "syncDevmem": { "type": "boolean" },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
                         "approve": { "type": "boolean", "default": false }
                     }
@@ -795,6 +840,7 @@ pub(super) fn resource_defs(ctx: &McpExposureContext) -> Value {
         json!({ "uri": "maint://reports/audit-latest", "name": "audit_latest", "title": "Latest Host Audit Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/autogc-latest", "name": "autogc_latest", "title": "Latest Auto-GC Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://analytics/sessions", "name": "sessions_report", "title": "AI Assistant Sessions & Token Analytics", "mimeType": "text/markdown" }),
+        json!({ "uri": "maint://analytics/session-lifecycle", "name": "session_lifecycle", "title": "AI Session Opt-In Lifecycle Policy & State", "mimeType": "application/json" }),
         json!({ "uri": "maint://analytics/sessions-ir", "name": "sessions_ir", "title": "Normalized AI Session IR Stream (JSONL)", "mimeType": "application/x-ndjson" }),
         json!({ "uri": "maint://config/gateway-interop", "name": "gateway_interop", "title": "Session Governance & Gateway Interop Profile", "mimeType": "application/json" }),
     ];

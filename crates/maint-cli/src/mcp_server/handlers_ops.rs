@@ -50,6 +50,13 @@ struct MaintainArgs {
     sources: Option<Vec<String>>,
     skip_magpie: Option<bool>,
     full_ledger_sync: Option<bool>,
+    lifecycle_auto: Option<bool>,
+    force_interval: Option<bool>,
+    agents: Option<Vec<String>>,
+    reclaim_categories: Option<Vec<String>>,
+    include_l1_compact: Option<bool>,
+    include_l4_seal: Option<bool>,
+    sync_devmem: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -274,6 +281,53 @@ pub(super) fn handle_maint_maintain(
                     allow_mut,
                 })?;
                 return Ok(res);
+            }
+            if parsed.lifecycle_auto.unwrap_or(false)
+                || parsed.agents.as_ref().is_some_and(|a| !a.is_empty())
+                || parsed
+                    .reclaim_categories
+                    .as_ref()
+                    .is_some_and(|c| !c.is_empty())
+                || parsed.include_l1_compact.is_some()
+                || parsed.include_l4_seal.is_some()
+                || parsed.sync_devmem.is_some()
+                || parsed.force_interval.unwrap_or(false)
+            {
+                let mut agents = parsed.agents.unwrap_or_default();
+                if agents.is_empty() {
+                    if let Some(a) = parsed
+                        .agent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        agents.push(a.to_owned());
+                    }
+                }
+                let reclaim_cats = parsed.reclaim_categories.unwrap_or_default();
+                let lifecycle_auto = parsed.lifecycle_auto.unwrap_or(false);
+                let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+                let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                    main_dir,
+                    home: &home,
+                    out_dir,
+                    policy: &policy,
+                    dry_run: !allow_mut,
+                    approve: allow_mut,
+                    lifecycle_auto,
+                    force_interval: parsed.force_interval.unwrap_or(false),
+                    skip_magpie: parsed.skip_magpie.unwrap_or(false),
+                    full_ledger_sync: parsed.full_ledger_sync.unwrap_or(false),
+                    skip_ledger_write: false,
+                    mode_override: parsed.mode.as_deref(),
+                    target_agents: &agents,
+                    reclaim_categories: &reclaim_cats,
+                    include_l1_compact: parsed.include_l1_compact,
+                    include_l4_seal: parsed.include_l4_seal,
+                    sync_devmem: parsed.sync_devmem,
+                })?;
+                return serde_json::to_value(rep)
+                    .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))));
             }
             let eff_mode = match mode {
                 "audit" | "audit-only" => mode,
@@ -601,6 +655,8 @@ pub(super) fn handle_maint_reports(
                     }))
                 }
                 "tiers" | "reclaim" => {
+                    let pol = cached_policy_or_default(main_dir);
+                    let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &pol);
                     let p = OutPaths::new(out_dir).sessions_analytics_latest();
                     let v: Value = read_json_no_bom(&p)?;
                     let cands: Vec<Value> = v
@@ -624,15 +680,25 @@ pub(super) fn handle_maint_reports(
                         "ok": true,
                         "generatedAt": v.get("generatedAt"),
                         "tiers": v.get("tiers"),
+                        "lifecycleStatus": lifecycle_status,
                         "reclaimSummary": v.get("reclaimSummary"),
                         "reclaimCandidates": cands,
                     }))
                 }
                 _ => {
+                    let pol = cached_policy_or_default(main_dir);
+                    let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &pol);
                     let p = OutPaths::new(out_dir).sessions_analytics_latest();
                     let v: Value = read_json_no_bom(&p)?;
                     if section == "all" {
-                        return Ok(ensure_ok_true(v));
+                        let mut doc = ensure_ok_true(v);
+                        if let Some(obj) = doc.as_object_mut() {
+                            obj.insert(
+                                "lifecycleStatus".to_owned(),
+                                serde_json::to_value(&lifecycle_status).unwrap_or(Value::Null),
+                            );
+                        }
+                        return Ok(doc);
                     }
                     let agents = v.get("agents").and_then(Value::as_array).map(|arr| {
                         Value::Array(
@@ -654,6 +720,7 @@ pub(super) fn handle_maint_reports(
                         "generatedAt": v.get("generatedAt"),
                         "totals": v.get("totals"),
                         "tiers": v.get("tiers"),
+                        "lifecycleStatus": lifecycle_status,
                         "reclaimSummary": v.get("reclaimSummary"),
                         "agents": agents.unwrap_or_else(|| v.get("agents").cloned().unwrap_or(Value::Null)),
                     }))

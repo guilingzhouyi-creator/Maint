@@ -1376,3 +1376,303 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         Some(false)
     );
 }
+
+#[test]
+fn mcp_session_lifecycle_customization_and_opt_in_roundtrip() {
+    let dir = tempfile::TempDir::new().ok();
+    let Some(dir) = dir else {
+        return;
+    };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let _ = std::fs::create_dir_all(home.join("config"));
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let mut base = Policy::default();
+    base.mcp.expose_mutation_tools = true;
+    base.mcp.default_dry_run = true;
+    base.protected_prefixes = Vec::new();
+    let _ = write_atomic_utf8(
+        &home.join("config").join("policy.json"),
+        &serde_json::to_string_pretty(&base).unwrap_or_default(),
+    );
+    let _ = maint_core::pool::global_policy_pool().force_reload(&home);
+
+    // 1. Default opt-in state is disabled_readonly; auto lifecycle skips cleanly.
+    let status_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "maint_extensions", "arguments": { "action": "get_session_lifecycle" } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        status_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/detectedPreset"))
+            .and_then(Value::as_str),
+        Some("disabled_readonly")
+    );
+    assert_eq!(
+        status_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/autoLifecycle/enabled"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let skipped_tick = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_maintain",
+                "arguments": {
+                    "action": "distill",
+                    "lifecycleAuto": true,
+                    "dryRun": false,
+                    "approve": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        skipped_tick
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/skipped"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        skipped_tick
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/status"))
+            .and_then(Value::as_str),
+        Some("SKIPPED_DISABLED")
+    );
+
+    // 2. list_session_presets returns all 4 presets.
+    let presets_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": { "name": "maint_extensions", "arguments": { "action": "list_session_presets" } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        presets_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/presets"))
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(4)
+    );
+
+    // 3. apply_session_preset("balanced_hygiene") + partial set_session_lifecycle preserves sibling fields.
+    let apply_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "apply_session_preset",
+                    "preset": "balanced_hygiene",
+                    "dryRun": false,
+                    "approve": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        apply_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        apply_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/detectedPreset"))
+            .and_then(Value::as_str),
+        Some("balanced_hygiene")
+    );
+
+    let patch_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "set_session_lifecycle",
+                    "dryRun": false,
+                    "approve": true,
+                    "sessionPolicy": {
+                        "interval_hours": 6.0,
+                        "target_agents": ["antigravity", "codex"]
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        patch_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/sessionGovernance/auto_lifecycle/auto_l2_quarantine_clean"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        patch_res
+            .as_ref()
+            .and_then(|v| v.pointer(
+                "/result/structuredContent/sessionGovernance/auto_lifecycle/interval_hours"
+            ))
+            .and_then(Value::as_f64),
+        Some(6.0)
+    );
+
+    // 4. upsert_adapter_rule preserves sibling discovered adapters and overlays rules cleanly; remove_adapter_rule cleans up.
+    let upsert_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "upsert_adapter_rule",
+                    "adapterId": "antigravity",
+                    "ruleId": "ag_temp_rule",
+                    "dryRun": false,
+                    "approve": true,
+                    "ruleOverride": { "min_age_days": 14, "safe_auto": true },
+                    "extraRule": {
+                        "id": "ag_temp_rule",
+                        "title": "Test Temp Session Artifact",
+                        "scope": "brain_session",
+                        "rel_globs": ["*.tmp"],
+                        "min_age_days": 14,
+                        "min_bytes": 1024,
+                        "action_kind": "QuarantineClean",
+                        "safe_auto": true
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        upsert_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(upsert_res
+        .as_ref()
+        .and_then(|v| v.pointer("/result/structuredContent/effectiveAdapters"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.len() > 1));
+
+    let remove_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 107,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "remove_adapter_rule",
+                    "adapterId": "antigravity",
+                    "ruleId": "ag_temp_rule",
+                    "dryRun": false,
+                    "approve": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        remove_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 5. T0 preview_session_lifecycle + resource maint://analytics/session-lifecycle both succeed.
+    let preview_res = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 108,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "preview_session_lifecycle",
+                    "agents": ["antigravity"],
+                    "includeL1Compact": true
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        preview_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/dryRun"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        preview_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let res_read = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 109,
+            "method": "resources/read",
+            "params": { "uri": "maint://analytics/session-lifecycle" }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert!(res_read
+        .as_ref()
+        .and_then(|v| v.pointer("/result/contents/0/text"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.contains("\"balanced_hygiene\"")));
+}

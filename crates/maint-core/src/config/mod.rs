@@ -63,8 +63,9 @@ pub use policy::{
 pub use prefix_trie::PathPrefixTrie;
 pub use session_cfg::{
     default_agent_catalog_doc, load_agent_catalog_doc, validate_readonly_select_sql,
-    AgentCatalogDoc, AgentParserSpec, AgentTierPolicySpec, ArchiveVaultCfg,
-    GatewayInteropProfileCfg, ProtobufWireMapSpec, SessionGovernanceCfg, SessionReclaimRuleSpec,
+    AdapterOverrideSpec, AgentCatalogDoc, AgentParserSpec, AgentTierPolicySpec, ArchiveVaultCfg,
+    GatewayInteropProfileCfg, ProtobufWireMapSpec, ReclaimRuleOverrideSpec,
+    SessionAutoLifecycleCfg, SessionGovernanceCfg, SessionLifecyclePreset, SessionReclaimRuleSpec,
     SqliteSessionQuerySpec,
 };
 pub use telemetry_cfg::{

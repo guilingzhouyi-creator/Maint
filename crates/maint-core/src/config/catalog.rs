@@ -92,6 +92,7 @@ pub const FILE_SESSIONS_ANALYTICS_LATEST_MD: &str = "sessions-analytics-latest.m
 pub const FILE_SESSIONS_INDEX_JSONL: &str = "sessions-index.jsonl";
 pub const FILE_SESSIONS_CATALOG_SQLITE: &str = "sessions-catalog.sqlite";
 pub const FILE_SESSIONS_IR_JSONL: &str = "sessions-ir.jsonl";
+pub const FILE_SESSION_LIFECYCLE_STATE_JSON: &str = "session-lifecycle-state.json";
 pub const FILE_SESSION_ZSTD_DICT: &str = "jsonl-v1.zdict";
 pub const FILE_GC_LEDGER_JSONL: &str = "gc-ledger.jsonl";
 pub const FILE_GC_SYNC_STATE_JSON: &str = "gc-sync-state.json";
@@ -1219,6 +1220,12 @@ impl<'a> OutPaths<'a> {
     #[must_use]
     pub fn sessions_ir_jsonl(self) -> PathBuf {
         self.analytics_sessions_dir().join(FILE_SESSIONS_IR_JSONL)
+    }
+
+    #[must_use]
+    pub fn session_lifecycle_state(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_SESSION_LIFECYCLE_STATE_JSON)
     }
 
     #[must_use]

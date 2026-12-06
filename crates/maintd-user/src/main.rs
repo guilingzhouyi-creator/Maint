@@ -603,6 +603,8 @@ fn main() {
     let gov_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gov_done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gov_rec_sec = Arc::new(std::sync::atomic::AtomicU64::new(gov_interval_sec));
+    let session_lc_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut last_session_lc_spawn: Option<Instant> = None;
 
     while !stop_requested() {
         let now_wall = chrono::Utc::now();
@@ -1234,6 +1236,53 @@ fn main() {
                     next_gov_at = Instant::now() + step;
                     wall_next_gov_at =
                         chrono::Utc::now() + chrono::Duration::seconds(active_gov_iv_sec as i64);
+                }
+            }
+        }
+
+        if !args.dry_run
+            && !args.skip_governor
+            && policy.session_governance.auto_lifecycle.enabled
+            && !session_lc_in_flight.load(std::sync::atomic::Ordering::Acquire)
+            && last_session_lc_spawn.is_none_or(|t| t.elapsed().as_secs() >= 600)
+            && maint_core::HomePaths::new(&main_dir).policy().is_file()
+        {
+            let due_st = maint_analytics::session_lifecycle::evaluate_session_lifecycle_due(
+                &out_dir, &policy,
+            );
+            if due_st.due {
+                let busy = if policy.session_governance.auto_lifecycle.defer_when_busy {
+                    let pwr = maint_win32::memory_pdh::query_power_and_idle_status();
+                    let procs = maint_win32::memory_pdh::snapshot_processes_soa();
+                    !pwr.on_ac_power
+                        || pwr.power_saver
+                        || pwr.foreground_fullscreen
+                        || maint_analytics::compute_guard::is_active_build_workload_soa(&procs)
+                } else {
+                    false
+                };
+                if !busy {
+                    last_session_lc_spawn = Some(Instant::now());
+                    session_lc_in_flight.store(true, std::sync::atomic::Ordering::Release);
+                    let lc_exe = exe_p.clone();
+                    let lc_main = main_dir.clone();
+                    let lc_flag = Arc::clone(&session_lc_in_flight);
+                    let spawn_lc = std::thread::Builder::new()
+                        .name("maint-session-lc".to_owned())
+                        .spawn(move || {
+                            let args_vec = vec![
+                                "--approve".to_owned(),
+                                "distill".to_owned(),
+                                "--lifecycle-auto".to_owned(),
+                                "--quiet".to_owned(),
+                            ];
+                            let _ =
+                                run_windowless_maint_exec(lc_exe.as_deref(), &lc_main, &args_vec);
+                            lc_flag.store(false, std::sync::atomic::Ordering::Release);
+                        });
+                    if spawn_lc.is_err() {
+                        session_lc_in_flight.store(false, std::sync::atomic::Ordering::Release);
+                    }
                 }
             }
         }

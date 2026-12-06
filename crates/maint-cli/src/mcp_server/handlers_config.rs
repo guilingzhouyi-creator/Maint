@@ -28,6 +28,7 @@ struct ExtensionsArgs {
     dry_run: Option<bool>,
     approve: Option<bool>,
     force: Option<bool>,
+    merge_objects: Option<bool>,
     adapter: Option<Value>,
     id: Option<String>,
     enabled: Option<bool>,
@@ -35,6 +36,61 @@ struct ExtensionsArgs {
     custom_marker: Option<Value>,
     component: Option<String>,
     config: Option<Value>,
+    session_policy: Option<Value>,
+    preset: Option<String>,
+    adapter_id: Option<String>,
+    rule_id: Option<String>,
+    adapter_override: Option<Value>,
+    rule_override: Option<Value>,
+    extra_rule: Option<Value>,
+    agents: Option<Vec<String>>,
+    reclaim_categories: Option<Vec<String>>,
+    include_l1_compact: Option<bool>,
+    include_l4_seal: Option<bool>,
+    sync_devmem: Option<bool>,
+}
+
+fn merge_typed_component<T: Serialize + DeserializeOwned>(
+    current: &T,
+    patch: &Value,
+    merge_objects: bool,
+) -> std::result::Result<T, DispatchErr> {
+    if !merge_objects {
+        return serde_json::from_value(patch.clone())
+            .map_err(MaintError::from)
+            .map_err(DispatchErr::from);
+    }
+    let mut base = serde_json::to_value(current).map_err(MaintError::from)?;
+    maint_core::config::merge_json_overlay(&mut base, patch.clone());
+    serde_json::from_value(base)
+        .map_err(MaintError::from)
+        .map_err(DispatchErr::from)
+}
+
+fn apply_session_policy_patch(
+    session_gov: &mut SessionGovernanceCfg,
+    patch: &Value,
+    merge_objects: bool,
+) -> std::result::Result<(), DispatchErr> {
+    let Some(obj) = patch.as_object() else {
+        return Err(MaintError::InvalidConfig(
+            "`sessionPolicy` / `config` must be a JSON object".to_owned(),
+        )
+        .into());
+    };
+    let looks_like_full_session_gov = obj.contains_key("auto_lifecycle")
+        || obj.contains_key("adapter_overrides")
+        || obj.contains_key("adapter_discovery_mode")
+        || obj.contains_key("autogc_distill_mode")
+        || obj.contains_key("archive_vault")
+        || obj.contains_key("gateway_interop");
+    if looks_like_full_session_gov {
+        *session_gov = merge_typed_component(session_gov, patch, merge_objects)?;
+    } else {
+        session_gov.auto_lifecycle =
+            merge_typed_component(&session_gov.auto_lifecycle, patch, merge_objects)?;
+    }
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -603,6 +659,7 @@ pub(super) fn handle_maint_zones(
 pub(super) fn handle_maint_extensions(
     args: &Value,
     main_dir: &Path,
+    out_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: ExtensionsArgs = parse_typed_args(args)?;
@@ -630,9 +687,115 @@ pub(super) fn handle_maint_extensions(
                 "inferenceGovernance": current_pol.inference_governance,
                 "devMemorySync": current_pol.dev_memory_sync,
                 "sessionGovernance": current_pol.session_governance,
+                "sessionAutoLifecycle": current_pol.session_governance.auto_lifecycle,
+                "geminiGovernance": current_pol.gemini_governance,
                 "telemetryDigest": current_pol.telemetry_digest,
-            }
+            },
+            "detectedPreset": current_pol.session_governance.detected_lifecycle_preset(),
         })),
+        "get_session_lifecycle" => {
+            let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &current_pol);
+            let roam_app = PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
+            let effective_adapters = resolve_effective_adapters_for_home(
+                Some(&current_pol),
+                &home,
+                &roam_app,
+                Some(main_dir),
+            );
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "detectedPreset": current_pol.session_governance.detected_lifecycle_preset(),
+                "lifecycleStatus": lifecycle_status,
+                "sessionGovernance": current_pol.session_governance,
+                "autoLifecycle": current_pol.session_governance.auto_lifecycle,
+                "adapterOverrides": current_pol.session_governance.adapter_overrides,
+                "effectiveAdapters": effective_adapters,
+                "geminiGovernance": current_pol.gemini_governance,
+                "devMemorySync": current_pol.dev_memory_sync,
+                "memoryBridge": current_pol.memory_bridge,
+            }))
+        }
+        "list_session_presets" => {
+            use maint_core::config::SessionLifecyclePreset;
+            let presets: Vec<Value> = [
+                (
+                    SessionLifecyclePreset::DisabledReadOnly,
+                    "Read-only default: audit/distill only on explicit command; zero autonomous L1/L2/L4 mutations.",
+                ),
+                (
+                    SessionLifecyclePreset::DistillAndLzx,
+                    "Autonomous Dialogue-V3 distillation + lossless NTFS L1 WOF compaction + AutoGC AI-zone sync + devmem sync.",
+                ),
+                (
+                    SessionLifecyclePreset::BalancedHygiene,
+                    "Distillation + lossless L1 WOF compaction + reversible L2 QuarantineClean of safe_auto session junk + devmem sync.",
+                ),
+                (
+                    SessionLifecyclePreset::FullLifecycleVault,
+                    "Full L1-L4 closed loop: distillation + L1 WOF + L2 QuarantineClean + fail-closed L4 FastCDC+Zstd .maintpack cold vault sealing.",
+                ),
+            ]
+            .into_iter()
+            .map(|(preset, desc)| {
+                let sample = SessionGovernanceCfg::preset(&current_pol.session_governance, preset);
+                json!({
+                    "id": preset.as_str(),
+                    "description": desc,
+                    "autogcDistillMode": sample.autogc_distill_mode,
+                    "autoLifecycle": sample.auto_lifecycle,
+                })
+            })
+            .collect();
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "currentPreset": current_pol.session_governance.detected_lifecycle_preset(),
+                "presets": presets,
+            }))
+        }
+        "preview_session_lifecycle" => {
+            let mut preview_pol = (*current_pol).clone();
+            let merge_objects = parsed.merge_objects.unwrap_or(true);
+            if let Some(ref p_raw) = parsed.preset {
+                let preset = maint_core::config::SessionLifecyclePreset::parse(p_raw)?;
+                preview_pol.session_governance =
+                    SessionGovernanceCfg::preset(&preview_pol.session_governance, preset);
+            }
+            if let Some(ref sp) = parsed.session_policy {
+                apply_session_policy_patch(&mut preview_pol.session_governance, sp, merge_objects)?;
+            }
+            preview_pol.validate()?;
+            let agents_slice = parsed.agents.as_deref().unwrap_or(&[]);
+            let reclaim_slice = parsed.reclaim_categories.as_deref().unwrap_or(&[]);
+            let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                main_dir,
+                home: &home,
+                out_dir,
+                policy: &preview_pol,
+                dry_run: true,
+                approve: false,
+                lifecycle_auto: false,
+                force_interval: true,
+                skip_magpie: false,
+                full_ledger_sync: false,
+                skip_ledger_write: true,
+                mode_override: None,
+                target_agents: agents_slice,
+                reclaim_categories: reclaim_slice,
+                include_l1_compact: parsed.include_l1_compact,
+                include_l4_seal: parsed.include_l4_seal,
+                sync_devmem: parsed.sync_devmem,
+            })?;
+            Ok(json!({
+                "ok": rep.ok,
+                "action": action,
+                "dryRun": true,
+                "persisted": false,
+                "detectedPreset": preview_pol.session_governance.detected_lifecycle_preset(),
+                "report": rep,
+            }))
+        }
         "discover_optional" => {
             let discovered = discover_suggested_extensions(
                 &home,
@@ -722,9 +885,14 @@ pub(super) fn handle_maint_extensions(
         | "remove_custom_measure"
         | "upsert_custom_marker"
         | "remove_custom_marker"
-        | "set_component_policy" => {
+        | "set_component_policy"
+        | "apply_session_preset"
+        | "set_session_lifecycle"
+        | "upsert_adapter_rule"
+        | "remove_adapter_rule" => {
             let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
             let approve = parsed.approve.unwrap_or(false);
+            let merge_objects = parsed.merge_objects.unwrap_or(true);
             let mut simulated = (*current_pol).clone();
             let mut overlay_patches: Vec<(&str, Value)> = Vec::new();
 
@@ -889,9 +1057,12 @@ pub(super) fn handle_maint_extensions(
                     })?;
                     match comp {
                         "memory_bridge" => {
-                            let parsed: MemoryBridgeCfg = serde_json::from_value(cfg_val.clone())
-                                .map_err(MaintError::from)?;
-                            simulated.memory_bridge = parsed;
+                            let next: MemoryBridgeCfg = merge_typed_component(
+                                &simulated.memory_bridge,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.memory_bridge = next;
                             overlay_patches.push((
                                 "memory_bridge",
                                 serde_json::to_value(&simulated.memory_bridge)
@@ -899,9 +1070,12 @@ pub(super) fn handle_maint_extensions(
                             ));
                         }
                         "context_governance" => {
-                            let parsed: ContextGovCfg = serde_json::from_value(cfg_val.clone())
-                                .map_err(MaintError::from)?;
-                            simulated.context_governance = parsed;
+                            let next: ContextGovCfg = merge_typed_component(
+                                &simulated.context_governance,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.context_governance = next;
                             overlay_patches.push((
                                 "context_governance",
                                 serde_json::to_value(&simulated.context_governance)
@@ -909,9 +1083,12 @@ pub(super) fn handle_maint_extensions(
                             ));
                         }
                         "inference_governance" => {
-                            let parsed: InferenceGovCfg = serde_json::from_value(cfg_val.clone())
-                                .map_err(MaintError::from)?;
-                            simulated.inference_governance = parsed;
+                            let next: InferenceGovCfg = merge_typed_component(
+                                &simulated.inference_governance,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.inference_governance = next;
                             overlay_patches.push((
                                 "inference_governance",
                                 serde_json::to_value(&simulated.inference_governance)
@@ -919,9 +1096,12 @@ pub(super) fn handle_maint_extensions(
                             ));
                         }
                         "dev_memory_sync" => {
-                            let parsed: DevMemorySyncCfg = serde_json::from_value(cfg_val.clone())
-                                .map_err(MaintError::from)?;
-                            simulated.dev_memory_sync = parsed;
+                            let next: DevMemorySyncCfg = merge_typed_component(
+                                &simulated.dev_memory_sync,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.dev_memory_sync = next;
                             overlay_patches.push((
                                 "dev_memory_sync",
                                 serde_json::to_value(&simulated.dev_memory_sync)
@@ -929,22 +1109,53 @@ pub(super) fn handle_maint_extensions(
                             ));
                         }
                         "session_governance" => {
-                            let parsed: SessionGovernanceCfg =
-                                serde_json::from_value(cfg_val.clone())
-                                    .map_err(MaintError::from)?;
-                            simulated.session_governance = parsed;
+                            let next: SessionGovernanceCfg = merge_typed_component(
+                                &simulated.session_governance,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.session_governance = next;
                             overlay_patches.push((
                                 "session_governance",
                                 serde_json::to_value(&simulated.session_governance)
                                     .map_err(MaintError::from)?,
                             ));
                         }
+                        "session_auto_lifecycle" => {
+                            let next: maint_core::config::SessionAutoLifecycleCfg =
+                                merge_typed_component(
+                                    &simulated.session_governance.auto_lifecycle,
+                                    cfg_val,
+                                    merge_objects,
+                                )?;
+                            simulated.session_governance.auto_lifecycle = next;
+                            overlay_patches.push((
+                                "session_governance",
+                                serde_json::to_value(&simulated.session_governance)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
+                        "gemini_governance" => {
+                            let next: maint_core::config::GeminiGovCfg = merge_typed_component(
+                                &simulated.gemini_governance,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.gemini_governance = next;
+                            overlay_patches.push((
+                                "gemini_governance",
+                                serde_json::to_value(&simulated.gemini_governance)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
                         "telemetry_digest" => {
-                            let parsed: TelemetryDigestCfg =
-                                serde_json::from_value(cfg_val.clone())
-                                    .map_err(MaintError::from)?;
-                            parsed.validate()?;
-                            simulated.telemetry_digest = parsed;
+                            let next: TelemetryDigestCfg = merge_typed_component(
+                                &simulated.telemetry_digest,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            next.validate()?;
+                            simulated.telemetry_digest = next;
                             overlay_patches.push((
                                 "telemetry_digest",
                                 serde_json::to_value(&simulated.telemetry_digest)
@@ -1024,6 +1235,219 @@ pub(super) fn handle_maint_extensions(
                         }
                     }
                 }
+                "apply_session_preset" => {
+                    let preset_raw = parsed.preset.as_deref().ok_or_else(|| {
+                        MaintError::InvalidConfig(
+                            "missing `preset` for apply_session_preset".to_owned(),
+                        )
+                    })?;
+                    let preset = maint_core::config::SessionLifecyclePreset::parse(preset_raw)?;
+                    simulated.session_governance =
+                        SessionGovernanceCfg::preset(&simulated.session_governance, preset);
+                    if let Some(ref sp) = parsed.session_policy {
+                        apply_session_policy_patch(
+                            &mut simulated.session_governance,
+                            sp,
+                            merge_objects,
+                        )?;
+                    }
+                    overlay_patches.push((
+                        "session_governance",
+                        serde_json::to_value(&simulated.session_governance)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "set_session_lifecycle" => {
+                    let patch = parsed
+                        .session_policy
+                        .as_ref()
+                        .or(parsed.config.as_ref())
+                        .ok_or_else(|| {
+                            MaintError::InvalidConfig(
+                                "missing `sessionPolicy` or `config` object for set_session_lifecycle"
+                                    .to_owned(),
+                            )
+                        })?;
+                    apply_session_policy_patch(
+                        &mut simulated.session_governance,
+                        patch,
+                        merge_objects,
+                    )?;
+                    overlay_patches.push((
+                        "session_governance",
+                        serde_json::to_value(&simulated.session_governance)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "upsert_adapter_rule" => {
+                    let adapter_raw = parsed
+                        .adapter_id
+                        .as_deref()
+                        .or(parsed.id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MaintError::InvalidConfig(
+                                "missing `adapterId` (or `id`) for upsert_adapter_rule".to_owned(),
+                            )
+                        })?;
+                    let roam_app = PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
+                    let known = resolve_effective_adapters_for_home(
+                        Some(&simulated),
+                        &home,
+                        &roam_app,
+                        Some(main_dir),
+                    );
+                    let cat_doc = maint_core::config::load_agent_catalog_doc(Some(main_dir))
+                        .unwrap_or_else(|_| {
+                            maint_core::config::default_agent_catalog_doc().clone()
+                        });
+                    let canonical_id = known
+                        .iter()
+                        .chain(cat_doc.adapters.iter())
+                        .find(|a| a.id.eq_ignore_ascii_case(adapter_raw))
+                        .map(|a| a.id.clone())
+                        .ok_or_else(|| {
+                            MaintError::InvalidConfig(format!(
+                                "unknown session adapter `{adapter_raw}`"
+                            ))
+                        })?;
+                    let mut entry = simulated
+                        .session_governance
+                        .adapter_overrides
+                        .get(&canonical_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(ref ov) = parsed.adapter_override {
+                        entry = merge_typed_component(&entry, ov, merge_objects)?;
+                    }
+                    if let Some(ref rv) = parsed.rule_override {
+                        let rule_id = parsed
+                            .rule_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                MaintError::InvalidConfig(
+                                    "missing `ruleId` when `ruleOverride` is provided".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        let current_rule = entry
+                            .reclaim_rule_overrides
+                            .get(&rule_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let next_rule = merge_typed_component(&current_rule, rv, merge_objects)?;
+                        entry.reclaim_rule_overrides.insert(rule_id, next_rule);
+                    } else if let Some(en) = parsed.enabled {
+                        if let Some(rule_id) = parsed
+                            .rule_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            entry
+                                .reclaim_rule_overrides
+                                .entry(rule_id.to_owned())
+                                .or_default()
+                                .enabled = Some(en);
+                        } else {
+                            entry.enabled = Some(en);
+                        }
+                    }
+                    if let Some(ref extra_val) = parsed.extra_rule {
+                        let spec: maint_core::config::SessionReclaimRuleSpec =
+                            serde_json::from_value(extra_val.clone()).map_err(MaintError::from)?;
+                        if !matches!(
+                            spec.action_kind.as_str(),
+                            "QuarantineClean"
+                                | "LzxCompress"
+                                | "Xpress4kCompress"
+                                | "SealColdArchive"
+                        ) {
+                            return Err(MaintError::InvalidConfig(format!(
+                                "invalid extraRule action_kind `{}`",
+                                spec.action_kind
+                            ))
+                            .into());
+                        }
+                        entry
+                            .extra_reclaim_rules
+                            .retain(|r| !r.id.eq_ignore_ascii_case(&spec.id));
+                        entry.extra_reclaim_rules.push(spec);
+                    }
+                    simulated
+                        .session_governance
+                        .adapter_overrides
+                        .insert(canonical_id, entry);
+                    overlay_patches.push((
+                        "session_governance",
+                        serde_json::to_value(&simulated.session_governance)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "remove_adapter_rule" => {
+                    let adapter_raw = parsed
+                        .adapter_id
+                        .as_deref()
+                        .or(parsed.id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MaintError::InvalidConfig(
+                                "missing `adapterId` (or `id`) for remove_adapter_rule".to_owned(),
+                            )
+                        })?;
+                    let matching_key = simulated
+                        .session_governance
+                        .adapter_overrides
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(adapter_raw))
+                        .cloned();
+                    if let Some(key) = matching_key {
+                        if let Some(rule_id) = parsed
+                            .rule_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(ov) =
+                                simulated.session_governance.adapter_overrides.get_mut(&key)
+                            {
+                                let r_keys: Vec<String> = ov
+                                    .reclaim_rule_overrides
+                                    .keys()
+                                    .filter(|k| k.eq_ignore_ascii_case(rule_id))
+                                    .cloned()
+                                    .collect();
+                                for rk in r_keys {
+                                    ov.reclaim_rule_overrides.remove(&rk);
+                                }
+                                ov.extra_reclaim_rules
+                                    .retain(|r| !r.id.eq_ignore_ascii_case(rule_id));
+                                let empty = ov.enabled.is_none()
+                                    && ov.lzx_compress_enabled.is_none()
+                                    && ov.archive_compact_days.is_none()
+                                    && ov.archive_prune_days.is_none()
+                                    && ov.log_prune_days.is_none()
+                                    && ov.compression.is_none()
+                                    && ov.reclaim_rule_overrides.is_empty()
+                                    && ov.extra_reclaim_rules.is_empty();
+                                if empty {
+                                    simulated.session_governance.adapter_overrides.remove(&key);
+                                }
+                            }
+                        } else {
+                            simulated.session_governance.adapter_overrides.remove(&key);
+                        }
+                    }
+                    overlay_patches.push((
+                        "session_governance",
+                        serde_json::to_value(&simulated.session_governance)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
                 _ => {}
             }
 
@@ -1038,12 +1462,22 @@ pub(super) fn handle_maint_extensions(
             } else {
                 json!({ "user": false, "sys": false })
             };
+            let roam_app = PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
+            let effective_adapters = resolve_effective_adapters_for_home(
+                Some(&simulated),
+                &home,
+                &roam_app,
+                Some(main_dir),
+            );
             Ok(json!({
                 "ok": true,
                 "action": action,
                 "dryRun": !mutated,
                 "persisted": mutated,
                 "policyLocalPath": local_path.display().to_string(),
+                "detectedPreset": simulated.session_governance.detected_lifecycle_preset(),
+                "sessionGovernance": simulated.session_governance,
+                "effectiveAdapters": effective_adapters,
                 "agentAdapters": simulated.agent_adapters,
                 "customMeasures": simulated.custom_measures,
                 "hotReloadSignaled": hot_reload,

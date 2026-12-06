@@ -35,6 +35,14 @@ pub struct ReclaimCandidateItem {
     pub action_kind: String,
     pub tier: String,
     pub safe_auto: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default)]
+    pub age_days: f64,
+    #[serde(default)]
+    pub require_distilled: bool,
+    #[serde(default)]
+    pub distilled_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,8 +299,8 @@ pub fn resolve_effective_adapters_for_home(
         .and_then(|d| load_agent_catalog_doc(Some(d)).ok())
         .unwrap_or_else(|| default_agent_catalog_doc().clone());
     let configured = policy.map(|p| p.agent_adapters.as_slice()).unwrap_or(&[]);
-    if !configured.is_empty() {
-        return configured
+    let mut out: Vec<AgentAdapterSpec> = if !configured.is_empty() {
+        configured
             .iter()
             .filter(|a| a.enabled)
             .cloned()
@@ -314,25 +322,113 @@ pub fn resolve_effective_adapters_for_home(
                 }
                 a
             })
-            .collect();
-    }
+            .collect()
+    } else {
+        let auto_present = policy.is_none_or(|p| p.session_governance.is_auto_present_readonly());
+        if !auto_present || home.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        cat_doc
+            .adapters
+            .into_iter()
+            .filter(|ad| {
+                ad.enabled
+                    && ad
+                        .store_paths
+                        .iter()
+                        .chain(ad.archive_dirs.iter())
+                        .any(|raw| expand_adapter_path(raw, home, roam_app).exists())
+            })
+            .collect()
+    };
 
-    let auto_present = policy.is_none_or(|p| p.session_governance.is_auto_present_readonly());
-    if !auto_present || home.as_os_str().is_empty() {
-        return Vec::new();
+    if let Some(pol) = policy {
+        apply_adapter_overrides(&mut out, &pol.session_governance.adapter_overrides);
     }
-    cat_doc
-        .adapters
-        .into_iter()
-        .filter(|ad| {
-            ad.enabled
-                && ad
-                    .store_paths
+    out
+}
+
+fn apply_adapter_overrides(
+    adapters: &mut Vec<AgentAdapterSpec>,
+    overrides: &std::collections::BTreeMap<String, maint_core::config::AdapterOverrideSpec>,
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    adapters.retain_mut(|ad| {
+        let Some((_, ov)) = overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&ad.id))
+        else {
+            return true;
+        };
+        if ov.enabled == Some(false) {
+            return false;
+        }
+        if let Some(en) = ov.enabled {
+            ad.enabled = en;
+        }
+        if let Some(lzx) = ov.lzx_compress_enabled {
+            ad.lzx_compress_enabled = lzx;
+        }
+        if let Some(d) = ov.archive_compact_days {
+            ad.archive_compact_days = d;
+        }
+        if let Some(d) = ov.archive_prune_days {
+            ad.archive_prune_days = d;
+        }
+        if let Some(d) = ov.log_prune_days {
+            ad.log_prune_days = d;
+        }
+        if let Some(ref comp) = ov.compression {
+            ad.compression = Some(comp.clone());
+        }
+        if !ov.reclaim_rule_overrides.is_empty() {
+            ad.reclaim_rules.retain_mut(|rule| {
+                let Some((_, r_ov)) = ov
+                    .reclaim_rule_overrides
                     .iter()
-                    .chain(ad.archive_dirs.iter())
-                    .any(|raw| expand_adapter_path(raw, home, roam_app).exists())
-        })
-        .collect()
+                    .find(|(rk, _)| rk.eq_ignore_ascii_case(&rule.id))
+                else {
+                    return true;
+                };
+                if r_ov.enabled == Some(false) {
+                    return false;
+                }
+                if let Some(age) = r_ov.min_age_days {
+                    rule.min_age_days = age;
+                }
+                if let Some(bytes) = r_ov.min_bytes {
+                    rule.min_bytes = bytes;
+                }
+                if let Some(safe) = r_ov.safe_auto {
+                    rule.safe_auto = safe;
+                }
+                if let Some(req_d) = r_ov.require_distilled_backup {
+                    rule.require_distilled_backup = req_d;
+                }
+                if let Some(ref ak) = r_ov.action_kind {
+                    rule.action_kind = ak.clone();
+                }
+                if let Some(ref excl) = r_ov.exclude_globs {
+                    rule.exclude_globs = excl.clone();
+                }
+                true
+            });
+        }
+        for extra in &ov.extra_reclaim_rules {
+            if let Some(slot) = ad
+                .reclaim_rules
+                .iter_mut()
+                .find(|r| r.id.eq_ignore_ascii_case(&extra.id))
+            {
+                *slot = extra.clone();
+            } else {
+                ad.reclaim_rules.push(extra.clone());
+            }
+        }
+        true
+    });
 }
 
 /// Resolve active agent adapters from `policy.agent_adapters` (or auto-present host catalog when configured).
@@ -518,6 +614,19 @@ pub(super) fn collect_by_adapter_specs(
     (all_rows, agent_stats)
 }
 
+/// Extract normalized session ID hint from brain/conversation path when applicable.
+fn infer_session_id_from_path(raw: &str) -> String {
+    let p = Path::new(raw);
+    for comp in p.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        let stem = s.strip_suffix(".db").unwrap_or(&s);
+        if maint_core::is_ascii_uuid(stem) {
+            return stem.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
 /// Convert legacy structured per-agent reclaim buckets + archive prune files + declarative
 /// `AgentAdapterSpec::reclaim_rules` into unified `ReclaimCandidateItem`s cleanly.
 pub(super) fn collect_reclaim_candidates(
@@ -525,9 +634,20 @@ pub(super) fn collect_reclaim_candidates(
     home: &Path,
     roam_app: &Path,
     now_ts: f64,
+    all_rows: &[SessionIndexRow],
     agent_stats: &[AgentStats],
     ra_cands: &MagpieRequestArchiveCands,
 ) -> Vec<ReclaimCandidateItem> {
+    let mut distilled_by_session: FastHashSet<(String, String)> = FastHashSet::default();
+    let mut age_by_session: FastHashMap<(String, String), f64> = FastHashMap::default();
+    for r in all_rows {
+        let key = (r.agent.to_ascii_lowercase(), r.id.to_ascii_lowercase());
+        age_by_session.insert(key.clone(), r.age_days);
+        if !r.distilled_path.is_empty() {
+            distilled_by_session.insert(key);
+        }
+    }
+
     let mut out = Vec::new();
     let mut seen: FastHashSet<String> = FastHashSet::default();
     let mut push_item = |rule_id: &str,
@@ -537,7 +657,9 @@ pub(super) fn collect_reclaim_candidates(
                          bytes: u64,
                          action_kind: &str,
                          tier: ActionTier,
-                         safe_auto: bool| {
+                         safe_auto: bool,
+                         age_override: Option<f64>,
+                         req_distilled: bool| {
         if path.is_empty() || !seen.insert(path.to_ascii_lowercase()) {
             return;
         }
@@ -550,6 +672,27 @@ pub(super) fn collect_reclaim_candidates(
         if eff_bytes == 0 {
             return;
         }
+        let session_id = infer_session_id_from_path(&path);
+        let sess_key = (agent.to_ascii_lowercase(), session_id.clone());
+        let distilled_verified = if !session_id.is_empty() {
+            distilled_by_session.contains(&sess_key)
+        } else {
+            !req_distilled
+        };
+        let age_days = age_override
+            .or_else(|| {
+                (!session_id.is_empty())
+                    .then(|| age_by_session.get(&sess_key).copied())
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                let (_, _, _, mt) = stat_file_ntfs(Path::new(&path));
+                if mt > 0.0 {
+                    round_n(((now_ts - mt) / 86_400.0).max(0.0), 1)
+                } else {
+                    0.0
+                }
+            });
         out.push(ReclaimCandidateItem {
             rule_id: rule_id.to_owned(),
             agent: agent.to_owned(),
@@ -560,6 +703,10 @@ pub(super) fn collect_reclaim_candidates(
             action_kind: action_kind.to_owned(),
             tier: tier.as_str().to_owned(),
             safe_auto,
+            session_id,
+            age_days,
+            require_distilled: req_distilled,
+            distilled_verified,
         });
     };
 
@@ -575,6 +722,8 @@ pub(super) fn collect_reclaim_candidates(
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
                 true,
+                None,
+                false,
             );
         }
         for p in &c.scratch_dirs {
@@ -587,6 +736,8 @@ pub(super) fn collect_reclaim_candidates(
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
                 true,
+                None,
+                false,
             );
         }
         for p in &c.tf_files {
@@ -598,6 +749,8 @@ pub(super) fn collect_reclaim_candidates(
                 0,
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
+                true,
+                None,
                 true,
             );
         }
@@ -611,6 +764,8 @@ pub(super) fn collect_reclaim_candidates(
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
                 true,
+                None,
+                false,
             );
         }
         for p in &c.brain_media_files {
@@ -622,6 +777,8 @@ pub(super) fn collect_reclaim_candidates(
                 0,
                 "QuarantineClean",
                 ActionTier::T2UserApprovalGated,
+                false,
+                None,
                 false,
             );
         }
@@ -635,6 +792,8 @@ pub(super) fn collect_reclaim_candidates(
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
                 true,
+                None,
+                false,
             );
         }
         for p in &c.zcode_cache_dirs {
@@ -647,6 +806,8 @@ pub(super) fn collect_reclaim_candidates(
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
                 true,
+                None,
+                false,
             );
         }
         for p in &c.zcode_rollout_files {
@@ -659,6 +820,8 @@ pub(super) fn collect_reclaim_candidates(
                 "QuarantineClean",
                 ActionTier::T1UserAutoSafe,
                 true,
+                None,
+                false,
             );
         }
         for p in &c.sub_arch_paths {
@@ -671,6 +834,8 @@ pub(super) fn collect_reclaim_candidates(
                 "SealColdArchive",
                 ActionTier::T2UserApprovalGated,
                 false,
+                None,
+                true,
             );
         }
     }
@@ -685,6 +850,8 @@ pub(super) fn collect_reclaim_candidates(
             "QuarantineClean",
             ActionTier::T1UserAutoSafe,
             true,
+            None,
+            false,
         );
     }
 
@@ -846,6 +1013,8 @@ pub(super) fn collect_reclaim_candidates(
                             &rule.action_kind,
                             rule.tier,
                             rule.safe_auto,
+                            None,
+                            rule.require_distilled_backup,
                         );
                     }
                 }

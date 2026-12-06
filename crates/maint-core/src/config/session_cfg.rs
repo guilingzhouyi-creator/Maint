@@ -202,6 +202,252 @@ pub struct GatewayInteropProfileCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SessionAutoLifecycleCfg {
+    /// Opt-in master toggle for autonomous periodic session distillation & reclaim.
+    pub enabled: bool,
+    /// Lifecycle execution mode: `"audit" | "distill" | "clean" | "clean_and_seal"`.
+    pub mode: String,
+    /// Minimum hours between background daemon lifecycle ticks (clamped 1.0..=168.0, default 12.0).
+    pub interval_hours: f64,
+    /// Skip/defer background ticks while on battery, active fullscreen, or active build workloads.
+    pub defer_when_busy: bool,
+    /// Run L1 lossless NTFS WOF compaction (`Xpress4k` for SQLite / `Lzx` for text logs) on eligible cold paths.
+    pub auto_l1_wof_compact: bool,
+    /// Run L2 reversible quarantine (`QuarantineClean`) for `safe_auto` session junk.
+    pub auto_l2_quarantine_clean: bool,
+    /// Opt-in L4 FastCDC + Zstd `.maintpack` cold archival sealing on cold subagent/archived stores.
+    pub auto_l4_cold_seal: bool,
+    /// Minimum age in days (`>= 7`) required before automatic L4 cold sealing removes originals.
+    pub seal_min_age_days: u32,
+    /// Fail-closed guard: require verified Dialogue-V3 distilled backup before automatic L4 seal removes originals.
+    pub seal_require_distilled: bool,
+    /// Per-run upper bound on sealed items to avoid background I/O spikes (`0` = default 24).
+    pub seal_max_items_per_run: usize,
+    /// Per-run upper bound on raw MB sealed (`0` = default 512 MB).
+    pub seal_max_mb_per_run: f64,
+    /// Per-run upper bound on L1 WOF compressed files (`0` = default 512).
+    pub l1_compact_max_files_per_run: usize,
+    /// Optionally trigger `devmem_bridge.py --apply` after newly distilled sessions when memory bridge is active.
+    pub auto_sync_devmem: bool,
+    /// Minimum hours between automatic `sync-devmem` runs (`0` = default 24.0h).
+    pub devmem_sync_interval_hours: f64,
+    /// Optional allowlist of adapter IDs (`empty` = all enabled adapters).
+    pub target_agents: Vec<String>,
+    /// Optional allowlist of reclaim rule IDs (`empty` = all eligible safe rules).
+    pub include_reclaim_rules: Vec<String>,
+    /// Reclaim rule IDs explicitly excluded from automatic execution.
+    pub exclude_reclaim_rules: Vec<String>,
+    /// Also execute this lifecycle policy when `autogc` actively visits `ai_agents` zone.
+    pub sync_with_autogc_ai_zone: bool,
+}
+
+impl Default for SessionAutoLifecycleCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "distill".to_owned(),
+            interval_hours: 12.0,
+            defer_when_busy: true,
+            auto_l1_wof_compact: false,
+            auto_l2_quarantine_clean: false,
+            auto_l4_cold_seal: false,
+            seal_min_age_days: 30,
+            seal_require_distilled: true,
+            seal_max_items_per_run: 24,
+            seal_max_mb_per_run: 512.0,
+            l1_compact_max_files_per_run: 512,
+            auto_sync_devmem: false,
+            devmem_sync_interval_hours: 24.0,
+            target_agents: Vec::new(),
+            include_reclaim_rules: Vec::new(),
+            exclude_reclaim_rules: Vec::new(),
+            sync_with_autogc_ai_zone: false,
+        }
+    }
+}
+
+impl SessionAutoLifecycleCfg {
+    #[must_use]
+    pub fn resolved_mode(&self) -> &str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "clean_and_seal" => "clean_and_seal",
+            "clean" => "clean",
+            "audit" | "audit-only" => "audit",
+            _ => "distill",
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_interval_hours(&self) -> f64 {
+        let v = if self.interval_hours.is_finite() && self.interval_hours > 0.0 {
+            self.interval_hours
+        } else {
+            12.0
+        };
+        v.clamp(1.0, 168.0)
+    }
+
+    #[must_use]
+    pub fn resolved_seal_min_age_days(&self) -> u32 {
+        self.seal_min_age_days.max(7)
+    }
+
+    #[must_use]
+    pub fn resolved_seal_max_items_per_run(&self) -> usize {
+        if self.seal_max_items_per_run > 0 {
+            self.seal_max_items_per_run.clamp(1, 256)
+        } else {
+            24
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_seal_max_mb_per_run(&self) -> f64 {
+        if self.seal_max_mb_per_run.is_finite() && self.seal_max_mb_per_run > 0.0 {
+            self.seal_max_mb_per_run.clamp(16.0, 8192.0)
+        } else {
+            512.0
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_l1_compact_max_files_per_run(&self) -> usize {
+        if self.l1_compact_max_files_per_run > 0 {
+            self.l1_compact_max_files_per_run.clamp(8, 8192)
+        } else {
+            512
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_devmem_sync_interval_hours(&self) -> f64 {
+        let v = if self.devmem_sync_interval_hours.is_finite()
+            && self.devmem_sync_interval_hours > 0.0
+        {
+            self.devmem_sync_interval_hours
+        } else {
+            24.0
+        };
+        v.clamp(1.0, 168.0)
+    }
+
+    pub fn validate(&self, archive_vault_enabled: bool) -> Result<()> {
+        if !self.interval_hours.is_finite() || self.interval_hours < 0.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "session_governance.auto_lifecycle.interval_hours must be finite and >= 0 (got {})",
+                self.interval_hours
+            )));
+        }
+        if self.enabled && self.interval_hours > 0.0 && self.interval_hours < 1.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "session_governance.auto_lifecycle.interval_hours must be >= 1.0h when enabled (got {})",
+                self.interval_hours
+            )));
+        }
+        if !self.seal_max_mb_per_run.is_finite() || self.seal_max_mb_per_run < 0.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "session_governance.auto_lifecycle.seal_max_mb_per_run must be finite and >= 0 (got {})",
+                self.seal_max_mb_per_run
+            )));
+        }
+        if !self.devmem_sync_interval_hours.is_finite() || self.devmem_sync_interval_hours < 0.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "session_governance.auto_lifecycle.devmem_sync_interval_hours must be finite and >= 0 (got {})",
+                self.devmem_sync_interval_hours
+            )));
+        }
+        let m = self.mode.trim().to_ascii_lowercase();
+        if !m.is_empty()
+            && !matches!(
+                m.as_str(),
+                "audit" | "audit-only" | "distill" | "clean" | "clean_and_seal"
+            )
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid session_governance.auto_lifecycle.mode `{}`",
+                self.mode
+            )));
+        }
+        if self.auto_l4_cold_seal {
+            if !archive_vault_enabled {
+                return Err(MaintError::InvalidConfig(
+                    "session_governance.auto_lifecycle.auto_l4_cold_seal requires session_governance.archive_vault.enabled = true"
+                        .to_owned(),
+                ));
+            }
+            if self.seal_min_age_days > 0 && self.seal_min_age_days < 7 {
+                return Err(MaintError::InvalidConfig(format!(
+                    "session_governance.auto_lifecycle.seal_min_age_days must be >= 7 when auto_l4_cold_seal is enabled (got {})",
+                    self.seal_min_age_days
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fine-grained override for an individual built-in or catalog reclaim rule (`adapter_overrides[].reclaim_rule_overrides`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ReclaimRuleOverrideSpec {
+    pub enabled: Option<bool>,
+    pub min_age_days: Option<u32>,
+    pub min_bytes: Option<u64>,
+    pub safe_auto: Option<bool>,
+    pub require_distilled_backup: Option<bool>,
+    pub action_kind: Option<String>,
+    pub exclude_globs: Option<Vec<String>>,
+}
+
+/// Fine-grained per-adapter override merged atop discovered catalog adapters without dropping sibling adapters.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AdapterOverrideSpec {
+    pub enabled: Option<bool>,
+    pub lzx_compress_enabled: Option<bool>,
+    pub archive_compact_days: Option<u32>,
+    pub archive_prune_days: Option<u32>,
+    pub log_prune_days: Option<u32>,
+    pub compression: Option<AgentTierPolicySpec>,
+    pub reclaim_rule_overrides: BTreeMap<String, ReclaimRuleOverrideSpec>,
+    pub extra_reclaim_rules: Vec<SessionReclaimRuleSpec>,
+}
+
+/// Optional declarative session lifecycle preset profiles (`disabled_readonly` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLifecyclePreset {
+    DisabledReadOnly,
+    DistillAndLzx,
+    BalancedHygiene,
+    FullLifecycleVault,
+}
+
+impl SessionLifecyclePreset {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DisabledReadOnly => "disabled_readonly",
+            Self::DistillAndLzx => "distill_and_lzx",
+            Self::BalancedHygiene => "balanced_hygiene",
+            Self::FullLifecycleVault => "full_lifecycle_vault",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled_readonly" | "readonly" | "disabled" => Ok(Self::DisabledReadOnly),
+            "distill_and_lzx" | "distill_lzx" | "lossless" => Ok(Self::DistillAndLzx),
+            "balanced_hygiene" | "balanced" | "hygiene" => Ok(Self::BalancedHygiene),
+            "full_lifecycle_vault" | "full_vault" | "vault" => Ok(Self::FullLifecycleVault),
+            other => Err(MaintError::InvalidConfig(format!(
+                "unknown session lifecycle preset `{other}` (expected disabled_readonly|distill_and_lzx|balanced_hygiene|full_lifecycle_vault)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionGovernanceCfg {
     /// `"auto_present_readonly" | "explicit_only"`
     pub adapter_discovery_mode: String,
@@ -216,6 +462,8 @@ pub struct SessionGovernanceCfg {
     pub artifact_prefixes: Vec<String>,
     pub archive_vault: ArchiveVaultCfg,
     pub gateway_interop: Vec<GatewayInteropProfileCfg>,
+    pub auto_lifecycle: SessionAutoLifecycleCfg,
+    pub adapter_overrides: BTreeMap<String, AdapterOverrideSpec>,
 }
 
 impl Default for SessionGovernanceCfg {
@@ -233,6 +481,8 @@ impl Default for SessionGovernanceCfg {
             artifact_prefixes: cat.default_artifact_prefixes.clone(),
             archive_vault: ArchiveVaultCfg::default(),
             gateway_interop: cat.gateways.clone(),
+            auto_lifecycle: SessionAutoLifecycleCfg::default(),
+            adapter_overrides: BTreeMap::new(),
         }
     }
 }
@@ -261,6 +511,77 @@ impl SessionGovernanceCfg {
         self.gateway_interop.iter().find(|g| g.enabled)
     }
 
+    #[must_use]
+    pub fn preset(existing: &Self, preset: SessionLifecyclePreset) -> Self {
+        let mut next = existing.clone();
+        match preset {
+            SessionLifecyclePreset::DisabledReadOnly => {
+                next.autogc_distill_mode = "distill".to_owned();
+                next.auto_lifecycle.enabled = false;
+                next.auto_lifecycle.mode = "distill".to_owned();
+                next.auto_lifecycle.auto_l1_wof_compact = false;
+                next.auto_lifecycle.auto_l2_quarantine_clean = false;
+                next.auto_lifecycle.auto_l4_cold_seal = false;
+                next.auto_lifecycle.auto_sync_devmem = false;
+                next.auto_lifecycle.sync_with_autogc_ai_zone = false;
+            }
+            SessionLifecyclePreset::DistillAndLzx => {
+                next.autogc_distill_mode = "distill".to_owned();
+                next.auto_lifecycle.enabled = true;
+                next.auto_lifecycle.mode = "distill".to_owned();
+                next.auto_lifecycle.defer_when_busy = true;
+                next.auto_lifecycle.auto_l1_wof_compact = true;
+                next.auto_lifecycle.auto_l2_quarantine_clean = false;
+                next.auto_lifecycle.auto_l4_cold_seal = false;
+                next.auto_lifecycle.auto_sync_devmem = true;
+                next.auto_lifecycle.sync_with_autogc_ai_zone = true;
+            }
+            SessionLifecyclePreset::BalancedHygiene => {
+                next.autogc_distill_mode = "clean".to_owned();
+                next.auto_lifecycle.enabled = true;
+                next.auto_lifecycle.mode = "clean".to_owned();
+                next.auto_lifecycle.defer_when_busy = true;
+                next.auto_lifecycle.auto_l1_wof_compact = true;
+                next.auto_lifecycle.auto_l2_quarantine_clean = true;
+                next.auto_lifecycle.auto_l4_cold_seal = false;
+                next.auto_lifecycle.auto_sync_devmem = true;
+                next.auto_lifecycle.sync_with_autogc_ai_zone = true;
+            }
+            SessionLifecyclePreset::FullLifecycleVault => {
+                next.archive_vault.enabled = true;
+                next.autogc_distill_mode = "clean".to_owned();
+                next.auto_lifecycle.enabled = true;
+                next.auto_lifecycle.mode = "clean_and_seal".to_owned();
+                next.auto_lifecycle.defer_when_busy = true;
+                next.auto_lifecycle.auto_l1_wof_compact = true;
+                next.auto_lifecycle.auto_l2_quarantine_clean = true;
+                next.auto_lifecycle.auto_l4_cold_seal = true;
+                next.auto_lifecycle.seal_min_age_days =
+                    next.auto_lifecycle.seal_min_age_days.max(30);
+                next.auto_lifecycle.seal_require_distilled = true;
+                next.auto_lifecycle.auto_sync_devmem = true;
+                next.auto_lifecycle.sync_with_autogc_ai_zone = true;
+            }
+        }
+        next
+    }
+
+    #[must_use]
+    pub fn detected_lifecycle_preset(&self) -> &'static str {
+        let lc = &self.auto_lifecycle;
+        if !lc.enabled {
+            "disabled_readonly"
+        } else if lc.auto_l4_cold_seal {
+            "full_lifecycle_vault"
+        } else if lc.auto_l2_quarantine_clean {
+            "balanced_hygiene"
+        } else if lc.auto_l1_wof_compact {
+            "distill_and_lzx"
+        } else {
+            "custom"
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let mode = self.adapter_discovery_mode.trim();
         if !mode.is_empty()
@@ -280,6 +601,38 @@ impl SessionGovernanceCfg {
                 "archive_vault fastcdc_min_kb <= fastcdc_avg_kb <= fastcdc_max_kb violated"
                     .to_owned(),
             ));
+        }
+        self.auto_lifecycle.validate(self.archive_vault.enabled)?;
+        for (ad_id, ov) in &self.adapter_overrides {
+            if ad_id.trim().is_empty() {
+                return Err(MaintError::InvalidConfig(
+                    "session_governance.adapter_overrides key cannot be empty".to_owned(),
+                ));
+            }
+            for (rule_id, r_ov) in &ov.reclaim_rule_overrides {
+                if rule_id.trim().is_empty() {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "session_governance.adapter_overrides.{ad_id}.reclaim_rule_overrides key cannot be empty"
+                    )));
+                }
+                if let Some(ref ak) = r_ov.action_kind {
+                    if !matches!(
+                        ak.as_str(),
+                        "QuarantineClean" | "LzxCompress" | "Xpress4kCompress" | "SealColdArchive"
+                    ) {
+                        return Err(MaintError::InvalidConfig(format!(
+                            "invalid action_kind `{ak}` in adapter_overrides.{ad_id}.{rule_id}"
+                        )));
+                    }
+                }
+            }
+            for extra in &ov.extra_reclaim_rules {
+                if extra.id.trim().is_empty() || extra.rel_globs.is_empty() {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "extra_reclaim_rules in adapter_overrides.{ad_id} requires non-empty id and rel_globs"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -349,4 +702,50 @@ pub fn load_agent_catalog_doc(main_dir: Option<&Path>) -> Result<AgentCatalogDoc
         }
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_lifecycle_defaults_opt_in_and_presets_validate() {
+        let cfg = SessionGovernanceCfg::default();
+        assert!(!cfg.auto_lifecycle.enabled);
+        assert!(!cfg.auto_lifecycle.auto_l1_wof_compact);
+        assert!(!cfg.auto_lifecycle.auto_l2_quarantine_clean);
+        assert!(!cfg.auto_lifecycle.auto_l4_cold_seal);
+        assert!(!cfg.auto_lifecycle.auto_sync_devmem);
+        assert_eq!(cfg.detected_lifecycle_preset(), "disabled_readonly");
+        assert!(cfg.validate().is_ok());
+
+        let lzx = SessionGovernanceCfg::preset(&cfg, SessionLifecyclePreset::DistillAndLzx);
+        assert!(lzx.auto_lifecycle.enabled);
+        assert!(lzx.auto_lifecycle.auto_l1_wof_compact);
+        assert!(!lzx.auto_lifecycle.auto_l2_quarantine_clean);
+        assert_eq!(lzx.detected_lifecycle_preset(), "distill_and_lzx");
+        assert!(lzx.validate().is_ok());
+
+        let bal = SessionGovernanceCfg::preset(&cfg, SessionLifecyclePreset::BalancedHygiene);
+        assert!(bal.auto_lifecycle.enabled);
+        assert!(bal.auto_lifecycle.auto_l2_quarantine_clean);
+        assert!(!bal.auto_lifecycle.auto_l4_cold_seal);
+        assert_eq!(bal.detected_lifecycle_preset(), "balanced_hygiene");
+        assert!(bal.validate().is_ok());
+
+        let full = SessionGovernanceCfg::preset(&cfg, SessionLifecyclePreset::FullLifecycleVault);
+        assert!(full.auto_lifecycle.auto_l4_cold_seal);
+        assert!(full.auto_lifecycle.seal_require_distilled);
+        assert!(full.auto_lifecycle.seal_min_age_days >= 30);
+        assert_eq!(full.detected_lifecycle_preset(), "full_lifecycle_vault");
+        assert!(full.validate().is_ok());
+
+        let mut bad = full.clone();
+        bad.auto_lifecycle.seal_min_age_days = 3;
+        assert!(bad.validate().is_err());
+
+        let mut bad_iv = bal;
+        bad_iv.auto_lifecycle.interval_hours = 0.25;
+        assert!(bad_iv.validate().is_err());
+    }
 }
