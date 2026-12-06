@@ -86,7 +86,7 @@ impl Default for LifecycleCfg {
             compress_after_days: 3,
             compress_large_closed_logs_bytes: 65_536,
             compress_large_closed_logs_after_hours: 12,
-            reclaim_compressed_after_days: 14,
+            reclaim_compressed_after_days: 7,
             reclaim_legacy_uncompressed_after_days: 7,
             uncompressed_log_warn_days: super::catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS,
             max_total_storage_mb: 50.0,

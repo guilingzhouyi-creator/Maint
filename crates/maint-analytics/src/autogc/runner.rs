@@ -428,7 +428,7 @@ fn run_auto_gc_inner(
 ) -> Result<AutoGcReport> {
     let log_file = log_dir.join(format!(
         "auto-gc-{}.log",
-        Utc::now().format("%Y%m%d-%H%M%S")
+        maint_core::utc_compact_iso_stamp()
     ));
     let _ = write_atomic_utf8(&log_file, "");
 

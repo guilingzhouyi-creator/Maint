@@ -451,7 +451,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 print_value(&done, g_fmt, g_agent)?;
                 Ok(if done.ok { 0 } else { 1 })
             } else {
-                let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+                let stamp = maint_core::utc_compact_iso_stamp();
                 let mut git_commits = Vec::new();
                 if let Some(msg) = git_commit_msg.filter(|m| !m.trim().is_empty()) {
                     git_commits.push(GitCommitSpec {

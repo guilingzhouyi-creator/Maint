@@ -88,8 +88,9 @@ pub use discovery::{
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
     append_raw, append_rotating_component_log, compress_file_to_gz, for_each_line_memchr,
-    for_each_matching_line_memchr, get_line_utc, new_op_id, parse_utc_datetime, read_any_log_lines,
-    rotate_log_file, write_maint_event_with, LogLevel, MaintEvent,
+    for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc, new_op_id,
+    parse_utc_datetime, read_any_log_lines, rotate_log_file, utc_compact_iso_stamp,
+    write_maint_event_with, LogLevel, MaintEvent, UTC_COMPACT_ISO_FMT,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,

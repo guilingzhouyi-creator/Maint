@@ -450,7 +450,10 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
 
     let rep_json_path = rep_dir.join(maint_core::config::catalog::FILE_AUDIT_LATEST_JSON);
     let rep_md_path = rep_dir.join(maint_core::config::catalog::FILE_AUDIT_LATEST_MD);
-    let snap_md_path = rep_dir.join(format!("audit-{}.md", now_utc.format("%Y%m%d-%H%M%S")));
+    let snap_md_path = rep_dir.join(format!(
+        "audit-{}.md",
+        maint_core::format_utc_compact_iso(now_utc)
+    ));
     write_atomic_utf8(&rep_json_path, &serde_json::to_string(&report_val)?)?;
 
     let mut md = vec![
@@ -587,11 +590,7 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         component: "audit",
         event: "audit_done",
         message: &msg,
-        level: if exit_code == 0 {
-            LogLevel::Info
-        } else {
-            LogLevel::Warn
-        },
+        level: audit_done_log_level(verdict, exit_code),
         op_id,
         data: None,
     });
@@ -604,4 +603,40 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         agent_summary_json: summary_json,
         report: report_val,
     })
+}
+
+/// `audit_done` logs `INFO` when all constraints pass (`verdict == "HEALTHY"` and `exit_code < 20`),
+/// even when cleanable cache above threshold yields `exit_code == 10`.
+pub(super) fn audit_done_log_level(verdict: &str, exit_code: i32) -> LogLevel {
+    if verdict == "HEALTHY" && exit_code < 20 {
+        LogLevel::Info
+    } else {
+        LogLevel::Warn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_done_log_level_treats_healthy_exit_10_as_info() {
+        assert!(matches!(audit_done_log_level("HEALTHY", 0), LogLevel::Info));
+        assert!(matches!(
+            audit_done_log_level("HEALTHY", 10),
+            LogLevel::Info
+        ));
+        assert!(matches!(
+            audit_done_log_level("HEALTHY", 20),
+            LogLevel::Warn
+        ));
+        assert!(matches!(
+            audit_done_log_level("ATTENTION", 10),
+            LogLevel::Warn
+        ));
+        assert!(matches!(
+            audit_done_log_level("ACTION_REQUIRED", 20),
+            LogLevel::Warn
+        ));
+    }
 }

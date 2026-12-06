@@ -6,13 +6,28 @@
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-06
+
 ### 新增能力（Added）
 - **可选仅观测 HTTPS 出站代理探针（`network_profile.https_probe`）**：在 `maint-core`、`maint-win32` 与 `maintd-user` 新增默认关闭（`enabled = false`、`targets = []`）且跨预设保留的显式 HTTP CONNECT 代理 HTTPS 连通性探针；传输层基于 `WINHTTP_FLAG_ASYNC` 强制 8 秒总超时、禁用重定向/自动认证/Cookies，识别代理 `407` 并核验 `WINHTTP_OPTION_SERVER_CERT_CONTEXT`（防止将 `CONNECT 502` 误判为目标响应）；用户守护进程提供非重叠后台采样、按目标独立防抖故障/恢复/慢链路事件与 `daemon-user-state.json` `httpsProbe` 状态快照（仅用于观测，不触发代理或 DNS 改动）。
+
+- **network,win32,daemon**: add opt-in observation-only HTTPS outbound proxy probe (`3db9d78`)
+  - Add neutral-by-default network_profile.https_probe configuration, bounded async WinHTTP explicit-proxy probing, and per-target debounce telemetry in maintd-user.
+- **win32,analytics,cli**: direct NVMe SMART IOCTL, reversible EcoQoS governor, GPU PDH, TRIM, and readiness guards (`ec7fac2`)
 
 ### 问题修复与架构纯化（Fixed & Changed）
 - **Win32 ABI、守护进程生命周期、MCP 路由与大模块解耦纯化**：修复 `wof.rs` / `filesystem_ntfs.rs` 中 `FSCTL_GET_EXTERNAL_BACKING` 缺失 `Version` 字段导致的 16B/20B ABI 错位；消除 `maintd-user` 冷启动期 `Instant::now() - Duration` 下溢 Panic；修复 `maintd-sys` 指数退避被 20s USN 微轮询截断及 `--once` 早退并发竞争；修复 `TelemetryPipeListener` `PIPE_NOWAIT` 与 `FILE_FLAG_OVERLAPPED` 契约冲突及 `NamedMutex::acquire` `GetLastError` 覆盖；加固 System32 `nvml.dll` 加载、OS CSPRNG `telemetry_push` 令牌、循环 HTTP 头读取与 SSE 连接原子上限；补齐无 `HostPathEnv` 下的 `Policy::validate()` 浅层与受保护路径校验、IPv6 URL 解析及隔离区跨卷判定；统一 `ConfigSnapshotCache` mtime 命中刷新、`FrnIdHasher` 哈希混洗、`maint` 守护进程探测与 UUID 无正则校验；修复 `mcp_server` 资源订阅通知死分支与 `probe_custom_markers` 只读权限，清理死代码与多余抑制属性，并将 `mcp_server.rs`（`5,389 -> 1,570` 行）和 `config/policy.rs`（`3,330 -> 1,427` 行）拆分为高内聚子模块。
 - **CI 修复、本地左移门禁对齐与跨厂商 Win32 感知增强**：修复 `maint-cli --features dev-ops` 下 `zip_bundle` 单元测试 ZIP 路径断言错误，并移除 `.github/workflows/release.yml` 中的 `Swatinem/rust-cache` 以彻底消除 `zizmor` `cache-poisoning` 安全告警；将 `maint-dev git push --full` 门禁补齐至与 `.github/workflows/ci.yml` 100% 对齐的 5 矩阵 Clippy 与多特性测试配置；通过 `IDXGIAdapter3::QueryVideoMemoryInfo` 为 `dxgi_gpu.rs` 增加零 WMI 跨厂商实时显存占用/预算感知并接入 `CON-GPU-01`，同时在 `WindowsOptimizationCapability` 中新增 `LongPathsEnabled`、开发者模式与待重启（Pending Reboot）就绪态探测。
 - **Phase 2 原生 NVMe SMART IOCTL、双向 EcoQoS 调度、GPU 引擎 PDH 与 TRIM/就绪门禁闭环**：在 `hw_guard.rs` / `wmi_storage.rs` 中新增基于 `IOCTL_STORAGE_QUERY_PROPERTY`（NVMe Health Log `0x02`）的直通磨损度/通电小时/介质错误读取并自动跳过 NVMe 盘上的慢速 WMI 可靠性计数器查询；在 `governor` 新增保守默认（`enable_idle_eco_qos = false`）的可逆外部 PID Windows 11 `EcoQoS` + `MEMORY_PRIORITY_LOW` 双向调度（含 `pid|create_time` 防 PID 复用校验与守护优雅退出自动恢复）；在 `PdhSampler` 与 `sys_info` 新增按需 `\GPU Engine(*)\Utilization Percentage` 与活动电源方案探测；为稀疏打洞与文件空间释放接入 `FSCTL_FILE_LEVEL_TRIM`，并将 `pendingReboot` 部署提醒/高危前置拦截与显式审批 `LongPathsEnabled` 修复接入部署与 UAC 执行流水线。
+- **Phase 3 日志降噪裁决、UTC ISO-8601 统一命名与异常邻域封存保留**：将全部约束通过且 `exit_code < 20`（含仅因待清理缓存 >500 MB 返回退出码 `10`）的 `HEALTHY` `audit_done` 日志从误报 `WARN` 调整为 `INFO`（`audit_done_log_level`）；扩展 `anomaly_signature` 归一化模式（`constraints=`、`exec=`、`errs=`、`reclaimed=`、`cleanable=`、`score=`、带符号 `+NNN.NMB` 增量与 `PID|FILETIME|ProcName` 组合），消除 `audit_done` 与 `spike_alert` 聚类碎片；通过 `maint_core::utc_compact_iso_stamp()` 将新生成的日志、报告、OpId 与备份时间戳统一为不受本地时区影响的紧凑 UTC ISO-8601（`YYYYMMDDTHHMMSSZ`）格式并向后兼容旧格式解析；将正常已压缩 `.gz` 默认回收周期收紧至 **7 天**，同时依据事故索引与事故包自动锁定异常命中日 **前后 ±3 天（`adjacentDays`）** 的历史归档免删封存（超容淘汰亦优先清理未封存旧分片）；实现 `logs/` 根目录超过 1 天散落 `.gz` 自动归并至 `logs/archive/`、修复 `trim_stream_older_than_days` `.jsonl.gz` 扩展名保留，并打通 `analytics` / `distill` / `gc::sync` 对 `logs/archive/` 的全链路读取与真实分片溯源。
+- **ci,win32**: repair dev-ops/zizmor CI failures and add DXGI VRAM + OS readiness probes (`90c65f5`)
+
+### 架构与变更（Changed）
+- **kernel,daemons,mcp**: fix Win32/daemon/MCP bugs, purify dead code, and split monoliths (`9554751`)
+  - Fix 20-byte FSCTL_GET_EXTERNAL_BACKING ABI in wof.rs/filesystem_ntfs.rs, remove PIPE_NOWAIT+OVERLAPPED mismatch and GetLastError clobber in sync.rs, load nvml.dll from System32, fix IPv6 URL splitting, check FileId before NTFS dedup, and prevent bidirectional stdin/stdout pipe deadlocks.
+  - Prevent boot-time Instant subtraction panics in maintd-user, persist ProxyBridge backoff cooldown and order --once exit in maintd-sys, upgrade telemetry_push bearer auth to BCryptGenRandom CSPRNG with full-header reads and bounded HTTP/SSE concurrency.
+  - Unify resident daemon discovery across agent_ops/ops_deploy (fixing --force-restart-daemons), repair mcp_server resource notifications and probe_custom_markers read-only gating, enforce Policy::validate shallow/protected origin checks, refresh ConfigSnapshotCache stat_sig, and guard quarantine cross-volume fallbacks.
+  - Remove dead scanner/WSL probe code and redundant lint attributes, share ASCII UUID & overlay helpers, and split mcp_server.rs (5,389 -> 1,570 lines) and config/policy.rs (3,330 -> 1,427 lines) into cohesive submodules.
 
 ## [0.20.1] - 2026-12-05
 

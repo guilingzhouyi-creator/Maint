@@ -222,9 +222,12 @@ pub fn invoke_maint_log_distill(
         let tail_lines = cfg.distill.context_tail_lines.max(1);
         let noise_rx = noise_context_rx();
 
-        // Pre-scan log directory, latest reports, and external sources once instead of per day bucket.
+        // Pre-scan log directory (plus logs/archive), latest reports, and external sources once.
         let mut win_log_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+        for scan_dir in [&log_dir, &log_dir.join("archive")] {
+            let Ok(rd) = std::fs::read_dir(scan_dir) else {
+                continue;
+            };
             for ent in rd.flatten() {
                 let p = ent.path();
                 if !p.is_file() {
@@ -232,7 +235,8 @@ pub fn invoke_maint_log_distill(
                 }
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !matches!(ext, "log" | "jsonl")
+                if !matches!(ext, "log" | "jsonl" | "gz")
+                    || name.starts_with("boot-opt-backup-")
                     || matches!(
                         name,
                         "maintenance.log"
@@ -247,8 +251,8 @@ pub fn invoke_maint_log_distill(
                     win_log_candidates.push((DateTime::<Utc>::from(mt), p));
                 }
             }
-            win_log_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         }
+        win_log_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let mut win_extra_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
         for rep_name in ["audit-latest.md", "autogc-latest.md"] {
             let rp = rep_dir.join(rep_name);
@@ -443,7 +447,13 @@ pub fn invoke_maint_log_distill(
                 if sb.len() >= max_bytes.saturating_sub(2048) {
                     break;
                 }
-                let raw_lines: Vec<String> = read_tail_lines(&wf, tail_lines)
+                let candidate_lines: Vec<String> =
+                    if wf.extension().and_then(|s| s.to_str()) == Some("gz") {
+                        maint_core::logging::read_any_log_lines(&wf).unwrap_or_default()
+                    } else {
+                        read_tail_lines(&wf, tail_lines)
+                    };
+                let mut raw_lines: Vec<String> = candidate_lines
                     .into_iter()
                     .filter(|l| {
                         !l.is_empty()
@@ -451,6 +461,9 @@ pub fn invoke_maint_log_distill(
                             && ext_noise_rx.as_ref().is_none_or(|rx| !rx.is_match(l))
                     })
                     .collect();
+                if raw_lines.len() > tail_lines {
+                    raw_lines = raw_lines.split_off(raw_lines.len() - tail_lines);
+                }
                 if raw_lines.is_empty() {
                     continue;
                 }
@@ -499,27 +512,32 @@ pub fn invoke_maint_log_distill(
             );
         }
 
-        // Enforce maxBundleCount cap
+        // Enforce maxBundleCount cap (sort primarily by incident YYYY-MM-DD day descending, then mtime)
         if let Ok(rd) = std::fs::read_dir(&inc_dir) {
-            let mut bundles: Vec<(std::time::SystemTime, PathBuf)> = rd
+            let mut bundles: Vec<(String, std::time::SystemTime, PathBuf)> = rd
                 .flatten()
                 .filter_map(|e| {
                     let p = e.path();
                     let name = p.file_name()?.to_string_lossy().into_owned();
                     if p.is_file() && name.starts_with("incident-") && name.ends_with(".md") {
+                        let day_key = name
+                            .get(9..19)
+                            .filter(|s| s.bytes().filter(|&b| b == b'-').count() == 2)
+                            .unwrap_or("0000-00-00")
+                            .to_owned();
                         let mt = e
                             .metadata()
                             .ok()
                             .and_then(|m| m.modified().ok())
                             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        Some((mt, p))
+                        Some((day_key, mt, p))
                     } else {
                         None
                     }
                 })
                 .collect();
-            bundles.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, old_p) in bundles.into_iter().skip(cfg.distill.max_bundle_count) {
+            bundles.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, _, old_p) in bundles.into_iter().skip(cfg.distill.max_bundle_count) {
                 let _ = std::fs::remove_file(old_p);
             }
         }

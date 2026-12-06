@@ -1189,7 +1189,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     fs::create_dir_all(&log_dir)?;
 
     let op_id = new_op_id("clean");
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let stamp = maint_core::utc_compact_iso_stamp();
     let log_file = log_dir.join(format!("clean-{stamp}.log"));
     let _ = rotate_log_file(&log_file, 2 * 1024 * 1024, 10, false);
     let _ = write_atomic_utf8(&log_file, "");

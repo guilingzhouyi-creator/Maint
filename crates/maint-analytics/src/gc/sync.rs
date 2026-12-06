@@ -109,26 +109,26 @@ pub fn sync_maint_gc_history(
     }
 
     let files_by_prefix = |prefix: &str| -> Vec<PathBuf> {
-        let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&log_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
+        let mut v: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for dir in [&log_dir, &log_dir.join("archive")] {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
                 let p = e.path();
-                let name = p.file_name()?.to_string_lossy().into_owned();
+                let Some(name) = p.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                    continue;
+                };
                 if p.is_file() && name.starts_with(prefix) {
                     let mt = e
                         .metadata()
                         .ok()
                         .and_then(|m| m.modified().ok())
                         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    Some((mt, p))
-                } else {
-                    None
+                    v.push((mt, p));
                 }
-            })
-            .collect();
+            }
+        }
         v.sort_by_key(|a| a.0);
         v.into_iter().map(|(_, p)| p).collect()
     };

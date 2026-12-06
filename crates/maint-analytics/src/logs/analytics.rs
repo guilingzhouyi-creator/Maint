@@ -66,37 +66,43 @@ pub fn get_maint_log_analytics(
         .map(|s| format!(".{s}"))
         .unwrap_or_default();
     let rot_rx_str = format!(
-        r"^{}\.\d{{8}}-\d{{6}}Z{}\.gz$",
+        r"^{}(?:\.\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?{}|-\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?(?:\.log|{}))\.gz$",
         regex::escape(j_base),
-        regex::escape(&j_ext)
+        regex::escape(&j_ext),
+        regex::escape(&j_ext),
     );
     let mut sources: Vec<PathBuf> = Vec::new();
-    if let (Ok(rot_rx), Ok(rd)) = (
-        maint_core::global_regex_pool().get_or_compile(&rot_rx_str),
-        std::fs::read_dir(&log_dir),
-    ) {
-        let arch = rd.flatten().filter_map(|e| {
-            let p = e.path();
-            if !p.is_file() {
-                return None;
+    if let Ok(rot_rx) = maint_core::global_regex_pool().get_or_compile(&rot_rx_str) {
+        let mut arch_hits: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+        for scan_dir in [&log_dir, &log_dir.join("archive")] {
+            let Ok(rd) = std::fs::read_dir(scan_dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(nm) = p.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                    continue;
+                };
+                if !rot_rx.is_match(&nm) {
+                    continue;
+                }
+                let mt = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                if !opts.op_id.is_empty() || mt >= cutoff_utc {
+                    arch_hits.push((mt, p));
+                }
             }
-            let nm = p.file_name()?.to_string_lossy().into_owned();
-            if !rot_rx.is_match(&nm) {
-                return None;
-            }
-            let mt = e
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(Utc::now);
-            if !opts.op_id.is_empty() || mt >= cutoff_utc {
-                Some((mt, p))
-            } else {
-                None
-            }
-        });
-        let mut arch = maint_core::select_top_k_unstable_by(arch, 4, |a, b| b.0.cmp(&a.0));
+        }
+        let max_arch = if opts.op_id.is_empty() { 6 } else { 16 };
+        let mut arch =
+            maint_core::select_top_k_unstable_by(arch_hits, max_arch, |a, b| b.0.cmp(&a.0));
         arch.sort_by_key(|a| a.0);
         sources.extend(arch.into_iter().map(|(_, p)| p));
     }
@@ -114,6 +120,11 @@ pub fn get_maint_log_analytics(
         .collect();
 
     for src in sources {
+        let src_name = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("maintenance.jsonl")
+            .to_owned();
         let Ok(lines) = read_any_log_lines(&src) else {
             continue;
         };
@@ -182,7 +193,7 @@ pub fn get_maint_log_analytics(
             if !opts.op_id.is_empty() {
                 op_trace_list.push(OpTraceEntry {
                     ts: lu_iso.clone(),
-                    source: "maintenance.jsonl".to_owned(),
+                    source: src_name.clone(),
                     level: lv_own.clone(),
                     domain: dom.clone(),
                     component: cp_own.clone(),
@@ -445,4 +456,37 @@ pub fn get_maint_log_analytics(
         recent_incidents,
         top_next_cmd: top_next,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_trace_reads_archived_jsonl_gz_and_records_real_shard_name() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let log_dir = td.path().join("logs");
+        let arch_dir = log_dir.join("archive");
+        let main_dir = td.path().join("main");
+        let _ = std::fs::create_dir_all(&arch_dir);
+        let _ = std::fs::create_dir_all(&main_dir);
+        let shard_plain = arch_dir.join("maintenance-20261206T010203Z.jsonl");
+        let row = r#"{"ts":"2026-12-06T01:02:03Z","opId":"audit-20261206T010203Z-abcd","level":"INFO","component":"audit","event":"audit_done","message":"scope=Quick verdict=HEALTHY"}"#;
+        let _ = std::fs::write(&shard_plain, format!("{row}\n"));
+        let gz_res = maint_core::logging::compress_file_to_gz(&shard_plain, true);
+        assert!(gz_res.is_ok());
+        let opts = LogFilterOpts {
+            op_id: "audit-20261206T010203Z-abcd".to_owned(),
+            ..Default::default()
+        };
+        let rep = get_maint_log_analytics(Some(td.path()), &main_dir, &opts);
+        assert!(rep.is_ok());
+        if let Ok(r) = rep {
+            assert_eq!(r.op_trace.len(), 1);
+            assert_eq!(
+                r.op_trace[0].source,
+                "maintenance-20261206T010203Z.jsonl.gz"
+            );
+        }
+    }
 }

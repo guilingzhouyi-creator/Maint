@@ -13,14 +13,29 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Generate a monotonic-stamped operation identifier (`<prefix>-YYYYMMDD-HHMMSSZ-<4hex>`).
+/// Canonical filename-safe UTC ISO-8601 basic timestamp (`YYYYMMDDTHHMMSSZ`), immune to local timezone/DST shifts.
+pub const UTC_COMPACT_ISO_FMT: &str = "%Y%m%dT%H%M%SZ";
+
+/// Format an explicit UTC `DateTime` in canonical compact ISO-8601 filename form (`YYYYMMDDTHHMMSSZ`).
+#[must_use]
+pub fn format_utc_compact_iso(dt: DateTime<Utc>) -> String {
+    dt.format(UTC_COMPACT_ISO_FMT).to_string()
+}
+
+/// Return current UTC timestamp in canonical compact ISO-8601 filename form (`YYYYMMDDTHHMMSSZ`).
+#[must_use]
+pub fn utc_compact_iso_stamp() -> String {
+    format_utc_compact_iso(Utc::now())
+}
+
+/// Generate a monotonic-stamped operation identifier (`<prefix>-YYYYMMDDTHHMMSSZ-<4hex>`).
 #[must_use]
 pub fn new_op_id(prefix: &str) -> String {
     let now = Utc::now();
     let nanos = now.timestamp_subsec_nanos();
     let pid = std::process::id();
     let mix = ((nanos >> 4) ^ (pid.wrapping_mul(2654435761))) & 0xFFFF;
-    format!("{}-{}Z-{:04x}", prefix, now.format("%Y%m%d-%H%M%S"), mix)
+    format!("{prefix}-{}-{mix:04x}", format_utc_compact_iso(now))
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -181,10 +196,8 @@ pub fn compress_file_to_gz(path: &Path, delete_source: bool) -> Result<Option<(P
     let mtime = meta.modified().ok();
     let mut gz_path = PathBuf::from(format!("{}.gz", path.display()));
     if gz_path.exists() {
-        let stamp = mtime
-            .map(DateTime::<Utc>::from)
-            .unwrap_or_else(Utc::now)
-            .format("%Y%m%d%H%M%S");
+        let stamp =
+            format_utc_compact_iso(mtime.map(DateTime::<Utc>::from).unwrap_or_else(Utc::now));
         gz_path = PathBuf::from(format!("{}.{stamp}.gz", path.display()));
     }
     let tmp_path = PathBuf::from(format!("{}.tmp", gz_path.display()));
@@ -247,11 +260,8 @@ pub fn rotate_log_file(
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
 
-    let stamp = if use_proxy_stamp_fmt {
-        Utc::now().format("%Y%m%d-%H%M%S").to_string()
-    } else {
-        format!("{}Z", Utc::now().format("%Y%m%d-%H%M%S"))
-    };
+    let _ = use_proxy_stamp_fmt;
+    let stamp = utc_compact_iso_stamp();
 
     let mut dest = dir.join(format!("{stem}.{stamp}{ext}"));
     let mut suffix = 1usize;
@@ -265,7 +275,7 @@ pub fn rotate_log_file(
     let _ = compress_file_to_gz(&dest, true);
 
     let arch_rx_str = format!(
-        r"^{}\.\d{{8}}-\d{{6}}(?:-\d+)?Z?{}(?:\.gz)?$",
+        r"^{}\.\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?{}(?:\.gz)?$",
         regex::escape(&stem),
         regex::escape(&ext)
     );
@@ -489,5 +499,17 @@ mod tests {
             assert!(!jsonl.contains("secret_123456"));
             assert!(jsonl.contains("Bearer ***"));
         }
+    }
+
+    #[test]
+    fn utc_compact_iso_helpers_and_op_id_emit_canonical_z_format() {
+        let stamp = utc_compact_iso_stamp();
+        assert_eq!(stamp.len(), 16);
+        assert_eq!(&stamp[8..9], "T");
+        assert!(stamp.ends_with('Z'));
+        let oid = new_op_id("audit");
+        assert!(oid.starts_with("audit-"));
+        assert!(oid.contains("T"));
+        assert!(oid.contains("Z-"));
     }
 }

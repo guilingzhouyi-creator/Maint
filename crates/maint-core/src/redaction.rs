@@ -26,6 +26,7 @@ struct RedactPatterns {
     hits_kv: Regex,
     misses_kv: Regex,
     target_kv: Regex,
+    pid_ft_pair: Regex,
     num_unit_long: Regex,
     num_unit_short: Regex,
     ipv4_non_loopback: Regex,
@@ -58,7 +59,7 @@ fn patterns() -> &'static RedactPatterns {
             pid_json: Regex::new(r#""pid"\s*:\s*\d+"#).expect("static regex"),
             pid_kv: Regex::new(r"\bpid[=:]\s*\d+").expect("static regex"),
             metric_kv: Regex::new(
-                r"\b(?:infPid|pid|privMb|priv|wsMb|vramAllocMb|vramAlloc|vramResMb|vramPeakResMb|vramPeakRes|vramPreRes|vramAfterRes|peakResMb|usedGb|used|freeGb|commitPct|commit|standbyGb|standby|nonPaged|coreBoot|freeZeroGb|pagesInSec|copyHitPct|dPriv|win|pfUsedMb|compMb|msMpPrivMb|dur|maxTokens|items|exit_ip|ip|gen|port|bridge_port|upstream_port|oldPort|cooldown_remaining_sec|remaining_sec|rem|uptime_min|gov_iv_sec)=\S+",
+                r"\b(?:infPid|pid|privMb|priv|wsMb|vramAllocMb|vramAlloc|vramResMb|vramPeakResMb|vramPeakRes|vramPreRes|vramAfterRes|peakResMb|usedGb|used|freeGb|commitPct|commit|standbyGb|standby|nonPaged|coreBoot|freeZeroGb|pagesInSec|copyHitPct|dPriv|win|pfUsedMb|compMb|msMpPrivMb|dur|maxTokens|items|exit_ip|ip|gen|port|bridge_port|upstream_port|oldPort|cooldown_remaining_sec|remaining_sec|rem|uptime_min|gov_iv_sec|constraints|exec|errs|reclaimed|cleanable|score)=\S+",
             )
             .expect("static regex"),
             top_arr: Regex::new(r"\btop=\[[^\]]*\]").expect("static regex"),
@@ -67,8 +68,11 @@ fn patterns() -> &'static RedactPatterns {
             hits_kv: Regex::new(r"\bhit(?:s)?=\d+(?:/\d+)?").expect("static regex"),
             misses_kv: Regex::new(r"\bmisses=\d+").expect("static regex"),
             target_kv: Regex::new(r"\btarget=[A-Za-z0-9,/_-]+").expect("static regex"),
-            // Exact replacements for lookaheads `(?=(?:GB|MB|KB|ms|%|x\b))` and `(?=[GMK]\b)`
-            num_unit_long: Regex::new(r"\b\d+(?:\.\d+)?(GB|MB|KB|ms|%|x\b)").expect("static regex"),
+            pid_ft_pair: Regex::new(r"\b\d+:\d+\|\d{12,}\|([A-Za-z0-9_.-]+)")
+                .expect("static regex"),
+            // Exact replacements for lookaheads `(?=(?:GB|MB|KB|ms|%|x\b))` and `(?=[GMK]\b)`, including signed deltas (`+574.4MB`).
+            num_unit_long: Regex::new(r"(?:(\s)[+-]|\b)\d+(?:\.\d+)?(GB|MB|KB|ms|%|x\b)")
+                .expect("static regex"),
             num_unit_short: Regex::new(r"\b\d+(?:\.\d+)?([GMK]\b)").expect("static regex"),
             ipv4_non_loopback: Regex::new(
                 r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
@@ -469,7 +473,12 @@ pub fn anomaly_signature(line: &str) -> String {
         }
     }
     if has_digit {
-        if let Cow::Owned(next) = p.num_unit_long.replace_all(&cur, "<N>${1}") {
+        if memchr::memchr(b'|', cur.as_bytes()).is_some() {
+            if let Cow::Owned(next) = p.pid_ft_pair.replace_all(&cur, "<SRC>|$1") {
+                cur = Cow::Owned(next);
+            }
+        }
+        if let Cow::Owned(next) = p.num_unit_long.replace_all(&cur, "${1}<N>${2}") {
             cur = Cow::Owned(next);
         }
         if let Cow::Owned(next) = p.num_unit_short.replace_all(&cur, "<N>${1}") {
@@ -599,5 +608,18 @@ mod tests {
         assert!(sig.contains("127.0.0.1"));
         assert!(sig.contains("<IP>"));
         assert!(!sig.contains("198.51.100.44"));
+
+        // Different constraint pass ratios & PID_GROWTH deltas collapse into one cluster each, keeping proc family.
+        let ad1 = r#"{"component":"audit","event":"audit_done","message":"scope=Full verdict=ATTENTION constraints=17/20 cFree=164.1GB"}"#;
+        let ad2 = r#"{"component":"audit","event":"audit_done","message":"scope=Full verdict=ATTENTION constraints=19/20 cFree=166.08GB"}"#;
+        assert_eq!(anomaly_signature(ad1), anomaly_signature(ad2));
+
+        let sp1 = r#"{"component":"governor","event":"spike_alert","message":"triggers=[PID_GROWTH(1:34656|134409182518835824|Antigravity +574.4MB)] commit=46.7% used=17.12G standby=13.72G regime=HEALTHY_WARM"}"#;
+        let sp2 = r#"{"component":"governor","event":"spike_alert","message":"triggers=[PID_GROWTH(1:41020|134409999999999999|Antigravity +719.1MB)] commit=52.1% used=18.2G standby=11.0G regime=HEALTHY_WARM"}"#;
+        let sp_other = r#"{"component":"governor","event":"spike_alert","message":"triggers=[PID_GROWTH(1:6248|134409955512785026|MsMpEng +308.1MB)] commit=50% used=16.91G standby=14.33G regime=HEALTHY_WARM"}"#;
+        let sig_sp1 = anomaly_signature(sp1);
+        assert_eq!(sig_sp1, anomaly_signature(sp2));
+        assert!(sig_sp1.contains("Antigravity"));
+        assert_ne!(sig_sp1, anomaly_signature(sp_other));
     }
 }

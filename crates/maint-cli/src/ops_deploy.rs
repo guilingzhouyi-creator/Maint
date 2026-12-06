@@ -6,7 +6,6 @@ use crate::uac_worker::{
     execute_uac_plan_inner, launch_uac_batch_with_worker, GitCommitSpec, SyncPair, UacDoneReport,
     UacPlan,
 };
-use chrono::Utc;
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::init_maint_home;
 use maint_core::config::{catalog, expand_env_vars};
@@ -405,7 +404,7 @@ pub(crate) fn run_deploy_rollback(
         .into());
     }
 
-    let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+    let stamp = maint_core::utc_compact_iso_stamp();
     let op_id = format!("rollback-{stamp}");
     let pol_cfg = maint_core::global_policy_pool()
         .snapshot_for(target_home)
@@ -684,7 +683,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .into());
     }
 
-    let stamp = Utc::now().format("%Y%m%d-%H%M%SZ").to_string();
+    let stamp = maint_core::utc_compact_iso_stamp();
     let op_id = format!("deploy-{stamp}");
     let prev_deployed_version =
         read_json_no_bom::<Value>(&opts.target_home.join(catalog::REL_BUILD_MANIFEST))
