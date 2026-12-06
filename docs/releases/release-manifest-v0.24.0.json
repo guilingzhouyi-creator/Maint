@@ -1,0 +1,318 @@
+{
+  "schema": 1,
+  "version": "0.24.0",
+  "previousVersion": "0.23.0",
+  "releaseDate": "2026-12-06",
+  "generatedAtUtc": "2026-12-06T14:24:23Z",
+  "sourceRange": "v0.23.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **Opt-In AI Session Distillation & Closed-Loop Lifecycle Reclaim (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`)**: Added neutral-by-default (`auto_lifecycle.enabled = false`) `SessionAutoLifecycleCfg`, `AdapterOverrideSpec` / `ReclaimRuleOverrideSpec` per-adapter/per-rule customization overlays, four declarative `SessionLifecyclePreset` profiles (`disabled_readonly`, `distill_and_lzx`, `balanced_hygiene`, `full_lifecycle_vault`), shared feature-isolated `session_lifecycle` state tracking (`state/session-lifecycle-state.json`) and `run_devmem_sync_bridge`, and unified `run_session_lifecycle_tick` execution (Dialogue-V3 L3 distillation, bounded NTFS L1 WOF compaction, filtered L2 `QuarantineClean`, fail-closed `distilled_verified` L4 FastCDC+Zstd `.maintpack` cold archival, `GcLedgerEvent` attribution, and optional AutoGC `ai_agents` / `maintd-user` periodic triggers via `maint distill --lifecycle-auto`).\n- **Deep MCP Session Lifecycle & Component Customization (`maint-cli::mcp_server`)**: Extended `maint_extensions` with `mergeObjects` deep partial JSON merging (default `true`), `session_auto_lifecycle` & `gemini_governance` component targets, T0 read-only inspection/simulation (`get_session_lifecycle`, `list_session_presets`, `preview_session_lifecycle`), guarded preset & rule mutators (`apply_session_preset`, `set_session_lifecycle`, `upsert_adapter_rule`, `remove_adapter_rule`), `maint_maintain(action=\"distill\")` lifecycle parameter routing, `lifecycleStatus` on `maint_reports(kind=\"sessions\")`, and subscribable resource `maint://analytics/session-lifecycle`.\n\n### Documentation\n- **Telemetry & MCP Contract Sync (`docs/`, `AGENTS.md`, `README*.md`)**: Updated [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md), [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md), `README*.md`, and `AGENTS.md` to document optional session lifecycle controls, `maint distill`, `maint://analytics/session-lifecycle`, and `v0.24.0` parity.",
+  "commits": [
+    {
+      "shortHash": "8f0cf27",
+      "kind": "feat",
+      "scope": "sessions",
+      "description": "add opt-in AI session lifecycle distillation and reclaim pipeline",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v0.23.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 27,
+    "insertions": 2968,
+    "deletions": 195,
+    "areas": [
+      {
+        "area": "maint-analytics",
+        "files": 6,
+        "insertions": 1486,
+        "deletions": 63,
+        "samplePaths": [
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/lib.rs",
+          "crates/maint-analytics/src/session_lifecycle.rs",
+          "crates/maint-analytics/src/sessions_pipeline/adapters.rs",
+          "crates/maint-analytics/src/sessions_pipeline/mod.rs",
+          "crates/maint-analytics/src/sessions_pipeline/report.rs"
+        ],
+        "allPaths": [
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/lib.rs",
+          "crates/maint-analytics/src/session_lifecycle.rs",
+          "crates/maint-analytics/src/sessions_pipeline/adapters.rs",
+          "crates/maint-analytics/src/sessions_pipeline/mod.rs",
+          "crates/maint-analytics/src/sessions_pipeline/report.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 8,
+        "insertions": 991,
+        "deletions": 111,
+        "samplePaths": [
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/mcp_server/handlers_config.rs",
+          "crates/maint-cli/src/mcp_server/handlers_ops.rs"
+        ],
+        "allPaths": [
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/mcp_server.rs",
+          "crates/maint-cli/src/mcp_server/handlers_config.rs",
+          "crates/maint-cli/src/mcp_server/handlers_ops.rs",
+          "crates/maint-cli/src/mcp_server/schemas.rs",
+          "crates/maint-cli/src/mcp_server/tests.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 3,
+        "insertions": 409,
+        "deletions": 2,
+        "samplePaths": [
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/session_cfg.rs"
+        ],
+        "allPaths": [
+          "crates/maint-core/src/config/catalog.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/session_cfg.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 9,
+        "insertions": 33,
+        "deletions": 19,
+        "samplePaths": [
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/agent-guide.md"
+        ],
+        "allPaths": [
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/agent-guide.md",
+          "docs/agent-guide.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/agent-telemetry-contract.zh-CN.md"
+        ]
+      },
+      {
+        "area": "maintd-user",
+        "files": 1,
+        "insertions": 49,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maintd-user/src/main.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-user/src/main.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 10682368,
+      "sha256": "6c50010bfcef2f8ddd007822ccf6adab2448aa0fb21873504bbb89fc257b3f75",
+      "prevBytes": 10479616,
+      "prevSource": "v0.23.0",
+      "deltaBytes": 202752,
+      "deltaPct": 1.93
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2924544,
+      "sha256": "0005d82edf6d9507a49aff403920d4db791ae447c33c73f68e0db828859978f9",
+      "prevBytes": 2888192,
+      "prevSource": "v0.23.0",
+      "deltaBytes": 36352,
+      "deltaPct": 1.26
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 5067776,
+      "sha256": "08539bd0a1f824eeaad8fd2647b52c5a47d1e08e8a758db5790e75b45b2f34d7",
+      "prevBytes": 5005824,
+      "prevSource": "v0.23.0",
+      "deltaBytes": 61952,
+      "deltaPct": 1.24
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "mode=Verify, totalMetrics=25",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 10020864.0,
+        "current": 10682368.0,
+        "maxSla": 11000000.0,
+        "deltaPct": 6.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2852352.0,
+        "current": 2924544.0,
+        "maxSla": 4000000.0,
+        "deltaPct": 2.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 4753920.0,
+        "current": 5067776.0,
+        "maxSla": 9000000.0,
+        "deltaPct": 6.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "boot_snapshot_envelope_merge",
+        "unit": "us",
+        "baseline": 6633.5,
+        "current": 5909.4,
+        "maxSla": 35000.0,
+        "deltaPct": -10.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 5794.3,
+        "current": 2535.15,
+        "maxSla": 25000.0,
+        "deltaPct": -56.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_nt",
+        "unit": "us",
+        "baseline": 4975.05,
+        "current": 2610.15,
+        "maxSla": 50000.0,
+        "deltaPct": -47.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 160.97,
+        "current": 195.86,
+        "maxSla": 300.0,
+        "deltaPct": 21.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 924.14,
+        "current": 953.79,
+        "maxSla": 2500.0,
+        "deltaPct": 3.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 186.74,
+        "current": 207.58,
+        "maxSla": 2500.0,
+        "deltaPct": 11.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 415.12,
+        "current": 396.63,
+        "maxSla": 2000.0,
+        "deltaPct": -4.5,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1539
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 27783
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 806
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "274 passed, 0 failed, 0 ignored across 9 active suites (14 total test targets)",
+      "durationMs": 86305
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 294836
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `0.24.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "25 metrics checked (failCount=0, warnCount=0)",
+      "durationMs": 56263
+    }
+  ]
+}

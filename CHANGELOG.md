@@ -7,9 +7,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-06
+
 ### Added
 - **Opt-In AI Session Distillation & Closed-Loop Lifecycle Reclaim (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`)**: Added neutral-by-default (`auto_lifecycle.enabled = false`) `SessionAutoLifecycleCfg`, `AdapterOverrideSpec` / `ReclaimRuleOverrideSpec` per-adapter/per-rule customization overlays, four declarative `SessionLifecyclePreset` profiles (`disabled_readonly`, `distill_and_lzx`, `balanced_hygiene`, `full_lifecycle_vault`), shared feature-isolated `session_lifecycle` state tracking (`state/session-lifecycle-state.json`) and `run_devmem_sync_bridge`, and unified `run_session_lifecycle_tick` execution (Dialogue-V3 L3 distillation, bounded NTFS L1 WOF compaction, filtered L2 `QuarantineClean`, fail-closed `distilled_verified` L4 FastCDC+Zstd `.maintpack` cold archival, `GcLedgerEvent` attribution, and optional AutoGC `ai_agents` / `maintd-user` periodic triggers via `maint distill --lifecycle-auto`).
 - **Deep MCP Session Lifecycle & Component Customization (`maint-cli::mcp_server`)**: Extended `maint_extensions` with `mergeObjects` deep partial JSON merging (default `true`), `session_auto_lifecycle` & `gemini_governance` component targets, T0 read-only inspection/simulation (`get_session_lifecycle`, `list_session_presets`, `preview_session_lifecycle`), guarded preset & rule mutators (`apply_session_preset`, `set_session_lifecycle`, `upsert_adapter_rule`, `remove_adapter_rule`), `maint_maintain(action="distill")` lifecycle parameter routing, `lifecycleStatus` on `maint_reports(kind="sessions")`, and subscribable resource `maint://analytics/session-lifecycle`.
+
+- **sessions**: add opt-in AI session lifecycle distillation and reclaim pipeline (`8f0cf27`)
 
 ### Documentation
 - **Telemetry & MCP Contract Sync (`docs/`, `AGENTS.md`, `README*.md`)**: Updated [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md), [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md), `README*.md`, and `AGENTS.md` to document optional session lifecycle controls, `maint distill`, `maint://analytics/session-lifecycle`, and `v0.24.0` parity.
