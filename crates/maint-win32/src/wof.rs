@@ -280,12 +280,6 @@ pub fn sample_shannon_entropy_windows(path: &Path, len: u64) -> Option<(f64, f64
     Some((entropy, max_win))
 }
 
-/// Compute bounded zero-heap-allocation combined Shannon entropy (`0.0..=8.0` bits/byte).
-#[must_use]
-pub fn sample_shannon_entropy(path: &Path, len: u64) -> Option<f64> {
-    sample_shannon_entropy_windows(path, len).map(|(c, _)| c)
-}
-
 /// CompactGUI-aligned prefilter augmented with bounded 3-window Shannon entropy + SQLite WAL/lock safety checks.
 #[must_use]
 pub fn should_skip_wof_file_with_entropy(
@@ -555,17 +549,35 @@ pub struct WofCompressOutcome {
     pub savings_pct: f64,
 }
 
-/// Apply native NTFS/WOF file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` using [`WofAlgorithm`].
-///
-/// Returns `Ok(true)` when newly compressed, `Ok(false)` when already compressed, locked, active WAL SQLite,
-/// not beneficial, or unsupported on the underlying filesystem.
-pub fn compress_file_wof(path: &Path, algo: WofAlgorithm) -> Result<bool> {
-    Ok(compress_file_wof_measured(path, algo, None)?.compressed)
+/// Options controlling [`compress_tree_wof`] traversal, prefiltering, and low-gain auto-reversion.
+#[derive(Debug, Clone, Copy)]
+pub struct WofCompressOpts {
+    pub algo: WofAlgorithm,
+    pub min_bytes: u64,
+    pub min_age_days: f64,
+    pub prefilter_incompressible: bool,
+    pub entropy_threshold: Option<f64>,
+    pub min_savings_pct: Option<f64>,
 }
 
-/// Apply WOF compression and measure physical savings; when `min_savings_pct` is set and achieved
-/// percentage falls below it, revert external backing via `FSCTL_DELETE_EXTERNAL_BACKING`.
-pub fn compress_file_wof_measured(
+impl Default for WofCompressOpts {
+    fn default() -> Self {
+        Self {
+            algo: WofAlgorithm::Lzx,
+            min_bytes: DEFAULT_LZX_MIN_BYTES,
+            min_age_days: 0.0,
+            prefilter_incompressible: true,
+            entropy_threshold: Some(DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD),
+            min_savings_pct: None,
+        }
+    }
+}
+
+/// Apply native NTFS/WOF file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` using [`WofAlgorithm`].
+///
+/// When `min_savings_pct` is set and achieved savings percentage falls below it, external backing is reverted
+/// cleanly via `FSCTL_DELETE_EXTERNAL_BACKING` (`WofCompressOutcome::reverted_low_gain = true`).
+pub fn compress_file_wof(
     path: &Path,
     algo: WofAlgorithm,
     min_savings_pct: Option<f64>,
@@ -705,50 +717,6 @@ pub fn compress_file_wof_measured(
     })
 }
 
-/// Apply native NTFS/WOF LZX file backing compression via `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)`.
-pub fn compress_file_lzx(path: &Path) -> Result<bool> {
-    compress_file_wof(path, WofAlgorithm::Lzx)
-}
-
-/// Walk `root` iteratively (skipping reparse points/symlinks) and apply LZX compression using CompactGUI prefilters.
-pub fn compress_path_tree_lzx(root: &Path, min_bytes: u64) -> LzxCompressSummary {
-    compress_path_tree_lzx_filtered(root, min_bytes.max(DEFAULT_LZX_MIN_BYTES), true)
-}
-
-/// Walk `root` iteratively and apply LZX compression with configurable size floor and extension/attribute prefilter.
-pub fn compress_path_tree_lzx_filtered(
-    root: &Path,
-    min_bytes: u64,
-    prefilter_incompressible: bool,
-) -> LzxCompressSummary {
-    compress_path_tree_wof(
-        root,
-        min_bytes,
-        WofAlgorithm::Lzx,
-        prefilter_incompressible,
-        prefilter_incompressible.then_some(DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD),
-    )
-}
-
-/// Walk `root` iteratively and apply [`WofAlgorithm`] compression with extension/attribute + optional Shannon entropy prefilter.
-pub fn compress_path_tree_wof(
-    root: &Path,
-    min_bytes: u64,
-    algo: WofAlgorithm,
-    prefilter_incompressible: bool,
-    entropy_threshold: Option<f64>,
-) -> LzxCompressSummary {
-    compress_path_tree_wof_with_age(
-        root,
-        min_bytes,
-        0.0,
-        algo,
-        prefilter_incompressible,
-        entropy_threshold,
-        None,
-    )
-}
-
 struct WofTreeSink {
     min_bytes: u64,
     max_write_ft_cutoff: Option<u64>,
@@ -790,7 +758,7 @@ impl DirVisitSink for WofTreeSink {
             return;
         }
         local.files_scanned += 1;
-        match compress_file_wof_measured(&p, self.algo, self.min_savings_pct) {
+        match compress_file_wof(&p, self.algo, self.min_savings_pct) {
             Ok(out) if out.compressed => {
                 local.files_compressed += 1;
                 local.bytes_before = local.bytes_before.saturating_add(out.before_phys);
@@ -822,26 +790,17 @@ impl DirVisitSink for WofTreeSink {
     }
 }
 
-/// Parallel work-stealing [`WofAlgorithm`] tree compressor with cold-age threshold, background I/O priority,
-/// attribute/entropy prefilters, and optional low-gain auto-reversion (`min_savings_pct`).
+/// Parallel work-stealing [`WofAlgorithm`] tree compressor configured via [`WofCompressOpts`].
 #[must_use]
-pub fn compress_path_tree_wof_with_age(
-    root: &Path,
-    min_bytes: u64,
-    min_age_days: f64,
-    algo: WofAlgorithm,
-    prefilter_incompressible: bool,
-    entropy_threshold: Option<f64>,
-    min_savings_pct: Option<f64>,
-) -> LzxCompressSummary {
+pub fn compress_tree_wof(root: &Path, opts: &WofCompressOpts) -> LzxCompressSummary {
     if !root.exists() || is_refs_volume_path(root) {
         return LzxCompressSummary::default();
     }
-    let max_write_ft_cutoff = if min_age_days > 0.0 {
+    let max_write_ft_cutoff = if opts.min_age_days > 0.0 {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let age_secs = (min_age_days * 86_400.0).round() as u64;
+        let age_secs = (opts.min_age_days * 86_400.0).round() as u64;
         let cutoff_unix = now_unix.saturating_sub(age_secs);
         Some(
             cutoff_unix
@@ -854,12 +813,12 @@ pub fn compress_path_tree_wof_with_age(
     let (hint_workers, bg_priority) = crate::hw_guard::win32_scan_hints();
     let workers = (hint_workers / 2).clamp(1, 4);
     let sink = WofTreeSink {
-        min_bytes,
+        min_bytes: opts.min_bytes,
         max_write_ft_cutoff,
-        algo,
-        prefilter_incompressible,
-        entropy_threshold,
-        min_savings_pct,
+        algo: opts.algo,
+        prefilter_incompressible: opts.prefilter_incompressible,
+        entropy_threshold: opts.entropy_threshold,
+        min_savings_pct: opts.min_savings_pct,
         out: std::sync::Mutex::new(LzxCompressSummary::default()),
     };
     walk_kernel_tree_with(
@@ -869,6 +828,7 @@ pub fn compress_path_tree_wof_with_age(
             probe_wof_physical: false,
             dedup_hardlinks: false,
             max_tracked_file_ids: 0,
+            max_depth: None,
         },
         workers,
         bg_priority,
@@ -883,24 +843,24 @@ mod tests {
     use crate::filesystem_ntfs::is_ntfs_or_wof_compressed;
 
     #[test]
-    fn compress_file_lzx_handles_compressible_file_and_missing_path() {
+    fn compress_file_wof_handles_compressible_file_and_missing_path() {
         let dir = std::env::temp_dir().join(format!("maint_wof_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let target = dir.join("compressible.txt");
         let payload = vec![b'A'; 64 * 1024];
         assert!(std::fs::write(&target, payload).is_ok());
 
-        let res = compress_file_lzx(&target);
+        let res = compress_file_wof(&target, WofAlgorithm::Lzx, None);
         assert!(res.is_ok(), "unexpected error: {res:?}");
         if let Some((fs, _flags)) = query_volume_fs_flags_by_handle(&target) {
             if fs.eq_ignore_ascii_case("NTFS") {
-                assert_eq!(res.ok(), Some(true));
+                assert!(res.as_ref().is_ok_and(|o| o.compressed));
                 assert!(compressed_file_size(&target) < 64 * 1024);
             }
         }
 
         let missing = dir.join("does_not_exist.bin");
-        assert!(compress_file_lzx(&missing).is_err());
+        assert!(compress_file_wof(&missing, WofAlgorithm::Lzx, None).is_err());
         assert!(should_skip_lzx_file(
             &dir.join("photo.png"),
             128 * 1024,
@@ -930,8 +890,8 @@ mod tests {
             *b = (state & 0xFF) as u8;
         }
         assert!(std::fs::write(&high_ent, noise).is_ok());
-        let ent_low = sample_shannon_entropy(&target, 64 * 1024);
-        assert!(ent_low.is_some_and(|h| h < 0.1));
+        let ent_low = sample_shannon_entropy_windows(&target, 64 * 1024);
+        assert!(ent_low.is_some_and(|(h, _)| h < 0.1));
         assert!(should_skip_wof_file_with_entropy(
             &high_ent,
             70 * 1024,
@@ -948,7 +908,9 @@ mod tests {
         let _ = std::fs::write(&wal_file, vec![b'W'; 128]);
         assert!(sqlite_has_active_sidecar(&db_file));
         assert_eq!(
-            compress_file_wof(&db_file, WofAlgorithm::Xpress4k).ok(),
+            compress_file_wof(&db_file, WofAlgorithm::Xpress4k, None)
+                .ok()
+                .map(|o| o.compressed),
             Some(false)
         );
         let _ = std::fs::remove_file(&wal_file);
@@ -957,9 +919,7 @@ mod tests {
         // Unachievable `99.9%` threshold triggers measured low-gain auto-reversion on NTFS.
         let revert_f = dir.join("low_gain_revert.txt");
         let _ = std::fs::write(&revert_f, vec![b'R'; 64 * 1024]);
-        if let Ok(outcome) =
-            compress_file_wof_measured(&revert_f, WofAlgorithm::Xpress4k, Some(99.9))
-        {
+        if let Ok(outcome) = compress_file_wof(&revert_f, WofAlgorithm::Xpress4k, Some(99.9)) {
             if let Some((fs, _)) = query_volume_fs_flags_by_handle(&revert_f) {
                 if fs.eq_ignore_ascii_case("NTFS") {
                     assert!(!outcome.compressed);
@@ -971,15 +931,27 @@ mod tests {
         // Verify 20-byte `FSCTL_GET_EXTERNAL_BACKING` query parity on an LZX-compressed NTFS file.
         if let Some((fs, _)) = query_volume_fs_flags_by_handle(&target) {
             if fs.eq_ignore_ascii_case("NTFS") {
-                if let Ok(true) = compress_file_wof(&target, WofAlgorithm::Lzx) {
-                    assert_eq!(
-                        query_wof_backing_state(&target),
-                        WofBackingState::WofBacked(WofAlgorithm::Lzx)
-                    );
-                    assert!(is_ntfs_or_wof_compressed(&target));
+                if let Ok(out) = compress_file_wof(&target, WofAlgorithm::Lzx, None) {
+                    if out.compressed {
+                        assert_eq!(
+                            query_wof_backing_state(&target),
+                            WofBackingState::WofBacked(WofAlgorithm::Lzx)
+                        );
+                        assert!(is_ntfs_or_wof_compressed(&target));
+                    }
                 }
             }
         }
+
+        let summary = compress_tree_wof(
+            &dir,
+            &WofCompressOpts {
+                algo: WofAlgorithm::Xpress8k,
+                min_bytes: 16 * 1024,
+                ..Default::default()
+            },
+        );
+        let _ = summary.files_scanned;
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,8 +4,8 @@ mod common;
 
 use common::BenchRunner;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_parallel, walk_kernel_tree_with,
-    DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+    get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
 use maint_win32::memory_pdh::{
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
@@ -58,8 +58,8 @@ fn main() {
                 let _ = std::fs::write(&p, vec![0x11u8; 2048]);
             }
         }
-        runner.run("findfirst_dir_stats_200_files", 3, 20, || {
-            get_dir_stats_fast(td.path(), true).physical_bytes
+        runner.run("kernel_dir_stats_single_thread", 3, 20, || {
+            get_dir_stats_kernel_simple(td.path(), true).physical_bytes
         });
         runner.run("kernel_dir_stats_200_files_dedup", 3, 20, || {
             get_dir_stats_kernel(
@@ -69,6 +69,7 @@ fn main() {
                     probe_wof_physical: false,
                     dedup_hardlinks: true,
                     max_tracked_file_ids: 1024,
+                    max_depth: None,
                 },
             )
             .physical_bytes
@@ -105,6 +106,7 @@ fn main() {
                     probe_wof_physical: false,
                     dedup_hardlinks: true,
                     max_tracked_file_ids: 1024,
+                    max_depth: None,
                 },
                 0,
                 false,

@@ -4,26 +4,19 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod cascade;
-mod https_probe;
-#[cfg(feature = "telemetry-digest")]
-mod telemetry_push;
-
-use cascade::{
-    append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state,
-    emit_user_transition_event, probe_exit_geoip, reconcile_inactive_cascade_state,
-    reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz, teardown_stale_upstream_port,
-    ExitTzApplyCtx, InactiveCascadeCtx, ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
-    TzSwitchDecision, TzSwitchStabilizer,
-};
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
+#[cfg(feature = "telemetry-digest")]
+use maint_analytics::telemetry_digest::PushBusRuntime;
 use maint_core::config::{expand_env_vars, or_pos_u64, Policy, ProxyTransportKind};
+#[cfg(test)]
+use maint_core::dedup_semicolon_list;
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
 use maint_core::pool::global_policy_pool;
 use maint_core::ports_file_sig;
+use maint_core::{TzSwitchDecision, TzSwitchStabilizer};
 use maint_win32::daemon_rt::{
     create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json,
 };
@@ -31,8 +24,12 @@ use maint_win32::is_pid_alive_fast;
 #[cfg(feature = "testing")]
 use maint_win32::network_win::test_socks5_upstream;
 use maint_win32::network_win::{
-    discover_active_proxy_runtime, invalidate_winhttp_sessions,
-    set_winhttp_session_pool_max_entries, tcp_connect_probe, IpInterfaceWatcher,
+    append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state,
+    discover_active_proxy_runtime, emit_user_transition_event, invalidate_winhttp_sessions,
+    probe_exit_geoip, reconcile_inactive_cascade_state, reconcile_toolchain_tz_conflicts,
+    restore_cascade_env_and_tz, set_winhttp_session_pool_max_entries, tcp_connect_probe,
+    teardown_stale_upstream_port, ExitTzApplyCtx, HttpsProbeRuntime, HttpsProbeTargetState,
+    InactiveCascadeCtx, IpInterfaceWatcher, ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
 };
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -162,7 +159,7 @@ struct UserStateSnap<'a> {
     telemetry_push_seq: u64,
     telemetry_push_endpoint: Option<String>,
     telemetry_pipe_name: Option<String>,
-    https_probe: Option<&'a [https_probe::TargetState]>,
+    https_probe: Option<&'a [HttpsProbeTargetState]>,
 }
 
 #[derive(Serialize)]
@@ -209,7 +206,7 @@ struct UserStateRecord<'a> {
     #[serde(rename = "telemetryPipeName")]
     telemetry_pipe_name: Option<String>,
     #[serde(rename = "httpsProbe", skip_serializing_if = "Option::is_none")]
-    https_probe: Option<&'a [https_probe::TargetState]>,
+    https_probe: Option<&'a [HttpsProbeTargetState]>,
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -517,7 +514,7 @@ fn main() {
         });
     }
     #[cfg(feature = "telemetry-digest")]
-    let mut push_bus = telemetry_push::PushBusRuntime::start(
+    let mut push_bus = PushBusRuntime::start(
         main_dir.clone(),
         out_dir.clone(),
         policy.telemetry_digest.clone(),
@@ -526,7 +523,7 @@ fn main() {
     let push_meta = || push_bus.snapshot_meta();
     #[cfg(not(feature = "telemetry-digest"))]
     let push_meta = || -> (bool, u64, Option<String>, Option<String>) { (false, 0, None, None) };
-    let mut https_probe = https_probe::Runtime::default();
+    let mut https_probe = HttpsProbeRuntime::default();
     let (td_enabled, td_seq, td_ep, td_pipe) = push_meta();
     write_user_state_snapshot(
         &state_path,
@@ -1556,7 +1553,7 @@ mod tests {
             Some("Tokyo Standard Time")
         );
         assert!(!query_current_windows_tz().is_empty());
-        assert_eq!(cascade::dedup_semicolon_list("a;b;a;c;b"), "a;b;c");
+        assert_eq!(dedup_semicolon_list("a;b;a;c;b"), "a;b;c");
     }
 
     #[test]

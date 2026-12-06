@@ -1,7 +1,8 @@
 use super::trend_io::min_opt;
 use super::types::{McDriver, McInsight, McNextAction, McSpikeRecord, McThresholds, TrendPt};
-use crate::charts::{round_n, val_bool};
+use crate::shared::val_bool;
 use chrono::{DateTime, Utc};
+use maint_core::math::round_n;
 use serde_json::Value;
 
 pub(super) struct InsightsInput<'a> {

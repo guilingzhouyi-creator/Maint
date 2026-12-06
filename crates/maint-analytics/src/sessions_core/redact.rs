@@ -1,7 +1,7 @@
+use maint_core::FastHashSet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use super::digest::sha1_hex;
@@ -418,7 +418,7 @@ pub fn compact_dialogue_turns(
     if raw_turns.is_empty() {
         return Vec::new();
     }
-    let mut seen_hashes: HashSet<String> = HashSet::new();
+    let mut seen_hashes: FastHashSet<String> = FastHashSet::default();
     let mut cleaned: Vec<CompactTurn> = Vec::new();
     for t in raw_turns {
         let role = if t.role.is_empty() {

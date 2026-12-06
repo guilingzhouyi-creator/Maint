@@ -51,7 +51,7 @@ pub fn build_next_actions_with_threshold(
     cleanable_trigger_mb: u64,
 ) -> Vec<Value> {
     let mut actions: Vec<Value> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_ids = maint_core::FastHashSet::default();
     let mut push_unique = |act: Value| {
         let key = act
             .get("id")

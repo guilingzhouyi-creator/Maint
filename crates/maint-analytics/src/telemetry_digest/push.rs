@@ -4,12 +4,12 @@ use maint_core::config::TelemetryDigestCfg;
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::error::Result;
 use maint_core::store::RollingStore;
-use maint_core::{now_iso_utc, OutPaths};
+use maint_core::{now_iso_utc, FastHashMap, OutPaths};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-static PROCESS_PUSH_SEQ: AtomicU64 = AtomicU64::new(0);
+static PROCESS_PUSH_SEQS: OnceLock<Mutex<FastHashMap<String, u64>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PushDispatchOutcome {
@@ -36,22 +36,16 @@ pub struct PushCursorMeta {
 }
 
 fn next_push_seq(out_dir: &Path) -> u64 {
-    let cur = PROCESS_PUSH_SEQ.load(Ordering::Relaxed);
-    if cur > 0 {
-        return PROCESS_PUSH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let key = maint_core::config::normalize_win_path(out_dir).to_ascii_lowercase();
+    let map = PROCESS_PUSH_SEQS.get_or_init(|| Mutex::new(FastHashMap::default()));
+    if let Ok(mut guard) = map.lock() {
+        let entry = guard
+            .entry(key)
+            .or_insert_with(|| read_latest_push_seq(out_dir));
+        *entry = entry.saturating_add(1);
+        return *entry;
     }
-    let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    let tail = RollingStore::<serde_json::Value>::new(&stream_p, 1).read_tail(1);
-    let seeded = tail
-        .first()
-        .and_then(|v| {
-            v.get("maintseq")
-                .or_else(|| v.get("seq"))
-                .and_then(serde_json::Value::as_u64)
-        })
-        .unwrap_or(0);
-    let _ = PROCESS_PUSH_SEQ.compare_exchange(0, seeded, Ordering::SeqCst, Ordering::SeqCst);
-    PROCESS_PUSH_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+    read_latest_push_seq(out_dir).saturating_add(1)
 }
 
 /// Read the latest monotonic sequence number recorded in `push-stream.jsonl`.
@@ -71,107 +65,17 @@ pub fn read_latest_push_seq(out_dir: &Path) -> u64 {
 
 /// Read CloudEvents v1.0 frames with `maintseq > after_seq` (capped at `limit`) for SSE `Last-Event-ID` or tailing consumers.
 #[must_use]
-/// Read CNCF CloudEvents since `after_seq` by scanning the JSONL tail in bounded chunks.
 pub fn read_push_stream_since(
     out_dir: &Path,
     after_seq: u64,
     limit: usize,
 ) -> Vec<TelemetryCloudEventV1> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let max_items = limit.clamp(1, 500);
     let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    let Ok(mut file) = std::fs::File::open(&stream_p) else {
-        return Vec::new();
-    };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return Vec::new();
-    };
-    if file_len == 0 {
-        return Vec::new();
-    }
-
-    const CHUNK_BYTES: u64 = 64 * 1024;
-    let mut pos = file_len;
-    let mut carry: Vec<u8> = Vec::new();
-    let mut rev_events: Vec<TelemetryCloudEventV1> = Vec::new();
-    let mut chunk_buf = Vec::with_capacity(CHUNK_BYTES as usize);
-
-    'chunks: while pos > 0 {
-        let start = pos.saturating_sub(CHUNK_BYTES);
-        let len = (pos - start) as usize;
-        chunk_buf.resize(len, 0);
-        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut chunk_buf).is_err() {
-            break;
-        }
-        pos = start;
-
-        let mut segment = if carry.is_empty() {
-            std::mem::take(&mut chunk_buf)
-        } else {
-            let mut joined = Vec::with_capacity(len + carry.len());
-            joined.extend_from_slice(&chunk_buf);
-            joined.extend_from_slice(&carry);
-            carry.clear();
-            joined
-        };
-
-        let search_from = if pos > 0 {
-            match segment.iter().position(|&b| b == b'\n') {
-                Some(nl_idx) => {
-                    carry.extend_from_slice(&segment[..nl_idx]);
-                    nl_idx + 1
-                }
-                None => {
-                    carry = segment;
-                    continue;
-                }
-            }
-        } else {
-            0
-        };
-
-        for raw in segment[search_from..].rsplit(|&b| b == b'\n') {
-            let mut trimmed = raw;
-            if let Some(&b'\r') = trimmed.last() {
-                trimmed = &trimmed[..trimmed.len() - 1];
-            }
-            if pos == 0 {
-                trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
-            }
-            if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-                continue;
-            }
-            let Ok(ev) = serde_json::from_slice::<TelemetryCloudEventV1>(trimmed) else {
-                continue;
-            };
-            if ev.maintseq <= after_seq {
-                break 'chunks;
-            }
-            rev_events.push(ev);
-        }
-        segment.clear();
-        chunk_buf = segment;
-    }
-
-    if !carry.is_empty() {
-        let mut trimmed = carry.as_slice();
-        if let Some(&b'\r') = trimmed.last() {
-            trimmed = &trimmed[..trimmed.len() - 1];
-        }
-        trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
-        if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-            if let Ok(ev) = serde_json::from_slice::<TelemetryCloudEventV1>(trimmed) {
-                if ev.maintseq > after_seq {
-                    rev_events.push(ev);
-                }
-            }
-        }
-    }
-
-    rev_events.reverse();
-    rev_events.truncate(max_items);
-    rev_events
+    let mut events = RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 1)
+        .read_tail_until(usize::MAX, |ev| ev.maintseq <= after_seq);
+    events.truncate(max_items);
+    events
 }
 
 fn normalize_ce_type(raw: &str) -> String {
@@ -185,31 +89,9 @@ fn normalize_ce_type(raw: &str) -> String {
     }
 }
 
-fn canonical_event_alias(raw: &str) -> &str {
-    let t = raw.trim();
-    if t.eq_ignore_ascii_case("digest_ready")
-        || t.eq_ignore_ascii_case("scheduled_digest")
-        || t.eq_ignore_ascii_case("dev.maint.digest_ready")
-        || t.eq_ignore_ascii_case("dev.maint.scheduled_digest")
-        || t.eq_ignore_ascii_case("dev.maint.telemetry.digest.ready.v1")
-    {
-        "dev.maint.telemetry.digest.ready.v1"
-    } else if t.eq_ignore_ascii_case("alert")
-        || t.eq_ignore_ascii_case("telemetry_alert")
-        || t.eq_ignore_ascii_case("dev.maint.telemetry.alert.v1")
-    {
-        "dev.maint.telemetry.alert.v1"
-    } else {
-        t
-    }
-}
-
 fn webhook_event_matches(configured: &str, raw_event: &str, ce_type: &str) -> bool {
     let c = configured.trim();
-    c == "*"
-        || c.eq_ignore_ascii_case(raw_event)
-        || c.eq_ignore_ascii_case(ce_type)
-        || canonical_event_alias(c).eq_ignore_ascii_case(canonical_event_alias(ce_type))
+    c == "*" || c.eq_ignore_ascii_case(raw_event) || c.eq_ignore_ascii_case(ce_type)
 }
 
 /// Build a standardized CNCF CloudEvents v1.0 [`TelemetryCloudEventV1`] and dispatch configured sinks (NDJSON, Webhooks, OTLP/HTTP JSON).

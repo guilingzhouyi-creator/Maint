@@ -1,7 +1,6 @@
 use super::helpers::{
     extract_content_text, extract_uuid_from_filename, for_each_session_line, sql_val_to_f64,
 };
-use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_antigravity::{
     dir_stats_full, magpie_gob_matches_any, mb_f, stat_file_ntfs, AgentCandidates, AgentStats,
     SessionIndexRow,
@@ -12,8 +11,11 @@ use crate::sessions_core::{
     DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, WorkspaceNormCfg,
     DISTILL_SCHEMA_VERSION,
 };
+use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
+use maint_core::math::round_n;
+use maint_core::FastHashMap;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,7 +52,7 @@ pub struct CodexCollectCtx<'a> {
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
     pub db_cache: &'a mut HashMap<String, Value>,
-    pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
+    pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
 }
 

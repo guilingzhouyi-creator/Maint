@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+### 性能优化（Performance）
+- **纯 UTF-16 工作窃取内核遍历与紧凑 `MftArenaIndex`（`maint-core`、`maint-win32`、`maint-analytics`）**：将 `walk_kernel_tree_with<S>` 升级为纯 UTF-16 `Vec<u16>` 路径栈（支持 `max_depth`，与 `Win32KernelFsPort` 共用 `NtQueryDirectoryFileEx` `scan_dir_handle_nt` 内核循环），合并 `get_dir_stats_kernel` 与 `get_dir_stats_parallel` 并下线遗留 `get_dir_stats_fast*` 与 `FrnIdHasher`；使用紧凑 `MftArenaIndex`（`PathTrieArena` + `CompactName`）与去重批量父目录属性探测 `stat_mft_parent_dirs_batch` 替换 `usn_journal` 与 `dedup` 中的逐记录 `PathBuf` 堆分配；将 `analytics` 全部 6 处目录枚举（`docs`、`devmem_sync`、`logs/retention`、`sessions_archive`、`sys_store_audit`、`ops_deploy`）迁至 `walk_kernel_tree_with`，彻底移除工作区 `walkdir` 第三方依赖。
+- **8 字节步长哈希、单调 LRU 配置缓存与 Win32 探测收敛（`maint-core`、`maint-win32`、`maint-analytics`）**：将 `fnv1a_64` 与 `FastHasher` 升级为基于 `bytes.as_chunks::<8>()` 的 8 字节字步长混洗（`fast_hash_bytes` + `write_u128`），将 20 余个分析热点模块切换至 `FastHashMap`/`FastHashSet`；为 `ConfigSnapshotCache` 增加基于 `last_access` 的真 LRU 淘汰、在 `RollingStore` 新增反向分块 `read_tail_until` 并合并 `.NET` 多位小数时间解析；统一 WOF 压缩（`WofCompressOpts` + `compress_file_wof`/`compress_tree_wof`）、加固 `ProcessTableSoA`（`snapshot_processes_soa()`）并合并 ToolHelp 快照读取；收敛声明式宿主规则求值、工具链根目录自发现与 Cargo Profile 清扫路径。
+
+### 架构与变更（Changed）
+- **无头结构化 Markdown 表报、遗留兼容残片硬移除与强类型 MCP 分发（`maint-core`、`maint-analytics`、`maint-cli`、`maintd-user`、`maintd-sys`）**：彻底删除 ASCII 图表模块（`charts.rs`），将 `gc` 与 `memcache` 报告收敛为无头结构化 Markdown 数据表；移除双守护与 CLI 冗余转发空壳文件（`maintd-user/{cascade,https_probe,telemetry_push}.rs`、`maintd-sys/supervisor.rs`、`maint-cli/plan_engine.rs`）及 `ops_deploy` 单行转调函数；硬删除已退役序列化死字段与兼容垫片（`DedupGroup.sha256`、`MigrateReport` 5 个恒零字段、`canonical_event_alias`、`"LZX Compact"` 回退、`import_parse_cache_json_file`、`"mixed_legacy"`）；并以强类型 `parse_typed_args` 反序列化替换 `mcp_server`、`handlers_ops` 与 `handlers_config` 中的手工 JSON 字段提取。
+
+### 文档完善（Documentation）
+- **内核原语与契约文档同步（`docs/`、`AGENTS.md`、`README*.md`）**：同步更新 [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) / [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md)、[`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) / [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md)、[`docs/agent-guide.md`](docs/agent-guide.md) / [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md)、`README*.md` 与 `AGENTS.md`，对齐纯 UTF-16 遍历、`MftArenaIndex`、无头 Markdown 表格契约与 `v0.23.0` 版本口径。
+
 ## [0.22.0] - 2026-12-06
 
 ### 新增能力（Added）

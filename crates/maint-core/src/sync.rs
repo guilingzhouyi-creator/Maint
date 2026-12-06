@@ -345,6 +345,23 @@ pub fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Lexically resolve `path` to an absolute normalized `PathBuf` without resolving symlinks on disk.
+pub fn lexically_normalize_abs(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => out.push(comp),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
 /// Zero-allocation ASCII case-insensitive prefix match.
 #[inline]
 #[must_use]

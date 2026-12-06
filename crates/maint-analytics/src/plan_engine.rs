@@ -14,11 +14,11 @@ use maint_core::config::catalog::FILE_ROLLBACK_JSON;
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
-use maint_core::{is_safe_op_id, sha256_hex_bytes, OutPaths};
+use maint_core::{is_safe_op_id, lexically_normalize_abs, sha256_hex_bytes, OutPaths};
 use maint_win32::move_cross_volume_safe;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::wof::{
-    compress_file_lzx, compress_file_wof, compress_path_tree_lzx, WofAlgorithm,
+    compress_file_wof, compress_tree_wof, WofAlgorithm, WofCompressOpts, DEFAULT_LZX_MIN_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -146,22 +146,6 @@ pub struct PlanFingerprintPayload<'a> {
 pub fn compute_plan_fingerprint_sha256(payload: &PlanFingerprintPayload<'_>) -> Result<String> {
     let raw = serde_json::to_vec(payload)?;
     Ok(sha256_hex_bytes(&raw))
-}
-
-fn lexically_normalize_abs(path: &Path) -> std::io::Result<PathBuf> {
-    let abs = std::path::absolute(path)?;
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::Prefix(_) | std::path::Component::RootDir => out.push(comp),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                let _ = out.pop();
-            }
-            std::path::Component::Normal(seg) => out.push(seg),
-        }
-    }
-    Ok(out)
 }
 
 fn is_path_within_dir(candidate: &Path, root: &Path) -> bool {
@@ -560,7 +544,13 @@ pub fn apply_plan_file(
             }
             PLAN_KIND_LZX_COMPRESS => {
                 if target.is_dir() {
-                    let sum = compress_path_tree_lzx(target, 4096);
+                    let sum = compress_tree_wof(
+                        target,
+                        &WofCompressOpts {
+                            min_bytes: 4096.max(DEFAULT_LZX_MIN_BYTES),
+                            ..Default::default()
+                        },
+                    );
                     step_results.push(json!({
                         "stepId": step.step_id,
                         "status": "COMPRESSED",
@@ -573,7 +563,7 @@ pub fn apply_plan_file(
                     let ok = if high_entropy {
                         false
                     } else {
-                        compress_file_lzx(target)?
+                        compress_file_wof(target, WofAlgorithm::Lzx, None)?.compressed
                     };
                     step_results.push(json!({
                         "stepId": step.step_id,
@@ -594,7 +584,7 @@ pub fn apply_plan_file(
                     ) {
                         false
                     } else {
-                        compress_file_wof(target, WofAlgorithm::Xpress4k)?
+                        compress_file_wof(target, WofAlgorithm::Xpress4k, None)?.compressed
                     };
                     step_results.push(json!({
                         "stepId": step.step_id,

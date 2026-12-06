@@ -168,6 +168,7 @@ pub(super) fn scan_cargo_buckets_into(
                             probe_wof_physical: false,
                             dedup_hardlinks: true,
                             max_tracked_file_ids: 250_000,
+                            max_depth: None,
                         },
                     );
                     if b_stats.physical_bytes < min_report_bytes {
@@ -418,7 +419,7 @@ fn push_incremental_prune_candidate(
 mod tests {
     use super::*;
     use crate::autogc::scanners::{resolve_bucket_workspace_hint, LiveCargoProject};
-    use std::collections::HashSet;
+    use maint_core::FastHashSet;
 
     #[test]
     fn resolve_bucket_prefers_enclosing_workspace_via_dep_info_and_majority_vote() {
@@ -454,7 +455,7 @@ mod tests {
                 norm_root_lower: maint_core::config::normalize_win_path(&sub_root)
                     .to_ascii_lowercase(),
                 is_workspace: false,
-                member_crates: HashSet::from([
+                member_crates: FastHashSet::from_iter([
                     "maint-analytics".to_owned(),
                     "maint_analytics".to_owned(),
                 ]),
@@ -466,7 +467,7 @@ mod tests {
                 norm_root_lower: maint_core::config::normalize_win_path(&ws_root)
                     .to_ascii_lowercase(),
                 is_workspace: true,
-                member_crates: HashSet::from([
+                member_crates: FastHashSet::from_iter([
                     "maint-analytics".to_owned(),
                     "maint_analytics".to_owned(),
                     "maint_core".to_owned(),

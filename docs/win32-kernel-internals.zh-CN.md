@@ -42,17 +42,16 @@
 
 ### 目录遍历与硬件级硬链接去重
 1. **单遍顶层快速枚举（`list_top_level_entries_win32`）**：仅用一次 `FindFirstFileExW(FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH)` 即一次拿到文件名、目录标记、逻辑体积与 `FILETIME`，零额外逐文件 `stat()` 调用，使包含 2.1 万+ 项的 `%TEMP%` 巡检提速 **18.9 倍（`2005 ms` ➔ `106 ms`）**。
-2. **原生 `NtQueryDirectoryFileEx` 遍历（`get_dir_stats_kernel`）**：直连 `ntdll!NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` 与 80 字节精确前缀结构 `FileIdFullDirHeader`，配合纯 UTF-16 `\\?\` 目录栈（零 UTF-16↔UTF-8 往返转码）、基于 `AllocationSize < EndOfFile` 的零额外 syscall WOF 判定、`FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘防误水合守卫与 `FileId`（上限 `250,000`）去重。
-3. **无锁工作窃取树遍历（`walk_kernel_worksteal_inner`）**：基于 `crossbeam_deque::{Injector, Worker}` LIFO 队列与三段退避，并发受 `win32_scan_hints()` 约束且每个工作线程均受 `BackgroundThreadPriorityGuard` 降优守护。
+2. **统一原生 `NtQueryDirectoryFileEx` 遍历与无锁工作窃取（`walk_kernel_tree_with`、`get_dir_stats_kernel`）**：直连 `ntdll!NtQueryDirectoryFileEx`（优先 `FileIdExtdDirectoryInformation` 128-bit ID，自动回退 `FileIdFullDirectoryInformation`），在 `crossbeam_deque` 工作窃取队列中全程采用纯 UTF-16 `\\?\` 扩展路径（`append_child_extended_wide`，子目录入队零 UTF-16↔UTF-8 往返转码），原生支持 `max_depth`、基于 `AllocationSize < EndOfFile` 的零额外 syscall WOF 判定、`FILE_ATTR_CLOUD_PLACEHOLDER_MASK` 云盘防误水合守卫与 `FileId`（上限 `250,000`）去重；`get_dir_stats_kernel` 直接以 `workers = 1` 复用同一内核，受 `win32_scan_hints()` 与 `BackgroundThreadPriorityGuard` 守护。
 
-### `< 0.1 ms` USN 游标与单遍 MFT FRN 全卷索引
+### `< 0.1 ms` USN 游标与 MFT Arena 全卷索引
 - **`< 0.1 ms` 多卷粘性 USN 游标与脏父目录采样（`usn_journal.rs`）**：持续追踪每卷 `(journal_id, next_usn, lowest_valid_usn, wrapped, incomplete, drive_free_gb)` 与 `usn_watch_prefixes`，并采样脏父目录锚点（`GcRootsIndex` + `sample_dir_hardlink_sharing`）精确跳过无变更干净 Zone。
 - **事件驱动 ReFS 目录监听器（`RefsDirWatcher` · `ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）**：针对不使用经典 NTFS USN 日志的 ReFS Dev Drive，采用轻量异步重叠 I/O 监听目录变更，退出时经 `CancelIoEx` 安全回收句柄，静默触发低干扰增量 AutoGC。
-- **单遍 MFT FRN 全卷索引与单飞缓存（`enum_ntfs_mft_frn_index_cached` + `FSCTL_ENUM_USN_DATA`）**：在高权限 NTFS 卷最多流式枚举 `1_500_000` 条 `MFT_ENUM_DATA_V0` 记录并加入单飞锁与目录 FRN 路径记忆化，遇 ReFS（带 O(1) 无锁盘符缓存）或 Medium IL 自动回落 `walk_files_worksteal`。
+- **单遍 MFT FRN Arena 索引与按父目录批量元数据补齐（`enum_ntfs_mft_arena_with_opts`、`stat_mft_parent_dirs_batch`）**：在高权限 NTFS 卷枚举 `MFT_ENUM_DATA_V0` 记录后直接写入前缀压缩的 `MftArenaIndex`（`PathTrieArena` + `CompactName`），去除了百万级 `PathBuf` 分配，并按唯一父目录批量调用 `NtQueryDirectoryFileEx` 一次补齐文件大小与时间戳，遇 ReFS 或 Medium IL 自动回落工作窃取遍历。
 - **挂载 Dev Drive、云盘钉选识别与簇缓存**：基于 `GetVolumePathNameW` 识别目录挂载点 Dev Drive，`FSCTL_GET_REPARSE_POINT` 放行本地固定的 OneDrive 目录而拦截联接点；同时采用 `OnceLock` A–Z 定长数组 O(1) 缓存 `is_rotational_disk` 与 `query_volume_cluster_bytes`。
 
 ### 无损压缩、稀疏打孔、CoW 去重与原生 VHDX
-- **泛化实测 WOF 压缩、ReFS 短路与香农熵预跳（`wof.rs`）**：通过 `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)`（`compress_file_wof_measured`）统管 `Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx` 与只读 `CompactOS` 探测，支持 O(1) ReFS 短路、4 KiB 香农熵采样（`> 7.6 bits/byte` 跳扫）与实测物理回缩校验。
+- **泛化实测 WOF 压缩、ReFS 短路与香农熵预跳（`wof.rs`）**：通过统一的 `compress_file_wof` / `compress_tree_wof(&WofCompressOpts)` 调用 `DeviceIoControl(FSCTL_SET_EXTERNAL_BACKING)` 统管 `Xpress4k` / `Xpress8k` / `Xpress16k` / `Lzx` 与只读 `CompactOS` 探测，支持 O(1) ReFS 短路、4 KiB 香农熵采样（`> 7.6 bits/byte` 跳扫）与实测物理回缩校验。
 - **无 TOCTOU 稀疏零区打孔（`punch_zero_ranges_sparse`）**：单独占句柄贯穿 `FSCTL_QUERY_ALLOCATED_RANGES`（含 `ERROR_MORE_DATA` 分页）与 `FSCTL_SET_ZERO_DATA`，仅存在有效零洞时才设置 `FSCTL_SET_SPARSE`。
 - **分块 ReFS CoW 与 NTFS 硬链接去重（`refs_clone.rs`）**：`maint dedup` 经「精确体积 -> 4 KiB 首尾边缘 -> 8 KiB `known_full` -> 全量 `blake3|sha256`」（配合 `250_000` 边缘缓存）精确筛重；ReFS 卷按 `< 4 GiB` 分块调用 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 共享簇，已配置的不可变路径 `immutable_dedup_roots` 则可在 NTFS 安全执行硬链接归并。
 - **原生 `virtdisk.dll` 离线 VHDX 压缩（`vhd_compact.rs`）**：直接绑定 `OpenVirtualDisk` + `CompactVirtualDisk`，在不生成任何 `diskpart` 脚本的情况下安全压紧 WSL2 / Docker 虚拟磁盘空洞。

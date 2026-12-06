@@ -7,6 +7,7 @@ use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::config::Policy;
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
+use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, punch_zero_ranges_sparse, remove_tree_safe,
 };
@@ -16,8 +17,7 @@ use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{
-    compress_file_wof_measured, compress_path_tree_wof_with_age, WofAlgorithm,
-    DEFAULT_LZX_MIN_BYTES,
+    compress_file_wof, compress_tree_wof, WofAlgorithm, WofCompressOpts, DEFAULT_LZX_MIN_BYTES,
 };
 use rayon::prelude::*;
 #[cfg(feature = "sqlite-sessions")]
@@ -75,25 +75,22 @@ fn collect_blocked_toolchain_prefixes_with_env(
     rustup_home: Option<&Path>,
     nuget_packages: Option<&Path>,
 ) -> Vec<String> {
+    let dirs = crate::clean_catalog::resolve_toolchain_store_dirs_with_env(
+        home,
+        dev_root,
+        cargo_home,
+        rustup_home,
+        nuget_packages,
+    );
     let mut out = Vec::new();
-    if let Some(ch) = cargo_home.filter(|p| !p.as_os_str().is_empty()) {
-        push_normalized_prefix_and_canon(&mut out, &ch.join("bin"));
+    for p in dirs.cargo {
+        push_normalized_prefix_and_canon(&mut out, &p.join("bin"));
     }
-    if let Some(rh) = rustup_home.filter(|p| !p.as_os_str().is_empty()) {
-        push_normalized_prefix_and_canon(&mut out, &rh.join("toolchains"));
+    for p in dirs.rustup {
+        push_normalized_prefix_and_canon(&mut out, &p.join("toolchains"));
     }
-    if let Some(np) = nuget_packages.filter(|p| !p.as_os_str().is_empty()) {
-        push_normalized_prefix_and_canon(&mut out, np);
-    }
-    if let Some(dr) = dev_root.filter(|p| !p.as_os_str().is_empty()) {
-        push_normalized_prefix_and_canon(&mut out, &dr.join(r"cargo\bin"));
-        push_normalized_prefix_and_canon(&mut out, &dr.join(r"rustup\toolchains"));
-        push_normalized_prefix_and_canon(&mut out, &dr.join(r"nuget\packages"));
-    }
-    if !home.as_os_str().is_empty() {
-        push_normalized_prefix_and_canon(&mut out, &home.join(r".cargo\bin"));
-        push_normalized_prefix_and_canon(&mut out, &home.join(r".rustup\toolchains"));
-        push_normalized_prefix_and_canon(&mut out, &home.join(r".nuget\packages"));
+    for p in dirs.nuget {
+        push_normalized_prefix_and_canon(&mut out, &p);
     }
     out
 }
@@ -425,14 +422,16 @@ fn compact_paths_lzx_detailed(
                     let (mut compressed, mut skipped, mut log_line, mut record_skip) =
                         (0u64, 0u64, None, None);
                     if p.is_dir() {
-                        let sum = compress_path_tree_wof_with_age(
+                        let sum = compress_tree_wof(
                             p,
-                            DEFAULT_LZX_MIN_BYTES,
-                            policy.autogc.resolved_wof_cold_min_age_days(),
-                            algo,
-                            true,
-                            Some(entropy_th),
-                            Some(policy.autogc.resolved_wof_min_savings_pct()),
+                            &WofCompressOpts {
+                                algo,
+                                min_bytes: DEFAULT_LZX_MIN_BYTES,
+                                min_age_days: policy.autogc.resolved_wof_cold_min_age_days(),
+                                prefilter_incompressible: true,
+                                entropy_threshold: Some(entropy_th),
+                                min_savings_pct: Some(policy.autogc.resolved_wof_min_savings_pct()),
+                            },
                         );
                         compressed = sum.files_compressed;
                         skipped = sum.files_skipped;
@@ -470,7 +469,7 @@ fn compact_paths_lzx_detailed(
                             )
                         {
                             let min_pct = policy.autogc.resolved_wof_min_savings_pct();
-                            match compress_file_wof_measured(p, algo, Some(min_pct)) {
+                            match compress_file_wof(p, algo, Some(min_pct)) {
                                 Ok(out) if out.compressed => compressed = 1,
                                 Ok(out) => {
                                     skipped = 1;
@@ -581,7 +580,7 @@ pub(super) struct AutoGcExecCtx<'a> {
     pub home: &'a Path,
     pub out_dir: &'a Path,
     pub log_file: &'a Path,
-    pub active_zone_ids: &'a std::collections::HashSet<String>,
+    pub active_zone_ids: &'a FastHashSet<String>,
 }
 
 pub(super) fn execute_candidates_and_lzx(

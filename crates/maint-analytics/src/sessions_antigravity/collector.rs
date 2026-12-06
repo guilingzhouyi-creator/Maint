@@ -4,13 +4,15 @@ use super::protobuf_db::{
     stat_file_ntfs, AgentCandidates, AgentStats, AgyDbMetrics, SessionIndexRow, STATIC_ASSET_DIRS,
 };
 use super::transcript_distill::{distill_antigravity_transcript, TranscriptDistillInput};
-use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_core::{
     infer_workspace_from_texts_with, redact_secret_text, WorkspaceNormCfg, DISTILL_SCHEMA_VERSION,
 };
+use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
 use maint_core::config::GeminiGovCfg;
+use maint_core::math::round_n;
+use maint_core::FastHashMap;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +31,7 @@ pub struct AntigravityCollectCtx<'a> {
     pub distilled_root: &'a Path,
     pub db_cache: &'a mut HashMap<String, Value>,
     pub active_conv: &'a str,
-    pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
+    pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
 }
 

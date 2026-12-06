@@ -22,6 +22,7 @@ use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, query_drive_free_gb, query_fixed_volumes,
 };
@@ -511,7 +512,7 @@ fn run_auto_gc_inner(
         &dirty_prefixes,
         Some(&vol_usn_heads),
     );
-    let active_zone_ids: std::collections::HashSet<String> = if has_explicit_zones {
+    let active_zone_ids: FastHashSet<String> = if has_explicit_zones {
         opts.only_zones
             .iter()
             .map(|z| z.as_str().to_owned())
@@ -523,7 +524,7 @@ fn run_auto_gc_inner(
             )
             .collect()
     } else {
-        zone_sel.scan_id_set()
+        zone_sel.scan_id_set().into_iter().collect()
     };
     let active_zones_vec: Vec<String> = if has_explicit_zones {
         let mut ordered: Vec<String> = opts
@@ -960,6 +961,7 @@ fn run_auto_gc_inner(
                     probe_wof_physical: false,
                     dedup_hardlinks: true,
                     max_tracked_file_ids: 100_000,
+                    max_depth: None,
                 },
                 0,
                 true,
@@ -1152,8 +1154,7 @@ fn run_auto_gc_inner(
         use maint_core::{ProbeProjection, RuleEvaluatorPort};
         let host_env = crate::clean_catalog::build_host_path_env(policy);
         let evaluator = HostRuleEvaluator::default();
-        let live_procs: std::collections::HashSet<String> =
-            procs.iter().map(|p| p.name_lower.clone()).collect();
+        let live_procs: FastHashSet<String> = procs.iter().map(|p| p.name_lower.clone()).collect();
         for ar in &policy.registered_autogc_paths {
             if !ar.enabled || ar.id.trim().is_empty() {
                 continue;

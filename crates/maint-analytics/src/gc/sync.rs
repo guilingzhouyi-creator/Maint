@@ -3,9 +3,10 @@ use super::ledger_io::{
     normalize_double_map, parse_gc_num, read_maint_gc_ledger, resolve_log_ts, single_run_log_ref,
 };
 use super::types::{GcLedgerEvent, GcLedgerItem};
-use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
+use crate::shared::{val_f64, val_i64, val_str};
 use maint_core::error::Result;
-use maint_core::logging::read_any_log_lines;
+use maint_core::logging::{parse_utc_datetime as parse_utc_flex, read_any_log_lines};
+use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::sync::with_named_mutex;
 use serde::{Deserialize, Serialize};
@@ -542,9 +543,7 @@ pub fn sync_maint_gc_history(
                     }
                     "orphan_procs_pruned" => {
                         let m_free = d_obj.and_then(|d| val_f64(d, "freedMb")).unwrap_or(0.0);
-                        let cnt_o = d_obj
-                            .and_then(|d| crate::charts::val_i64(d, "count"))
-                            .unwrap_or(0);
+                        let cnt_o = d_obj.and_then(|d| val_i64(d, "count")).unwrap_or(0);
                         if cnt_o > 0 {
                             dedup.push(GcLedgerEvent {
                                 schema: 1,

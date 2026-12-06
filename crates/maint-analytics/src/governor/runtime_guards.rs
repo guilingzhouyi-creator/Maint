@@ -1,10 +1,10 @@
-use crate::charts::parse_utc_flex;
 use crate::shared::{probe_inference_health, resolve_inference_base_url, InferenceProbeError};
 use chrono::{Duration, Utc};
 use maint_core::config::catalog::DEFAULT_WS_TRIM_PROTECTED_NAMES;
 use maint_core::config::{expand_env_vars, Policy, WslGovCfg};
+use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_win32::filesystem_ntfs::{
-    is_file_locked, list_top_level_entries_win32, remove_tree_safe,
+    filetime_to_datetime_utc, is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
 use maint_win32::hw_guard::set_process_eco_qos_and_mem_priority;
 use maint_win32::memory_pdh::{
@@ -178,7 +178,7 @@ pub(super) fn process_age_minutes(create_ft: u64) -> f64 {
     if create_ft == 0 {
         return 0.0;
     }
-    let dt = crate::charts::filetime_to_utc(create_ft);
+    let dt = filetime_to_datetime_utc(create_ft);
     ((Utc::now() - dt).num_seconds().max(0) as f64) / 60.0
 }
 

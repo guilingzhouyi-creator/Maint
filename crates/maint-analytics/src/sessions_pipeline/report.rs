@@ -1,12 +1,12 @@
 use super::adapters::{MagpieRequestArchiveCands, ReclaimCandidateItem};
 use super::UnifiedCliSummary;
-use crate::charts::{fmt_commas_u64, fmt_commas_usd, round_n};
 use crate::sessions_antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
 use crate::sessions_core::DISTILL_SCHEMA_VERSION;
 use crate::usage_ledger::BuiltTokenAnalytics;
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
+use maint_core::math::{fmt_commas_u64, fmt_commas_usd, round_n};
 use maint_core::sync::write_atomic_utf8;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};

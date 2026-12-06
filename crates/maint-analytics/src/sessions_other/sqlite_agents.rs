@@ -1,5 +1,4 @@
 use super::helpers::{safe_session_filename, sql_val_to_f64};
-use crate::charts::{round_n, val_f64, val_str};
 use crate::sessions_antigravity::{
     dir_stats_full, join_native_rel, magpie_gob_matches_sqlite_session, mb_f, stat_file_ntfs,
     AgentCandidates, AgentStats, SessionIndexRow,
@@ -10,8 +9,11 @@ use crate::sessions_core::{
     DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, WorkspaceNormCfg,
     DISTILL_SCHEMA_VERSION,
 };
+use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
+use maint_core::math::round_n;
+use maint_core::FastHashMap;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,7 @@ pub struct SqliteAgentCtx<'a> {
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
     pub db_cache: &'a mut HashMap<String, Value>,
-    pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
+    pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
 }
 
@@ -513,7 +515,7 @@ mod tests {
         mp_ids.insert("ses_hit".to_owned());
 
         let mut db_cache = HashMap::new();
-        let ledger = HashMap::new();
+        let ledger = FastHashMap::default();
         let ws_norm = WorkspaceNormCfg::default();
         let dist = td.path().join("distilled");
         let mut ctx = SqliteAgentCtx {

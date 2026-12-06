@@ -1,4 +1,3 @@
-use crate::charts::round_n;
 use crate::sessions_antigravity::{
     collect_antigravity_family, join_native_rel, mb_f, stat_file_ntfs, AgentStats,
     AntigravityCollectCtx, SessionIndexRow,
@@ -12,6 +11,11 @@ use crate::usage_ledger::LedgerSessionTokens;
 use maint_core::config::{
     default_agent_catalog_doc, load_agent_catalog_doc, ActionTier, AgentAdapterSpec, GeminiGovCfg,
     Policy,
+};
+use maint_core::math::round_n;
+use maint_core::{glob_match_relpath_ci, FastHashMap, FastHashSet};
+use maint_win32::filesystem_ntfs::{
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -367,7 +371,7 @@ pub(super) struct AdapterCollectArgs<'a> {
     pub distilled_root: &'a Path,
     pub db_cache: &'a mut HashMap<String, Value>,
     pub active_conv: &'a str,
-    pub ledger_sess_map: &'a HashMap<String, LedgerSessionTokens>,
+    pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
 }
 
@@ -514,48 +518,6 @@ pub(super) fn collect_by_adapter_specs(
     (all_rows, agent_stats)
 }
 
-/// Match simple `*`, `**`, and `?` globs case-insensitively against slash-normalized relative paths.
-fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let p_norm = pattern.trim().replace('\\', "/").to_ascii_lowercase();
-    let t_norm = text.trim().replace('\\', "/").to_ascii_lowercase();
-    if p_norm.is_empty() {
-        return false;
-    }
-    let pb: Vec<char> = p_norm.chars().collect();
-    let tb: Vec<char> = t_norm.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while ti < tb.len() {
-        if pi < pb.len() && (pb[pi] == '?' || pb[pi] == tb[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pb.len() && pb[pi] == '*' {
-            while pi < pb.len() && pb[pi] == '*' {
-                pi += 1;
-            }
-            if pi < pb.len() && pb[pi] == '/' {
-                // Allow `**/` to match zero or more directories cleanly.
-                star_p = Some(pi);
-                star_t = ti;
-                pi += 1;
-            } else {
-                star_p = Some(pi);
-                star_t = ti;
-            }
-        } else if let Some(sp) = star_p {
-            pi = sp;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < pb.len() && (pb[pi] == '*' || pb[pi] == '/') {
-        pi += 1;
-    }
-    pi == pb.len()
-}
-
 /// Convert legacy structured per-agent reclaim buckets + archive prune files + declarative
 /// `AgentAdapterSpec::reclaim_rules` into unified `ReclaimCandidateItem`s cleanly.
 pub(super) fn collect_reclaim_candidates(
@@ -567,7 +529,7 @@ pub(super) fn collect_reclaim_candidates(
     ra_cands: &MagpieRequestArchiveCands,
 ) -> Vec<ReclaimCandidateItem> {
     let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: FastHashSet<String> = FastHashSet::default();
     let mut push_item = |rule_id: &str,
                          agent: &str,
                          title: &str,
@@ -771,48 +733,121 @@ pub(super) fn collect_reclaim_candidates(
                 if !root.is_dir() {
                     continue;
                 }
-                for ent in walkdir::WalkDir::new(&root)
-                    .max_depth(4)
-                    .follow_links(false)
-                    .into_iter()
-                    .flatten()
-                {
-                    let p = ent.path();
-                    if p == root {
-                        continue;
+                struct ReclaimWalkSink<'a> {
+                    root: &'a Path,
+                    rel_globs: &'a [String],
+                    exclude_globs: &'a [String],
+                    now_ts: f64,
+                    min_age_days: f64,
+                    min_bytes: u64,
+                    out: std::sync::Mutex<Vec<(String, u64)>>,
+                }
+                impl DirVisitSink for ReclaimWalkSink<'_> {
+                    type Local = Vec<(String, u64)>;
+
+                    fn should_enter_dir(
+                        &self,
+                        local: &mut Self::Local,
+                        entry: &KernelEntryRef<'_>,
+                    ) -> bool {
+                        use std::os::windows::ffi::OsStringExt;
+                        let p = entry
+                            .parent_dir
+                            .join(std::ffi::OsString::from_wide(entry.name_u16));
+                        let Ok(rel) = p.strip_prefix(self.root) else {
+                            return false;
+                        };
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if self
+                            .rel_globs
+                            .iter()
+                            .any(|g| glob_match_relpath_ci(g, &rel_s))
+                            && !self
+                                .exclude_globs
+                                .iter()
+                                .any(|g| glob_match_relpath_ci(g, &rel_s))
+                        {
+                            let (l, p_sz, _c, mt) = stat_file_ntfs(&p);
+                            let age_d = ((self.now_ts - mt) / 86_400.0).max(0.0);
+                            let sz = p_sz.max(l);
+                            if age_d >= self.min_age_days && sz >= self.min_bytes {
+                                local.push((p.display().to_string(), sz));
+                            }
+                        }
+                        rel.components().count() < 4
                     }
-                    let Ok(rel) = p.strip_prefix(&root) else {
-                        continue;
-                    };
-                    let rel_s = rel.to_string_lossy().replace('\\', "/");
-                    if !rule.rel_globs.iter().any(|g| glob_match_ci(g, &rel_s)) {
-                        continue;
+
+                    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                        use std::os::windows::ffi::OsStringExt;
+                        let p = entry
+                            .parent_dir
+                            .join(std::ffi::OsString::from_wide(entry.name_u16));
+                        let Ok(rel) = p.strip_prefix(self.root) else {
+                            return;
+                        };
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if !self
+                            .rel_globs
+                            .iter()
+                            .any(|g| glob_match_relpath_ci(g, &rel_s))
+                            || self
+                                .exclude_globs
+                                .iter()
+                                .any(|g| glob_match_relpath_ci(g, &rel_s))
+                        {
+                            return;
+                        }
+                        let (l, p_sz, _c, mt) = stat_file_ntfs(&p);
+                        let age_d = ((self.now_ts - mt) / 86_400.0).max(0.0);
+                        let sz = p_sz.max(l);
+                        if age_d >= self.min_age_days
+                            && sz >= self.min_bytes
+                            && !maint_win32::is_file_locked(&p)
+                        {
+                            local.push((p.display().to_string(), sz));
+                        }
                     }
-                    if rule.exclude_globs.iter().any(|g| glob_match_ci(g, &rel_s)) {
-                        continue;
+
+                    fn merge(&self, locals: Vec<Self::Local>) {
+                        if let Ok(mut g) = self.out.lock() {
+                            for l in locals {
+                                g.extend(l);
+                            }
+                        }
                     }
-                    let (l, p_sz, _c, mt) = stat_file_ntfs(p);
-                    let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
-                    if age_d < f64::from(rule.min_age_days) {
-                        continue;
+                }
+                let sink = ReclaimWalkSink {
+                    root: &root,
+                    rel_globs: &rule.rel_globs,
+                    exclude_globs: &rule.exclude_globs,
+                    now_ts,
+                    min_age_days: f64::from(rule.min_age_days),
+                    min_bytes: rule.min_bytes,
+                    out: std::sync::Mutex::new(Vec::new()),
+                };
+                walk_kernel_tree_with(
+                    &root,
+                    KernelDirScanOpts {
+                        max_depth: Some(4),
+                        ..Default::default()
+                    },
+                    1,
+                    false,
+                    &sink,
+                );
+                if let Ok(hits) = sink.out.into_inner() {
+                    for (path_str, sz) in hits {
+                        push_item(
+                            &rule.id,
+                            &ad.id,
+                            &rule.title,
+                            path_str,
+                            sz,
+                            &rule.action_kind,
+                            rule.tier,
+                            rule.safe_auto,
+                        );
                     }
-                    let sz = p_sz.max(l);
-                    if sz < rule.min_bytes {
-                        continue;
-                    }
-                    if p.is_file() && maint_win32::is_file_locked(p) {
-                        continue;
-                    }
-                    push_item(
-                        &rule.id,
-                        &ad.id,
-                        &rule.title,
-                        p.display().to_string(),
-                        sz,
-                        &rule.action_kind,
-                        rule.tier,
-                        rule.safe_auto,
-                    );
                 }
             }
         }
@@ -861,7 +896,7 @@ mod tests {
         let mut db_cache = HashMap::new();
         let gob_stems = HashSet::new();
         let mp_ids = HashSet::new();
-        let ledger_map = HashMap::new();
+        let ledger_map = FastHashMap::default();
         let ws_norm = WorkspaceNormCfg::default();
         let roam = home.join("Roaming");
         let dist = td.path().join("dist");

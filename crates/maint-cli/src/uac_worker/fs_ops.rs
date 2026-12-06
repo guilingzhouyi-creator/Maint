@@ -2,7 +2,7 @@ use super::UacPlan;
 use maint_analytics::gc::GcLedgerItem;
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::error::{MaintError, Result};
-use maint_win32::filesystem_ntfs::{get_dir_stats_fast, remove_tree_safe};
+use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, remove_tree_safe};
 use maint_win32::memory_pdh::{round_n, snapshot_process_names, terminate_process_pid};
 use maint_win32::network_win::ScopedServicePauseGuard;
 use maint_win32::win_tasks::{run_scheduled_task, stop_scheduled_task};
@@ -50,7 +50,7 @@ pub(crate) fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
     if !p.is_dir() {
         return 0.0;
     }
-    let before = get_dir_stats_fast(p, false).logical_bytes;
+    let before = get_dir_stats_kernel_simple(p, false).logical_bytes;
     let skipped = remove_tree_safe(policy, p, true).unwrap_or(0);
     if skipped > 0 && policy.clean_behavior.delay_delete_on_reboot {
         for ent in fs::read_dir(p).ok().into_iter().flatten().flatten() {
@@ -60,7 +60,7 @@ pub(crate) fn clean_tree_mb(policy: &Policy, p: &Path) -> f64 {
             }
         }
     }
-    let after = get_dir_stats_fast(p, false).logical_bytes;
+    let after = get_dir_stats_kernel_simple(p, false).logical_bytes;
     round_n(before.saturating_sub(after) as f64 / 1_048_576.0, 2)
 }
 

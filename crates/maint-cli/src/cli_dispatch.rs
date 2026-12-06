@@ -2,7 +2,6 @@ use crate::agent_ops::{cmd_capabilities, cmd_daemon_reload, cmd_daemon_status, c
 use crate::cli_args::{Cli, CliNetworkInitMode, Cmd, DaemonCmd, ReportCmd};
 use crate::dispatch_admin::{dispatch_admin_cmd, AdminDispatchCtx};
 use crate::mcp_server::{run_mcp_serve, McpExposureProfile};
-use crate::plan_engine::{cmd_apply_plan, cmd_plan, cmd_rollback_plan, PlanCmdOpts};
 use crate::protocol::{print_value, CliOutputFormat};
 use maint_analytics::audit::{run_audit, AuditOpts};
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
@@ -17,10 +16,16 @@ use maint_analytics::logs::{
     format_logs_agent_summary, format_logs_markdown, get_maint_log_analytics, LogFilterOpts,
 };
 use maint_analytics::memcache::{build_maint_mem_cache_report, format_mem_cache_agent_summary};
+use maint_analytics::plan_engine::{
+    apply_plan_file, build_plan_from_scan, rollback_plan_file, run_session_lifecycle_op,
+    SessionLifecycleOpts,
+};
 use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use maint_core::capabilities::{init_maint_home_with_network, NetworkInitMode};
+use maint_core::config::OutPaths;
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::now_iso_utc;
+use maint_core::sync::write_atomic_utf8;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -148,18 +153,35 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             categories,
             out,
             max_temp_days,
-        } => cmd_plan(PlanCmdOpts {
-            main_dir,
-            out_dir: &out_dir,
-            target,
-            categories: &categories,
-            max_temp_days,
-            out_file: out.as_deref(),
-            format: g_fmt,
-            agent_summary: g_agent,
-        }),
-        Cmd::Apply { plan } => cmd_apply_plan(&plan, &out_dir, g_dry, g_approve, g_fmt, g_agent),
-        Cmd::Rollback { plan } => cmd_rollback_plan(&plan, &out_dir, g_dry, g_fmt, g_agent),
+        } => {
+            let plan =
+                build_plan_from_scan(main_dir, &out_dir, target, &categories, max_temp_days)?;
+            let saved_path = out.unwrap_or_else(|| {
+                OutPaths::new(&out_dir)
+                    .plans_dir()
+                    .join(format!("{}.json", plan.plan_id))
+            });
+            let mut text = serde_json::to_string_pretty(&plan)?;
+            text.push('\n');
+            write_atomic_utf8(&saved_path, &text)?;
+            let out_val = json!({
+                "ok": true,
+                "planPath": saved_path.display().to_string(),
+                "plan": plan,
+            });
+            print_value(&out_val, g_fmt, g_agent)?;
+            Ok(0)
+        }
+        Cmd::Apply { plan } => {
+            let val = apply_plan_file(&plan, &out_dir, g_dry, g_approve)?;
+            print_value(&val, g_fmt, g_agent)?;
+            Ok(0)
+        }
+        Cmd::Rollback { plan } => {
+            let val = rollback_plan_file(&plan, &out_dir, g_dry)?;
+            print_value(&val, g_fmt, g_agent)?;
+            Ok(0)
+        }
         Cmd::Daemon { action } => match action {
             DaemonCmd::Status => cmd_daemon_status(main_dir, &out_dir, g_fmt, g_agent),
             DaemonCmd::Reload => cmd_daemon_reload(main_dir, &out_dir, g_fmt, g_agent),
@@ -549,19 +571,17 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 mode.as_str()
             };
             if search.is_some() || matches!(eff_mode, "export-ir" | "seal" | "restore") {
-                let res = crate::plan_engine::run_session_lifecycle_op(
-                    &crate::plan_engine::SessionLifecycleOpts {
-                        out_dir: &out_dir,
-                        policy: &policy,
-                        mode: eff_mode,
-                        agent: agent.as_deref(),
-                        session_id: seal_session.as_deref(),
-                        archive_id: restore_archive.as_deref(),
-                        query: search.as_deref(),
-                        sources: &sources,
-                        allow_mut: !g_dry && g_approve,
-                    },
-                )?;
+                let res = run_session_lifecycle_op(&SessionLifecycleOpts {
+                    out_dir: &out_dir,
+                    policy: &policy,
+                    mode: eff_mode,
+                    agent: agent.as_deref(),
+                    session_id: seal_session.as_deref(),
+                    archive_id: restore_archive.as_deref(),
+                    query: search.as_deref(),
+                    sources: &sources,
+                    allow_mut: !g_dry && g_approve,
+                })?;
                 if !g_quiet {
                     print_value(&res, g_fmt, json_only || g_agent)?;
                 }

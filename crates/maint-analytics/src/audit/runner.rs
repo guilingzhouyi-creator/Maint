@@ -9,12 +9,12 @@ use super::probe_helpers::{
     measure_agent_sqlite_db_mb, measure_inference_cache_mb, record_audit_history,
     resolve_findings_summary, AuditHistoryInput, ResolveFindingsInput,
 };
-use crate::charts::val_f64;
 #[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::build_maint_gc_trend_report;
 use crate::logs::{get_maint_log_analytics, LogFilterOpts};
 use crate::memcache::build_maint_mem_cache_report;
+use crate::shared::val_f64;
 use crate::shared::{probe_inference_health, resolve_inference_base_url};
 use chrono::Utc;
 use maint_core::error::Result;

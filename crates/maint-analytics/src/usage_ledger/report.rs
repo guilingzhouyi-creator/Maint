@@ -3,11 +3,9 @@ use super::queries::{
     cache_hit_pct, query_all_window_stats, AgentTokenRow, BuiltTokenAnalytics, DailyTokenRow,
     FallbackUnindexed, ModelTokenRow, MonthlyTokenRow, TokenAnalyticsReport, WorkspaceTokenRow,
 };
-use crate::charts::fmt_commas_u64;
-use crate::charts::fmt_commas_usd;
 use chrono::{DateTime, Utc};
 use maint_core::error::Result;
-use maint_core::math::round_n;
+use maint_core::math::{fmt_commas_u64, fmt_commas_usd, round_n};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{FastHashMap, FastHashSet};
 use rusqlite::Connection;

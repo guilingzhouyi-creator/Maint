@@ -6,7 +6,7 @@ use super::types::{
     DayOriginGroup, DistillIndex, DistillStatsEntry, DistillSummary, IncidentMeta, IncidentsIndex,
     SigAgg, SpikeRow,
 };
-use crate::charts::val_str_arr;
+use crate::shared::val_str_arr;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;

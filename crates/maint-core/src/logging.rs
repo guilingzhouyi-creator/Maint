@@ -464,6 +464,16 @@ pub fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
             return Some(Utc.from_utc_datetime(&naive));
         }
     }
+    // Support `.NET DateTime` strings whose fractional second tail exceeds 9 digits before `Z`.
+    if let Some(stripped) = s.strip_suffix('Z') {
+        if let Some((head, frac)) = stripped.split_once('.') {
+            let truncated: String = frac.chars().take(9).collect();
+            let cand = format!("{head}.{truncated}");
+            if let Ok(naive) = NaiveDateTime::parse_from_str(&cand, "%Y-%m-%dT%H:%M:%S%.f") {
+                return Some(Utc.from_utc_datetime(&naive));
+            }
+        }
+    }
     None
 }
 

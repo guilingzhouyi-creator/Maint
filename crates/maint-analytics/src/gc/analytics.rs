@@ -4,12 +4,13 @@ use super::types::{
     GcAnalytics, GcCategorySummary, GcDailyPoint, GcDriveTotals, GcInsight, GcRecentRun,
     GcSourceSummary, GcSummary, VolumeRunwayForecast,
 };
-use crate::charts::{parse_utc_flex, round_n, val_f64, val_str};
+use crate::shared::{val_f64, val_str};
 use chrono::{DateTime, Utc};
 use maint_core::config::{AutoGcCfg, Policy, DEFAULT_WATERMARK_YELLOW_GB};
 use maint_core::discovery::maint_exe_display;
 use maint_core::error::Result;
-use maint_core::logging::read_any_log_lines;
+use maint_core::logging::{parse_utc_datetime as parse_utc_flex, read_any_log_lines};
+use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -815,10 +816,10 @@ pub fn get_maint_gc_analytics(
     })
 }
 
-/// Match canonical `*NtfsCompact` categories as well as legacy `"LZX Compact"` ledger entries.
+/// Match canonical `*NtfsCompact` categories.
 #[must_use]
 pub(crate) fn is_lzx_category(cat: &str) -> bool {
-    cat.contains("NtfsCompact") || cat == "LZX Compact"
+    cat.contains("NtfsCompact")
 }
 
 /// Resolve Dev Drive watermark dynamically from live free space instead of stale `autogc-latest.json`.
@@ -847,10 +848,10 @@ mod tests {
     use maint_core::config::AutoGcCfg;
 
     #[test]
-    fn is_lzx_category_accepts_canonical_and_legacy_names() {
+    fn is_lzx_category_matches_ntfs_compact_categories() {
         assert!(is_lzx_category("AgentNtfsCompact"));
         assert!(is_lzx_category("GeminiNtfsCompact"));
-        assert!(is_lzx_category("LZX Compact"));
+        assert!(!is_lzx_category("LZX Compact"));
         assert!(!is_lzx_category("CargoSweep"));
     }
 

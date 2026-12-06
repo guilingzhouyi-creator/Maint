@@ -1,14 +1,57 @@
 use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
 use maint_core::math::round_n;
-use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, remove_tree_safe};
+use maint_core::FastHashMap;
+use maint_win32::filesystem_ntfs::{
+    filetime_to_datetime_utc, get_dir_stats_kernel_simple, remove_tree_safe,
+};
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA, WinProcessInfo};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use maint_win32::os_env::run_command_capture_in_cwd_bounded;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+#[must_use]
+pub fn val_f64(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(|x| match x {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    })
+}
+
+#[must_use]
+pub fn val_i64(v: &Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(|x| match x {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+}
+
+#[must_use]
+pub fn val_bool(v: &Value, key: &str) -> Option<bool> {
+    v.get(key).and_then(Value::as_bool)
+}
+
+#[must_use]
+pub fn val_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
+}
+
+#[must_use]
+pub fn val_str_arr(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 static EMPTY_CUSTOM_FAMILIES: BTreeMap<String, String> = BTreeMap::new();
 
@@ -146,7 +189,7 @@ pub(crate) struct BootSnapshotInput<'a> {
 }
 
 fn summarize_phase_families(
-    map: HashMap<String, (usize, f64, f64, f64, u32)>,
+    map: FastHashMap<String, (usize, f64, f64, f64, u32)>,
     phase: &str,
 ) -> Vec<Value> {
     let mut out: Vec<Value> = map
@@ -182,8 +225,8 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
     let mut early_priv = 0.0_f64;
     let mut boot_ws = 0.0_f64;
     let mut boot_cnt = 0usize;
-    let mut core_fams: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
-    let mut early_fams: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
+    let mut core_fams: FastHashMap<String, (usize, f64, f64, f64, u32)> = FastHashMap::default();
+    let mut early_fams: FastHashMap<String, (usize, f64, f64, f64, u32)> = FastHashMap::default();
     let mut offenders: Vec<(f64, String)> = Vec::new();
 
     for i in 0..inp.procs.len() {
@@ -202,7 +245,7 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
         if create_ft == 0 {
             continue;
         }
-        let dt = crate::charts::filetime_to_utc(create_ft);
+        let dt = filetime_to_datetime_utc(create_ft);
         let off_min = (dt - inp.boot_utc).num_seconds() as f64 / 60.0;
         if !(-1.0..=startup_win).contains(&off_min) {
             continue;

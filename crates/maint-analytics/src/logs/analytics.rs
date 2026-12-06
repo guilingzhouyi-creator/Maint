@@ -4,11 +4,11 @@ use super::types::{
     LastByComponentEntry, LogAnalyticsReport, LogCluster, LogFilterOpts, OpTraceEntry,
     RecentWarnErr,
 };
-use crate::charts::{parse_utc_flex, val_f64, val_str_arr};
+use crate::shared::{val_f64, val_str_arr};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
-use maint_core::logging::{get_line_utc, read_any_log_lines};
+use maint_core::logging::{get_line_utc, parse_utc_datetime as parse_utc_flex, read_any_log_lines};
 use maint_core::redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text_cow, sha1_hex8,
 };

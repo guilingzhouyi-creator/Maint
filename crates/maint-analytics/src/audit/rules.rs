@@ -1,8 +1,8 @@
 use super::runner::AuditConstraintRow;
 use maint_core::config::{ActionTier, GovernanceConstraintSpec, GovernanceMatrix, Policy};
 use maint_core::pool::cached_governance_matrix;
+use maint_core::FastHashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::Path;
 
 fn canonical_sev(s: &str) -> Cow<'static, str> {
@@ -153,7 +153,7 @@ pub fn severity_rank(sev: &str) -> u8 {
 /// Indexed constraint metadata joined from compiled `CONSTRAINT_SPECS` and runtime `governance-matrix.json`.
 #[derive(Debug, Clone, Default)]
 pub struct ConstraintRegistry {
-    matrix_by_id: HashMap<String, GovernanceConstraintSpec>,
+    matrix_by_id: FastHashMap<String, GovernanceConstraintSpec>,
 }
 
 impl ConstraintRegistry {

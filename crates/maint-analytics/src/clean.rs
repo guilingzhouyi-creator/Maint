@@ -1,4 +1,6 @@
-use crate::clean_catalog::{build_host_path_env, effective_registered_rules};
+use crate::clean_catalog::{
+    build_host_path_env, discover_rustup_tmp_roots_with_env, effective_registered_rules,
+};
 use crate::gc::{
     build_maint_gc_trend_report, gc_clean_category_name, gc_drive_key, write_maint_gc_event,
     GcLedgerEvent, GcLedgerItem,
@@ -9,22 +11,24 @@ use maint_core::config::{expand_env_vars, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
 use maint_core::math::{percent_decode, round_n};
-use maint_core::pal::{StdFileSystemPort, SystemClockPort};
+use maint_core::pal::StdFileSystemPort;
 use maint_core::rules::{
-    eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, eval_zombie_empty_dirs,
-    resolve_origin_path, HostPathEnv, RegisteredRuleSpec, RuleMatcherSpec,
+    eval_versioned_subdirs, resolve_origin_path, HostPathEnv, RegisteredRuleSpec, RuleMatcherSpec,
 };
 use maint_core::sync::write_atomic_utf8;
+use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     empty_recycle_bin_safe, get_dir_stats_kernel, is_file_locked, query_drive_free_gb,
-    query_recycle_bin_bytes, remove_tree_safe, KernelDirScanOpts,
+    query_recycle_bin_bytes, remove_tree_safe, walk_kernel_tree_with, DirVisitSink,
+    KernelDirScanOpts, KernelEntryRef,
 };
+use maint_win32::memory_pdh::{snapshot_processes_soa, ProcessTableSoA};
 use maint_win32::os_env::{run_command_bounded, write_maint_event};
-use maint_win32::{query_locking_processes, snapshot_process_names};
+use maint_win32::query_locking_processes;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -129,25 +133,48 @@ fn is_dir_locked(dir: &Path) -> bool {
     if pm_exe.is_file() && is_file_locked(&pm_exe) {
         return true;
     }
-    for ent in walkdir::WalkDir::new(dir)
-        .max_depth(3)
-        .into_iter()
-        .flatten()
-    {
-        let p = ent.path();
-        if p.is_file() {
+    struct LockedSink {
+        found: std::sync::atomic::AtomicBool,
+    }
+    impl DirVisitSink for LockedSink {
+        type Local = ();
+        fn should_enter_dir(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) -> bool {
+            !self.found.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn on_file(&self, _local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            if self.found.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            use std::os::windows::ffi::OsStringExt;
+            let p = entry
+                .parent_dir
+                .join(std::ffi::OsString::from_wide(entry.name_u16));
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "exe" | "dll" | "vhdx" | "lock" | "pid") && is_file_locked(p)
+            if matches!(ext.as_str(), "exe" | "dll" | "vhdx" | "lock" | "pid") && is_file_locked(&p)
             {
-                return true;
+                self.found.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        fn merge(&self, _locals: Vec<Self::Local>) {}
     }
-    false
+    let sink = LockedSink {
+        found: std::sync::atomic::AtomicBool::new(false),
+    };
+    walk_kernel_tree_with(
+        dir,
+        KernelDirScanOpts {
+            max_depth: Some(2),
+            ..Default::default()
+        },
+        1,
+        false,
+        &sink,
+    );
+    sink.found.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn append_line(log_file: &Path, line: &str) {
@@ -169,15 +196,15 @@ struct CleanRunCtx<'a> {
     temp_dir: &'a Path,
     env: &'a maint_core::HostPathEnv,
     reg_rules: &'a [maint_core::RegisteredRuleSpec],
-    procs: &'a [maint_win32::WinProcessName],
-    running_lower: &'a HashSet<String>,
+    procs: &'a ProcessTableSoA,
+    running_lower: &'a FastHashSet<String>,
     sys_drv: &'a str,
     dev_drv_opt: Option<&'a str>,
     by_drive: BTreeMap<String, f64>,
     by_cat: BTreeMap<String, f64>,
     items: Vec<GcLedgerItem>,
     actions: Vec<CleanActionResult>,
-    seen_targets: HashSet<String>,
+    seen_targets: FastHashSet<String>,
     tot_mb: f64,
 }
 
@@ -243,12 +270,55 @@ impl<'a> CleanRunCtx<'a> {
             let lock_probe_target = if target.is_file() {
                 Some(target.to_path_buf())
             } else if target.is_dir() {
-                walkdir::WalkDir::new(target)
-                    .max_depth(2)
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e.path().is_file() && is_file_locked(e.path()))
-                    .map(|e| e.into_path())
+                struct FirstLockedFileSink {
+                    found: std::sync::atomic::AtomicBool,
+                    hit: std::sync::Mutex<Option<PathBuf>>,
+                }
+                impl DirVisitSink for FirstLockedFileSink {
+                    type Local = Option<PathBuf>;
+                    fn should_enter_dir(
+                        &self,
+                        _local: &mut Self::Local,
+                        _entry: &KernelEntryRef<'_>,
+                    ) -> bool {
+                        !self.found.load(std::sync::atomic::Ordering::Relaxed)
+                    }
+                    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                        if self.found.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        use std::os::windows::ffi::OsStringExt;
+                        let p = entry
+                            .parent_dir
+                            .join(std::ffi::OsString::from_wide(entry.name_u16));
+                        if is_file_locked(&p) {
+                            *local = Some(p);
+                            self.found.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    fn merge(&self, locals: Vec<Self::Local>) {
+                        if let Ok(mut g) = self.hit.lock() {
+                            if g.is_none() {
+                                *g = locals.into_iter().flatten().next();
+                            }
+                        }
+                    }
+                }
+                let sink = FirstLockedFileSink {
+                    found: std::sync::atomic::AtomicBool::new(false),
+                    hit: std::sync::Mutex::new(None),
+                };
+                walk_kernel_tree_with(
+                    target,
+                    KernelDirScanOpts {
+                        max_depth: Some(1),
+                        ..Default::default()
+                    },
+                    1,
+                    false,
+                    &sink,
+                );
+                sink.hit.into_inner().ok().flatten()
             } else {
                 None
             };
@@ -357,7 +427,7 @@ fn clean_single_chromium_ide_store(
     app_dir_name: &str,
     ext_dir_name: &str,
     lock_names: &[&str],
-    procs: &[maint_win32::WinProcessName],
+    procs: &ProcessTableSoA,
     clean_stale_workspaces: bool,
 ) {
     let base_app = Path::new(ctx.appdata).join(app_dir_name);
@@ -395,8 +465,8 @@ fn clean_single_chromium_ide_store(
         }
     }
 
-    let ide_busy = procs.iter().any(|p| {
-        let nm = p.name_lower.trim_end_matches(".exe");
+    let ide_busy = procs.names_lower.iter().any(|p| {
+        let nm = p.as_str().trim_end_matches(".exe");
         lock_names.contains(&nm)
     });
 
@@ -544,16 +614,17 @@ fn expand_clean_adapter_path(raw: &str, home: &str) -> PathBuf {
 }
 
 fn clean_a5_agent_sqlite_events(ctx: &mut CleanRunCtx<'_>) {
-    let procs = snapshot_process_names();
     for ad in &ctx.policy.agent_adapters {
         if !ad.enabled || ad.db_rel.trim().is_empty() {
             continue;
         }
         let id_low = ad.id.trim().to_ascii_lowercase();
         let active = !id_low.is_empty()
-            && procs
+            && ctx
+                .procs
+                .names_lower
                 .iter()
-                .any(|p| p.name_lower.trim_end_matches(".exe").contains(&id_low));
+                .any(|p| p.as_str().trim_end_matches(".exe").contains(&id_low));
         if active {
             ctx.log_line(&format!("SKIP_RUNNING_AGENT_{}: A5", ad.id));
             continue;
@@ -716,7 +787,7 @@ fn clean_declarative_rules_for_id(
     ctx: &mut CleanRunCtx<'_>,
     env: &HostPathEnv,
     reg_rules: &[RegisteredRuleSpec],
-    running_lower: &HashSet<String>,
+    running_lower: &FastHashSet<String>,
     sys_drv: &str,
     dry_run: bool,
     cat: &str,
@@ -753,58 +824,8 @@ fn clean_declarative_rules_for_id(
             }
         }
         match &rule.matcher {
-            RuleMatcherSpec::KeepNewestSubdirs { keep } => {
-                for old in eval_keep_newest_subdirs(&StdFileSystemPort, &target, *keep) {
-                    ctx.remove_safe(&rule.id, &target.join(&old.name), false);
-                }
-            }
-            RuleMatcherSpec::AgedEntries {
-                min_age_days,
-                exclude_regex,
-                ..
-            } => {
-                let rx = compile_cached_regex(exclude_regex);
-                for ent in eval_aged_entries(
-                    &StdFileSystemPort,
-                    &SystemClockPort,
-                    &target,
-                    *min_age_days,
-                    rx.as_deref(),
-                ) {
-                    ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
-                }
-            }
-            RuleMatcherSpec::VersionedSubdirs {
-                regex,
-                min_count,
-                numeric_tail,
-                ..
-            } => {
-                if let Some(rx) = compile_cached_regex(regex) {
-                    for ent in eval_versioned_subdirs(
-                        &StdFileSystemPort,
-                        &target,
-                        &rx,
-                        *min_count,
-                        *numeric_tail,
-                    ) {
-                        ctx.remove_safe(&rule.id, &target.join(&ent.name), false);
-                    }
-                }
-            }
             RuleMatcherSpec::DirSize => {
                 ctx.remove_safe(&rule.id, &target, true);
-            }
-            RuleMatcherSpec::ZombieEmptyDirs { min_age_hours } => {
-                for z in eval_zombie_empty_dirs(
-                    &StdFileSystemPort,
-                    &SystemClockPort,
-                    &target,
-                    *min_age_hours,
-                    None,
-                ) {
-                    ctx.remove_safe(&rule.id, &target.join(&z.name), false);
-                }
             }
             RuleMatcherSpec::SqliteHealth {
                 table: Some(tbl), ..
@@ -822,15 +843,15 @@ fn clean_declarative_rules_for_id(
                     }
                 }
             }
-            RuleMatcherSpec::AgedLogsAndBackups { .. } | RuleMatcherSpec::GlobFiles { .. } => {
-                if let Ok(ev) = maint_core::evaluate_rule_matcher_pure(
-                    &StdFileSystemPort,
-                    &SystemClockPort,
-                    Some(origin),
-                    &rule.matcher,
-                    env,
-                    &|p| policy.is_protected_path(p),
-                ) {
+            RuleMatcherSpec::KeepNewestSubdirs { .. }
+            | RuleMatcherSpec::AgedEntries { .. }
+            | RuleMatcherSpec::VersionedSubdirs { .. }
+            | RuleMatcherSpec::ZombieEmptyDirs { .. }
+            | RuleMatcherSpec::AgedLogsAndBackups { .. }
+            | RuleMatcherSpec::GlobFiles { .. } => {
+                if let Ok(ev) =
+                    crate::probe_engine::evaluate_registered_rule_host(rule, env, policy, false)
+                {
                     for vp in ev.victim_paths {
                         ctx.remove_safe(&rule.id, Path::new(&vp), false);
                     }
@@ -1038,36 +1059,6 @@ fn gc_drive_key_from_canonical(canon_before: Option<&Path>, fallback_str: &str) 
     gc_drive_key(fallback_str, "")
 }
 
-pub(crate) fn discover_rustup_tmp_roots_with_env(
-    home: &Path,
-    dev_root: Option<&Path>,
-    rustup_home_env: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(rh) = rustup_home_env.filter(|p| !p.as_os_str().is_empty()) {
-        candidates.push(rh.join("tmp"));
-    }
-    if let Some(dr) = dev_root.filter(|p| !p.as_os_str().is_empty()) {
-        candidates.push(dr.join(r"rustup\tmp"));
-    }
-    candidates.push(home.join(r".rustup\tmp"));
-
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for p in candidates {
-        if !p.is_dir() {
-            continue;
-        }
-        let key = fs::canonicalize(&p)
-            .map(|c| maint_core::config::normalize_win_path(&c).to_ascii_lowercase())
-            .unwrap_or_else(|_| maint_core::config::normalize_win_path(&p).to_ascii_lowercase());
-        if seen.insert(key) {
-            out.push(p);
-        }
-    }
-    out
-}
-
 fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
     let rustup_env = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
     let dev_root_p = ctx.dev_drv_opt.map(Path::new);
@@ -1210,10 +1201,10 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         ),
     );
 
-    let procs = snapshot_process_names();
-    let mut running_lower: HashSet<String> = HashSet::new();
-    for p in &procs {
-        running_lower.insert(p.name_lower.trim_end_matches(".exe").to_owned());
+    let procs = snapshot_processes_soa();
+    let mut running_lower: FastHashSet<String> = FastHashSet::default();
+    for p in &procs.names_lower {
+        running_lower.insert(p.as_str().trim_end_matches(".exe").to_owned());
     }
     let is_cargo = running_lower.contains("cargo") || running_lower.contains("rustc");
 
@@ -1244,7 +1235,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         by_cat: BTreeMap::new(),
         items: Vec::new(),
         actions: Vec::new(),
-        seen_targets: HashSet::new(),
+        seen_targets: FastHashSet::default(),
         tot_mb: 0.0,
     };
 

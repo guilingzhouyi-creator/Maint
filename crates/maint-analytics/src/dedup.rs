@@ -15,9 +15,8 @@ use maint_win32::ntfs_dedup::{
     NtfsImmutableLinkOutcome,
 };
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
-use maint_win32::{
-    enum_ntfs_mft_frn_index_with_opts, is_current_process_admin, MftEnumOptions, VolumeScanBackend,
-};
+use maint_win32::usn_journal::{enum_ntfs_mft_arena_with_opts, stat_mft_parent_dirs_batch};
+use maint_win32::{is_current_process_admin, MftEnumOptions, VolumeScanBackend};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -110,8 +109,6 @@ pub struct DedupOpts {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
-    #[serde(rename = "sha256", default, skip_serializing_if = "String::is_empty")]
-    pub sha256: String,
     #[serde(rename = "digest", default)]
     pub digest: String,
     #[serde(rename = "digestAlgo", default)]
@@ -634,6 +631,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 probe_wof_physical: false,
                 dedup_hardlinks: false,
                 max_tracked_file_ids: 0,
+                max_depth: None,
             },
             hw.effective_threads,
             hw.background_io_priority,
@@ -661,7 +659,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     };
 
     if try_mft {
-        if let Some(mft_entries) = enum_ntfs_mft_frn_index_with_opts(
+        if let Some(arena_idx) = enum_ntfs_mft_arena_with_opts(
             &opts.root,
             MftEnumOptions {
                 max_records: 5_000_000,
@@ -671,64 +669,95 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         ) {
             scan_backend_used = "mft_usn_enum";
             let vol_ser = query_volume_serial(&opts.root);
-            type MftWalkItem = (String, u64, u64, u32, u128);
-            let mft_walked: Vec<Option<MftWalkItem>> = crate::compute_guard::run_in_bounded_pool(
-                hw.effective_threads,
-                hw.background_io_priority,
-                || {
-                    use std::os::windows::fs::MetadataExt;
-                    mft_entries
-                        .into_par_iter()
-                        .filter_map(|e| {
-                            if (e.attributes
-                                & maint_win32::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK)
-                                != 0
-                            {
-                                return Some(None);
-                            }
-                            let excluded = e
-                                .path
-                                .components()
-                                .any(|c| c.as_os_str().to_str().is_some_and(is_excluded_dedup_dir));
-                            if excluded || policy.is_protected_path(&e.path) {
-                                return None;
-                            }
-                            let meta = std::fs::symlink_metadata(&e.path).ok()?;
-                            if !meta.is_file() || meta.len() < min_bytes {
-                                return None;
-                            }
-                            Some(Some((
-                                e.path.to_string_lossy().into_owned(),
-                                meta.len(),
-                                meta.last_write_time(),
-                                e.attributes,
-                                u128::from(e.frn),
-                            )))
-                        })
-                        .collect()
-                },
-            );
-            candidates.reserve(mft_walked.len());
-            seen_file_ids.reserve(mft_walked.len());
-            for item in mft_walked {
-                match item {
-                    None => cloud_placeholders_skipped += 1,
-                    Some((p_str, len, write_ft, attributes, fid_128)) => {
-                        if fid_128 != 0 && !seen_file_ids.insert((vol_ser, fid_128)) {
-                            hardlinks_skipped += 1;
-                            continue;
-                        }
-                        scanned_files += 1;
-                        let node = arena.push_path_str(None, &p_str);
-                        candidates.push(FileCandidate {
-                            len,
-                            alloc_bytes: len,
-                            write_ft,
-                            attributes,
-                            node,
-                        });
+            let allowed_dirs = arena_idx.matching_dir_nodes(&opts.root);
+            let mut dir_cache: FastHashMap<PathNodeId, bool> = FastHashMap::default();
+            let mut matching_indices: Vec<usize> =
+                Vec::with_capacity(arena_idx.entries.len().min(65_536));
+            let mut unique_dir_nodes: Vec<PathNodeId> = Vec::new();
+            let mut seen_dir_nodes: FastHashSet<PathNodeId> = FastHashSet::default();
+            let mut path_buf = String::with_capacity(160);
+            let mut sym_scratch: Vec<SymId> = Vec::with_capacity(16);
+
+            for (idx, e) in arena_idx.entries.iter().enumerate() {
+                if (e.attributes & maint_win32::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+                    cloud_placeholders_skipped += 1;
+                    continue;
+                }
+                if let Some(ref allowed) = allowed_dirs {
+                    if !allowed.contains(&e.dir_node) {
+                        continue;
                     }
                 }
+                let dir_ok = if let Some(&cached) = dir_cache.get(&e.dir_node) {
+                    cached
+                } else {
+                    let excluded = arena_idx.dir_has_component(e.dir_node, is_excluded_dedup_dir);
+                    let ok = if excluded {
+                        false
+                    } else {
+                        arena_idx.arena.materialize_into(
+                            e.dir_node,
+                            &mut path_buf,
+                            &mut sym_scratch,
+                        );
+                        !policy.is_protected_path(Path::new(&path_buf))
+                    };
+                    dir_cache.insert(e.dir_node, ok);
+                    ok
+                };
+                if !dir_ok {
+                    continue;
+                }
+                matching_indices.push(idx);
+                if seen_dir_nodes.insert(e.dir_node) {
+                    unique_dir_nodes.push(e.dir_node);
+                }
+            }
+
+            let dir_meta_map = stat_mft_parent_dirs_batch(&arena_idx, &unique_dir_nodes);
+            candidates.reserve(matching_indices.len());
+            seen_file_ids.reserve(matching_indices.len());
+            for idx in matching_indices {
+                let e = &arena_idx.entries[idx];
+                let Some(children) = dir_meta_map.get(&e.dir_node) else {
+                    continue;
+                };
+                let Some(&meta) = children.get(&e.name) else {
+                    continue;
+                };
+                if meta.is_dir {
+                    continue;
+                }
+                if (meta.attributes & maint_win32::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0
+                {
+                    cloud_placeholders_skipped += 1;
+                    continue;
+                }
+                if meta.logical_eof < min_bytes {
+                    continue;
+                }
+                let fid_128 = if meta.file_id_128 != 0 {
+                    meta.file_id_128
+                } else {
+                    u128::from(e.frn)
+                };
+                if fid_128 != 0 && !seen_file_ids.insert((vol_ser, fid_128)) {
+                    hardlinks_skipped += 1;
+                    continue;
+                }
+                arena_idx.materialize_entry_into(e, &mut path_buf, &mut sym_scratch);
+                if policy.is_protected_path(Path::new(&path_buf)) {
+                    continue;
+                }
+                scanned_files += 1;
+                let node = arena.push_path_str(None, &path_buf);
+                candidates.push(FileCandidate {
+                    len: meta.logical_eof,
+                    alloc_bytes: meta.logical_eof,
+                    write_ft: meta.write_ft,
+                    attributes: meta.attributes,
+                    node,
+                });
             }
         } else if opts.root.is_dir() {
             run_dir_walk();
@@ -1103,11 +1132,6 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         }
         let hex_buf = hash32_to_hex(&digest_raw);
         groups.push(DedupGroup {
-            sha256: if algo == DedupAlgo::Sha256 {
-                hex_buf.clone()
-            } else {
-                String::new()
-            },
             digest: hex_buf,
             digest_algo: algo.as_str().to_owned(),
             file_bytes,
@@ -1218,7 +1242,7 @@ mod tests {
             assert_eq!(r.reclaimable_bytes, 70 * 1024);
             assert_eq!(r.cloned_files, 0);
             assert!(r.dry_run);
-            assert_eq!(r.groups[0].sha256, "");
+            assert_eq!(r.groups[0].digest_algo, "blake3");
             assert_eq!(r.groups[0].digest.len(), 64);
         }
         assert!(cache_dir.join(EDGE_CACHE_FILE_BLAKE3).is_file());
@@ -1256,8 +1280,8 @@ mod tests {
         if let Ok(rs) = rep_sha {
             assert_eq!(rs.duplicate_files, 1);
             assert_eq!(rs.digest_algo, "sha256");
-            assert_eq!(rs.groups[0].sha256.len(), 64);
-            assert_eq!(rs.groups[0].sha256, rs.groups[0].digest);
+            assert_eq!(rs.groups[0].digest_algo, "sha256");
+            assert_eq!(rs.groups[0].digest.len(), 64);
         }
         assert!(cache_dir.join(EDGE_CACHE_FILE_BLAKE3).is_file());
         assert!(cache_dir.join(EDGE_CACHE_FILE_SHA256).is_file());

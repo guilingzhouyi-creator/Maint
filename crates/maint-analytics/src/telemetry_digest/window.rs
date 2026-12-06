@@ -1,8 +1,8 @@
 use super::types::{DigestWindowQuery, ResolvedDigestWindow};
-use crate::charts::parse_utc_flex;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, TimeZone, Utc, Weekday};
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::error::{MaintError, Result};
+use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::round_n;
 
 pub struct ComputedWindowBounds {

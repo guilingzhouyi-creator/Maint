@@ -2,7 +2,7 @@
 //! and Windows DriverStore (`DriverStore\FileRepository` redundant OEM INFs).
 
 use crate::constants::{REG_PNP_CLASSES_SUBKEY, WIN_REL_INF_DIR, WIN_REL_INSTALLER_DIR};
-use crate::filesystem_ntfs::{get_dir_stats_fast, list_top_level_entries_win32};
+use crate::filesystem_ntfs::{get_dir_stats_kernel_simple, list_top_level_entries_win32};
 use crate::os_env::{decode_win_cli_bytes, run_command_capture_bounded, to_wide_nul};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -636,7 +636,7 @@ pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBu
     if !pkg_dir.is_dir() {
         return None;
     }
-    let sz = get_dir_stats_fast(&pkg_dir, false).logical_bytes;
+    let sz = get_dir_stats_kernel_simple(&pkg_dir, false).logical_bytes;
     Some((pkg_dir, sz))
 }
 
@@ -670,7 +670,8 @@ pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
                     for item in chunk {
                         if let Some(dir) = dir_ref.get(&item.published_name.to_ascii_lowercase()) {
                             if dir.is_dir() {
-                                item.estimated_bytes = get_dir_stats_fast(dir, false).logical_bytes;
+                                item.estimated_bytes =
+                                    get_dir_stats_kernel_simple(dir, false).logical_bytes;
                                 item.driver_store_dir = Some(dir.clone());
                             }
                         }

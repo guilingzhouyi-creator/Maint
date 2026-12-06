@@ -1,5 +1,71 @@
 use super::*;
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ZonesArgs {
+    action: Option<String>,
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+    mode: Option<String>,
+    rule: Option<Value>,
+    autogc_rule: Option<Value>,
+    matcher: Option<Value>,
+    path: Option<String>,
+    limit: Option<u64>,
+    autogc_policy: Option<Value>,
+    preset: Option<String>,
+    governance_policy: Option<Value>,
+    wsl_policy: Option<Value>,
+    zone: Option<Value>,
+    id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ExtensionsArgs {
+    action: Option<String>,
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+    force: Option<bool>,
+    adapter: Option<Value>,
+    id: Option<String>,
+    enabled: Option<bool>,
+    measure: Option<Value>,
+    custom_marker: Option<Value>,
+    component: Option<String>,
+    config: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ConfigArgs {
+    action: Option<String>,
+    target: Option<String>,
+    pointer: Option<String>,
+    view: Option<String>,
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+    merge_objects: Option<bool>,
+    value: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct NetConfigArgs {
+    action: Option<String>,
+    deep: Option<bool>,
+    setup_dir: Option<String>,
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+    preset: Option<String>,
+    network_ssot_path: Option<String>,
+    network_profile: Option<Value>,
+    process_families: Option<Value>,
+    ports_config: Option<Value>,
+    dns_doh_config: Option<Value>,
+}
+
 pub(super) fn canonical_autogc_key(raw: &str) -> String {
     if raw.contains('_') {
         raw.to_owned()
@@ -25,7 +91,8 @@ pub(super) fn handle_maint_zones(
     main_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    let parsed: ZonesArgs = parse_typed_args(args)?;
+    let action = parsed.action.as_deref().unwrap_or("list");
     let pol_path = main_dir.join("config").join("policy.json");
     let local_path = local_overlay_path(&pol_path)
         .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
@@ -50,41 +117,37 @@ pub(super) fn handle_maint_zones(
             }))
         }
         "probe_candidate" => {
-            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("audit");
-            let rule_opt: Option<RegisteredRuleSpec> = match args.get("rule") {
+            let mode = parsed.mode.as_deref().unwrap_or("audit");
+            let rule_opt: Option<RegisteredRuleSpec> = match parsed.rule {
                 Some(v) if !v.is_null() => {
-                    Some(serde_json::from_value(v.clone()).map_err(MaintError::from)?)
+                    Some(serde_json::from_value(v).map_err(MaintError::from)?)
                 }
                 _ => None,
             };
-            let autogc_opt: Option<AutoGcPathRuleSpec> = match args.get("autogcRule") {
+            let autogc_opt: Option<AutoGcPathRuleSpec> = match parsed.autogc_rule {
                 Some(v) if !v.is_null() => {
-                    Some(serde_json::from_value(v.clone()).map_err(MaintError::from)?)
+                    Some(serde_json::from_value(v).map_err(MaintError::from)?)
                 }
                 _ => None,
             };
-            let matcher_opt: Option<RuleMatcherSpec> = match args.get("matcher") {
+            let matcher_opt: Option<RuleMatcherSpec> = match parsed.matcher {
                 Some(v) if !v.is_null() => {
-                    Some(serde_json::from_value(v.clone()).map_err(MaintError::from)?)
+                    Some(serde_json::from_value(v).map_err(MaintError::from)?)
                 }
                 _ => None,
             };
-            let path_opt = args.get("path").and_then(Value::as_str);
             let prev = preview_mcp_probe(
                 &current_pol,
                 mode,
                 rule_opt.as_ref(),
                 autogc_opt.as_ref(),
-                path_opt,
+                parsed.path.as_deref(),
                 matcher_opt.as_ref(),
             )?;
             Ok(serde_json::to_value(prev).map_err(MaintError::from)?)
         }
         "discover_autogc_paths" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(15, |n| n as usize);
+            let limit = parsed.limit.map_or(15, |n| n as usize);
             let suggestions = discover_autogc_candidate_paths(&current_pol, limit);
             Ok(json!({
                 "ok": true,
@@ -104,16 +167,11 @@ pub(super) fn handle_maint_zones(
             "policyLocalPath": local_path.display().to_string(),
         })),
         "set_autogc_policy" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let patch_obj = args
-                .get("autogcPolicy")
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let patch_obj = parsed
+                .autogc_policy
+                .as_ref()
                 .and_then(Value::as_object)
                 .ok_or_else(|| {
                     MaintError::InvalidConfig("missing `autogcPolicy` object".to_owned())
@@ -186,18 +244,12 @@ pub(super) fn handle_maint_zones(
             ]
         })),
         "apply_disk_preset" => {
-            let preset = args
-                .get("preset")
-                .and_then(Value::as_str)
+            let preset = parsed
+                .preset
+                .as_deref()
                 .ok_or_else(|| MaintError::InvalidConfig("missing `preset`".to_owned()))?;
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
             let next_autogc = match preset.trim().to_ascii_lowercase().as_str() {
                 "read_only" => AutoGcCfg::preset_read_only(&current_pol.autogc),
                 "silent_hygiene" => AutoGcCfg::preset_silent_hygiene(&current_pol.autogc),
@@ -250,16 +302,11 @@ pub(super) fn handle_maint_zones(
             "mcp": current_pol.mcp,
         })),
         "set_governance_policy" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let gov_obj = args
-                .get("governancePolicy")
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let gov_obj = parsed
+                .governance_policy
+                .as_ref()
                 .and_then(Value::as_object)
                 .ok_or_else(|| {
                     MaintError::InvalidConfig("missing `governancePolicy` object".to_owned())
@@ -374,15 +421,9 @@ pub(super) fn handle_maint_zones(
             }))
         }
         "set_wsl_policy" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let w_val = args.get("wslPolicy").ok_or_else(|| {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let w_val = parsed.wsl_policy.as_ref().ok_or_else(|| {
                 MaintError::InvalidConfig("missing `wslPolicy` object".to_owned())
             })?;
             let wsl_cfg: WslCleanCfg =
@@ -437,21 +478,15 @@ pub(super) fn handle_maint_zones(
         | "unregister_rule"
         | "register_autogc_path"
         | "unregister_autogc_path" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
             let mut next_zones = current_pol.registered_zones.clone();
             let mut next_rules = current_pol.registered_rules.clone();
             let mut next_autogc = current_pol.registered_autogc_paths.clone();
 
             match action {
                 "register_zone" => {
-                    let z_val = args.get("zone").ok_or_else(|| {
+                    let z_val = parsed.zone.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `zone` object".to_owned())
                     })?;
                     let zone: RecognitionZoneSpec =
@@ -460,14 +495,14 @@ pub(super) fn handle_maint_zones(
                     next_zones.push(zone);
                 }
                 "unregister_zone" => {
-                    let zid = args
-                        .get("id")
-                        .and_then(Value::as_str)
+                    let zid = parsed
+                        .id
+                        .as_deref()
                         .ok_or_else(|| MaintError::InvalidConfig("missing zone `id`".to_owned()))?;
                     next_zones.retain(|z| !z.id.eq_ignore_ascii_case(zid));
                 }
                 "register_rule" => {
-                    let r_val = args.get("rule").ok_or_else(|| {
+                    let r_val = parsed.rule.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `rule` object".to_owned())
                     })?;
                     let rule: RegisteredRuleSpec =
@@ -479,11 +514,11 @@ pub(super) fn handle_maint_zones(
                     next_rules.push(rule);
                 }
                 "unregister_rule" => {
-                    let rid = args
-                        .get("id")
-                        .and_then(Value::as_str)
+                    let rid = parsed
+                        .id
+                        .as_deref()
                         .ok_or_else(|| MaintError::InvalidConfig("missing rule `id`".to_owned()))?;
-                    let name_opt = args.get("name").and_then(Value::as_str);
+                    let name_opt = parsed.name.as_deref();
                     next_rules.retain(|r| {
                         let id_hit = r.id.eq_ignore_ascii_case(rid);
                         let name_hit = name_opt.is_none_or(|n| r.name.eq_ignore_ascii_case(n));
@@ -491,7 +526,7 @@ pub(super) fn handle_maint_zones(
                     });
                 }
                 "register_autogc_path" => {
-                    let a_val = args.get("autogcRule").ok_or_else(|| {
+                    let a_val = parsed.autogc_rule.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `autogcRule` object".to_owned())
                     })?;
                     let rule: AutoGcPathRuleSpec =
@@ -500,7 +535,7 @@ pub(super) fn handle_maint_zones(
                     next_autogc.push(rule);
                 }
                 "unregister_autogc_path" => {
-                    let rid = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    let rid = parsed.id.as_deref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing autogc rule `id`".to_owned())
                     })?;
                     next_autogc.retain(|r| !r.id.eq_ignore_ascii_case(rid));
@@ -570,7 +605,8 @@ pub(super) fn handle_maint_extensions(
     main_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    let parsed: ExtensionsArgs = parse_typed_args(args)?;
+    let action = parsed.action.as_deref().unwrap_or("list");
     let pol_path = main_dir.join("config").join("policy.json");
     let local_path = local_overlay_path(&pol_path)
         .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
@@ -611,15 +647,9 @@ pub(super) fn handle_maint_extensions(
             }))
         }
         "apply_discovered" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let force = parsed.force.unwrap_or(false);
             let discovered = discover_suggested_extensions(
                 &home,
                 main_dir,
@@ -693,20 +723,14 @@ pub(super) fn handle_maint_extensions(
         | "upsert_custom_marker"
         | "remove_custom_marker"
         | "set_component_policy" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
             let mut simulated = (*current_pol).clone();
             let mut overlay_patches: Vec<(&str, Value)> = Vec::new();
 
             match action {
                 "upsert_adapter" => {
-                    let av = args.get("adapter").ok_or_else(|| {
+                    let av = parsed.adapter.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `adapter` object".to_owned())
                     })?;
                     let spec: AgentAdapterSpec =
@@ -722,15 +746,12 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "toggle_adapter" => {
-                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    let id = parsed.id.as_deref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing adapter `id`".to_owned())
                     })?;
-                    let enabled =
-                        args.get("enabled")
-                            .and_then(Value::as_bool)
-                            .ok_or_else(|| {
-                                MaintError::InvalidConfig("missing `enabled` boolean".to_owned())
-                            })?;
+                    let enabled = parsed.enabled.ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `enabled` boolean".to_owned())
+                    })?;
                     let mut found = false;
                     for a in &mut simulated.agent_adapters {
                         if a.id.eq_ignore_ascii_case(id) {
@@ -751,7 +772,7 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "remove_adapter" => {
-                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    let id = parsed.id.as_deref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing adapter `id`".to_owned())
                     })?;
                     simulated
@@ -764,7 +785,7 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "upsert_custom_measure" => {
-                    let mv = args.get("measure").ok_or_else(|| {
+                    let mv = parsed.measure.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `measure` object".to_owned())
                     })?;
                     let spec: CustomCommandMeasureSpec =
@@ -780,15 +801,12 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "toggle_custom_measure" => {
-                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    let id = parsed.id.as_deref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing measure `id`".to_owned())
                     })?;
-                    let enabled =
-                        args.get("enabled")
-                            .and_then(Value::as_bool)
-                            .ok_or_else(|| {
-                                MaintError::InvalidConfig("missing `enabled` boolean".to_owned())
-                            })?;
+                    let enabled = parsed.enabled.ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `enabled` boolean".to_owned())
+                    })?;
                     let mut found = false;
                     for m in &mut simulated.custom_measures {
                         if m.id.eq_ignore_ascii_case(id) {
@@ -809,7 +827,7 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "remove_custom_measure" => {
-                    let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    let id = parsed.id.as_deref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing measure `id`".to_owned())
                     })?;
                     simulated
@@ -822,7 +840,7 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "upsert_custom_marker" => {
-                    let mv = args.get("customMarker").ok_or_else(|| {
+                    let mv = parsed.custom_marker.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `customMarker` object".to_owned())
                     })?;
                     let spec: CustomProjectMarkerSpec =
@@ -846,7 +864,7 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "remove_custom_marker" => {
-                    let id_raw = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    let id_raw = parsed.id.as_deref().ok_or_else(|| {
                         MaintError::InvalidConfig(
                             "missing `id` (marker_file or kind) for remove_custom_marker"
                                 .to_owned(),
@@ -863,13 +881,10 @@ pub(super) fn handle_maint_extensions(
                     ));
                 }
                 "set_component_policy" => {
-                    let comp = args
-                        .get("component")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            MaintError::InvalidConfig("missing `component`".to_owned())
-                        })?;
-                    let cfg_val = args.get("config").ok_or_else(|| {
+                    let comp = parsed.component.as_deref().ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `component`".to_owned())
+                    })?;
+                    let cfg_val = parsed.config.as_ref().ok_or_else(|| {
                         MaintError::InvalidConfig("missing `config` object".to_owned())
                     })?;
                     match comp {
@@ -1046,32 +1061,18 @@ pub(super) fn handle_maint_config(
     main_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("inventory");
-    let target_opt = args
-        .get("target")
-        .and_then(Value::as_str)
+    let parsed: ConfigArgs = parse_typed_args(args)?;
+    let action = parsed.action.as_deref().unwrap_or("inventory");
+    let target_opt = parsed
+        .target
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let pointer_opt = args.get("pointer").and_then(Value::as_str);
-    let view = args
-        .get("view")
-        .and_then(Value::as_str)
-        .unwrap_or("effective");
-    let dry_run = args
-        .get("dryRun")
-        .and_then(Value::as_bool)
-        .unwrap_or(default_dry_run);
-    let approve = args
-        .get("approve")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let merge_objects = args
-        .get("mergeObjects")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let pointer_opt = parsed.pointer.as_deref();
+    let view = parsed.view.as_deref().unwrap_or("effective");
+    let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+    let approve = parsed.approve.unwrap_or(false);
+    let merge_objects = parsed.merge_objects.unwrap_or(true);
 
     match action {
         "inventory" => Ok(config_inventory(main_dir)?),
@@ -1082,7 +1083,7 @@ pub(super) fn handle_maint_config(
         }
         "validate" | "set" | "patch" => {
             let target = target_opt.unwrap_or("policy");
-            let val = args.get("value").cloned().ok_or_else(|| {
+            let val = parsed.value.ok_or_else(|| {
                 DispatchErr::Protocol(
                     -32602,
                     "missing `value` for config validate/set/patch".to_owned(),
@@ -1150,7 +1151,8 @@ pub(super) fn handle_maint_net_config(
     out_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
+    let parsed: NetConfigArgs = parse_typed_args(args)?;
+    let action = parsed.action.as_deref().unwrap_or("get");
     let current_policy = maint_core::global_policy_pool()
         .snapshot_for(main_dir)
         .map(|s| (*s.policy).clone())
@@ -1182,14 +1184,14 @@ pub(super) fn handle_maint_net_config(
                 }
             ]
         })),
-        "tz_probe" => {
-            let deep = args.get("deep").and_then(Value::as_bool).unwrap_or(false);
-            let setup_dir = args
-                .get("setupDir")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            exec_tz_probe(TzProbeArgs { setup_dir, deep }, main_dir, out_dir)
-        }
+        "tz_probe" => exec_tz_probe(
+            TzProbeArgs {
+                setup_dir: parsed.setup_dir,
+                deep: parsed.deep.unwrap_or(false),
+            },
+            main_dir,
+            out_dir,
+        ),
         "get" => {
             let cap = probe_capabilities(Some(main_dir), Some(out_dir));
             let sdir = current_policy.resolved_proxy_setup_dir_in(main_dir);
@@ -1228,14 +1230,8 @@ pub(super) fn handle_maint_net_config(
             }))
         }
         "apply_preset" | "set_config" => {
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(default_dry_run);
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
             let mutated = !dry_run && approve;
 
             let base_policy_p = main_dir.join(maint_core::config::catalog::REL_POLICY_JSON);
@@ -1247,9 +1243,9 @@ pub(super) fn handle_maint_net_config(
             let mut next_doh_opt: Option<DnsDohConfig> = None;
 
             if action == "apply_preset" {
-                let preset = args
-                    .get("preset")
-                    .and_then(Value::as_str)
+                let preset = parsed
+                    .preset
+                    .as_deref()
                     .unwrap_or("local_ports")
                     .trim()
                     .to_ascii_lowercase();
@@ -1296,10 +1292,10 @@ pub(super) fn handle_maint_net_config(
                 simulated.network_profile.https_probe =
                     current_policy.network_profile.https_probe.clone();
             } else {
-                if let Some(ssot) = args.get("networkSsotPath").and_then(Value::as_str) {
+                if let Some(ssot) = parsed.network_ssot_path.as_deref() {
                     simulated.network_ssot_path = ssot.trim().to_owned();
                 }
-                if let Some(np_val) = args.get("networkProfile") {
+                if let Some(np_val) = parsed.network_profile.as_ref() {
                     let merged_np = if let Ok(mut cur_v) =
                         serde_json::to_value(&simulated.network_profile)
                     {
@@ -1317,17 +1313,17 @@ pub(super) fn handle_maint_net_config(
                         serde_json::from_value(merged_np).map_err(MaintError::from)?;
                     simulated.network_profile.managed_by_user = Some(true);
                 }
-                if let Some(pf_val) = args.get("processFamilies") {
+                if let Some(pf_val) = parsed.process_families.as_ref() {
                     let parsed_pf: std::collections::BTreeMap<String, String> =
                         serde_json::from_value(pf_val.clone()).map_err(MaintError::from)?;
                     simulated.process_families = parsed_pf;
                 }
-                if let Some(pc_val) = args.get("portsConfig") {
+                if let Some(pc_val) = parsed.ports_config.as_ref() {
                     let parsed_pc: PortsConfig =
                         serde_json::from_value(pc_val.clone()).map_err(MaintError::from)?;
                     next_ports_opt = Some(parsed_pc);
                 }
-                if let Some(dc_val) = args.get("dnsDohConfig") {
+                if let Some(dc_val) = parsed.dns_doh_config.as_ref() {
                     let parsed_dc: DnsDohConfig =
                         serde_json::from_value(dc_val.clone()).map_err(MaintError::from)?;
                     next_doh_opt = Some(parsed_dc);
@@ -1363,7 +1359,11 @@ pub(super) fn handle_maint_net_config(
                     serde_json::to_value(&simulated.network_profile).map_err(MaintError::from)?
                 {
                     if action == "apply_preset"
-                        || args.pointer("/networkProfile/https_probe").is_none()
+                        || parsed
+                            .network_profile
+                            .as_ref()
+                            .and_then(|v| v.get("https_probe"))
+                            .is_none()
                     {
                         fields.remove("https_probe");
                     }
@@ -1373,7 +1373,7 @@ pub(super) fn handle_maint_net_config(
                             .map(|(key, value)| (format!("/network_profile/{key}"), value)),
                     );
                 }
-                if !simulated.process_families.is_empty() || args.get("processFamilies").is_some() {
+                if !simulated.process_families.is_empty() || parsed.process_families.is_some() {
                     patches.push((
                         "process_families".to_owned(),
                         serde_json::to_value(&simulated.process_families)

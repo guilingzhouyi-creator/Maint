@@ -1,13 +1,13 @@
 use super::protobuf_db::AgyDbMetrics;
-use crate::charts::val_str;
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     redact_secret_text, strip_boilerplate, strip_media_bloat, summarize_tool_call,
     write_distilled_gz, DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn,
     WorkspaceNormCfg, DISTILL_SCHEMA_VERSION,
 };
+use crate::shared::val_str;
+use maint_core::FastHashMap;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -49,7 +49,7 @@ pub(super) fn distill_antigravity_transcript(
     let mut tool_paths: Vec<String> = Vec::new();
     let mut tool_cmds: Vec<String> = Vec::new();
     let mut raw_turns: Vec<RawTurn> = Vec::new();
-    let mut models_cnt: HashMap<String, usize> = HashMap::new();
+    let mut models_cnt: FastHashMap<String, usize> = FastHashMap::default();
     let mut req_cnt = 0i64;
     let (mut tr_in, mut tr_out, mut tr_cache) = (0i64, 0i64, 0i64);
     let mut lines_cnt = 0usize;

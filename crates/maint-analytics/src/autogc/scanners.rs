@@ -1,16 +1,19 @@
+use crate::clean_catalog::resolve_toolchain_store_dirs_with_env;
+pub(crate) use crate::clean_catalog::resolve_toolchain_store_roots_with_env;
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
+use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_kernel, get_dir_stats_kernel_simple, is_file_locked,
-    list_top_level_entries_win32, KernelDirScanOpts,
+    filetime_to_datetime_utc, get_dir_stats_kernel, get_dir_stats_kernel_simple, is_file_locked,
+    list_top_level_entries_win32, walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts,
+    KernelEntryRef,
 };
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 /// Evaluate Dev Drive watermark level against configured `gb` or volume-`pct` thresholds.
 #[must_use]
@@ -134,6 +137,7 @@ pub(super) fn scan_r_drive_breakdown_skip(
                         probe_wof_physical: false,
                         dedup_hardlinks: true,
                         max_tracked_file_ids: 250_000,
+                        max_depth: None,
                     },
                 );
                 let gb = round_n(st.physical_bytes as f64 / 1_073_741_824.0, 3);
@@ -273,7 +277,7 @@ pub(super) struct LiveCargoProject {
     pub root_dir: PathBuf,
     pub norm_root_lower: String,
     pub is_workspace: bool,
-    pub member_crates: HashSet<String>,
+    pub member_crates: FastHashSet<String>,
     pub member_subpaths: Vec<String>,
 }
 
@@ -296,49 +300,7 @@ fn is_kondo_skip_dir(name: &str) -> bool {
     )
 }
 
-fn insert_root_and_canon(roots: &mut HashSet<String>, p: &Path) {
-    let norm = maint_core::config::normalize_win_path(p).to_ascii_lowercase();
-    if !norm.is_empty() {
-        roots.insert(norm);
-    }
-    if let Ok(canon) = fs::canonicalize(p) {
-        let cn = maint_core::config::normalize_win_path(&canon).to_ascii_lowercase();
-        if !cn.is_empty() {
-            roots.insert(cn);
-        }
-    }
-}
-
-pub(crate) fn resolve_toolchain_store_roots_with_env(
-    home: &Path,
-    dev_root: Option<&Path>,
-    cargo_home: Option<&Path>,
-    rustup_home: Option<&Path>,
-    nuget_packages: Option<&Path>,
-) -> HashSet<String> {
-    let mut roots = HashSet::new();
-    for env_p in [cargo_home, rustup_home, nuget_packages]
-        .into_iter()
-        .flatten()
-    {
-        if !env_p.as_os_str().is_empty() {
-            insert_root_and_canon(&mut roots, env_p);
-        }
-    }
-    if let Some(dr) = dev_root.filter(|p| !p.as_os_str().is_empty()) {
-        insert_root_and_canon(&mut roots, &dr.join("cargo"));
-        insert_root_and_canon(&mut roots, &dr.join("rustup"));
-        insert_root_and_canon(&mut roots, &dr.join("nuget"));
-    }
-    if !home.as_os_str().is_empty() {
-        insert_root_and_canon(&mut roots, &home.join(".cargo"));
-        insert_root_and_canon(&mut roots, &home.join(".rustup"));
-        insert_root_and_canon(&mut roots, &home.join(".nuget"));
-    }
-    roots
-}
-
-fn is_toolchain_store_root(path: &Path, toolchain_roots: &HashSet<String>) -> bool {
+fn is_toolchain_store_root(path: &Path, toolchain_roots: &FastHashSet<String>) -> bool {
     let norm = maint_core::config::normalize_win_path(path).to_ascii_lowercase();
     !norm.is_empty() && toolchain_roots.contains(&norm)
 }
@@ -447,7 +409,7 @@ fn file_age_days(p: &Path) -> f64 {
     )
 }
 
-/// Declarative `tbillington/kondo`-inspired project discovery with `WalkDir::filter_entry` prune-on-match.
+/// Declarative `tbillington/kondo`-inspired project discovery with kernel `DirVisitSink` prune-on-match.
 #[must_use]
 pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<DiscoveredProject> {
     let mut scan_roots: Vec<(PathBuf, usize)> = policy
@@ -533,74 +495,105 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
 
     type MarkerHit = (PathBuf, &'static ProjectMarkerSpec);
     type CustomMarkerHit = (PathBuf, usize);
+    #[derive(Default)]
+    struct KondoLocal {
+        leaf_memo: maint_core::FastHashMap<PathBuf, bool>,
+        found: Vec<MarkerHit>,
+        custom_found: Vec<CustomMarkerHit>,
+    }
+    struct KondoProjectSink<'a> {
+        toolchain_trie: &'a maint_core::PathPrefixTrie,
+        custom_markers: &'a [maint_core::config::CustomProjectMarkerSpec],
+        out: std::sync::Mutex<(Vec<MarkerHit>, Vec<CustomMarkerHit>)>,
+    }
+    impl DirVisitSink for KondoProjectSink<'_> {
+        type Local = KondoLocal;
+
+        fn should_enter_dir(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) -> bool {
+            use std::os::windows::ffi::OsStringExt;
+            let name_os = std::ffi::OsString::from_wide(entry.name_u16);
+            let nm = name_os.to_string_lossy();
+            if is_kondo_skip_dir(&nm) {
+                return false;
+            }
+            let dir_path = entry.parent_dir.join(&name_os);
+            if self.toolchain_trie.contains_or_is_descendant(&dir_path)
+                || is_kondo_monorepo_frontend_src(&dir_path)
+            {
+                return false;
+            }
+            let is_leaf = *local
+                .leaf_memo
+                .entry(entry.parent_dir.to_path_buf())
+                .or_insert_with(|| dir_has_leaf_project_marker(entry.parent_dir));
+            !is_leaf
+        }
+
+        fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            use std::os::windows::ffi::OsStringExt;
+            let name_os = std::ffi::OsString::from_wide(entry.name_u16);
+            let fname = name_os.to_string_lossy();
+            let fpath = entry.parent_dir.join(&name_os);
+            let ext_low = fpath
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            for spec in PROJECT_MARKERS {
+                let name_hit = spec
+                    .manifest_names
+                    .iter()
+                    .any(|m| fname.eq_ignore_ascii_case(m));
+                let ext_hit =
+                    !ext_low.is_empty() && spec.manifest_exts.iter().any(|e| ext_low == *e);
+                if name_hit || ext_hit {
+                    local.found.push((fpath.clone(), spec));
+                }
+            }
+            for (c_idx, cm) in self.custom_markers.iter().enumerate() {
+                let mf = cm.marker_file.trim();
+                if !mf.is_empty()
+                    && !cm.artifact_dir.trim().is_empty()
+                    && fname.eq_ignore_ascii_case(mf)
+                {
+                    local.custom_found.push((fpath.clone(), c_idx));
+                }
+            }
+        }
+
+        fn merge(&self, locals: Vec<Self::Local>) {
+            if let Ok(mut g) = self.out.lock() {
+                for l in locals {
+                    g.0.extend(l.found);
+                    g.1.extend(l.custom_found);
+                }
+            }
+        }
+    }
     let (parallel_hits, custom_parallel_hits): (Vec<MarkerHit>, Vec<CustomMarkerHit>) =
         crate::compute_guard::run_in_default_bounded_pool(|| {
             level_dirs
                 .into_par_iter()
                 .map(|(sub_root, sub_depth)| {
-                    let mut found = Vec::new();
-                    let mut custom_found = Vec::new();
-                    let mut leaf_memo: maint_core::FastHashMap<PathBuf, bool> = Default::default();
-                    let it = WalkDir::new(&sub_root)
-                        .max_depth(sub_depth)
-                        .follow_links(false)
-                        .into_iter()
-                        .filter_entry(|e| {
-                            if e.depth() == 0 {
-                                return true;
-                            }
-                            let nm = e.file_name().to_str().unwrap_or("");
-                            if e.file_type().is_dir() {
-                                if is_kondo_skip_dir(nm)
-                                    || toolchain_trie.contains_or_is_descendant(e.path())
-                                    || is_kondo_monorepo_frontend_src(e.path())
-                                {
-                                    return false;
-                                }
-                                if let Some(parent) = e.path().parent() {
-                                    let is_leaf = *leaf_memo
-                                        .entry(parent.to_path_buf())
-                                        .or_insert_with(|| dir_has_leaf_project_marker(parent));
-                                    if is_leaf {
-                                        return false;
-                                    }
-                                }
-                            }
-                            true
-                        });
-                    for ent in it.flatten() {
-                        if !ent.file_type().is_file() {
-                            continue;
-                        }
-                        let fname = ent.file_name().to_str().unwrap_or("");
-                        let ext_low = ent
-                            .path()
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        for spec in PROJECT_MARKERS {
-                            let name_hit = spec
-                                .manifest_names
-                                .iter()
-                                .any(|m| fname.eq_ignore_ascii_case(m));
-                            let ext_hit = !ext_low.is_empty()
-                                && spec.manifest_exts.iter().any(|e| ext_low == *e);
-                            if name_hit || ext_hit {
-                                found.push((ent.path().to_path_buf(), spec));
-                            }
-                        }
-                        for (c_idx, cm) in custom_markers.iter().enumerate() {
-                            let mf = cm.marker_file.trim();
-                            if !mf.is_empty()
-                                && !cm.artifact_dir.trim().is_empty()
-                                && fname.eq_ignore_ascii_case(mf)
-                            {
-                                custom_found.push((ent.path().to_path_buf(), c_idx));
-                            }
-                        }
+                    if sub_depth == 0 {
+                        return (Vec::new(), Vec::new());
                     }
-                    (found, custom_found)
+                    let sink = KondoProjectSink {
+                        toolchain_trie: &toolchain_trie,
+                        custom_markers,
+                        out: std::sync::Mutex::new((Vec::new(), Vec::new())),
+                    };
+                    walk_kernel_tree_with(
+                        &sub_root,
+                        KernelDirScanOpts {
+                            max_depth: Some(sub_depth.saturating_sub(1)),
+                            ..Default::default()
+                        },
+                        1,
+                        true,
+                        &sink,
+                    );
+                    sink.out.into_inner().unwrap_or_default()
                 })
                 .reduce(
                     || (Vec::new(), Vec::new()),
@@ -613,7 +606,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         });
 
     let mut extra_custom_projects: Vec<DiscoveredProject> = Vec::new();
-    let mut seen_custom: HashSet<String> = HashSet::new();
+    let mut seen_custom: FastHashSet<String> = FastHashSet::default();
     for (mpath, c_idx) in custom_direct_hits.into_iter().chain(custom_parallel_hits) {
         let Some(cm) = custom_markers.get(c_idx) else {
             continue;
@@ -657,7 +650,7 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
     all_hits_depth.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let all_hits = all_hits_depth.into_iter().map(|(_, p, spec)| (p, spec));
 
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: FastHashSet<String> = FastHashSet::default();
     let mut non_ws_node_roots: Vec<PathBuf> = Vec::new();
     let mut py_roots: Vec<PathBuf> = Vec::new();
     let mut projects = Vec::new();
@@ -734,7 +727,7 @@ pub(super) fn build_live_cargo_projects_from(
         .filter(|p| p.ecosystem == "rust")
         .map(|p| {
             let norm = maint_core::config::normalize_win_path(&p.root_dir).to_ascii_lowercase();
-            let mut members = HashSet::new();
+            let mut members = FastHashSet::default();
             members.insert(p.pkg_name.clone());
             members.insert(p.pkg_name.replace('-', "_"));
             LiveCargoProject {
@@ -773,7 +766,7 @@ pub(super) fn discover_live_cargo_projects(policy: &Policy, home: &Path) -> Vec<
     build_live_cargo_projects_from(&discover_dev_projects_kondo(policy, home))
 }
 
-fn collect_crates_from_profile_dir(profile_dir: &Path, seen: &mut HashSet<String>) {
+fn collect_crates_from_profile_dir(profile_dir: &Path, seen: &mut FastHashSet<String>) {
     let fp = profile_dir.join(".fingerprint");
     if let Ok(rd) = fs::read_dir(&fp) {
         for ent in rd.flatten() {
@@ -804,25 +797,9 @@ fn collect_crates_from_profile_dir(profile_dir: &Path, seen: &mut HashSet<String
 }
 
 pub(crate) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
-    let mut seen = HashSet::new();
-    for profile in ["debug", "release"] {
-        collect_crates_from_profile_dir(&bucket.join(profile), &mut seen);
-    }
-    // Also inspect cross-compiled `<target-triple>/{debug,release}` layouts (e.g. Android/Linux targets).
-    if let Ok(rd) = fs::read_dir(bucket) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
-                continue;
-            }
-            let nm = ent.file_name().to_string_lossy().into_owned();
-            if matches!(nm.as_str(), "debug" | "release" | "tmp" | ".fingerprint") {
-                continue;
-            }
-            for profile in ["debug", "release"] {
-                collect_crates_from_profile_dir(&p.join(profile), &mut seen);
-            }
-        }
+    let mut seen = FastHashSet::default();
+    for prof in super::cargo_pruner::collect_cargo_profile_dirs(bucket) {
+        collect_crates_from_profile_dir(&prof, &mut seen);
     }
     let mut names: Vec<String> = seen.into_iter().collect();
     names.sort();
@@ -933,7 +910,7 @@ pub(super) fn resolve_bucket_workspace_hint_with_crates(
     if crates_vec.is_empty() {
         return (None, Vec::new());
     }
-    let crates_set: HashSet<&str> = crates_vec.iter().map(String::as_str).collect();
+    let crates_set: FastHashSet<&str> = crates_vec.iter().map(String::as_str).collect();
     let matched = projects
         .iter()
         .filter_map(|proj| {
@@ -963,14 +940,52 @@ pub(super) fn resolve_bucket_workspace_hint(
 }
 
 pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateTime<Utc>) {
-    let mut newest: Option<DateTime<Utc>> = None;
-    for ent in WalkDir::new(dir).max_depth(max_depth).into_iter().flatten() {
-        if let Ok(m) = ent.metadata() {
-            if let Ok(t) = m.modified() {
-                let dt: DateTime<Utc> = t.into();
-                if newest.is_none_or(|prev| dt > prev) {
-                    newest = Some(dt);
-                }
+    let mut newest: Option<DateTime<Utc>> = dir
+        .symlink_metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from);
+    if max_depth > 0 {
+        struct MaxWriteSink {
+            max_ft: std::sync::atomic::AtomicU64,
+        }
+        impl DirVisitSink for MaxWriteSink {
+            type Local = u64;
+            fn should_enter_dir(
+                &self,
+                local: &mut Self::Local,
+                entry: &KernelEntryRef<'_>,
+            ) -> bool {
+                *local = (*local).max(entry.last_write_ft);
+                true
+            }
+            fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                *local = (*local).max(entry.last_write_ft);
+            }
+            fn merge(&self, locals: Vec<Self::Local>) {
+                let best = locals.into_iter().max().unwrap_or(0);
+                self.max_ft
+                    .fetch_max(best, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let sink = MaxWriteSink {
+            max_ft: std::sync::atomic::AtomicU64::new(0),
+        };
+        walk_kernel_tree_with(
+            dir,
+            KernelDirScanOpts {
+                max_depth: Some(max_depth.saturating_sub(1)),
+                ..Default::default()
+            },
+            1,
+            true,
+            &sink,
+        );
+        let best_ft = sink.max_ft.load(std::sync::atomic::Ordering::Relaxed);
+        if best_ft > 0 {
+            let ft_dt = filetime_to_datetime_utc(best_ft);
+            if newest.is_none_or(|prev| ft_dt > prev) {
+                newest = Some(ft_dt);
             }
         }
     }
@@ -1049,30 +1064,9 @@ pub fn collect_redundant_incremental_sessions(
         }
     }
 
-    for profile in ["debug", "release"] {
-        let incr_dir = bucket.join(profile).join("incremental");
+    for prof in super::cargo_pruner::collect_cargo_profile_dirs(bucket) {
+        let incr_dir = prof.join("incremental");
         collect_incremental_from_dir(&incr_dir, cutoff, keep_n, &mut victims);
-    }
-    // Cross-compile `<target-triple>/<profile>/incremental` and custom root profiles
-    if let Ok(rd_triple) = fs::read_dir(bucket) {
-        for ent in rd_triple.flatten() {
-            let tp = ent.path();
-            if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
-                continue;
-            }
-            let tnm = ent.file_name().to_string_lossy().into_owned();
-            if matches!(tnm.as_str(), "debug" | "release" | "tmp" | ".fingerprint") {
-                continue;
-            }
-            let direct_incr = tp.join("incremental");
-            if direct_incr.is_dir() {
-                collect_incremental_from_dir(&direct_incr, cutoff, keep_n, &mut victims);
-            }
-            for profile in ["debug", "release"] {
-                let incr_dir = tp.join(profile).join("incremental");
-                collect_incremental_from_dir(&incr_dir, cutoff, keep_n, &mut victims);
-            }
-        }
     }
 
     let tmp_dir = bucket.join("tmp");
@@ -1107,21 +1101,14 @@ pub fn collect_redundant_incremental_sessions(
 /// Discover active `Cargo\registry\src` unpacked source caches (`CARGO_HOME`, `<dev_root>\cargo`, `%USERPROFILE%\.cargo`).
 #[must_use]
 pub fn discover_cargo_registry_src_roots(home: &Path, dev_root: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(ch) = std::env::var_os("CARGO_HOME") {
-        let p = PathBuf::from(ch);
-        if !p.as_os_str().is_empty() {
-            candidates.push(p.join(r"registry\src"));
-        }
-    }
-    if let Some(dr) = dev_root {
-        candidates.push(dr.join(r"cargo\registry\src"));
-    }
-    candidates.push(home.join(r".cargo\registry\src"));
+    let cargo_env = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let dirs =
+        resolve_toolchain_store_dirs_with_env(home, dev_root, cargo_env.as_deref(), None, None);
 
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: FastHashSet<String> = FastHashSet::default();
     let mut out = Vec::new();
-    for p in candidates {
+    for base in dirs.cargo {
+        let p = base.join(r"registry\src");
         if !p.is_dir() {
             continue;
         }
@@ -1173,30 +1160,46 @@ pub(super) fn collect_sccache_lru_candidates(
     }
 
     type SccacheShardScan = (u64, Vec<(i64, u64, PathBuf)>);
+    struct SccacheWalkSink {
+        cutoff: DateTime<Utc>,
+        out: std::sync::Mutex<SccacheShardScan>,
+    }
+    impl DirVisitSink for SccacheWalkSink {
+        type Local = SccacheShardScan;
+        fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            use std::os::windows::ffi::OsStringExt;
+            let len = entry.logical_eof;
+            local.0 = local.0.saturating_add(len);
+            if entry.last_write_ft > 0 {
+                let dt = filetime_to_datetime_utc(entry.last_write_ft);
+                if dt < self.cutoff {
+                    let p = entry
+                        .parent_dir
+                        .join(std::ffi::OsString::from_wide(entry.name_u16));
+                    local.1.push((dt.timestamp(), len, p));
+                }
+            }
+        }
+        fn merge(&self, locals: Vec<Self::Local>) {
+            if let Ok(mut g) = self.out.lock() {
+                for (tot, cold) in locals {
+                    g.0 = g.0.saturating_add(tot);
+                    g.1.extend(cold);
+                }
+            }
+        }
+    }
     let shard_results: Vec<SccacheShardScan> =
         crate::compute_guard::run_in_default_bounded_pool(|| {
             subdirs
                 .into_par_iter()
                 .map(|sub| {
-                    let mut sub_tot = 0u64;
-                    let mut sub_cold = Vec::new();
-                    for ent in WalkDir::new(sub).follow_links(false).into_iter().flatten() {
-                        if !ent.file_type().is_file() {
-                            continue;
-                        }
-                        let Ok(meta) = ent.metadata() else {
-                            continue;
-                        };
-                        let len = meta.len();
-                        sub_tot = sub_tot.saturating_add(len);
-                        if let Ok(mt) = meta.modified() {
-                            let dt: DateTime<Utc> = mt.into();
-                            if dt < cutoff {
-                                sub_cold.push((dt.timestamp(), len, ent.path().to_path_buf()));
-                            }
-                        }
-                    }
-                    (sub_tot, sub_cold)
+                    let sink = SccacheWalkSink {
+                        cutoff,
+                        out: std::sync::Mutex::new((0, Vec::new())),
+                    };
+                    walk_kernel_tree_with(&sub, KernelDirScanOpts::default(), 1, true, &sink);
+                    sink.out.into_inner().unwrap_or_default()
                 })
                 .collect()
         });
@@ -1270,7 +1273,7 @@ pub(crate) fn scan_dormant_tools(
     let cfg = &policy.autogc;
     let min_bytes: u64 = cfg.resolved_dormant_tool_min_mb() * 1_048_576;
     let min_age_days = cfg.resolved_dormant_min_age_days();
-    let mut skip_dot: HashSet<String> = [
+    let mut skip_dot: FastHashSet<String> = [
         ".cargo",
         ".rustup",
         ".nuget",
@@ -1290,7 +1293,7 @@ pub(crate) fn scan_dormant_tools(
     .into_iter()
     .map(str::to_owned)
     .collect();
-    let mut skip_appdata: HashSet<String> = [
+    let mut skip_appdata: FastHashSet<String> = [
         "microsoft",
         "windows",
         "temp",
@@ -1309,7 +1312,7 @@ pub(crate) fn scan_dormant_tools(
     .into_iter()
     .map(str::to_owned)
     .collect();
-    let mut skip_r: HashSet<String> = [
+    let mut skip_r: FastHashSet<String> = [
         "code",
         "cargo",
         "cargo-build",

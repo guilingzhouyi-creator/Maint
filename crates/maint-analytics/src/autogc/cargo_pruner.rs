@@ -8,8 +8,8 @@
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
+use maint_core::{FastHashMap, FastHashSet};
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, remove_tree_safe};
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -67,7 +67,7 @@ fn dir_entry_size(p: &Path, is_dir: bool) -> u64 {
     }
 }
 
-fn collect_profile_dirs(target_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_cargo_profile_dirs(target_root: &Path) -> Vec<PathBuf> {
     let mut profiles = Vec::new();
     let Ok(rd) = fs::read_dir(target_root) else {
         return profiles;
@@ -107,10 +107,10 @@ fn collect_active_fingerprint_hashes(
     fp_dir: &Path,
     active_window_secs: i64,
     now_secs: i64,
-) -> (HashSet<String>, HashMap<String, i64>) {
-    let mut latest_by_crate: HashMap<String, (i64, String)> = HashMap::new();
-    let mut fp_mtime_by_hash: HashMap<String, i64> = HashMap::new();
-    let mut active = HashSet::new();
+) -> (FastHashSet<String>, FastHashMap<String, i64>) {
+    let mut latest_by_crate: FastHashMap<String, (i64, String)> = FastHashMap::default();
+    let mut fp_mtime_by_hash: FastHashMap<String, i64> = FastHashMap::default();
+    let mut active = FastHashSet::default();
     let Ok(rd) = fs::read_dir(fp_dir) else {
         return (active, fp_mtime_by_hash);
     };
@@ -180,7 +180,7 @@ pub fn prune_cargo_target_native(
     let cutoff_secs = now_secs.saturating_sub((opts.max_age_days.max(1) as i64) * 86_400);
     let active_window_secs = 2 * 86_400; // keep all hashes touched in last 48h as warm
 
-    let profile_dirs = collect_profile_dirs(target_root);
+    let profile_dirs = collect_cargo_profile_dirs(target_root);
     rep.profiles_scanned = profile_dirs.len();
     let mut candidates: Vec<PrunableEntry> = Vec::new();
     let keep_inc = opts.keep_incremental_sessions.max(1);
@@ -190,14 +190,14 @@ pub fn prune_cargo_target_native(
         let (active_hashes, fp_mtimes) = if fp_dir.is_dir() {
             collect_active_fingerprint_hashes(&fp_dir, active_window_secs, now_secs)
         } else {
-            (HashSet::new(), HashMap::new())
+            (FastHashSet::default(), FastHashMap::default())
         };
         rep.protected_hashes += active_hashes.len();
 
         // 1. Redundant per-crate incremental sessions
         let incr_dir = prof.join("incremental");
         if incr_dir.is_dir() {
-            let mut by_crate: HashMap<String, Vec<(i64, PathBuf)>> = HashMap::new();
+            let mut by_crate: FastHashMap<String, Vec<(i64, PathBuf)>> = FastHashMap::default();
             if let Ok(rd) = fs::read_dir(&incr_dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();

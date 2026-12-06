@@ -1,8 +1,21 @@
-use crate::plan_engine::CliPlanTarget;
 use crate::protocol::CliOutputFormat;
 use clap::{Parser, Subcommand, ValueEnum};
 use maint_analytics::audit::AuditScope;
+use maint_analytics::plan_engine::PlanTarget;
 use std::path::PathBuf;
+
+fn plan_target_value_parser() -> impl clap::builder::TypedValueParser<Value = PlanTarget> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(["clean", "autogc", "dedup", "sessions", "all"]).map(
+        |s| match s.to_ascii_lowercase().as_str() {
+            "clean" => PlanTarget::Clean,
+            "autogc" => PlanTarget::Autogc,
+            "dedup" => PlanTarget::Dedup,
+            "sessions" => PlanTarget::Sessions,
+            _ => PlanTarget::All,
+        },
+    )
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliNetworkInitMode {
@@ -91,8 +104,8 @@ pub(crate) enum Cmd {
     Schema { command: Option<String> },
     /// Generate a fingerprinted, short-TTL remediation plan JSON without mutating files
     Plan {
-        #[arg(long, value_enum, ignore_case = true, default_value_t = CliPlanTarget::Clean)]
-        target: CliPlanTarget,
+        #[arg(long, ignore_case = true, default_value = "clean", value_parser = plan_target_value_parser())]
+        target: PlanTarget,
         #[arg(long, value_delimiter = ',')]
         categories: Vec<String>,
         #[arg(long)]

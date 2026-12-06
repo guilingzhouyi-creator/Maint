@@ -214,6 +214,124 @@ where
         parsed
     }
 
+    /// Scan backwards from EOF in bounded 64 KiB chunks, parsing JSONL rows until `should_stop(&item)` returns `true` or `limit` is reached.
+    #[must_use]
+    pub fn read_tail_until<F>(&self, limit: usize, mut should_stop: F) -> Vec<T>
+    where
+        F: FnMut(&T) -> bool,
+    {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(mut file) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+            return Vec::new();
+        };
+        if file_len == 0 {
+            return Vec::new();
+        }
+
+        const CHUNK_BYTES: u64 = 64 * 1024;
+        let mut pos = file_len;
+        let mut carry: Vec<u8> = Vec::new();
+        let mut rev_items: Vec<T> = Vec::new();
+        let mut chunk_buf = Vec::with_capacity(CHUNK_BYTES as usize);
+
+        'chunks: while pos > 0 {
+            let start = pos.saturating_sub(CHUNK_BYTES);
+            let len = (pos - start) as usize;
+            chunk_buf.resize(len, 0);
+            if file.seek(SeekFrom::Start(start)).is_err()
+                || file.read_exact(&mut chunk_buf).is_err()
+            {
+                break;
+            }
+            pos = start;
+
+            let mut segment = if carry.is_empty() {
+                std::mem::take(&mut chunk_buf)
+            } else {
+                let mut joined = Vec::with_capacity(len + carry.len());
+                joined.extend_from_slice(&chunk_buf);
+                joined.extend_from_slice(&carry);
+                carry.clear();
+                joined
+            };
+
+            let search_from = if pos > 0 {
+                match memchr::memchr(b'\n', &segment) {
+                    Some(nl_idx) => {
+                        carry.extend_from_slice(&segment[..nl_idx]);
+                        nl_idx + 1
+                    }
+                    None => {
+                        carry = segment;
+                        continue;
+                    }
+                }
+            } else {
+                0
+            };
+
+            let slice = &segment[search_from..];
+            let mut end = slice.len();
+            for nl in memchr::memchr_iter(b'\n', slice).rev() {
+                let raw = &slice[nl + 1..end];
+                end = nl;
+                let mut trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+                if pos == 0 && nl == 0 {
+                    trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+                }
+                if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+                    if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
+                        if should_stop(&item) {
+                            break 'chunks;
+                        }
+                        rev_items.push(item);
+                        if rev_items.len() >= limit {
+                            break 'chunks;
+                        }
+                    }
+                }
+            }
+            if rev_items.len() < limit && end > 0 {
+                let raw = &slice[..end];
+                let mut trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+                if pos == 0 {
+                    trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+                }
+                if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+                    if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
+                        if should_stop(&item) {
+                            break 'chunks;
+                        }
+                        rev_items.push(item);
+                    }
+                }
+            }
+            segment.clear();
+            chunk_buf = segment;
+        }
+
+        if !carry.is_empty() && rev_items.len() < limit {
+            let mut trimmed = carry.as_slice().strip_suffix(b"\r").unwrap_or(&carry);
+            trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+            if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+                if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
+                    if !should_stop(&item) {
+                        rev_items.push(item);
+                    }
+                }
+            }
+        }
+
+        rev_items.reverse();
+        rev_items.truncate(limit);
+        rev_items
+    }
+
     /// Atomically replace file contents with `items`, retaining only the newest `max_rows`.
     pub fn write_capped(&self, items: &[T]) -> Result<usize> {
         let slice = if self.max_rows > 0 && items.len() > self.max_rows {
@@ -488,5 +606,10 @@ mod tests {
             store3.read_tail(1).iter().map(|r| r.id).collect::<Vec<_>>(),
             vec![60]
         );
+        let rows: Vec<SampleRow> = (1..=10).map(|id| SampleRow { id, ts: now }).collect();
+        assert!(store3.write_capped(&rows).is_ok());
+        let stopped = store3.read_tail_until(10, |r| r.id <= 7);
+        let ids: Vec<u32> = stopped.into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![8, 9, 10]);
     }
 }

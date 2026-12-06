@@ -2,7 +2,9 @@ use super::trend_io::avg_opt;
 use super::types::{
     DailyMcPoint, HourlyMcPoint, McBootBaseline, McDriver, McSpikeRecord, McThresholds, TrendPt,
 };
-use crate::charts::{parse_utc_flex, quantile, round_n, val_f64, val_str};
+use crate::shared::{val_f64, val_i64, val_str, val_str_arr};
+use maint_core::logging::parse_utc_datetime as parse_utc_flex;
+use maint_core::math::{quantile, round_n};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -440,12 +442,12 @@ pub(super) fn build_series_and_drivers(
                 compressed_mb: val_f64(&b, "compressedMb").unwrap_or(0.0),
                 pagefile_peak_mb: val_f64(&b, "pagefilePeakMb").unwrap_or(0.0) as i64,
                 sys_main_state: val_str(&b, "sysMainState").unwrap_or_default(),
-                hiberboot_enabled: crate::charts::val_i64(&b, "hiberbootEnabled"),
+                hiberboot_enabled: val_i64(&b, "hiberbootEnabled"),
                 core_top,
                 peak_used_gb: val_f64(&b, "peakUsedGb"),
                 peak_commit_pct: val_f64(&b, "peakCommitPct"),
                 peak_boot_cpu_pct: val_f64(&b, "peakBootCpuPct"),
-                startup_offenders: crate::charts::val_str_arr(&b, "startupOffenders"),
+                startup_offenders: val_str_arr(&b, "startupOffenders"),
             }
         })
         .collect();

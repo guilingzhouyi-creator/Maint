@@ -412,6 +412,7 @@ impl<T> Clone for CachedSnapshot<T> {
 #[derive(Debug)]
 struct CachedSnapshotEntry<T> {
     stat_sig: u128,
+    last_access: std::sync::atomic::AtomicU64,
     snapshot: CachedSnapshot<T>,
 }
 
@@ -419,6 +420,9 @@ impl<T> Clone for CachedSnapshotEntry<T> {
     fn clone(&self) -> Self {
         Self {
             stat_sig: self.stat_sig,
+            last_access: std::sync::atomic::AtomicU64::new(
+                self.last_access.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             snapshot: self.snapshot.clone(),
         }
     }
@@ -474,6 +478,7 @@ fn files_content_sha(paths: &[&Path]) -> String {
 pub struct ConfigSnapshotCache<T> {
     entries: RwLock<FastHashMap<PathBuf, CachedSnapshotEntry<T>>>,
     max_entries: AtomicUsize,
+    access_seq: AtomicU64,
     hits: AtomicU64,
     reloads: AtomicU64,
     evictions: AtomicU64,
@@ -485,6 +490,7 @@ impl<T> ConfigSnapshotCache<T> {
         Self {
             entries: RwLock::new(FastHashMap::default()),
             max_entries: AtomicUsize::new(max_entries.max(4)),
+            access_seq: AtomicU64::new(1),
             hits: AtomicU64::new(0),
             reloads: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -503,6 +509,8 @@ impl<T> ConfigSnapshotCache<T> {
             if let Ok(guard) = self.entries.read() {
                 if let Some(ent) = guard.get(key) {
                     if ent.stat_sig == stat_sig {
+                        let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+                        ent.last_access.store(seq, Ordering::Relaxed);
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         return Ok(ent.snapshot.clone());
                     }
@@ -525,6 +533,8 @@ impl<T> ConfigSnapshotCache<T> {
                     if let Some(ent) = wguard.get_mut(key) {
                         if ent.snapshot.fingerprint == content_fp && !ent.snapshot.loaded_from_lkg {
                             ent.stat_sig = stat_sig;
+                            let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+                            ent.last_access.store(seq, Ordering::Relaxed);
                             self.hits.fetch_add(1, Ordering::Relaxed);
                             return Ok(ent.snapshot.clone());
                         }
@@ -544,7 +554,11 @@ impl<T> ConfigSnapshotCache<T> {
                     .map_err(|_| MaintError::InvalidConfig("config cache poisoned".to_owned()))?;
                 let cap = self.max_entries.load(Ordering::Relaxed);
                 if !guard.contains_key(key) && guard.len() >= cap {
-                    if let Some(victim) = guard.keys().next().cloned() {
+                    if let Some(victim) = guard
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_access.load(Ordering::Relaxed))
+                        .map(|(k, _)| k.clone())
+                    {
                         guard.remove(&victim);
                         self.evictions.fetch_add(1, Ordering::Relaxed);
                     }
@@ -559,10 +573,12 @@ impl<T> ConfigSnapshotCache<T> {
                     loaded_from_lkg: false,
                     last_error: None,
                 };
+                let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
                 guard.insert(
                     key.to_path_buf(),
                     CachedSnapshotEntry {
                         stat_sig,
+                        last_access: AtomicU64::new(seq),
                         snapshot: snap.clone(),
                     },
                 );

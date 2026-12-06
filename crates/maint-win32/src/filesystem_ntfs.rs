@@ -1,9 +1,8 @@
 use crate::constants::{
     is_link_or_cloud_dehydrated, ERROR_SHARING_VIOLATION_U32, EXT_PATH_WIDE_CAP,
-    FILE_ATTR_CLOUD_PLACEHOLDER_MASK, FILE_ATTR_REPARSE_POINT_U32, FILE_ATTR_SPARSE_U32,
-    IO_REPARSE_TAG_WOF_U32, KERNEL_DIR_INFO_SLAB_U64, MAX_HARDLINK_TRACK_IDS, NT_EXTENDED_PREFIX,
-    NT_EXTENDED_UNC_PREFIX, NT_STATUS_BUFFER_OVERFLOW, NT_STATUS_NO_MORE_FILES, NT_STATUS_SUCCESS,
-    WOF_PROBE_MIN_BYTES,
+    FILE_ATTR_CLOUD_PLACEHOLDER_MASK, FILE_ATTR_SPARSE_U32, IO_REPARSE_TAG_WOF_U32,
+    KERNEL_DIR_INFO_SLAB_U64, MAX_HARDLINK_TRACK_IDS, NT_EXTENDED_PREFIX, NT_EXTENDED_UNC_PREFIX,
+    NT_STATUS_BUFFER_OVERFLOW, NT_STATUS_NO_MORE_FILES, NT_STATUS_SUCCESS, WOF_PROBE_MIN_BYTES,
 };
 use crate::os_env::{to_wide_nul, OwnedWinHandle};
 use maint_core::config::Policy;
@@ -21,13 +20,13 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
     FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
-    GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumePathNameW, MoveFileExW, ReadFile,
-    SetFileAttributesW, SetFilePointerEx, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, SYNCHRONIZE,
-    WIN32_FIND_DATAW,
+    GetFileAttributesW, GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumePathNameW,
+    MoveFileExW, ReadFile, SetFileAttributesW, SetFilePointerEx, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_ALLOCATED_RANGE_BUFFER, FILE_LEVEL_TRIM_OUTPUT, FILE_LEVEL_TRIM_RANGE,
@@ -86,10 +85,8 @@ fn to_win32_search_pattern(dir: &Path) -> Vec<u16> {
     wide
 }
 
-/// Write NUL-terminated Win32 `FindFirstFileExW` wildcard (`\\?\<dir>\*`) into caller scratch buffer.
 #[inline]
-pub fn to_win32_search_pattern_into(dir: &Path, out: &mut Vec<u16>) {
-    to_extended_wide_into(dir, out);
+fn finalize_search_wildcard(out: &mut Vec<u16>) {
     // Remove NUL terminator, trim trailing backslashes (preserve `X:\` or `\\?\X:\`), append `\*` + NUL.
     if out.last() == Some(&0) {
         out.pop();
@@ -111,22 +108,18 @@ pub fn to_win32_search_pattern_into(dir: &Path, out: &mut Vec<u16>) {
     out.push(0);
 }
 
+/// Write NUL-terminated Win32 `FindFirstFileExW` wildcard (`\\?\<dir>\*`) into caller scratch buffer.
 #[inline]
-fn build_child_extended_wide_vec(dir_wide: &[u16], child_u16: &[u16]) -> Vec<u16> {
-    let prefix_len = if dir_wide.last() == Some(&0) {
-        dir_wide.len().saturating_sub(1)
-    } else {
-        dir_wide.len()
-    };
-    let need_slash = prefix_len > 0 && !dir_wide[..prefix_len].ends_with(&[b'\\' as u16]);
-    let mut out = Vec::with_capacity(prefix_len + usize::from(need_slash) + child_u16.len() + 1);
-    out.extend_from_slice(&dir_wide[..prefix_len]);
-    if need_slash {
-        out.push(b'\\' as u16);
-    }
-    out.extend_from_slice(child_u16);
-    out.push(0);
-    out
+pub fn to_win32_search_pattern_into(dir: &Path, out: &mut Vec<u16>) {
+    to_extended_wide_into(dir, out);
+    finalize_search_wildcard(out);
+}
+
+#[inline]
+fn append_search_wildcard_from_wide(dir_wide_nul: &[u16], out: &mut Vec<u16>) {
+    out.clear();
+    out.extend_from_slice(dir_wide_nul);
+    finalize_search_wildcard(out);
 }
 
 #[inline]
@@ -138,7 +131,7 @@ fn append_child_extended_wide(dir_wide: &[u16], child_u16: &[u16], out: &mut Vec
     };
     out.clear();
     out.extend_from_slice(&dir_wide[..prefix_len]);
-    if !out.ends_with(&[b'\\' as u16]) {
+    if prefix_len > 0 && !out.ends_with(&[b'\\' as u16]) {
         out.push(b'\\' as u16);
     }
     out.extend_from_slice(child_u16);
@@ -204,6 +197,7 @@ pub struct KernelDirScanOpts {
     pub probe_wof_physical: bool,
     pub dedup_hardlinks: bool,
     pub max_tracked_file_ids: usize,
+    pub max_depth: Option<usize>,
 }
 
 impl Default for KernelDirScanOpts {
@@ -213,6 +207,7 @@ impl Default for KernelDirScanOpts {
             probe_wof_physical: false,
             dedup_hardlinks: true,
             max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
+            max_depth: None,
         }
     }
 }
@@ -314,15 +309,6 @@ fn nt_query_dir_batch(
     }
     let valid_bytes = iosb.Information.min(buf_bytes_len);
     (valid_bytes > 0, valid_bytes, false)
-}
-
-#[inline]
-fn nt_query_dir_full_batch(
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    raw_buf: &mut [u64],
-    first_scan: bool,
-) -> (bool, usize, bool) {
-    nt_query_dir_batch(handle, raw_buf, first_scan, NtDirQueryMode::Full)
 }
 
 /// Convert a Win32 `FILETIME` (100ns ticks since 1601-01-01) to `chrono::DateTime<Utc>`.
@@ -589,15 +575,6 @@ pub fn list_top_level_entries_win32(dir: &Path) -> Vec<Win32TopLevelEntry> {
     out
 }
 
-/// Fast iterative Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` tree traversal.
-/// Skips reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid symlink/junction loops,
-/// and prunes `GetCompressedFileSizeW` syscalls on uncompressed small files / ReFS volumes.
-#[must_use]
-pub fn get_dir_stats_fast(root: &Path, compute_physical: bool) -> DirStats {
-    let is_refs = compute_physical && is_refs_volume_path(root);
-    get_dir_stats_fast_with_fs(root, compute_physical, is_refs)
-}
-
 /// Single-pass `NtQueryDirectoryFileEx` directory stats with standard hardlink deduplication (`250_000` FileIds).
 #[must_use]
 pub fn get_dir_stats_kernel_simple(root: &Path, compute_physical: bool) -> DirStats {
@@ -608,206 +585,22 @@ pub fn get_dir_stats_kernel_simple(root: &Path, compute_physical: bool) -> DirSt
             probe_wof_physical: compute_physical,
             dedup_hardlinks: true,
             max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
+            max_depth: None,
         },
     )
 }
 
-/// Kernel directory scanner using `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` with a native UTF-16 traversal stack, optional hardlink `FileId` deduplication, and automatic fallback to `FindFirstFileExW`.
+/// Kernel directory scanner using `NtQueryDirectoryFileEx` via [`walk_kernel_tree_with`] with optional hardlink `FileId` deduplication and automatic fallback to `FindFirstFileExW`.
 #[must_use]
 pub fn get_dir_stats_kernel(root: &Path, opts: KernelDirScanOpts) -> DirStats {
-    use maint_core::FastHashSet;
-
-    let is_refs = (opts.compute_physical || opts.probe_wof_physical) && is_refs_volume_path(root);
-    let mut stats = DirStats::default();
-
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return stats;
+    let sink = ParallelStatsSink {
+        compute_physical: opts.compute_physical,
+        dedup_hardlinks: opts.dedup_hardlinks,
+        max_tracked_file_ids: opts.max_tracked_file_ids,
+        out: std::sync::Mutex::new(DirStats::default()),
     };
-    if is_root_reparse_blocked(root, &meta) {
-        return stats;
-    }
-    if meta.is_file() {
-        let (file_stats, _) = stat_root_file(
-            root,
-            &meta,
-            opts.compute_physical,
-            opts.probe_wof_physical,
-            is_refs,
-        );
-        return file_stats;
-    }
-    if !meta.is_dir() {
-        return stats;
-    }
-
-    let mut seen_file_ids: FastHashSet<u64> = if opts.dedup_hardlinks {
-        FastHashSet::with_capacity_and_hasher(256, Default::default())
-    } else {
-        FastHashSet::default()
-    };
-    const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64; // 64 KiB strictly 8-byte aligned for `FILE_ID_FULL_DIR_INFORMATION`
-    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
-    if raw_buf.len() < SCAN_U64S {
-        raw_buf.resize(SCAN_U64S, 0);
-    }
-    let mut stack: Vec<Vec<u16>> = Vec::with_capacity(64);
-    let mut root_wide = maint_core::global_u16_scratch_pool().acquire();
-    to_extended_wide_into(root, &mut root_wide);
-    stack.push(root_wide.clone());
-    let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
-
-    while let Some(dir_wide) = stack.pop() {
-        // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle is closed cleanly below.
-        let handle = unsafe {
-            CreateFileW(
-                dir_wide.as_ptr(),
-                FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS
-                    | FILE_FLAG_SEQUENTIAL_SCAN
-                    | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            let trimmed_len = dir_wide
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dir_wide.len());
-            let cur_path = PathBuf::from(String::from_utf16_lossy(&dir_wide[..trimmed_len]));
-            let sub = get_dir_stats_fast_with_fs(&cur_path, opts.compute_physical, is_refs);
-            stats.logical_bytes = stats.logical_bytes.saturating_add(sub.logical_bytes);
-            stats.physical_bytes = stats.physical_bytes.saturating_add(sub.physical_bytes);
-            stats.max_write_ft = stats.max_write_ft.max(sub.max_write_ft);
-            stats.file_count = stats.file_count.saturating_add(sub.file_count);
-            continue;
-        }
-
-        let mut first_scan = true;
-        let mut failed_unsupported = false;
-
-        loop {
-            let (has_entries, filled_len, unsupported) =
-                nt_query_dir_full_batch(handle, &mut raw_buf[..SCAN_U64S], first_scan);
-            if unsupported {
-                failed_unsupported = true;
-            }
-            if !has_entries {
-                break;
-            }
-            first_scan = false;
-
-            let byte_view =
-                // SAFETY: `raw_buf` is initialized `[u64; 8192]` with `filled_len <= SCAN_U64S * 8`.
-                unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), filled_len) };
-            let mut offset = 0usize;
-            loop {
-                if offset + FILE_ID_FULL_HEADER_BYTES > filled_len {
-                    break;
-                }
-                // SAFETY: `offset + FILE_ID_FULL_HEADER_BYTES <= filled_len`; `read_unaligned` avoids unaligned ref UB.
-                let entry = unsafe {
-                    std::ptr::read_unaligned(
-                        byte_view.as_ptr().add(offset).cast::<FileIdFullDirHeader>(),
-                    )
-                };
-                let name_bytes = entry.file_name_length as usize;
-                let name_start = offset + FILE_ID_FULL_HEADER_BYTES;
-                let u16_count = name_bytes / 2;
-                if name_start + name_bytes <= filled_len && u16_count > 0 {
-                    // SAFETY: bounded inside `byte_view` aligned on u16 (FileName offset is even).
-                    let u16_slice = unsafe {
-                        std::slice::from_raw_parts(
-                            byte_view.as_ptr().add(name_start).cast::<u16>(),
-                            u16_count,
-                        )
-                    };
-                    let is_dot = (u16_count == 1 && u16_slice[0] == 0x2e)
-                        || (u16_count == 2 && u16_slice[0] == 0x2e && u16_slice[1] == 0x2e);
-                    let skip_entry = (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-                        && is_link_or_cloud_dehydrated(entry.file_attributes, entry.ea_size);
-                    let skip_file_link = (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-                        && (entry.file_attributes & FILE_ATTR_REPARSE_POINT_U32) != 0
-                        && is_link_or_cloud_dehydrated(entry.file_attributes, entry.ea_size)
-                        && (entry.file_attributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) == 0;
-                    if !is_dot && !skip_entry && !skip_file_link {
-                        if (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            stack.push(build_child_extended_wide_vec(&dir_wide, u16_slice));
-                        } else {
-                            let sz = u64::try_from(entry.end_of_file).unwrap_or(0);
-                            let alloc = u64::try_from(entry.allocation_size).unwrap_or(sz);
-                            let write_ft = u64::try_from(entry.last_write_time).unwrap_or(0);
-                            if write_ft > stats.max_write_ft {
-                                stats.max_write_ft = write_ft;
-                            }
-                            let (eff_logical, eff_phys) = resolve_kernel_entry_sizes(
-                                entry.file_attributes,
-                                entry.ea_size,
-                                sz,
-                                alloc,
-                                opts.compute_physical,
-                                opts.probe_wof_physical,
-                                is_refs,
-                                &dir_wide,
-                                u16_slice,
-                                &mut child_wide,
-                            );
-                            let fid = entry.file_id as u64;
-                            let is_dup_hardlink = opts.dedup_hardlinks
-                                && fid != 0
-                                && fid != u64::MAX
-                                && seen_file_ids.len() < opts.max_tracked_file_ids
-                                && !seen_file_ids.insert(fid);
-                            stats.file_count = stats.file_count.saturating_add(1);
-                            if is_dup_hardlink {
-                                stats.hardlink_dedup_skipped += 1;
-                                stats.hardlink_saved_bytes =
-                                    stats.hardlink_saved_bytes.saturating_add(eff_logical);
-                            } else {
-                                stats.logical_bytes =
-                                    stats.logical_bytes.saturating_add(eff_logical);
-                                if opts.compute_physical {
-                                    stats.physical_bytes =
-                                        stats.physical_bytes.saturating_add(eff_phys);
-                                }
-                            }
-                        }
-                    }
-                }
-                if entry.next_entry_offset == 0 {
-                    break;
-                }
-                let next = offset.saturating_add(entry.next_entry_offset as usize);
-                if next <= offset || next >= filled_len {
-                    break;
-                }
-                offset = next;
-            }
-        }
-        // SAFETY: valid directory handle opened via CreateFileW.
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if failed_unsupported {
-            let trimmed_len = dir_wide
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dir_wide.len());
-            let cur_path = PathBuf::from(String::from_utf16_lossy(&dir_wide[..trimmed_len]));
-            let sub = get_dir_stats_fast_with_fs(&cur_path, opts.compute_physical, is_refs);
-            stats.logical_bytes = stats.logical_bytes.saturating_add(sub.logical_bytes);
-            stats.physical_bytes = stats.physical_bytes.saturating_add(sub.physical_bytes);
-            stats.max_write_ft = stats.max_write_ft.max(sub.max_write_ft);
-            stats.file_count = stats.file_count.saturating_add(sub.file_count);
-        }
-    }
-
-    if !opts.compute_physical {
-        stats.physical_bytes = stats.logical_bytes;
-    }
-    stats
+    walk_kernel_tree_with(root, opts, 1, false, &sink);
+    sink.out.into_inner().unwrap_or_default()
 }
 
 static REFS_DRIVE_CACHE: [std::sync::atomic::AtomicU8; 26] =
@@ -926,125 +719,6 @@ fn to_wide_nul_into(s: &str, out: &mut Vec<u16>) {
     out.push(0);
 }
 
-fn get_dir_stats_fast_with_fs(root: &Path, compute_physical: bool, is_refs: bool) -> DirStats {
-    let mut stats = DirStats::default();
-    if let Ok(meta) = std::fs::symlink_metadata(root) {
-        if is_root_reparse_blocked(root, &meta) {
-            return stats;
-        }
-        if meta.is_file() {
-            use std::os::windows::fs::MetadataExt;
-            let attrs = meta.file_attributes();
-            if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
-                stats.file_count = 1;
-                return stats;
-            }
-            stats.logical_bytes = meta.len();
-            stats.physical_bytes = if compute_physical {
-                let need_phys = if is_refs {
-                    (attrs & FILE_ATTR_SPARSE_U32) != 0
-                } else {
-                    (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
-                        || stats.logical_bytes >= WOF_PROBE_MIN_BYTES
-                };
-                if need_phys {
-                    get_physical_file_size(root).unwrap_or(meta.len())
-                } else {
-                    meta.len()
-                }
-            } else {
-                meta.len()
-            };
-            stats.file_count = 1;
-            return stats;
-        }
-        if !meta.is_dir() {
-            return stats;
-        }
-    } else {
-        return stats;
-    }
-
-    let mut stack = vec![root.to_path_buf()];
-    let mut pat_wide = maint_core::global_u16_scratch_pool().acquire();
-    let mut fd = WIN32_FIND_DATAW::default();
-    while let Some(cur) = stack.pop() {
-        to_win32_search_pattern_into(&cur, &mut pat_wide);
-        // SAFETY: `pat_wide` NUL-terminated UTF-16; `fd` stack struct. Handle closed on drop/loop exit.
-        let h = unsafe {
-            FindFirstFileExW(
-                pat_wide.as_ptr(),
-                FindExInfoBasic,
-                (&mut fd as *mut WIN32_FIND_DATAW).cast(),
-                FindExSearchNameMatch,
-                std::ptr::null(),
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        };
-        if h == INVALID_HANDLE_VALUE || h.is_null() {
-            continue;
-        }
-        loop {
-            let name_len = fd
-                .cFileName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(MAX_PATH as usize);
-            let nm_slice = &fd.cFileName[..name_len];
-            // Skip `.` (0x2e) and `..` without String alloc when short.
-            let is_dot = (name_len == 1 && nm_slice[0] == 0x2e)
-                || (name_len == 2 && nm_slice[0] == 0x2e && nm_slice[1] == 0x2e);
-            if !is_dot && !is_link_or_cloud_dehydrated(fd.dwFileAttributes, fd.dwReserved0) {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                    let nm = String::from_utf16_lossy(nm_slice);
-                    stack.push(cur.join(nm));
-                } else {
-                    let sz = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
-                    let ft = ft_to_u64(fd.ftLastWriteTime);
-                    let is_cloud = (fd.dwFileAttributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0;
-                    if ft > stats.max_write_ft {
-                        stats.max_write_ft = ft;
-                    }
-                    stats.file_count += 1;
-                    if !is_cloud {
-                        stats.logical_bytes = stats.logical_bytes.saturating_add(sz);
-                        if compute_physical {
-                            let need_phys = if is_refs {
-                                (fd.dwFileAttributes & FILE_ATTR_SPARSE_U32) != 0
-                            } else {
-                                (fd.dwFileAttributes
-                                    & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32))
-                                    != 0
-                                    || sz >= WOF_PROBE_MIN_BYTES
-                            };
-                            let phys = if need_phys {
-                                let nm = crate::simd_utf16::utf16_decode_orig_lossy(nm_slice);
-                                let fpath = cur.join(nm);
-                                get_physical_file_size(&fpath).unwrap_or(sz)
-                            } else {
-                                sz
-                            };
-                            stats.physical_bytes = stats.physical_bytes.saturating_add(phys);
-                        }
-                    }
-                }
-            }
-            // SAFETY: continues enumeration on valid `FindFirstFileExW` handle.
-            if unsafe { FindNextFileW(h, &mut fd) } == 0 {
-                break;
-            }
-        }
-        // SAFETY: `h` valid non-null handle returned by `FindFirstFileExW`.
-        unsafe {
-            let _ = FindClose(h);
-        }
-    }
-    if !compute_physical {
-        stats.physical_bytes = stats.logical_bytes;
-    }
-    stats
-}
-
 /// File metadata entry emitted by [`walk_files_worksteal`].
 #[derive(Debug, Clone)]
 pub struct WalkFileMeta {
@@ -1097,14 +771,19 @@ pub trait DirVisitSink: Sync {
 }
 
 #[derive(Default)]
+pub(crate) struct NtDirEntryMeta<'a> {
+    pub(crate) name_u16: &'a [u16],
+    pub(crate) attributes: u32,
+    pub(crate) reparse_tag: u32,
+    pub(crate) end_of_file: u64,
+    pub(crate) allocation_size: u64,
+    pub(crate) write_ft: u64,
+    pub(crate) file_id_128: u128,
+}
+
+#[derive(Default)]
 struct ParsedNtEntry<'a> {
-    name_u16: &'a [u16],
-    attributes: u32,
-    reparse_tag: u32,
-    end_of_file: u64,
-    allocation_size: u64,
-    write_ft: u64,
-    file_id_128: u128,
+    meta: NtDirEntryMeta<'a>,
     next_offset: usize,
 }
 
@@ -1141,13 +820,15 @@ fn decode_nt_dir_entry(
                 &[]
             };
             Some(ParsedNtEntry {
-                name_u16,
-                attributes: entry.file_attributes,
-                reparse_tag: entry.reparse_point_tag,
-                end_of_file: u64::try_from(entry.end_of_file).unwrap_or(0),
-                allocation_size: u64::try_from(entry.allocation_size).unwrap_or(0),
-                write_ft: u64::try_from(entry.last_write_time).unwrap_or(0),
-                file_id_128: u128::from_le_bytes(entry.file_id),
+                meta: NtDirEntryMeta {
+                    name_u16,
+                    attributes: entry.file_attributes,
+                    reparse_tag: entry.reparse_point_tag,
+                    end_of_file: u64::try_from(entry.end_of_file).unwrap_or(0),
+                    allocation_size: u64::try_from(entry.allocation_size).unwrap_or(0),
+                    write_ft: u64::try_from(entry.last_write_time).unwrap_or(0),
+                    file_id_128: u128::from_le_bytes(entry.file_id),
+                },
                 next_offset: entry.next_entry_offset as usize,
             })
         }
@@ -1177,35 +858,155 @@ fn decode_nt_dir_entry(
             };
             let end_of_file = u64::try_from(entry.end_of_file).unwrap_or(0);
             Some(ParsedNtEntry {
-                name_u16,
-                attributes: entry.file_attributes,
-                reparse_tag: entry.ea_size,
-                end_of_file,
-                allocation_size: u64::try_from(entry.allocation_size).unwrap_or(end_of_file),
-                write_ft: u64::try_from(entry.last_write_time).unwrap_or(0),
-                file_id_128: u128::from(entry.file_id as u64),
+                meta: NtDirEntryMeta {
+                    name_u16,
+                    attributes: entry.file_attributes,
+                    reparse_tag: entry.ea_size,
+                    end_of_file,
+                    allocation_size: u64::try_from(entry.allocation_size).unwrap_or(end_of_file),
+                    write_ft: u64::try_from(entry.last_write_time).unwrap_or(0),
+                    file_id_128: u128::from(entry.file_id as u64),
+                },
                 next_offset: entry.next_entry_offset as usize,
             })
         }
     }
 }
 
+/// Scan an open synchronous directory handle via `NtQueryDirectoryFileEx` (`Extd` -> `Full` fallback),
+/// yielding each non-dot, non-link/dehydrated-cloud entry. Returns `false` if unsupported by filesystem.
+pub(crate) fn scan_dir_handle_nt(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    raw_buf: &mut [u64],
+    mut on_entry: impl FnMut(&NtDirEntryMeta<'_>),
+) -> bool {
+    let scan_len = raw_buf.len().min(KERNEL_DIR_INFO_SLAB_U64);
+    let mut first_scan = true;
+    let mut mode = NtDirQueryMode::Extd;
+    loop {
+        let (has_entries, filled_len, unsupported) =
+            nt_query_dir_batch(handle, &mut raw_buf[..scan_len], first_scan, mode);
+        if unsupported && mode == NtDirQueryMode::Extd {
+            mode = NtDirQueryMode::Full;
+            continue;
+        }
+        if unsupported {
+            return false;
+        }
+        if !has_entries {
+            break;
+        }
+        first_scan = false;
+
+        // SAFETY: `raw_buf` initialized up to `filled_len` bytes (`filled_len <= scan_len * 8`).
+        let byte_view =
+            unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), filled_len) };
+        let mut offset = 0usize;
+        while let Some(parsed) = decode_nt_dir_entry(byte_view, offset, mode) {
+            let u16_count = parsed.meta.name_u16.len();
+            if u16_count > 0 {
+                let is_dot = (u16_count == 1 && parsed.meta.name_u16[0] == 0x2e)
+                    || (u16_count == 2
+                        && parsed.meta.name_u16[0] == 0x2e
+                        && parsed.meta.name_u16[1] == 0x2e);
+                if !is_dot
+                    && !is_link_or_cloud_dehydrated(parsed.meta.attributes, parsed.meta.reparse_tag)
+                {
+                    on_entry(&parsed.meta);
+                }
+            }
+            if parsed.next_offset == 0 {
+                break;
+            }
+            let next = offset.saturating_add(parsed.next_offset);
+            if next <= offset || next >= filled_len {
+                break;
+            }
+            offset = next;
+        }
+    }
+    true
+}
+
+pub(crate) fn for_each_nt_dir_entry_with_scratch(
+    dir_wide_nul: &[u16],
+    raw_buf: &mut [u64],
+    on_entry: impl FnMut(&NtDirEntryMeta<'_>),
+) -> bool {
+    // SAFETY: `dir_wide_nul` is NUL-terminated UTF-16 path; handle closed cleanly by `_guard`.
+    let handle = unsafe {
+        CreateFileW(
+            dir_wide_nul.as_ptr(),
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return false;
+    }
+    let _guard = OwnedWinHandle(handle);
+    scan_dir_handle_nt(handle, raw_buf, on_entry)
+}
+
+#[inline]
+fn root_has_extended_prefix(root: &Path) -> bool {
+    root.to_string_lossy().starts_with(NT_EXTENDED_PREFIX)
+}
+
+fn wide_to_display_path(dir_wide_nul: &[u16], keep_ext_prefix: bool) -> PathBuf {
+    let len = dir_wide_nul
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(dir_wide_nul.len());
+    let slice = &dir_wide_nul[..len];
+    if !keep_ext_prefix {
+        const UNC_PFX: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        const EXT_PFX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if slice.starts_with(&UNC_PFX) {
+            let mut s = String::with_capacity(slice.len().saturating_sub(4));
+            s.push_str(r"\\");
+            s.push_str(&crate::simd_utf16::utf16_decode_orig_lossy(&slice[8..]));
+            return PathBuf::from(s);
+        }
+        if slice.starts_with(&EXT_PFX) {
+            return PathBuf::from(crate::simd_utf16::utf16_decode_orig_lossy(&slice[4..]));
+        }
+    }
+    PathBuf::from(crate::simd_utf16::utf16_decode_orig_lossy(slice))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fallback_findfirst_into_sink<S: DirVisitSink>(
     cur: &Path,
     dir_wide: &[u16],
+    depth: usize,
     opts: KernelDirScanOpts,
     is_refs: bool,
     vol_serial: u32,
     sink: &S,
     local_state: &mut S::Local,
-    local_q: &crossbeam_deque::Worker<PathBuf>,
+    local_q: &crossbeam_deque::Worker<(Vec<u16>, usize)>,
     pend: &std::sync::atomic::AtomicUsize,
 ) {
     use std::sync::atomic::Ordering;
     let mut fd = WIN32_FIND_DATAW::default();
-    let pat = to_win32_search_pattern(cur);
+    let mut pat = maint_core::global_u16_scratch_pool().acquire();
+    append_search_wildcard_from_wide(dir_wide, &mut pat);
     let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
+    let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
     // SAFETY: `pat` NUL-terminated UTF-16; `fd` stack struct. Handle closed below.
     let h = unsafe {
         FindFirstFileExW(
@@ -1267,10 +1068,10 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
                 volume_serial: vol_serial,
             };
             if is_dir {
-                if sink.should_enter_dir(local_state, &kentry) {
-                    let nm = crate::simd_utf16::utf16_decode_orig_lossy(nm_slice);
+                if can_descend && sink.should_enter_dir(local_state, &kentry) {
+                    append_child_extended_wide(dir_wide, nm_slice, &mut child_wide);
                     pend.fetch_add(1, Ordering::AcqRel);
-                    local_q.push(cur.join(nm));
+                    local_q.push((child_wide.clone(), depth + 1));
                 }
             } else {
                 sink.on_file(local_state, &kentry);
@@ -1344,12 +1145,13 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
         return;
     }
 
+    let keep_ext_prefix = root_has_extended_prefix(root);
     let worker_cnt = workers.clamp(1, 8);
-    let injector: Injector<PathBuf> = Injector::new();
+    let injector: Injector<(Vec<u16>, usize)> = Injector::new();
     let pending = AtomicUsize::new(1);
-    injector.push(root.to_path_buf());
+    injector.push((to_extended_wide(root), 0));
 
-    let mut local_queues: Vec<Worker<PathBuf>> =
+    let mut local_queues: Vec<Worker<(Vec<u16>, usize)>> =
         (0..worker_cnt).map(|_| Worker::new_lifo()).collect();
     let stealers: Vec<_> = local_queues.iter().map(Worker::stealer).collect();
 
@@ -1369,7 +1171,6 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                     if raw_buf.len() < SCAN_U64S {
                         raw_buf.resize(SCAN_U64S, 0);
                     }
-                    let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
                     let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
                     let mut empty_spins = 0u32;
 
@@ -1389,7 +1190,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                             .and_then(Steal::success)
                         });
 
-                        let Some(cur) = task else {
+                        let Some((dir_wide, depth)) = task else {
                             if pend.load(Ordering::Acquire) == 0 {
                                 break;
                             }
@@ -1405,7 +1206,8 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                         };
                         empty_spins = 0;
 
-                        to_extended_wide_into(&cur, &mut dir_wide);
+                        let cur = wide_to_display_path(&dir_wide, keep_ext_prefix);
+                        let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
                         // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle closed before next iteration.
                         let handle = unsafe {
                             CreateFileW(
@@ -1424,6 +1226,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                             fallback_findfirst_into_sink(
                                 &cur,
                                 &dir_wide,
+                                depth,
                                 opts,
                                 is_refs,
                                 vol_serial,
@@ -1439,112 +1242,64 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                             let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle);
                         }
 
-                        let mut first_scan = true;
-                        let mut mode = NtDirQueryMode::Extd;
-                        let mut failed_unsupported = false;
-                        loop {
-                            let (has_entries, filled_len, unsupported) = nt_query_dir_batch(
-                                handle,
-                                &mut raw_buf[..SCAN_U64S],
-                                first_scan,
-                                mode,
-                            );
-                            if unsupported && mode == NtDirQueryMode::Extd {
-                                mode = NtDirQueryMode::Full;
-                                continue;
-                            }
-                            if unsupported {
-                                failed_unsupported = true;
-                            }
-                            if !has_entries {
-                                break;
-                            }
-                            first_scan = false;
-
-                            // SAFETY: `raw_buf` initialized `[u64; 8192]` with `filled_len <= SCAN_U64S * 8`.
-                            let byte_view = unsafe {
-                                std::slice::from_raw_parts(
-                                    raw_buf.as_ptr().cast::<u8>(),
-                                    filled_len,
-                                )
-                            };
-                            let mut offset = 0usize;
-                            while let Some(parsed) = decode_nt_dir_entry(byte_view, offset, mode) {
-                                let u16_count = parsed.name_u16.len();
-                                if u16_count > 0 {
-                                    let is_dot = (u16_count == 1 && parsed.name_u16[0] == 0x2e)
-                                        || (u16_count == 2
-                                            && parsed.name_u16[0] == 0x2e
-                                            && parsed.name_u16[1] == 0x2e);
-                                    if !is_dot
-                                        && !is_link_or_cloud_dehydrated(
-                                            parsed.attributes,
-                                            parsed.reparse_tag,
-                                        )
+                        let ok_nt =
+                            scan_dir_handle_nt(handle, &mut raw_buf[..SCAN_U64S], |parsed| {
+                                let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                                let (eff_logical, eff_phys) = if is_dir {
+                                    (0, 0)
+                                } else {
+                                    resolve_kernel_entry_sizes(
+                                        parsed.attributes,
+                                        parsed.reparse_tag,
+                                        parsed.end_of_file,
+                                        parsed.allocation_size,
+                                        opts.compute_physical,
+                                        opts.probe_wof_physical,
+                                        is_refs,
+                                        &dir_wide,
+                                        parsed.name_u16,
+                                        &mut child_wide,
+                                    )
+                                };
+                                let kentry = KernelEntryRef {
+                                    parent_dir: &cur,
+                                    parent_wide: &dir_wide,
+                                    name_u16: parsed.name_u16,
+                                    is_dir,
+                                    attributes: parsed.attributes,
+                                    reparse_tag: parsed.reparse_tag,
+                                    logical_eof: eff_logical,
+                                    allocation_size: parsed.allocation_size,
+                                    physical_bytes: eff_phys,
+                                    last_write_ft: parsed.write_ft,
+                                    file_id_128: parsed.file_id_128,
+                                    volume_serial: vol_serial,
+                                };
+                                if is_dir {
+                                    if can_descend
+                                        && sink.should_enter_dir(&mut local_state, &kentry)
                                     {
-                                        let is_dir =
-                                            (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                                        let (eff_logical, eff_phys) = if is_dir {
-                                            (0, 0)
-                                        } else {
-                                            resolve_kernel_entry_sizes(
-                                                parsed.attributes,
-                                                parsed.reparse_tag,
-                                                parsed.end_of_file,
-                                                parsed.allocation_size,
-                                                opts.compute_physical,
-                                                opts.probe_wof_physical,
-                                                is_refs,
-                                                &dir_wide,
-                                                parsed.name_u16,
-                                                &mut child_wide,
-                                            )
-                                        };
-                                        let kentry = KernelEntryRef {
-                                            parent_dir: &cur,
-                                            parent_wide: &dir_wide,
-                                            name_u16: parsed.name_u16,
-                                            is_dir,
-                                            attributes: parsed.attributes,
-                                            reparse_tag: parsed.reparse_tag,
-                                            logical_eof: eff_logical,
-                                            allocation_size: parsed.allocation_size,
-                                            physical_bytes: eff_phys,
-                                            last_write_ft: parsed.write_ft,
-                                            file_id_128: parsed.file_id_128,
-                                            volume_serial: vol_serial,
-                                        };
-                                        if is_dir {
-                                            if sink.should_enter_dir(&mut local_state, &kentry) {
-                                                let nm = crate::simd_utf16::utf16_decode_orig_lossy(
-                                                    parsed.name_u16,
-                                                );
-                                                pend.fetch_add(1, Ordering::AcqRel);
-                                                local_q.push(cur.join(nm));
-                                            }
-                                        } else {
-                                            sink.on_file(&mut local_state, &kentry);
-                                        }
+                                        append_child_extended_wide(
+                                            &dir_wide,
+                                            parsed.name_u16,
+                                            &mut child_wide,
+                                        );
+                                        pend.fetch_add(1, Ordering::AcqRel);
+                                        local_q.push((child_wide.clone(), depth + 1));
                                     }
+                                } else {
+                                    sink.on_file(&mut local_state, &kentry);
                                 }
-                                if parsed.next_offset == 0 {
-                                    break;
-                                }
-                                let next = offset.saturating_add(parsed.next_offset);
-                                if next <= offset || next >= filled_len {
-                                    break;
-                                }
-                                offset = next;
-                            }
-                        }
+                            });
                         // SAFETY: valid directory handle opened above.
                         unsafe {
                             let _ = CloseHandle(handle);
                         }
-                        if failed_unsupported {
+                        if !ok_nt {
                             fallback_findfirst_into_sink(
                                 &cur,
                                 &dir_wide,
+                                depth,
                                 opts,
                                 is_refs,
                                 vol_serial,
@@ -1614,7 +1369,7 @@ impl DirVisitSink for FileCollectSink<'_> {
 #[derive(Default)]
 struct ParallelStatsLocal {
     stats: DirStats,
-    seen_ids: Vec<(u128, u64)>,
+    seen_ids: Vec<(u128, u64, u64)>,
 }
 
 struct ParallelStatsSink {
@@ -1638,7 +1393,9 @@ impl DirVisitSink for ParallelStatsSink {
             && entry.file_id_128 != u128::from(u64::MAX)
             && local.seen_ids.len() < self.max_tracked_file_ids
         {
-            local.seen_ids.push((entry.file_id_128, entry.logical_eof));
+            local
+                .seen_ids
+                .push((entry.file_id_128, entry.logical_eof, entry.physical_bytes));
         }
         local.stats.logical_bytes = local.stats.logical_bytes.saturating_add(entry.logical_eof);
         if self.compute_physical {
@@ -1666,7 +1423,7 @@ impl DirVisitSink for ParallelStatsSink {
                 total.physical_bytes = total.physical_bytes.saturating_add(l.stats.physical_bytes);
                 total.max_write_ft = total.max_write_ft.max(l.stats.max_write_ft);
                 total.file_count = total.file_count.saturating_add(l.stats.file_count);
-                for &(fid, sz) in &l.seen_ids {
+                for &(fid, sz, phys) in &l.seen_ids {
                     if seen.len() >= self.max_tracked_file_ids {
                         break;
                     }
@@ -1675,7 +1432,7 @@ impl DirVisitSink for ParallelStatsSink {
                         total.hardlink_saved_bytes = total.hardlink_saved_bytes.saturating_add(sz);
                         total.logical_bytes = total.logical_bytes.saturating_sub(sz);
                         if self.compute_physical {
-                            total.physical_bytes = total.physical_bytes.saturating_sub(sz);
+                            total.physical_bytes = total.physical_bytes.saturating_sub(phys);
                         }
                     }
                 }
@@ -1716,6 +1473,7 @@ pub fn walk_files_worksteal(
             probe_wof_physical: false,
             dedup_hardlinks: false,
             max_tracked_file_ids: 0,
+            max_depth: None,
         },
         eff_workers,
         bg_priority,
@@ -1746,12 +1504,25 @@ pub fn get_dir_stats_parallel(root: &Path, compute_physical: bool) -> DirStats {
             probe_wof_physical: compute_physical,
             dedup_hardlinks: true,
             max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
+            max_depth: None,
         },
         workers,
         bg_priority,
         &sink,
     );
     sink.out.into_inner().unwrap_or_default()
+}
+
+#[inline]
+fn query_win32_attrs(path: &Path) -> Option<u32> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut wide = maint_core::global_u16_scratch_pool().acquire();
+    to_extended_wide_into(path, &mut wide);
+    // SAFETY: `wide` is NUL-terminated UTF-16 path.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
 }
 
 /// Read-only `maint_core::pal::FileSystemPort` backed directly by `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation`),
@@ -1761,15 +1532,15 @@ pub struct Win32KernelFsPort;
 
 impl maint_core::pal::FileSystemPort for Win32KernelFsPort {
     fn exists(&self, path: &Path) -> bool {
-        path.exists()
+        query_win32_attrs(path).is_some()
     }
 
     fn is_dir(&self, path: &Path) -> bool {
-        path.is_dir()
+        query_win32_attrs(path).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) != 0)
     }
 
     fn is_file(&self, path: &Path) -> bool {
-        path.is_file()
+        query_win32_attrs(path).is_some_and(|a| (a & FILE_ATTRIBUTE_DIRECTORY) == 0)
     }
 
     fn read_to_string(&self, path: &Path) -> Result<String> {
@@ -1782,24 +1553,6 @@ impl maint_core::pal::FileSystemPort for Win32KernelFsPort {
     fn read_dir_entries(&self, path: &Path) -> Result<Vec<maint_core::pal::DirEntryMeta>> {
         let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
         to_extended_wide_into(path, &mut dir_wide);
-        // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle closed cleanly below.
-        let handle = unsafe {
-            CreateFileW(
-                dir_wide.as_ptr(),
-                FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS
-                    | FILE_FLAG_SEQUENTIAL_SCAN
-                    | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return maint_core::pal::StdFileSystemPort.read_dir_entries(path);
-        }
-        let _guard = OwnedWinHandle(handle);
         let is_refs = is_refs_volume_path(path);
         const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
         let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
@@ -1808,78 +1561,36 @@ impl maint_core::pal::FileSystemPort for Win32KernelFsPort {
         }
         let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
         let mut out = Vec::new();
-        let mut first_scan = true;
-        let mut mode = NtDirQueryMode::Extd;
-        let mut failed_unsupported = false;
-
-        loop {
-            let (has_entries, filled_len, unsupported) =
-                nt_query_dir_batch(handle, &mut raw_buf[..SCAN_U64S], first_scan, mode);
-            if unsupported && mode == NtDirQueryMode::Extd {
-                mode = NtDirQueryMode::Full;
-                continue;
-            }
-            if unsupported {
-                failed_unsupported = true;
-            }
-            if !has_entries {
-                break;
-            }
-            first_scan = false;
-
-            // SAFETY: `raw_buf` initialized up to `filled_len` bytes.
-            let byte_view =
-                unsafe { std::slice::from_raw_parts(raw_buf.as_ptr().cast::<u8>(), filled_len) };
-            let mut offset = 0usize;
-            while let Some(parsed) = decode_nt_dir_entry(byte_view, offset, mode) {
-                let u16_count = parsed.name_u16.len();
-                if u16_count > 0 {
-                    let is_dot = (u16_count == 1 && parsed.name_u16[0] == 0x2e)
-                        || (u16_count == 2
-                            && parsed.name_u16[0] == 0x2e
-                            && parsed.name_u16[1] == 0x2e);
-                    if !is_dot
-                        && !is_link_or_cloud_dehydrated(parsed.attributes, parsed.reparse_tag)
-                    {
-                        let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                        let (eff_log, eff_phys) = if is_dir {
-                            (0, 0)
-                        } else {
-                            resolve_kernel_entry_sizes(
-                                parsed.attributes,
-                                parsed.reparse_tag,
-                                parsed.end_of_file,
-                                parsed.allocation_size,
-                                true,
-                                true,
-                                is_refs,
-                                &dir_wide,
-                                parsed.name_u16,
-                                &mut child_wide,
-                            )
-                        };
-                        out.push(maint_core::pal::DirEntryMeta {
-                            name: crate::simd_utf16::utf16_decode_orig_lossy(parsed.name_u16),
-                            is_dir,
-                            size_bytes: eff_log,
-                            modified_utc: filetime_to_datetime_utc(parsed.write_ft),
-                            physical_bytes: (!is_dir).then_some(eff_phys),
-                            file_attributes: parsed.attributes,
-                            file_id_128: parsed.file_id_128,
-                        });
-                    }
-                }
-                if parsed.next_offset == 0 {
-                    break;
-                }
-                let next = offset.saturating_add(parsed.next_offset);
-                if next <= offset || next >= filled_len {
-                    break;
-                }
-                offset = next;
-            }
-        }
-        if failed_unsupported {
+        let ok_nt =
+            for_each_nt_dir_entry_with_scratch(&dir_wide, &mut raw_buf[..SCAN_U64S], |parsed| {
+                let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                let (eff_log, eff_phys) = if is_dir {
+                    (0, 0)
+                } else {
+                    resolve_kernel_entry_sizes(
+                        parsed.attributes,
+                        parsed.reparse_tag,
+                        parsed.end_of_file,
+                        parsed.allocation_size,
+                        true,
+                        true,
+                        is_refs,
+                        &dir_wide,
+                        parsed.name_u16,
+                        &mut child_wide,
+                    )
+                };
+                out.push(maint_core::pal::DirEntryMeta {
+                    name: crate::simd_utf16::utf16_decode_orig_lossy(parsed.name_u16),
+                    is_dir,
+                    size_bytes: eff_log,
+                    modified_utc: filetime_to_datetime_utc(parsed.write_ft),
+                    physical_bytes: (!is_dir).then_some(eff_phys),
+                    file_attributes: parsed.attributes,
+                    file_id_128: parsed.file_id_128,
+                });
+            });
+        if !ok_nt {
             return maint_core::pal::StdFileSystemPort.read_dir_entries(path);
         }
         Ok(out)
@@ -2524,32 +2235,16 @@ pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
     is_ntfs_or_wof_compressed_with_attrs(path, None)
 }
 
-fn lexically_normalize_abs(path: &Path) -> std::io::Result<PathBuf> {
+/// Schedule a locked file or empty directory for deletion on the next Windows reboot
+/// via `MoveFileExW(..., NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`.
+pub fn schedule_delete_on_reboot(path: &Path) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cannot schedule empty path for deletion",
         ));
     }
-    let abs = std::path::absolute(path)?;
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::Prefix(_) | std::path::Component::RootDir => out.push(comp),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                let _ = out.pop();
-            }
-            std::path::Component::Normal(seg) => out.push(seg),
-        }
-    }
-    Ok(out)
-}
-
-/// Schedule a locked file or empty directory for deletion on the next Windows reboot
-/// via `MoveFileExW(..., NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`.
-pub fn schedule_delete_on_reboot(path: &Path) -> std::io::Result<()> {
-    let norm = lexically_normalize_abs(path)?;
+    let norm = maint_core::lexically_normalize_abs(path)?;
     let wide = to_extended_wide(&norm);
     // SAFETY: `wide` is NUL-terminated UTF-16 path; `lpNewFileName` is NULL for `MOVEFILE_DELAY_UNTIL_REBOOT`.
     let ok = unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
@@ -3551,6 +3246,7 @@ mod tests {
                 probe_wof_physical: false,
                 dedup_hardlinks: false,
                 max_tracked_file_ids: 1024,
+                max_depth: None,
             },
         );
         let dedup = get_dir_stats_kernel(
@@ -3560,6 +3256,7 @@ mod tests {
                 probe_wof_physical: false,
                 dedup_hardlinks: true,
                 max_tracked_file_ids: 1024,
+                max_depth: None,
             },
         );
         assert_eq!(no_dedup.file_count, 2);
@@ -3665,6 +3362,7 @@ mod tests {
                         probe_wof_physical: false,
                         dedup_hardlinks: true,
                         max_tracked_file_ids: 64,
+                        max_depth: None,
                     },
                 );
                 assert_eq!(st.file_count, 2);
@@ -3742,11 +3440,31 @@ mod tests {
             assert_eq!(st.logical_bytes, 16_896);
             assert!(st.physical_bytes > 0);
             use maint_core::pal::FileSystemPort;
+            assert!(Win32KernelFsPort.exists(&deep));
+            assert!(Win32KernelFsPort.is_dir(&deep));
+            assert!(Win32KernelFsPort.is_file(&p1));
             if let Ok(entries) = Win32KernelFsPort.read_dir_entries(&deep) {
                 assert!(entries
                     .iter()
                     .any(|e| e.name == "large.bin" && e.physical_bytes.is_some()));
             }
+            let d0 = get_dir_stats_kernel(
+                td.path(),
+                KernelDirScanOpts {
+                    max_depth: Some(0),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(d0.file_count, 0);
+            let d1 = get_dir_stats_kernel(
+                td.path(),
+                KernelDirScanOpts {
+                    max_depth: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(d1.file_count, 1);
+            assert_eq!(d1.logical_bytes, 512);
         }
     }
 }

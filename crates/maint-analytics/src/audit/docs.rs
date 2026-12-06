@@ -1,12 +1,14 @@
 use maint_core::config::DocsContractCfg;
 use maint_core::error::Result;
 use maint_core::pool::cached_ports_config;
+use maint_core::FastHashSet;
+use maint_win32::filesystem_ntfs::{
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+};
 use regex::Regex;
 use serde::Serialize;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 struct DocsRegexes {
     date: &'static Regex,
@@ -126,7 +128,7 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         .map(|c| c.history_file.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(maint_core::config::catalog::DEFAULT_HISTORY_DOC_REL);
-    let mut hist_defined: HashSet<String> = HashSet::new();
+    let mut hist_defined: FastHashSet<String> = FastHashSet::default();
     let hist_path = setup_dir.join(hist_rel);
     if let Ok(hraw) = fs::read_to_string(&hist_path) {
         if let Some(rx) = hist_row_rx {
@@ -162,15 +164,49 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         }
         let docs_dir = root_dir.join(maint_core::config::catalog::DIR_DOCS);
         if docs_dir.is_dir() {
-            for ent in WalkDir::new(&docs_dir).max_depth(2).into_iter().flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+            struct DocsWalkSink {
+                out: std::sync::Mutex<Vec<PathBuf>>,
+            }
+            impl DirVisitSink for DocsWalkSink {
+                type Local = Vec<PathBuf>;
+                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                    use std::os::windows::ffi::OsStringExt;
+                    let p = entry
+                        .parent_dir
+                        .join(std::ffi::OsString::from_wide(entry.name_u16));
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                        local.push(p);
+                    }
+                }
+                fn merge(&self, locals: Vec<Self::Local>) {
+                    if let Ok(mut g) = self.out.lock() {
+                        for l in locals {
+                            g.extend(l);
+                        }
+                    }
+                }
+            }
+            let sink = DocsWalkSink {
+                out: std::sync::Mutex::new(Vec::new()),
+            };
+            walk_kernel_tree_with(
+                &docs_dir,
+                KernelDirScanOpts {
+                    max_depth: Some(1),
+                    ..Default::default()
+                },
+                1,
+                false,
+                &sink,
+            );
+            if let Ok(files) = sink.out.into_inner() {
+                for p in files {
                     let rel = p
                         .strip_prefix(root_dir)
-                        .unwrap_or(p)
+                        .unwrap_or(&p)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    targets.push((is_setup, root_dir.to_path_buf(), p.to_path_buf(), rel));
+                    targets.push((is_setup, root_dir.to_path_buf(), p, rel));
                 }
             }
         }

@@ -1,7 +1,6 @@
 pub mod audit;
 pub mod audit_findings;
 pub mod autogc;
-pub mod charts;
 pub mod clean;
 pub mod clean_catalog;
 pub mod compute_guard;
@@ -39,7 +38,6 @@ pub mod wsl_clean;
 
 #[cfg(all(test, feature = "sqlite-sessions"))]
 mod tests {
-    use super::charts::{ascii_bar, ascii_line_chart, quantile, AsciiLineChartOpts};
     use super::gc::{gc_clean_category_name, gc_drive_key, write_maint_gc_event, GcLedgerEvent};
     use super::memcache::save_maint_runtime_trend_entry;
     use super::sessions_core::{
@@ -48,27 +46,15 @@ mod tests {
     };
     use super::usage_ledger::{build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats};
     use maint_core::config::WorkspaceAliasCfg;
+    use maint_core::math::quantile;
     use serde_json::json;
     use tempfile::tempdir;
 
     #[test]
-    fn quantile_and_ascii_charts_behave_deterministically() {
+    fn quantile_behaves_deterministically() {
         assert_eq!(quantile(&[10.0, 20.0, 30.0, 40.0], 0.10), Some(13.0));
-        assert_eq!(ascii_bar(50.0, 100.0, 10), "█████·····");
-        let labels = vec!["10h".to_owned(), "11h".to_owned()];
-        let vals = vec![50.0, 80.0];
-        let lines = ascii_line_chart(&AsciiLineChartOpts {
-            title: "TestChart",
-            labels: &labels,
-            values: &vals,
-            unit: "%",
-            min_val: 0.0,
-            threshold_val: Some(70.0),
-            threshold_label: "WARN",
-            height: 5,
-        });
-        assert!(lines.len() >= 7);
-        assert!(lines[0].contains("TestChart"));
+        assert_eq!(quantile(&[], 0.5), None);
+        assert_eq!(quantile(&[42.0], 0.95), Some(42.0));
     }
 
     #[test]

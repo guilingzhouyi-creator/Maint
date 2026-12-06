@@ -1,9 +1,9 @@
 use super::redact::{redact_secret_text, rxs, CompactTurn};
-use crate::charts::parse_utc_flex;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use maint_core::config::{expand_env_vars, Policy, WorkspaceAliasCfg};
 use maint_core::error::Result;
+use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::percent_decode;
 pub use maint_core::redaction::sha1_hex;
 use maint_core::redaction::sha1_hex8;

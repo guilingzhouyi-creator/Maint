@@ -6,15 +6,16 @@ use chrono::Utc;
 use fastcdc::v2020::FastCDC;
 use maint_core::config::{ArchiveVaultCfg, OutPaths};
 use maint_core::error::{MaintError, Result};
-use maint_core::sha256_hex_bytes;
 use maint_core::sync::{sha256_bytes_raw, write_atomic_bytes};
+use maint_core::{sha256_hex_bytes, FastHashMap};
+use maint_win32::filesystem_ntfs::{
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const PACK_MAGIC: &[u8; 8] = b"MAINTPK1";
 
@@ -108,16 +109,40 @@ fn collect_source_files(sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "dir".to_owned());
-            for ent in WalkDir::new(src).follow_links(false).into_iter().flatten() {
-                if !ent.file_type().is_file() {
-                    continue;
+            struct CollectSink<'a> {
+                src: &'a Path,
+                base_name: &'a str,
+                out: std::sync::Mutex<Vec<(PathBuf, String)>>,
+            }
+            impl DirVisitSink for CollectSink<'_> {
+                type Local = Vec<(PathBuf, String)>;
+                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                    use std::os::windows::ffi::OsStringExt;
+                    let p = entry
+                        .parent_dir
+                        .join(std::ffi::OsString::from_wide(entry.name_u16));
+                    let rel_sub = p
+                        .strip_prefix(self.src)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    local.push((p, format!("{}/{rel_sub}", self.base_name)));
                 }
-                let p = ent.path().to_path_buf();
-                let rel_sub = p
-                    .strip_prefix(src)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                out.push((p, format!("{base_name}/{rel_sub}")));
+                fn merge(&self, locals: Vec<Self::Local>) {
+                    if let Ok(mut g) = self.out.lock() {
+                        for l in locals {
+                            g.extend(l);
+                        }
+                    }
+                }
+            }
+            let sink = CollectSink {
+                src,
+                base_name: &base_name,
+                out: std::sync::Mutex::new(Vec::new()),
+            };
+            walk_kernel_tree_with(src, KernelDirScanOpts::default(), 1, false, &sink);
+            if let Ok(collected) = sink.out.into_inner() {
+                out.extend(collected);
             }
         }
     }
@@ -308,7 +333,7 @@ where
         }
     }
 
-    let mut chunk_index_by_hash: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut chunk_index_by_hash: FastHashMap<[u8; 32], usize> = FastHashMap::default();
     let mut unique_chunks: Vec<u8> = Vec::new();
     let mut chunk_sizes: Vec<usize> = Vec::new();
     let mut packed_entries: Vec<PackedFileEntry> = Vec::with_capacity(files.len());
@@ -452,13 +477,32 @@ where
             }
         }
         for src in sources {
-            if src.is_dir()
-                && WalkDir::new(src)
-                    .into_iter()
-                    .flatten()
-                    .all(|e| e.file_type().is_dir())
-            {
-                let _ = fs::remove_dir_all(src);
+            if src.is_dir() {
+                struct HasFileSink {
+                    has_file: std::sync::atomic::AtomicBool,
+                }
+                impl DirVisitSink for HasFileSink {
+                    type Local = ();
+                    fn should_enter_dir(
+                        &self,
+                        _local: &mut Self::Local,
+                        _entry: &KernelEntryRef<'_>,
+                    ) -> bool {
+                        !self.has_file.load(std::sync::atomic::Ordering::Relaxed)
+                    }
+                    fn on_file(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) {
+                        self.has_file
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    fn merge(&self, _locals: Vec<Self::Local>) {}
+                }
+                let sink = HasFileSink {
+                    has_file: std::sync::atomic::AtomicBool::new(false),
+                };
+                walk_kernel_tree_with(src, KernelDirScanOpts::default(), 1, false, &sink);
+                if !sink.has_file.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = fs::remove_dir_all(src);
+                }
             }
         }
         con.execute(

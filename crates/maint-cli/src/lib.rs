@@ -21,7 +21,6 @@ mod ops_migrate;
 mod ops_release;
 mod ops_tasks;
 mod ops_verify;
-mod plan_engine;
 mod protocol;
 mod uac_worker;
 #[cfg(feature = "dev-ops")]

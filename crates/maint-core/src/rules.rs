@@ -904,6 +904,82 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
     pi == pat.len()
 }
 
+/// Case-insensitive relative-path wildcard matcher supporting `*`, `?`, and `**/` zero-or-more segments.
+#[must_use]
+pub fn glob_match_relpath_ci(pattern: &str, text: &str) -> bool {
+    let p_norm = pattern.trim().replace('\\', "/").to_ascii_lowercase();
+    if p_norm.is_empty() {
+        return false;
+    }
+    let t_norm = text.trim().replace('\\', "/").to_ascii_lowercase();
+    if p_norm.is_ascii() && t_norm.is_ascii() {
+        let pb = p_norm.as_bytes();
+        let tb = t_norm.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_p, mut star_t) = (None, 0usize);
+        while ti < tb.len() {
+            if pi < pb.len() && (pb[pi] == b'?' || pb[pi] == tb[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < pb.len() && pb[pi] == b'*' {
+                while pi < pb.len() && pb[pi] == b'*' {
+                    pi += 1;
+                }
+                if pi < pb.len() && pb[pi] == b'/' {
+                    star_p = Some(pi);
+                    star_t = ti;
+                    pi += 1;
+                } else {
+                    star_p = Some(pi);
+                    star_t = ti;
+                }
+            } else if let Some(sp) = star_p {
+                pi = sp;
+                star_t += 1;
+                ti = star_t;
+            } else {
+                return false;
+            }
+        }
+        while pi < pb.len() && (pb[pi] == b'*' || pb[pi] == b'/') {
+            pi += 1;
+        }
+        return pi == pb.len();
+    }
+    let pb: Vec<char> = p_norm.chars().collect();
+    let tb: Vec<char> = t_norm.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == '?' || pb[pi] == tb[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pb.len() && pb[pi] == '*' {
+            while pi < pb.len() && pb[pi] == '*' {
+                pi += 1;
+            }
+            if pi < pb.len() && pb[pi] == '/' {
+                star_p = Some(pi);
+                star_t = ti;
+                pi += 1;
+            } else {
+                star_p = Some(pi);
+                star_t = ti;
+            }
+        } else if let Some(sp) = star_p {
+            pi = sp;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && (pb[pi] == '*' || pb[pi] == '/') {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
 /// Evaluate `detectPaths` prerequisites: empty means always active; otherwise at least one resolved anchor must exist.
 #[must_use]
 pub fn should_activate_rule_detect(

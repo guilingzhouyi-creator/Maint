@@ -7,40 +7,107 @@ fn ensure_ok_true(mut val: Value) -> Value {
     val
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MaintainArgs {
+    action: Option<String>,
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+    categories: Option<Vec<String>>,
+    only_zones: Option<Vec<String>>,
+    all_safe: Option<bool>,
+    auto_compact_cold: Option<bool>,
+    include_dormant_scan: Option<bool>,
+    force_cargo_sweep: Option<bool>,
+    compact_only: Option<bool>,
+    ignore_boot_quiet: Option<bool>,
+    ignore_hw_guard: Option<bool>,
+    all_zones: Option<bool>,
+    include_wsl: Option<bool>,
+    watermark_mode: Option<String>,
+    yellow_gb: Option<f64>,
+    red_gb: Option<f64>,
+    yellow_pct: Option<f64>,
+    red_pct: Option<f64>,
+    path: Option<String>,
+    min_kb: Option<u64>,
+    algo: Option<String>,
+    mode: Option<String>,
+    scan_backend: Option<String>,
+    max_groups_reported: Option<u64>,
+    max_temp_days: Option<i64>,
+    reason: Option<String>,
+    force_memcache_report: Option<bool>,
+    force_log_distill: Option<bool>,
+    skip_wsl: Option<bool>,
+    wsl_only: Option<bool>,
+    inference_only: Option<bool>,
+    immediate_if_idle: Option<bool>,
+    agent: Option<String>,
+    session_id: Option<String>,
+    archive_id: Option<String>,
+    query: Option<String>,
+    sources: Option<Vec<String>>,
+    skip_magpie: Option<bool>,
+    full_ledger_sync: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[cfg_attr(not(feature = "telemetry-digest"), allow(dead_code))]
+#[serde(default, rename_all = "camelCase")]
+struct ReportsArgs {
+    kind: Option<String>,
+    section: Option<String>,
+    limit: Option<u64>,
+    hours: Option<i64>,
+    compact: Option<bool>,
+    domain: Option<String>,
+    level: Option<String>,
+    component: Option<String>,
+    op_id: Option<String>,
+    include_external: Option<bool>,
+    include_live: Option<bool>,
+    sync_history: Option<bool>,
+    query: Option<String>,
+    agent: Option<String>,
+    window: Option<String>,
+    days: Option<f64>,
+    from_utc: Option<String>,
+    to_utc: Option<String>,
+    bucket: Option<String>,
+    tz_offset_minutes: Option<i64>,
+    refresh: Option<bool>,
+    push: Option<bool>,
+}
+
 pub(super) fn handle_maint_maintain(
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
-    let action = opt_str(args, "action")?
+    let parsed: MaintainArgs = parse_typed_args(args)?;
+    let action = parsed
+        .action
+        .as_deref()
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing action".to_owned()))?;
-    let dry_run = opt_bool(args, "dryRun")?.unwrap_or(default_dry_run);
-    let approve = opt_bool(args, "approve")?.unwrap_or(false);
+    let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+    let approve = parsed.approve.unwrap_or(false);
     let allow_mut = !dry_run && approve;
 
     match action {
         "autogc" => {
-            let categories = opt_str_array(args, "categories")?;
-            let only_zone_ids: Vec<String> = match args.get("onlyZones") {
-                Some(v) if !v.is_null() => {
-                    let arr = v.as_array().ok_or_else(|| {
-                        DispatchErr::Protocol(-32602, "`onlyZones` must be an array".to_owned())
-                    })?;
+            let categories = parsed.categories.unwrap_or_default();
+            let only_zone_ids: Vec<String> = match parsed.only_zones {
+                Some(arr) if !arr.is_empty() => {
                     let pol_cur = maint_core::pool::global_policy_pool()
                         .snapshot_for(main_dir)?
                         .policy;
                     let valid_zones = effective_recognition_zones(&pol_cur);
-                    let mut parsed = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let raw = item.as_str().ok_or_else(|| {
-                            DispatchErr::Protocol(
-                                -32602,
-                                "`onlyZones` elements must be strings".to_owned(),
-                            )
-                        })?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for raw in arr {
                         let norm = raw.trim().to_ascii_lowercase();
-                        let known = maint_analytics::scan_zones::ScanZone::from_id(raw).is_some()
+                        let known = maint_analytics::scan_zones::ScanZone::from_id(&raw).is_some()
                             || valid_zones.iter().any(|z| z.id.eq_ignore_ascii_case(&norm));
                         if !known {
                             return Err(DispatchErr::Protocol(
@@ -48,32 +115,31 @@ pub(super) fn handle_maint_maintain(
                                 format!("unknown scan zone `{raw}`"),
                             ));
                         }
-                        parsed.push(norm);
+                        out.push(norm);
                     }
-                    parsed
+                    out
                 }
                 _ => Vec::new(),
             };
             let mut opts = AutoGcOpts::new(main_dir);
             opts.out_dir_override = Some(out_dir);
             opts.approve = allow_mut;
-            opts.auto_safe_tier1 = allow_mut && opt_bool(args, "allSafe")?.unwrap_or(true);
-            opts.auto_compact_cold =
-                allow_mut && opt_bool(args, "autoCompactCold")?.unwrap_or(false);
-            opts.include_dormant_scan = opt_bool(args, "includeDormantScan")?.unwrap_or(false);
-            opts.force_cargo_sweep = opt_bool(args, "forceCargoSweep")?.unwrap_or(false);
-            opts.compact_only = opt_bool(args, "compactOnly")?.unwrap_or(false);
-            opts.ignore_boot_quiet = opt_bool(args, "ignoreBootQuiet")?.unwrap_or(false);
-            opts.ignore_hw_guard = opt_bool(args, "ignoreHwGuard")?.unwrap_or(false);
+            opts.auto_safe_tier1 = allow_mut && parsed.all_safe.unwrap_or(true);
+            opts.auto_compact_cold = allow_mut && parsed.auto_compact_cold.unwrap_or(false);
+            opts.include_dormant_scan = parsed.include_dormant_scan.unwrap_or(false);
+            opts.force_cargo_sweep = parsed.force_cargo_sweep.unwrap_or(false);
+            opts.compact_only = parsed.compact_only.unwrap_or(false);
+            opts.ignore_boot_quiet = parsed.ignore_boot_quiet.unwrap_or(false);
+            opts.ignore_hw_guard = parsed.ignore_hw_guard.unwrap_or(false);
             opts.categories = categories;
             opts.only_zone_ids = only_zone_ids;
-            opts.all_zones = opt_bool(args, "allZones")?.unwrap_or(false);
-            opts.include_wsl = opt_bool(args, "includeWsl")?.unwrap_or(false);
-            opts.watermark_mode_override = opt_str(args, "watermarkMode")?;
-            opts.yellow_gb_override = opt_f64(args, "yellowGb")?;
-            opts.red_gb_override = opt_f64(args, "redGb")?;
-            opts.yellow_pct_override = opt_f64(args, "yellowPct")?;
-            opts.red_pct_override = opt_f64(args, "redPct")?;
+            opts.all_zones = parsed.all_zones.unwrap_or(false);
+            opts.include_wsl = parsed.include_wsl.unwrap_or(false);
+            opts.watermark_mode_override = parsed.watermark_mode.as_deref();
+            opts.yellow_gb_override = parsed.yellow_gb;
+            opts.red_gb_override = parsed.red_gb;
+            opts.yellow_pct_override = parsed.yellow_pct;
+            opts.red_pct_override = parsed.red_pct;
             opts.dry_run = !allow_mut;
             let res = run_auto_gc(&opts)?;
             let reclaimed_mb: f64 = res.executed.iter().map(|e| e.reclaimed_mb).sum();
@@ -95,9 +161,9 @@ pub(super) fn handle_maint_maintain(
             if allow_mut {
                 pol.require_mutation_safelist()?;
             }
-            let scan_root = args
-                .get("path")
-                .and_then(Value::as_str)
+            let scan_root = parsed
+                .path
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| PathBuf::from(expand_env_vars(s)))
@@ -108,11 +174,11 @@ pub(super) fn handle_maint_maintain(
                         "missing `path` (and no Dev Drive configured)".to_owned(),
                     )
                 })?;
-            let min_kb = opt_u64(args, "minKb")?.unwrap_or(64);
-            let algo = DedupAlgo::from_str_opt(opt_str(args, "algo")?);
+            let min_kb = parsed.min_kb.unwrap_or(64);
+            let algo = DedupAlgo::from_str_opt(parsed.algo.as_deref());
             let requested_mode =
-                DedupExecutionMode::from_str_opt(opt_str(args, "mode")?.or(Some("auto_by_volume")));
-            let scan_backend = match opt_str(args, "scanBackend")?.unwrap_or("auto") {
+                DedupExecutionMode::from_str_opt(parsed.mode.as_deref().or(Some("auto_by_volume")));
+            let scan_backend = match parsed.scan_backend.as_deref().unwrap_or("auto") {
                 "auto" => maint_win32::VolumeScanBackend::Auto,
                 "mft" => maint_win32::VolumeScanBackend::MftUsnEnum,
                 "worksteal" => maint_win32::VolumeScanBackend::WorkstealDirWalk,
@@ -128,7 +194,7 @@ pub(super) fn handle_maint_maintain(
             } else {
                 DedupExecutionMode::DryRun
             };
-            let max_groups = opt_u64(args, "maxGroupsReported")?.unwrap_or(50) as usize;
+            let max_groups = parsed.max_groups_reported.unwrap_or(50) as usize;
             let rep = run_dedup(
                 &pol,
                 &DedupOpts {
@@ -137,7 +203,7 @@ pub(super) fn handle_maint_maintain(
                     refs_clone: eff_mode == DedupExecutionMode::RefsClone,
                     execution_mode: eff_mode,
                     dry_run: !allow_mut,
-                    ignore_hw_guard: opt_bool(args, "ignoreHwGuard")?.unwrap_or(false),
+                    ignore_hw_guard: parsed.ignore_hw_guard.unwrap_or(false),
                     cache_dir: Some(OutPaths::new(out_dir).state_dir()),
                     algo,
                     scan_backend,
@@ -148,13 +214,13 @@ pub(super) fn handle_maint_maintain(
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "clean" => {
-            let raw_cats = opt_str_array(args, "categories")?;
+            let raw_cats = parsed.categories.unwrap_or_default();
             let categories = if raw_cats.is_empty() {
                 vec!["A1".to_owned(), "A3".to_owned()]
             } else {
                 raw_cats
             };
-            let max_temp_days = opt_i64(args, "maxTempDays")?.unwrap_or(7).max(0);
+            let max_temp_days = parsed.max_temp_days.unwrap_or(7).max(0);
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
@@ -162,39 +228,37 @@ pub(super) fn handle_maint_maintain(
                 paths: Vec::new(),
                 approve: allow_mut,
                 max_temp_days,
-                include_wsl: opt_bool(args, "includeWsl")?.unwrap_or(false),
+                include_wsl: parsed.include_wsl.unwrap_or(false),
             })?;
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "governor" => {
-            let reason = opt_str(args, "reason")?.unwrap_or("mcp").to_owned();
+            let reason = parsed.reason.as_deref().unwrap_or("mcp");
             let rep = run_runtime_governor(&GovernorOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
-                reason: &reason,
+                reason,
                 dry_run: !allow_mut,
-                force_memcache_report: opt_bool(args, "forceMemcacheReport")?.unwrap_or(false),
-                force_log_distill: opt_bool(args, "forceLogDistill")?.unwrap_or(false),
-                skip_wsl: opt_bool(args, "skipWsl")?.unwrap_or(false),
-                wsl_only: opt_bool(args, "wslOnly")?.unwrap_or(false),
-                inference_only: opt_bool(args, "inferenceOnly")?.unwrap_or(false),
-                immediate_if_idle: opt_bool(args, "immediateIfIdle")?.unwrap_or(false),
+                force_memcache_report: parsed.force_memcache_report.unwrap_or(false),
+                force_log_distill: parsed.force_log_distill.unwrap_or(false),
+                skip_wsl: parsed.skip_wsl.unwrap_or(false),
+                wsl_only: parsed.wsl_only.unwrap_or(false),
+                inference_only: parsed.inference_only.unwrap_or(false),
+                immediate_if_idle: parsed.immediate_if_idle.unwrap_or(false),
             })?;
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "distill" => {
-            let mode = opt_str(args, "mode")?.unwrap_or("audit");
+            let mode = parsed.mode.as_deref().unwrap_or("audit");
             let policy = maint_core::pool::global_policy_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             if matches!(mode, "export-ir" | "seal" | "restore") {
-                let agent = opt_str(args, "agent")?;
-                let session_id = opt_str(args, "sessionId")?;
-                let archive_id = opt_str(args, "archiveId")?;
-                let query = opt_str(args, "query")?;
-                let sources: Vec<PathBuf> = opt_str_array(args, "sources")?
+                let sources: Vec<PathBuf> = parsed
+                    .sources
+                    .unwrap_or_default()
                     .into_iter()
                     .map(PathBuf::from)
                     .collect();
@@ -202,10 +266,10 @@ pub(super) fn handle_maint_maintain(
                     out_dir,
                     policy: &policy,
                     mode,
-                    agent,
-                    session_id,
-                    archive_id,
-                    query,
+                    agent: parsed.agent.as_deref(),
+                    session_id: parsed.session_id.as_deref(),
+                    archive_id: parsed.archive_id.as_deref(),
+                    query: parsed.query.as_deref(),
                     sources: &sources,
                     allow_mut,
                 })?;
@@ -235,9 +299,9 @@ pub(super) fn handle_maint_maintain(
                 policy_cfg: &policy.gemini_governance,
                 main_dir: Some(main_dir),
                 policy: Some(&policy),
-                skip_magpie: opt_bool(args, "skipMagpie")?.unwrap_or(false),
+                skip_magpie: parsed.skip_magpie.unwrap_or(false),
                 magpie_csv_file: None,
-                full_ledger_sync: opt_bool(args, "fullLedgerSync")?.unwrap_or(false),
+                full_ledger_sync: parsed.full_ledger_sync.unwrap_or(false),
             })?;
             let mut val = serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
@@ -263,9 +327,12 @@ pub(super) fn handle_maint_reports(
     out_dir: &Path,
     ctx: &McpExposureContext,
 ) -> std::result::Result<Value, DispatchErr> {
-    let kind = opt_str(args, "kind")?
+    let parsed: ReportsArgs = parse_typed_args(args)?;
+    let kind = parsed
+        .kind
+        .as_deref()
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing kind".to_owned()))?;
-    let section = opt_str(args, "section")?.unwrap_or("summary");
+    let section = parsed.section.as_deref().unwrap_or("summary");
     if !matches!(
         section,
         "summary"
@@ -293,28 +360,36 @@ pub(super) fn handle_maint_reports(
             format!("unknown report section `{section}`"),
         ));
     }
-    let limit = opt_u64(args, "limit")?.unwrap_or(20) as usize;
-    let hours = opt_i64(args, "hours")?.unwrap_or(24);
-    let compact = opt_bool(args, "compact")?.unwrap_or(true);
+    let limit = parsed.limit.unwrap_or(20) as usize;
+    let hours = parsed.hours.unwrap_or(24);
+    let compact = parsed.compact.unwrap_or(true);
     match kind {
         "logs" => {
-            let domain = opt_str(args, "domain")?
+            let domain = parsed
+                .domain
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let level = opt_str(args, "level")?
+            let level = parsed
+                .level
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let component = opt_str(args, "component")?
+            let component = parsed
+                .component
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let op_id = opt_str(args, "opId")?
+            let op_id = parsed
+                .op_id
+                .as_deref()
                 .map(str::trim)
                 .unwrap_or("")
                 .to_owned();
-            let include_external = opt_bool(args, "includeExternal")?.unwrap_or(false);
+            let include_external = parsed.include_external.unwrap_or(false);
             let an = get_maint_log_analytics(
                 Some(out_dir),
                 main_dir,
@@ -419,7 +494,7 @@ pub(super) fn handle_maint_reports(
             }
         }
         "memcache" => {
-            let include_live = opt_bool(args, "includeLive")?.unwrap_or(false);
+            let include_live = parsed.include_live.unwrap_or(false);
             let live_val = if include_live {
                 let pol = cached_policy_or_default(main_dir);
                 let os_m = maint_win32::memory_pdh::query_os_memory_quick()?;
@@ -459,7 +534,7 @@ pub(super) fn handle_maint_reports(
             }
         }
         "gc" => {
-            let sync_history = opt_bool(args, "syncHistory")?.unwrap_or(false);
+            let sync_history = parsed.sync_history.unwrap_or(false);
             let built = build_maint_gc_trend_report(out_dir, main_dir, sync_history)?;
             let an = built.analytics;
             match section {
@@ -485,10 +560,10 @@ pub(super) fn handle_maint_reports(
             }
         }
         "sessions" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            let agent_filter = args
-                .get("agent")
-                .and_then(Value::as_str)
+            let query = parsed.query.as_deref().unwrap_or("");
+            let agent_filter = parsed
+                .agent
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match section {
@@ -603,27 +678,35 @@ pub(super) fn handle_maint_reports(
                         "telemetry schema discovery is disabled in policy".to_owned(),
                     ));
                 }
-                let window = opt_str(args, "window")?
+                let window = parsed
+                    .window
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let days = opt_f64(args, "days")?;
-                let from_utc = opt_str(args, "fromUtc")?
+                let days = parsed.days;
+                let from_utc = parsed
+                    .from_utc
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let to_utc = opt_str(args, "toUtc")?
+                let to_utc = parsed
+                    .to_utc
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let bucket = opt_str(args, "bucket")?
+                let bucket = parsed
+                    .bucket
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let tz_offset_minutes =
-                    opt_i64(args, "tzOffsetMinutes")?.and_then(|v| i32::try_from(v).ok());
-                let refresh = opt_bool(args, "refresh")?.unwrap_or(false);
-                let push_requested = opt_bool(args, "push")?.unwrap_or(false);
+                    parsed.tz_offset_minutes.and_then(|v| i32::try_from(v).ok());
+                let refresh = parsed.refresh.unwrap_or(false);
+                let push_requested = parsed.push.unwrap_or(false);
                 if push_requested && !ctx.expose_mutations {
                     return Err(DispatchErr::Protocol(
                         -32601,
@@ -631,7 +714,7 @@ pub(super) fn handle_maint_reports(
                             .to_owned(),
                     ));
                 }
-                let explicit_hours = opt_i64(args, "hours")?;
+                let explicit_hours = parsed.hours;
                 let is_default_window = window.is_none()
                     && days.is_none()
                     && from_utc.is_none()

@@ -6,10 +6,6 @@ use crate::ops_config::{
 };
 use crate::ops_tasks::run_tasks_status;
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
-use crate::plan_engine::{
-    apply_plan_file, build_plan_from_scan_opts, rollback_plan_file, run_session_lifecycle_op,
-    CliPlanTarget, PlanBuildOpts, SessionLifecycleOpts,
-};
 use crate::protocol::build_cli_schema;
 use maint_analytics::audit::docs::verify_docs_contract;
 use maint_analytics::audit::{run_audit, AuditOpts, AuditScope};
@@ -29,6 +25,10 @@ use maint_analytics::logs::{
     format_logs_agent_summary_value, get_maint_log_analytics, LogFilterOpts,
 };
 use maint_analytics::memcache::build_maint_mem_cache_report;
+use maint_analytics::plan_engine::{
+    apply_plan_file, build_plan_from_scan_opts, rollback_plan_file, run_session_lifecycle_op,
+    PlanBuildOpts, PlanTarget, SessionLifecycleOpts,
+};
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
@@ -296,77 +296,14 @@ impl From<MaintError> for DispatchErr {
     }
 }
 
-fn opt_bool(args: &Value, key: &str) -> std::result::Result<Option<bool>, DispatchErr> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(DispatchErr::Protocol(
-            -32602,
-            format!("`{key}` must be a boolean"),
-        )),
-    }
-}
-
-fn opt_str<'a>(args: &'a Value, key: &str) -> std::result::Result<Option<&'a str>, DispatchErr> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(DispatchErr::Protocol(
-            -32602,
-            format!("`{key}` must be a string"),
-        )),
-    }
-}
-
-fn opt_u64(args: &Value, key: &str) -> std::result::Result<Option<u64>, DispatchErr> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-            DispatchErr::Protocol(-32602, format!("`{key}` must be a non-negative integer"))
-        }),
-    }
-}
-
-fn opt_i64(args: &Value, key: &str) -> std::result::Result<Option<i64>, DispatchErr> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| DispatchErr::Protocol(-32602, format!("`{key}` must be an integer"))),
-    }
-}
-
-fn opt_f64(args: &Value, key: &str) -> std::result::Result<Option<f64>, DispatchErr> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .filter(|n| n.is_finite())
-            .map(Some)
-            .ok_or_else(|| {
-                DispatchErr::Protocol(-32602, format!("`{key}` must be a finite number"))
-            }),
-    }
-}
-
-fn opt_str_array(args: &Value, key: &str) -> std::result::Result<Vec<String>, DispatchErr> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    DispatchErr::Protocol(-32602, format!("`{key}` elements must be strings"))
-                })?;
-                out.push(s.to_owned());
-            }
-            Ok(out)
-        }
-        Some(_) => Err(DispatchErr::Protocol(
-            -32602,
-            format!("`{key}` must be an array of strings"),
-        )),
+fn parse_typed_args<A: DeserializeOwned + Default>(
+    args: &Value,
+) -> std::result::Result<A, DispatchErr> {
+    if args.is_null() {
+        Ok(A::default())
+    } else {
+        serde_json::from_value(args.clone())
+            .map_err(|e| DispatchErr::Protocol(-32602, format!("invalid params: {e}")))
     }
 }
 
@@ -797,12 +734,7 @@ where
     A: DeserializeOwned + Default,
     R: Serialize,
 {
-    let typed: A = if args.is_null() {
-        A::default()
-    } else {
-        serde_json::from_value(args.clone())
-            .map_err(|e| DispatchErr::Protocol(-32602, format!("invalid params: {e}")))?
-    };
+    let typed: A = parse_typed_args(args)?;
     serialize_tool_result(exec(typed)?)
 }
 
@@ -816,12 +748,7 @@ where
     A: DeserializeOwned + Default,
     R: Serialize,
 {
-    let typed: A = if args.is_null() {
-        A::default()
-    } else {
-        serde_json::from_value(args.clone())
-            .map_err(|e| DispatchErr::Protocol(-32602, format!("invalid params: {e}")))?
-    };
+    let typed: A = parse_typed_args(args)?;
     serialize_tool_result(exec(typed, main_dir, out_dir)?)
 }
 
@@ -875,6 +802,79 @@ struct ContextArgs {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct EmptyArgs {}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AuditArgs {
+    scope: Option<String>,
+    no_wsl: Option<bool>,
+    include_context: Option<bool>,
+    all_zones: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PlanArgs {
+    target: Option<String>,
+    categories: Option<Vec<String>>,
+    reclaim_categories: Option<Vec<String>>,
+    include_cold_seal: Option<bool>,
+    dedup_root: Option<String>,
+    dedup_min_kb: Option<u64>,
+    dedup_algo: Option<String>,
+    dedup_mode: Option<String>,
+    summary_only: Option<bool>,
+    max_steps: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PlanPathActionArgs {
+    plan_path: Option<String>,
+    approve: Option<bool>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DryApproveArgs {
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ActionPrecheckArgs {
+    action: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct InspectArgs {
+    target: Option<String>,
+    action: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SetupDirArgs {
+    setup_dir: Option<String>,
+}
+
+#[cfg(feature = "dev-ops")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ChangelogPreviewArgs {
+    since: Option<String>,
+    to: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ReleasesArgs {
+    action: Option<String>,
+    version: Option<String>,
+}
 
 fn exec_path_collisions(a: PathCollisionsArgs) -> std::result::Result<Value, DispatchErr> {
     serialize_tool_result(maint_win32::sys_info::scan_path_executable_collisions(
@@ -1134,7 +1134,8 @@ fn dispatch_tool_call_inner(
         "maint_capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
         "maint_daemon_status" => Ok(build_daemon_status_payload(main_dir, out_dir)),
         "maint_audit" => {
-            let scope_raw = opt_str(args, "scope")?.unwrap_or("Quick");
+            let a: AuditArgs = parse_typed_args(args)?;
+            let scope_raw = a.scope.as_deref().unwrap_or("Quick");
             let scope = match scope_raw {
                 "Quick" => AuditScope::Quick,
                 "Full" => AuditScope::Full,
@@ -1148,30 +1149,28 @@ fn dispatch_tool_call_inner(
                     ));
                 }
             };
-            let no_wsl = opt_bool(args, "noWsl")?.unwrap_or(true);
-            let include_context = opt_bool(args, "includeContext")?.unwrap_or(false);
-            let all_zones = opt_bool(args, "allZones")?.unwrap_or(false);
             let res = run_audit(&AuditOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
                 scope,
-                no_wsl,
+                no_wsl: a.no_wsl.unwrap_or(true),
                 quiet: true,
                 agent_summary: true,
-                include_context,
-                all_zones,
+                include_context: a.include_context.unwrap_or(false),
+                all_zones: a.all_zones.unwrap_or(false),
             })?;
             serde_json::from_str::<Value>(&res.agent_summary_json)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_plan" => {
-            let tgt_raw = opt_str(args, "target")?.unwrap_or("clean");
+            let a: PlanArgs = parse_typed_args(args)?;
+            let tgt_raw = a.target.as_deref().unwrap_or("clean");
             let tgt = match tgt_raw {
-                "clean" => CliPlanTarget::Clean,
-                "autogc" => CliPlanTarget::Autogc,
-                "dedup" => CliPlanTarget::Dedup,
-                "sessions" => CliPlanTarget::Sessions,
-                "all" => CliPlanTarget::All,
+                "clean" => PlanTarget::Clean,
+                "autogc" => PlanTarget::Autogc,
+                "dedup" => PlanTarget::Dedup,
+                "sessions" => PlanTarget::Sessions,
+                "all" => PlanTarget::All,
                 other => {
                     return Err(DispatchErr::Protocol(
                         -32602,
@@ -1179,30 +1178,28 @@ fn dispatch_tool_call_inner(
                     ));
                 }
             };
-            let cats = opt_str_array(args, "categories")?;
-            let reclaim_cats = opt_str_array(args, "reclaimCategories")?;
-            let include_cold_seal = opt_bool(args, "includeColdSeal")?;
-            let dedup_root_buf = opt_str(args, "dedupRoot")?
+            let cats = a.categories.unwrap_or_default();
+            let reclaim_cats = a.reclaim_categories.unwrap_or_default();
+            let dedup_root_buf = a
+                .dedup_root
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| PathBuf::from(expand_env_vars(s)));
-            let dedup_min_kb = opt_u64(args, "dedupMinKb")?;
-            let dedup_algo = opt_str(args, "dedupAlgo")?;
-            let dedup_mode = opt_str(args, "dedupMode")?;
-            let summary_only = opt_bool(args, "summaryOnly")?.unwrap_or(ctx.summary_only_plans);
-            let max_steps = opt_u64(args, "maxSteps")?.unwrap_or(25) as usize;
+            let summary_only = a.summary_only.unwrap_or(ctx.summary_only_plans);
+            let max_steps = a.max_steps.unwrap_or(25) as usize;
             let plan = build_plan_from_scan_opts(&PlanBuildOpts {
                 main_dir,
                 out_dir,
                 target: tgt,
                 categories: &cats,
                 max_temp_days: 7,
-                include_cold_seal,
+                include_cold_seal: a.include_cold_seal,
                 reclaim_categories: &reclaim_cats,
                 dedup_root: dedup_root_buf.as_deref(),
-                dedup_min_kb,
-                dedup_algo,
-                dedup_mode,
+                dedup_min_kb: a.dedup_min_kb,
+                dedup_algo: a.dedup_algo.as_deref(),
+                dedup_mode: a.dedup_mode.as_deref(),
             })?;
             let saved = OutPaths::new(out_dir)
                 .plans_dir()
@@ -1226,10 +1223,13 @@ fn dispatch_tool_call_inner(
             }
         }
         "maint_apply_plan" => {
-            let plan_path = opt_str(args, "planPath")?
+            let a: PlanPathActionArgs = parse_typed_args(args)?;
+            let plan_path = a
+                .plan_path
+                .as_deref()
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
-            let approve = opt_bool(args, "approve")?.unwrap_or(false);
-            let dry_run = opt_bool(args, "dryRun")?.unwrap_or(!approve || ctx.default_dry_run);
+            let approve = a.approve.unwrap_or(false);
+            let dry_run = a.dry_run.unwrap_or(!approve || ctx.default_dry_run);
             Ok(apply_plan_file(
                 Path::new(plan_path),
                 out_dir,
@@ -1238,14 +1238,18 @@ fn dispatch_tool_call_inner(
             )?)
         }
         "maint_rollback_plan" => {
-            let plan_path = opt_str(args, "planPath")?
+            let a: PlanPathActionArgs = parse_typed_args(args)?;
+            let plan_path = a
+                .plan_path
+                .as_deref()
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
-            let dry_run = opt_bool(args, "dryRun")?.unwrap_or(false);
+            let dry_run = a.dry_run.unwrap_or(false);
             Ok(rollback_plan_file(Path::new(plan_path), out_dir, dry_run)?)
         }
         "maint_daemon_reload" => {
-            let dry_run = opt_bool(args, "dryRun")?.unwrap_or(ctx.default_dry_run);
-            let approve = opt_bool(args, "approve")?.unwrap_or(false);
+            let a: DryApproveArgs = parse_typed_args(args)?;
+            let dry_run = a.dry_run.unwrap_or(ctx.default_dry_run);
+            let approve = a.approve.unwrap_or(false);
             if dry_run || !approve {
                 return Ok(json!({
                     "ok": true,
@@ -1261,7 +1265,8 @@ fn dispatch_tool_call_inner(
         "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
         "maint_extensions" => {
-            let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            let a: ActionPrecheckArgs = parse_typed_args(args)?;
+            let act = a.action.as_deref().unwrap_or("list");
             if !ctx.expose_mutations
                 && !matches!(
                     act,
@@ -1277,10 +1282,8 @@ fn dispatch_tool_call_inner(
             handle_maint_extensions(args, main_dir, ctx.default_dry_run)
         }
         "maint_config" => {
-            let act = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("inventory");
+            let a: ActionPrecheckArgs = parse_typed_args(args)?;
+            let act = a.action.as_deref().unwrap_or("inventory");
             if !ctx.expose_mutations && matches!(act, "set" | "patch" | "reset_overlay") {
                 return Err(DispatchErr::Protocol(
                     -32601,
@@ -1292,7 +1295,10 @@ fn dispatch_tool_call_inner(
         }
         "maint_net_config" => handle_maint_net_config(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_inspect" => {
-            let target = opt_str(args, "target")?
+            let a: InspectArgs = parse_typed_args(args)?;
+            let target = a
+                .target
+                .as_deref()
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
             if !dynamic_inspect_targets(ctx).contains(&target) {
                 return Err(DispatchErr::Protocol(
@@ -1301,7 +1307,7 @@ fn dispatch_tool_call_inner(
                 ));
             }
             if target == "extensions" {
-                let act_raw = opt_str(args, "action")?.unwrap_or("list");
+                let act_raw = a.action.as_deref().unwrap_or("list");
                 let act = match act_raw {
                     "discover_optional" | "list" | "show" => act_raw,
                     other => {
@@ -1340,7 +1346,8 @@ fn dispatch_tool_call_inner(
             dispatch_tool_call_inner(mapped, args, main_dir, out_dir, ctx)
         }
         "maint_docs_verify" => {
-            let setup_dir = opt_str(args, "setupDir")?.map(PathBuf::from);
+            let a: SetupDirArgs = parse_typed_args(args)?;
+            let setup_dir = a.setup_dir.map(PathBuf::from);
             let pol = cached_policy_or_default(main_dir);
             let sdir = resolve_setup_dir(setup_dir, Some(&pol));
             let rep = verify_docs_contract(&sdir, Some(main_dir))?;
@@ -1380,7 +1387,8 @@ fn dispatch_tool_call_inner(
             }))
         }
         "maint_doh_status" => {
-            let setup_dir = opt_str(args, "setupDir")?.map(PathBuf::from);
+            let a: SetupDirArgs = parse_typed_args(args)?;
+            let setup_dir = a.setup_dir.map(PathBuf::from);
             let pol = cached_policy_or_default(main_dir);
             let sdir = resolve_setup_dir(setup_dir, Some(&pol));
             let health_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
@@ -1399,11 +1407,13 @@ fn dispatch_tool_call_inner(
         "maint_dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
         #[cfg(feature = "dev-ops")]
         "maint_changelog_preview" => {
+            let a: ChangelogPreviewArgs = parse_typed_args(args)?;
             let root = crate::ops_deploy::resolve_repo_root()?;
-            let since = args.get("since").and_then(Value::as_str);
-            let to = args.get("to").and_then(Value::as_str).unwrap_or("HEAD");
+            let to = a.to.as_deref().unwrap_or("HEAD");
             serialize_tool_result(crate::ops_changelog::run_changelog_preview(
-                &root, since, to,
+                &root,
+                a.since.as_deref(),
+                to,
             )?)
         }
         "maint_context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
@@ -1411,13 +1421,14 @@ fn dispatch_tool_call_inner(
         "maint_tasks_status" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
         "maint_verify_prod" => invoke_typed_ctx(args, main_dir, out_dir, exec_verify_prod),
         "maint_releases" => {
-            let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            let a: ReleasesArgs = parse_typed_args(args)?;
+            let act = a.action.as_deref().unwrap_or("list");
             match act {
                 "list" => Ok(crate::ops_deploy::run_releases_list(main_dir, out_dir)?),
-                "show" => {
-                    let ver = args.get("version").and_then(Value::as_str);
-                    Ok(crate::ops_deploy::run_releases_show(main_dir, ver)?)
-                }
+                "show" => Ok(crate::ops_deploy::run_releases_show(
+                    main_dir,
+                    a.version.as_deref(),
+                )?),
                 other => Err(DispatchErr::Protocol(
                     -32602,
                     format!("unknown maint_releases action `{other}`"),

@@ -177,20 +177,37 @@ impl ProcessTableSoA {
         let mut out = Vec::with_capacity(self.len());
         for i in 0..self.len() {
             out.push(WinProcessInfo {
-                pid: self.pids[i],
-                ppid: self.ppids[i],
-                name: self.names[i].as_str().to_owned(),
-                name_lower: self.names_lower[i].as_str().to_owned(),
-                private_mb: round_n(f64::from(self.private_kb[i]) / 1024.0, 1),
-                working_set_mb: round_n(f64::from(self.working_set_kb[i]) / 1024.0, 1),
-                peak_ws_mb: round_n(f64::from(self.peak_ws_kb[i]) / 1024.0, 1),
-                handle_count: self.handle_counts[i],
-                threads: self.threads[i],
-                create_filetime_100ns: self.create_filetime_100ns[i],
-                cpu_total_ms: self.cpu_total_ms[i],
+                pid: self.pids.get(i).copied().unwrap_or(0),
+                ppid: self.ppids.get(i).copied().unwrap_or(0),
+                name: self
+                    .names
+                    .get(i)
+                    .map(|n| n.as_str().to_owned())
+                    .unwrap_or_default(),
+                name_lower: self
+                    .names_lower
+                    .get(i)
+                    .map(|n| n.as_str().to_owned())
+                    .unwrap_or_default(),
+                private_mb: round_n(
+                    f64::from(self.private_kb.get(i).copied().unwrap_or(0)) / 1024.0,
+                    1,
+                ),
+                working_set_mb: round_n(
+                    f64::from(self.working_set_kb.get(i).copied().unwrap_or(0)) / 1024.0,
+                    1,
+                ),
+                peak_ws_mb: round_n(
+                    f64::from(self.peak_ws_kb.get(i).copied().unwrap_or(0)) / 1024.0,
+                    1,
+                ),
+                handle_count: self.handle_counts.get(i).copied().unwrap_or(0),
+                threads: self.threads.get(i).copied().unwrap_or(0),
+                create_filetime_100ns: self.create_filetime_100ns.get(i).copied().unwrap_or(0),
+                cpu_total_ms: self.cpu_total_ms.get(i).copied().unwrap_or(0.0),
                 io_read_bytes: self.io_read_bytes.get(i).copied().unwrap_or(0),
                 io_write_bytes: self.io_write_bytes.get(i).copied().unwrap_or(0),
-                page_faults: self.page_faults[i],
+                page_faults: self.page_faults.get(i).copied().unwrap_or(0),
                 gdi_objects: 0,
                 user_objects: 0,
                 exe_path: String::new(),
@@ -246,42 +263,55 @@ pub fn query_pid_exe_path(pid: u32) -> Option<String> {
     res
 }
 
+fn for_each_toolhelp_process(mut visitor: impl FnMut(u32, u32, &[u16]) -> bool) {
+    // SAFETY: read-only ToolHelp snapshot closed before return.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == (-1isize as HANDLE) {
+        return;
+    }
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `pe.dwSize` initialized; `snap` valid.
+    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+        loop {
+            let end = pe
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(pe.szExeFile.len());
+            let keep_going = visitor(
+                pe.th32ProcessID,
+                pe.th32ParentProcessID,
+                &pe.szExeFile[..end],
+            );
+            // SAFETY: continues iteration on valid ToolHelp snapshot handle.
+            if !keep_going || unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+}
+
 /// Lightweight ToolHelp process enumeration returning PID, PPID, and executable name without `NtQuerySystemInformation`.
 #[must_use]
 pub fn snapshot_process_names() -> Vec<WinProcessName> {
     let mut out = Vec::with_capacity(384);
-    // SAFETY: read-only ToolHelp snapshot closed before return.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if !snap.is_null() && snap != (-1isize as HANDLE) {
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `pe.dwSize` initialized; `snap` valid.
-        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-            loop {
-                let end = pe
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(pe.szExeFile.len());
-                let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                out.push(WinProcessName {
-                    pid: pe.th32ProcessID,
-                    ppid: pe.th32ParentProcessID,
-                    name_lower: name.to_ascii_lowercase(),
-                    name,
-                });
-                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                    break;
-                }
-            }
-        }
-        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
-        unsafe {
-            let _ = CloseHandle(snap);
-        }
-    }
+    for_each_toolhelp_process(|pid, ppid, wslice| {
+        let (name, name_lower) = crate::simd_utf16::utf16_decode_with_lower(wslice);
+        out.push(WinProcessName {
+            pid,
+            ppid,
+            name,
+            name_lower,
+        });
+        true
+    });
     out
 }
 
@@ -313,46 +343,18 @@ fn exe_matches_ci(name_lower: &str, pats: &[String], exact_only: bool) -> bool {
 }
 
 fn for_each_toolhelp_exe_lower(mut visitor: impl FnMut(u32, &str) -> bool) {
-    // SAFETY: read-only ToolHelp snapshot closed before return.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap == (-1isize as HANDLE) {
-        return;
-    }
-    let mut pe = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
     let mut raw_stack = [0u8; 260];
     let mut lower_stack = [0u8; 260];
-    // SAFETY: `pe.dwSize` initialized; `snap` valid.
-    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-        loop {
-            let end = pe
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(pe.szExeFile.len());
-            let wslice = &pe.szExeFile[..end];
-            let keep_going = if let Some(n) = crate::simd_utf16::utf16_ascii_lower_to_stack(
-                wslice,
-                &mut raw_stack,
-                &mut lower_stack,
-            ) {
-                std::str::from_utf8(&lower_stack[..n])
-                    .map_or(true, |low| visitor(pe.th32ProcessID, low))
-            } else {
-                let low = String::from_utf16_lossy(wslice).to_ascii_lowercase();
-                visitor(pe.th32ProcessID, &low)
-            };
-            if !keep_going || unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                break;
-            }
+    for_each_toolhelp_process(|pid, _ppid, wslice| {
+        if let Some(n) =
+            crate::simd_utf16::utf16_ascii_lower_to_stack(wslice, &mut raw_stack, &mut lower_stack)
+        {
+            std::str::from_utf8(&lower_stack[..n]).map_or(true, |low| visitor(pid, low))
+        } else {
+            let low = crate::simd_utf16::utf16_decode_with_lower(wslice).1;
+            visitor(pid, &low)
         }
-    }
-    // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
-    unsafe {
-        let _ = CloseHandle(snap);
-    }
+    });
 }
 
 /// Zero-heap-per-process ToolHelp matcher checking two process-name pattern groups in one OS snapshot.
@@ -564,34 +566,13 @@ pub fn snapshot_processes(include_io_and_paths: bool) -> Vec<WinProcessInfo> {
 fn collect_toolhelp_ppid_map() -> FastHashMap<u32, (u32, String)> {
     let mut ppid_map: FastHashMap<u32, (u32, String)> =
         FastHashMap::with_capacity_and_hasher(384, Default::default());
-    // SAFETY: snapshot read-only process list; closed at end of block.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if !snap.is_null() && snap != (-1isize as HANDLE) {
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `pe.dwSize` set to struct size; `snap` valid.
-        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-            loop {
-                let end = pe
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(pe.szExeFile.len());
-                let nm = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                ppid_map.insert(pe.th32ProcessID, (pe.th32ParentProcessID, nm));
-                // SAFETY: `pe` continues iteration on valid snapshot.
-                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                    break;
-                }
-            }
-        }
-        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
-        unsafe {
-            let _ = CloseHandle(snap);
-        }
-    }
+    for_each_toolhelp_process(|pid, ppid, wslice| {
+        ppid_map.insert(
+            pid,
+            (ppid, crate::simd_utf16::utf16_decode_orig_lossy(wslice)),
+        );
+        true
+    });
     ppid_map
 }
 
@@ -1120,9 +1101,9 @@ pub fn compute_proc_perf_deltas_soa(
         };
         PerfSampleRow {
             pid,
-            name: procs.names[i].as_str(),
-            cpu_total_ms: procs.cpu_total_ms[i],
-            page_faults: procs.page_faults[i],
+            name: procs.names.get(i).map_or("", |n| n.as_str()),
+            cpu_total_ms: procs.cpu_total_ms.get(i).copied().unwrap_or(0.0),
+            page_faults: procs.page_faults.get(i).copied().unwrap_or(0),
             io_total_bytes: io_total,
             gdi_objects: 0,
             user_objects: 0,

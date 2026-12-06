@@ -116,10 +116,6 @@ pub(crate) fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-pub(crate) fn probe_binary_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
-    Ok(maint_win32::probe_binary_version(exe)?)
-}
-
 pub(crate) fn detect_target_toolchain() -> &'static str {
     if cfg!(target_env = "msvc") {
         "stable-x86_64-pc-windows-msvc"
@@ -168,10 +164,6 @@ pub(crate) fn build_manifest_value(
         files: manifest_files,
     })
     .unwrap_or(serde_json::Value::Null)
-}
-
-fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()> {
-    Ok(maint_win32::check_no_pdbs_in(dir, allow_cargo_scratch)?)
 }
 
 fn detect_resident_daemons(target_home: &Path, pol: &maint_core::config::Policy) -> bool {
@@ -482,7 +474,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         opts.cleanup_legacy_shims || pol_cfg.deploy_pipeline.cleanup_legacy_shims_default;
 
     let bins = catalog::CORE_BINARIES;
-    check_no_pdbs_in(&source_bin_dir, true)?;
+    maint_win32::check_no_pdbs_in(&source_bin_dir, true)?;
 
     let src_maint = source_bin_dir.join(catalog::BIN_MAINT_EXE);
     let help_out = hidden_command(&src_maint).arg("--help").output()?;
@@ -531,7 +523,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                         .into());
                     }
                     let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
-                    let ver = probe_binary_version(&bp)?;
+                    let ver = maint_win32::probe_binary_version(&bp)?;
                     let dst_stage = sbin.join(b);
                     fs::copy(&bp, &dst_stage)?;
                     let (sha256, bytes) = sha256_hex_file(&dst_stage)?;
@@ -1367,15 +1359,15 @@ mod tests {
             &cargo_rel.join(r"build\anyhow\out\build_script_build.pdb"),
             "ok",
         )?;
-        check_no_pdbs_in(&cargo_rel, true)?;
+        maint_win32::check_no_pdbs_in(&cargo_rel, true)?;
 
         write_atomic_utf8(&cargo_rel.join("maint.pdb"), "bad")?;
-        anyhow::ensure!(check_no_pdbs_in(&cargo_rel, true).is_err());
+        anyhow::ensure!(maint_win32::check_no_pdbs_in(&cargo_rel, true).is_err());
 
         let dist_bin = td.path().join("dist_bin");
         fs::create_dir_all(dist_bin.join("build"))?;
         write_atomic_utf8(&dist_bin.join(r"build\leak.pdb"), "bad")?;
-        anyhow::ensure!(check_no_pdbs_in(&dist_bin, true).is_err());
+        anyhow::ensure!(maint_win32::check_no_pdbs_in(&dist_bin, true).is_err());
         Ok(())
     }
 

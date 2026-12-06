@@ -1,9 +1,10 @@
 use super::orchestrator::{build_context_analytics, ContextConstraint};
-use crate::charts::{parse_utc_flex, round_n, val_bool, val_f64, val_i64, val_str};
+use crate::shared::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::logging::{LogLevel, MaintEvent};
+use maint_core::logging::{parse_utc_datetime as parse_utc_flex, LogLevel, MaintEvent};
+use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::os_env::write_maint_event;
 use serde::{Deserialize, Serialize};
@@ -312,7 +313,7 @@ pub fn invoke_context_audit(
         ));
     }
     if sys.is_object() && (ag_present || val_bool(sys, "auditPresent").unwrap_or(false)) {
-        let safe_ids = crate::charts::val_str_arr(sys, "safeNowIds").join(",");
+        let safe_ids = val_str_arr(sys, "safeNowIds").join(",");
         md.push(format!(
             "- **系统与磁盘 GC 协同 (`CON-CTX-04`: {})**：水位=**{}** (Sys可用={}GB, Dev可用={}GB) ｜ 可直清GC=**{} GB** [{safe_ids}] ｜ 系统巡检={} ({}), 24h WARN/ERR={warn_err_24h}",
             con04.pass,

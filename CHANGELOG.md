@@ -7,6 +7,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Performance
+- **Pure UTF-16 Work-Stealing Kernel Traversal & Compact `MftArenaIndex` (`maint-core`, `maint-win32`, `maint-analytics`)**: Upgraded `walk_kernel_tree_with<S>` to pure UTF-16 `Vec<u16>` path stacks (`max_depth`, `NtQueryDirectoryFileEx` `scan_dir_handle_nt` shared with `Win32KernelFsPort`), converged `get_dir_stats_kernel` and `get_dir_stats_parallel` while retiring legacy `get_dir_stats_fast*` and `FrnIdHasher`, replaced per-record MFT `PathBuf` allocations in `usn_journal` and `dedup` with compact `MftArenaIndex` (`PathTrieArena` + `CompactName`) plus deduplicated `stat_mft_parent_dirs_batch`, and eliminated the external `walkdir` crate dependency across the workspace by migrating all 6 remaining analytics enumerations (`docs`, `devmem_sync`, `logs/retention`, `sessions_archive`, `sys_store_audit`, `ops_deploy`).
+- **8-Byte-Stride Hashing, Monotonic LRU Config Cache & Shared Win32 Probes (`maint-core`, `maint-win32`, `maint-analytics`)**: Upgraded `fnv1a_64` and `FastHasher` to 8-byte-stride word mixing (`fast_hash_bytes` + `write_u128`), switched 20+ analytics hot paths to `FastHashMap`/`FastHashSet`, added monotonic `last_access` LRU eviction to `ConfigSnapshotCache`, added reverse-chunk `RollingStore::read_tail_until`, unified WOF compression (`WofCompressOpts` + `compress_file_wof`/`compress_tree_wof`), hardened `ProcessTableSoA` (`snapshot_processes_soa()`) and unified ToolHelp snapshot readers, and consolidated declarative host rule evaluation, toolchain root discovery, and Cargo profile sweeps.
+
+### Changed
+- **Headless Markdown Reports, Hard Dead-Shim Retirement & Typed MCP Handlers (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`, `maintd-sys`)**: Removed the legacy ASCII chart module (`charts.rs`) and converted `gc` and `memcache` reports to structured headless Markdown tables; deleted thin binary forwarder shells (`maintd-user/{cascade,https_probe,telemetry_push}.rs`, `maintd-sys/supervisor.rs`, `maint-cli/plan_engine.rs`) and `ops_deploy` passthrough wrappers; hard-removed dead serialized compatibility fields and shims (`DedupGroup.sha256`, 5 zeroed `MigrateReport` fields, `canonical_event_alias`, `"LZX Compact"`, `import_parse_cache_json_file`, `"mixed_legacy"`); and replaced manual JSON extraction in `mcp_server` / `handlers_ops` / `handlers_config` with strict `parse_typed_args` deserialization.
+
+### Documentation
+- **Kernel Architecture & Contract Sync (`docs/`, `AGENTS.md`, `README*.md`)**: Updated [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) / [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md), [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) / [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md), [`docs/agent-guide.md`](docs/agent-guide.md) / [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md), `README*.md`, and `AGENTS.md` to reflect pure UTF-16 traversal, `MftArenaIndex`, headless Markdown report tables, and `v0.23.0` parity.
+
 ## [0.22.0] - 2026-12-06
 
 ### Added

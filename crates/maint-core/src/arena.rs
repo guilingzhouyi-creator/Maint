@@ -187,13 +187,24 @@ impl<'de, const N: usize> Deserialize<'de> for InlineText<N> {
 pub struct SymId(pub u32);
 
 #[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3_u64);
+fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h = (bytes.len() as u64).wrapping_mul(K1) ^ 0x517c_c1b7_2722_0a95;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_le_bytes(*c);
+        h = (h ^ w).wrapping_mul(K2);
+        h = h.rotate_left(27);
     }
-    h
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h ^ tail).wrapping_mul(K1);
+    }
+    h ^ (h >> 31)
 }
 
 /// Zero-overhead identity/mix hasher for pre-hashed `u64` keys and `(u32, u32)` node pairs.
@@ -208,7 +219,7 @@ impl Hasher for U64PassHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        self.0 = fnv1a_64(bytes);
+        self.0 = fast_hash_bytes(bytes);
     }
 
     #[inline]
@@ -239,12 +250,7 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0 ^ 0x517c_c1b7_2722_0a95_u64;
-        for &b in bytes {
-            h = h.rotate_left(5) ^ u64::from(b);
-            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-        self.0 = h;
+        self.0 ^= fast_hash_bytes(bytes);
     }
 
     #[inline]
@@ -255,6 +261,13 @@ impl Hasher for FastHasher {
     #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = self.0.rotate_left(7) ^ i;
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        let lo = i as u64;
+        let hi = (i >> 64) as u64;
+        self.0 = (self.0.rotate_left(13) ^ lo).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi;
     }
 
     #[inline]
@@ -288,7 +301,7 @@ impl StringInterner {
     }
 
     pub fn intern(&mut self, s: &str) -> SymId {
-        let hash = fnv1a_64(s.as_bytes());
+        let hash = fast_hash_bytes(s.as_bytes());
         let mut cur = self.buckets.get(&hash).copied().unwrap_or(u32::MAX);
         while cur != u32::MAX {
             if let Some(&(start, len)) = self.spans.get(cur as usize) {
@@ -454,6 +467,15 @@ impl PathTrieArena {
     #[must_use]
     pub fn symbol_count(&self) -> usize {
         self.interner.len()
+    }
+
+    /// Return `(parent_id, segment_str)` for `id`, enabling zero-allocation parent inspection.
+    #[inline]
+    #[must_use]
+    pub fn node_info(&self, id: PathNodeId) -> Option<(Option<PathNodeId>, &str)> {
+        let node = self.nodes.get(id.0 as usize)?;
+        let parent = (node.parent != u32::MAX).then_some(PathNodeId(node.parent));
+        Some((parent, self.interner.resolve(node.seg)))
     }
 }
 

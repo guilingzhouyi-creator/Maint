@@ -49,17 +49,19 @@ struct NetworkSectionReport {
     active_proxy_runtime: ActiveProxyRuntime,
     toolchain_tz_probe: ToolchainTzProbeReport,
 }
-use std::collections::HashSet;
+use maint_core::FastHashSet;
+use maint_win32::filesystem_ntfs::{
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
 
 pub(crate) fn discover_host_vhdx_and_largest_wsl(
     localapp: &str,
 ) -> (Vec<Value>, Option<(PathBuf, f64, f64)>) {
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     let mut out: Vec<(u64, Value)> = Vec::new();
     let mut best_wsl: Option<(PathBuf, u64, u64)> = None;
     let mut inspect_file = |kind: &str, p: PathBuf, track_best_wsl: bool| {
@@ -102,14 +104,42 @@ pub(crate) fn discover_host_vhdx_and_largest_wsl(
     ] {
         let root = base.join(sub);
         if root.is_dir() {
-            for ent in WalkDir::new(&root).max_depth(depth).into_iter().flatten() {
-                if ent.file_type().is_file()
-                    && ent
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case("ext4.vhdx")
-                {
-                    inspect_file(kind, ent.into_path(), track_best);
+            struct VhdxWalkSink {
+                out: std::sync::Mutex<Vec<PathBuf>>,
+            }
+            impl DirVisitSink for VhdxWalkSink {
+                type Local = Vec<PathBuf>;
+                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                    use std::os::windows::ffi::OsStringExt;
+                    let nm = std::ffi::OsString::from_wide(entry.name_u16);
+                    if nm.to_string_lossy().eq_ignore_ascii_case("ext4.vhdx") {
+                        local.push(entry.parent_dir.join(nm));
+                    }
+                }
+                fn merge(&self, locals: Vec<Self::Local>) {
+                    if let Ok(mut g) = self.out.lock() {
+                        for l in locals {
+                            g.extend(l);
+                        }
+                    }
+                }
+            }
+            let sink = VhdxWalkSink {
+                out: std::sync::Mutex::new(Vec::new()),
+            };
+            walk_kernel_tree_with(
+                &root,
+                KernelDirScanOpts {
+                    max_depth: Some(depth.saturating_sub(1)),
+                    ..Default::default()
+                },
+                1,
+                false,
+                &sink,
+            );
+            if let Ok(files) = sink.out.into_inner() {
+                for p in files {
+                    inspect_file(kind, p, track_best);
                 }
             }
         }
@@ -285,7 +315,7 @@ pub(super) fn build_network_section(
     .is_some_and(|st| st.cascade_owned);
     let wsl_script = policy.network_profile.resolved_wsl_proxy_script();
     let (tcp_rows, tcp_stats) = query_tcp_table();
-    let listening_ports: HashSet<u16> = tcp_rows
+    let listening_ports: std::collections::HashSet<u16> = tcp_rows
         .iter()
         .filter(|r| r.state == 2 && r.local_port > 0)
         .map(|r| r.local_port)
@@ -382,7 +412,7 @@ pub(super) fn build_network_section(
     });
 
     let mut wildcard_ports: Vec<u16> = Vec::new();
-    let loopback_only_ports: HashSet<u16> =
+    let loopback_only_ports: FastHashSet<u16> =
         if let Ok(pc) = maint_core::cached_ports_config(&ports_path) {
             pc.roles
                 .values()
@@ -390,7 +420,7 @@ pub(super) fn build_network_section(
                 .map(|r| r.port)
                 .collect()
         } else {
-            HashSet::new()
+            FastHashSet::default()
         };
     for r in &tcp_rows {
         if r.state == 2

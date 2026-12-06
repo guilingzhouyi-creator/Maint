@@ -70,6 +70,64 @@ pub fn round_n(val: f64, digits: i32) -> f64 {
     (val * f).round() / f
 }
 
+/// Linear-interpolated quantile using O(N) Quickselect.
+#[must_use]
+pub fn quantile(values: &[f64], q: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut buf = values.to_vec();
+    if buf.len() == 1 {
+        return Some(round_n(buf[0], 2));
+    }
+    let clamped = q.clamp(0.0, 1.0);
+    let pos = (buf.len() - 1) as f64 * clamped;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let (_, lo_ref, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+    let lo_val = *lo_ref;
+    if lo == hi {
+        return Some(round_n(lo_val, 2));
+    }
+    let hi_val = right
+        .iter()
+        .copied()
+        .min_by(f64::total_cmp)
+        .unwrap_or(lo_val);
+    let frac = pos - lo as f64;
+    let interp = lo_val + frac * (hi_val - lo_val);
+    Some(round_n(interp, 2))
+}
+
+/// Format integer with ASCII thousands separators (`1,234,567`).
+#[must_use]
+pub fn fmt_commas_u64(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format signed numeric currency (`1,234.56`) without external locale crate.
+#[must_use]
+pub fn fmt_commas_usd(val: f64) -> String {
+    let neg = val < 0.0;
+    let abs_s = format!("{:.2}", val.abs());
+    let (int_p, frac_p) = abs_s.split_once('.').unwrap_or((&abs_s, "00"));
+    let int_val = int_p.parse::<u64>().unwrap_or(0);
+    let prefix = if neg { "-" } else { "" };
+    format!("{prefix}{}.{frac_p}", fmt_commas_u64(int_val))
+}
+
 /// Non-inlined unstable `f64::total_cmp` slice sorter eliminating DriftSort stable-sort monomorph bloat (~800 KiB).
 #[inline(never)]
 pub fn sort_f64_by_total(slice: &mut [f64], descending: bool) {
@@ -309,6 +367,9 @@ mod tests {
         assert_eq!(round_n(f64::NAN, 2), 0.0);
         assert_eq!(percent_decode("c%3A/dev%20repo"), "c:/dev repo");
         assert!(now_iso_utc().ends_with('Z'));
+        assert_eq!(quantile(&[10.0, 20.0, 30.0, 40.0], 0.10), Some(13.0));
+        assert_eq!(fmt_commas_u64(1_234_567), "1,234,567");
+        assert_eq!(fmt_commas_usd(-1234.5), "-1,234.50");
     }
 
     #[test]

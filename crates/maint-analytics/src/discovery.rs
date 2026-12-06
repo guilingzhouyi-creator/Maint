@@ -9,11 +9,10 @@ use maint_core::config::{
 };
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::FastHashMap;
 use maint_win32::dxgi_gpu::query_video_adapters_fast;
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
-use maint_win32::memory_pdh::{
-    any_process_matches_ci, snapshot_processes, snapshot_processes_soa, WinProcessInfo,
-};
+use maint_win32::memory_pdh::{any_process_matches_ci, snapshot_processes_soa, WinProcessInfo};
 use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
@@ -426,7 +425,7 @@ fn collect_observed_listeners_pairs<'a>(
     procs: impl Iterator<Item = (u32, &'a str)>,
     tcp_rows: &[maint_win32::network_win::TcpRow],
 ) -> Vec<(u16, String, String)> {
-    let proc_by_pid: std::collections::HashMap<u32, &'a str> = procs.collect();
+    let proc_by_pid: FastHashMap<u32, &'a str> = procs.collect();
     let mut seen: std::collections::BTreeSet<(u16, String)> = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for r in tcp_rows.iter().filter(|r| r.state == 2 && r.local_port > 0) {
@@ -464,14 +463,6 @@ pub fn build_live_normalized_port_map(
     procs: Option<&[WinProcessInfo]>,
     tcp_rows: Option<&[maint_win32::network_win::TcpRow]>,
 ) -> maint_core::NormalizedPortMap {
-    let owned_procs;
-    let procs_ref = match procs {
-        Some(p) => p,
-        None => {
-            owned_procs = snapshot_processes(false);
-            &owned_procs
-        }
-    };
     let owned_tcp;
     let tcp_ref = match tcp_rows {
         Some(t) => t,
@@ -480,7 +471,20 @@ pub fn build_live_normalized_port_map(
             &owned_tcp
         }
     };
-    let observed = collect_observed_listeners(procs_ref, tcp_ref);
+    let observed = match procs {
+        Some(p) => collect_observed_listeners(p, tcp_ref),
+        None => {
+            let procs_soa = snapshot_processes_soa();
+            collect_observed_listeners_pairs(
+                procs_soa
+                    .pids
+                    .iter()
+                    .copied()
+                    .zip(procs_soa.names.iter().map(|n| n.as_str())),
+                tcp_ref,
+            )
+        }
+    };
     maint_core::NormalizedPortMap::from_ports_and_observed(ports_cfg, &observed)
 }
 

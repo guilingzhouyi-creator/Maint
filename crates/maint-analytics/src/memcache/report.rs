@@ -1,6 +1,5 @@
 use super::analytics::get_maint_mem_cache_analytics;
 use super::types::{BuiltMemCacheReport, McInsight};
-use crate::charts::{ascii_bar, ascii_line_chart, AsciiLineChartOpts};
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
 use serde_json::{json, Map, Value};
@@ -132,79 +131,21 @@ pub fn build_maint_mem_cache_report(
 
     let hs = &analytics.hourly_series;
     if !hs.is_empty() {
-        md.push("## 2. 缓存命中与内存压力趋势曲线 (Trend Curves)".to_owned());
-        md.push("```text".to_owned());
-        let hit_lbls: Vec<String> = hs
-            .iter()
-            .filter(|h| h.avg_copy_hit_pct.is_some())
-            .map(|h| h.label.clone())
-            .collect();
-        let hit_vals: Vec<f64> = hs.iter().filter_map(|h| h.avg_copy_hit_pct).collect();
-        if !hit_vals.is_empty() {
-            md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title:
-                    "【曲线 A】近 24h 分时段文件缓存活跃命中率走势 (Hourly Active CopyReadHit %)",
-                labels: &hit_lbls,
-                values: &hit_vals,
-                unit: "%",
-                min_val: 0.0,
-                threshold_val: Some(70.0),
-                threshold_label: "WARN_70%",
-                height: 7,
-            }));
-            md.push(String::new());
-        }
-        let sb_lbls: Vec<String> = hs
-            .iter()
-            .filter(|h| h.min_standby_gb.is_some())
-            .map(|h| h.label.clone())
-            .collect();
-        let sb_vals: Vec<f64> = hs.iter().filter_map(|h| h.min_standby_gb).collect();
-        if !sb_vals.is_empty() {
-            md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title: "【曲线 B】近 24h 分时段 Standby 最低备用页池走势 (Min Standby GB)",
-                labels: &sb_lbls,
-                values: &sb_vals,
-                unit: "GB",
-                min_val: 0.0,
-                threshold_val: Some(4.0),
-                threshold_label: "SQUEEZE_4G",
-                height: 7,
-            }));
-            md.push(String::new());
-        }
-        let u_lbls: Vec<String> = hs.iter().map(|h| h.label.clone()).collect();
-        let u_vals: Vec<f64> = hs.iter().map(|h| h.max_used_gb).collect();
-        md.extend(ascii_line_chart(&AsciiLineChartOpts {
-            title: "【曲线 C】近 24h 分时段物理内存峰值走势 (Peak Used RAM GB)",
-            labels: &u_lbls,
-            values: &u_vals,
-            unit: "GB",
-            min_val: 0.0,
-            threshold_val: Some(25.6),
-            threshold_label: "80%_LINE",
-            height: 6,
-        }));
-        md.push(String::new());
-        let max_h_pin = hs
-            .iter()
-            .map(|h| h.max_pages_in_sec)
-            .fold(500.0_f64, f64::max);
-        md.push("【柱图 D】近 24h 硬缺页峰值对比 (Hourly Peak PagesInput/s)".to_owned());
+        md.push("## 2. 近 24h 缓存命中与内存压力趋势表 (Hourly Cache & Pressure Trend)".to_owned());
+        md.push("| 时段 | CopyHit均值 (预警<70%) | Standby最低 (挤压<4G) | 物理内存峰值 (80%线 25.6G) | 硬缺页峰值/s | 主导驱动 |".to_owned());
+        md.push("|---|---:|---:|---:|---:|---|".to_owned());
         for hr in hs {
-            let bar = ascii_bar(hr.max_pages_in_sec, max_h_pin, 22);
             let c_txt = hr
                 .avg_copy_hit_pct
-                .map_or_else(|| "  n/a ".to_owned(), |v| format!("{v:5.1}%"));
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}%"));
+            let sb_txt = hr
+                .min_standby_gb
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.2} GB"));
             md.push(format!(
-                "{} │ {bar} {:8.1}/s  (CopyHit:{c_txt} | SbMin:{:5.2}G | Top:{})",
-                hr.hour,
-                hr.max_pages_in_sec,
-                hr.min_standby_gb.unwrap_or(0.0),
-                hr.top_driver
+                "| {} | {c_txt} | {sb_txt} | {:.2} GB | {:.1}/s | {} |",
+                hr.label, hr.max_used_gb, hr.max_pages_in_sec, hr.top_driver
             ));
         }
-        md.push("```".to_owned());
         md.push(String::new());
     }
 

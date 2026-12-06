@@ -12,7 +12,7 @@ use crate::sessions_antigravity::protobuf_db::SessionIndexRow;
 use crate::sessions_core::DistilledDigest;
 use crate::usage_ledger::now_unix_secs;
 use maint_core::error::Result;
-use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::sync::write_atomic_utf8;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,40 +78,6 @@ pub struct NormalizedSessionIrRow {
     pub wof_algo: String,
     pub source_path: String,
     pub distilled_path: String,
-}
-
-/// Import a legacy parse cache JSON file directly into `sessions-catalog.sqlite::session_parse_cache` (`maint migrate`).
-pub fn import_parse_cache_json_file(
-    src_json: &Path,
-    out_dir: &Path,
-    max_entries: usize,
-) -> Result<usize> {
-    if !src_json.is_file() {
-        return Ok(0);
-    }
-    let legacy_map = read_json_no_bom::<HashMap<String, Value>>(src_json)?;
-    if legacy_map.is_empty() {
-        return Ok(0);
-    }
-    let con = open_sessions_catalog(out_dir)?;
-    let now = now_unix_secs();
-    let mut inserted = 0usize;
-    let tx = con.unchecked_transaction()?;
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO session_parse_cache(cache_key, payload_json, last_access_epoch) VALUES (?1, ?2, ?3)",
-        )?;
-        for (k, v) in legacy_map.into_iter().take(max_entries.max(2048)) {
-            if let Ok(s) = serde_json::to_string(&v) {
-                inserted += stmt.execute(params![k, s, now])?;
-            }
-        }
-    }
-    tx.commit()?;
-    let _: (i32, i32, i32) = con.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    })?;
-    Ok(inserted)
 }
 
 /// Load parse cache entries directly from `sessions-catalog.sqlite`.
@@ -590,25 +556,20 @@ pub fn resolve_session_source_paths(
 mod tests {
     use super::*;
     use crate::sessions_core::DistilledTokens;
-    use maint_core::sync::write_atomic_utf8;
     use tempfile::tempdir;
 
     #[test]
-    fn catalog_imports_parse_cache_json_runs_lru_fts5_and_exports_ir() {
+    fn catalog_runs_lru_fts5_and_exports_ir() {
         let Ok(td) = tempdir() else { return };
         let out = td.path();
-        let src_json = out.join("legacy-parse-cache.json");
-        let _ = write_atomic_utf8(
-            &src_json,
-            r#"{"k1":{"ver":3},"k2":{"ver":3},"k3":{"ver":3}}"#,
-        );
-        assert_eq!(
-            import_parse_cache_json_file(&src_json, out, 100).ok(),
-            Some(3)
-        );
         let Ok(mut con) = open_sessions_catalog(out) else {
             return;
         };
+        let mut seed_cache = HashMap::new();
+        for k in ["k1", "k2", "k3"] {
+            seed_cache.insert(k.to_owned(), serde_json::json!({"ver": 3}));
+        }
+        assert!(save_parse_cache_lru(&mut con, &seed_cache, 600).is_ok());
         let Ok(mut cache) = load_parse_cache_lru(&con, 100) else {
             return;
         };

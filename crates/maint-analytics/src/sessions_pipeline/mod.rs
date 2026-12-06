@@ -205,7 +205,10 @@ fn quarantine_safe_reclaim_candidates(
             let _ = write_atomic_utf8(&q_root.join("rollback.json"), &raw);
         }
     }
-    (count, crate::charts::round_n(bytes as f64 / 1_048_576.0, 2))
+    (
+        count,
+        maint_core::math::round_n(bytes as f64 / 1_048_576.0, 2),
+    )
 }
 
 /// Unified multi-agent session governance, V3 distillation, SQLite token ledger & report generator.

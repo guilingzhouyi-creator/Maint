@@ -52,6 +52,7 @@ impl HostRuleEvaluator {
             probe_wof_physical: self.probe_wof_physical,
             dedup_hardlinks: self.dedup_hardlinks,
             max_tracked_file_ids: 250_000,
+            max_depth: None,
         }
     }
 

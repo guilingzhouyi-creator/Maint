@@ -5,9 +5,9 @@ use super::probes::{
 };
 use super::rtk::{audit_rtk_leaks_with_cfg, RtkLeaksAudit};
 use super::transcript::collect_transcript_telemetry;
-use crate::charts::round_n;
 use maint_core::config::Policy;
 use maint_core::error::Result;
+use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use serde::Serialize;
 use serde_json::{json, Value};

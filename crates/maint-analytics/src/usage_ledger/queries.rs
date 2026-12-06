@@ -1,9 +1,9 @@
 use super::ingest::IngestStats;
 use maint_core::error::Result;
 use maint_core::math::round_n;
+use maint_core::FastHashMap;
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
@@ -17,8 +17,8 @@ pub struct LedgerSessionTokens {
     pub requests: i64,
 }
 
-pub fn get_session_token_map(con: &Connection) -> Result<HashMap<String, LedgerSessionTokens>> {
-    let mut smap = HashMap::new();
+pub fn get_session_token_map(con: &Connection) -> Result<FastHashMap<String, LedgerSessionTokens>> {
+    let mut smap = FastHashMap::default();
     let mut stmt = con.prepare(
         "SELECT lower(session), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), \
          SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(cost_usd), COUNT(*) \

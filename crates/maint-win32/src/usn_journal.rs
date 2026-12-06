@@ -2,8 +2,9 @@
 //! Inspired by WizTree/Everything: detects volume churn without walking the filesystem or scanning MFT.
 
 use crate::os_env::to_wide_nul;
+use maint_core::{FastHashMap, FastHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -315,30 +316,118 @@ pub enum VolumeScanBackend {
     WorkstealDirWalk,
 }
 
-/// File entry materialized from a single-pass `FSCTL_ENUM_USN_DATA` MFT FRN scan.
+/// Compact file record stored inside [`MftArenaIndex`] without per-file `PathBuf` allocations.
 #[derive(Debug, Clone)]
-pub struct MftFrnFileEntry {
-    pub path: std::path::PathBuf,
-    pub frn: u64,
+pub struct MftArenaEntry {
     pub parent_frn: u64,
+    pub dir_node: maint_core::PathNodeId,
+    pub name: maint_core::CompactName,
+    pub frn: u64,
     pub attributes: u32,
 }
 
-#[derive(Default)]
-struct FrnIdHasher(u64);
+/// Prefix-compressed drive-level NTFS `$MFT` index backed by [`maint_core::PathTrieArena`].
+#[derive(Debug)]
+pub struct MftArenaIndex {
+    pub drive_root: String,
+    pub arena: maint_core::PathTrieArena,
+    pub entries: Vec<MftArenaEntry>,
+}
 
-impl std::hash::Hasher for FrnIdHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+impl MftArenaIndex {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Reconstruct full Windows file path for `entry` into caller-owned `out` (`out` cleared first).
+    pub fn materialize_entry_into(
+        &self,
+        entry: &MftArenaEntry,
+        out: &mut String,
+        scratch: &mut Vec<maint_core::SymId>,
+    ) {
+        self.arena.materialize_into(entry.dir_node, out, scratch);
+        if !out.ends_with('\\') {
+            out.push('\\');
         }
+        out.push_str(entry.name.as_str());
     }
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+
+    #[must_use]
+    pub fn materialize_entry_path(&self, entry: &MftArenaEntry) -> std::path::PathBuf {
+        let mut s = String::with_capacity(128);
+        let mut scratch = Vec::with_capacity(16);
+        self.materialize_entry_into(entry, &mut s, &mut scratch);
+        std::path::PathBuf::from(s)
     }
-    fn finish(&self) -> u64 {
-        self.0
+
+    /// Zero-allocation check whether any directory segment along `dir_node`'s chain satisfies `pred`.
+    #[must_use]
+    pub fn dir_has_component(
+        &self,
+        dir_node: maint_core::PathNodeId,
+        mut pred: impl FnMut(&str) -> bool,
+    ) -> bool {
+        let mut cur = Some(dir_node);
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            if hops >= 512 {
+                break;
+            }
+            let Some((parent, seg)) = self.arena.node_info(id) else {
+                break;
+            };
+            if pred(seg) {
+                return true;
+            }
+            cur = parent;
+            hops += 1;
+        }
+        false
     }
+
+    /// Return `None` when `root` is a drive root (all entries match), or `Some(allowed_dir_nodes)`
+    /// containing every [`maint_core::PathNodeId`] at or below `root` (case-insensitive).
+    #[must_use]
+    pub fn matching_dir_nodes(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<FastHashSet<maint_core::PathNodeId>> {
+        let (_, root_norm_low) = parse_drive_and_root_norm(root)?;
+        if root_norm_low.len() == 2 {
+            return None;
+        }
+        let n = self.arena.node_count();
+        let mut allowed = FastHashSet::default();
+        let mut path_buf = String::with_capacity(160);
+        let mut scratch = Vec::with_capacity(16);
+        for i in 0..n {
+            let id = maint_core::PathNodeId(i as u32);
+            self.arena.materialize_into(id, &mut path_buf, &mut scratch);
+            if path_eq_or_under_ignore_ascii_case(&path_buf, &root_norm_low) {
+                allowed.insert(id);
+            }
+        }
+        Some(allowed)
+    }
+}
+
+/// Bulk child metadata returned from `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation` -> `Full` fallback).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirChildMeta {
+    pub logical_eof: u64,
+    pub write_ft: u64,
+    pub file_id_128: u128,
+    pub attributes: u32,
+    pub is_dir: bool,
 }
 
 /// Options for NTFS `$MFT` streaming enumeration (`FSCTL_ENUM_USN_DATA`).
@@ -363,9 +452,8 @@ fn is_mft_noise_dir_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("System Volume Information")
 }
 
-/// Reconstruct file paths on NTFS drive `drv_letter` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`).
-fn enum_ntfs_mft_drive_raw(drv_letter: char, opts: MftEnumOptions) -> Option<Vec<MftFrnFileEntry>> {
-    use std::hash::BuildHasherDefault;
+/// Reconstruct prefix-compressed NTFS drive arena on `drv_letter` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`).
+fn enum_ntfs_mft_drive_arena(drv_letter: char, opts: MftEnumOptions) -> Option<MftArenaIndex> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
@@ -390,8 +478,8 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, opts: MftEnumOptions) -> Option<Vec
     }
     let buf_bytes = raw_buf.len() * std::mem::size_of::<u64>();
 
-    type FrnMap = HashMap<u64, (u64, maint_core::CompactName), BuildHasherDefault<FrnIdHasher>>;
-    let mut dir_nodes: FrnMap = HashMap::with_capacity_and_hasher(16_384, Default::default());
+    let mut dir_nodes: FastHashMap<u64, (u64, maint_core::CompactName)> =
+        FastHashMap::with_capacity_and_hasher(16_384, Default::default());
     let mut raw_files: Vec<(u64, maint_core::CompactName, u64, u32)> = Vec::with_capacity(32_768);
     let rec_cap = if opts.max_records == 0 {
         usize::MAX
@@ -490,7 +578,7 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, opts: MftEnumOptions) -> Option<Vec
                     };
                     let frn = rec.FileReferenceNumber;
                     let pfrn = rec.ParentFileReferenceNumber;
-                    if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if is_dir {
                         if !opts.skip_system_noise || !is_mft_noise_dir_name(cname.as_str()) {
                             dir_nodes.insert(frn, (pfrn, cname));
                         }
@@ -521,86 +609,82 @@ fn enum_ntfs_mft_drive_raw(drv_letter: char, opts: MftEnumOptions) -> Option<Vec
         return None;
     }
 
-    let mut out = Vec::with_capacity(raw_files.len().min(16_384));
-    let mut dir_path_memo: HashMap<u64, Option<String>, BuildHasherDefault<FrnIdHasher>> =
-        HashMap::with_capacity_and_hasher(dir_nodes.len(), Default::default());
-    let mut seg_stack: Vec<&str> = Vec::with_capacity(24);
-    let mut path_str = String::with_capacity(192);
+    let mut arena = maint_core::PathTrieArena::with_capacity(dir_nodes.len().saturating_add(1));
+    let root_node = arena.push_child(None, &drv_colon);
+    let mut dir_node_memo: FastHashMap<u64, Option<maint_core::PathNodeId>> =
+        FastHashMap::with_capacity_and_hasher(dir_nodes.len(), Default::default());
+    let mut seg_stack: Vec<(u64, &str)> = Vec::with_capacity(24);
+    let mut entries = Vec::with_capacity(raw_files.len());
 
     for (pfrn, fname, frn, attrs) in raw_files {
-        let dir_prefix: &str = if (pfrn & 0x0000_FFFF_FFFF_FFFF) == 5 {
-            &drv_root
-        } else if let Some(cached) = dir_path_memo.get(&pfrn) {
-            let Some(ref pfx) = cached else { continue };
-            pfx.as_str()
+        let dir_node = if (pfrn & 0x0000_FFFF_FFFF_FFFF) == 5 {
+            root_node
+        } else if let Some(&cached) = dir_node_memo.get(&pfrn) {
+            let Some(node) = cached else { continue };
+            node
         } else {
             seg_stack.clear();
             let mut cur_frn = pfrn;
-            let mut base_prefix: Option<String> = None;
+            let mut base_node: Option<maint_core::PathNodeId> = None;
             for _ in 0..64 {
                 if (cur_frn & 0x0000_FFFF_FFFF_FFFF) == 5 {
-                    base_prefix = Some(drv_root.clone());
+                    base_node = Some(root_node);
                     break;
                 }
-                if let Some(hit) = dir_path_memo.get(&cur_frn) {
-                    base_prefix = hit.clone();
+                if let Some(&hit) = dir_node_memo.get(&cur_frn) {
+                    base_node = hit;
                     break;
                 }
                 let Some((next_p, dir_nm)) = dir_nodes.get(&cur_frn) else {
                     break;
                 };
-                seg_stack.push(dir_nm.as_str());
+                seg_stack.push((cur_frn, dir_nm.as_str()));
                 if *next_p == cur_frn {
                     break;
                 }
                 cur_frn = *next_p;
             }
-            let computed = base_prefix.map(|mut s| {
-                for seg in seg_stack.iter().rev() {
-                    s.push_str(seg);
-                    s.push('\\');
+            let computed = base_node.map(|mut cur_node| {
+                for &(d_frn, seg) in seg_stack.iter().rev() {
+                    cur_node = arena.push_child(Some(cur_node), seg);
+                    dir_node_memo.insert(d_frn, Some(cur_node));
                 }
-                s
+                cur_node
             });
-            dir_path_memo.insert(pfrn, computed);
-            let Some(Some(ref pfx)) = dir_path_memo.get(&pfrn) else {
+            dir_node_memo.insert(pfrn, computed);
+            let Some(node) = computed else {
                 continue;
             };
-            pfx.as_str()
+            node
         };
-        path_str.clear();
-        path_str.push_str(dir_prefix);
-        path_str.push_str(fname.as_str());
-        out.push(MftFrnFileEntry {
-            path: std::path::PathBuf::from(&path_str),
-            frn,
+        entries.push(MftArenaEntry {
             parent_frn: pfrn,
+            dir_node,
+            name: fname,
+            frn,
             attributes: attrs,
         });
     }
-    Some(out)
+
+    Some(MftArenaIndex {
+        drive_root: drv_root,
+        arena,
+        entries,
+    })
 }
 
-type MftSnapshotCache = RwLock<HashMap<char, (Instant, usize, Arc<Vec<MftFrnFileEntry>>)>>;
+type MftSnapshotCache = RwLock<FastHashMap<char, (Instant, usize, Arc<MftArenaIndex>)>>;
 static MFT_SNAPSHOT_CACHE: OnceLock<MftSnapshotCache> = OnceLock::new();
 
-fn path_prefix_eq_ignore_ascii_case(full: &std::path::Path, prefix_low: &str) -> bool {
-    let fb = full.as_os_str().as_encoded_bytes();
+#[inline]
+fn path_eq_or_under_ignore_ascii_case(dir_path: &str, prefix_low: &str) -> bool {
+    let db = dir_path.as_bytes();
     let pb = prefix_low.as_bytes();
-    fb.len() > pb.len() && fb[pb.len()] == b'\\' && fb[..pb.len()].eq_ignore_ascii_case(pb)
-}
-
-fn filter_mft_entries_for_root(
-    all: &[MftFrnFileEntry],
-    root_norm_low: &str,
-) -> Vec<MftFrnFileEntry> {
-    if root_norm_low.len() == 2 {
-        return all.to_vec();
+    if db.len() == pb.len() {
+        db.eq_ignore_ascii_case(pb)
+    } else {
+        db.len() > pb.len() && db[pb.len()] == b'\\' && db[..pb.len()].eq_ignore_ascii_case(pb)
     }
-    all.iter()
-        .filter(|e| path_prefix_eq_ignore_ascii_case(&e.path, root_norm_low))
-        .cloned()
-        .collect()
 }
 
 fn parse_drive_and_root_norm(root: &std::path::Path) -> Option<(char, String)> {
@@ -625,48 +709,29 @@ pub fn invalidate_ntfs_mft_cache() {
     }
 }
 
-/// Read an already-cached drive-level `$MFT` snapshot filtered to `root` without issuing new kernel IOCTLs.
+/// Read an already-cached drive-level [`MftArenaIndex`] snapshot for `root`'s volume without issuing new kernel IOCTLs.
 #[must_use]
-pub fn peek_cached_ntfs_mft_for_root(
+pub fn peek_cached_ntfs_mft_arena(
     root: &std::path::Path,
     max_records: usize,
     ttl_sec: f64,
-) -> Option<Vec<MftFrnFileEntry>> {
-    let (drv, root_norm_low) = parse_drive_and_root_norm(root)?;
+) -> Option<Arc<MftArenaIndex>> {
+    let (drv, _) = parse_drive_and_root_norm(root)?;
     let ttl = Duration::from_secs_f64(ttl_sec.clamp(0.0, 300.0));
-    let arc_opt = {
-        let cache = MFT_SNAPSHOT_CACHE.get()?;
-        let guard = cache.read().ok()?;
-        let (ts, cap, arc) = guard.get(&drv)?;
-        (*cap >= max_records && ts.elapsed() <= ttl).then(|| Arc::clone(arc))
-    };
-    arc_opt.map(|arc| filter_mft_entries_for_root(&arc, &root_norm_low))
+    let cache = MFT_SNAPSHOT_CACHE.get()?;
+    let guard = cache.read().ok()?;
+    let (ts, cap, arc) = guard.get(&drv)?;
+    (*cap >= max_records && ts.elapsed() <= ttl).then(|| Arc::clone(arc))
 }
 
-/// TTL-cached NTFS `$MFT` enumeration (`FSCTL_ENUM_USN_DATA`) sharing one drive snapshot across `audit` / `kondo` / `dedup`.
+/// TTL-cached NTFS `$MFT` enumeration (`FSCTL_ENUM_USN_DATA`) returning a prefix-compressed [`MftArenaIndex`]
+/// without million-`PathBuf` heap allocations. Gracefully returns `None` on ReFS or unprivileged Medium-IL handles.
 #[must_use]
-pub fn enum_ntfs_mft_frn_index_cached(
-    root: &std::path::Path,
-    max_records: usize,
-    ttl_sec: f64,
-) -> Option<Vec<MftFrnFileEntry>> {
-    enum_ntfs_mft_frn_index_with_opts(
-        root,
-        MftEnumOptions {
-            max_records,
-            skip_system_noise: true,
-        },
-        ttl_sec,
-    )
-}
-
-/// TTL-cached NTFS `$MFT` enumeration with explicit [`MftEnumOptions`].
-#[must_use]
-pub fn enum_ntfs_mft_frn_index_with_opts(
+pub fn enum_ntfs_mft_arena_with_opts(
     root: &std::path::Path,
     opts: MftEnumOptions,
     ttl_sec: f64,
-) -> Option<Vec<MftFrnFileEntry>> {
+) -> Option<Arc<MftArenaIndex>> {
     static MFT_REFRESH_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     let req_cap = if opts.max_records == 0 {
         usize::MAX
@@ -674,22 +739,22 @@ pub fn enum_ntfs_mft_frn_index_with_opts(
         opts.max_records
     };
     if ttl_sec > 0.0 {
-        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, req_cap, ttl_sec) {
+        if let Some(hit) = peek_cached_ntfs_mft_arena(root, req_cap, ttl_sec) {
             return Some(hit);
         }
     }
     let refresh_mtx = MFT_REFRESH_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let _refresh_guard = refresh_mtx.lock().ok();
     if ttl_sec > 0.0 {
-        if let Some(hit) = peek_cached_ntfs_mft_for_root(root, req_cap, ttl_sec) {
+        if let Some(hit) = peek_cached_ntfs_mft_arena(root, req_cap, ttl_sec) {
             return Some(hit);
         }
     }
-    let (drv, root_norm_low) = parse_drive_and_root_norm(root)?;
-    let entries = enum_ntfs_mft_drive_raw(drv, opts)?;
-    let arc = Arc::new(entries);
+    let (drv, _) = parse_drive_and_root_norm(root)?;
+    let arena_idx = enum_ntfs_mft_drive_arena(drv, opts)?;
+    let arc = Arc::new(arena_idx);
     if ttl_sec > 0.0 {
-        let cache = MFT_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let cache = MFT_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(FastHashMap::default()));
         if let Ok(mut guard) = cache.write() {
             if guard.len() >= 2 && !guard.contains_key(&drv) {
                 guard.clear();
@@ -697,7 +762,113 @@ pub fn enum_ntfs_mft_frn_index_with_opts(
             guard.insert(drv, (Instant::now(), req_cap, Arc::clone(&arc)));
         }
     }
-    Some(filter_mft_entries_for_root(&arc, &root_norm_low))
+    Some(arc)
+}
+
+fn collect_dir_children_meta_into(
+    dir_wide_nul: &[u16],
+    raw_buf: &mut [u64],
+) -> FastHashMap<maint_core::CompactName, DirChildMeta> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let mut out = FastHashMap::default();
+    crate::filesystem_ntfs::for_each_nt_dir_entry_with_scratch(dir_wide_nul, raw_buf, |entry| {
+        let name = crate::simd_utf16::utf16_decode_compact(entry.name_u16);
+        let is_dir = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        out.insert(
+            name,
+            DirChildMeta {
+                logical_eof: entry.end_of_file,
+                write_ft: entry.write_ft,
+                file_id_128: entry.file_id_128,
+                attributes: entry.attributes,
+                is_dir,
+            },
+        );
+    });
+    out
+}
+
+/// Open `parent_dir` once and collect `(logical_eof, write_ft, file_id_128, attributes)` for all direct children
+/// via `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation` -> `Full` fallback).
+#[must_use]
+pub fn query_dir_children_meta_batch(
+    parent_dir: &std::path::Path,
+) -> FastHashMap<maint_core::CompactName, DirChildMeta> {
+    const SCAN_U64S: usize = crate::constants::KERNEL_DIR_INFO_SLAB_U64;
+    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+    if raw_buf.len() < SCAN_U64S {
+        raw_buf.resize(SCAN_U64S, 0);
+    }
+    let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
+    crate::filesystem_ntfs::to_extended_wide_into(parent_dir, &mut dir_wide);
+    collect_dir_children_meta_into(&dir_wide, &mut raw_buf[..SCAN_U64S])
+}
+
+/// Bulk-stat unique `dir_nodes` from [`MftArenaIndex`], opening each parent directory handle ONCE
+/// and querying `NtQueryDirectoryFileEx(FileIdExtdDirectoryInformation)` in parallel across worker threads.
+#[must_use]
+pub fn stat_mft_parent_dirs_batch(
+    index: &MftArenaIndex,
+    dir_nodes: &[maint_core::PathNodeId],
+) -> FastHashMap<maint_core::PathNodeId, FastHashMap<maint_core::CompactName, DirChildMeta>> {
+    let mut seen = FastHashSet::with_capacity_and_hasher(dir_nodes.len(), Default::default());
+    let mut unique: Vec<maint_core::PathNodeId> = Vec::with_capacity(dir_nodes.len());
+    for &id in dir_nodes {
+        if seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return FastHashMap::default();
+    }
+
+    let worker_cnt = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(1, 8))
+        .min(unique.len().div_ceil(16).max(1))
+        .max(1);
+    let chunk_sz = unique.len().div_ceil(worker_cnt).max(1);
+
+    let shards: Vec<
+        FastHashMap<maint_core::PathNodeId, FastHashMap<maint_core::CompactName, DirChildMeta>>,
+    > = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique
+            .chunks(chunk_sz)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    const SCAN_U64S: usize = crate::constants::KERNEL_DIR_INFO_SLAB_U64;
+                    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+                    if raw_buf.len() < SCAN_U64S {
+                        raw_buf.resize(SCAN_U64S, 0);
+                    }
+                    let mut dir_wide = maint_core::global_u16_scratch_pool().acquire();
+                    let mut path_str = String::with_capacity(160);
+                    let mut sym_scratch = Vec::with_capacity(16);
+                    let mut shard =
+                        FastHashMap::with_capacity_and_hasher(chunk.len(), Default::default());
+                    for &node_id in chunk {
+                        index
+                            .arena
+                            .materialize_into(node_id, &mut path_str, &mut sym_scratch);
+                        crate::filesystem_ntfs::to_extended_wide_into(
+                            std::path::Path::new(&path_str),
+                            &mut dir_wide,
+                        );
+                        let children =
+                            collect_dir_children_meta_into(&dir_wide, &mut raw_buf[..SCAN_U64S]);
+                        shard.insert(node_id, children);
+                    }
+                    shard
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    let mut out = FastHashMap::with_capacity_and_hasher(unique.len(), Default::default());
+    for shard in shards {
+        out.extend(shard);
+    }
+    out
 }
 
 /// Asynchronous Win32 `ReadDirectoryChangesW` watcher giving ReFS / Dev Drive volumes incremental dirty-prefix awareness.
@@ -930,17 +1101,6 @@ impl Drop for RefsDirWatcher {
     }
 }
 
-/// Reconstruct file paths under `root` via single-pass `FSCTL_ENUM_USN_DATA` (`MFT_ENUM_DATA_V0`)
-/// without recursive directory `CreateFileW` opens. Gracefully returns `None` on ReFS, unprivileged
-/// Medium-IL handles, or non-root / malformed paths so callers fall back to `walk_files_worksteal`.
-#[must_use]
-pub fn enum_ntfs_mft_frn_index(
-    root: &std::path::Path,
-    max_records: usize,
-) -> Option<Vec<MftFrnFileEntry>> {
-    enum_ntfs_mft_frn_index_cached(root, max_records, 0.0)
-}
-
 /// Snapshot of system USN head, sticky dirty directory prefixes, and drained lock-free kernel events.
 #[derive(Debug, Clone, Default)]
 pub struct UsnTelemetryBatch {
@@ -953,10 +1113,10 @@ pub struct UsnTelemetryBatch {
 
 /// Stateful NTFS USN + ReFS `ReadDirectoryChangesW` sticky dirty-prefix tracker for system daemons and scans.
 pub struct UsnDirtyTracker {
-    prev_heads: HashMap<String, UsnJournalHead>,
+    prev_heads: FastHashMap<String, UsnJournalHead>,
     refs_watchers: Vec<(String, RefsDirWatcher)>,
     sticky_dirty_prefixes: std::collections::VecDeque<(String, u8)>,
-    sticky_dirty_set: maint_core::FastHashSet<String>,
+    sticky_dirty_set: FastHashSet<String>,
     ring: crate::event_ring::LockFreeRing<crate::event_ring::KernelEventSample, 64>,
 }
 
@@ -970,7 +1130,7 @@ impl UsnDirtyTracker {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            prev_heads: HashMap::new(),
+            prev_heads: FastHashMap::default(),
             refs_watchers: Vec::new(),
             sticky_dirty_prefixes: std::collections::VecDeque::with_capacity(128),
             sticky_dirty_set: Default::default(),
@@ -1175,5 +1335,78 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(saw_sub);
+    }
+
+    #[test]
+    fn mft_arena_index_and_batch_dir_stat_work() {
+        let mut arena = maint_core::PathTrieArena::with_capacity(8);
+        let root_n = arena.push_child(None, "C:");
+        let dir_a = arena.push_path_str(Some(root_n), r"Users\dev\cache");
+        let dir_b = arena.push_path_str(Some(root_n), r"Windows\Temp");
+        let idx = MftArenaIndex {
+            drive_root: "C:\\".to_owned(),
+            arena,
+            entries: vec![
+                MftArenaEntry {
+                    parent_frn: 10,
+                    dir_node: dir_a,
+                    name: maint_core::CompactName::from_str_slice("blob.bin"),
+                    frn: 101,
+                    attributes: 0x20,
+                },
+                MftArenaEntry {
+                    parent_frn: 20,
+                    dir_node: dir_b,
+                    name: maint_core::CompactName::from_str_slice("tmp.log"),
+                    frn: 102,
+                    attributes: 0x20,
+                },
+            ],
+        };
+        assert_eq!(idx.len(), 2);
+        assert_eq!(
+            idx.materialize_entry_path(&idx.entries[0]),
+            std::path::PathBuf::from(r"C:\Users\dev\cache\blob.bin")
+        );
+        assert!(idx.dir_has_component(dir_a, |seg| seg.eq_ignore_ascii_case("cache")));
+        assert!(!idx.dir_has_component(dir_b, |seg| seg.eq_ignore_ascii_case("cache")));
+
+        assert!(idx
+            .matching_dir_nodes(std::path::Path::new(r"C:\"))
+            .is_none());
+        let sub_match = idx.matching_dir_nodes(std::path::Path::new(r"C:\users\dev"));
+        assert!(sub_match
+            .as_ref()
+            .is_some_and(|s| s.contains(&dir_a) && !s.contains(&dir_b)));
+
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let sub = td.path().join("batch_sub");
+        let _ = std::fs::create_dir_all(&sub);
+        let _ = std::fs::write(sub.join("sample.dat"), vec![0x7Au8; 4096]);
+        let children = query_dir_children_meta_batch(&sub);
+        let meta = children.get("sample.dat");
+        assert!(meta.is_some_and(|m| !m.is_dir && m.logical_eof == 4096));
+
+        let mut fs_arena = maint_core::PathTrieArena::with_capacity(4);
+        let fs_node = fs_arena.push_path(None, &sub);
+        let fs_idx = MftArenaIndex {
+            drive_root: "C:\\".to_owned(),
+            arena: fs_arena,
+            entries: vec![MftArenaEntry {
+                parent_frn: 1,
+                dir_node: fs_node,
+                name: maint_core::CompactName::from_str_slice("sample.dat"),
+                frn: 2,
+                attributes: 0x20,
+            }],
+        };
+        let batch = stat_mft_parent_dirs_batch(&fs_idx, &[fs_node, fs_node]);
+        assert_eq!(batch.len(), 1);
+        assert!(batch
+            .get(&fs_node)
+            .and_then(|m| m.get("sample.dat"))
+            .is_some_and(|m| m.logical_eof == 4096));
     }
 }

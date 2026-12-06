@@ -1,5 +1,6 @@
-use crate::charts::{round_n, val_f64, val_i64, val_str};
+use crate::shared::{val_f64, val_i64, val_str, val_str_arr};
 use maint_core::config::{AgentAdapterSpec, ContextGovCfg};
+use maint_core::math::round_n;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -57,7 +58,7 @@ pub(super) fn extract_frontmatter_desc_len(skill_md: &Path) -> usize {
 }
 
 pub(super) fn dir_files_size(root: &Path) -> u64 {
-    maint_win32::filesystem_ntfs::get_dir_stats_fast(root, false).logical_bytes
+    maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple(root, false).logical_bytes
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -604,7 +605,7 @@ pub fn audit_system_and_gc_state(out_dir: &Path) -> SystemSyncAudit {
         }
         if let Some(tri) = ag.get("triage") {
             info.safe_now_gb = val_f64(tri, "safeNowGb");
-            info.safe_now_ids = crate::charts::val_str_arr(tri, "safeNowIds");
+            info.safe_now_ids = val_str_arr(tri, "safeNowIds");
         }
         if let Some(sum) = ag.get("summary") {
             info.reclaimable_gb = val_f64(sum, "reclaimableGb");

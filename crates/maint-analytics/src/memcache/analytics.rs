@@ -2,10 +2,12 @@ use super::trend_io::{
     ols_slope_per_hour, parse_trend_row, read_jsonl_safe, read_trend_pts_fast, resolve_boot_segment,
 };
 use super::types::{McSlopes, McSpikeRecord, McSummary, McThresholds, MemCacheAnalytics, TrendPt};
-use crate::charts::{parse_utc_flex, quantile, round_n, val_f64, val_str, val_str_arr};
+use crate::shared::{val_f64, val_str, val_str_arr};
 use chrono::{Duration, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
+use maint_core::logging::parse_utc_datetime as parse_utc_flex;
+use maint_core::math::{quantile, round_n};
 use serde_json::Value;
 use std::path::Path;
 
@@ -149,7 +151,7 @@ pub fn get_maint_mem_cache_analytics(
     } else if exact_active_pts.len() >= 3 {
         "exact_delta"
     } else {
-        "mixed_legacy"
+        "heuristic"
     };
     let active_copy_pts: Vec<&TrendPt> = if high_ops_pts.len() >= 3 {
         high_ops_pts

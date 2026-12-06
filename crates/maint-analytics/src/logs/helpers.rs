@@ -1,8 +1,8 @@
 use super::types::SpikeRow;
-use crate::charts::{parse_utc_flex, val_str};
+use crate::shared::val_str;
 use chrono::Utc;
 use maint_core::config::{expand_env_vars, LoggingPolicy};
-use maint_core::logging::{get_line_utc, read_any_log_lines};
+use maint_core::logging::{get_line_utc, parse_utc_datetime as parse_utc_flex, read_any_log_lines};
 use maint_win32::os_env::decode_win_cli_bytes;
 use regex::Regex;
 use serde_json::Value;

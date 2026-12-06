@@ -98,9 +98,10 @@ pub use manual::{
     validate_utf8_no_bom_nl,
 };
 pub use math::{
-    format_utc_iso, is_ascii_uuid, now_iso_utc, percent_decode, round_n, select_top_k_unstable_by,
-    sort_by_f64_key, sort_f64_by_total, strip_exe_suffix, unix_secs_to_filetime_100ns, BoundedRing,
-    BoundedTopK, RunningStats, BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
+    fmt_commas_u64, fmt_commas_usd, format_utc_iso, is_ascii_uuid, now_iso_utc, percent_decode,
+    quantile, round_n, select_top_k_unstable_by, sort_by_f64_key, sort_f64_by_total,
+    strip_exe_suffix, unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK, RunningStats,
+    BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
     UNIX_EPOCH_IN_FILETIME_SECS,
 };
 pub use pal::{
@@ -138,9 +139,9 @@ pub use release_report::{
 };
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
-    eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, is_shallow_system_root,
-    is_valid_registry_id, merge_autogc_path_rules, merge_rule_specs, merge_zone_specs,
-    resolve_origin_path, should_activate_rule_detect, validate_matcher_spec,
+    eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, glob_match_relpath_ci,
+    is_shallow_system_root, is_valid_registry_id, merge_autogc_path_rules, merge_rule_specs,
+    merge_zone_specs, resolve_origin_path, should_activate_rule_detect, validate_matcher_spec,
     validate_zones_and_rules, validate_zones_rules_and_autogc, AcPatternMatcher,
     AutoGcPathRuleSpec, HostPathEnv, PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec,
     RuleMatcherSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
@@ -148,9 +149,9 @@ pub use rules::{
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use sync::{
     camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri, find_repo_root_near,
-    is_safe_op_id, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
-    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_reader_raw,
-    starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
+    is_safe_op_id, lexically_normalize_abs, named_mutex_key, path_mutex_name, read_json_no_bom,
+    read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file,
+    sha256_reader_raw, starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
 };
 pub use tz_state::{

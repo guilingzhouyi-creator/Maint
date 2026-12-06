@@ -4,8 +4,6 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod supervisor;
-
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
@@ -25,8 +23,13 @@ use maint_win32::doh::{
 };
 #[cfg(feature = "testing")]
 use maint_win32::network_win::query_service_state;
+#[cfg(feature = "testing")]
+use maint_win32::network_win::resolve_bridge_exe;
 use maint_win32::network_win::{
-    set_winhttp_session_pool_max_entries, tcp_connect_probe, test_socks5_upstream,
+    append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
+    optimize_tcp_stack_once, resolve_bridge_profile, set_winhttp_session_pool_max_entries,
+    spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, tcp_connect_probe,
+    test_socks5_upstream, verify_bridge_integrity,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -53,13 +56,6 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
-#[cfg(feature = "testing")]
-use supervisor::resolve_bridge_exe;
-use supervisor::{
-    append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
-    optimize_tcp_stack_once, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
-    stop_all_bridges, verify_bridge_integrity,
-};
 
 #[derive(Debug, Default)]
 struct Args {

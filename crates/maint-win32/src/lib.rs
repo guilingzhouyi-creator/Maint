@@ -44,7 +44,7 @@ pub use event_ring::{
 pub use filesystem_ntfs::{
     align_up_cluster, check_no_pdbs_in, collect_pdb_files_in, empty_recycle_bin_safe,
     files_share_same_extents, filetime_to_datetime_utc, find_dangling_reparse_points,
-    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
+    get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
     get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed,
     is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, is_rotational_disk,
     move_cross_volume_safe, normalized_drive_prefix_upper, normalized_drive_root_upper,
@@ -150,10 +150,11 @@ pub use tz_lookup::{
     EnvTzBaseline, RuntimeTzCheckItem, ToolchainTzProbeReport, TzSyncRequest,
 };
 pub use usn_journal::{
-    enum_ntfs_mft_frn_index, enum_ntfs_mft_frn_index_cached, enum_ntfs_mft_frn_index_with_opts,
-    invalidate_ntfs_mft_cache, peek_cached_ntfs_mft_for_root, query_ntfs_usn_head,
-    read_usn_dirty_parents, MftEnumOptions, MftFrnFileEntry, RefsDirWatcher, UsnDirtySummary,
-    UsnDirtyTracker, UsnJournalHead, UsnTelemetryBatch, VolumeScanBackend,
+    enum_ntfs_mft_arena_with_opts, invalidate_ntfs_mft_cache, peek_cached_ntfs_mft_arena,
+    query_dir_children_meta_batch, query_ntfs_usn_head, read_usn_dirty_parents,
+    stat_mft_parent_dirs_batch, DirChildMeta, MftArenaEntry, MftArenaIndex, MftEnumOptions,
+    RefsDirWatcher, UsnDirtySummary, UsnDirtyTracker, UsnJournalHead, UsnTelemetryBatch,
+    VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
 pub use win_tasks::{
@@ -167,12 +168,11 @@ pub use wmi_storage::{
     VideoAdapterStatus, VolumeDevDriveInfo,
 };
 pub use wof::{
-    compress_file_lzx, compress_file_wof, compress_file_wof_measured, compress_path_tree_lzx,
-    compress_path_tree_lzx_filtered, compress_path_tree_wof, compress_path_tree_wof_with_age,
-    query_compact_os_status, query_volume_fs_flags_by_handle, query_wof_backing_state,
-    sample_shannon_entropy, sample_shannon_entropy_windows, should_skip_lzx_file,
+    compress_file_wof, compress_tree_wof, query_compact_os_status, query_volume_fs_flags_by_handle,
+    query_wof_backing_state, sample_shannon_entropy_windows, should_skip_lzx_file,
     should_skip_wof_file_with_entropy, sqlite_has_active_sidecar, LzxCompressSummary, WofAlgorithm,
-    WofBackingState, WofCompressOutcome, DEFAULT_LZX_MIN_BYTES, DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
+    WofBackingState, WofCompressOpts, WofCompressOutcome, DEFAULT_LZX_MIN_BYTES,
+    DEFAULT_WOF_ENTROPY_SKIP_THRESHOLD,
 };
 
 #[cfg(test)]
@@ -258,7 +258,7 @@ mod tests {
         assert!(std::fs::write(sub1.join("a.bin"), [2u8; 2048]).is_ok());
         assert!(std::fs::write(sub2.join("b.bin"), [3u8; 10240]).is_ok());
 
-        let seq = get_dir_stats_fast(td.path(), true);
+        let seq = get_dir_stats_kernel_simple(td.path(), true);
         let par = get_dir_stats_parallel(td.path(), true);
         assert_eq!(seq.file_count, 3);
         assert_eq!(par.file_count, seq.file_count);

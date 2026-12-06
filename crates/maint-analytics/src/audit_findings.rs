@@ -8,16 +8,16 @@ use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy, DEFAULT_A6_
 use maint_core::rules::{
     RegisteredRuleSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
-use maint_core::ProbeProjection;
+use maint_core::{FastHashMap, FastHashSet, ProbeProjection};
 use maint_win32::filesystem_ntfs::{
-    get_dir_stats_fast, get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
-    is_file_locked, list_top_level_entries_win32, KernelDirScanOpts,
+    get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel, is_file_locked,
+    list_top_level_entries_win32, KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::{round_n, WinProcessInfo};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,7 +122,7 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
                 .into_par_iter()
                 .map(|(p, skip_age, is_old)| {
                     (
-                        get_dir_stats_fast(&p, false).logical_bytes,
+                        get_dir_stats_kernel_simple(&p, false).logical_bytes,
                         skip_age,
                         is_old,
                     )
@@ -134,7 +134,7 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
             .into_iter()
             .map(|(p, skip_age, is_old)| {
                 (
-                    get_dir_stats_fast(&p, false).logical_bytes,
+                    get_dir_stats_kernel_simple(&p, false).logical_bytes,
                     skip_age,
                     is_old,
                 )
@@ -253,7 +253,7 @@ fn scan_blind_spot_dirs(
     home: &Path,
     localapp: &str,
     appdata: &str,
-    known_skip: &HashSet<&str>,
+    known_skip: &FastHashSet<&str>,
 ) -> Vec<AuditFinding> {
     let min_bytes: u64 = policy
         .thresholds
@@ -296,6 +296,7 @@ fn scan_blind_spot_dirs(
         probe_wof_physical: false,
         dedup_hardlinks: true,
         max_tracked_file_ids: 200_000,
+        max_depth: None,
     };
     let cutoff_45d_ft: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -431,6 +432,7 @@ fn collect_dev_drive_cargo_zone(
                             probe_wof_physical: false,
                             dedup_hardlinks: true,
                             max_tracked_file_ids: 250_000,
+                            max_depth: None,
                         },
                     )
                     .physical_bytes;
@@ -553,7 +555,7 @@ pub fn scan_audit_findings_dynamic(
         true
     });
 
-    let running: HashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+    let running: FastHashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
     let mut by_zone: BTreeMap<String, Vec<AuditFinding>> = BTreeMap::new();
     let mut items: Vec<AuditFinding> = Vec::new();
 
@@ -721,7 +723,7 @@ pub fn scan_audit_findings_dynamic(
 
     if full_scan && want_zone(ZONE_CACHES_BLINDSPOT) {
         let known_skip_dyn = collect_blindspot_skip_names(&zones, &rules, &env);
-        let skip_refs: HashSet<&str> = known_skip_dyn.iter().map(String::as_str).collect();
+        let skip_refs: FastHashSet<&str> = known_skip_dyn.iter().map(String::as_str).collect();
         let blind = scan_blind_spot_dirs(
             policy,
             &env.home,
@@ -1119,7 +1121,7 @@ pub fn summarize_audit_findings(policy: &Policy, items: Vec<AuditFinding>) -> Fi
     let mut r1_c_b = 0u64;
     let mut r1_r_b = 0u64;
     let mut appr_b = 0u64;
-    let mut seen_paths: HashMap<String, usize> = HashMap::new();
+    let mut seen_paths: FastHashMap<String, usize> = FastHashMap::default();
 
     let dev_prefix_low = dev_root_opt.as_ref().map(|p| {
         let mut s = p.to_string_lossy().to_ascii_lowercase();

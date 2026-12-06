@@ -5,8 +5,7 @@ use crate::ops_changelog::{
     write_dossier_files,
 };
 use crate::ops_deploy::{
-    build_manifest_value, detect_target_toolchain, probe_binary_version, run_deploy, DeployOpts,
-    DeployReport,
+    build_manifest_value, detect_target_toolchain, run_deploy, DeployOpts, DeployReport,
 };
 use crate::zip_bundle::write_directory_zip;
 use chrono::Utc;
@@ -581,7 +580,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             .into());
         }
         let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
-        let reported = probe_binary_version(&bp)?;
+        let reported = maint_win32::probe_binary_version(&bp)?;
         if reported != next_ver {
             return Err(maint_core::MaintError::InvalidConfig(format!(
                 "built binary {b} reported version {reported}, expected {next_ver}"

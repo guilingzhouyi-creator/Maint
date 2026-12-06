@@ -1,12 +1,14 @@
 use super::distill::invoke_maint_log_distill;
 use super::helpers::{junk_legacy_rx, resolve_log_dirs};
 use super::types::{BootSnapshotSaveResult, RetentionSummary};
-use crate::charts::{parse_utc_flex, val_f64};
+use crate::shared::val_f64;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use maint_core::error::Result;
 use maint_core::logging::{
-    compress_file_to_gz, get_line_utc, read_any_log_lines, rotate_log_file, utc_compact_iso_stamp,
+    compress_file_to_gz, get_line_utc, parse_utc_datetime as parse_utc_flex, read_any_log_lines,
+    rotate_log_file, utc_compact_iso_stamp,
 };
+use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::sync::with_named_mutex;
 use regex::Regex;
@@ -558,7 +560,7 @@ pub fn invoke_maint_log_retention(
         distilled_bundles: distill_stat.bundles_created,
         compressed,
         reclaimed,
-        saved_kb: crate::charts::round_n(saved_bytes as f64 / 1024.0, 1),
+        saved_kb: round_n(saved_bytes as f64 / 1024.0, 1),
     })
 }
 

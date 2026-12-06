@@ -2,6 +2,9 @@ use super::runner::AuditScope;
 use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, Policy};
 use maint_core::math::round_n;
+use maint_core::FastHashMap;
+use maint_core::FastHashSet;
+use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
     query_system_memory_lists, snapshot_processes_soa, CpuHwInfo, MemCacheDelta, OsMemoryQuick,
@@ -17,7 +20,6 @@ use maint_win32::wmi_storage::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Raw + sampled hardware and PDH counter snapshot collected concurrently.
@@ -385,7 +387,7 @@ pub(super) fn summarize_process_telemetry(
     let mut comp_mb = 0.0_f64;
     let mut ghost_commits: Vec<Value> = Vec::new();
     let mut handle_leaks: Vec<Value> = Vec::new();
-    let mut fam_priv: HashMap<String, (usize, f64, f64, f64, u32)> = HashMap::new();
+    let mut fam_priv: FastHashMap<String, (usize, f64, f64, f64, u32)> = FastHashMap::default();
     let pid_index = soa.build_pid_index();
     let summarize_proc_attr = |idx: usize| -> (Option<String>, Option<String>, Option<String>) {
         let pid = soa.pids[idx];
@@ -429,7 +431,7 @@ pub(super) fn summarize_process_telemetry(
     let mut mcp_cnt = 0usize;
     let mut llm_cnt = 0usize;
 
-    let static_names: HashSet<String> = policy
+    let static_names: FastHashSet<String> = policy
         .runtime_monitoring
         .static_reserver_names
         .iter()
@@ -467,7 +469,7 @@ pub(super) fn summarize_process_telemetry(
         ent.4 = ent.4.saturating_add(handle_count);
 
         if create_ft > 0 {
-            let dt = crate::charts::filetime_to_utc(create_ft);
+            let dt = filetime_to_datetime_utc(create_ft);
             let off_min = (dt - boot_utc).num_seconds() as f64 / 60.0;
             if (-1.0..=boot_win).contains(&off_min) {
                 boot_cnt += 1;

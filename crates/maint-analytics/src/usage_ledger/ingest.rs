@@ -1,10 +1,9 @@
-use crate::charts::parse_utc_flex;
 use maint_core::error::Result;
-use maint_core::sha256_hex_bytes;
+use maint_core::logging::parse_utc_datetime as parse_utc_flex;
+use maint_core::{sha256_hex_bytes, FastHashMap};
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -382,11 +381,11 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
             window: None,
         });
     }
-    let mut col_idx: HashMap<String, usize> = HashMap::new();
+    let mut col_idx: FastHashMap<String, usize> = FastHashMap::default();
     for (i, h) in records[0].iter().enumerate() {
         col_idx.insert(h.trim().to_owned(), i);
     }
-    fn col<'a>(col_idx: &HashMap<String, usize>, row: &'a [String], name: &str) -> &'a str {
+    fn col<'a>(col_idx: &FastHashMap<String, usize>, row: &'a [String], name: &str) -> &'a str {
         col_idx
             .get(name)
             .and_then(|&i| row.get(i))

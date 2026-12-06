@@ -1,7 +1,6 @@
 use super::analytics::get_maint_gc_analytics;
 use super::ledger_io::gc_ledger_path;
 use super::types::BuiltGcTrendReport;
-use crate::charts::{ascii_bar, ascii_line_chart, AsciiLineChartOpts};
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
 use serde_json::{json, Value};
@@ -19,9 +18,7 @@ pub fn build_maint_gc_trend_report(
         .map(|s| s.policy)
         .unwrap_or_default();
     let dev_yellow_gb = pol.autogc.resolved_watermark_yellow_gb();
-    let dev_yellow_label = format!("YELLOW_{dev_yellow_gb:.0}G");
     let m1_healthy_gb = pol.thresholds.resolved_m1_healthy_gb();
-    let m1_healthy_label = format!("HEALTHY_{m1_healthy_gb:.0}G");
     let outp = maint_core::OutPaths::new(out_dir);
     let rep_dir = outp.reports_dir();
     if !rep_dir.exists() {
@@ -83,73 +80,23 @@ pub fn build_maint_gc_trend_report(
     let d14_skip = analytics.daily_series.len().saturating_sub(14);
     let daily14 = &analytics.daily_series[d14_skip..];
     if !daily14.is_empty() {
-        let lbls: Vec<String> = daily14.iter().map(|d| d.day.clone()).collect();
-        let cum_v: Vec<f64> = daily14.iter().map(|d| d.cum_disk_gb).collect();
-        let c_fr_v: Vec<f64> = daily14
-            .iter()
-            .filter_map(|d| d.system_free_end_gb)
-            .collect();
-        let c_fr_l: Vec<String> = daily14
-            .iter()
-            .filter(|d| d.system_free_end_gb.is_some())
-            .map(|d| d.day.clone())
-            .collect();
-        let r_fr_v: Vec<f64> = daily14.iter().filter_map(|d| d.dev_free_end_gb).collect();
-        let r_fr_l: Vec<String> = daily14
-            .iter()
-            .filter(|d| d.dev_free_end_gb.is_some())
-            .map(|d| d.day.clone())
-            .collect();
-
-        md.push("## 2. 趋势曲线与构成可视化 (Trend Curves & Attribution)".to_owned());
-        md.push("```text".to_owned());
-        md.extend(ascii_line_chart(&AsciiLineChartOpts {
-            title: "【曲线 A】累计磁盘空间 GC 回收增长曲线 (Cumulative Disk Reclaimed GB)",
-            labels: &lbls,
-            values: &cum_v,
-            unit: "GB",
-            min_val: 0.0,
-            threshold_val: None,
-            threshold_label: "",
-            height: 7,
-        }));
-        md.push(String::new());
-        let max_daily = daily14.iter().map(|d| d.disk_gb).fold(1.0_f64, f64::max);
-        md.push("【柱图 B】按日磁盘回收增量对比 (Daily Reclaimed GB: Sys vs Dev)".to_owned());
+        md.push("## 2. 近 14 日磁盘回收与水位趋势表 (14-Day Reclaim & Watermark Trend)".to_owned());
+        md.push(format!(
+            "| 日期 (UTC) | 当日磁盘回收 | 系统盘 | Dev Drive | LZX无损省 | 累计磁盘GC | 系统盘余量 (健康线 {m1_healthy_gb:.0}G) | Dev余量 (黄线 {dev_yellow_gb:.0}G) |"
+        ));
+        md.push("|---|---:|---:|---:|---:|---:|---:|---:|".to_owned());
         for row in daily14 {
-            let bar = ascii_bar(row.disk_gb, max_daily, 24);
+            let sys_f = row
+                .system_free_end_gb
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.2} GB"));
+            let dev_f = row
+                .dev_free_end_gb
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.2} GB"));
             md.push(format!(
-                "{} │ {bar} {:6.2} GB  (Sys:{:5.2}G | Dev:{:5.2}G | LZX:{:6.1}M)",
-                row.day, row.disk_gb, row.c_gb, row.r_gb, row.lzx_mb
+                "| {} | {:.2} GB | {:.2} GB | {:.2} GB | {:.1} MB | **{:.2} GB** | {sys_f} | {dev_f} |",
+                row.day, row.disk_gb, row.c_gb, row.r_gb, row.lzx_mb, row.cum_disk_gb
             ));
         }
-        if r_fr_v.len() >= 2 {
-            md.push(String::new());
-            md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title: "【曲线 C】Dev Drive 可用空间趋势 (Dev_Free GB · 黄线预警)",
-                labels: &r_fr_l,
-                values: &r_fr_v,
-                unit: "GB",
-                min_val: 0.0,
-                threshold_val: Some(dev_yellow_gb),
-                threshold_label: &dev_yellow_label,
-                height: 7,
-            }));
-        }
-        if c_fr_v.len() >= 2 {
-            md.push(String::new());
-            md.extend(ascii_line_chart(&AsciiLineChartOpts {
-                title: "【曲线 D】系统盘可用空间趋势 (Sys_Free GB · 健康线)",
-                labels: &c_fr_l,
-                values: &c_fr_v,
-                unit: "GB",
-                min_val: 0.0,
-                threshold_val: Some(m1_healthy_gb),
-                threshold_label: &m1_healthy_label,
-                height: 6,
-            }));
-        }
-        md.push("```".to_owned());
         md.push(String::new());
     }
 
