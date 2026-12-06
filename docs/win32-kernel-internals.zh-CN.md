@@ -16,7 +16,7 @@
 | `maintd-sys.exe` | **High IL** | `#![windows_subsystem = "windows"]` | 可选网络监管、事件驱动 DoH 守卫（`NotifyIpInterfaceChange`）、零参数 `Global\MaintSysMemRescue` 独立验权低优 Standby 清理、`LockFreeRing` 排空、`--bg-doh-nudge` |
 | `maint.exe uac-batch` | **High IL**（单次 UAC） | 提权白名单批处理 | 仅运行静态白名单验证的 `UacPlan` 动作（`sys_ops.rs` / `fs_ops.rs`），伴随影子同步与备份 |
 
-- **彻底消除闪窗**：任何守护进程子命令统一通过 `maint_win32::os_env::hidden_command()` 创建（注入 `CREATE_NO_WINDOW = 0x0800_0000`），且 COM 计划任务统一设置 `<Hidden>true</Hidden>`。
+- **彻底消除控制台窗口闪烁**：任何守护进程子命令统一通过 `maint_win32::os_env::hidden_command()` 创建（注入 `CREATE_NO_WINDOW = 0x0800_0000`），且 COM 计划任务统一设置 `<Hidden>true</Hidden>`。
 - **电源与注销生命周期**：`maintd-user` / `maintd-sys` 挂载隐藏 Win32 消息窗口响应 `WM_QUERYENDSESSION`、`WM_ENDSESSION` 及 `PBT_APMSUSPEND`/`PBT_APMRESUMEAUTOMATIC`，结合 `NamedEvent::wait_any` 在休眠/重启前原子写入 `daemon-{user,sys}-state.json` 并清理异常中断遗留的锁状态。
 
 ---

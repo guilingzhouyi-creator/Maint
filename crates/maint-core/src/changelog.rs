@@ -13,6 +13,54 @@ use std::path::Path;
 
 pub const RELEASE_PLACEHOLDER_MARKER: &str = "Automated release package";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JargonViolation {
+    pub line: usize,
+    pub matched: String,
+    pub rule: &'static str,
+}
+
+/// Scan markdown/changelog text (outside fenced code blocks) for disallowed temporary
+/// internal phase/stage labels or colloquial development jargon.
+#[must_use]
+pub fn scan_internal_jargon_violations(text: &str) -> Vec<JargonViolation> {
+    let phase_en_rx = crate::static_regex!(
+        r"(?i)\b(?:Phase|Stage|Stages|Era|Milestone|Sprint|Wave)[\s-]+(?:#?\d+[A-Za-z]?(?:\s*[–—-]\s*#?\d+[A-Za-z]?)?|Zero|One|Two|Three|Four|Five)\b",
+    );
+    let phase_zh_rx = crate::static_regex!(
+        r"(?:第\s*[0-9一二三四五六七八九十百]+\s*(?:阶段|期|步|轮)|阶段\s*[0-9一二三四五六七八九十]+)",
+    );
+    let slang_rx = crate::static_regex!(
+        r"零外挂|黑窗|闪窗|黑话|土办法|野生脚本|野路子|开机尖峰|devMemory|McBootBaseline",
+    );
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for (idx, raw) in text.lines().enumerate() {
+        let tr = raw.trim();
+        if tr.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || tr.is_empty() {
+            continue;
+        }
+        for (rx, rule) in [
+            (phase_en_rx, "internal_phase_label"),
+            (phase_zh_rx, "internal_phase_label_zh"),
+            (slang_rx, "internal_slang_jargon"),
+        ] {
+            for m in rx.find_iter(raw) {
+                out.push(JargonViolation {
+                    line: idx + 1,
+                    matched: m.as_str().to_owned(),
+                    rule,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(feature = "dev-ops")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -315,6 +363,21 @@ pub fn validate_commit_message(raw_msg: &str) -> Result<()> {
     if desc.chars().count() < 3 {
         return Err(MaintError::InvalidConfig(format!(
             "commit subject description `{desc}` is too short (min 3 characters)"
+        )));
+    }
+    let body_text: String = raw_msg
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let jargon = scan_internal_jargon_violations(&body_text);
+    if let Some(first) = jargon.first() {
+        return Err(MaintError::InvalidConfig(format!(
+            "commit message contains disallowed internal phase/stage or jargon term `{}` ({}) on line {}; rewrite with clear user-facing engineering terms",
+            first.matched, first.rule, first.line
         )));
     }
     Ok(())
@@ -921,6 +984,16 @@ pub fn compose_release_body_with_diff_localized(
         }
     }
 
+    if !allow_empty {
+        let jargon = scan_internal_jargon_violations(&base);
+        if let Some(first) = jargon.first() {
+            return Err(MaintError::InvalidConfig(format!(
+                "generated release body contains disallowed internal phase/stage or jargon term `{}` ({}) on line {}; sanitize CHANGELOG.md [Unreleased] and recent commits first",
+                first.matched, first.rule, first.line
+            )));
+        }
+    }
+
     Ok(base)
 }
 
@@ -1140,6 +1213,13 @@ fn validate_changelog_doc_inner(
         } else {
             "missing `## [Unreleased]` heading".to_owned()
         });
+    }
+
+    for v in scan_internal_jargon_violations(changelog_text) {
+        errors.push(format!(
+            "{label} L{}: disallowed internal phase/stage label or colloquial jargon `{}` ({}) — rewrite in clear user-facing engineering prose",
+            v.line, v.matched, v.rule
+        ));
     }
 
     let mut headings: Vec<(usize, SemVer3, String)> = Vec::new();
@@ -1411,6 +1491,9 @@ mod tests {
         assert!(validate_commit_message("Merge pull request #12 from main").is_ok());
         assert!(validate_commit_message("update random stuff").is_err());
         assert!(validate_commit_message("unknown(core): oops").is_err());
+        assert!(validate_commit_message("feat(cli): ship Stage 30 runtime update").is_err());
+        assert!(validate_commit_message("fix(core): harden Phase 3 retention").is_err());
+        assert!(validate_commit_message("fix(core): use two-phase commit verification").is_ok());
 
         let raw =
             "aaaa1111\x1faaaa111\x1ffeat(analytics): add ReFS CoW dedup\x1f- Wire DeviceIoControl extent cloning\n- Add dry-run safety guard\nCo-authored-by: bot <bot@example.com>\x1f2026-12-01\x1e\
@@ -1534,6 +1617,18 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains(RELEASE_PLACEHOLDER_MARKER)));
+
+        let bad_jargon = "# Changelog\n\n## [Unreleased]\n\n### Added\n- Phase 3 cleanup\n\n## [0.2.1] - 2026-12-01\n\n### Changed\n- Stage 12 work\n";
+        let bad_jargon_rep = lint_changelog_text(bad_jargon, None);
+        assert!(!bad_jargon_rep.ok);
+        assert!(bad_jargon_rep.errors.iter().any(|e| e.contains("Phase 3")));
+        assert!(bad_jargon_rep.errors.iter().any(|e| e.contains("Stage 12")));
+
+        let zh_bad_jargon = "# 更新日志（Changelog）\n\n## [Unreleased]\n\n## [0.2.1] - 2026-12-01\n\n### 架构与变更（Changed）\n- 零外挂第一阶段收敛\n";
+        let zh_jargon_rep = validate_changelog_doc_inner(zh_bad_jargon, true, None);
+        assert!(!zh_jargon_rep.ok);
+        assert!(zh_jargon_rep.errors.iter().any(|e| e.contains("零外挂")));
+        assert!(zh_jargon_rep.errors.iter().any(|e| e.contains("第一阶段")));
 
         let sec = extract_version_section(good, SemVer3::new(0, 2, 2));
         assert!(sec.is_some_and(|s| s.contains("### Added") && !s.contains("[0.2.1]")));

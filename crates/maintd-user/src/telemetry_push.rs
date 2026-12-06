@@ -19,6 +19,17 @@ const MAX_SSE_CLIENTS: usize = 8;
 const MAX_HTTP_CONNS: usize = 32;
 const MAX_HTTP_HDR_BYTES: usize = 16 * 1024;
 
+fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < limit {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
 pub struct PushRuntimeState {
     pub main_dir: PathBuf,
     pub out_dir: PathBuf,
@@ -251,13 +262,7 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
         if let Some(ref l) = listener {
             while let Ok((stream, _)) = l.accept() {
-                if shared
-                    .active_http_conns
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        (cur < MAX_HTTP_CONNS).then_some(cur + 1)
-                    })
-                    .is_err()
-                {
+                if !try_acquire_slot(&shared.active_http_conns, MAX_HTTP_CONNS) {
                     drop(stream);
                     continue;
                 }
@@ -585,13 +590,7 @@ fn serve_sse_stream(
             self.0.active_sse_clients.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    if shared
-        .active_sse_clients
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            (cur < MAX_SSE_CLIENTS).then_some(cur + 1)
-        })
-        .is_err()
-    {
+    if !try_acquire_slot(&shared.active_sse_clients, MAX_SSE_CLIENTS) {
         write_http_response(
             &mut stream,
             "503 Service Unavailable",

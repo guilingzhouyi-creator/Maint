@@ -123,6 +123,19 @@ mod tests {
             if let Ok(rep) = res {
                 assert_eq!(rep.failed_count, 0, "unexpected failures: {:?}", rep.checks);
             }
+
+            let _ = write_atomic_utf8(
+                &docs_dir.join("01-ports.md"),
+                "# Ports\n> 最后验证：2026-12-06\n- Phase 2 update\n| k | v |\n|---|---|\n| up | 8329 |\n",
+            );
+            let bad_res = verify_docs_contract(dir.path(), None);
+            assert!(bad_res.is_ok());
+            if let Ok(rep) = bad_res {
+                assert!(rep
+                    .checks
+                    .iter()
+                    .any(|c| c.check == "no_internal_jargon" && !c.ok));
+            }
         }
     }
 

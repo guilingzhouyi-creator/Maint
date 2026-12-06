@@ -30,7 +30,7 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
 | :--- | :--- |
 | **安全、可后悔的磁盘清理** | 默认只读 Dry-Run（`plan -> apply --approve -> rollback`）。删除目标自动迁入 30 分钟 TTL SHA-256 隔离箱，严守 `PathPrefixTrie` 白名单护栏，绝不误伤云盘离线存根与活硬链接。 |
 | **SSD 防磨损与热功耗保护** | 4-Zone 轮巡 AutoGC + `< 0.1 ms` NTFS USN 日志游标自动跳过无变更卷；`ComputeGuard` 在电池供电、全屏前台应用或 NVMe 高温时自动降载并发哈希与压缩。 |
-| **无闪窗双权限静默守护** | Medium-IL 无窗口 `maintd-user.exe`（`EcoQoS`、`3s/9s` 自适应退避、`0..15m` 开机尖峰捕获）与可选 High-IL `maintd-sys.exe` 协同分工，彻底告别计划任务弹黑窗与频繁 UAC 弹窗。 |
+| **无控制台窗口双权限静默守护** | Medium-IL 无窗口 `maintd-user.exe`（`EcoQoS`、`3s/9s` 自适应退避、`0..15m` 冷启动内存峰值捕获）与可选 High-IL `maintd-sys.exe` 协同分工，彻底告别计划任务弹控制台窗口与频繁 UAC 弹窗。 |
 | **Agent 原生 MCP 2.0 与开放遥测总线** | 冷启动 stdio `maint mcp-serve`（`Core`/`Standard`/`Full`）支持 `outputSchema` 与 `resources/subscribe`、覆盖 7 大配置的 `maint_config` 控制面、可选 `telemetry_digest` 统计与零 UI 渲染 **CloudEvents v1.0 / OpenMetrics 1.0 / OTLP JSON / SSE / SDDL 命名管道** 数据流。 |
 | **跨代理时区联动与退出还原** | 可选 `auto_proxy` 与 `O(1) NormalizedPortMap` 自动识别 HTTP/SOCKS5/Mixed/WinINET/TUN 代理，结合 `icu.dll` 与防抖断路器同步 OS/`HKCU TZ`/WSL 时区与工具链探针，代理退出严格按 `env-tz-baseline.json` 无损复原。 |
 
@@ -60,7 +60,7 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
   - `maintd-sys.exe`（High IL，可选）：无窗口代理监管、`NotifyIpInterfaceChange` 事件驱动 DoH 守卫、`LockFreeRing` 内核事件环采集与白名单单次 UAC 管理员批处理（`maint uac-batch`）。
 - **区域化防伤盘存储、MFT FRN 与权威 Win32 清理原语**：
   - 内置 4 个正交扫描区（`os_temp`、`dev_drive`、`ai_agents`、`caches_blindspot`）并支持动态注册自定义 Zone（`scan-zones-cache.json`），依靠 `< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` 脏区位掩码零读跳过干净分区。
-  - 原生 `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` + `FindFirstFileExW(LARGE_FETCH)` 遍历结合单遍 `FSCTL_ENUM_USN_DATA` MFT FRN 全卷索引（`maint dedup --scan-backend auto|mft|worksteal`），配合目录 FRN 记忆化缓存、云盘离线存根保护（`FILE_ATTR_CLOUD_PLACEHOLDER_MASK`）、硬件 `FileId` 硬链接去重与 `<= 4 KiB` Stage-3 哈希跳检。
+  - 原生 `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)` + `FindFirstFileExW(LARGE_FETCH)` 遍历结合单遍 `FSCTL_ENUM_USN_DATA` MFT FRN 全卷索引（`maint dedup --scan-backend auto|mft|worksteal`），配合目录 FRN 记忆化缓存、云盘离线存根保护（`FILE_ATTR_CLOUD_PLACEHOLDER_MASK`）、硬件 `FileId` 硬链接去重与 `<= 4 KiB` 小文件全量哈希跳检。
   - 泛化 `WofAlgorithm`（`Xpress4k`/`Xpress8k`/`Xpress16k`/`Lzx`）搭配 4 KiB 零堆香农熵预跳（`> 7.6 bits/byte`）、原生 `virtdisk.dll` 离线 VHDX 压缩、`rstrtmgr.dll` 文件锁进程归因、`FSCTL_SET_ZERO_DATA` 稀疏打孔、12 生态 `kondo` 工程产物清理、Winapp2 缓存规则（`Bun`、`NuGet`、`WinGet`、`JetBrains`、`Unreal DDC`）、无点号 Dev Drive 工具链根目录保护、ReFS 块级 CoW 去重及 `DriverStore`/`MSI` 只读审计（`A16`/`A17`）。
 - **机械亲和内核、有界容器与高性能 SQLite 分析**：
   - 直接从 `ProcessTableSoA` 的 `SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4]` 提取进程累计 I/O 读写字节（`spi_io_transfer_bytes`），消除每拍 `GetProcessIoCounters` 句柄打开与 4 个临时线程开销，辅以 $O(1)$ `OpenProcess` + `GetExitCodeProcess` 存活判定。

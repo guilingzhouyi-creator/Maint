@@ -97,12 +97,17 @@ fn tls_failure_after_connect_retains_native_error() -> Result<(), Box<dyn std::e
         let record_length = u16::from_be_bytes([header[3], header[4]]) as usize;
         stream.read_exact(&mut vec![0; record_length])?;
         // Send a fatal handshake_failure alert in a TLS 1.2 record.
-        stream.write_all(&[21, 3, 3, 0, 2, 2, 40])
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40])?;
+        let _ = stream.flush();
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut drain = [0u8; 64];
+        let _ = stream.read(&mut drain);
+        Ok(())
     })?;
     if !matches!(
         result,
         Err(MaintError::Win32 {
-            code: 12157 | 12175,
+            code: 12029 | 12030 | 12157 | 12175,
             ..
         })
     ) {

@@ -13,7 +13,7 @@
 `Maint` 为 Windows 10/11 x64 工作站与个人 AI 基础设施解决两类核心痛点：
 
 1. **零脚本冗余的原生 Windows 运维与磁盘治理内核**：
-   彻底替代冷启动缓慢的 PowerShell/WMI 维护脚本，通过纯 Rust 直接调用 Win32/NT 内核与 IOCTL 接口，完成开机尖峰监测、系统内存/句柄归因、GPU 显存监测、ReFS Dev Drive 水位调控、4-Zone 防伤盘缓存清理、WOF 无损压缩、块级去重、废弃驱动/Installer 隔离以及可选本机网络/DoH 守卫。
+   彻底替代冷启动缓慢的 PowerShell/WMI 维护脚本，通过纯 Rust 直接调用 Win32/NT 内核与 IOCTL 接口，完成冷启动内存突发监测、系统内存/句柄归因、GPU 显存监测、ReFS Dev Drive 水位调控、4-Zone 防伤盘缓存清理、WOF 无损压缩、块级去重、废弃驱动/Installer 隔离以及可选本机网络/DoH 守卫。
 2. **面向 Agent 自动化协作的结构化可逆安全面**：
    所有命令输出确定性退出码（`0|1|10|20|30`）、统一错误信封 `MaintErrorEnvelope`、JSON/JSONL、无头标准开放遥测流以及支持 `Core|Standard|Full` 动态裁剪与 `outputSchema`/`resources/subscribe` 的 stdio MCP 2.0 服务；默认严守只读 Dry-Run 与 30 分钟 TTL SHA-256 隔离箱回滚。
 

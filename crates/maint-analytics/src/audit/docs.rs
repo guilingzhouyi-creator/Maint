@@ -142,13 +142,22 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
     for (idx, root) in [Some(setup_dir), main_dir].into_iter().enumerate() {
         let Some(root_dir) = root else { continue };
         let is_setup = idx == 0;
-        for name in [
-            maint_core::config::catalog::FILE_AGENTS_MD,
-            maint_core::config::catalog::FILE_README_MD,
-        ] {
+        let root_docs: &[&str] = if is_setup {
+            &[
+                maint_core::config::catalog::FILE_AGENTS_MD,
+                maint_core::config::catalog::FILE_README_MD,
+                "README.zh-CN.md",
+            ]
+        } else {
+            &[
+                maint_core::config::catalog::FILE_AGENTS_MD,
+                maint_core::config::catalog::FILE_README_MD,
+            ]
+        };
+        for name in root_docs {
             let p = root_dir.join(name);
             if p.is_file() {
-                targets.push((is_setup, root_dir.to_path_buf(), p, name.to_owned()));
+                targets.push((is_setup, root_dir.to_path_buf(), p, (*name).to_owned()));
             }
         }
         let docs_dir = root_dir.join(maint_core::config::catalog::DIR_DOCS);
@@ -317,6 +326,30 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         });
 
         if *is_setup {
+            let is_release_archive =
+                rel_unix.starts_with(maint_core::config::catalog::DIR_RELEASES_DOCS_UNIX);
+            let check_jargon = !is_release_archive
+                && (root_dir.join("Cargo.toml").is_file() || main_dir.is_none());
+            if check_jargon {
+                let jargon_hits: Vec<String> =
+                    maint_core::changelog::scan_internal_jargon_violations(&text)
+                        .into_iter()
+                        .map(|v| format!("L{}:{}", v.line, v.matched))
+                        .collect();
+                checks.push(DocCheckItem {
+                    file: rel.clone(),
+                    check: "no_internal_jargon".to_owned(),
+                    ok: jargon_hits.is_empty(),
+                    detail: if jargon_hits.is_empty() {
+                        "ok".to_owned()
+                    } else {
+                        format!(
+                            "disallowed internal phase/stage or jargon: {}",
+                            jargon_hits.join(", ")
+                        )
+                    },
+                });
+            }
             if let Some(budget) = doc_line_budget(contract.as_ref(), rel_unix) {
                 if budget > 0 {
                     let lc = text.lines().count();
@@ -328,8 +361,6 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                     });
                 }
             }
-            let is_release_archive =
-                rel_unix.starts_with(maint_core::config::catalog::DIR_RELEASES_DOCS_UNIX);
             let check_date = contract
                 .as_ref()
                 .is_none_or(|c| c.require_verification_dates);

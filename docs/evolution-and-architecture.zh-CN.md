@@ -59,9 +59,9 @@ flowchart TB
    - 将审计与 AutoGC 划分至 `os_temp`、`dev_drive`、`ai_agents`、`caches_blindspot` 四个正交区域，常规 `Quick` 每轮仅扫 1 个到期 Zone（AutoGC 干跑从 `~20.1s` 降至 `~3.4s`）。
 2. **三层防退化基准门禁（`v0.2.0`）**：
    - 在无第三方框架依赖下建立 `[[bench]] harness = false` 微基准、Release 二进制体量门禁与沙箱 CLI SLA，并引入 `minDeltaUs` / `minDeltaMs` 统计抗抖动下限（[`benches/baseline.json`](../benches/baseline.json)）。
-3. **零外挂脚本收敛与彻底消除开机闪窗**：
+3. **全原生 Rust 收敛与消除登录控制台闪烁**：
    - 把 `deploy`、`verify-prod`（内置 PE32+ 解析器）、`bench`、原生 COM 计划任务管理（`maint tasks`）全部收入 Rust 单一产物，清理外围 `.ps1` 封装脚本。
-   - 通过 `#![windows_subsystem = "windows"]` 守护跳板（`maintd-user --bg-exec`、`maintd-sys --bg-doh-nudge`）配合 `CREATE_NO_WINDOW`，根治登录和开机时命令行窗口闪烁。
+   - 通过 `#![windows_subsystem = "windows"]` 守护跳板（`maintd-user --bg-exec`、`maintd-sys --bg-doh-nudge`）配合 `CREATE_NO_WINDOW`，根治登录和开机时控制台窗口闪烁。
 4. **回环停顿定位与并发重叠**：
    - 发现 Windows 对未监听本地端口发起 WinHTTP 探测会触发约 `2,000ms` TCP SYN 重试阻塞，遂加入 `<0.5ms` 非阻塞端口预检，并将 WMI/NVML/进程快照重叠进 `500ms` PDH 采样窗口（`~3.1s` ➔ `~1.0s`）。
 5. **自动化 SemVer 档案与电源生命周期硬化**：
@@ -157,7 +157,7 @@ flowchart TB
 | 演进里程碑 | 版本区间 | 核心架构跨越 | 实测收益与变化 |
 | :--- | :--- | :--- | :--- |
 | 1 · 纯 Rust 内核拆分 | `v0.1.0` | 6-Crate 纯 Rust 拆分、Dual-IL 隔离、SHA-256 隔离箱 | 消除 `1–2s` CLR 冷启动 |
-| 2 · 零 Shim 无窗守护 | `v0.2.0–0.2.7` | 4-Zone 调度、三层 `bench` 门禁、COM 任务、无窗口跳板 | 根治开机闪窗，守护延迟降 `3x` |
+| 2 · 零 Shim 无窗守护 | `v0.2.0–0.2.7` | 4-Zone 调度、三层 `bench` 门禁、COM 任务、无窗口跳板 | 根治登录控制台窗口闪烁，守护延迟降 `3x` |
 | 3 · 纯泛型与机械亲和 | `v0.3.0–0.8.0` | `PathPrefixTrie`、`ProbeIR`、`AVX2`、`Aho-Corasick`、Typed SoA | `memcache` `20.41ms -> 6.5ms` |
 | 4 · 中立网络与瘦身 | `v0.9.0–0.12.0` | `maint-dev` 剥离、中立网络栈公示、USN 游标、`LockFreeRing` | `maintd-user` `-47.8%`；进程快照 `-66%` |
 | 5 · 原生 NT 与 MCP 加固 | `v0.13.0–0.15.0` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、`Reserved7` I/O、MCP 加固、O(1) LRU 与 SQLite 索引 | `os_temp` `18.9x`；零额外 I/O 采集线程；`sandbox_plan_clean` 降 `56.6%` |
