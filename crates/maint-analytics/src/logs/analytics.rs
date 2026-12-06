@@ -38,7 +38,7 @@ pub fn get_maint_log_analytics(
     let cfg = maint_core::cached_logging_policy(main_dir);
     let (log_dir, _rep_dir, inc_dir) = resolve_log_dirs(out_dir, &cfg);
     let jsonl_path = log_dir.join(&cfg.central_jsonl);
-    let s_idx_path = inc_dir.join("incidents-index.json");
+    let s_idx_path = inc_dir.join(maint_core::config::catalog::FILE_INCIDENTS_INDEX_JSON);
 
     let hours = if opts.hours <= 0 { 24 } else { opts.hours };
     let cutoff_utc = Utc::now() - Duration::hours(hours);
@@ -74,7 +74,10 @@ pub fn get_maint_log_analytics(
     let mut sources: Vec<PathBuf> = Vec::new();
     if let Ok(rot_rx) = maint_core::global_regex_pool().get_or_compile(&rot_rx_str) {
         let mut arch_hits: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
-        for scan_dir in [&log_dir, &log_dir.join("archive")] {
+        for scan_dir in [
+            &log_dir,
+            &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
+        ] {
             let Ok(rd) = std::fs::read_dir(scan_dir) else {
                 continue;
             };

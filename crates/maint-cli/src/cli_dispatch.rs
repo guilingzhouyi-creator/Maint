@@ -41,9 +41,10 @@ fn cmd_init(
     g_fmt: Option<CliOutputFormat>,
     g_agent: bool,
 ) -> anyhow::Result<i32> {
-    fs::create_dir_all(out_dir.join("logs"))?;
-    fs::create_dir_all(out_dir.join("reports"))?;
-    fs::create_dir_all(out_dir.join("analytics"))?;
+    let outp = maint_core::OutPaths::new(out_dir);
+    fs::create_dir_all(outp.logs_dir())?;
+    fs::create_dir_all(outp.reports_dir())?;
+    fs::create_dir_all(outp.analytics_dir())?;
     let mut registry = Box::new(probe_capabilities(Some(main_dir), Some(out_dir)));
     registry.home_source = home_source.to_owned();
     let resolved_net_mode = match network_mode {
@@ -661,6 +662,33 @@ fn run_digest_cli(
         .snapshot_for(main_dir)
         .map(|s| s.policy)
         .unwrap_or_default();
+    if !pol.telemetry_digest.enabled {
+        if !g_quiet {
+            match export_spec.trim().to_ascii_lowercase().as_str() {
+                "openmetrics" | "prom" | "prometheus" => {
+                    println!("# EOF");
+                }
+                "otlp" | "otlp-json" => {
+                    let empty = serde_json::json!({ "resourceMetrics": [] });
+                    print_value(&empty, Some(g_fmt.unwrap_or(CliOutputFormat::Json)), true)?;
+                }
+                _ => {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "enabled": false,
+                        "skipped": true,
+                        "reason": "telemetry_digest_disabled"
+                    });
+                    print_value(
+                        &payload,
+                        Some(g_fmt.unwrap_or(CliOutputFormat::Json)),
+                        g_agent || json_only,
+                    )?;
+                }
+            }
+        }
+        return Ok(0);
+    }
     let query = DigestWindowQuery {
         preset: window,
         days,

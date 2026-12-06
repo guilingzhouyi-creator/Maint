@@ -7,14 +7,13 @@ pub mod prefix_trie;
 pub mod session_cfg;
 pub mod telemetry_cfg;
 
-pub use catalog::{HomePaths, OutPaths, RepoPaths};
+pub use catalog::{
+    HomePaths, OutPaths, ProxySetupPaths, RepoPaths, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+};
 
 use crate::error::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-pub const DEFAULT_OUT_DIR: &str = r"%LOCALAPPDATA%\Maint";
-pub const DEFAULT_PROXYPAIR_DIR: &str = r"%LOCALAPPDATA%\AntigravityProxyPair";
 
 pub use governance_cfg::{
     ActionTier, DocsContractCfg, ElevationRegistry, ElevationTaskEntry, ElevationTiers,

@@ -133,11 +133,7 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
 }
 
 fn is_safe_uac_op_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    maint_core::is_safe_op_id(id)
 }
 
 pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {

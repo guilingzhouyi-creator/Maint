@@ -8,14 +8,9 @@ use maint_analytics::sessions_pipeline::default_agent_adapters;
 use maint_core::config::{catalog, Policy};
 use maint_core::discovery::MaintHomeResolution;
 use maint_win32::os_env::is_current_process_admin;
-use maint_win32::snapshot_process_names;
-use maint_win32::sync::{NamedEvent, NamedMutex};
+use maint_win32::sync::NamedEvent;
 use serde_json::{json, Value};
 use std::path::Path;
-
-fn read_state_json(path: &Path) -> Value {
-    maint_core::sync::read_json_no_bom(path).unwrap_or(Value::Null)
-}
 
 pub(crate) fn build_capabilities_payload_for_home(
     home_res: &MaintHomeResolution,
@@ -115,107 +110,11 @@ pub(crate) fn cmd_schema(
     Ok(0)
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ResidentDaemonsSnapshot {
-    pub sys_pids: Vec<u32>,
-    pub user_pids: Vec<u32>,
-    pub sys_mutex_alive: bool,
-    pub user_mutex_alive: bool,
-}
-
-impl ResidentDaemonsSnapshot {
-    pub fn any_alive(&self) -> bool {
-        !self.sys_pids.is_empty()
-            || !self.user_pids.is_empty()
-            || self.sys_mutex_alive
-            || self.user_mutex_alive
-    }
-}
-
-pub(crate) fn canonical_daemon_bin_name(name_lower: &str) -> Option<&'static str> {
-    let base = name_lower.trim();
-    if base == "maintd-sys" || base == "maintd-sys.exe" || base.starts_with("maintd-sys.exe.") {
-        Some("maintd-sys.exe")
-    } else if base == "maintd-user"
-        || base == "maintd-user.exe"
-        || base.starts_with("maintd-user.exe.")
-    {
-        Some("maintd-user.exe")
-    } else {
-        None
-    }
-}
-
-pub(crate) fn discover_resident_daemons(
-    target_home: &Path,
-    pol: &Policy,
-) -> ResidentDaemonsSnapshot {
-    let target_bin_dir = target_home.join(catalog::REL_BIN_DIR);
-    let target_bin_norm =
-        maint_core::config::normalize_win_path(&target_bin_dir).to_ascii_lowercase();
-    let target_bin_prefix = format!("{target_bin_norm}\\");
-    let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
-    let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
-    let mut snap = ResidentDaemonsSnapshot {
-        sys_mutex_alive: NamedMutex::is_existing(sup_mutex),
-        user_mutex_alive: NamedMutex::is_existing(user_mutex),
-        ..Default::default()
-    };
-    for p in snapshot_process_names() {
-        let Some(canon) = canonical_daemon_bin_name(&p.name_lower) else {
-            continue;
-        };
-        let in_target_home = match maint_win32::query_pid_exe_path(p.pid) {
-            Some(exe) if !exe.trim().is_empty() => {
-                let exe_norm =
-                    maint_core::config::normalize_win_path(Path::new(&exe)).to_ascii_lowercase();
-                exe_norm.starts_with(&target_bin_prefix)
-            }
-            _ => target_bin_dir.join(canon).is_file(),
-        };
-        if !in_target_home {
-            continue;
-        }
-        if canon == "maintd-sys.exe" {
-            snap.sys_pids.push(p.pid);
-        } else {
-            snap.user_pids.push(p.pid);
-        }
-    }
-    snap
-}
-
-pub(crate) fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
-    let pol = maint_core::global_policy_pool()
-        .snapshot_for(main_dir)
-        .map(|s| s.policy)
-        .unwrap_or_default();
-    let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
-    let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
-    let sys_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_SYS_STATE));
-    let user_state = read_state_json(&out_dir.join(catalog::REL_DAEMON_USER_STATE));
-    let daemons = discover_resident_daemons(main_dir, &pol);
-
-    json!({
-        "ok": true,
-        "maintHome": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "sysDaemon": {
-            "il": "High",
-            "mutex": sup_mutex,
-            "mutexAlive": daemons.sys_mutex_alive,
-            "pids": daemons.sys_pids,
-            "snapshot": sys_state,
-        },
-        "userDaemon": {
-            "il": "Medium",
-            "mutex": user_mutex,
-            "mutexAlive": daemons.user_mutex_alive,
-            "pids": daemons.user_pids,
-            "snapshot": user_state,
-        }
-    })
-}
+#[cfg(test)]
+pub(crate) use maint_win32::canonical_daemon_bin_name;
+pub(crate) use maint_win32::{
+    build_daemon_status_payload, discover_resident_daemons, trigger_daemon_reload_and_verify,
+};
 
 pub(crate) fn cmd_daemon_status(
     main_dir: &Path,
@@ -228,76 +127,13 @@ pub(crate) fn cmd_daemon_status(
     Ok(0)
 }
 
-fn state_generation(state: &Value) -> Option<u64> {
-    state.get("configGeneration").and_then(Value::as_u64)
-}
-
 pub(crate) fn cmd_daemon_reload(
     main_dir: &Path,
     out_dir: &Path,
     format: Option<CliOutputFormat>,
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
-    let pol = maint_core::global_policy_pool()
-        .force_reload(main_dir)?
-        .policy;
-    pol.validate()?;
-
-    let sys_state_path = out_dir.join(catalog::REL_DAEMON_SYS_STATE);
-    let user_state_path = out_dir.join(catalog::REL_DAEMON_USER_STATE);
-    let sys_before = read_state_json(&sys_state_path);
-    let user_before = read_state_json(&user_state_path);
-    let sys_gen_before = state_generation(&sys_before);
-    let user_gen_before = state_generation(&user_before);
-
-    let user_ev = pol.hot_reload.resolved_user_reload_event();
-    let sys_ev = pol.hot_reload.resolved_sys_reload_event();
-    let user_signaled = NamedEvent::signal_existing(user_ev);
-    let sys_signaled = NamedEvent::signal_existing(sys_ev);
-
-    let mut sys_after = sys_before;
-    let mut user_after = user_before;
-    if user_signaled || sys_signaled {
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if user_signaled {
-                user_after = read_state_json(&user_state_path);
-            }
-            if sys_signaled {
-                sys_after = read_state_json(&sys_state_path);
-            }
-            let u_bumped = !user_signaled || state_generation(&user_after) != user_gen_before;
-            let s_bumped = !sys_signaled || state_generation(&sys_after) != sys_gen_before;
-            if u_bumped && s_bumped {
-                break;
-            }
-        }
-    }
-
-    let val = json!({
-        "ok": true,
-        "maintHome": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "policyVersion": pol.version,
-        "signal": {
-            "userEvent": user_ev,
-            "sysEvent": sys_ev,
-            "userSignaled": user_signaled,
-            "sysSignaled": sys_signaled,
-        },
-        "userDaemon": {
-            "mutexAlive": NamedMutex::is_existing(pol.network_profile.resolved_user_daemon_mutex()),
-            "generationBefore": user_gen_before,
-            "generationAfter": state_generation(&user_after),
-            "hotReloadLkg": user_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
-        },
-        "sysDaemon": {
-            "mutexAlive": NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex()),
-            "generationBefore": sys_gen_before,
-            "generationAfter": state_generation(&sys_after),
-            "hotReloadLkg": sys_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
-        }
-    });
+    let val = trigger_daemon_reload_and_verify(main_dir, out_dir)?;
     print_value(&val, format, agent_summary)?;
     Ok(0)
 }

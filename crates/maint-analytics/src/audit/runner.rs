@@ -95,7 +95,8 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         .out_dir_override
         .map(PathBuf::from)
         .unwrap_or_else(|| policy.resolved_output_dir());
-    let (log_dir, rep_dir) = (out_dir.join("logs"), out_dir.join("reports"));
+    let outp = maint_core::OutPaths::new(&out_dir);
+    let (log_dir, rep_dir) = (outp.logs_dir(), outp.reports_dir());
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
 
@@ -308,8 +309,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         });
 
     let central_jsonl_kb = round_n(
-        log_dir
-            .join("maintenance.jsonl")
+        outp.maint_events_jsonl()
             .metadata()
             .map(|m| m.len())
             .unwrap_or(0) as f64
@@ -324,7 +324,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     }
     let pass_cnt = constraints.iter().filter(|c| c.pass).count();
     let tot_cnt = constraints.len();
-    let hist_path = rep_dir.join("history-metrics.jsonl");
+    let hist_path = outp.history_metrics();
     let delta_since = record_audit_history(&AuditHistoryInput {
         hist_path: &hist_path,
         log_dir: &log_dir,

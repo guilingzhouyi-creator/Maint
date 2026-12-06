@@ -163,16 +163,9 @@ impl<'a> LzxPolicyMatcher<'a> {
                 .filter(|s| !s.is_empty())
                 .map(|s| (s, ())),
         );
+        let agent_dot_dirs = maint_core::config::catalog::default_agent_dot_dirs();
         let agent_sub_ac = maint_core::AcPatternMatcher::build_ascii_ci(
-            [
-                r"\.gemini\",
-                r"\.codex\",
-                r"\.claude\",
-                r"\.cursor\",
-                r"\.windsurf\",
-            ]
-            .into_iter()
-            .map(|s| (s, ())),
+            agent_dot_dirs.iter().map(|s| (s.as_str(), ())),
         );
 
         let mut adapter_paths = Vec::new();

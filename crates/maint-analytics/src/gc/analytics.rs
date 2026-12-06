@@ -36,7 +36,7 @@ pub fn get_maint_gc_analytics(
     let dev_drv_opt = pol_opt
         .as_deref()
         .and_then(Policy::resolved_dev_drive_prefix);
-    let rep_dir = out_dir.join("reports");
+    let outp = maint_core::OutPaths::new(out_dir);
     let rows = read_maint_gc_ledger(out_dir);
     let now_utc = Utc::now();
     let cut_24h = now_utc - chrono::Duration::hours(24);
@@ -97,8 +97,8 @@ pub fn get_maint_gc_analytics(
             add_vol_snap(&e.ts, c_v, r_v);
         }
     }
-    for fname in ["history-metrics.jsonl", "runtime-trend.jsonl"] {
-        if let Ok(lines) = read_any_log_lines(&rep_dir.join(fname)) {
+    for path in [outp.history_metrics(), outp.runtime_trend()] {
+        if let Ok(lines) = read_any_log_lines(&path) {
             for ln in lines {
                 let Ok(jo) = serde_json::from_str::<Value>(&ln) else {
                     continue;
@@ -595,8 +595,7 @@ pub fn get_maint_gc_analytics(
 
     let (mut pending_safe_gb, mut pending_total_gb, mut watermark, mut ag_gen) =
         (None, None, "UNKNOWN".to_owned(), None);
-    if let Ok(ag) = maint_core::sync::read_json_no_bom::<Value>(&rep_dir.join("autogc-latest.json"))
-    {
+    if let Ok(ag) = maint_core::sync::read_json_no_bom::<Value>(&outp.autogc_latest_json()) {
         if let Some(sum) = ag.get("summary") {
             pending_safe_gb = val_f64(sum, "safeImmediateGb");
             pending_total_gb = val_f64(sum, "reclaimableGb");

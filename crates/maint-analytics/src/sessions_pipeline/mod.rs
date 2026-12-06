@@ -100,35 +100,7 @@ pub struct UnifiedCliSummary {
 }
 
 fn move_cross_volume_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(src)?;
-    if maint_win32::metadata_is_reparse_or_symlink(&meta) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing symlink/reparse point",
-        ));
-    }
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    if meta.is_dir() {
-        std::fs::create_dir_all(dst)?;
-        for ent in std::fs::read_dir(src)? {
-            let ent = ent?;
-            let em = std::fs::symlink_metadata(ent.path())?;
-            if maint_win32::metadata_is_reparse_or_symlink(&em) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "refusing nested symlink/reparse point",
-                ));
-            }
-            move_cross_volume_safe(&ent.path(), &dst.join(ent.file_name()))?;
-        }
-        std::fs::remove_dir_all(src)?;
-    } else {
-        std::fs::copy(src, dst)?;
-        std::fs::remove_file(src)?;
-    }
-    Ok(())
+    maint_win32::move_cross_volume_safe(src, dst, true)
 }
 
 fn purge_expired_session_quarantines(q_base: &Path, ttl_days: u32) {
@@ -280,8 +252,9 @@ pub fn run_unified_pipeline(opts: &UnifiedPipelineOpts<'_>) -> Result<UnifiedCli
         || active_gw.is_some();
     let (mp_distill_ids, gob_stems) =
         load_gateway_tracking(&adapters, opts.home, &roam_app, opts.policy);
-    let sess_dir = opts.out_dir.join("analytics").join("sessions");
-    let distilled_root = sess_dir.join("distilled");
+    let outp = maint_core::OutPaths::new(opts.out_dir);
+    let sess_dir = outp.analytics_sessions_dir();
+    let distilled_root = outp.sessions_distilled_dir();
     std::fs::create_dir_all(&sess_dir)?;
 
     let ledger_path = usage_ledger_db_path(opts.out_dir);

@@ -295,7 +295,7 @@ pub fn invoke_maint_log_retention(
 ) -> Result<RetentionSummary> {
     let cfg = maint_core::cached_logging_policy(main_dir);
     let (log_dir, rep_dir, inc_dir) = resolve_log_dirs(out_dir, &cfg);
-    let arch_sub_dir = log_dir.join("archive");
+    let arch_sub_dir = log_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
 
     let distill_stat = invoke_maint_log_distill(out_dir, main_dir, skip_external)?;
     let mut compressed = 0usize;
@@ -330,7 +330,7 @@ pub fn invoke_maint_log_retention(
         for main_stream in [
             log_dir.join(&cfg.central_jsonl),
             log_dir.join(&cfg.central_text),
-            log_dir.join("audit.log"),
+            log_dir.join(maint_core::config::catalog::FILE_AUDIT_LOG),
         ] {
             if main_stream.is_file() {
                 let _ = rotate_log_file(&main_stream, cfg.max_file_bytes, cfg.keep_archives, false);
@@ -417,7 +417,7 @@ pub fn invoke_maint_log_retention(
         }
 
         // Bounded boot-snapshots.jsonl deduplication
-        let boot_snap_path = log_dir.join("boot-snapshots.jsonl");
+        let boot_snap_path = log_dir.join(maint_core::config::catalog::FILE_BOOT_SNAPSHOTS_JSONL);
         if boot_snap_path.is_file() {
             if let Ok(bs_res) = save_maint_boot_snapshot_entry(
                 &boot_snap_path,
@@ -567,7 +567,7 @@ pub(super) fn collect_anomaly_seal_windows(
     adjacent_days: i64,
 ) -> Vec<(NaiveDate, NaiveDate)> {
     let mut days: HashSet<NaiveDate> = HashSet::new();
-    let idx_path = inc_dir.join("incidents-index.json");
+    let idx_path = inc_dir.join(maint_core::config::catalog::FILE_INCIDENTS_INDEX_JSON);
     if let Ok(val) = maint_core::sync::read_json_no_bom::<Value>(&idx_path) {
         if let Some(arr) = val.get("incidents").and_then(Value::as_array) {
             for item in arr {

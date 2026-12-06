@@ -387,7 +387,8 @@ pub(super) fn build_unified_reports_and_summary(
     });
 
     write_atomic_utf8(
-        &inp.sess_dir.join("sessions-analytics-latest.json"),
+        &inp.sess_dir
+            .join(maint_core::config::catalog::FILE_SESSIONS_ANALYTICS_LATEST_JSON),
         &format!("{}\n", serde_json::to_string_pretty(&unified)?),
     )?;
 
@@ -512,7 +513,8 @@ pub(super) fn build_unified_reports_and_summary(
         ));
     }
     write_atomic_utf8(
-        &inp.sess_dir.join("sessions-analytics-latest.md"),
+        &inp.sess_dir
+            .join(maint_core::config::catalog::FILE_SESSIONS_ANALYTICS_LATEST_MD),
         &format!("{}\n", md.join("\n")),
     )?;
 

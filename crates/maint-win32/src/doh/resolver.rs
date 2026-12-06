@@ -58,11 +58,11 @@ pub fn set_doh_resolver_with(
     mut opts: DohApplyOpts,
     net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
-    let baseline_file = archive_dir.join("dns-baseline.json");
-    let applied_file = archive_dir.join("dns-applied.json");
+    let baseline_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_BASELINE_JSON);
+    let applied_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_APPLIED_JSON);
     let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    let flag_file = archive_dir.join("dns-doh-disabled.flag");
-    let log_file = archive_dir.join("dns-switch.log");
+    let flag_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_DISABLED_FLAG);
+    let log_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_SWITCH_LOG);
     let _ = fs::create_dir_all(archive_dir);
 
     if !is_current_process_admin() {
@@ -310,23 +310,23 @@ pub fn restore_dns_baseline_with(
     opts: DohRestoreOpts,
     net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
-    let baseline_file = archive_dir.join("dns-baseline.json");
-    let applied_file = archive_dir.join("dns-applied.json");
+    let baseline_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_BASELINE_JSON);
+    let applied_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_APPLIED_JSON);
     let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    let flag_file = archive_dir.join("dns-doh-disabled.flag");
+    let flag_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_DISABLED_FLAG);
     let wsl_flag_name = if net_cfg
         .supervisor_policy
         .wsl_proxy_disable_flag
         .trim()
         .is_empty()
     {
-        "wsl-proxy-disabled.flag"
+        maint_core::config::catalog::FILE_WSL_PROXY_DISABLED_FLAG
     } else {
         net_cfg.supervisor_policy.wsl_proxy_disable_flag.trim()
     };
     let wsl_flag_file = archive_dir.join(wsl_flag_name);
-    let tz_iana_file = archive_dir.join("current-tz.iana");
-    let log_file = archive_dir.join("dns-restore.log");
+    let tz_iana_file = archive_dir.join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
+    let log_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_RESTORE_LOG);
     let _ = fs::create_dir_all(archive_dir);
 
     if !is_current_process_admin() {

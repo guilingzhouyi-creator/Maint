@@ -185,6 +185,33 @@ fn normalize_ce_type(raw: &str) -> String {
     }
 }
 
+fn canonical_event_alias(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("digest_ready")
+        || t.eq_ignore_ascii_case("scheduled_digest")
+        || t.eq_ignore_ascii_case("dev.maint.digest_ready")
+        || t.eq_ignore_ascii_case("dev.maint.scheduled_digest")
+        || t.eq_ignore_ascii_case("dev.maint.telemetry.digest.ready.v1")
+    {
+        "dev.maint.telemetry.digest.ready.v1"
+    } else if t.eq_ignore_ascii_case("alert")
+        || t.eq_ignore_ascii_case("telemetry_alert")
+        || t.eq_ignore_ascii_case("dev.maint.telemetry.alert.v1")
+    {
+        "dev.maint.telemetry.alert.v1"
+    } else {
+        t
+    }
+}
+
+fn webhook_event_matches(configured: &str, raw_event: &str, ce_type: &str) -> bool {
+    let c = configured.trim();
+    c == "*"
+        || c.eq_ignore_ascii_case(raw_event)
+        || c.eq_ignore_ascii_case(ce_type)
+        || canonical_event_alias(c).eq_ignore_ascii_case(canonical_event_alias(ce_type))
+}
+
 /// Build a standardized CNCF CloudEvents v1.0 [`TelemetryCloudEventV1`] and dispatch configured sinks (NDJSON, Webhooks, OTLP/HTTP JSON).
 pub fn emit_telemetry_push_event(
     out_dir: &Path,
@@ -235,7 +262,7 @@ pub fn emit_telemetry_push_event(
         subject: digest.window.kind.clone(),
         time: now_iso_utc(),
         datacontenttype: "application/json".to_owned(),
-        dataschema: "maint://telemetry/schema".to_owned(),
+        dataschema: "/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1".to_owned(),
         maintseq: seq,
         data: TelemetryCloudEventDataV1 {
             window_kind: digest.window.kind.clone(),
@@ -275,11 +302,10 @@ pub fn emit_telemetry_push_event(
                     continue;
                 }
                 let event_matched = wh.events.is_empty()
-                    || wh.events.iter().any(|e| {
-                        e == "*"
-                            || e.eq_ignore_ascii_case(event_type)
-                            || e.eq_ignore_ascii_case(&ce_type)
-                    });
+                    || wh
+                        .events
+                        .iter()
+                        .any(|e| webhook_event_matches(e, event_type, &ce_type));
                 if !event_matched {
                     continue;
                 }
@@ -289,7 +315,7 @@ pub fn emit_telemetry_push_event(
                     None,
                     &body,
                     Some("Content-Type: application/cloudevents+json; charset=utf-8\r\n"),
-                    wh.timeout_ms.clamp(200, 15_000) as i32,
+                    wh.timeout_ms.clamp(1, 30_000) as i32,
                     &http_pol,
                 ) {
                     if (200..300).contains(&resp.status) {
@@ -321,7 +347,7 @@ pub fn emit_telemetry_push_event(
                     None,
                     &otlp_body,
                     bearer_hdr.as_deref(),
-                    ep.timeout_ms.clamp(200, 15_000) as i32,
+                    ep.timeout_ms.clamp(1, 30_000) as i32,
                     &http_pol,
                 ) {
                     if (200..300).contains(&resp.status) {

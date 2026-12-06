@@ -28,9 +28,14 @@ pub const DIR_QUARANTINE: &str = "quarantine";
 pub const DIR_PLANS: &str = "plans";
 pub const DIR_INCIDENTS: &str = "incidents";
 pub const DIR_ARCHIVE: &str = "archive";
+pub const DIR_DISTILLED: &str = "distilled";
+pub const DIR_BACKUPS: &str = "backups";
+pub const DIR_REG: &str = "reg";
+pub const DIR_PURGATORY: &str = "purgatory";
 pub const DIR_BACKUP: &str = ".deploy-backup";
 pub const DIR_BENCHES: &str = "benches";
 pub const DIR_DIST: &str = "dist";
+pub const DIR_SETUP: &str = "setup";
 
 pub const FILE_POLICY_JSON: &str = "policy.json";
 pub const FILE_POLICY_LOCAL_JSON: &str = "policy.local.json";
@@ -193,6 +198,12 @@ pub const LOCALHOST_BYPASS_DEFAULT: &str = "localhost,127.0.0.1";
 pub const DEFAULT_HTTP_USER_AGENT: &str = "Maint/1.0";
 pub const FILE_DNS_BASELINE_JSON: &str = "dns-baseline.json";
 pub const FILE_DNS_APPLIED_JSON: &str = "dns-applied.json";
+pub const FILE_DNS_DOH_DISABLED_FLAG: &str = "dns-doh-disabled.flag";
+pub const FILE_DNS_SWITCH_LOG: &str = "dns-switch.log";
+pub const FILE_DNS_RESTORE_LOG: &str = "dns-restore.log";
+pub const FILE_DNS_GUARD_LOG: &str = "dns-guard.log";
+pub const FILE_WSL_PROXY_DISABLED_FLAG: &str = "wsl-proxy-disabled.flag";
+pub const FILE_CURRENT_TZ_IANA: &str = "current-tz.iana";
 pub const FILE_AUDIT_LATEST_PREFIX: &str = "audit-latest";
 pub const FILE_AUTOGC_LATEST_PREFIX: &str = "autogc-latest";
 pub const FILE_DEVDRIVE_SETUP_LOG: &str = "devdrive-setup.log";
@@ -204,6 +215,24 @@ pub const TASK_JUNK_SCAN: &str = "Maint-JunkScan";
 pub const TASK_DOH_GUARD: &str = "Maint-DohGuard";
 pub const TASK_PROXY_SUPERVISOR: &str = "Maint-NetworkSupervisor";
 pub const TASK_WEEKLY_DIGEST: &str = "Maint-WeeklyDigest";
+pub const TASK_PATH_RUNTIME_GOVERNOR: &str = r"\Maint-RuntimeGovernor";
+pub const TASK_PATH_BOOT_MEM_PROBE: &str = r"\Maint-BootMemProbe";
+pub const TASK_PATH_RUST_WORKER_GC: &str = r"\Maint-RustWorkerGC";
+pub const TASK_PATH_JUNK_SCAN: &str = r"\Maint-JunkScan";
+pub const TASK_PATH_DOH_GUARD: &str = r"\Maint-DohGuard";
+pub const TASK_PATH_PROXY_SUPERVISOR: &str = r"\Maint-NetworkSupervisor";
+pub const TASK_PATH_WEEKLY_DIGEST: &str = r"\Maint-WeeklyDigest";
+
+pub const DEFAULT_OUT_DIR: &str = r"%LOCALAPPDATA%\Maint";
+pub const DEFAULT_NETWORK_ROOT: &str = r"%LOCALAPPDATA%\Maint\network";
+pub const DEFAULT_PROXYPAIR_DIR: &str = r"%LOCALAPPDATA%\AntigravityProxyPair";
+pub const DEFAULT_DIGEST_PIPE_NAME: &str = r"\\.\pipe\MaintTelemetryV1";
+pub const DEFAULT_DIGEST_SSE_BIND: &str = "127.0.0.1";
+pub const DEFAULT_DIGEST_SSE_PORT: u16 = 34020;
+pub const DEFAULT_OTLP_ENDPOINT: &str = "http://127.0.0.1:4318/v1/metrics";
+
+pub const REG_POLICY_CHROME: &str = r"SOFTWARE\Policies\Google\Chrome";
+pub const REG_POLICY_EDGE: &str = r"SOFTWARE\Policies\Microsoft\Edge";
 pub const DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS: i64 = 3;
 pub const DEFAULT_HTTP_PROBE_TIMEOUT_MS: i32 = 2_000;
 pub const DEFAULT_HTTP_UNLOAD_TIMEOUT_MS: i32 = 2_500;
@@ -233,6 +262,18 @@ pub const IPC_MUTEX_DISTILL: &str = "Distill";
 pub const IPC_MUTEX_BOOT_SNAPSHOTS: &str = "BootSnapshots";
 pub const IPC_MUTEX_RETENTION: &str = "Retention";
 pub const IPC_MUTEX_CENTRAL_LOG: &str = "CentralLog";
+pub const DEFAULT_SUPERVISOR_MUTEX: &str = r"Global\MaintNetworkSupervisor";
+pub const DEFAULT_USER_DAEMON_MUTEX: &str = r"Local\MaintUserDaemon";
+pub const DEFAULT_TZ_MUTEX: &str = r"Local\MaintTimezoneCascadeWatcher";
+pub const DEFAULT_USER_WAKE_EVENT: &str = r"Local\MaintUserDaemonWake";
+pub const DEFAULT_USER_STOP_EVENT: &str = r"Local\MaintUserDaemonStop";
+pub const DEFAULT_USER_RELOAD_EVENT: &str = r"Local\MaintUserDaemonReload";
+pub const DEFAULT_SYS_WAKE_EVENT: &str = r"Global\MaintSysDohWake";
+pub const DEFAULT_SYS_STOP_EVENT: &str = r"Global\MaintSysStop";
+pub const DEFAULT_SYS_RELOAD_EVENT: &str = r"Global\MaintSysReload";
+pub const IPC_EVENT_USER_POWER_WAKE_PREFIX: &str = r"Local\MaintUserPowerWake_";
+pub const IPC_EVENT_USER_NET_CHANGE_PREFIX: &str = r"Local\MaintUserNetChange_";
+pub const IPC_EVENT_SYS_POWER_WAKE_PREFIX: &str = r"Local\MaintSysPowerWake_";
 pub const EVENT_USER_STOP_FALLBACK: &str = r"Local\MaintStopFallback";
 pub const EVENT_USER_WAKE_FALLBACK: &str = r"Local\MaintWakeFallback";
 pub const EVENT_USER_RELOAD_FALLBACK: &str = r"Local\MaintReloadFallback";
@@ -702,6 +743,47 @@ pub const KNOWN_PROXY_STACK_SPECS: &[KnownProxyStackSpec] = &[
     },
 ];
 
+/// Return bridge relay process names derived from [`KNOWN_PROXY_STACK_SPECS`].
+#[must_use]
+pub fn default_bridge_process_names() -> Vec<&'static str> {
+    KNOWN_PROXY_STACK_SPECS
+        .iter()
+        .filter(|s| s.is_bridge)
+        .flat_map(|s| s.process_names.iter().copied())
+        .collect()
+}
+
+/// Return Clash-family GUI/core process names derived from [`KNOWN_PROXY_STACK_SPECS`].
+#[must_use]
+pub fn known_clash_gui_names() -> &'static [&'static str] {
+    KNOWN_PROXY_STACK_SPECS
+        .iter()
+        .find(|s| s.id == "clash-verge")
+        .map_or(&[], |s| s.process_names)
+}
+
+/// Return home-relative dot-directories (e.g. `\.gemini\`, `\.codex\`) derived from [`KNOWN_AGENT_STORE_SPECS`].
+#[must_use]
+pub fn default_agent_dot_dirs() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for spec in KNOWN_AGENT_STORE_SPECS {
+        for raw in spec.store_paths {
+            let trimmed = raw.trim().replace('/', "\\");
+            if let Some(rest) = trimmed.strip_prefix("~\\") {
+                if let Some(seg) = rest.split('\\').next() {
+                    if seg.starts_with('.') {
+                        let needle = format!("\\{}\\", seg.to_ascii_lowercase());
+                        if !out.contains(&needle) {
+                            out.push(needle);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Declarative process-to-domain classification rule for scattered listening ports.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownPortAppRule {
@@ -991,8 +1073,23 @@ impl<'a> HomePaths<'a> {
     }
 
     #[must_use]
+    pub fn changelog_en(self) -> PathBuf {
+        self.root.join(FILE_CHANGELOG_MD)
+    }
+
+    #[must_use]
+    pub fn changelog_zh(self) -> PathBuf {
+        self.root.join(FILE_CHANGELOG_ZH_MD)
+    }
+
+    #[must_use]
     pub fn last_good_backup(self) -> PathBuf {
         self.root.join(DIR_BACKUP).join("last-good")
+    }
+
+    #[must_use]
+    pub fn purgatory_dir(self) -> PathBuf {
+        self.root.join(DIR_BACKUP).join(DIR_PURGATORY)
     }
 }
 
@@ -1016,6 +1113,21 @@ impl<'a> OutPaths<'a> {
     #[must_use]
     pub fn logs_dir(self) -> PathBuf {
         self.root.join(DIR_LOGS)
+    }
+
+    #[must_use]
+    pub fn archive_logs_dir(self) -> PathBuf {
+        self.logs_dir().join(DIR_ARCHIVE)
+    }
+
+    #[must_use]
+    pub fn maint_events_jsonl(self) -> PathBuf {
+        self.logs_dir().join(FILE_MAINT_EVENTS_JSONL)
+    }
+
+    #[must_use]
+    pub fn reg_backups_dir(self) -> PathBuf {
+        self.root.join(DIR_BACKUPS).join(DIR_REG)
     }
 
     #[must_use]
@@ -1073,6 +1185,23 @@ impl<'a> OutPaths<'a> {
     pub fn sessions_analytics_latest_md(self) -> PathBuf {
         self.analytics_sessions_dir()
             .join(FILE_SESSIONS_ANALYTICS_LATEST_MD)
+    }
+
+    #[must_use]
+    pub fn sessions_distilled_dir(self) -> PathBuf {
+        self.analytics_sessions_dir().join(DIR_DISTILLED)
+    }
+
+    #[must_use]
+    pub fn token_analytics_latest(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_TOKEN_ANALYTICS_LATEST_JSON)
+    }
+
+    #[must_use]
+    pub fn token_analytics_latest_md(self) -> PathBuf {
+        self.analytics_sessions_dir()
+            .join(FILE_TOKEN_ANALYTICS_LATEST_MD)
     }
 
     #[must_use]
@@ -1372,6 +1501,99 @@ impl<'a> RepoPaths<'a> {
     #[must_use]
     pub fn contract_doc(self) -> PathBuf {
         self.docs_dir().join(FILE_CONTRACT_DOC)
+    }
+}
+
+/// Zero-allocation canonical path resolver rooted at a proxy/network root (`<proxy_root>`).
+#[derive(Debug, Clone, Copy)]
+pub struct ProxySetupPaths<'a> {
+    root: &'a Path,
+}
+
+impl<'a> ProxySetupPaths<'a> {
+    #[must_use]
+    pub const fn new(root: &'a Path) -> Self {
+        Self { root }
+    }
+
+    #[must_use]
+    pub const fn root(self) -> &'a Path {
+        self.root
+    }
+
+    #[must_use]
+    pub fn setup_dir(self) -> PathBuf {
+        self.root.join(DIR_SETUP)
+    }
+
+    #[must_use]
+    pub fn archive_dir(self) -> PathBuf {
+        self.root.join(DIR_ARCHIVE)
+    }
+
+    #[must_use]
+    pub fn ports_json(self) -> PathBuf {
+        self.setup_dir().join(FILE_PORTS_JSON)
+    }
+
+    #[must_use]
+    pub fn current_tz_iana(self) -> PathBuf {
+        self.archive_dir().join(FILE_CURRENT_TZ_IANA)
+    }
+
+    #[must_use]
+    pub fn dns_baseline_json(self) -> PathBuf {
+        self.archive_dir().join(FILE_DNS_BASELINE_JSON)
+    }
+
+    #[must_use]
+    pub fn dns_applied_json(self) -> PathBuf {
+        self.archive_dir().join(FILE_DNS_APPLIED_JSON)
+    }
+
+    #[must_use]
+    pub fn dns_doh_disabled_flag(self) -> PathBuf {
+        self.archive_dir().join(FILE_DNS_DOH_DISABLED_FLAG)
+    }
+
+    #[must_use]
+    pub fn dns_switch_log(self) -> PathBuf {
+        self.archive_dir().join(FILE_DNS_SWITCH_LOG)
+    }
+
+    #[must_use]
+    pub fn dns_restore_log(self) -> PathBuf {
+        self.archive_dir().join(FILE_DNS_RESTORE_LOG)
+    }
+
+    #[must_use]
+    pub fn dns_guard_log(self) -> PathBuf {
+        self.archive_dir().join(FILE_DNS_GUARD_LOG)
+    }
+
+    #[must_use]
+    pub fn wsl_proxy_disabled_flag(self) -> PathBuf {
+        self.archive_dir().join(FILE_WSL_PROXY_DISABLED_FLAG)
+    }
+
+    #[must_use]
+    pub fn service_log(self) -> PathBuf {
+        self.root.join(FILE_SERVICE_LOG)
+    }
+
+    #[must_use]
+    pub fn bridge_log(self) -> PathBuf {
+        self.root.join(FILE_BRIDGE_LOG)
+    }
+
+    #[must_use]
+    pub fn bridge_error_log(self) -> PathBuf {
+        self.root.join(FILE_BRIDGE_ERROR_LOG)
+    }
+
+    #[must_use]
+    pub fn timezone_cascade_log(self) -> PathBuf {
+        self.root.join(FILE_TIMEZONE_CASCADE_LOG)
     }
 }
 

@@ -56,12 +56,30 @@ impl Default for DaemonScheduleCfg {
             bridge_bind_probe_ms: 500,
             engine_error_chunk_bytes: 4096,
             doh_guard_wait_ms: 600_000,
-            user_daemon_task_name: r"\Maint-RuntimeGovernor".to_owned(),
+            user_daemon_task_name: crate::config::catalog::TASK_PATH_RUNTIME_GOVERNOR.to_owned(),
         }
     }
 }
 
 impl DaemonScheduleCfg {
+    /// Compute the adaptive governor cadence during the early cold-boot spike window.
+    #[must_use]
+    pub fn compute_boot_adaptive_interval_sec(
+        boot_spike_win_sec: u64,
+        up_sec_now: u64,
+        boot_spike_iv: u64,
+        recommended_sec: u64,
+    ) -> u64 {
+        if boot_spike_win_sec > 0 && up_sec_now <= boot_spike_win_sec {
+            if up_sec_now <= 300 {
+                boot_spike_iv.min(recommended_sec)
+            } else {
+                boot_spike_iv.saturating_mul(3).min(recommended_sec)
+            }
+        } else {
+            recommended_sec
+        }
+    }
     #[must_use]
     pub fn resolved_backoff_schedule(&self) -> Vec<u64> {
         if self.backoff_sec.is_empty() {
@@ -482,8 +500,8 @@ impl Default for HotReloadCfg {
         Self {
             enabled: true,
             check_interval_sec: 10,
-            user_reload_event: r"Local\MaintUserDaemonReload".to_owned(),
-            sys_reload_event: r"Global\MaintSysReload".to_owned(),
+            user_reload_event: crate::config::catalog::DEFAULT_USER_RELOAD_EVENT.to_owned(),
+            sys_reload_event: crate::config::catalog::DEFAULT_SYS_RELOAD_EVENT.to_owned(),
             watch_ports_json: true,
             rollback_to_lkg_on_invalid: true,
         }
@@ -498,12 +516,18 @@ impl HotReloadCfg {
 
     #[must_use]
     pub fn resolved_user_reload_event(&self) -> &str {
-        non_empty_trimmed(&self.user_reload_event, r"Local\MaintUserDaemonReload")
+        non_empty_trimmed(
+            &self.user_reload_event,
+            crate::config::catalog::DEFAULT_USER_RELOAD_EVENT,
+        )
     }
 
     #[must_use]
     pub fn resolved_sys_reload_event(&self) -> &str {
-        non_empty_trimmed(&self.sys_reload_event, r"Global\MaintSysReload")
+        non_empty_trimmed(
+            &self.sys_reload_event,
+            crate::config::catalog::DEFAULT_SYS_RELOAD_EVENT,
+        )
     }
 }
 
@@ -531,7 +555,7 @@ impl Default for ScheduledTaskTemplateSpec {
             id: String::new(),
             task_path: String::new(),
             description: String::new(),
-            target_binary: "maintd-user.exe".to_owned(),
+            target_binary: crate::config::catalog::BIN_MAINTD_USER_EXE.to_owned(),
             arguments: String::new(),
             highest_run_level: false,
             trigger_kind: "logon".to_owned(),
@@ -552,14 +576,18 @@ pub struct TasksCatalogCfg {
 
 impl Default for TasksCatalogCfg {
     fn default() -> Self {
+        use crate::config::catalog::{
+            BIN_MAINTD_SYS_EXE, BIN_MAINTD_USER_EXE, TASK_PATH_BOOT_MEM_PROBE, TASK_PATH_DOH_GUARD,
+            TASK_PATH_JUNK_SCAN, TASK_PATH_RUNTIME_GOVERNOR, TASK_PATH_RUST_WORKER_GC,
+        };
         Self {
             specs: vec![
                 ScheduledTaskTemplateSpec {
                     id: "runtime_governor".to_owned(),
-                    task_path: r"\Maint-RuntimeGovernor".to_owned(),
+                    task_path: TASK_PATH_RUNTIME_GOVERNOR.to_owned(),
                     description: "Windowless Medium-IL RuntimeGovernor & TZ/Proxy Cascade daemon"
                         .to_owned(),
-                    target_binary: "maintd-user.exe".to_owned(),
+                    target_binary: BIN_MAINTD_USER_EXE.to_owned(),
                     arguments: String::new(),
                     highest_run_level: false,
                     trigger_kind: "logon".to_owned(),
@@ -567,10 +595,10 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "boot_mem_probe".to_owned(),
-                    task_path: r"\Maint-BootMemProbe".to_owned(),
+                    task_path: TASK_PATH_BOOT_MEM_PROBE.to_owned(),
                     description: "Windowless cold-boot memory & startup spike probe (Logon+3m)"
                         .to_owned(),
-                    target_binary: "maintd-user.exe".to_owned(),
+                    target_binary: BIN_MAINTD_USER_EXE.to_owned(),
                     arguments: "--bg-exec audit --scope Quick --no-wsl --quiet".to_owned(),
                     highest_run_level: false,
                     trigger_kind: "logon".to_owned(),
@@ -579,9 +607,9 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "rust_worker_gc".to_owned(),
-                    task_path: r"\Maint-RustWorkerGC".to_owned(),
+                    task_path: TASK_PATH_RUST_WORKER_GC.to_owned(),
                     description: "Windowless daily low-risk LZX/orphan AutoGC worker".to_owned(),
-                    target_binary: "maintd-user.exe".to_owned(),
+                    target_binary: BIN_MAINTD_USER_EXE.to_owned(),
                     arguments: "--bg-exec autogc --auto-compact-cold --skip-context-audit"
                         .to_owned(),
                     highest_run_level: false,
@@ -591,9 +619,9 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "junk_scan".to_owned(),
-                    task_path: r"\Maint-JunkScan".to_owned(),
+                    task_path: TASK_PATH_JUNK_SCAN.to_owned(),
                     description: "Windowless weekly full host health audit".to_owned(),
-                    target_binary: "maintd-user.exe".to_owned(),
+                    target_binary: BIN_MAINTD_USER_EXE.to_owned(),
                     arguments: "--bg-exec audit --scope Full --quiet".to_owned(),
                     highest_run_level: false,
                     trigger_kind: "weekly".to_owned(),
@@ -603,10 +631,10 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "dns_doh_guard".to_owned(),
-                    task_path: r"\Maint-DohGuard".to_owned(),
+                    task_path: TASK_PATH_DOH_GUARD.to_owned(),
                     description: "Windowless High-IL DoH wakeup on logon and network change"
                         .to_owned(),
-                    target_binary: "maintd-sys.exe".to_owned(),
+                    target_binary: BIN_MAINTD_SYS_EXE.to_owned(),
                     arguments: "--bg-doh-nudge".to_owned(),
                     highest_run_level: true,
                     trigger_kind: "logon".to_owned(),
@@ -618,7 +646,7 @@ impl Default for TasksCatalogCfg {
                     task_path: r"\ProxyBridge-Supervisor".to_owned(),
                     description: "Windowless High-IL ProxyBridge/WinDivert & DoH supervisor daemon"
                         .to_owned(),
-                    target_binary: "maintd-sys.exe".to_owned(),
+                    target_binary: BIN_MAINTD_SYS_EXE.to_owned(),
                     arguments: String::new(),
                     highest_run_level: true,
                     trigger_kind: "logon".to_owned(),

@@ -1,8 +1,7 @@
 use maint_core::config::Policy;
 use maint_win32::os_env::is_current_process_admin;
 use maint_win32::win_tasks::{
-    build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, MaintTaskSpec,
-    MaintTaskTrigger,
+    build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, MaintTaskTrigger,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -37,137 +36,7 @@ pub(crate) struct MaintTasksReport {
     pub errors: Vec<String>,
 }
 
-/// Build standard windowless Scheduled Task catalog driven by `policy.tasks_catalog` with built-in SSOT defaults,
-/// optionally appending `\Maint-WeeklyDigest` when `include_digest_task` or `policy.telemetry_digest.scheduled_weekly_digest` is true.
-#[must_use]
-pub(crate) fn build_task_specs_with_digest(
-    main_dir: &Path,
-    policy: &Policy,
-    include_elevated: bool,
-    include_digest_task: bool,
-) -> Vec<MaintTaskSpec> {
-    let mut specs = build_default_task_specs(main_dir, policy, include_elevated);
-    let want_digest = include_digest_task || policy.telemetry_digest.scheduled_weekly_digest;
-    if want_digest {
-        let bin_dir = main_dir.join(maint_core::config::catalog::REL_BIN_DIR);
-        let work_dir = main_dir.display().to_string();
-        let task_path = policy
-            .telemetry_digest
-            .resolved_digest_task_name()
-            .to_owned();
-        if !specs
-            .iter()
-            .any(|s| s.task_path.eq_ignore_ascii_case(&task_path))
-        {
-            specs.push(MaintTaskSpec {
-                task_path,
-                command: bin_dir.join("maintd-user.exe").display().to_string(),
-                arguments: "--bg-exec digest --push --quiet".to_owned(),
-                working_dir: work_dir,
-                description: "Maint weekly unified telemetry digest & push curve generator"
-                    .to_owned(),
-                highest_run_level: false,
-                hidden: true,
-                multiple_instances_ignore_new: true,
-                trigger: MaintTaskTrigger::Weekly {
-                    time_hms: "20:00:00".to_owned(),
-                    day_elem: "Sunday",
-                },
-            });
-        }
-    }
-    specs
-}
-
-/// Build standard windowless Scheduled Task catalog driven by `policy.tasks_catalog` with built-in SSOT defaults.
-#[must_use]
-pub(crate) fn build_default_task_specs(
-    main_dir: &Path,
-    policy: &Policy,
-    include_elevated: bool,
-) -> Vec<MaintTaskSpec> {
-    let bin_dir = main_dir.join(maint_core::config::catalog::REL_BIN_DIR);
-    let work_dir = main_dir.display().to_string();
-    let templates = if policy.tasks_catalog.specs.is_empty() {
-        maint_core::config::TasksCatalogCfg::default().specs
-    } else {
-        policy.tasks_catalog.specs.clone()
-    };
-
-    let mut specs = Vec::new();
-    for tpl in templates {
-        if !tpl.enabled || (tpl.highest_run_level && !include_elevated) {
-            continue;
-        }
-        let task_path = if tpl.id == "runtime_governor" {
-            policy
-                .daemon_schedule
-                .resolved_user_daemon_task_name()
-                .to_owned()
-        } else if tpl.id == "proxy_supervisor" {
-            policy
-                .network_profile
-                .resolved_supervisor_task_name()
-                .to_owned()
-        } else {
-            tpl.task_path.trim().to_owned()
-        };
-        if task_path.is_empty() {
-            continue;
-        }
-        let target_bin = if tpl.target_binary.trim().is_empty() {
-            if tpl.highest_run_level {
-                "maintd-sys.exe"
-            } else {
-                "maintd-user.exe"
-            }
-        } else {
-            tpl.target_binary.trim()
-        };
-        let command = bin_dir.join(target_bin).display().to_string();
-        let trigger = match tpl.trigger_kind.trim().to_ascii_lowercase().as_str() {
-            "daily" => MaintTaskTrigger::Daily {
-                time_hms: if tpl.time_hms.trim().is_empty() {
-                    "04:00:00".to_owned()
-                } else {
-                    tpl.time_hms.clone()
-                },
-            },
-            "weekly" => MaintTaskTrigger::Weekly {
-                time_hms: if tpl.time_hms.trim().is_empty() {
-                    "06:00:00".to_owned()
-                } else {
-                    tpl.time_hms.clone()
-                },
-                day_elem: match tpl.day_of_week.trim().to_ascii_lowercase().as_str() {
-                    "monday" => "Monday",
-                    "tuesday" => "Tuesday",
-                    "wednesday" => "Wednesday",
-                    "thursday" => "Thursday",
-                    "friday" => "Friday",
-                    "saturday" => "Saturday",
-                    _ => "Sunday",
-                },
-            },
-            _ => MaintTaskTrigger::Logon {
-                delay_iso: tpl.delay_iso.clone(),
-                include_network_profile_event: tpl.include_network_profile_event,
-            },
-        };
-        specs.push(MaintTaskSpec {
-            task_path,
-            description: tpl.description,
-            command,
-            arguments: tpl.arguments,
-            working_dir: work_dir.clone(),
-            highest_run_level: tpl.highest_run_level,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger,
-        });
-    }
-    specs
-}
+pub(crate) use maint_win32::{build_default_task_specs, build_task_specs_with_digest};
 
 fn describe_trigger(t: &MaintTaskTrigger) -> &'static str {
     match t {

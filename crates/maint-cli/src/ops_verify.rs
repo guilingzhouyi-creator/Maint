@@ -45,27 +45,7 @@ pub(crate) fn contains_self_test(raw: &str) -> bool {
 }
 
 fn check_no_pdbs(dir: &Path, hits: &mut Vec<String>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if ent.file_type().is_ok_and(|t| t.is_dir()) {
-            if !ent
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(".git")
-            {
-                check_no_pdbs(&p, hits);
-            }
-        } else if p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
-        {
-            hits.push(p.display().to_string());
-        }
-    }
+    maint_win32::collect_pdb_files_in(dir, false, hits);
 }
 
 fn run_cmd_capture(exe: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {

@@ -267,12 +267,13 @@ pub fn build_token_analytics(
         monthly,
     };
 
-    let sess_dir = out_dir.join("analytics").join("sessions");
+    let outp = maint_core::OutPaths::new(out_dir);
+    let sess_dir = outp.analytics_sessions_dir();
     if !sess_dir.exists() {
         std::fs::create_dir_all(&sess_dir)?;
     }
-    let json_path = sess_dir.join("token-analytics-latest.json");
-    let md_path = sess_dir.join("token-analytics-latest.md");
+    let json_path = outp.token_analytics_latest();
+    let md_path = outp.token_analytics_latest_md();
     write_atomic_utf8(
         &json_path,
         &format!("{}\n", serde_json::to_string_pretty(&report)?),

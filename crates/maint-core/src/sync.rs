@@ -297,6 +297,34 @@ pub fn sweep_stale_sync_artifacts() -> usize {
     sweep_stale_sync_artifacts_in(dir, Duration::from_secs(60))
 }
 
+/// Convert an ASCII camelCase key into canonical `snake_case`.
+#[must_use]
+pub fn camel_to_snake_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for (idx, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Validate a filesystem-safe operation / plan identifier (`1..=96` ASCII alphanumeric, `-`, `_`).
+#[must_use]
+pub fn is_safe_op_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Truncate string at `max_chars` Unicode scalar boundaries, appending `"..."` when shortened.
 #[must_use]
 pub fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {

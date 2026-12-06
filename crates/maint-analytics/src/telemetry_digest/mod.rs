@@ -1,5 +1,6 @@
 pub mod aggregator;
 pub mod push;
+pub mod push_bus;
 pub mod report;
 pub mod types;
 pub mod window;
@@ -9,6 +10,7 @@ pub use aggregator::compute_telemetry_digest;
 pub use push::{
     emit_telemetry_push_event, read_latest_push_seq, read_push_stream_since, PushDispatchOutcome,
 };
+pub use push_bus::{parse_digest_window_query, PushBusRuntime, PushRuntimeState};
 pub use report::{
     build_telemetry_digest_report, format_digest_agent_summary, render_digest_markdown,
 };
@@ -142,7 +144,10 @@ mod tests {
         assert!(!built.markdown.contains("<svg"));
 
         let om = render_openmetrics_1_0(&built.digest);
-        assert!(om.contains("# TYPE maint_disk_gc_reclaimed_bytes counter"));
+        assert!(om.contains("# TYPE maint_disk_gc_reclaimed_bytes gauge"));
+        assert!(om.contains("# TYPE maint_series_disk_cumulative_gb_bytes counter"));
+        assert!(om.contains("# UNIT maint_series_disk_cumulative_gb_bytes bytes"));
+        assert!(om.contains("maint_series_disk_cumulative_gb_bytes_total{"));
         assert!(om.contains("volume=\"R\""));
         assert!(om.trim_end().ends_with("# EOF"));
 
@@ -151,14 +156,26 @@ mod tests {
             .pointer("/resourceMetrics/0/scopeMetrics/0/metrics/0/name")
             .and_then(serde_json::Value::as_str)
             .is_some());
+        assert!(otlp
+            .pointer(
+                "/resourceMetrics/0/scopeMetrics/0/metrics/0/sum/dataPoints/0/startTimeUnixNano"
+            )
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s != "0"));
 
         let schema = build_telemetry_json_schema_2020_12();
         assert_eq!(
             schema.get("$schema").and_then(serde_json::Value::as_str),
             Some("https://json-schema.org/draft/2020-12/schema")
         );
+        assert!(schema.pointer("/$defs/TelemetryCloudEventDataV1").is_some());
         let asyncapi = build_telemetry_asyncapi_3_0();
         assert!(asyncapi.contains("asyncapi: '3.0.0'"));
+        assert!(asyncapi.contains("host: '\\\\.\\pipe\\MaintTelemetryV1'"));
+        assert!(asyncapi.contains("/v1/telemetry/health"));
+        assert!(asyncapi.contains("/v1/telemetry/digest"));
+        assert!(asyncapi.contains("/v1/telemetry/curves"));
+        assert!(asyncapi.contains("text/event-stream"));
 
         let pushed = emit_telemetry_push_event(
             out_dir.path(),
@@ -176,5 +193,36 @@ mod tests {
         assert_eq!(tail[0].specversion, "1.0");
         assert_eq!(tail[0].event_type, "dev.maint.digest_ready");
         assert_eq!(tail[0].datacontenttype, "application/json");
+        assert_eq!(
+            tail[0].dataschema,
+            "/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1"
+        );
+
+        // Disabling compare_previous_period suppresses previous-period delta calculation
+        let Ok(main_dir_no_prev) = tempdir() else {
+            return;
+        };
+        let cfg_dir_no_prev = main_dir_no_prev.path().join("config");
+        assert!(fs::create_dir_all(&cfg_dir_no_prev).is_ok());
+        pol.telemetry_digest.compare_previous_period = false;
+        assert!(fs::write(
+            cfg_dir_no_prev.join("policy.json"),
+            serde_json::to_string_pretty(&pol).unwrap_or_default()
+        )
+        .is_ok());
+        let no_prev = compute_telemetry_digest(
+            out_dir.path(),
+            main_dir_no_prev.path(),
+            &DigestWindowQuery {
+                days: Some(7.0),
+                ..Default::default()
+            },
+            Some(now_dt),
+        );
+        assert!(no_prev.is_ok());
+        if let Ok(d) = no_prev {
+            assert_eq!(d.domains.disk_gc.reclaimed_prev_gb, 0.0);
+            assert_eq!(d.kpis.disk_delta_pct, None);
+        }
     }
 }

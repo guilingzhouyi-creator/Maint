@@ -1,10 +1,13 @@
 pub mod adapters_routes;
+pub mod cascade;
 pub mod dns_config;
 pub mod firewall;
+pub mod https_probe;
 pub mod probe_tables;
 pub mod proxy_discovery;
 pub mod proxy_hygiene;
 pub mod services;
+pub mod supervisor_ops;
 pub mod winhttp;
 
 pub use winhttp::probe_https_headers;
@@ -13,11 +16,19 @@ pub use adapters_routes::{
     query_active_adapters, query_best_ipv4_interface_index, query_default_routes, DefaultRouteRow,
     NetworkAdapterInfo,
 };
+pub use cascade::{
+    append_user_log, append_user_log_cfg, apply_exit_timezone_and_toolchain,
+    apply_user_proxy_state, emit_user_transition_event, plan_curlrc_write, probe_exit_geoip,
+    reconcile_inactive_cascade_state, reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz,
+    sync_wsl_timezone, teardown_stale_upstream_port, ExitTzApplyCtx, InactiveCascadeCtx,
+    ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
+};
 pub use dns_config::{
     adapter_dns_by_family, flush_dns_resolver_cache, parse_guid, set_interface_dns_servers,
     set_service_demand_start,
 };
 pub use firewall::{delete_firewall_rule, set_firewall_rule_remote_addresses};
+pub use https_probe::{HttpsProbeRuntime, HttpsProbeTargetState, HttpsProbeTransition};
 pub use probe_tables::{
     base64url_no_pad, build_dns_a_query, is_clash_gui_proc, is_http_proxy_connect_response,
     is_loopback_http_reachable, is_loopback_ip, parse_loopback_http_port, probe_dns_udp_server,
@@ -38,6 +49,11 @@ pub use proxy_hygiene::{
 pub use services::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, ScopedServicePauseGuard,
     WinServiceState,
+};
+pub use supervisor_ops::{
+    append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
+    optimize_tcp_stack_once, resolve_bridge_exe, resolve_bridge_profile, spawn_doh_guard_thread,
+    spawn_proxybridge, stop_all_bridges, verify_bridge_integrity,
 };
 pub use winhttp::{
     broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,

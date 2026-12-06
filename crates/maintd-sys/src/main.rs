@@ -226,200 +226,7 @@ struct SysStateRecord<'a> {
     last_kernel_event_qpc: u64,
 }
 
-struct UsnTelemetryBatch {
-    usn_journal: Option<maint_win32::usn_journal::UsnJournalHead>,
-    dirty_prefixes: Vec<String>,
-    ring_drained: usize,
-    last_event_kind: Option<&'static str>,
-    last_event_qpc: u64,
-}
-
-struct UsnDirtyTracker {
-    prev_heads: std::collections::HashMap<String, maint_win32::usn_journal::UsnJournalHead>,
-    refs_watchers: Vec<(String, maint_win32::RefsDirWatcher)>,
-    sticky_dirty_prefixes: std::collections::VecDeque<(String, u8)>,
-    sticky_dirty_set: maint_core::FastHashSet<String>,
-    ring: maint_win32::LockFreeRing<maint_win32::KernelEventSample, 64>,
-}
-
-impl UsnDirtyTracker {
-    fn new() -> Self {
-        Self {
-            prev_heads: std::collections::HashMap::new(),
-            refs_watchers: Vec::new(),
-            sticky_dirty_prefixes: std::collections::VecDeque::with_capacity(128),
-            sticky_dirty_set: Default::default(),
-            ring: maint_win32::LockFreeRing::new(),
-        }
-    }
-
-    fn ensure_refs_watchers(&mut self, vols: &[maint_win32::VolumeSpaceInfo]) {
-        let desired: Vec<String> = vols
-            .iter()
-            .filter(|v| v.fs.eq_ignore_ascii_case("refs"))
-            .map(|v| v.drive.clone())
-            .collect();
-        self.refs_watchers
-            .retain(|(drv, _)| desired.iter().any(|d| d.eq_ignore_ascii_case(drv)));
-        for drv in desired {
-            if !self
-                .refs_watchers
-                .iter()
-                .any(|(existing, _)| existing.eq_ignore_ascii_case(&drv))
-            {
-                let root = Path::new(&drv);
-                if let Some(w) = maint_win32::RefsDirWatcher::start(root) {
-                    self.refs_watchers.push((drv, w));
-                }
-            }
-        }
-    }
-
-    fn record_event(&mut self, kind: maint_win32::KernelEventKind, count_or_pid: u32) {
-        let _ = self
-            .ring
-            .try_push(maint_win32::KernelEventSample::now(kind, count_or_pid));
-    }
-
-    fn drain_telemetry(&mut self) -> (usize, Option<&'static str>, u64) {
-        let mut drained = Vec::new();
-        let n = self.ring.drain_batch(&mut drained, 64);
-        let last = drained.last().copied();
-        let kind_str = last.map(|ev| match ev.kind {
-            maint_win32::KernelEventKind::UsnDirtyTick => "UsnDirtyTick",
-            maint_win32::KernelEventKind::ProcessSample => "ProcessSample",
-            maint_win32::KernelEventKind::ConfigHotReload => "ConfigHotReload",
-            maint_win32::KernelEventKind::BridgeRestart => "BridgeRestart",
-        });
-        (n, kind_str, last.map_or(0, |ev| ev.qpc_ticks))
-    }
-
-    fn collect(&mut self, sys_drive: &str) -> UsnTelemetryBatch {
-        let (batch, _) = self.collect_with_delta(sys_drive);
-        batch
-    }
-
-    fn collect_with_delta(&mut self, sys_drive: &str) -> (UsnTelemetryBatch, bool) {
-        let sys_head = maint_win32::usn_journal::query_ntfs_usn_head(sys_drive);
-        let all_vols = maint_win32::filesystem_ntfs::query_fixed_volumes();
-        self.ensure_refs_watchers(&all_vols);
-        let fixed_ntfs: Vec<String> = {
-            let mut list: Vec<String> = all_vols
-                .iter()
-                .filter(|v| v.fs.eq_ignore_ascii_case("ntfs"))
-                .map(|v| v.drive.clone())
-                .collect();
-            if list.is_empty() {
-                list.push(sys_drive.to_owned());
-            }
-            list
-        };
-        let mut newly_dirty: Vec<String> = Vec::new();
-        let mut any_wrap_or_dirty = false;
-        for drv in fixed_ntfs {
-            let cur = if drv.eq_ignore_ascii_case(sys_drive) {
-                sys_head
-            } else {
-                maint_win32::usn_journal::query_ntfs_usn_head(&drv)
-            };
-            let Some(mut now_h) = cur else {
-                continue;
-            };
-            if let Some(prev) = self.prev_heads.get(&drv).copied() {
-                if prev.journal_id != now_h.journal_id || now_h.lowest_valid_usn > prev.next_usn {
-                    // Journal reset or wrapped: keep root marked dirty so next zone pass rescans cleanly.
-                    any_wrap_or_dirty = true;
-                    newly_dirty.push(format!("{drv}\\"));
-                } else if now_h.next_usn > prev.next_usn {
-                    if let Some(summary) = maint_win32::usn_journal::read_usn_dirty_parents(
-                        &drv,
-                        prev.next_usn,
-                        now_h.journal_id,
-                        4096,
-                    ) {
-                        // Step monotonically only to `summary.next_usn` so unread records aren't skipped.
-                        now_h.next_usn = summary.next_usn.max(prev.next_usn);
-                        if summary.wrapped || summary.incomplete {
-                            any_wrap_or_dirty = true;
-                            newly_dirty.push(format!("{drv}\\"));
-                        }
-                        if !summary.dirty_paths.is_empty() {
-                            any_wrap_or_dirty = true;
-                            newly_dirty.extend(summary.dirty_paths);
-                        }
-                        self.record_event(
-                            maint_win32::KernelEventKind::UsnDirtyTick,
-                            summary.records_read.min(u32::MAX as usize) as u32,
-                        );
-                    }
-                }
-            }
-            self.prev_heads.insert(drv, now_h);
-        }
-        // Merge non-blocking ReFS `ReadDirectoryChangesW` dirty directory notifications cleanly.
-        let mut refs_dirty_total = 0usize;
-        for (_drv, watcher) in &mut self.refs_watchers {
-            let refs_dirty = watcher.poll_dirty_prefixes(32);
-            if !refs_dirty.is_empty() {
-                any_wrap_or_dirty = true;
-                refs_dirty_total = refs_dirty_total.saturating_add(refs_dirty.len());
-                newly_dirty.extend(refs_dirty);
-            }
-        }
-        if refs_dirty_total > 0 {
-            self.record_event(
-                maint_win32::KernelEventKind::UsnDirtyTick,
-                refs_dirty_total.min(u32::MAX as usize) as u32,
-            );
-        }
-        // Decay existing sticky prefixes independently per tick so old unrelated prefixes expire naturally.
-        self.sticky_dirty_prefixes.retain_mut(|(prefix, ttl)| {
-            *ttl = ttl.saturating_sub(1);
-            if *ttl == 0 {
-                self.sticky_dirty_set.remove(&prefix.to_ascii_lowercase());
-                false
-            } else {
-                true
-            }
-        });
-        if any_wrap_or_dirty {
-            for p in newly_dirty {
-                let p_low = p.to_ascii_lowercase();
-                if self.sticky_dirty_set.contains(&p_low) {
-                    if let Some((_, ttl)) = self
-                        .sticky_dirty_prefixes
-                        .iter_mut()
-                        .find(|(x, _)| x.eq_ignore_ascii_case(&p))
-                    {
-                        *ttl = 6;
-                    }
-                } else {
-                    if self.sticky_dirty_prefixes.len() >= 128 {
-                        if let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front() {
-                            self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
-                        }
-                    }
-                    self.sticky_dirty_set.insert(p_low);
-                    self.sticky_dirty_prefixes.push_back((p, 6));
-                }
-            }
-        }
-        let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
-        let effective_head = self.prev_heads.get(sys_drive).copied().or(sys_head);
-        let batch = UsnTelemetryBatch {
-            usn_journal: effective_head,
-            dirty_prefixes: self
-                .sticky_dirty_prefixes
-                .iter()
-                .map(|(p, _)| p.clone())
-                .collect(),
-            ring_drained,
-            last_event_kind,
-            last_event_qpc,
-        };
-        (batch, any_wrap_or_dirty)
-    }
-}
+use maint_win32::usn_journal::{UsnDirtyTracker, UsnTelemetryBatch};
 
 fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     let rec = SysStateRecord {
@@ -647,13 +454,14 @@ fn main() {
     let mut cfg_generation = initial_snap.as_ref().map_or(0, |s| s.generation);
     let mut hot_reload_lkg = false;
     let root = resolve_proxy_root(args.root_dir.clone(), &policy);
+    let proxy_paths = maint_core::ProxySetupPaths::new(&root);
     let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
-        root.join("setup")
+        proxy_paths.setup_dir()
     } else {
         policy.resolved_proxy_setup_dir()
     };
-    let archive_dir = setup_dir.join("archive");
-    let svc_log = root.join("service.log");
+    let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+    let svc_log = proxy_paths.service_log();
 
     if args.bg_doh_nudge {
         let wake_name = policy.network_profile.resolved_sys_wake_event();
@@ -742,7 +550,11 @@ fn main() {
         maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
         false,
     );
-    let power_wake_name = format!(r"Local\MaintSysPowerWake_{}", std::process::id());
+    let power_wake_name = format!(
+        "{}{}",
+        maint_core::config::catalog::IPC_EVENT_SYS_POWER_WAKE_PREFIX,
+        std::process::id()
+    );
     let wake_ev = create_named_event_or_exit(
         &power_wake_name,
         maint_core::config::catalog::EVENT_SYS_DOH_FALLBACK,
@@ -775,7 +587,8 @@ fn main() {
     let doh_wait_ms_cfg = Arc::new(AtomicU32::new(
         policy.daemon_schedule.resolved_doh_guard_wait_ms(),
     ));
-    const DEFAULT_BRIDGE_FALLBACK: &[&str] = &["proxybridge_cli", "proxybridge_cli.exe"];
+    let default_bridge_fallback = maint_core::config::catalog::default_bridge_process_names();
+    let default_bridge_fallback = default_bridge_fallback.as_slice();
 
     if args.once {
         if policy.network_profile.enabled {
@@ -860,8 +673,8 @@ fn main() {
     maint_core::global_io_buffer_pool()
         .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
 
-    let bridge_log = root.join("bridge.log");
-    let bridge_err = root.join("bridge-error.log");
+    let bridge_log = proxy_paths.bridge_log();
+    let bridge_err = proxy_paths.bridge_error_log();
     let mut err_offset = fs::metadata(&bridge_err).map(|m| m.len()).unwrap_or(0);
     let mut child: Option<Child> = None;
     let mut rapid_fails = 0u32;
@@ -1007,7 +820,7 @@ fn main() {
                     {
                         let cur_pids = find_matching_process_pids_ci(
                             &policy.network_profile.bridge_process_names,
-                            DEFAULT_BRIDGE_FALLBACK,
+                            default_bridge_fallback,
                         );
                         stop_all_bridges(&mut child, &cur_pids);
                         bridge_retry_not_before = None;
@@ -1123,7 +936,7 @@ fn main() {
                 &policy.network_profile.upstream_process_names,
                 generic_upstream_fallbacks,
                 &policy.network_profile.bridge_process_names,
-                DEFAULT_BRIDGE_FALLBACK,
+                default_bridge_fallback,
             );
 
         if !upstream_gui_running {
@@ -1138,7 +951,7 @@ fn main() {
                     &policy.network_profile.upstream_process_names,
                     generic_upstream_fallbacks,
                     &policy.network_profile.bridge_process_names,
-                    DEFAULT_BRIDGE_FALLBACK,
+                    default_bridge_fallback,
                 );
                 if !still_up {
                     stop_all_bridges(&mut child, &cur_pids);
@@ -1441,7 +1254,7 @@ fn main() {
     }
     let final_pids = find_matching_process_pids_ci(
         &policy.network_profile.bridge_process_names,
-        DEFAULT_BRIDGE_FALLBACK,
+        default_bridge_fallback,
     );
     stop_all_bridges(&mut child, &final_pids);
     if !bridge_enabled {

@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for **`Maint`** (`v0.20.0`, repository `pc-maintenance-rs`).
+Canonical protocol specification for **`Maint`** (`v0.21.0`, repository `pc-maintenance-rs`).
 
-> Last Verified: 2026-12-05 (`v0.20.0`)
+> Last Verified: 2026-12-06 (`v0.21.0`)
 
 ---
 
@@ -65,31 +65,33 @@ Emitted when `--format json|jsonl`, `--agent-summary`, or `--json-only` encounte
 
 ---
 
-## 3. Dynamic MCP 2.0 Server (`maint mcp-serve`)
+## 3. Dynamic MCP Server (`maint mcp-serve`, Protocol `2025-11-25`)
 
-`maint mcp-serve` exposes tools dynamically according to `--profile core|standard|full` (`policy.mcp.profile`, default `standard`), `policy.mcp.expose_mutation_tools`, and live host capabilities:
+`maint mcp-serve` exposes tools dynamically by `--profile core|standard|full` (`policy.mcp.profile`, default `standard`), `policy.mcp.expose_mutation_tools`, and host capabilities:
+
+- **Protocol & Capabilities**: Negotiates `2025-11-25` (default), `2025-06-18`, `2025-03-26`, and `2024-11-05`; declares `logging` (`logging/setLevel`), `resources/templates/list`, `title` metadata, and typed `outputSchema`.
 
 ### Tools by Exposure Profile
 - **Core Read-Only (`Core`, always registered)**:
   - `maint_audit`: Run scoped telemetry & zoned health check (`Quick|Full|Security|Network|Context`).
-  - `maint_reports`: Token-compact structured inspection of `logs`, `memcache`, `gc`, `sessions`, or `digest` (`sections`: `summary|agent|trace|categories|daily|recent|insights|kpis|curves|domains|openmetrics|otlp|schema|all|tiers|reclaim|search|archives|gateway`; declares MCP `outputSchema` alongside `structuredContent`; optional `window`/`days`/`fromUtc`/`toUtc`/`bucket`/`tzOffsetMinutes`/`refresh`, `domain`/`level`/`component`/`opId`/`compact`/`query`/`agent`). Zero SVG/UI rendering inside Maint kernel.
+  - `maint_reports`: Token-compact structured inspection of `logs`, `memcache`, `gc`, `sessions`, or `digest` (`sections`: `summary|agent|trace|categories|daily|recent|insights|kpis|curves|domains|openmetrics|otlp|schema|all|tiers|reclaim|search|archives|gateway`; declares MCP `outputSchema` alongside `structuredContent` with `"ok": true` across all sections; optional `window`/`days`/`fromUtc`/`toUtc`/`bucket`/`tzOffsetMinutes`/`refresh`/`push`, `includeLive`/`syncHistory`/`includeExternal`, `domain`/`level`/`component`/`opId`/`compact`/`query`/`agent`). Respects `telemetry_digest.enabled = false` strictly. Zero SVG/UI rendering inside Maint kernel.
   - `maint_plan`: Generate fingerprinted 30m-TTL dry-run remediation plans across `clean|autogc|dedup|sessions|all` (`summaryOnly`, `includeColdSeal`, and `reclaimCategories` supported).
 - **Mutating & Policy Extensions (when `expose_mutation_tools = true`; default `dryRun = true`, require explicit `approve = true` to mutate)**:
-  - `maint_maintain`: Unified action router (`autogc`, `clean`, `governor`, `distill` — supporting `audit|audit-only|distill|clean|seal|restore|export-ir`).
+  - `maint_maintain`: Unified action router (`autogc`, `clean`, `dedup`, `governor`, `distill` — supporting `audit|audit-only|distill|clean|seal|restore|export-ir`, `scanBackend`, `allZones`, `maxTempDays`, `forceMemcacheReport`, `forceLogDistill`, `skipWsl`, `wslOnly`, `inferenceOnly`, `immediateIfIdle`, `skipMagpie`, `fullLedgerSync`).
   - `maint_zones`: Manage custom zones, audit rules, AutoGC path rules, `wsl_clean`, and watermarks (`discover_autogc_paths`, `probe_candidate`, `register_*`).
-  - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`, `session_governance`, `telemetry_digest`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
-  - `maint_config` (`Standard`/`Full`, read actions always available, mutating `set|patch|reset_overlay` gated behind `expose_mutation_tools = true` + `dryRun=false, approve=true`): Unified JSON-Pointer control plane over all 7 Maint config files (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`) with `.local.json` overlay backups, immutable critical `protected_prefixes` & non-weakening bounds, and daemon hot-reload.
-  - `maint_apply_plan` & `maint_rollback_plan` (`Standard`/`Full`).
-  - `maint_net_config` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`): `get`, `list_presets` (`neutral`, `auto_proxy`, `local_ports`, `proxypair_doh`), `apply_preset`, `set_config`, and read-only `tz_probe` with LKG validation, TZ baseline restore, and daemon hot-reload.
+  - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`; narrows `action` enum and sets `readOnlyHint: true` when `expose_mutation_tools = false`): Discover, toggle, and validate `agent_adapters`, optional components (`memory_bridge`, `context_governance`, `inference_governance`, `dev_memory_sync`, `session_governance`, `telemetry_digest`), `custom_measures` (direct non-shell binaries only), and custom `kondo` markers into `config\policy.local.json`.
+  - `maint_config` (`Standard`/`Full`, read actions always available; dynamically narrows `action` enum and sets `readOnlyHint: true` when `expose_mutation_tools = false`; mutating `set|patch|reset_overlay` gated behind `expose_mutation_tools = true` + `dryRun=false, approve=true`): Unified JSON-Pointer control plane over all 7 Maint config files (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`) with `.local.json` overlay backups, immutable critical `protected_prefixes` & non-weakening bounds, and daemon hot-reload.
+  - `maint_apply_plan` & `maint_rollback_plan` (`Core`/`Standard`/`Full` whenever `expose_mutation_tools = true`).
+  - `maint_net_config` & `maint_daemon_reload` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`).
 - **Standard Dynamic Consolidated Inspector (`Standard` + `Full`)**:
-  - `maint_inspect`: Single capability-scoped router (`capabilities`, `daemons`, `tasks`, `context`, `dedup`, `path_collisions`, `eventlog`, `extensions`, `tz_probe`, plus `net` if opted in, `verify_prod`/`releases` if deployed, and `changelog` on `dev-ops` builds).
+  - `maint_inspect`: Single capability-scoped router (`capabilities`, `daemons`, `tasks`, `context`, `dedup`, `path_collisions`, `eventlog`, `extensions`, `tz_probe`, `docs_verify`, `token_ledger`, plus `net`/`doh_status` if opted in, `verify_prod`/`releases` if deployed, and `changelog` on `dev-ops` builds).
 - **Full Granular Compatibility (`Full`)**:
-  - `maint_capabilities`, `maint_daemon_status`, `maint_dedup`, `maint_context`, `maint_tasks_status`, and (when active) `maint_net_verify`, `maint_verify_prod`, `maint_releases`, `maint_changelog_preview`.
+  - `maint_capabilities`, `maint_daemon_status`, `maint_dedup`, `maint_context`, `maint_tasks_status`, `maint_docs_verify`, `maint_token_ledger`, and (when active) `maint_net_verify`, `maint_doh_status`, `maint_verify_prod`, `maint_releases`, `maint_changelog_preview`.
 
-### MCP Resources, Subscriptions & Open Wire Transports (`Headless Data Plane`)
-- **Resources (`subscribe=true`, `listChanged=true`)**: `maint://config/{capabilities,catalog,target/<id>,zones,rules,extensions,schema,gateway-interop}`, `maint://reports/{audit-latest,autogc-latest}`, `maint://analytics/{sessions,sessions-ir}`, `maint://telemetry/{snapshot,digest,series,curves,openmetrics,otlp-metrics,push-stream,schema,asyncapi}`, plus optional `maint://releases/deployments` and host manual anchor when configured; mutating config/report/push transitions emit `notifications/resources/updated`.
-- **Standardized Open Push & Scrape Bus (`maintd-user`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0** `specversion="1.0"`, default ON), opt-in loopback `127.0.0.1` HTTP/1.1 (`/metrics` **OpenMetrics 1.0**, `/v1/otlp/metrics` **OTLP/HTTP JSON**, `/v1/telemetry/{snapshot,series,schema,asyncapi,stream}` WHATWG SSE with per-boot Bearer token in `state/telemetry-push-token` + `Last-Event-ID`), opt-in Windows Named Pipe (`\\.\pipe\MaintTelemetryV1` with Current-User SDDL DACL forwarding CloudEvents v1.0 NDJSON), opt-in CloudEvents HTTP Webhooks (`application/cloudevents+json`), and opt-in OTLP/HTTP JSON collector push sinks. All visualization/rendering is cleanly delegated to external upper consumers.
-- **Prompts**: `maint_routine_checkup`, `maint_disk_triage`.
+### MCP Resources, Templates, Subscriptions & Open Wire Transports (`Headless Data Plane`)
+- **Resources (`subscribe=true`, `listChanged=true`) & Resource Templates (`resources/templates/list`)**: `maint://config/{capabilities,catalog,target/<id>,zones,rules,extensions,schema,gateway-interop}`, `maint://reports/{audit-latest,autogc-latest}`, `maint://analytics/{sessions,sessions-ir}`, `maint://telemetry/{snapshot,digest,series,curves,openmetrics,otlp-metrics,push-stream,schema,asyncapi}` (hidden and rejected when `telemetry_digest.enabled = false`; `schema`/`asyncapi` gated by `schema_discovery_enabled`), templates `maint://config/target/{target}`, `maint://telemetry/digest{?window,bucket}`, `maint://reports/logs{?hours,domain,level}`, plus optional `maint://releases/deployments` and host manual anchor when configured; mutating config/audit/plan/push transitions emit `notifications/resources/updated`.
+- **Standardized Open Push & Scrape Bus (`maintd-user`, `maint_analytics::telemetry_digest::push_bus`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0** `specversion="1.0"`, `dataschema="/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1"`, default ON), opt-in loopback `127.0.0.1` HTTP/1.1 (`/metrics` **OpenMetrics 1.0** with rolling-window `gauge` and cumulative `_total` `counter`, `/v1/otlp/metrics` **OTLP/HTTP JSON** with `startTimeUnixNano`, `/v1/telemetry/{health,digest,snapshot,series,curves,schema,asyncapi,stream}` WHATWG SSE with per-boot Bearer token in `state/telemetry-push-token`, `Last-Event-ID` / `?lastEventId=` full backlog drain, and loopback CORS), opt-in Windows Named Pipe (`\\.\pipe\MaintTelemetryV1` with Current-User SDDL DACL forwarding CloudEvents v1.0 NDJSON), opt-in CloudEvents HTTP Webhooks (`application/cloudevents+json`, canonical event matching), and opt-in OTLP/HTTP JSON collector push sinks. All visualization/rendering is cleanly delegated to external upper consumers.
+- **Prompts**: `maint_routine_checkup`, `maint_disk_triage` (typed argument validation + read-only mode awareness).
 
 ---
 

@@ -2634,6 +2634,150 @@ pub(crate) fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
     }
 }
 
+/// Move a file or directory safely across volumes with reparse-point / symlink refusal.
+///
+/// Only falls back to recursive copy + delete when `std::fs::rename` fails with
+/// `ERROR_NOT_SAME_DEVICE` (Win32 error 17) unless `always_fallback` is true.
+pub fn move_cross_volume_safe(
+    src: &Path,
+    dst: &Path,
+    always_fallback: bool,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if crate::os_env::metadata_is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink/reparse point",
+        ));
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if !always_fallback && e.raw_os_error() != Some(17) => return Err(e),
+        Err(_) => {}
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for ent in std::fs::read_dir(src)? {
+            let ent = ent?;
+            let em = std::fs::symlink_metadata(ent.path())?;
+            if crate::os_env::metadata_is_reparse_or_symlink(&em) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing nested symlink/reparse point",
+                ));
+            }
+            move_cross_volume_safe(&ent.path(), &dst.join(ent.file_name()), true)?;
+        }
+        std::fs::remove_dir_all(src)?;
+    } else {
+        std::fs::copy(src, dst)?;
+        std::fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
+/// Recursively collect `.pdb` symbol files beneath `dir` (skipping `.git` and optionally Cargo scratch subdirs).
+pub fn collect_pdb_files_in(dir: &Path, allow_cargo_scratch: bool, hits: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let is_cargo_profile =
+        allow_cargo_scratch && (dir.join("deps").is_dir() || dir.join(".cargo-lock").is_file());
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            let name_low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if name_low == ".git" {
+                continue;
+            }
+            if is_cargo_profile
+                && matches!(
+                    name_low.as_str(),
+                    "build" | "deps" | "incremental" | ".fingerprint" | "examples"
+                )
+            {
+                continue;
+            }
+            collect_pdb_files_in(&p, false, hits);
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
+        {
+            hits.push(p.display().to_string());
+        }
+    }
+}
+
+/// Fail-closed check refusing any `.pdb` symbol file under `dir`.
+pub fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> Result<()> {
+    let mut hits = Vec::new();
+    collect_pdb_files_in(dir, allow_cargo_scratch, &mut hits);
+    if let Some(first) = hits.first() {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing deployment containing .pdb symbol file: {first}"
+        )));
+    }
+    Ok(())
+}
+
+/// Probe a CLI executable's `--version` token as a strict [`maint_core::SemVer3`].
+pub fn probe_cli_version(exe: &Path) -> Result<maint_core::SemVer3> {
+    let out = crate::os_env::hidden_command(exe)
+        .arg("--version")
+        .output()
+        .map_err(|source| MaintError::IoPath {
+            path: exe.to_path_buf(),
+            source,
+        })?;
+    if !out.status.success() {
+        return Err(MaintError::ExternalCommand {
+            cmd: format!("{} --version", exe.display()),
+            exit_code: out.status.code().unwrap_or(1),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let token = txt.split_whitespace().last().unwrap_or("");
+    maint_core::SemVer3::parse_strict(token).map_err(|e| {
+        MaintError::InvalidConfig(format!(
+            "invalid --version output from {}: {:?} ({e})",
+            exe.display(),
+            txt.trim()
+        ))
+    })
+}
+
+/// Probe a Windows PE binary's embedded `FileVersion` and verify CLI `--version` parity when executable at current IL.
+pub fn probe_binary_version(exe: &Path) -> Result<maint_core::SemVer3> {
+    if let Some(pe_ver_str) = crate::pe_audit::read_pe_file_version(exe) {
+        let pe_ver = maint_core::SemVer3::parse_strict(&pe_ver_str).map_err(|e| {
+            MaintError::InvalidConfig(format!(
+                "invalid PE FileVersion resource in {}: {:?} ({e})",
+                exe.display(),
+                pe_ver_str
+            ))
+        })?;
+        let is_sys_daemon = exe.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+            n.eq_ignore_ascii_case(maint_core::config::catalog::BIN_MAINTD_SYS_EXE)
+        });
+        if !is_sys_daemon || crate::os_env::is_current_process_admin() {
+            let cli_ver = probe_cli_version(exe)?;
+            if cli_ver != pe_ver {
+                return Err(MaintError::InvalidConfig(format!(
+                    "version drift inside {}: PE FileVersion={pe_ver}, CLI --version={cli_ver}",
+                    exe.display()
+                )));
+            }
+        }
+        return Ok(pe_ver);
+    }
+    probe_cli_version(exe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

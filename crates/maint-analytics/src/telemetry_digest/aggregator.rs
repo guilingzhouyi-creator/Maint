@@ -123,7 +123,8 @@ pub fn compute_telemetry_digest(
         aggregate_disk_and_gc(out_dir, main_dir, &pol, &win)?;
     let (memory_cache, mem_curves) = aggregate_memory_and_cache(out_dir, &pol, &win);
     let (audit_health, audit_curves) = aggregate_audit_history(out_dir, &win, &mut disk_curves);
-    let (ai_sessions, ai_curves) = aggregate_ai_domain(out_dir, &win);
+    let (ai_sessions, ai_curves) =
+        aggregate_ai_domain(out_dir, &win, pol.telemetry_digest.compare_previous_period);
 
     let mut curves = Vec::new();
     curves.extend(disk_curves);
@@ -207,6 +208,7 @@ fn aggregate_disk_and_gc(
         last_ts: String,
     }
     let mut cats: BTreeMap<String, CatAcc> = BTreeMap::new();
+    let compare_prev = pol.telemetry_digest.compare_previous_period;
     let prev_span_secs = (win.prev_to_utc - win.prev_from_utc).num_seconds().max(1) as f64;
     let n_buckets = win.resolved.bucket_keys.len().max(1);
 
@@ -214,7 +216,11 @@ fn aggregate_disk_and_gc(
         let Some(dt) = parse_utc_flex(&ev.ts) else {
             continue;
         };
-        if dt >= win.prev_from_utc && dt < win.prev_to_utc && ev.disk_reclaimed_mb > 0.0 {
+        if compare_prev
+            && dt >= win.prev_from_utc
+            && dt < win.prev_to_utc
+            && ev.disk_reclaimed_mb > 0.0
+        {
             prev_disk_mb += ev.disk_reclaimed_mb;
             let frac = ((dt - win.prev_from_utc).num_seconds().max(0) as f64) / prev_span_secs;
             let idx = ((frac * n_buckets as f64).floor() as usize).min(n_buckets - 1);
@@ -336,8 +342,14 @@ fn aggregate_disk_and_gc(
     }
 
     let reclaimed_gb = round_n(tot_disk_mb / 1024.0, 2);
-    let reclaimed_prev_gb = round_n(prev_disk_mb / 1024.0, 2);
-    let delta = delta_pct(reclaimed_gb, reclaimed_prev_gb);
+    let reclaimed_prev_gb = if compare_prev {
+        round_n(prev_disk_mb / 1024.0, 2)
+    } else {
+        0.0
+    };
+    let delta = compare_prev
+        .then(|| delta_pct(reclaimed_gb, reclaimed_prev_gb))
+        .flatten();
     let days_span = (win.resolved.duration_hours / 24.0).max(0.25);
 
     let by_volume_gb: BTreeMap<String, f64> = by_volume_mb
@@ -375,7 +387,12 @@ fn aggregate_disk_and_gc(
         top_categories,
     };
 
-    let daily_stats = summarize_series(&daily_pts, true, Some(reclaimed_prev_gb), None);
+    let daily_stats = summarize_series(
+        &daily_pts,
+        true,
+        compare_prev.then_some(reclaimed_prev_gb),
+        None,
+    );
     let cum_stats = summarize_series(&cum_pts, false, None, None);
     let lzx_stats = summarize_series(&lzx_pts, true, None, None);
 
@@ -442,8 +459,9 @@ fn aggregate_memory_and_cache(
     let mut max_pin = 0.0_f64;
     let mut total_samples = 0usize;
 
+    let compare_prev = pol.telemetry_digest.compare_previous_period;
     for p in &pts {
-        if p.dt >= win.prev_from_utc && p.dt < win.prev_to_utc {
+        if compare_prev && p.dt >= win.prev_from_utc && p.dt < win.prev_to_utc {
             prev_used.push(p.used_gb);
             if p.likely_active_copy {
                 if let Some(ch) = p.copy_hit_pct {
@@ -816,21 +834,24 @@ fn aggregate_audit_history(
 fn aggregate_ai_domain(
     out_dir: &Path,
     _win: &ComputedWindowBounds,
+    _compare_prev: bool,
 ) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
-    aggregate_ai_domain_impl(out_dir, None)
+    aggregate_ai_domain_impl(out_dir, None, false)
 }
 
 #[cfg(feature = "sqlite-sessions")]
 fn aggregate_ai_domain(
     out_dir: &Path,
     win: &ComputedWindowBounds,
+    compare_prev: bool,
 ) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
-    aggregate_ai_domain_impl(out_dir, Some(win))
+    aggregate_ai_domain_impl(out_dir, Some(win), compare_prev)
 }
 
 fn aggregate_ai_domain_impl(
     out_dir: &Path,
     win_opt: Option<&ComputedWindowBounds>,
+    compare_prev: bool,
 ) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
     let paths = OutPaths::new(out_dir);
     let mut distilled_sessions = 0usize;
@@ -851,6 +872,7 @@ fn aggregate_ai_domain_impl(
             if let Some(res) = aggregate_ai_from_sqlite(
                 out_dir,
                 win,
+                compare_prev,
                 distilled_sessions,
                 total_sessions,
                 sessions_physical_gb,
@@ -859,7 +881,7 @@ fn aggregate_ai_domain_impl(
             }
         }
     }
-    let _ = win_opt;
+    let _ = (win_opt, compare_prev);
 
     // Minimal build fallback (`sqlite-sessions` disabled, e.g. `maintd-user.exe`): read cached JSON report cleanly.
     let domain = DigestAiDomain {
@@ -876,6 +898,7 @@ fn aggregate_ai_domain_impl(
 fn aggregate_ai_from_sqlite(
     out_dir: &Path,
     win: &ComputedWindowBounds,
+    compare_prev: bool,
     distilled_sessions: usize,
     total_sessions: usize,
     sessions_physical_gb: f64,
@@ -896,7 +919,9 @@ fn aggregate_ai_from_sqlite(
     let prev_to = win.prev_to_utc.timestamp() as f64;
 
     let cur_s = query_window_stats_range(&con, cur_from, cur_to).ok()?;
-    let prev_s = query_window_stats_range(&con, prev_from, prev_to).ok();
+    let prev_s = compare_prev
+        .then(|| query_window_stats_range(&con, prev_from, prev_to).ok())
+        .flatten();
     let bucket_rows = query_token_buckets_range(
         &con,
         cur_from,

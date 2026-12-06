@@ -26,7 +26,9 @@ pub mod wmi_storage;
 pub mod wof;
 
 pub use daemon_rt::{
-    create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json, PrevDaemonStateMeta,
+    build_daemon_status_payload, canonical_daemon_bin_name, create_named_event_or_exit,
+    discover_resident_daemons, read_prev_daemon_meta, trigger_daemon_reload_and_verify,
+    write_daemon_state_json, PrevDaemonStateMeta, ResidentDaemonsSnapshot,
 };
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
@@ -40,11 +42,12 @@ pub use event_ring::{
     query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing, RingConsumer, RingProducer,
 };
 pub use filesystem_ntfs::{
-    align_up_cluster, empty_recycle_bin_safe, find_dangling_reparse_points, get_dir_stats_fast,
-    get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
-    get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed,
-    is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, is_rotational_disk,
-    open_file_sequential_read, punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn,
+    align_up_cluster, check_no_pdbs_in, collect_pdb_files_in, empty_recycle_bin_safe,
+    find_dangling_reparse_points, get_dir_stats_fast, get_dir_stats_kernel,
+    get_dir_stats_kernel_simple, get_dir_stats_parallel, get_physical_file_size, is_file_locked,
+    is_ntfs_or_wof_compressed, is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path,
+    is_rotational_disk, move_cross_volume_safe, open_file_sequential_read, probe_binary_version,
+    probe_cli_version, punch_zero_ranges_sparse, query_drive_free_gb, query_file_first_lcn,
     query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
     query_volume_cluster_bytes, remove_tree_safe, sample_dir_hardlink_sharing,
     schedule_delete_on_reboot, stat_file_physical, trim_file_allocated_ranges,
@@ -144,13 +147,13 @@ pub use usn_journal::{
     enum_ntfs_mft_frn_index, enum_ntfs_mft_frn_index_cached, enum_ntfs_mft_frn_index_with_opts,
     invalidate_ntfs_mft_cache, peek_cached_ntfs_mft_for_root, query_ntfs_usn_head,
     read_usn_dirty_parents, MftEnumOptions, MftFrnFileEntry, RefsDirWatcher, UsnDirtySummary,
-    UsnJournalHead, VolumeScanBackend,
+    UsnDirtyTracker, UsnJournalHead, UsnTelemetryBatch, VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
 pub use win_tasks::{
-    build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, run_scheduled_task,
-    set_scheduled_task_enabled, stop_scheduled_task, MaintTaskSpec, MaintTaskTrigger,
-    ScheduledTaskInfo,
+    build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
+    query_all_tasks, register_task_xml, run_scheduled_task, set_scheduled_task_enabled,
+    stop_scheduled_task, MaintTaskSpec, MaintTaskTrigger, ScheduledTaskInfo,
 };
 pub use wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,

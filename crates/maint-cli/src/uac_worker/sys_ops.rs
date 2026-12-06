@@ -87,7 +87,7 @@ pub(super) fn apply_task_and_msi_actions(
     }
     if !plan.prune_dead_hklm.is_empty() {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        let bak_dir = out_dir.join(r"backups\reg");
+        let bak_dir = maint_core::OutPaths::new(out_dir).reg_backups_dir();
         for (idx, sub) in plan.prune_dead_hklm.iter().enumerate() {
             let allow_u1 = format!(r"{}\", maint_win32::constants::REG_UNINSTALL_SUBKEY);
             let allow_u2 = format!(r"{}\", maint_win32::constants::REG_UNINSTALL_WOW64_SUBKEY);
@@ -175,7 +175,7 @@ pub(super) fn apply_system_tuning(
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
-    let snap_path = out_dir.join(r"reports\elevated-system-snapshot.json");
+    let snap_path = maint_core::OutPaths::new(out_dir).elevated_snapshot();
     let mut snap_obj =
         read_json_no_bom::<Value>(&snap_path).unwrap_or_else(|_| json!({ "schema": 1 }));
     let mut snap_touched = false;
@@ -298,7 +298,7 @@ pub(super) fn apply_system_tuning(
 
     if plan.enable_long_paths {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        let bak_dir = out_dir.join(r"backups\reg");
+        let bak_dir = maint_core::OutPaths::new(out_dir).reg_backups_dir();
         let bak_file = bak_dir.join(format!("{}-longpaths.reg", plan.op_id));
         if let Err(be) =
             export_hklm_subkey_backup(maint_win32::constants::REG_FILESYSTEM_SUBKEY, &bak_file)

@@ -11,6 +11,7 @@ use crate::plan_engine::{
     CliPlanTarget, PlanBuildOpts, SessionLifecycleOpts,
 };
 use crate::protocol::build_cli_schema;
+use maint_analytics::audit::docs::verify_docs_contract;
 use maint_analytics::audit::{run_audit, AuditOpts, AuditScope};
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
@@ -37,8 +38,11 @@ use maint_analytics::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOp
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::{
     build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_digest_report,
-    build_telemetry_json_schema_2020_12, read_latest_push_seq, render_openmetrics_1_0,
-    DigestWindowQuery,
+    build_telemetry_json_schema_2020_12, parse_digest_window_query, read_latest_push_seq,
+    render_openmetrics_1_0, DigestWindowQuery,
+};
+use maint_analytics::usage_ledger::{
+    build_token_analytics, open_ledger, usage_ledger_db_path, IngestStats,
 };
 use maint_core::config::{
     expand_env_vars, local_overlay_path, AgentAdapterSpec, AutoGcCfg, ContextGovCfg,
@@ -54,6 +58,7 @@ use maint_core::rules::{
 };
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_win32::doh::verify_ports_contract;
+use maint_win32::{trigger_daemon_reload_and_verify, NamedMutex};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -72,7 +77,23 @@ use handlers_config::{
     handle_maint_config, handle_maint_extensions, handle_maint_net_config, handle_maint_zones,
 };
 use handlers_ops::{handle_maint_maintain, handle_maint_reports};
-use schemas::{dynamic_inspect_targets, prompt_defs, resource_defs, tool_defs};
+use schemas::{
+    dynamic_inspect_targets, prompt_defs, resource_defs, resource_template_defs, tool_defs,
+};
+
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const SUPPORTED_MCP_LOG_LEVELS: &[&str] = &[
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum McpExposureProfile {
     Core,
@@ -109,9 +130,20 @@ struct McpExposureContext {
     manual_present: bool,
     extensions_configured: bool,
     extensions_exposure: String,
+    telemetry_enabled: bool,
+    schema_discovery_enabled: bool,
 }
 
 impl McpExposureContext {
+    fn resource_visibility_key(&self) -> (bool, bool, bool, bool) {
+        (
+            self.prod_initialized,
+            self.manual_present,
+            self.telemetry_enabled,
+            self.schema_discovery_enabled,
+        )
+    }
+
     fn should_expose_extensions(&self) -> bool {
         match self.extensions_exposure.as_str() {
             "off" => false,
@@ -182,6 +214,8 @@ fn compute_exposure_context(
         manual_present,
         extensions_configured,
         extensions_exposure,
+        telemetry_enabled: pol.telemetry_digest.enabled,
+        schema_discovery_enabled: pol.telemetry_digest.schema_discovery_enabled,
     }
 }
 
@@ -259,6 +293,80 @@ impl From<anyhow::Error> for DispatchErr {
 impl From<MaintError> for DispatchErr {
     fn from(err: MaintError) -> Self {
         Self::Tool(ToolRpcErr(err.to_envelope()))
+    }
+}
+
+fn opt_bool(args: &Value, key: &str) -> std::result::Result<Option<bool>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(DispatchErr::Protocol(
+            -32602,
+            format!("`{key}` must be a boolean"),
+        )),
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> std::result::Result<Option<&'a str>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(DispatchErr::Protocol(
+            -32602,
+            format!("`{key}` must be a string"),
+        )),
+    }
+}
+
+fn opt_u64(args: &Value, key: &str) -> std::result::Result<Option<u64>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            DispatchErr::Protocol(-32602, format!("`{key}` must be a non-negative integer"))
+        }),
+    }
+}
+
+fn opt_i64(args: &Value, key: &str) -> std::result::Result<Option<i64>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| DispatchErr::Protocol(-32602, format!("`{key}` must be an integer"))),
+    }
+}
+
+fn opt_f64(args: &Value, key: &str) -> std::result::Result<Option<f64>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| {
+                DispatchErr::Protocol(-32602, format!("`{key}` must be a finite number"))
+            }),
+    }
+}
+
+fn opt_str_array(args: &Value, key: &str) -> std::result::Result<Vec<String>, DispatchErr> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    DispatchErr::Protocol(-32602, format!("`{key}` elements must be strings"))
+                })?;
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(DispatchErr::Protocol(
+            -32602,
+            format!("`{key}` must be an array of strings"),
+        )),
     }
 }
 
@@ -342,7 +450,7 @@ fn read_mcp_resource(
         }
         "maint://reports/audit-latest" => {
             let p = maint_core::OutPaths::new(out_dir).audit_latest_json();
-            let txt = read_mcp_resource_bounded(&p).map_err(|e| {
+            let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
                 (
                     -32002,
                     format!("audit-latest missing ({}): {e}", p.display()),
@@ -352,7 +460,7 @@ fn read_mcp_resource(
         }
         "maint://reports/autogc-latest" => {
             let p = maint_core::OutPaths::new(out_dir).autogc_latest_json();
-            let txt = read_mcp_resource_bounded(&p).map_err(|e| {
+            let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
                 (
                     -32002,
                     format!("autogc-latest missing ({}): {e}", p.display()),
@@ -360,9 +468,50 @@ fn read_mcp_resource(
             })?;
             Ok(("application/json".to_owned(), txt))
         }
+        other if other == "maint://reports/logs" || other.starts_with("maint://reports/logs?") => {
+            let mut hours = 24_i64;
+            let mut domain: Option<String> = None;
+            let mut level: Option<String> = None;
+            if let Some((_, qs)) = other.split_once('?') {
+                for pair in qs.split('&').filter(|s| !s.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    let v = v.trim();
+                    if v.is_empty() {
+                        continue;
+                    }
+                    match k {
+                        "hours" => {
+                            if let Ok(h) = v.parse::<i64>() {
+                                hours = h.clamp(1, 24 * 365);
+                            }
+                        }
+                        "domain" => domain = Some(v.to_owned()),
+                        "level" => level = Some(v.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            let an = get_maint_log_analytics(
+                Some(out_dir),
+                main_dir,
+                &LogFilterOpts {
+                    hours,
+                    levels: level.into_iter().collect(),
+                    components: Vec::new(),
+                    domains: domain.into_iter().collect(),
+                    op_id: String::new(),
+                    include_external: false,
+                },
+            )
+            .map_err(|e| (-32000, e.to_string()))?;
+            let summary = format_logs_agent_summary_value(&an, "");
+            let txt = serde_json::to_string_pretty(&summary)
+                .map_err(|e| (-32603, format!("serialize logs report error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
         "maint://analytics/sessions" => {
             let p = maint_core::OutPaths::new(out_dir).sessions_analytics_latest_md();
-            let txt = read_mcp_resource_bounded(&p).map_err(|e| {
+            let txt = read_mcp_resource_bounded(&p, "text/markdown").map_err(|e| {
                 (
                     -32002,
                     format!("sessions report missing ({}): {e}", p.display()),
@@ -379,7 +528,8 @@ fn read_mcp_resource(
                 }
             }
             let txt = if ir_path.is_file() {
-                read_mcp_resource_bounded(&ir_path).map_err(|e| (-32002, e.to_string()))?
+                read_mcp_resource_bounded(&ir_path, "application/x-ndjson")
+                    .map_err(|e| (-32002, e.to_string()))?
             } else {
                 String::new()
             };
@@ -413,149 +563,222 @@ fn read_mcp_resource(
         }
         "maint://manual/guide" => {
             let raw = expand_env_vars(pol.manual_path.trim());
-            let txt = read_mcp_resource_bounded(Path::new(&raw))
+            let txt = read_mcp_resource_bounded(Path::new(&raw), "text/markdown")
                 .map_err(|e| (-32002, format!("manual missing ({raw}): {e}")))?;
             Ok(("text/markdown".to_owned(), txt))
         }
         #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/digest" | "maint://telemetry/snapshot" => {
-            let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
-            if p.is_file() {
-                let txt = read_mcp_resource_bounded(&p).map_err(|e| (-32002, e.to_string()))?;
-                Ok(("application/json".to_owned(), txt))
-            } else {
-                let built = build_telemetry_digest_report(
-                    out_dir,
-                    main_dir,
-                    &DigestWindowQuery::default(),
-                    None,
-                    true,
-                )
-                .map_err(|e| (-32000, e.to_string()))?;
-                let txt = serde_json::to_string_pretty(&built.digest)
-                    .map_err(|e| (-32603, format!("serialize digest error: {e}")))?;
-                Ok(("application/json".to_owned(), txt))
+        other if other.starts_with("maint://telemetry/") => {
+            if !pol.telemetry_digest.enabled {
+                return Err((-32002, "telemetry_digest is disabled in policy".to_owned()));
             }
-        }
-        #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/curves" | "maint://telemetry/series" => {
-            let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
-            let digest: maint_analytics::telemetry_digest::MaintTelemetryDigestV1 = if p.is_file() {
-                read_json_no_bom(&p).map_err(|e| (-32002, e.to_string()))?
-            } else {
-                build_telemetry_digest_report(
-                    out_dir,
-                    main_dir,
-                    &DigestWindowQuery::default(),
-                    None,
-                    true,
-                )
-                .map_err(|e| (-32000, e.to_string()))?
-                .digest
+            let (base_uri, query_opt) = match other.split_once('?') {
+                Some((b, q)) => (b, Some(q)),
+                None => (other, None),
             };
-            let payload = json!({
-                "ok": true,
-                "schemaVersion": digest.schema_version,
-                "generatedAtUtc": digest.generated_at_utc,
-                "window": digest.window,
-                "kpis": digest.kpis,
-                "series": digest.curves,
-                "curves": digest.curves,
-            });
-            let txt = serde_json::to_string_pretty(&payload)
-                .map_err(|e| (-32603, format!("serialize curves error: {e}")))?;
-            Ok(("application/json".to_owned(), txt))
-        }
-        #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/openmetrics" => {
-            let p = OutPaths::new(out_dir).telemetry_openmetrics_prom();
-            let txt = if p.is_file() {
-                read_mcp_resource_bounded(&p).map_err(|e| (-32002, e.to_string()))?
-            } else {
-                let built = build_telemetry_digest_report(
-                    out_dir,
-                    main_dir,
-                    &DigestWindowQuery::default(),
-                    None,
-                    true,
-                )
-                .map_err(|e| (-32000, e.to_string()))?;
-                render_openmetrics_1_0(&built.digest)
-            };
-            Ok((
-                "application/openmetrics-text; version=1.0.0; charset=utf-8".to_owned(),
-                txt,
-            ))
-        }
-        #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/otlp-metrics" => {
-            let p = OutPaths::new(out_dir).telemetry_otlp_latest_json();
-            let txt = if p.is_file() {
-                read_mcp_resource_bounded(&p).map_err(|e| (-32002, e.to_string()))?
-            } else {
-                let built = build_telemetry_digest_report(
-                    out_dir,
-                    main_dir,
-                    &DigestWindowQuery::default(),
-                    None,
-                    true,
-                )
-                .map_err(|e| (-32000, e.to_string()))?;
-                serde_json::to_string_pretty(&build_otlp_metrics_json(&built.digest))
-                    .map_err(|e| (-32603, format!("serialize otlp error: {e}")))?
-            };
-            Ok(("application/json".to_owned(), txt))
-        }
-        #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/schema" => {
-            let txt = serde_json::to_string_pretty(&build_telemetry_json_schema_2020_12())
-                .map_err(|e| (-32603, format!("serialize schema error: {e}")))?;
-            Ok(("application/schema+json".to_owned(), txt))
-        }
-        #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/asyncapi" => Ok((
-            "application/yaml".to_owned(),
-            build_telemetry_asyncapi_3_0(),
-        )),
-        #[cfg(feature = "telemetry-digest")]
-        "maint://telemetry/push-stream" => {
-            let p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-            let txt = if p.is_file() {
-                read_mcp_resource_bounded(&p).map_err(|e| (-32002, e.to_string()))?
-            } else {
-                String::new()
-            };
-            Ok(("application/x-ndjson".to_owned(), txt))
+            match base_uri {
+                "maint://telemetry/digest" | "maint://telemetry/snapshot" => {
+                    if let Some(qs) = query_opt {
+                        let q = parse_digest_window_query(qs);
+                        let built =
+                            build_telemetry_digest_report(out_dir, main_dir, &q, None, false)
+                                .map_err(|e| (-32000, e.to_string()))?;
+                        let txt = serde_json::to_string_pretty(&built.digest)
+                            .map_err(|e| (-32603, format!("serialize digest error: {e}")))?;
+                        return Ok(("application/json".to_owned(), txt));
+                    }
+                    let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
+                    if p.is_file() {
+                        let txt = read_mcp_resource_bounded(&p, "application/json")
+                            .map_err(|e| (-32002, e.to_string()))?;
+                        Ok(("application/json".to_owned(), txt))
+                    } else {
+                        let built = build_telemetry_digest_report(
+                            out_dir,
+                            main_dir,
+                            &DigestWindowQuery::default(),
+                            None,
+                            true,
+                        )
+                        .map_err(|e| (-32000, e.to_string()))?;
+                        let txt = serde_json::to_string_pretty(&built.digest)
+                            .map_err(|e| (-32603, format!("serialize digest error: {e}")))?;
+                        Ok(("application/json".to_owned(), txt))
+                    }
+                }
+                "maint://telemetry/curves" | "maint://telemetry/series" => {
+                    let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
+                    let digest: maint_analytics::telemetry_digest::MaintTelemetryDigestV1 =
+                        if p.is_file() {
+                            read_json_no_bom(&p).map_err(|e| (-32002, e.to_string()))?
+                        } else {
+                            build_telemetry_digest_report(
+                                out_dir,
+                                main_dir,
+                                &DigestWindowQuery::default(),
+                                None,
+                                true,
+                            )
+                            .map_err(|e| (-32000, e.to_string()))?
+                            .digest
+                        };
+                    let payload = json!({
+                        "ok": true,
+                        "schemaVersion": digest.schema_version,
+                        "generatedAtUtc": digest.generated_at_utc,
+                        "window": digest.window,
+                        "kpis": digest.kpis,
+                        "series": digest.curves,
+                        "curves": digest.curves,
+                    });
+                    let txt = serde_json::to_string_pretty(&payload)
+                        .map_err(|e| (-32603, format!("serialize curves error: {e}")))?;
+                    Ok(("application/json".to_owned(), txt))
+                }
+                "maint://telemetry/openmetrics" => {
+                    let p = OutPaths::new(out_dir).telemetry_openmetrics_prom();
+                    let txt = if p.is_file() {
+                        read_mcp_resource_bounded(
+                            &p,
+                            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                        )
+                        .map_err(|e| (-32002, e.to_string()))?
+                    } else {
+                        let built = build_telemetry_digest_report(
+                            out_dir,
+                            main_dir,
+                            &DigestWindowQuery::default(),
+                            None,
+                            true,
+                        )
+                        .map_err(|e| (-32000, e.to_string()))?;
+                        render_openmetrics_1_0(&built.digest)
+                    };
+                    Ok((
+                        "application/openmetrics-text; version=1.0.0; charset=utf-8".to_owned(),
+                        txt,
+                    ))
+                }
+                "maint://telemetry/otlp-metrics" => {
+                    let p = OutPaths::new(out_dir).telemetry_otlp_latest_json();
+                    let txt = if p.is_file() {
+                        read_mcp_resource_bounded(&p, "application/json")
+                            .map_err(|e| (-32002, e.to_string()))?
+                    } else {
+                        let built = build_telemetry_digest_report(
+                            out_dir,
+                            main_dir,
+                            &DigestWindowQuery::default(),
+                            None,
+                            true,
+                        )
+                        .map_err(|e| (-32000, e.to_string()))?;
+                        serde_json::to_string_pretty(&build_otlp_metrics_json(&built.digest))
+                            .map_err(|e| (-32603, format!("serialize otlp error: {e}")))?
+                    };
+                    Ok(("application/json".to_owned(), txt))
+                }
+                "maint://telemetry/schema" => {
+                    if !pol.telemetry_digest.schema_discovery_enabled {
+                        return Err((
+                            -32002,
+                            "telemetry schema discovery is disabled in policy".to_owned(),
+                        ));
+                    }
+                    let txt = serde_json::to_string_pretty(&build_telemetry_json_schema_2020_12())
+                        .map_err(|e| (-32603, format!("serialize schema error: {e}")))?;
+                    Ok(("application/schema+json".to_owned(), txt))
+                }
+                "maint://telemetry/asyncapi" => {
+                    if !pol.telemetry_digest.schema_discovery_enabled {
+                        return Err((
+                            -32002,
+                            "telemetry schema discovery is disabled in policy".to_owned(),
+                        ));
+                    }
+                    Ok((
+                        "application/yaml".to_owned(),
+                        build_telemetry_asyncapi_3_0(),
+                    ))
+                }
+                "maint://telemetry/push-stream" => {
+                    let p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
+                    let txt = if p.is_file() {
+                        read_mcp_resource_bounded(&p, "application/x-ndjson")
+                            .map_err(|e| (-32002, e.to_string()))?
+                    } else {
+                        String::new()
+                    };
+                    Ok(("application/x-ndjson".to_owned(), txt))
+                }
+                _ => Err((-32002, format!("unknown resource URI `{uri}`"))),
+            }
         }
         _ => Err((-32002, format!("unknown resource URI `{uri}`"))),
     }
 }
 
-fn get_mcp_prompt(name: &str, args: &Value) -> std::result::Result<Value, (i64, String)> {
+fn get_mcp_prompt(
+    name: &str,
+    args: &Value,
+    expose_mutations: bool,
+) -> std::result::Result<Value, (i64, String)> {
+    if !args.is_null() && !args.is_object() {
+        return Err((-32602, "prompt `arguments` must be an object".to_owned()));
+    }
     match name {
         "maint_routine_checkup" => {
-            let scope = args.get("scope").and_then(Value::as_str).unwrap_or("Quick");
+            let scope = match args.get("scope") {
+                None | Some(Value::Null) => "Quick",
+                Some(Value::String(s))
+                    if matches!(
+                        s.as_str(),
+                        "Quick" | "Full" | "Security" | "Network" | "Context"
+                    ) =>
+                {
+                    s.as_str()
+                }
+                Some(_) => {
+                    return Err((
+                        -32602,
+                        "prompt argument `scope` must be one of Quick|Full|Security|Network|Context"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let step3 = if expose_mutations {
+                "3. Review findings and build a plan via `maint_plan(target='all', summaryOnly=true)` before asking user approval for `maint_apply_plan`."
+            } else {
+                "3. Review findings and generate a dry-run plan via `maint_plan(target='all', summaryOnly=true)` (read-only mode active; mutations are disabled)."
+            };
             Ok(json!({
                 "description": "Safe host checkup workflow",
                 "messages": [{
                     "role": "user",
                     "content": {
                         "type": "text",
-                        "text": format!("1. Call `maint_audit` with scope=`{scope}`.\n2. Read `maint://analytics/sessions` or call `maint_maintain(action='distill', mode='audit')` if AI session stores need inspection.\n3. Review findings and build a plan via `maint_plan(target='all', summaryOnly=true)` before asking user approval for `maint_apply_plan`.")
+                        "text": format!("1. Call `maint_audit` with scope=`{scope}`.\n2. Read `maint://analytics/sessions` or call `maint_reports(kind='sessions')` if AI session stores need inspection.\n{step3}")
                     }
                 }]
             }))
         }
-        "maint_disk_triage" => Ok(json!({
-            "description": "Dev Drive & System Drive disk triage workflow",
-            "messages": [{
-                "role": "user",
-                "content": {
-                    "type": "text",
-                    "text": "1. Call `maint_reports(kind='gc', section='insights')` and inspect `maint://reports/autogc-latest`.\n2. Preview recoverable items safely with `maint_maintain(action='autogc', dryRun=true)`.\n3. Register missing custom project/cache dirs with `maint_zones` (`dryRun=true` preview first) or generate a fingerprinted plan with `maint_plan`."
-                }
-            }]
-        })),
+        "maint_disk_triage" => {
+            let body = if expose_mutations {
+                "1. Call `maint_reports(kind='gc', section='insights')` and inspect `maint://reports/autogc-latest`.\n2. Preview recoverable items safely with `maint_maintain(action='autogc', dryRun=true)`.\n3. Register missing custom project/cache dirs with `maint_zones` (`dryRun=true` preview first) or generate a fingerprinted plan with `maint_plan`."
+            } else {
+                "1. Call `maint_reports(kind='gc', section='insights')` and inspect `maint://reports/autogc-latest`.\n2. Inspect host capabilities and generate a dry-run remediation plan with `maint_plan(target='autogc', summaryOnly=true)` (read-only mode active; mutations are disabled)."
+            };
+            Ok(json!({
+                "description": "Dev Drive & System Drive disk triage workflow",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": body
+                    }
+                }]
+            }))
+        }
         _ => Err((-32602, format!("unknown prompt `{name}`"))),
     }
 }
@@ -797,15 +1020,27 @@ fn exec_verify_prod(
     })?)
 }
 
-fn read_mcp_resource_bounded(path: &Path) -> maint_core::error::Result<String> {
+fn read_mcp_resource_bounded(path: &Path, mime: &str) -> maint_core::error::Result<String> {
     const MAX_MCP_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
     let txt = read_utf8_no_bom(path)?;
     if txt.len() <= MAX_MCP_RESOURCE_BYTES {
         return Ok(txt);
     }
+    if mime == "application/json" || mime == "application/schema+json" {
+        return Err(MaintError::InvalidConfig(format!(
+            "JSON resource `{}` exceeds 2 MiB MCP guard ({} bytes); query via `maint_reports` with section/limit filters instead",
+            path.display(),
+            txt.len()
+        )));
+    }
     let mut cut = MAX_MCP_RESOURCE_BYTES;
     while cut > 0 && !txt.is_char_boundary(cut) {
         cut -= 1;
+    }
+    if mime == "application/x-ndjson" {
+        let slice = &txt[..cut];
+        let last_nl = slice.rfind('\n').unwrap_or(0);
+        return Ok(slice[..last_nl].to_owned());
     }
     Ok(format!(
         "{}\n\n[... truncated at {} bytes by MCP resource guard; inspect full file at {}]",
@@ -815,11 +1050,30 @@ fn read_mcp_resource_bounded(path: &Path) -> maint_core::error::Result<String> {
     ))
 }
 
+fn is_known_resource_uri(uri: &str, ctx: &McpExposureContext) -> bool {
+    if let Some(tid) = uri.strip_prefix("maint://config/target/") {
+        return ConfigTargetKind::parse(tid).is_ok();
+    }
+    if uri == "maint://reports/logs" || uri.starts_with("maint://reports/logs?") {
+        return true;
+    }
+    #[cfg(feature = "telemetry-digest")]
+    if uri.starts_with("maint://telemetry/digest?") {
+        return ctx.telemetry_enabled;
+    }
+    resource_defs(ctx).as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|r| r.get("uri").and_then(Value::as_str) == Some(uri))
+    })
+}
+
 fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
     match name {
         "maint_audit" | "maint_reports" | "maint_plan" => true,
-        "maint_maintain" | "maint_zones" | "maint_apply_plan" => ctx.expose_mutations,
-        "maint_net_config" | "maint_rollback_plan" => {
+        "maint_maintain" | "maint_zones" | "maint_apply_plan" | "maint_rollback_plan" => {
+            ctx.expose_mutations
+        }
+        "maint_net_config" | "maint_daemon_reload" => {
             ctx.profile != McpExposureProfile::Core && ctx.expose_mutations
         }
         "maint_inspect" | "maint_config" => ctx.profile != McpExposureProfile::Core,
@@ -838,8 +1092,12 @@ fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
         | "maint_context"
         | "maint_tasks_status"
         | "maint_path_collisions"
-        | "maint_eventlog" => ctx.profile == McpExposureProfile::Full,
-        "maint_net_verify" => ctx.profile == McpExposureProfile::Full && ctx.proxy_configured,
+        | "maint_eventlog"
+        | "maint_docs_verify"
+        | "maint_token_ledger" => ctx.profile == McpExposureProfile::Full,
+        "maint_net_verify" | "maint_doh_status" => {
+            ctx.profile == McpExposureProfile::Full && ctx.proxy_configured
+        }
         "maint_verify_prod" | "maint_releases" => {
             ctx.profile == McpExposureProfile::Full && ctx.prod_initialized
         }
@@ -876,7 +1134,7 @@ fn dispatch_tool_call_inner(
         "maint_capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
         "maint_daemon_status" => Ok(build_daemon_status_payload(main_dir, out_dir)),
         "maint_audit" => {
-            let scope_raw = args.get("scope").and_then(Value::as_str).unwrap_or("Quick");
+            let scope_raw = opt_str(args, "scope")?.unwrap_or("Quick");
             let scope = match scope_raw {
                 "Quick" => AuditScope::Quick,
                 "Full" => AuditScope::Full,
@@ -890,15 +1148,9 @@ fn dispatch_tool_call_inner(
                     ));
                 }
             };
-            let no_wsl = args.get("noWsl").and_then(Value::as_bool).unwrap_or(true);
-            let include_context = args
-                .get("includeContext")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let all_zones = args
-                .get("allZones")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let no_wsl = opt_bool(args, "noWsl")?.unwrap_or(true);
+            let include_context = opt_bool(args, "includeContext")?.unwrap_or(false);
+            let all_zones = opt_bool(args, "allZones")?.unwrap_or(false);
             let res = run_audit(&AuditOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
@@ -913,10 +1165,7 @@ fn dispatch_tool_call_inner(
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "maint_plan" => {
-            let tgt_raw = args
-                .get("target")
-                .and_then(Value::as_str)
-                .unwrap_or("clean");
+            let tgt_raw = opt_str(args, "target")?.unwrap_or("clean");
             let tgt = match tgt_raw {
                 "clean" => CliPlanTarget::Clean,
                 "autogc" => CliPlanTarget::Autogc,
@@ -930,41 +1179,18 @@ fn dispatch_tool_call_inner(
                     ));
                 }
             };
-            let cats: Vec<String> = args
-                .get("categories")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let reclaim_cats: Vec<String> = args
-                .get("reclaimCategories")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let include_cold_seal = args.get("includeColdSeal").and_then(Value::as_bool);
-            let dedup_root_buf = args
-                .get("dedupRoot")
-                .and_then(Value::as_str)
+            let cats = opt_str_array(args, "categories")?;
+            let reclaim_cats = opt_str_array(args, "reclaimCategories")?;
+            let include_cold_seal = opt_bool(args, "includeColdSeal")?;
+            let dedup_root_buf = opt_str(args, "dedupRoot")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| PathBuf::from(expand_env_vars(s)));
-            let dedup_min_kb = args.get("dedupMinKb").and_then(Value::as_u64);
-            let dedup_algo = args.get("dedupAlgo").and_then(Value::as_str);
-            let dedup_mode = args.get("dedupMode").and_then(Value::as_str);
-            let summary_only = args
-                .get("summaryOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(ctx.summary_only_plans);
-            let max_steps = args.get("maxSteps").and_then(Value::as_u64).unwrap_or(25) as usize;
+            let dedup_min_kb = opt_u64(args, "dedupMinKb")?;
+            let dedup_algo = opt_str(args, "dedupAlgo")?;
+            let dedup_mode = opt_str(args, "dedupMode")?;
+            let summary_only = opt_bool(args, "summaryOnly")?.unwrap_or(ctx.summary_only_plans);
+            let max_steps = opt_u64(args, "maxSteps")?.unwrap_or(25) as usize;
             let plan = build_plan_from_scan_opts(&PlanBuildOpts {
                 main_dir,
                 out_dir,
@@ -978,7 +1204,9 @@ fn dispatch_tool_call_inner(
                 dedup_algo,
                 dedup_mode,
             })?;
-            let saved = out_dir.join("plans").join(format!("{}.json", plan.plan_id));
+            let saved = OutPaths::new(out_dir)
+                .plans_dir()
+                .join(format!("{}.json", plan.plan_id));
             let text = serde_json::to_string_pretty(&plan)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
             write_atomic_utf8(&saved, &format!("{text}\n"))?;
@@ -998,18 +1226,10 @@ fn dispatch_tool_call_inner(
             }
         }
         "maint_apply_plan" => {
-            let plan_path = args
-                .get("planPath")
-                .and_then(Value::as_str)
+            let plan_path = opt_str(args, "planPath")?
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
-            let approve = args
-                .get("approve")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let dry_run = args
-                .get("dryRun")
-                .and_then(Value::as_bool)
-                .unwrap_or(!approve || ctx.default_dry_run);
+            let approve = opt_bool(args, "approve")?.unwrap_or(false);
+            let dry_run = opt_bool(args, "dryRun")?.unwrap_or(!approve || ctx.default_dry_run);
             Ok(apply_plan_file(
                 Path::new(plan_path),
                 out_dir,
@@ -1018,14 +1238,26 @@ fn dispatch_tool_call_inner(
             )?)
         }
         "maint_rollback_plan" => {
-            let plan_path = args
-                .get("planPath")
-                .and_then(Value::as_str)
+            let plan_path = opt_str(args, "planPath")?
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
-            let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+            let dry_run = opt_bool(args, "dryRun")?.unwrap_or(false);
             Ok(rollback_plan_file(Path::new(plan_path), out_dir, dry_run)?)
         }
-        "maint_reports" => handle_maint_reports(args, main_dir, out_dir),
+        "maint_daemon_reload" => {
+            let dry_run = opt_bool(args, "dryRun")?.unwrap_or(ctx.default_dry_run);
+            let approve = opt_bool(args, "approve")?.unwrap_or(false);
+            if dry_run || !approve {
+                return Ok(json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "status": "REQUIRES_APPROVE_AND_NO_DRYRUN",
+                    "daemons": build_daemon_status_payload(main_dir, out_dir),
+                }));
+            }
+            let val = trigger_daemon_reload_and_verify(main_dir, out_dir)?;
+            Ok(val)
+        }
+        "maint_reports" => handle_maint_reports(args, main_dir, out_dir, ctx),
         "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
         "maint_extensions" => {
@@ -1060,9 +1292,7 @@ fn dispatch_tool_call_inner(
         }
         "maint_net_config" => handle_maint_net_config(args, main_dir, out_dir, ctx.default_dry_run),
         "maint_inspect" => {
-            let target = args
-                .get("target")
-                .and_then(Value::as_str)
+            let target = opt_str(args, "target")?
                 .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
             if !dynamic_inspect_targets(ctx).contains(&target) {
                 return Err(DispatchErr::Protocol(
@@ -1071,9 +1301,9 @@ fn dispatch_tool_call_inner(
                 ));
             }
             if target == "extensions" {
-                let act_raw = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                let act_raw = opt_str(args, "action")?.unwrap_or("list");
                 let act = match act_raw {
-                    "discover_optional" | "list" => act_raw,
+                    "discover_optional" | "list" | "show" => act_raw,
                     other => {
                         return Err(DispatchErr::Protocol(
                             -32602,
@@ -1091,7 +1321,10 @@ fn dispatch_tool_call_inner(
                 "dedup" => "maint_dedup",
                 "path_collisions" => "maint_path_collisions",
                 "eventlog" => "maint_eventlog",
+                "docs_verify" => "maint_docs_verify",
+                "token_ledger" => "maint_token_ledger",
                 "net" => "maint_net_verify",
+                "doh_status" => "maint_doh_status",
                 "tz_probe" => return invoke_typed_ctx(args, main_dir, out_dir, exec_tz_probe),
                 "verify_prod" => "maint_verify_prod",
                 "releases" => "maint_releases",
@@ -1105,6 +1338,61 @@ fn dispatch_tool_call_inner(
                 }
             };
             dispatch_tool_call_inner(mapped, args, main_dir, out_dir, ctx)
+        }
+        "maint_docs_verify" => {
+            let setup_dir = opt_str(args, "setupDir")?.map(PathBuf::from);
+            let pol = cached_policy_or_default(main_dir);
+            let sdir = resolve_setup_dir(setup_dir, Some(&pol));
+            let rep = verify_docs_contract(&sdir, Some(main_dir))?;
+            let mut val = serialize_tool_result(rep)?;
+            if let Some(obj) = val.as_object_mut() {
+                let failed = obj.get("failedCount").and_then(Value::as_u64).unwrap_or(0);
+                obj.entry("ok".to_owned())
+                    .or_insert_with(|| json!(failed == 0));
+            }
+            Ok(val)
+        }
+        "maint_token_ledger" => {
+            let db_p = usage_ledger_db_path(out_dir);
+            if !db_p.is_file() {
+                return Ok(json!({
+                    "ok": true,
+                    "exists": false,
+                    "ledgerPath": db_p.display().to_string(),
+                }));
+            }
+            let con = open_ledger(&db_p)?;
+            let built = build_token_analytics(
+                &con,
+                out_dir,
+                IngestStats {
+                    total_csv_rows: 0,
+                    inserted_rows: 0,
+                    window: None,
+                },
+                None,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "exists": true,
+                "ledgerPath": db_p.display().to_string(),
+                "report": built.report,
+            }))
+        }
+        "maint_doh_status" => {
+            let setup_dir = opt_str(args, "setupDir")?.map(PathBuf::from);
+            let pol = cached_policy_or_default(main_dir);
+            let sdir = resolve_setup_dir(setup_dir, Some(&pol));
+            let health_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
+            let st: Value = std::fs::read_to_string(&health_p)
+                .ok()
+                .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
+                .unwrap_or_else(|| json!({}));
+            Ok(json!({
+                "ok": true,
+                "supervisorAlive": NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex()),
+                "dnsHealth": st,
+            }))
         }
         "maint_path_collisions" => invoke_typed(args, exec_path_collisions),
         "maint_eventlog" => invoke_typed(args, exec_eventlog),
@@ -1221,23 +1509,55 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
     };
 
     let resp = match method {
-        "initialize" => rpc_ok(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": { "listChanged": true },
-                    "resources": { "subscribe": true, "listChanged": true },
-                    "prompts": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "Maint",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        ),
+        "initialize" => {
+            let requested = req
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let negotiated = SUPPORTED_MCP_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|&v| v == requested)
+                .unwrap_or(SUPPORTED_MCP_PROTOCOL_VERSIONS[0]);
+            rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": true },
+                        "resources": { "subscribe": true, "listChanged": true },
+                        "prompts": { "listChanged": false },
+                        "logging": {}
+                    },
+                    "serverInfo": {
+                        "name": "Maint",
+                        "title": "Maint Host Governance Kernel",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": "Maint exposes host telemetry, audits, remediation planning, and optional safe mutations. All mutating tools default to dryRun=true and require explicit dryRun=false + approve=true to modify host state."
+                }),
+            )
+        }
+        "logging/setLevel" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(level) = params.get("level").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.level"));
+            };
+            if !SUPPORTED_MCP_LOG_LEVELS.contains(&level) {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    &format!("unsupported logging level `{level}`"),
+                ));
+            }
+            rpc_ok(id, json!({}))
+        }
         "tools/list" => rpc_ok(id, json!({ "tools": cached_defs(true) })),
         "resources/list" => rpc_ok(id, json!({ "resources": cached_defs(false) })),
+        "resources/templates/list" => rpc_ok(
+            id,
+            json!({ "resourceTemplates": resource_template_defs(&ctx) }),
+        ),
         "resources/read" => {
             let params = req.get("params").unwrap_or(&Value::Null);
             let Some(uri) = params.get("uri").and_then(Value::as_str) else {
@@ -1260,9 +1580,16 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
         "prompts/list" => rpc_ok(id, json!({ "prompts": prompt_defs() })),
         "resources/subscribe" => {
             let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(_uri) = params.get("uri").and_then(Value::as_str) else {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
                 return Some(rpc_err(id, -32602, "missing params.uri"));
             };
+            if !is_known_resource_uri(uri, &ctx) {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    &format!("unknown or unavailable resource URI `{uri}`"),
+                ));
+            }
             rpc_ok(id, json!({}))
         }
         "resources/unsubscribe" => {
@@ -1278,7 +1605,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                 return Some(rpc_err(id, -32602, "missing params.name"));
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            match get_mcp_prompt(name, args) {
+            match get_mcp_prompt(name, args, ctx.expose_mutations) {
                 Ok(val) => rpc_ok(id, val),
                 Err((code, msg)) => rpc_err(id, code, &msg),
             }
@@ -1329,6 +1656,7 @@ pub(crate) fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path)
 fn collect_updated_resource_notifications(
     req: &Value,
     resp: Option<&Value>,
+    main_dir: &Path,
     out_dir: &Path,
     subscribed_uris: &BTreeSet<String>,
     last_push_seq: &mut u64,
@@ -1339,9 +1667,12 @@ fn collect_updated_resource_notifications(
             *last_push_seq = read_latest_push_seq(out_dir);
         }
         #[cfg(not(feature = "telemetry-digest"))]
-        let _ = out_dir;
+        let _ = (main_dir, out_dir);
         return Vec::new();
     }
+    let pol = cached_policy_or_default(main_dir);
+    let telemetry_notify_allowed =
+        pol.telemetry_digest.enabled && pol.telemetry_digest.push.mcp_subscribe_enabled;
     let mut notify_uris: BTreeSet<String> = BTreeSet::new();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "tools/call" {
@@ -1377,6 +1708,17 @@ fn collect_updated_resource_notifications(
                         let uri = format!("maint://config/target/{}", t.id());
                         if subscribed_uris.contains(&uri) {
                             notify_uris.insert(uri);
+                        }
+                        if t == ConfigTargetKind::Policy {
+                            for u in [
+                                "maint://config/zones",
+                                "maint://config/rules",
+                                "maint://config/gateway-interop",
+                            ] {
+                                if subscribed_uris.contains(u) {
+                                    notify_uris.insert(u.to_owned());
+                                }
+                            }
                         }
                     }
                     if subscribed_uris.contains("maint://config/extensions") {
@@ -1415,7 +1757,16 @@ fn collect_updated_resource_notifications(
                 _ => {}
             }
         }
-        if mutating_completed && matches!(name, "maint_maintain" | "maint_apply_plan") {
+        if tool_ok && name == "maint_audit" {
+            if subscribed_uris.contains("maint://reports/audit-latest") {
+                notify_uris.insert("maint://reports/audit-latest".to_owned());
+            }
+        } else if mutating_completed
+            && matches!(
+                name,
+                "maint_maintain" | "maint_apply_plan" | "maint_rollback_plan"
+            )
+        {
             for u in subscribed_uris {
                 if u.starts_with("maint://reports/") || u.starts_with("maint://analytics/") {
                     notify_uris.insert(u.clone());
@@ -1427,6 +1778,7 @@ fn collect_updated_resource_notifications(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if kind == "digest"
+                && telemetry_notify_allowed
                 && req
                     .pointer("/params/arguments/refresh")
                     .and_then(Value::as_bool)
@@ -1458,16 +1810,18 @@ fn collect_updated_resource_notifications(
         let cur_seq = read_latest_push_seq(out_dir);
         if cur_seq > *last_push_seq {
             *last_push_seq = cur_seq;
-            for u in subscribed_uris {
-                if u.starts_with("maint://telemetry/") {
-                    notify_uris.insert(u.clone());
+            if telemetry_notify_allowed {
+                for u in subscribed_uris {
+                    if u.starts_with("maint://telemetry/") {
+                        notify_uris.insert(u.clone());
+                    }
                 }
             }
         }
     }
     #[cfg(not(feature = "telemetry-digest"))]
     {
-        let _ = (out_dir, last_push_seq);
+        let _ = (out_dir, last_push_seq, telemetry_notify_allowed);
     }
     notify_uris
         .into_iter()
@@ -1506,6 +1860,7 @@ pub(crate) fn process_mcp_request_with_subscriptions(
     let notifs = collect_updated_resource_notifications(
         req,
         resp.as_ref(),
+        main_dir,
         out_dir,
         subscribed_uris,
         last_push_seq,
@@ -1552,13 +1907,20 @@ pub(crate) fn run_mcp_serve(
             writeln!(out, "{}", serde_json::to_string(&val)?)?;
             let cur_ctx = compute_exposure_context(main_dir, profile_override);
             if cur_ctx != last_ctx {
+                let resources_changed =
+                    cur_ctx.resource_visibility_key() != last_ctx.resource_visibility_key();
                 last_ctx = cur_ctx;
-                for m in [
-                    "notifications/tools/list_changed",
-                    "notifications/resources/list_changed",
-                ] {
-                    let notif = json!({ "jsonrpc": "2.0", "method": m });
-                    writeln!(out, "{}", serde_json::to_string(&notif)?)?;
+                let tool_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                });
+                writeln!(out, "{}", serde_json::to_string(&tool_notif)?)?;
+                if resources_changed {
+                    let res_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/resources/list_changed"
+                    });
+                    writeln!(out, "{}", serde_json::to_string(&res_notif)?)?;
                 }
             }
             for rn in resource_notifs {

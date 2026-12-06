@@ -118,7 +118,7 @@ pub(super) fn sanitize_origin(raw: &str) -> String {
 }
 
 pub(super) fn load_spike_rows(log_dir: &Path) -> Vec<SpikeRow> {
-    let sp_path = log_dir.join("resource-spikes.jsonl");
+    let sp_path = log_dir.join(maint_core::config::catalog::FILE_RESOURCE_SPIKES_JSONL);
     let Ok(lines) = read_any_log_lines(&sp_path) else {
         return Vec::new();
     };

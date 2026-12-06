@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 **`Maint`**（`v0.20.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 **`Maint`**（`v0.21.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-05（`v0.20.0`）
+> 最后验证：2026-12-06（`v0.21.0`）
 
 ---
 
@@ -65,31 +65,33 @@
 
 ---
 
-## 3. 动态裁剪 MCP 2.0 服务端（`maint mcp-serve`）
+## 3. 动态裁剪 MCP 服务端（`maint mcp-serve`，协议 `2025-11-25`）
 
-`maint mcp-serve` 根据 `--profile core|standard|full`（或 `policy.mcp.profile`，默认 `standard`）、`policy.mcp.expose_mutation_tools` 及宿主当前已启用的能力动态注册工具面：
+`maint mcp-serve` 根据 `--profile core|standard|full`（默认 `standard`）、`policy.mcp.expose_mutation_tools` 与宿主能力动态注册工具面：
+
+- **协议与能力声明**：支持 `2025-11-25`（默认）、`2025-06-18`、`2025-03-26`、`2024-11-05` 协商；声明 `logging`（`logging/setLevel`）、`resources/templates/list`、`title` 元数据及强类型 `outputSchema`。
 
 ### 各 Profile 暴露工具列表
 - **核心只读集（`Core`，始终暴露）**：
   - `maint_audit`：执行指定 scope 体检并输出结论与 `triage.nextActions`。
-  - `maint_reports`：面向 Agent 的高精简（`compact=true` 默认）日志、缓存、清理、会话与无渲染纯数据遥测摘要查询（支持 `logs|memcache|gc|sessions|digest` 及 `summary`/`agent`/`trace`/`categories`/`daily`/`recent`/`insights`/`kpis`/`curves`/`domains`/`openmetrics`/`otlp`/`schema`/`all`/`tiers`/`reclaim`/`search`/`archives`/`gateway`，在工具定义中声明 MCP `outputSchema` 配合 `structuredContent`，支持 `window`/`days`/`fromUtc`/`toUtc`/`bucket`/`tzOffsetMinutes`/`refresh` 与 `domain`/`level`/`component`/`opId`/`query`/`agent`）。Maint 内核严守零 SVG/UI 渲染原则。
-  - `maint_plan`：只读生成 30m TTL SHA-256 计划，覆盖 `clean|autogc|dedup|sessions|all`（支持 `summaryOnly`、`includeColdSeal` 与 `reclaimCategories`）。
+  - `maint_reports`：面向 Agent 的高精简（`compact=true` 默认）日志、缓存、清理、会话与无渲染纯数据遥测摘要查询（支持 `logs|memcache|gc|sessions|digest` 及全量 `sections`，所有分支含 `section="all"` 均稳定携带 `"ok": true` 对齐 `outputSchema`；支持 `window`/`days`/`fromUtc`/`toUtc`/`bucket`/`tzOffsetMinutes`/`refresh`/`push`、`includeLive`/`syncHistory`/`includeExternal` 与 `domain`/`level`/`component`/`opId`/`query`/`agent`）。严格遵守 `telemetry_digest.enabled = false` 关闭门禁。Maint 内核严守零 SVG/UI 渲染原则。
+  - `maint_plan`：只读扫描并生成 30m TTL SHA-256 计划文件，覆盖 `clean|autogc|dedup|sessions|all`（支持 `summaryOnly`、`includeColdSeal` 与 `reclaimCategories`）。
 - **变更与配置扩展（受 `expose_mutation_tools` 控制；默认 `dryRun=true`，写入须显式 `approve=true`）**：
-  - `maint_maintain`：统一驱动 `autogc` / `clean` / `governor` / `distill`（支持 `audit|audit-only|distill|clean|seal|restore|export-ir`）。
+  - `maint_maintain`：统一驱动 `autogc` / `clean` / `dedup` / `governor` / `distill`（支持 `audit|audit-only|distill|clean|seal|restore|export-ir`、`scanBackend`、`allZones`、`maxTempDays`、`forceMemcacheReport`、`forceLogDistill`、`skipWsl`、`wslOnly`、`inferenceOnly`、`immediateIfIdle`、`skipMagpie`、`fullLedgerSync`）。
   - `maint_zones`：动态查询、校验、试探并增删自定义 Zone、规则、AutoGC 路径、`wsl_clean` 与水位政策。
-  - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync` / `session_governance` / `telemetry_digest`）及禁用 Shell 包装器的 `custom_measures`。
-  - `maint_config`（`Standard`/`Full`；只读与校验始终开放，`set|patch|reset_overlay` 受 `expose_mutation_tools = true` 与 `dryRun=false, approve=true` 门控）：全量覆盖 7 大配置文件（`policy`、`logging_policy`、`ports`、`dns_doh`、`agent_catalog`、`governance_matrix`、`elevation_registry`）的 JSON Pointer 控制面，内置 `.local.json` 备份、不可削弱安全防线及热重载通知。
-  - `maint_apply_plan` 与 `maint_rollback_plan`（`Standard`/`Full`）。
-  - `maint_net_config`（`Standard`/`Full`，严格受 `expose_mutation_tools = true` 门控）：支持 `get`、`list_presets`（`neutral`、`auto_proxy`、`local_ports`、`proxypair_doh`）、`apply_preset`、`set_config` 与 `tz_probe` 诊断，内置 LKG 备份、退出基线还原与热更新通知。
+  - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露；只读模式下自动收敛 `action` 枚举并声明 `readOnlyHint: true`）：只读探测可选组件（`discover_optional`）并经 `dryRun=true`/`approve=true` 门控向 `policy.local.json` 安全增改 `agent_adapters`、可选功能组件（`memory_bridge` / `context_governance` / `inference_governance` / `dev_memory_sync` / `session_governance` / `telemetry_digest`）及禁用 Shell 包装器的 `custom_measures`。
+  - `maint_config`（`Standard`/`Full`；只读模式下自动收敛 `action` 枚举并声明 `readOnlyHint: true`；`set|patch|reset_overlay` 受 `expose_mutation_tools = true` 与 `dryRun=false, approve=true` 门控）：全量覆盖 7 大配置文件（`policy`、`logging_policy`、`ports`、`dns_doh`、`agent_catalog`、`governance_matrix`、`elevation_registry`）的 JSON Pointer 控制面，内置 `.local.json` 备份、不可削弱安全防线及热重载通知。
+  - `maint_apply_plan` 与 `maint_rollback_plan`（`Core`/`Standard`/`Full`，与 `expose_mutation_tools = true` 对称暴露）。
+  - `maint_net_config` 与 `maint_daemon_reload`（`Standard`/`Full`，严格受 `expose_mutation_tools = true` 门控）。
 - **Standard 聚合巡检器（`Standard` + `Full`）**：
-  - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`、`tz_probe`；启用网络时附加 `net`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
+  - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`、`tz_probe`、`docs_verify`、`token_ledger`；启用网络时附加 `net` / `doh_status`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
 - **Full 细粒度兼容集（`Full`）**：
-  - 额外独立注册 `maint_capabilities`、`maint_daemon_status`、`maint_dedup`、`maint_context`、`maint_tasks_status`，并按宿主环境条件附加 `maint_net_verify`、`maint_verify_prod`、`maint_releases`、`maint_changelog_preview`。
+  - 额外独立注册 `maint_capabilities`、`maint_daemon_status`、`maint_dedup`、`maint_context`、`maint_tasks_status`、`maint_docs_verify`、`maint_token_ledger`，并按宿主环境条件附加 `maint_net_verify`、`maint_doh_status`、`maint_verify_prod`、`maint_releases`、`maint_changelog_preview`。
 
-### MCP Resources、订阅推送与标准开放传输总线（无头纯数据平面）
-- **Resources（支持 `subscribe=true` 与 `listChanged=true`）**：`maint://config/{capabilities,catalog,target/<id>,zones,rules,extensions,schema,gateway-interop}`、`maint://reports/{audit-latest,autogc-latest}`、`maint://analytics/{sessions,sessions-ir}`、`maint://telemetry/{snapshot,digest,series,curves,openmetrics,otlp-metrics,push-stream,schema,asyncapi}`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点；配置变更或推送流推进时自动发射 `notifications/resources/updated`。
-- **标准化开放推送与抓取总线（`maintd-user`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0** `specversion="1.0"`，默认开启）、可选回环 `127.0.0.1` HTTP/1.1（`/metrics` **OpenMetrics 1.0**、`/v1/otlp/metrics` **OTLP/HTTP JSON**、`/v1/telemetry/{snapshot,series,schema,asyncapi,stream}` WHATWG SSE + 每启动轮换 Bearer Token 存 `state/telemetry-push-token` + `Last-Event-ID` 断点续传）、可选当前用户 SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`（CloudEvents v1.0 NDJSON）、CloudEvents HTTP Webhook（`application/cloudevents+json`）与 OTLP/HTTP JSON Collector 主动推送。所有图表与 UI 渲染完全交由外部上层消费端承担。
-- **Prompts**：`maint_routine_checkup`、`maint_disk_triage`。
+### MCP Resources、模板、订阅推送与标准开放传输总线（无头纯数据平面）
+- **Resources（支持 `subscribe=true` 与 `listChanged=true`）与模板（`resources/templates/list`）**：`maint://config/{capabilities,catalog,target/<id>,zones,rules,extensions,schema,gateway-interop}`、`maint://reports/{audit-latest,autogc-latest}`、`maint://analytics/{sessions,sessions-ir}`、`maint://telemetry/{snapshot,digest,series,curves,openmetrics,otlp-metrics,push-stream,schema,asyncapi}`（当 `telemetry_digest.enabled = false` 时整体隐藏并拒绝读取；`schema`/`asyncapi` 受 `schema_discovery_enabled` 门控），支持模板 `maint://config/target/{target}`、`maint://telemetry/digest{?window,bucket}`、`maint://reports/logs{?hours,domain,level}`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点；配置变更、体检、计划执行/回滚或推送流推进时自动发射 `notifications/resources/updated`。
+- **标准化开放推送与抓取总线（`maintd-user`、`maint_analytics::telemetry_digest::push_bus`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0** `specversion="1.0"`、`dataschema="/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1"`，默认开启）、可选回环 `127.0.0.1` HTTP/1.1（`/metrics` **OpenMetrics 1.0** 滚动窗口 `gauge` 与累计 `_total` `counter`、`/v1/otlp/metrics` **OTLP/HTTP JSON** 含 `startTimeUnixNano`、`/v1/telemetry/{health,digest,snapshot,series,curves,schema,asyncapi,stream}` WHATWG SSE + 每启动轮换 Bearer Token 存 `state/telemetry-push-token` + `Last-Event-ID` / `?lastEventId=` 全量追赶 + 回环 CORS）、可选当前用户 SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`（CloudEvents v1.0 NDJSON）、CloudEvents HTTP Webhook（`application/cloudevents+json`，规范事件匹配）与 OTLP/HTTP JSON Collector 主动推送。所有图表与 UI 渲染完全交由外部上层消费端承担。
+- **Prompts**：`maint_routine_checkup`、`maint_disk_triage`（含强类型参数校验与只读模式感知）。
 
 ---
 

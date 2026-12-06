@@ -149,7 +149,7 @@ pub(crate) fn run_manual_snapshot(
     let raw = fs::read(&man_path)?;
     let (doc, _) = validate_utf8_no_bom_nl(&raw)?;
 
-    let audit_p = out_dir.join(r"reports\audit-latest.json");
+    let audit_p = maint_core::OutPaths::new(out_dir).audit_latest_json();
     let audit_val: Value = read_json_no_bom(&audit_p).unwrap_or_else(|_| json!({}));
     let sys_drv = pol.resolved_system_drive();
     let m1 = audit_val

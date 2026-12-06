@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-06
+
+### 新增能力（Added）
+- **统一路径与常量目录（`maint-core::config::catalog`）**：将分散在多 Crate 的目录、文件名、IPC、计划任务、注册表与默认端点常量收口至单一真相源（`HomePaths`、`OutPaths`、`ProxySetupPaths`、`TASK_PATH_*`、`DEFAULT_*`、`IPC_EVENT_*`、`REG_POLICY_*`、`default_bridge_process_names`、`known_clash_gui_names`、`default_agent_dot_dirs`），并在 `compat.rs` 增设 Fail-Closed `T5` 门禁将历史代理目录字面量隔离在 `catalog.rs`、`network_profile_cfg.rs` 与 `ops_migrate.rs`。
+- **核心、Win32 与分析引擎库化抽离（`maint-core`、`maint-win32`、`maint-analytics`）**：在严守 Crate DAG 与特性隔离（`maintd-sys` 零 `maint-analytics` 依赖、`maintd-user` 编译无 `sqlite-sessions` 特性）的前提下，将二进制私有实现沉淀为可复用库模块：`maint_core::tz_state`、`maint_core::{camel_to_snake_key, is_safe_op_id}`、`DaemonScheduleCfg::compute_boot_adaptive_interval_sec`、`maint_win32::{daemon_rt, filesystem_ntfs, win_tasks, usn_journal, network_win::{cascade, https_probe, supervisor_ops}}`、`maint_analytics::plan_engine` 以及 `maint_analytics::telemetry_digest::push_bus`。
+- **MCP `2025-11-25` 协议升级与 CLI 能力对齐（`maint-cli::mcp_server`）**：实现 `initialize` 协议版本协商（默认 `2025-11-25`，向后兼容 `2025-06-18` / `2025-03-26` / `2024-11-05`），补齐 `serverInfo.title`、`instructions`、`logging/setLevel`、`resources/templates/list`（支持 `maint://telemetry/digest{?window,bucket}` 与 `maint://reports/logs{?hours,domain,level}` 实参读取）、全量工具/资源/提示词 `title` 与强类型 `outputSchema`，新增 `maint_daemon_reload`、`maint_docs_verify`、`maint_token_ledger`、`maint_doh_status` 工具，并补齐 `maint_reports` 与 `maint_maintain` 缺失参数透传。
+
+### 问题修复（Fixed）
+- **OpenMetrics 1.0、OTLP/HTTP JSON、JSON Schema 2020-12、AsyncAPI 3.0 与推送总线标准合规（`maint-analytics`、`maintd-user`、`maint-cli`）**：将滚动窗口 OpenMetrics 指标切换为 `gauge` 并为累计 Counter 样本规范化追加 `_total` 后缀；在 OTLP/HTTP JSON 中填充 `startTimeUnixNano` 并补齐 `maint.memory_vram.reclaimed` 与 `maint.ai.requests`；完善 JSON Schema 2020-12（`oneOf`、`TelemetryCloudEventDataV1`）与 AsyncAPI 3.0（修复 Windows 命名管道 YAML 单引号转义、补齐全部 HTTP 路由、`securitySchemes`、`operations` 与 `text/event-stream`）；修复 SSE >64 事件积压漏推并支持 `?lastEventId=` 回退与回环 CORS；对齐 CloudEvents `dataschema`、Webhook 规范事件匹配及 `1..=30_000 ms` 超时区间；打通 `compare_previous_period`、`schema_discovery_enabled`、`mcp_subscribe_enabled` 与 `telemetry_digest.enabled = false` 跨 CLI/MCP/HTTP/Pipe 严格关闭门禁；并修复 `plan_engine::load_and_validate_plan` 遗漏 `PLAN_KIND_NTFS_HARDLINK_DEDUP` 白名单的缺陷。
+- **MCP 契约一致性、只读安全与资源截断保护（`maint-cli::mcp_server`）**：修复 `maint_reports(section="all")` 缺失 `"ok": true` 导致与 `outputSchema` 冲突的问题；在 `Core` 档位对称暴露 `maint_rollback_plan` 与 `maint_apply_plan`；在 `expose_mutation_tools = false` 只读模式下动态收敛 `maint_config` 与 `maint_extensions` 的 `action` 枚举与 `readOnlyHint`；对未知 `resources/subscribe` URI 及错误 JSON 参数类型严格返回 `-32602`；补全 `maint_audit`、`maint_rollback_plan` 及 `policy` 目标的资源更新通知并消除冗余 `resources/list_changed` 广播；避免 >2 MiB 资源截断破坏 JSON/NDJSON 结构；并修正 `maint_reports.window`、`maint_maintain.mode` 与 `maint_inspect(extensions, action="show")` 契约不一致问题。
+
+### 文档完善（Documentation）
+- **双语遥测与 MCP 契约文档更新**：同步更新 [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) 与 [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md)，覆盖 MCP `2025-11-25` 协议、新增工具/模板、OpenMetrics/OTLP/AsyncAPI 路由矩阵与 `telemetry_digest.enabled` 总开关行为。
+
 ## [0.20.4] - 2026-12-06
 
 ### 问题修复（Fixed）

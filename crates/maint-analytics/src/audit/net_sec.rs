@@ -256,8 +256,8 @@ pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Va
         .and_then(|b| b.managed_exit_iana);
     let wsl_tz_file = policy
         .resolved_proxy_setup_dir()
-        .join("archive")
-        .join("current-tz.iana");
+        .join(maint_core::config::catalog::DIR_ARCHIVE)
+        .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
     let tz_probe = probe_toolchain_timezone(
         expected_exit_iana.as_deref(),
         Some(&baseline_p),
@@ -278,7 +278,7 @@ pub(super) fn build_network_section(
     out_dir: &Path,
 ) -> Result<Value> {
     let proxy_dir = policy.resolved_proxy_setup_dir();
-    let ports_path = proxy_dir.join("ports.json");
+    let ports_path = proxy_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
     let cascade_marker_active = read_cascade_proxy_state(
         &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
     )
@@ -303,7 +303,9 @@ pub(super) fn build_network_section(
     let expected_exit_iana = read_env_tz_baseline(&baseline_p)
         .filter(|b| b.override_active)
         .and_then(|b| b.managed_exit_iana);
-    let wsl_tz_file = proxy_dir.join("archive").join("current-tz.iana");
+    let wsl_tz_file = proxy_dir
+        .join(maint_core::config::catalog::DIR_ARCHIVE)
+        .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
     let toolchain_tz_probe = probe_toolchain_timezone(
         expected_exit_iana.as_deref(),
         Some(&baseline_p),

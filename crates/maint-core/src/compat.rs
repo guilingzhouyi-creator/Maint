@@ -235,6 +235,12 @@ const UNREGISTERED_BRAND_PATTERNS: &[&str] = &[
     "PCMAINT",
 ];
 
+const ALLOWED_PROXYPAIR_PRESET_FILES: &[&str] = &[
+    "crates/maint-core/src/config/catalog.rs",
+    "crates/maint-core/src/config/policy/network_profile_cfg.rs",
+    "crates/maint-cli/src/ops_migrate.rs",
+];
+
 const EXTRA_SCAN_EXTENSIONS: &[&str] = &["rs", "yml", "yaml"];
 
 fn collect_repo_scan_files(repo_root: &Path) -> Vec<std::path::PathBuf> {
@@ -451,6 +457,21 @@ pub fn evaluate_compat_workspace(
                         break;
                     }
                 }
+            }
+            // T5: Unregistered vendor ProxyPair literals outside explicit preset/catalog/migrator.
+            if !ALLOWED_PROXYPAIR_PRESET_FILES.contains(&rel.as_str())
+                && line.contains("AntigravityProxyPair")
+            {
+                metrics.unregistered_drive_proxy_keys += 1;
+                violations.push(CompatViolation {
+                    code: "UNREGISTERED_VENDOR_PROXYPAIR",
+                    dimension: "SchemaContract",
+                    file: rel.clone(),
+                    line: line_no,
+                    pattern: "AntigravityProxyPair".to_owned(),
+                    message: "Vendor-specific `AntigravityProxyPair` path/mutex literal found outside authorized preset or catalog.".to_owned(),
+                    remediation: "Use `ProxySetupPaths` / `Policy::resolved_proxy_setup_dir()` / `DEFAULT_NETWORK_ROOT` instead.".to_owned(),
+                });
             }
         }
     }

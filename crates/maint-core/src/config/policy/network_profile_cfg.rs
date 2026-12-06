@@ -127,8 +127,8 @@ impl DohGuardPolicyCfg {
     pub fn preset_proxypair() -> Self {
         Self {
             browser_registry_keys: vec![
-                r"SOFTWARE\Policies\Google\Chrome".to_owned(),
-                r"SOFTWARE\Policies\Microsoft\Edge".to_owned(),
+                crate::config::catalog::REG_POLICY_CHROME.to_owned(),
+                crate::config::catalog::REG_POLICY_EDGE.to_owned(),
             ],
             browser_doh_templates: vec![
                 "https://223.5.5.5/dns-query{?dns}".to_owned(),
@@ -406,13 +406,13 @@ impl Default for NetworkProfileCfg {
             bridge_role: String::new(),
             upstream_process_names: Vec::new(),
             bridge_process_names: Vec::new(),
-            supervisor_mutex: r"Global\MaintNetworkSupervisor".to_owned(),
-            user_daemon_mutex: r"Local\MaintUserDaemon".to_owned(),
-            tz_mutex: r"Local\MaintTimezoneCascadeWatcher".to_owned(),
-            user_wake_event: r"Local\MaintUserDaemonWake".to_owned(),
-            user_stop_event: r"Local\MaintUserDaemonStop".to_owned(),
-            sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
-            sys_stop_event: r"Global\MaintSysStop".to_owned(),
+            supervisor_mutex: crate::config::catalog::DEFAULT_SUPERVISOR_MUTEX.to_owned(),
+            user_daemon_mutex: crate::config::catalog::DEFAULT_USER_DAEMON_MUTEX.to_owned(),
+            tz_mutex: crate::config::catalog::DEFAULT_TZ_MUTEX.to_owned(),
+            user_wake_event: crate::config::catalog::DEFAULT_USER_WAKE_EVENT.to_owned(),
+            user_stop_event: crate::config::catalog::DEFAULT_USER_STOP_EVENT.to_owned(),
+            sys_wake_event: crate::config::catalog::DEFAULT_SYS_WAKE_EVENT.to_owned(),
+            sys_stop_event: crate::config::catalog::DEFAULT_SYS_STOP_EVENT.to_owned(),
             sys_tz_sync_event: crate::config::catalog::DEFAULT_SYS_TZ_SYNC_EVENT.to_owned(),
             supervisor_task_name: String::new(),
             wsl_proxy_script: String::new(),
@@ -446,7 +446,7 @@ impl NetworkProfileCfg {
             timezone_cascade: true,
             toolchain_tz_override: true,
             dynamic_locale_from_exit: true,
-            proxy_root: r"%LOCALAPPDATA%\Maint\network".to_owned(),
+            proxy_root: crate::config::catalog::DEFAULT_NETWORK_ROOT.to_owned(),
             wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
             geoip_endpoints: crate::config::catalog::DEFAULT_GEOIP_ENDPOINTS
                 .iter()
@@ -465,7 +465,7 @@ impl NetworkProfileCfg {
             managed_by_user: Some(true),
             doh_guard_standalone: false,
             auto_detect_proxy: true,
-            proxy_root: r"%LOCALAPPDATA%\Maint\network".to_owned(),
+            proxy_root: crate::config::catalog::DEFAULT_NETWORK_ROOT.to_owned(),
             ..Self::default()
         }
     }
@@ -489,12 +489,12 @@ impl NetworkProfileCfg {
             upstream_process_names: vec!["verge-mihomo".to_owned(), "clash-verge".to_owned()],
             bridge_process_names: vec!["proxybridge_cli".to_owned()],
             supervisor_mutex: r"Global\AntigravityProxyPairSupervisor".to_owned(),
-            user_daemon_mutex: r"Local\MaintUserDaemon".to_owned(),
+            user_daemon_mutex: crate::config::catalog::DEFAULT_USER_DAEMON_MUTEX.to_owned(),
             tz_mutex: r"Local\AntigravityTimezoneCascadeWatcher".to_owned(),
-            user_wake_event: r"Local\MaintUserDaemonWake".to_owned(),
-            user_stop_event: r"Local\MaintUserDaemonStop".to_owned(),
-            sys_wake_event: r"Global\MaintSysDohWake".to_owned(),
-            sys_stop_event: r"Global\MaintSysStop".to_owned(),
+            user_wake_event: crate::config::catalog::DEFAULT_USER_WAKE_EVENT.to_owned(),
+            user_stop_event: crate::config::catalog::DEFAULT_USER_STOP_EVENT.to_owned(),
+            sys_wake_event: crate::config::catalog::DEFAULT_SYS_WAKE_EVENT.to_owned(),
+            sys_stop_event: crate::config::catalog::DEFAULT_SYS_STOP_EVENT.to_owned(),
             supervisor_task_name: r"\ProxyBridge-Supervisor".to_owned(),
             wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
             fallback_iana_tz: None,
@@ -526,37 +526,55 @@ impl NetworkProfileCfg {
 
     #[must_use]
     pub fn resolved_supervisor_mutex(&self) -> &str {
-        non_empty_trimmed(&self.supervisor_mutex, r"Global\MaintNetworkSupervisor")
+        non_empty_trimmed(
+            &self.supervisor_mutex,
+            crate::config::catalog::DEFAULT_SUPERVISOR_MUTEX,
+        )
     }
 
     #[must_use]
     pub fn resolved_user_daemon_mutex(&self) -> &str {
-        non_empty_trimmed(&self.user_daemon_mutex, r"Local\MaintUserDaemon")
+        non_empty_trimmed(
+            &self.user_daemon_mutex,
+            crate::config::catalog::DEFAULT_USER_DAEMON_MUTEX,
+        )
     }
 
     #[must_use]
     pub fn resolved_tz_mutex(&self) -> &str {
-        non_empty_trimmed(&self.tz_mutex, r"Local\MaintTimezoneCascadeWatcher")
+        non_empty_trimmed(&self.tz_mutex, crate::config::catalog::DEFAULT_TZ_MUTEX)
     }
 
     #[must_use]
     pub fn resolved_user_wake_event(&self) -> &str {
-        non_empty_trimmed(&self.user_wake_event, r"Local\MaintUserDaemonWake")
+        non_empty_trimmed(
+            &self.user_wake_event,
+            crate::config::catalog::DEFAULT_USER_WAKE_EVENT,
+        )
     }
 
     #[must_use]
     pub fn resolved_user_stop_event(&self) -> &str {
-        non_empty_trimmed(&self.user_stop_event, r"Local\MaintUserDaemonStop")
+        non_empty_trimmed(
+            &self.user_stop_event,
+            crate::config::catalog::DEFAULT_USER_STOP_EVENT,
+        )
     }
 
     #[must_use]
     pub fn resolved_sys_wake_event(&self) -> &str {
-        non_empty_trimmed(&self.sys_wake_event, r"Global\MaintSysDohWake")
+        non_empty_trimmed(
+            &self.sys_wake_event,
+            crate::config::catalog::DEFAULT_SYS_WAKE_EVENT,
+        )
     }
 
     #[must_use]
     pub fn resolved_sys_stop_event(&self) -> &str {
-        non_empty_trimmed(&self.sys_stop_event, r"Global\MaintSysStop")
+        non_empty_trimmed(
+            &self.sys_stop_event,
+            crate::config::catalog::DEFAULT_SYS_STOP_EVENT,
+        )
     }
 
     #[must_use]

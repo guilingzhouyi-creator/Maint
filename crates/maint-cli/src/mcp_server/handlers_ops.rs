@@ -1,37 +1,27 @@
 use super::*;
 
+fn ensure_ok_true(mut val: Value) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("ok".to_owned()).or_insert_with(|| json!(true));
+    }
+    val
+}
+
 pub(super) fn handle_maint_maintain(
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
+    let action = opt_str(args, "action")?
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing action".to_owned()))?;
-    let dry_run = args
-        .get("dryRun")
-        .and_then(Value::as_bool)
-        .unwrap_or(default_dry_run);
-    let approve = args
-        .get("approve")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dry_run = opt_bool(args, "dryRun")?.unwrap_or(default_dry_run);
+    let approve = opt_bool(args, "approve")?.unwrap_or(false);
     let allow_mut = !dry_run && approve;
 
     match action {
         "autogc" => {
-            let categories: Vec<String> = args
-                .get("categories")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let categories = opt_str_array(args, "categories")?;
             let only_zone_ids: Vec<String> = match args.get("onlyZones") {
                 Some(v) if !v.is_null() => {
                     let arr = v.as_array().ok_or_else(|| {
@@ -67,44 +57,23 @@ pub(super) fn handle_maint_maintain(
             let mut opts = AutoGcOpts::new(main_dir);
             opts.out_dir_override = Some(out_dir);
             opts.approve = allow_mut;
-            opts.auto_safe_tier1 =
-                allow_mut && args.get("allSafe").and_then(Value::as_bool).unwrap_or(true);
-            opts.auto_compact_cold = allow_mut
-                && args
-                    .get("autoCompactCold")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            opts.include_dormant_scan = args
-                .get("includeDormantScan")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            opts.force_cargo_sweep = args
-                .get("forceCargoSweep")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            opts.compact_only = args
-                .get("compactOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            opts.ignore_boot_quiet = args
-                .get("ignoreBootQuiet")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            opts.ignore_hw_guard = args
-                .get("ignoreHwGuard")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            opts.auto_safe_tier1 = allow_mut && opt_bool(args, "allSafe")?.unwrap_or(true);
+            opts.auto_compact_cold =
+                allow_mut && opt_bool(args, "autoCompactCold")?.unwrap_or(false);
+            opts.include_dormant_scan = opt_bool(args, "includeDormantScan")?.unwrap_or(false);
+            opts.force_cargo_sweep = opt_bool(args, "forceCargoSweep")?.unwrap_or(false);
+            opts.compact_only = opt_bool(args, "compactOnly")?.unwrap_or(false);
+            opts.ignore_boot_quiet = opt_bool(args, "ignoreBootQuiet")?.unwrap_or(false);
+            opts.ignore_hw_guard = opt_bool(args, "ignoreHwGuard")?.unwrap_or(false);
             opts.categories = categories;
             opts.only_zone_ids = only_zone_ids;
-            opts.include_wsl = args
-                .get("includeWsl")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            opts.watermark_mode_override = args.get("watermarkMode").and_then(Value::as_str);
-            opts.yellow_gb_override = args.get("yellowGb").and_then(Value::as_f64);
-            opts.red_gb_override = args.get("redGb").and_then(Value::as_f64);
-            opts.yellow_pct_override = args.get("yellowPct").and_then(Value::as_f64);
-            opts.red_pct_override = args.get("redPct").and_then(Value::as_f64);
+            opts.all_zones = opt_bool(args, "allZones")?.unwrap_or(false);
+            opts.include_wsl = opt_bool(args, "includeWsl")?.unwrap_or(false);
+            opts.watermark_mode_override = opt_str(args, "watermarkMode")?;
+            opts.yellow_gb_override = opt_f64(args, "yellowGb")?;
+            opts.red_gb_override = opt_f64(args, "redGb")?;
+            opts.yellow_pct_override = opt_f64(args, "yellowPct")?;
+            opts.red_pct_override = opt_f64(args, "redPct")?;
             opts.dry_run = !allow_mut;
             let res = run_auto_gc(&opts)?;
             let reclaimed_mb: f64 = res.executed.iter().map(|e| e.reclaimed_mb).sum();
@@ -139,22 +108,27 @@ pub(super) fn handle_maint_maintain(
                         "missing `path` (and no Dev Drive configured)".to_owned(),
                     )
                 })?;
-            let min_kb = args.get("minKb").and_then(Value::as_u64).unwrap_or(64);
-            let algo = DedupAlgo::from_str_opt(args.get("algo").and_then(Value::as_str));
-            let requested_mode = DedupExecutionMode::from_str_opt(
-                args.get("mode")
-                    .and_then(Value::as_str)
-                    .or(Some("auto_by_volume")),
-            );
+            let min_kb = opt_u64(args, "minKb")?.unwrap_or(64);
+            let algo = DedupAlgo::from_str_opt(opt_str(args, "algo")?);
+            let requested_mode =
+                DedupExecutionMode::from_str_opt(opt_str(args, "mode")?.or(Some("auto_by_volume")));
+            let scan_backend = match opt_str(args, "scanBackend")?.unwrap_or("auto") {
+                "auto" => maint_win32::VolumeScanBackend::Auto,
+                "mft" => maint_win32::VolumeScanBackend::MftUsnEnum,
+                "worksteal" => maint_win32::VolumeScanBackend::WorkstealDirWalk,
+                other => {
+                    return Err(DispatchErr::Protocol(
+                        -32602,
+                        format!("unknown scanBackend `{other}`"),
+                    ));
+                }
+            };
             let eff_mode = if allow_mut {
                 requested_mode
             } else {
                 DedupExecutionMode::DryRun
             };
-            let max_groups = args
-                .get("maxGroupsReported")
-                .and_then(Value::as_u64)
-                .unwrap_or(50) as usize;
+            let max_groups = opt_u64(args, "maxGroupsReported")?.unwrap_or(50) as usize;
             let rep = run_dedup(
                 &pol,
                 &DedupOpts {
@@ -163,13 +137,10 @@ pub(super) fn handle_maint_maintain(
                     refs_clone: eff_mode == DedupExecutionMode::RefsClone,
                     execution_mode: eff_mode,
                     dry_run: !allow_mut,
-                    ignore_hw_guard: args
-                        .get("ignoreHwGuard")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    cache_dir: Some(out_dir.join("state")),
+                    ignore_hw_guard: opt_bool(args, "ignoreHwGuard")?.unwrap_or(false),
+                    cache_dir: Some(OutPaths::new(out_dir).state_dir()),
                     algo,
-                    scan_backend: maint_win32::VolumeScanBackend::Auto,
+                    scan_backend,
                     max_groups_reported: max_groups,
                 },
             )?;
@@ -177,72 +148,56 @@ pub(super) fn handle_maint_maintain(
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "clean" => {
-            let categories: Vec<String> = args
-                .get("categories")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["A1".to_owned(), "A3".to_owned()]);
+            let raw_cats = opt_str_array(args, "categories")?;
+            let categories = if raw_cats.is_empty() {
+                vec!["A1".to_owned(), "A3".to_owned()]
+            } else {
+                raw_cats
+            };
+            let max_temp_days = opt_i64(args, "maxTempDays")?.unwrap_or(7).max(0);
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
                 categories,
                 paths: Vec::new(),
                 approve: allow_mut,
-                max_temp_days: 7,
-                include_wsl: args
-                    .get("includeWsl")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                max_temp_days,
+                include_wsl: opt_bool(args, "includeWsl")?.unwrap_or(false),
             })?;
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "governor" => {
-            let reason = args
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("mcp")
-                .to_owned();
+            let reason = opt_str(args, "reason")?.unwrap_or("mcp").to_owned();
             let rep = run_runtime_governor(&GovernorOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
                 reason: &reason,
                 dry_run: !allow_mut,
-                force_memcache_report: false,
-                force_log_distill: false,
-                skip_wsl: false,
-                wsl_only: false,
-                inference_only: false,
-                immediate_if_idle: false,
+                force_memcache_report: opt_bool(args, "forceMemcacheReport")?.unwrap_or(false),
+                force_log_distill: opt_bool(args, "forceLogDistill")?.unwrap_or(false),
+                skip_wsl: opt_bool(args, "skipWsl")?.unwrap_or(false),
+                wsl_only: opt_bool(args, "wslOnly")?.unwrap_or(false),
+                inference_only: opt_bool(args, "inferenceOnly")?.unwrap_or(false),
+                immediate_if_idle: opt_bool(args, "immediateIfIdle")?.unwrap_or(false),
             })?;
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "distill" => {
-            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("audit");
+            let mode = opt_str(args, "mode")?.unwrap_or("audit");
             let policy = maint_core::pool::global_policy_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             if matches!(mode, "export-ir" | "seal" | "restore") {
-                let agent = args.get("agent").and_then(Value::as_str);
-                let session_id = args.get("sessionId").and_then(Value::as_str);
-                let archive_id = args.get("archiveId").and_then(Value::as_str);
-                let query = args.get("query").and_then(Value::as_str);
-                let sources: Vec<PathBuf> = args
-                    .get("sources")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(PathBuf::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let agent = opt_str(args, "agent")?;
+                let session_id = opt_str(args, "sessionId")?;
+                let archive_id = opt_str(args, "archiveId")?;
+                let query = opt_str(args, "query")?;
+                let sources: Vec<PathBuf> = opt_str_array(args, "sources")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
                 let res = run_session_lifecycle_op(&SessionLifecycleOpts {
                     out_dir,
                     policy: &policy,
@@ -280,9 +235,9 @@ pub(super) fn handle_maint_maintain(
                 policy_cfg: &policy.gemini_governance,
                 main_dir: Some(main_dir),
                 policy: Some(&policy),
-                skip_magpie: false,
+                skip_magpie: opt_bool(args, "skipMagpie")?.unwrap_or(false),
                 magpie_csv_file: None,
-                full_ledger_sync: false,
+                full_ledger_sync: opt_bool(args, "fullLedgerSync")?.unwrap_or(false),
             })?;
             let mut val = serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
@@ -306,15 +261,11 @@ pub(super) fn handle_maint_reports(
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
+    ctx: &McpExposureContext,
 ) -> std::result::Result<Value, DispatchErr> {
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
+    let kind = opt_str(args, "kind")?
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing kind".to_owned()))?;
-    let section = args
-        .get("section")
-        .and_then(Value::as_str)
-        .unwrap_or("summary");
+    let section = opt_str(args, "section")?.unwrap_or("summary");
     if !matches!(
         section,
         "summary"
@@ -342,35 +293,28 @@ pub(super) fn handle_maint_reports(
             format!("unknown report section `{section}`"),
         ));
     }
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-    let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24);
-    let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
+    let limit = opt_u64(args, "limit")?.unwrap_or(20) as usize;
+    let hours = opt_i64(args, "hours")?.unwrap_or(24);
+    let compact = opt_bool(args, "compact")?.unwrap_or(true);
     match kind {
         "logs" => {
-            let domain = args
-                .get("domain")
-                .and_then(Value::as_str)
+            let domain = opt_str(args, "domain")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let level = args
-                .get("level")
-                .and_then(Value::as_str)
+            let level = opt_str(args, "level")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let component = args
-                .get("component")
-                .and_then(Value::as_str)
+            let component = opt_str(args, "component")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let op_id = args
-                .get("opId")
-                .and_then(Value::as_str)
+            let op_id = opt_str(args, "opId")?
                 .map(str::trim)
                 .unwrap_or("")
                 .to_owned();
+            let include_external = opt_bool(args, "includeExternal")?.unwrap_or(false);
             let an = get_maint_log_analytics(
                 Some(out_dir),
                 main_dir,
@@ -380,7 +324,7 @@ pub(super) fn handle_maint_reports(
                     components: component.into_iter().collect(),
                     domains: domain.into_iter().collect(),
                     op_id: op_id.clone(),
-                    include_external: false,
+                    include_external,
                 },
             )?;
             match section {
@@ -453,7 +397,7 @@ pub(super) fn handle_maint_reports(
                     "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
                     "externalAnomalies": an.external_anomalies.into_iter().take(limit).collect::<Vec<_>>(),
                 })),
-                "all" => serialize_tool_result(an),
+                "all" => Ok(ensure_ok_true(serialize_tool_result(an)?)),
                 _ if compact => {
                     let mut obj = format_logs_agent_summary_value(&an, &op_id);
                     if let Some(m) = obj.as_object_mut() {
@@ -475,14 +419,48 @@ pub(super) fn handle_maint_reports(
             }
         }
         "memcache" => {
-            let built = build_maint_mem_cache_report(out_dir, main_dir, hours, None)?;
+            let include_live = opt_bool(args, "includeLive")?.unwrap_or(false);
+            let live_val = if include_live {
+                let pol = cached_policy_or_default(main_dir);
+                let os_m = maint_win32::memory_pdh::query_os_memory_quick()?;
+                let d = maint_win32::memory_pdh::compute_mem_cache_delta(
+                    &Default::default(),
+                    &Default::default(),
+                    os_m.available_gb,
+                    os_m.commit_pct,
+                    &pol.runtime_monitoring,
+                );
+                Some(json!({
+                    "ts": maint_core::now_iso_utc(),
+                    "reason": "mcp_live",
+                    "usedGb": os_m.used_gb,
+                    "freeGb": os_m.available_gb,
+                    "freeZeroGb": d.free_zero_gb,
+                    "standbyGb": d.standby_gb,
+                    "standbySqueezed": d.standby_squeezed,
+                    "compMb": 0.0,
+                    "commitPct": os_m.commit_pct,
+                    "pagesInSec": d.pages_input_per_sec,
+                    "repurposedSec": d.repurposed_per_sec,
+                    "copyActive": d.copy_read_active,
+                    "copyHitPct": d.copy_read_hit_pct,
+                    "copyHitDeltaPct": d.copy_read_hit_delta_pct,
+                    "copyOpsSec": d.copy_read_ops_per_sec,
+                    "softHitPct": d.soft_fault_hit_pct,
+                    "regime": d.cache_regime,
+                }))
+            } else {
+                None
+            };
+            let built = build_maint_mem_cache_report(out_dir, main_dir, hours, live_val.as_ref())?;
             match section {
-                "all" => serialize_tool_result(built.analytics),
+                "all" => Ok(ensure_ok_true(serialize_tool_result(built.analytics)?)),
                 _ => Ok(json!({ "ok": true, "summary": built.analytics.summary })),
             }
         }
         "gc" => {
-            let built = build_maint_gc_trend_report(out_dir, main_dir, false)?;
+            let sync_history = opt_bool(args, "syncHistory")?.unwrap_or(false);
+            let built = build_maint_gc_trend_report(out_dir, main_dir, sync_history)?;
             let an = built.analytics;
             match section {
                 "categories" => Ok(json!({
@@ -502,7 +480,7 @@ pub(super) fn handle_maint_reports(
                     "insights": an.insights,
                     "summary": an.summary,
                 })),
-                "all" => serialize_tool_result(an),
+                "all" => Ok(ensure_ok_true(serialize_tool_result(an)?)),
                 _ => Ok(json!({ "ok": true, "summary": an.summary, "insights": an.insights })),
             }
         }
@@ -579,7 +557,7 @@ pub(super) fn handle_maint_reports(
                     let p = OutPaths::new(out_dir).sessions_analytics_latest();
                     let v: Value = read_json_no_bom(&p)?;
                     if section == "all" {
-                        return Ok(v);
+                        return Ok(ensure_ok_true(v));
                     }
                     let agents = v.get("agents").and_then(Value::as_array).map(|arr| {
                         Value::Array(
@@ -610,40 +588,50 @@ pub(super) fn handle_maint_reports(
         "digest" => {
             #[cfg(feature = "telemetry-digest")]
             {
-                let window = args
-                    .get("window")
-                    .and_then(Value::as_str)
+                let pol = cached_policy_or_default(main_dir);
+                if !pol.telemetry_digest.enabled {
+                    return Ok(json!({
+                        "ok": true,
+                        "enabled": false,
+                        "skipped": true,
+                        "reason": "telemetry_digest_disabled",
+                    }));
+                }
+                if section == "schema" && !pol.telemetry_digest.schema_discovery_enabled {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "telemetry schema discovery is disabled in policy".to_owned(),
+                    ));
+                }
+                let window = opt_str(args, "window")?
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let days = args.get("days").and_then(Value::as_f64);
-                let from_utc = args
-                    .get("fromUtc")
-                    .and_then(Value::as_str)
+                let days = opt_f64(args, "days")?;
+                let from_utc = opt_str(args, "fromUtc")?
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let to_utc = args
-                    .get("toUtc")
-                    .and_then(Value::as_str)
+                let to_utc = opt_str(args, "toUtc")?
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let bucket = args
-                    .get("bucket")
-                    .and_then(Value::as_str)
+                let bucket = opt_str(args, "bucket")?
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let tz_offset_minutes = args
-                    .get("tzOffsetMinutes")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok());
-                let refresh = args
-                    .get("refresh")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let explicit_hours = args.get("hours").and_then(Value::as_i64);
+                let tz_offset_minutes =
+                    opt_i64(args, "tzOffsetMinutes")?.and_then(|v| i32::try_from(v).ok());
+                let refresh = opt_bool(args, "refresh")?.unwrap_or(false);
+                let push_requested = opt_bool(args, "push")?.unwrap_or(false);
+                if push_requested && !ctx.expose_mutations {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "maint_reports(digest, push=true) is disabled when expose_mutation_tools=false"
+                            .to_owned(),
+                    ));
+                }
+                let explicit_hours = opt_i64(args, "hours")?;
                 let is_default_window = window.is_none()
                     && days.is_none()
                     && from_utc.is_none()
@@ -671,47 +659,60 @@ pub(super) fn handle_maint_reports(
                     None,
                     write_artifacts,
                 )?;
+                let push_outcome = if push_requested {
+                    Some(
+                        maint_analytics::telemetry_digest::emit_telemetry_push_event(
+                            out_dir,
+                            main_dir,
+                            "dev.maint.telemetry.digest.ready.v1",
+                            &built.digest,
+                            &pol.telemetry_digest,
+                        )?,
+                    )
+                } else {
+                    None
+                };
                 let d = built.digest;
-                match section {
-                    "kpis" => Ok(json!({
+                let mut res = match section {
+                    "kpis" => json!({
                         "ok": true,
                         "schemaVersion": d.schema_version,
                         "generatedAtUtc": d.generated_at_utc,
                         "window": d.window,
                         "kpis": d.kpis,
-                    })),
-                    "curves" => Ok(json!({
+                    }),
+                    "curves" => json!({
                         "ok": true,
                         "generatedAtUtc": d.generated_at_utc,
                         "window": d.window,
                         "curves": d.curves,
-                    })),
-                    "domains" => Ok(json!({
+                    }),
+                    "domains" => json!({
                         "ok": true,
                         "generatedAtUtc": d.generated_at_utc,
                         "window": d.window,
                         "domains": d.domains,
-                    })),
-                    "openmetrics" => Ok(json!({
+                    }),
+                    "openmetrics" => json!({
                         "ok": true,
                         "contentType": "application/openmetrics-text; version=1.0.0; charset=utf-8",
                         "generatedAtUtc": d.generated_at_utc,
                         "window": d.window,
                         "openmetrics": render_openmetrics_1_0(&d),
-                    })),
-                    "otlp" => Ok(json!({
+                    }),
+                    "otlp" => json!({
                         "ok": true,
                         "contentType": "application/json",
                         "generatedAtUtc": d.generated_at_utc,
                         "window": d.window,
                         "otlp": build_otlp_metrics_json(&d),
-                    })),
-                    "schema" => Ok(json!({
+                    }),
+                    "schema" => json!({
                         "ok": true,
                         "schema": build_telemetry_json_schema_2020_12(),
-                    })),
-                    "all" => serialize_tool_result(d),
-                    _ => Ok(json!({
+                    }),
+                    "all" => ensure_ok_true(serialize_tool_result(d)?),
+                    _ => json!({
                         "ok": true,
                         "schemaVersion": d.schema_version,
                         "generatedAtUtc": d.generated_at_utc,
@@ -727,12 +728,19 @@ pub(super) fn handle_maint_reports(
                             "historyJsonl": d.artifacts.history_jsonl,
                             "pushStreamPath": OutPaths::new(out_dir).telemetry_push_stream_jsonl().display().to_string(),
                         }
-                    })),
+                    }),
+                };
+                if let (Some(po), Some(obj)) = (push_outcome, res.as_object_mut()) {
+                    obj.insert(
+                        "pushOutcome".to_owned(),
+                        serde_json::to_value(po).unwrap_or(Value::Null),
+                    );
                 }
+                Ok(res)
             }
             #[cfg(not(feature = "telemetry-digest"))]
             {
-                let _ = (main_dir, out_dir);
+                let _ = (main_dir, out_dir, ctx);
                 Err(DispatchErr::Protocol(
                     -32601,
                     "telemetry-digest feature is not compiled into this binary".to_owned(),

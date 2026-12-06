@@ -917,6 +917,207 @@ pub fn enum_ntfs_mft_frn_index(
     enum_ntfs_mft_frn_index_cached(root, max_records, 0.0)
 }
 
+/// Snapshot of system USN head, sticky dirty directory prefixes, and drained lock-free kernel events.
+#[derive(Debug, Clone, Default)]
+pub struct UsnTelemetryBatch {
+    pub usn_journal: Option<UsnJournalHead>,
+    pub dirty_prefixes: Vec<String>,
+    pub ring_drained: usize,
+    pub last_event_kind: Option<&'static str>,
+    pub last_event_qpc: u64,
+}
+
+/// Stateful NTFS USN + ReFS `ReadDirectoryChangesW` sticky dirty-prefix tracker for system daemons and scans.
+pub struct UsnDirtyTracker {
+    prev_heads: HashMap<String, UsnJournalHead>,
+    refs_watchers: Vec<(String, RefsDirWatcher)>,
+    sticky_dirty_prefixes: std::collections::VecDeque<(String, u8)>,
+    sticky_dirty_set: maint_core::FastHashSet<String>,
+    ring: crate::event_ring::LockFreeRing<crate::event_ring::KernelEventSample, 64>,
+}
+
+impl Default for UsnDirtyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UsnDirtyTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prev_heads: HashMap::new(),
+            refs_watchers: Vec::new(),
+            sticky_dirty_prefixes: std::collections::VecDeque::with_capacity(128),
+            sticky_dirty_set: Default::default(),
+            ring: crate::event_ring::LockFreeRing::new(),
+        }
+    }
+
+    pub fn ensure_refs_watchers(&mut self, vols: &[crate::filesystem_ntfs::VolumeSpaceInfo]) {
+        let desired: Vec<String> = vols
+            .iter()
+            .filter(|v| v.fs.eq_ignore_ascii_case("refs"))
+            .map(|v| v.drive.clone())
+            .collect();
+        self.refs_watchers
+            .retain(|(drv, _)| desired.iter().any(|d| d.eq_ignore_ascii_case(drv)));
+        for drv in desired {
+            if !self
+                .refs_watchers
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&drv))
+            {
+                let root = std::path::Path::new(&drv);
+                if let Some(w) = RefsDirWatcher::start(root) {
+                    self.refs_watchers.push((drv, w));
+                }
+            }
+        }
+    }
+
+    pub fn record_event(&mut self, kind: crate::event_ring::KernelEventKind, count_or_pid: u32) {
+        let _ = self
+            .ring
+            .try_push(crate::event_ring::KernelEventSample::now(
+                kind,
+                count_or_pid,
+            ));
+    }
+
+    pub fn drain_telemetry(&mut self) -> (usize, Option<&'static str>, u64) {
+        let mut drained = Vec::new();
+        let n = self.ring.drain_batch(&mut drained, 64);
+        let last = drained.last().copied();
+        let kind_str = last.map(|ev| match ev.kind {
+            crate::event_ring::KernelEventKind::UsnDirtyTick => "UsnDirtyTick",
+            crate::event_ring::KernelEventKind::ProcessSample => "ProcessSample",
+            crate::event_ring::KernelEventKind::ConfigHotReload => "ConfigHotReload",
+            crate::event_ring::KernelEventKind::BridgeRestart => "BridgeRestart",
+        });
+        (n, kind_str, last.map_or(0, |ev| ev.qpc_ticks))
+    }
+
+    pub fn collect(&mut self, sys_drive: &str) -> UsnTelemetryBatch {
+        let (batch, _) = self.collect_with_delta(sys_drive);
+        batch
+    }
+
+    pub fn collect_with_delta(&mut self, sys_drive: &str) -> (UsnTelemetryBatch, bool) {
+        let sys_head = query_ntfs_usn_head(sys_drive);
+        let all_vols = crate::filesystem_ntfs::query_fixed_volumes();
+        self.ensure_refs_watchers(&all_vols);
+        let fixed_ntfs: Vec<String> = {
+            let mut list: Vec<String> = all_vols
+                .iter()
+                .filter(|v| v.fs.eq_ignore_ascii_case("ntfs"))
+                .map(|v| v.drive.clone())
+                .collect();
+            if list.is_empty() {
+                list.push(sys_drive.to_owned());
+            }
+            list
+        };
+        let mut newly_dirty: Vec<String> = Vec::new();
+        let mut any_wrap_or_dirty = false;
+        for drv in fixed_ntfs {
+            let cur = if drv.eq_ignore_ascii_case(sys_drive) {
+                sys_head
+            } else {
+                query_ntfs_usn_head(&drv)
+            };
+            let Some(mut now_h) = cur else {
+                continue;
+            };
+            if let Some(prev) = self.prev_heads.get(&drv).copied() {
+                if prev.journal_id != now_h.journal_id || now_h.lowest_valid_usn > prev.next_usn {
+                    any_wrap_or_dirty = true;
+                    newly_dirty.push(format!("{drv}\\"));
+                } else if now_h.next_usn > prev.next_usn {
+                    if let Some(summary) =
+                        read_usn_dirty_parents(&drv, prev.next_usn, now_h.journal_id, 4096)
+                    {
+                        now_h.next_usn = summary.next_usn.max(prev.next_usn);
+                        if summary.wrapped || summary.incomplete {
+                            any_wrap_or_dirty = true;
+                            newly_dirty.push(format!("{drv}\\"));
+                        }
+                        if !summary.dirty_paths.is_empty() {
+                            any_wrap_or_dirty = true;
+                            newly_dirty.extend(summary.dirty_paths);
+                        }
+                        self.record_event(
+                            crate::event_ring::KernelEventKind::UsnDirtyTick,
+                            summary.records_read.min(u32::MAX as usize) as u32,
+                        );
+                    }
+                }
+            }
+            self.prev_heads.insert(drv, now_h);
+        }
+        let mut refs_dirty_total = 0usize;
+        for (_drv, watcher) in &mut self.refs_watchers {
+            let refs_dirty = watcher.poll_dirty_prefixes(32);
+            if !refs_dirty.is_empty() {
+                any_wrap_or_dirty = true;
+                refs_dirty_total = refs_dirty_total.saturating_add(refs_dirty.len());
+                newly_dirty.extend(refs_dirty);
+            }
+        }
+        if refs_dirty_total > 0 {
+            self.record_event(
+                crate::event_ring::KernelEventKind::UsnDirtyTick,
+                refs_dirty_total.min(u32::MAX as usize) as u32,
+            );
+        }
+        self.sticky_dirty_prefixes.retain_mut(|(prefix, ttl)| {
+            *ttl = ttl.saturating_sub(1);
+            if *ttl == 0 {
+                self.sticky_dirty_set.remove(&prefix.to_ascii_lowercase());
+                false
+            } else {
+                true
+            }
+        });
+        if any_wrap_or_dirty {
+            for p in newly_dirty {
+                let p_low = p.to_ascii_lowercase();
+                if self.sticky_dirty_set.contains(&p_low) {
+                    if let Some((_, ttl)) = self
+                        .sticky_dirty_prefixes
+                        .iter_mut()
+                        .find(|(x, _)| x.eq_ignore_ascii_case(&p))
+                    {
+                        *ttl = 6;
+                    }
+                } else {
+                    if self.sticky_dirty_prefixes.len() >= 128 {
+                        if let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front() {
+                            self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
+                        }
+                    }
+                    self.sticky_dirty_set.insert(p_low);
+                    self.sticky_dirty_prefixes.push_back((p, 6));
+                }
+            }
+        }
+        let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
+        let effective_head = self.prev_heads.get(sys_drive).copied().or(sys_head);
+        let batch = UsnTelemetryBatch {
+            usn_journal: effective_head,
+            dirty_prefixes: self
+                .sticky_dirty_prefixes
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect(),
+            ring_drained,
+            last_event_kind,
+            last_event_qpc,
+        };
+        (batch, any_wrap_or_dirty)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

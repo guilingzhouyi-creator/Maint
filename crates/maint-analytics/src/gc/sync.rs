@@ -110,7 +110,10 @@ pub fn sync_maint_gc_history(
 
     let files_by_prefix = |prefix: &str| -> Vec<PathBuf> {
         let mut v: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        for dir in [&log_dir, &log_dir.join("archive")] {
+        for dir in [
+            &log_dir,
+            &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
+        ] {
             let Ok(rd) = std::fs::read_dir(dir) else {
                 continue;
             };

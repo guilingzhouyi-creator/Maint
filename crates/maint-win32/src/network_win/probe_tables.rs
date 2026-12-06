@@ -63,10 +63,8 @@ pub fn is_loopback_http_reachable(url: &str) -> bool {
 #[inline]
 #[must_use]
 pub fn is_clash_gui_proc(name_lower: &str) -> bool {
-    matches!(
-        name_lower,
-        "clash-verge" | "clash-verge.exe" | "clash.exe" | "verge-mihomo" | "verge-mihomo.exe"
-    )
+    let stem = name_lower.strip_suffix(".exe").unwrap_or(name_lower);
+    maint_core::config::catalog::known_clash_gui_names().contains(&stem)
 }
 
 #[inline]

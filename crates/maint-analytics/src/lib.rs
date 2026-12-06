@@ -13,6 +13,8 @@ pub mod gc;
 pub mod governor;
 pub mod logs;
 pub mod memcache;
+#[cfg(feature = "sqlite-sessions")]
+pub mod plan_engine;
 pub mod probe_engine;
 pub mod scan_zones;
 #[cfg(feature = "sqlite-sessions")]

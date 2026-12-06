@@ -22,12 +22,13 @@ pub fn build_maint_gc_trend_report(
     let dev_yellow_label = format!("YELLOW_{dev_yellow_gb:.0}G");
     let m1_healthy_gb = pol.thresholds.resolved_m1_healthy_gb();
     let m1_healthy_label = format!("HEALTHY_{m1_healthy_gb:.0}G");
-    let rep_dir = out_dir.join("reports");
+    let outp = maint_core::OutPaths::new(out_dir);
+    let rep_dir = outp.reports_dir();
     if !rep_dir.exists() {
         std::fs::create_dir_all(&rep_dir)?;
     }
-    let json_path = rep_dir.join("gc-trend-latest.json");
-    let md_path = rep_dir.join("gc-trend-latest.md");
+    let json_path = outp.gc_trend_latest_json();
+    let md_path = outp.gc_trend_latest_md();
     let ledger_path = gc_ledger_path(out_dir);
     write_atomic_utf8(&json_path, &serde_json::to_string(&analytics)?)?;
 

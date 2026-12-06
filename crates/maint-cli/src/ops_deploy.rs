@@ -117,53 +117,7 @@ pub(crate) fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
 }
 
 pub(crate) fn probe_binary_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
-    if let Some(pe_ver_str) = maint_win32::read_pe_file_version(exe) {
-        let pe_ver = maint_core::SemVer3::parse_strict(&pe_ver_str).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid PE FileVersion resource in {}: {:?} ({e})",
-                exe.display(),
-                pe_ver_str
-            )
-        })?;
-        // Verify CLI --version parity directly for Medium-IL binaries (maintd-sys carries requireAdministrator).
-        let is_sys_daemon = exe
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("maintd-sys.exe"));
-        if !is_sys_daemon || maint_win32::is_current_process_admin() {
-            let cli_ver = probe_cli_version(exe)?;
-            if cli_ver != pe_ver {
-                return Err(MaintError::InvalidConfig(format!(
-                    "version drift inside {}: PE FileVersion={pe_ver}, CLI --version={cli_ver}",
-                    exe.display()
-                ))
-                .into());
-            }
-        }
-        return Ok(pe_ver);
-    }
-    probe_cli_version(exe)
-}
-
-fn probe_cli_version(exe: &Path) -> anyhow::Result<maint_core::SemVer3> {
-    let out = hidden_command(exe).arg("--version").output()?;
-    if !out.status.success() {
-        return Err(MaintError::ExternalCommand {
-            cmd: format!("{} --version", exe.display()),
-            exit_code: out.status.code().unwrap_or(1),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        }
-        .into());
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let token = txt.split_whitespace().last().unwrap_or("");
-    maint_core::SemVer3::parse_strict(token).map_err(|e| {
-        anyhow::anyhow!(
-            "invalid --version output from {}: {:?} ({e})",
-            exe.display(),
-            txt.trim()
-        )
-    })
+    Ok(maint_win32::probe_binary_version(exe)?)
 }
 
 pub(crate) fn detect_target_toolchain() -> &'static str {
@@ -217,37 +171,7 @@ pub(crate) fn build_manifest_value(
 }
 
 fn check_no_pdbs_in(dir: &Path, allow_cargo_scratch: bool) -> anyhow::Result<()> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let is_cargo_profile =
-        allow_cargo_scratch && (dir.join("deps").is_dir() || dir.join(".cargo-lock").is_file());
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if ent.file_type().is_ok_and(|t| t.is_dir()) {
-            let name_low = ent.file_name().to_string_lossy().to_ascii_lowercase();
-            if is_cargo_profile
-                && matches!(
-                    name_low.as_str(),
-                    "build" | "deps" | "incremental" | ".fingerprint" | "examples"
-                )
-            {
-                continue;
-            }
-            check_no_pdbs_in(&p, false)?;
-        } else if p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
-        {
-            return Err(MaintError::InvalidConfig(format!(
-                "refusing deployment containing .pdb symbol file: {}",
-                p.display()
-            ))
-            .into());
-        }
-    }
-    Ok(())
+    Ok(maint_win32::check_no_pdbs_in(dir, allow_cargo_scratch)?)
 }
 
 fn detect_resident_daemons(target_home: &Path, pol: &maint_core::config::Policy) -> bool {

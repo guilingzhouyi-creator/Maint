@@ -24,9 +24,9 @@ pub fn ensure_doh_tick_with(
     enforce_policies: bool,
 ) -> Result<DohGuardReport> {
     let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    let flag_file = archive_dir.join("dns-doh-disabled.flag");
+    let flag_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_DISABLED_FLAG);
     let health_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_HEALTH_JSON);
-    let log_file = archive_dir.join("dns-guard.log");
+    let log_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_GUARD_LOG);
     let root_dir = setup_dir.parent().unwrap_or(setup_dir);
     let mut logs = Vec::new();
     let doh_pol = &net_cfg.doh_policy;

@@ -2,20 +2,10 @@ use super::*;
 
 pub(super) fn canonical_autogc_key(raw: &str) -> String {
     if raw.contains('_') {
-        return raw.to_owned();
+        raw.to_owned()
+    } else {
+        maint_core::camel_to_snake_key(raw)
     }
-    let mut out = String::with_capacity(raw.len() + 6);
-    for (idx, ch) in raw.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if idx > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 pub(super) fn signal_hot_reload(main_dir: &Path) -> Value {

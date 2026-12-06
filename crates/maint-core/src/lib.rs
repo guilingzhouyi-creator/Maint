@@ -36,6 +36,7 @@ pub mod release_report;
 pub mod rules;
 pub mod store;
 pub mod sync;
+pub mod tz_state;
 pub mod version;
 
 pub use arena::{
@@ -77,9 +78,9 @@ pub use config::{
     ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
     InferenceGovCfg, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
     NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, OrphanPruneRuleSpec, OutPaths,
-    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, ProxyTransportKind,
-    RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec, TasksCatalogCfg,
-    TelemetryDigestCfg, WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR,
+    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, ProxySetupPaths,
+    ProxyTransportKind, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
+    TasksCatalogCfg, TelemetryDigestCfg, WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR,
     DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use discovery::{
@@ -146,11 +147,14 @@ pub use rules::{
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use sync::{
-    contains_ignore_ascii_case, contains_local_file_uri, find_repo_root_near, named_mutex_key,
-    path_mutex_name, read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw,
-    sha256_hex_bytes, sha256_hex_file, sha256_reader_raw, starts_with_ignore_ascii_case,
-    strip_utf8_bom, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in,
-    truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
+    camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri, find_repo_root_near,
+    is_safe_op_id, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
+    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_reader_raw,
+    starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
+    sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
+};
+pub use tz_state::{
+    dedup_semicolon_list, parse_geoip_json, ExitInfo, TzSwitchDecision, TzSwitchStabilizer,
 };
 pub use version::SemVer3;
 #[cfg(feature = "dev-ops")]

@@ -66,9 +66,10 @@ pub(crate) fn resolve_setup_dir(cli_dir: Option<PathBuf>, policy: Option<&Policy
     cli_dir.unwrap_or_else(|| {
         policy.map_or_else(
             || {
-                PathBuf::from(expand_env_vars(
-                    r"%LOCALAPPDATA%\AntigravityProxyPair\setup",
-                ))
+                let root = PathBuf::from(expand_env_vars(
+                    maint_core::config::catalog::DEFAULT_NETWORK_ROOT,
+                ));
+                maint_core::ProxySetupPaths::new(&root).setup_dir()
             },
             Policy::resolved_proxy_setup_dir,
         )
@@ -138,7 +139,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 }
                 return Ok(0);
             }
-            let pol_p = main_dir.join(r"config\policy.json");
+            let pol_p = maint_core::HomePaths::new(main_dir).policy();
             let mut cmd = maint_win32::hidden_command(&py_cmd);
             cmd.env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8")
@@ -206,7 +207,9 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 .as_ref()
                 .filter(|b| b.override_active)
                 .and_then(|b| b.managed_exit_iana.as_deref());
-            let wsl_file = sdir.join("archive").join("current-tz.iana");
+            let wsl_file = sdir
+                .join(maint_core::config::catalog::DIR_ARCHIVE)
+                .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
             let ports_cfg_opt = maint_core::cached_ports_config(
                 &sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
             )

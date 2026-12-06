@@ -1,9 +1,14 @@
+use crate::config::catalog::{
+    DEFAULT_DIGEST_PIPE_NAME as CATALOG_PIPE_NAME, DEFAULT_DIGEST_SSE_BIND as CATALOG_SSE_BIND,
+    DEFAULT_DIGEST_SSE_PORT as CATALOG_SSE_PORT, DEFAULT_OTLP_ENDPOINT, TASK_PATH_WEEKLY_DIGEST,
+    TASK_WEEKLY_DIGEST,
+};
 use crate::error::{MaintError, Result};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_DIGEST_PIPE_NAME: &str = r"\\.\pipe\MaintTelemetryV1";
-pub const DEFAULT_DIGEST_SSE_BIND: &str = "127.0.0.1";
-pub const DEFAULT_DIGEST_SSE_PORT: u16 = 34020;
+pub const DEFAULT_DIGEST_PIPE_NAME: &str = CATALOG_PIPE_NAME;
+pub const DEFAULT_DIGEST_SSE_BIND: &str = CATALOG_SSE_BIND;
+pub const DEFAULT_DIGEST_SSE_PORT: u16 = CATALOG_SSE_PORT;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,9 +27,9 @@ impl Default for DigestWebhookSpec {
             url: String::new(),
             enabled: false,
             events: vec![
-                "digest_ready".to_owned(),
-                "gc_completed".to_owned(),
-                "audit_completed".to_owned(),
+                "dev.maint.telemetry.digest.ready.v1".to_owned(),
+                "dev.maint.telemetry.gc.completed.v1".to_owned(),
+                "dev.maint.telemetry.audit.completed.v1".to_owned(),
             ],
             timeout_ms: 2_500,
         }
@@ -45,7 +50,7 @@ impl Default for OtlpEndpointSpec {
     fn default() -> Self {
         Self {
             id: String::new(),
-            url: "http://127.0.0.1:4318/v1/metrics".to_owned(),
+            url: DEFAULT_OTLP_ENDPOINT.to_owned(),
             enabled: false,
             bearer_env: String::new(),
             timeout_ms: 2_500,
@@ -163,10 +168,11 @@ impl DigestPushCfg {
             let low = url.to_ascii_lowercase();
             let valid_scheme = low.starts_with("https://")
                 || low.starts_with("http://127.0.0.1")
-                || low.starts_with("http://localhost");
+                || low.starts_with("http://localhost")
+                || low.starts_with("http://[::1]");
             if ep.enabled && !valid_scheme {
                 return Err(MaintError::InvalidConfig(format!(
-                    "otlp endpoint `{}` URL must use `https://` or loopback `http://127.0.0.1|localhost` (got `{url}`)",
+                    "otlp endpoint `{}` URL must use `https://` or loopback `http://127.0.0.1|localhost|[::1]` (got `{url}`)",
                     ep.id
                 )));
             }
@@ -219,7 +225,7 @@ impl Default for TelemetryDigestCfg {
             schema_discovery_enabled: true,
             compare_previous_period: true,
             scheduled_weekly_digest: false,
-            task_name: format!(r"\{}", super::catalog::TASK_WEEKLY_DIGEST),
+            task_name: format!(r"\{}", TASK_WEEKLY_DIGEST),
             push: DigestPushCfg::default(),
         }
     }
@@ -230,7 +236,7 @@ impl TelemetryDigestCfg {
     pub fn resolved_digest_task_name(&self) -> &str {
         let s = self.task_name.trim();
         if s.is_empty() {
-            r"\Maint-WeeklyDigest"
+            TASK_PATH_WEEKLY_DIGEST
         } else {
             s
         }

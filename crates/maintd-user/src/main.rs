@@ -249,7 +249,7 @@ fn run_windowless_maint_exec(exe_p: Option<&Path>, main_dir: &Path, bg_args: &[S
     }
     let Some(maint_exe) = exe_p
         .and_then(Path::parent)
-        .map(|d| d.join("maint.exe"))
+        .map(|d| d.join(maint_core::config::catalog::BIN_MAINT_EXE))
         .filter(|p| p.is_file())
     else {
         return 1;
@@ -296,13 +296,14 @@ fn main() {
         .root_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)));
+    let proxy_paths = maint_core::ProxySetupPaths::new(&root);
     let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
-        root.join("setup")
+        proxy_paths.setup_dir()
     } else {
         policy.resolved_proxy_setup_dir()
     };
-    let archive_dir = setup_dir.join("archive");
-    let tz_log = root.join("timezone-cascade.log");
+    let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+    let tz_log = proxy_paths.timezone_cascade_log();
 
     let mut ports_sig = ports_file_sig(&setup_dir);
     let mut ports_cfg_opt = maint_core::cached_ports_config(
@@ -392,12 +393,20 @@ fn main() {
         false,
     );
     let power_resumed_wake = create_named_event_or_exit(
-        &format!(r"Local\MaintUserPowerWake_{}", std::process::id()),
+        &format!(
+            "{}{}",
+            maint_core::config::catalog::IPC_EVENT_USER_POWER_WAKE_PREFIX,
+            std::process::id()
+        ),
         maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
         false,
     );
     let net_change_wake = create_named_event_or_exit(
-        &format!(r"Local\MaintUserNetChange_{}", std::process::id()),
+        &format!(
+            "{}{}",
+            maint_core::config::catalog::IPC_EVENT_USER_NET_CHANGE_PREFIX,
+            std::process::id()
+        ),
         maint_core::config::catalog::EVENT_USER_WAKE_FALLBACK,
         false,
     );
@@ -1271,7 +1280,7 @@ fn main() {
         );
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
             #[cfg(feature = "telemetry-digest")]
-            push_bus.maybe_refresh_digest(false, "scheduled_digest");
+            push_bus.maybe_refresh_digest(false, "dev.maint.telemetry.digest.ready.v1");
             #[cfg(feature = "telemetry-digest")]
             let (td_enabled, td_seq, td_ep, td_pipe) = push_bus.snapshot_meta();
             #[cfg(not(feature = "telemetry-digest"))]
@@ -1466,15 +1475,12 @@ fn compute_boot_adaptive_interval_sec(
     boot_spike_iv: u64,
     recommended_sec: u64,
 ) -> u64 {
-    if boot_spike_win_sec > 0 && up_sec_now <= boot_spike_win_sec {
-        if up_sec_now <= 300 {
-            boot_spike_iv.min(recommended_sec)
-        } else {
-            boot_spike_iv.saturating_mul(3).min(recommended_sec)
-        }
-    } else {
-        recommended_sec
-    }
+    maint_core::config::DaemonScheduleCfg::compute_boot_adaptive_interval_sec(
+        boot_spike_win_sec,
+        up_sec_now,
+        boot_spike_iv,
+        recommended_sec,
+    )
 }
 
 #[cfg(test)]

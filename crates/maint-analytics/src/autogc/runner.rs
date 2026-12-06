@@ -247,8 +247,9 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
         .out_dir_override
         .map(PathBuf::from)
         .unwrap_or_else(|| policy.resolved_output_dir());
-    let log_dir = out_dir.join("logs");
-    let rep_dir = out_dir.join("reports");
+    let outp = maint_core::OutPaths::new(&out_dir);
+    let log_dir = outp.logs_dir();
+    let rep_dir = outp.reports_dir();
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
 
@@ -422,7 +423,7 @@ fn run_auto_gc_inner(
     eff_autogc: &AutoGcCfg,
     out_dir: &Path,
     log_dir: &Path,
-    rep_dir: &Path,
+    _rep_dir: &Path,
     sw: Instant,
     op_id: &str,
     mode_str: &str,
@@ -1484,7 +1485,7 @@ fn run_auto_gc_inner(
         .filter(|c| matches!(c.category.as_str(), "UnindexedProject" | "OrphanBucket"))
         .count();
 
-    let sidecar_path = rep_dir.join("autogc-paths.json");
+    let sidecar_path = maint_core::OutPaths::new(out_dir).autogc_paths_json();
     write_atomic_utf8(&sidecar_path, &serde_json::to_string_pretty(&sidecar)?)?;
 
     let report = AutoGcReport {
@@ -1532,7 +1533,7 @@ fn run_auto_gc_inner(
             "dormantCount": dormant_items.len(),
         }),
         context_audit: ctx_summary,
-        sidecar_paths: "autogc-paths.json".to_owned(),
+        sidecar_paths: maint_core::config::catalog::FILE_AUTOGC_PATHS_JSON.to_owned(),
         timings_ms: json!({
             "lockWaitMs": lock_wait_ms,
             "scanZoneMs": scan_zone_ms,
@@ -1545,10 +1546,8 @@ fn run_auto_gc_inner(
         executed,
     };
 
-    write_atomic_utf8(
-        &rep_dir.join("autogc-latest.json"),
-        &serde_json::to_string(&report)?,
-    )?;
+    let outp = maint_core::OutPaths::new(out_dir);
+    write_atomic_utf8(&outp.autogc_latest_json(), &serde_json::to_string(&report)?)?;
 
     let dev_free_display = if dev_drv_opt.is_some() {
         format!("{dev_tag} 可用 **{:.2} GB**", r_after.unwrap_or(0.0))
@@ -1582,10 +1581,7 @@ fn run_auto_gc_inner(
             c.reason
         ));
     }
-    write_atomic_utf8(
-        &rep_dir.join("autogc-latest.md"),
-        &format!("{}\n", md.join("\n")),
-    )?;
+    write_atomic_utf8(&outp.autogc_latest_md(), &format!("{}\n", md.join("\n")))?;
 
     if !opts.dry_run && total_reclaimed_mb >= 0.1 {
         let log_leaf = log_file

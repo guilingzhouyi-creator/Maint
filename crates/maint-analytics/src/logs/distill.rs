@@ -40,8 +40,8 @@ pub fn invoke_maint_log_distill(
         std::fs::create_dir_all(&inc_dir)?;
     }
 
-    let idx_path = inc_dir.join("distill-index.json");
-    let s_idx_path = inc_dir.join("incidents-index.json");
+    let idx_path = inc_dir.join(maint_core::config::catalog::FILE_DISTILL_INDEX_JSON);
+    let s_idx_path = inc_dir.join(maint_core::config::catalog::FILE_INCIDENTS_INDEX_JSON);
     let adj_days = cfg.distill.adjacent_days;
     let Some(anom_rx) = compile_opt_regex(&cfg.distill.anomaly_regex) else {
         return Ok(DistillSummary {
@@ -226,7 +226,10 @@ pub fn invoke_maint_log_distill(
 
         // Pre-scan log directory (plus logs/archive), latest reports, and external sources once.
         let mut win_log_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
-        for scan_dir in [&log_dir, &log_dir.join("archive")] {
+        for scan_dir in [
+            &log_dir,
+            &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
+        ] {
             let Ok(rd) = std::fs::read_dir(scan_dir) else {
                 continue;
             };

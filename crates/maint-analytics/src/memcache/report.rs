@@ -18,12 +18,13 @@ pub fn build_maint_mem_cache_report(
     live_sample: Option<&Value>,
 ) -> Result<BuiltMemCacheReport> {
     let analytics = get_maint_mem_cache_analytics(out_dir, main_dir, hours, 12, live_sample)?;
-    let rep_dir = out_dir.join("reports");
+    let outp = maint_core::OutPaths::new(out_dir);
+    let rep_dir = outp.reports_dir();
     if !rep_dir.exists() {
         std::fs::create_dir_all(&rep_dir)?;
     }
-    let json_path = rep_dir.join("mem-cache-trend-latest.json");
-    let md_path = rep_dir.join("mem-cache-trend-latest.md");
+    let json_path = outp.memcache_trend_latest();
+    let md_path = outp.memcache_trend_latest_md();
     write_atomic_utf8(&json_path, &serde_json::to_string(&analytics)?)?;
 
     let s = &analytics.summary;
@@ -402,7 +403,7 @@ pub fn format_mem_cache_agent_summary(built: &BuiltMemCacheReport, out_dir: &Pat
             })
             .collect()
     };
-    let trend_p = out_dir.join("reports").join("runtime-trend.jsonl");
+    let trend_p = maint_core::OutPaths::new(out_dir).runtime_trend();
     let build = |h_n: usize, d_n: usize, drv_n: usize, sp_n: usize, ins_n: usize| -> String {
         let ins_v: Vec<&McInsight> = an.insights.iter().take(ins_n).collect();
         serde_json::to_string(&json!({

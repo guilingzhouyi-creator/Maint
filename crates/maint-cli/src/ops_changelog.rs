@@ -217,7 +217,7 @@ pub(crate) fn resolve_prev_binary_refs(
             }
         }
     }
-    let baseline_p = repo_root.join("benches").join("baseline.json");
+    let baseline_p = maint_core::RepoPaths::new(repo_root).baseline_json();
     if let Ok(base) = read_json_no_bom::<BaselineDoc>(&baseline_p) {
         for (name, val) in &base.binaries {
             if refs.contains_key(name) {

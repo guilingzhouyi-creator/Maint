@@ -34,7 +34,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     );
     assert!(notif.is_none());
 
-    // Standard profile dynamically exposes 10-tool surface (including maint_net_config and maint_config).
+    // Standard profile dynamically exposes 11-tool surface (including maint_net_config, maint_config, and maint_daemon_reload).
     let list_std = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         &home,
@@ -44,7 +44,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .as_ref()
         .and_then(|v| v.pointer("/result/tools"))
         .and_then(Value::as_array);
-    assert_eq!(tools_std.map_or(0, Vec::len), 10);
+    assert_eq!(tools_std.map_or(0, Vec::len), 11);
     assert!(tools_std.is_some_and(|arr| {
         arr.iter()
             .all(|t| t.pointer("/annotations/readOnlyHint").is_some())
@@ -116,7 +116,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     let effective = Policy::load_from_main_dir(&home).ok();
     assert!(effective.is_some_and(|policy| policy.network_profile.https_probe.enabled));
 
-    // Core profile reduces surface further to 6 tools.
+    // Core profile exposes 7 tools (including symmetric maint_rollback_plan alongside maint_apply_plan).
     let list_core = handle_jsonrpc_value_with_profile(
         &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
         &home,
@@ -129,7 +129,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
-        6
+        7
     );
 
     // Resources & Prompts work offline.
@@ -542,7 +542,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         Some(true)
     );
 
-    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (10 -> 11 tools).
+    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (11 -> 12 tools).
     let list_dyn = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":32,"method":"tools/list"}),
         &home,
@@ -552,7 +552,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .as_ref()
         .and_then(|v| v.pointer("/result/tools"))
         .and_then(Value::as_array);
-    assert_eq!(tools_dyn.map_or(0, Vec::len), 11);
+    assert_eq!(tools_dyn.map_or(0, Vec::len), 12);
     assert!(tools_dyn.is_some_and(|arr| {
         arr.iter()
             .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
@@ -1068,8 +1068,14 @@ fn mcp_extensions_readonly_probe_and_resource_notifications_work() {
         "id": 91,
         "result": { "structuredContent": { "ok": true, "dryRun": false } }
     });
-    let notifs =
-        collect_updated_resource_notifications(&req_mut, Some(&resp_mut), &out_dir, &sub, &mut seq);
+    let notifs = collect_updated_resource_notifications(
+        &req_mut,
+        Some(&resp_mut),
+        &home,
+        &out_dir,
+        &sub,
+        &mut seq,
+    );
     assert!(notifs.iter().any(|n| {
         n.pointer("/params/uri").and_then(Value::as_str) == Some("maint://reports/autogc-latest")
     }));
@@ -1110,4 +1116,263 @@ fn mcp_extensions_readonly_probe_and_resource_notifications_work() {
         Some(McpExposureProfile::Full),
     );
     assert!(probe_res.as_ref().and_then(|v| v.get("result")).is_some());
+}
+
+#[test]
+fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let reg = build_capability_registry(ProbeSnapshot {
+        maint_home: home.clone(),
+        home_source: "test".to_owned(),
+        out_dir: out_dir.clone(),
+        system_drive: "C:".to_owned(),
+        ..Default::default()
+    });
+    assert!(init_maint_home(&home, &reg, true).is_ok());
+
+    // Protocol negotiation defaults to 2025-11-25 and honors older client versions.
+    let init_latest = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        init_latest
+            .as_ref()
+            .and_then(|v| v.pointer("/result/protocolVersion"))
+            .and_then(Value::as_str),
+        Some("2025-11-25")
+    );
+    assert!(init_latest
+        .as_ref()
+        .and_then(|v| v.pointer("/result/capabilities/logging"))
+        .is_some());
+    assert!(init_latest
+        .as_ref()
+        .and_then(|v| v.pointer("/result/serverInfo/title"))
+        .and_then(Value::as_str)
+        .is_some());
+
+    let init_compat = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        init_compat
+            .as_ref()
+            .and_then(|v| v.pointer("/result/protocolVersion"))
+            .and_then(Value::as_str),
+        Some("2024-11-05")
+    );
+
+    // logging/setLevel validation
+    let log_ok = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":3,"method":"logging/setLevel","params":{"level":"warning"}}),
+        &home,
+        &out_dir,
+    );
+    assert!(log_ok.as_ref().and_then(|v| v.get("result")).is_some());
+    let log_bad = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":4,"method":"logging/setLevel","params":{"level":"verbose"}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        log_bad
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    // resources/templates/list and parameterized template read
+    let tmpl = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":5,"method":"resources/templates/list"}),
+        &home,
+        &out_dir,
+    );
+    assert!(tmpl
+        .as_ref()
+        .and_then(|v| v.pointer("/result/resourceTemplates"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty()));
+
+    let logs_tmpl = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"maint://reports/logs?hours=24"}}),
+        &home,
+        &out_dir,
+    );
+    assert!(logs_tmpl
+        .as_ref()
+        .and_then(|v| v.pointer("/result/contents/0/text"))
+        .and_then(Value::as_str)
+        .is_some());
+
+    // resources/subscribe rejects unknown URI with -32602
+    let bad_sub = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":7,"method":"resources/subscribe","params":{"uri":"maint://nonexistent/foo"}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        bad_sub
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    // Typed -32602 validation rejects wrong parameter types
+    let bad_type = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"maint_audit","arguments":{"noWsl":"yes"}}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        bad_type
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    let bad_prompt = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"maint_routine_checkup","arguments":{"scope":"Bogus"}}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        bad_prompt
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    // maint_reports(section="all") always contains ok=true matching outputSchema
+    let rep_all = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"maint_reports","arguments":{"kind":"logs","section":"all"}}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        rep_all
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Core profile includes symmetric maint_rollback_plan alongside maint_apply_plan
+    let core_tools = handle_jsonrpc_value_with_profile(
+        &json!({"jsonrpc":"2.0","id":11,"method":"tools/list"}),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Core),
+    );
+    assert!(core_tools
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_rollback_plan"))
+                && arr
+                    .iter()
+                    .all(|t| t.get("title").and_then(Value::as_str).is_some())
+        }));
+
+    // CLI-parity tools: maint_daemon_reload (dryRun), maint_token_ledger, maint_inspect(extensions, show)
+    let reload_dry = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"maint_daemon_reload","arguments":{}}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        reload_dry
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/dryRun"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let ledger_res = handle_jsonrpc_value_with_profile(
+        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"maint_token_ledger","arguments":{}}}),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        ledger_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Disable mutations and telemetry_digest: schemas narrow and telemetry resources disappear cleanly
+    let mut pol = Policy::load_from_main_dir(&home).unwrap_or_default();
+    pol.mcp.expose_mutation_tools = false;
+    pol.telemetry_digest.enabled = false;
+    assert!(write_atomic_utf8(
+        &home.join("config").join("policy.json"),
+        &serde_json::to_string_pretty(&pol).unwrap_or_default()
+    )
+    .is_ok());
+    let _ = maint_core::pool::global_policy_pool().force_reload(&home);
+
+    let ro_tools = handle_jsonrpc_value_with_profile(
+        &json!({"jsonrpc":"2.0","id":14,"method":"tools/list"}),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    let cfg_tool = ro_tools
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("maint_config"))
+        });
+    assert_eq!(
+        cfg_tool
+            .and_then(|t| t.pointer("/annotations/readOnlyHint"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(cfg_tool
+        .and_then(|t| t.pointer("/inputSchema/properties/action/enum"))
+        .and_then(Value::as_array)
+        .is_some_and(|e| !e.iter().any(|v| v.as_str() == Some("patch"))));
+
+    let res_list = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":15,"method":"resources/list"}),
+        &home,
+        &out_dir,
+    );
+    assert!(res_list
+        .as_ref()
+        .and_then(|v| v.pointer("/result/resources"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.iter().any(|r| {
+            r.get("uri")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("maint://telemetry/"))
+        })));
+
+    let digest_disabled = handle_jsonrpc_value(
+        &json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"maint_reports","arguments":{"kind":"digest"}}}),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        digest_disabled
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/enabled"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
 }

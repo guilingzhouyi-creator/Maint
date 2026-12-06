@@ -265,12 +265,7 @@ pub(super) fn wait_stop_resident_daemons(
         let procs = snapshot_process_names();
         let alive: Vec<u32> = procs
             .iter()
-            .filter(|p| {
-                matches!(
-                    p.name_lower.as_str(),
-                    "maintd-sys" | "maintd-sys.exe" | "maintd-user" | "maintd-user.exe"
-                )
-            })
+            .filter(|p| maint_win32::canonical_daemon_bin_name(&p.name_lower).is_some())
             .map(|p| p.pid)
             .collect();
         if alive.is_empty() {

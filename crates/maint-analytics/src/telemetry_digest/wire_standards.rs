@@ -34,17 +34,25 @@ fn openmetrics_unit_suffix(unit: &str) -> (&'static str, f64) {
     }
 }
 
+fn otlp_unit_str(unit: &str) -> &str {
+    match unit.trim() {
+        "GB" | "GiB" => "GiBy",
+        "MB" | "MiB" => "MiBy",
+        other => other,
+    }
+}
+
 /// Render [`MaintTelemetryDigestV1`] as CNCF OpenMetrics 1.0 exposition text (`application/openmetrics-text; version=1.0.0; charset=utf-8`).
 #[must_use]
 pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
     let mut out = String::with_capacity(4096);
     let wk = escape_label_value(&d.window.kind);
 
-    let _ = writeln!(out, "# TYPE maint_disk_gc_reclaimed_bytes counter");
+    let _ = writeln!(out, "# TYPE maint_disk_gc_reclaimed_bytes gauge");
     let _ = writeln!(out, "# UNIT maint_disk_gc_reclaimed_bytes bytes");
     let _ = writeln!(
         out,
-        "# HELP maint_disk_gc_reclaimed_bytes Total disk space reclaimed in window (bytes)."
+        "# HELP maint_disk_gc_reclaimed_bytes Disk space reclaimed in rolling window (bytes)."
     );
     for (vol, gb) in &d.domains.disk_gc.by_volume_gb {
         let bytes = (*gb * 1_073_741_824.0).round();
@@ -64,11 +72,11 @@ pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
         );
     }
 
-    let _ = writeln!(out, "# TYPE maint_disk_gc_lzx_saved_bytes counter");
+    let _ = writeln!(out, "# TYPE maint_disk_gc_lzx_saved_bytes gauge");
     let _ = writeln!(out, "# UNIT maint_disk_gc_lzx_saved_bytes bytes");
     let _ = writeln!(
         out,
-        "# HELP maint_disk_gc_lzx_saved_bytes Net bytes saved via WOF LZX compression."
+        "# HELP maint_disk_gc_lzx_saved_bytes Net bytes saved via WOF LZX compression in rolling window."
     );
     let _ = writeln!(
         out,
@@ -96,11 +104,11 @@ pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
         }
     }
 
-    let _ = writeln!(out, "# TYPE maint_memory_vram_reclaimed_bytes counter");
+    let _ = writeln!(out, "# TYPE maint_memory_vram_reclaimed_bytes gauge");
     let _ = writeln!(out, "# UNIT maint_memory_vram_reclaimed_bytes bytes");
     let _ = writeln!(
         out,
-        "# HELP maint_memory_vram_reclaimed_bytes RAM/VRAM reclaimed in window (bytes)."
+        "# HELP maint_memory_vram_reclaimed_bytes RAM/VRAM reclaimed in rolling window (bytes)."
     );
     let _ = writeln!(
         out,
@@ -136,10 +144,10 @@ pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
         );
     }
 
-    let _ = writeln!(out, "# TYPE maint_ai_requests counter");
+    let _ = writeln!(out, "# TYPE maint_ai_requests gauge");
     let _ = writeln!(
         out,
-        "# HELP maint_ai_requests Total tracked AI assistant API requests in window."
+        "# HELP maint_ai_requests Tracked AI assistant API requests in rolling window."
     );
     let _ = writeln!(
         out,
@@ -148,6 +156,7 @@ pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
     );
 
     let _ = writeln!(out, "# TYPE maint_ai_cost_usd gauge");
+    let _ = writeln!(out, "# UNIT maint_ai_cost_usd usd");
     let _ = writeln!(
         out,
         "# HELP maint_ai_cost_usd Aggregated AI token cost in USD."
@@ -162,24 +171,26 @@ pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
         if let Some(latest) = s.stats.latest {
             let sid = sanitize_metric_id(&s.id);
             let (om_unit, scale) = openmetrics_unit_suffix(&s.unit);
-            let mname = if om_unit == "1" {
+            let family_name = if om_unit == "1" {
                 format!("maint_series_{sid}")
             } else {
                 format!("maint_series_{sid}_{om_unit}")
             };
-            let om_type = if s.metric_kind == "cumulative" {
-                "counter"
+            let is_counter = s.metric_kind == "cumulative";
+            let om_type = if is_counter { "counter" } else { "gauge" };
+            let sample_name = if is_counter {
+                format!("{family_name}_total")
             } else {
-                "gauge"
+                family_name.clone()
             };
-            let _ = writeln!(out, "# TYPE {mname} {om_type}");
+            let _ = writeln!(out, "# TYPE {family_name} {om_type}");
             if om_unit != "1" {
-                let _ = writeln!(out, "# UNIT {mname} {om_unit}");
+                let _ = writeln!(out, "# UNIT {family_name} {om_unit}");
             }
-            let _ = writeln!(out, "# HELP {mname} {}", s.title);
+            let _ = writeln!(out, "# HELP {family_name} {}", s.title);
             let _ = writeln!(
                 out,
-                "{mname}{{window=\"{wk}\",domain=\"{}\"}} {:.4}",
+                "{sample_name}{{window=\"{wk}\",domain=\"{}\"}} {:.4}",
                 escape_label_value(&s.domain),
                 latest * scale
             );
@@ -197,22 +208,29 @@ fn otlp_attr(key: &str, val: &str) -> Value {
     })
 }
 
-fn curve_to_otlp_metric(s: &QuantitativeCurve, time_nano: &str, wk: &str) -> Value {
+fn curve_to_otlp_metric(
+    s: &QuantitativeCurve,
+    start_time_nano: &str,
+    time_nano: &str,
+    wk: &str,
+) -> Value {
     let latest_val = s.stats.latest.or(s.stats.mean).unwrap_or(0.0);
-    let dp = json!({
-        "attributes": [
-            otlp_attr("maint.window.kind", wk),
-            otlp_attr("maint.domain", &s.domain),
-            otlp_attr("maint.aggregation", &s.aggregation),
-        ],
-        "timeUnixNano": time_nano,
-        "asDouble": latest_val,
-    });
+    let unit = otlp_unit_str(&s.unit);
     if s.metric_kind == "cumulative" {
+        let dp = json!({
+            "attributes": [
+                otlp_attr("maint.window.kind", wk),
+                otlp_attr("maint.domain", &s.domain),
+                otlp_attr("maint.aggregation", &s.aggregation),
+            ],
+            "startTimeUnixNano": start_time_nano,
+            "timeUnixNano": time_nano,
+            "asDouble": latest_val,
+        });
         json!({
             "name": format!("maint.{}", s.id),
             "description": s.title,
-            "unit": s.unit,
+            "unit": unit,
             "sum": {
                 "dataPoints": [dp],
                 "aggregationTemporality": 2,
@@ -220,10 +238,19 @@ fn curve_to_otlp_metric(s: &QuantitativeCurve, time_nano: &str, wk: &str) -> Val
             }
         })
     } else {
+        let dp = json!({
+            "attributes": [
+                otlp_attr("maint.window.kind", wk),
+                otlp_attr("maint.domain", &s.domain),
+                otlp_attr("maint.aggregation", &s.aggregation),
+            ],
+            "timeUnixNano": time_nano,
+            "asDouble": latest_val,
+        });
         json!({
             "name": format!("maint.{}", s.id),
             "description": s.title,
-            "unit": s.unit,
+            "unit": unit,
             "gauge": {
                 "dataPoints": [dp],
             }
@@ -234,6 +261,11 @@ fn curve_to_otlp_metric(s: &QuantitativeCurve, time_nano: &str, wk: &str) -> Val
 /// Build an OpenTelemetry OTLP/HTTP JSON (`v1` `ExportMetricsServiceRequest`) payload cleanly without heavy proto crates.
 #[must_use]
 pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
+    let start_time_nano = chrono::DateTime::parse_from_rfc3339(&d.window.from_utc)
+        .ok()
+        .and_then(|dt| dt.timestamp_nanos_opt())
+        .unwrap_or(0)
+        .to_string();
     let time_nano = chrono::DateTime::parse_from_rfc3339(&d.generated_at_utc)
         .ok()
         .and_then(|dt| dt.timestamp_nanos_opt())
@@ -248,6 +280,7 @@ pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
             "sum": {
                 "dataPoints": [{
                     "attributes": [otlp_attr("maint.window.kind", wk)],
+                    "startTimeUnixNano": &start_time_nano,
                     "timeUnixNano": &time_nano,
                     "asDouble": d.kpis.disk_reclaimed_gb,
                 }],
@@ -262,8 +295,39 @@ pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
             "sum": {
                 "dataPoints": [{
                     "attributes": [otlp_attr("maint.window.kind", wk)],
+                    "startTimeUnixNano": &start_time_nano,
                     "timeUnixNano": &time_nano,
                     "asDouble": d.kpis.lzx_saved_gb,
+                }],
+                "aggregationTemporality": 1,
+                "isMonotonic": true,
+            }
+        }),
+        json!({
+            "name": "maint.memory_vram.reclaimed",
+            "description": "RAM/VRAM reclaimed in window",
+            "unit": "GiBy",
+            "sum": {
+                "dataPoints": [{
+                    "attributes": [otlp_attr("maint.window.kind", wk)],
+                    "startTimeUnixNano": &start_time_nano,
+                    "timeUnixNano": &time_nano,
+                    "asDouble": d.kpis.mem_vram_reclaimed_gb,
+                }],
+                "aggregationTemporality": 1,
+                "isMonotonic": true,
+            }
+        }),
+        json!({
+            "name": "maint.ai.requests",
+            "description": "Tracked AI assistant API requests in window",
+            "unit": "1",
+            "sum": {
+                "dataPoints": [{
+                    "attributes": [otlp_attr("maint.window.kind", wk)],
+                    "startTimeUnixNano": &start_time_nano,
+                    "timeUnixNano": &time_nano,
+                    "asInt": d.kpis.ai_requests.to_string(),
                 }],
                 "aggregationTemporality": 1,
                 "isMonotonic": true,
@@ -305,7 +369,7 @@ pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
     }
 
     for c in &d.curves {
-        metrics.push(curve_to_otlp_metric(c, &time_nano, wk));
+        metrics.push(curve_to_otlp_metric(c, &start_time_nano, &time_nano, wk));
     }
 
     json!({
@@ -336,45 +400,163 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://maint.local/schemas/telemetry-v1.schema.json",
         "title": "Maint Open Telemetry Wire Contracts v1",
-        "type": "object",
-        "properties": {
-            "snapshot": { "$ref": "#/$defs/MaintTelemetrySnapshotV1" },
-            "cloudEvent": { "$ref": "#/$defs/TelemetryCloudEventV1" }
-        },
+        "oneOf": [
+            { "$ref": "#/$defs/MaintTelemetrySnapshotV1" },
+            { "$ref": "#/$defs/TelemetryCloudEventV1" }
+        ],
         "$defs": {
+            "DigestKpisV1": {
+                "type": "object",
+                "required": [
+                    "diskReclaimedGb",
+                    "lzxSavedGb",
+                    "memVramReclaimedGb",
+                    "aiRequests",
+                    "aiCacheHitPct",
+                    "aiCostUsd"
+                ],
+                "properties": {
+                    "diskReclaimedGb": { "type": "number" },
+                    "diskDeltaPct": { "type": ["number", "null"] },
+                    "lzxSavedGb": { "type": "number" },
+                    "memVramReclaimedGb": { "type": "number" },
+                    "avgCopyHitPct": { "type": ["number", "null"] },
+                    "auditHealthyPct": { "type": ["number", "null"] },
+                    "aiRequests": { "type": "integer", "minimum": 0 },
+                    "aiCacheHitPct": { "type": "number" },
+                    "aiCostUsd": { "type": "number" },
+                    "aiCostDeltaPct": { "type": ["number", "null"] }
+                }
+            },
             "MaintTelemetrySnapshotV1": {
                 "type": "object",
-                "required": ["schemaVersion", "generatedAtUtc", "window", "kpis", "domains", "curves", "insights"],
+                "required": [
+                    "schemaVersion",
+                    "generatedAtUtc",
+                    "window",
+                    "kpis",
+                    "domains",
+                    "curves",
+                    "insights",
+                    "artifacts"
+                ],
                 "properties": {
                     "schemaVersion": { "type": "string", "const": "1.0" },
                     "generatedAtUtc": { "type": "string", "format": "date-time" },
-                    "window": { "type": "object" },
-                    "kpis": { "type": "object" },
+                    "window": {
+                        "type": "object",
+                        "required": ["kind", "label", "fromUtc", "toUtc", "bucket", "durationHours", "bucketKeys"],
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "label": { "type": "string" },
+                            "fromUtc": { "type": "string", "format": "date-time" },
+                            "toUtc": { "type": "string", "format": "date-time" },
+                            "prevFromUtc": { "type": "string", "format": "date-time" },
+                            "prevToUtc": { "type": "string", "format": "date-time" },
+                            "bucket": { "type": "string", "enum": ["hour", "day"] },
+                            "timezone": { "type": "string" },
+                            "tzOffsetMinutes": { "type": "integer" },
+                            "durationHours": { "type": "number" },
+                            "bucketKeys": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "kpis": { "$ref": "#/$defs/DigestKpisV1" },
                     "domains": {
                         "type": "object",
+                        "required": ["diskGc", "memoryCache", "auditHealth", "aiSessions"],
                         "properties": {
                             "diskGc": {
                                 "type": "object",
-                                "required": ["byVolumeGb", "volumeForecasts"]
+                                "required": ["runs", "reclaimedGb", "byVolumeGb", "volumeForecasts", "topCategories"]
                             },
-                            "memoryCache": { "type": "object" },
-                            "auditHealth": { "type": "object" },
-                            "aiSessions": { "type": "object" }
+                            "memoryCache": {
+                                "type": "object",
+                                "required": ["samples", "spikeEvents"]
+                            },
+                            "auditHealth": {
+                                "type": "object",
+                                "required": ["runs", "healthyRuns", "verdictBreakdown"]
+                            },
+                            "aiSessions": {
+                                "type": "object",
+                                "required": ["dataSource", "requests", "costUsd"]
+                            }
                         }
                     },
                     "curves": {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["id", "domain", "metricKind", "aggregation", "unit", "points", "stats"]
+                            "required": ["id", "title", "domain", "metricKind", "aggregation", "unit", "points", "stats"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "domain": { "type": "string" },
+                                "metricKind": { "type": "string" },
+                                "aggregation": { "type": "string" },
+                                "unit": { "type": "string" },
+                                "secondaryUnit": { "type": ["string", "null"] },
+                                "thresholds": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["label", "value", "severity"],
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "value": { "type": "number" },
+                                            "severity": { "type": "string" }
+                                        }
+                                    }
+                                },
+                                "points": { "type": "array" },
+                                "stats": { "type": "object" }
+                            }
                         }
                     },
-                    "insights": { "type": "array" }
+                    "insights": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["severity", "domain", "code", "message"]
+                        }
+                    },
+                    "artifacts": {
+                        "type": "object",
+                        "properties": {
+                            "snapshotJson": { "type": "string" },
+                            "markdownPath": { "type": "string" },
+                            "openmetricsPath": { "type": "string" },
+                            "otlpJsonPath": { "type": "string" },
+                            "pushStreamPath": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "TelemetryCloudEventDataV1": {
+                "type": "object",
+                "required": ["windowKind", "windowLabel", "kpis", "seriesIds", "deltaHighlights"],
+                "properties": {
+                    "windowKind": { "type": "string" },
+                    "windowLabel": { "type": "string" },
+                    "kpis": { "$ref": "#/$defs/DigestKpisV1" },
+                    "seriesIds": { "type": "array", "items": { "type": "string" } },
+                    "deltaHighlights": { "type": "array", "items": { "type": "string" } }
                 }
             },
             "TelemetryCloudEventV1": {
                 "type": "object",
-                "required": ["specversion", "id", "source", "type", "time", "datacontenttype", "maintseq", "data"],
+                "required": [
+                    "specversion",
+                    "id",
+                    "source",
+                    "type",
+                    "subject",
+                    "time",
+                    "datacontenttype",
+                    "dataschema",
+                    "maintseq",
+                    "data"
+                ],
                 "properties": {
                     "specversion": { "type": "string", "const": "1.0" },
                     "id": { "type": "string" },
@@ -383,9 +565,9 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                     "subject": { "type": "string" },
                     "time": { "type": "string", "format": "date-time" },
                     "datacontenttype": { "type": "string", "const": "application/json" },
-                    "dataschema": { "type": "string" },
+                    "dataschema": { "type": "string", "format": "uri-reference" },
                     "maintseq": { "type": "integer", "minimum": 1 },
-                    "data": { "type": "object" }
+                    "data": { "$ref": "#/$defs/TelemetryCloudEventDataV1" }
                 }
             }
         }
@@ -397,39 +579,117 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
 pub fn build_telemetry_asyncapi_3_0() -> String {
     format!(
         "asyncapi: '3.0.0'\n\
-         info:\n\
-         \x20 title: Maint Headless Telemetry Open Bus\n\
-         \x20 version: '{}'\n\
-         \x20 description: Zero-rendering Windows host telemetry kernel exposing CloudEvents v1.0, OpenMetrics 1.0, and OTLP/HTTP JSON.\n\
-         servers:\n\
-         \x20 loopbackSse:\n\
-         \x20   host: 127.0.0.1:34020\n\
-         \x20   protocol: http\n\
-         \x20 namedPipe:\n\
-         \x20   host: '\\\\\\\\.\\\\pipe\\\\MaintTelemetryV1'\n\
-         \x20   protocol: windows-named-pipe\n\
-         channels:\n\
-         \x20 telemetryStream:\n\
-         \x20   address: /v1/telemetry/stream\n\
-         \x20   messages:\n\
-         \x20     cloudEvent:\n\
-         \x20       $ref: '#/components/messages/TelemetryCloudEventV1'\n\
-         \x20 openmetricsScrape:\n\
-         \x20   address: /metrics\n\
-         \x20   messages:\n\
-         \x20     openmetrics:\n\
-         \x20       contentType: application/openmetrics-text; version=1.0.0; charset=utf-8\n\
-         \x20 otlpMetrics:\n\
-         \x20   address: /v1/otlp/metrics\n\
-         \x20   messages:\n\
-         \x20     otlpJson:\n\
-         \x20       contentType: application/json\n\
-         components:\n\
-         \x20 messages:\n\
-         \x20   TelemetryCloudEventV1:\n\
-         \x20     contentType: application/cloudevents+json\n\
-         \x20     payload:\n\
-         \x20       $ref: 'maint://telemetry/schema#/$defs/TelemetryCloudEventV1'\n",
+info:\n\
+  title: Maint Headless Telemetry Open Bus\n\
+  version: '{}'\n\
+  description: Zero-rendering Windows host telemetry kernel exposing CloudEvents v1.0, OpenMetrics 1.0, and OTLP/HTTP JSON.\n\
+servers:\n\
+  loopbackHttp:\n\
+    host: 127.0.0.1:34020\n\
+    protocol: http\n\
+    security:\n\
+      - $ref: '#/components/securitySchemes/bearerAuth'\n\
+  namedPipe:\n\
+    host: '\\\\.\\pipe\\MaintTelemetryV1'\n\
+    protocol: windows-named-pipe\n\
+channels:\n\
+  telemetryHealth:\n\
+    address: /v1/telemetry/health\n\
+    messages:\n\
+      health:\n\
+        contentType: application/json\n\
+  telemetrySnapshot:\n\
+    address: /v1/telemetry/snapshot\n\
+    messages:\n\
+      snapshot:\n\
+        $ref: '#/components/messages/MaintTelemetrySnapshotV1'\n\
+  telemetryDigest:\n\
+    address: /v1/telemetry/digest\n\
+    messages:\n\
+      snapshot:\n\
+        $ref: '#/components/messages/MaintTelemetrySnapshotV1'\n\
+  telemetrySeries:\n\
+    address: /v1/telemetry/series\n\
+    messages:\n\
+      series:\n\
+        contentType: application/json\n\
+  telemetryCurves:\n\
+    address: /v1/telemetry/curves\n\
+    messages:\n\
+      curves:\n\
+        contentType: application/json\n\
+  telemetrySchema:\n\
+    address: /v1/telemetry/schema\n\
+    messages:\n\
+      jsonSchema:\n\
+        contentType: application/schema+json\n\
+  telemetryAsyncApi:\n\
+    address: /v1/telemetry/asyncapi\n\
+    messages:\n\
+      asyncApiYaml:\n\
+        contentType: application/yaml\n\
+  telemetryStream:\n\
+    address: /v1/telemetry/stream\n\
+    messages:\n\
+      cloudEventSse:\n\
+        $ref: '#/components/messages/TelemetryCloudEventSseV1'\n\
+  namedPipeStream:\n\
+    address: '\\\\.\\pipe\\MaintTelemetryV1'\n\
+    servers:\n\
+      - $ref: '#/servers/namedPipe'\n\
+    messages:\n\
+      cloudEventNdjson:\n\
+        $ref: '#/components/messages/TelemetryCloudEventV1'\n\
+  openmetricsScrape:\n\
+    address: /metrics\n\
+    messages:\n\
+      openmetrics:\n\
+        contentType: application/openmetrics-text; version=1.0.0; charset=utf-8\n\
+  otlpMetrics:\n\
+    address: /v1/otlp/metrics\n\
+    messages:\n\
+      otlpJson:\n\
+        contentType: application/json\n\
+operations:\n\
+  receiveTelemetryStream:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/telemetryStream'\n\
+  receiveNamedPipeStream:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/namedPipeStream'\n\
+  queryTelemetrySnapshot:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/telemetrySnapshot'\n\
+  scrapeOpenMetrics:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/openmetricsScrape'\n\
+  scrapeOtlpMetrics:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/otlpMetrics'\n\
+components:\n\
+  securitySchemes:\n\
+    bearerAuth:\n\
+      type: http\n\
+      scheme: bearer\n\
+      description: Per-boot token stored in %LOCALAPPDATA%\\Maint\\state\\telemetry-push-token\n\
+  messages:\n\
+    MaintTelemetrySnapshotV1:\n\
+      contentType: application/json\n\
+      payload:\n\
+        $ref: '/v1/telemetry/schema#/$defs/MaintTelemetrySnapshotV1'\n\
+    TelemetryCloudEventV1:\n\
+      contentType: application/cloudevents+json\n\
+      payload:\n\
+        $ref: '/v1/telemetry/schema#/$defs/TelemetryCloudEventV1'\n\
+    TelemetryCloudEventSseV1:\n\
+      contentType: text/event-stream\n\
+      payload:\n\
+        $ref: '/v1/telemetry/schema#/$defs/TelemetryCloudEventV1'\n",
         env!("CARGO_PKG_VERSION")
     )
 }
