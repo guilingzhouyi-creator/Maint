@@ -35,7 +35,7 @@ use maint_win32::os_env::write_maint_event;
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
-    query_os_boot_and_uptime, stop_requested, take_wake_requested,
+    query_os_boot_and_uptime, request_stop, stop_requested, take_wake_requested,
 };
 #[cfg(test)]
 use maint_win32::tz_lookup::iana_to_windows_tz;
@@ -154,7 +154,9 @@ struct UserStateSnap<'a> {
     last_wake_utc: Option<&'a str>,
     unclean_restart_detected: bool,
     config_generation: u64,
+    ports_generation: u64,
     hot_reload_lkg: bool,
+    last_reload_error: Option<&'a str>,
     telemetry_digest_enabled: bool,
     telemetry_push_seq: u64,
     telemetry_push_endpoint: Option<String>,
@@ -195,8 +197,12 @@ struct UserStateRecord<'a> {
     unclean_restart_detected: bool,
     #[serde(rename = "configGeneration")]
     config_generation: u64,
+    #[serde(rename = "portsGeneration")]
+    ports_generation: u64,
     #[serde(rename = "hotReloadLkg")]
     hot_reload_lkg: bool,
+    #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
+    last_reload_error: Option<&'a str>,
     #[serde(rename = "telemetryDigestEnabled")]
     telemetry_digest_enabled: bool,
     #[serde(rename = "telemetryPushSeq")]
@@ -230,7 +236,9 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         last_wake_utc: snap.last_wake_utc,
         unclean_restart_detected: snap.unclean_restart_detected,
         config_generation: snap.config_generation,
+        ports_generation: snap.ports_generation,
         hot_reload_lkg: snap.hot_reload_lkg,
+        last_reload_error: snap.last_reload_error,
         telemetry_digest_enabled: snap.telemetry_digest_enabled,
         telemetry_push_seq: snap.telemetry_push_seq,
         telemetry_push_endpoint: snap.telemetry_push_endpoint.clone(),
@@ -524,6 +532,7 @@ fn main() {
     #[cfg(not(feature = "telemetry-digest"))]
     let push_meta = || -> (bool, u64, Option<String>, Option<String>) { (false, 0, None, None) };
     let mut https_probe = HttpsProbeRuntime::default();
+    let mut ports_generation: u64 = 1;
     let (td_enabled, td_seq, td_ep, td_pipe) = push_meta();
     write_user_state_snapshot(
         &state_path,
@@ -540,7 +549,9 @@ fn main() {
             last_wake_utc: None,
             unclean_restart_detected,
             config_generation: cfg_generation,
+            ports_generation,
             hot_reload_lkg,
+            last_reload_error: None,
             telemetry_digest_enabled: td_enabled,
             telemetry_push_seq: td_seq,
             telemetry_push_endpoint: td_ep,
@@ -642,13 +653,13 @@ fn main() {
             state_changed = true;
         }
 
+        let explicit_reload = std::mem::take(&mut reload_requested);
         let reload_iv = policy.hot_reload.resolved_check_interval_sec();
-        if policy.hot_reload.enabled
-            && (reload_requested || last_cfg_poll.elapsed().as_secs() >= reload_iv)
+        if explicit_reload
+            || (policy.hot_reload.enabled && last_cfg_poll.elapsed().as_secs() >= reload_iv)
         {
             last_cfg_poll = Instant::now();
-            let snap_res = if reload_requested {
-                reload_requested = false;
+            let snap_res = if explicit_reload {
                 global_policy_pool().force_reload(&main_dir)
             } else {
                 global_policy_pool().snapshot_for(&main_dir)
@@ -671,10 +682,16 @@ fn main() {
                         );
                         last_reload_err = Some(err_s.clone());
                     }
+                    if explicit_reload {
+                        state_changed = true;
+                    }
                 } else {
                     last_reload_err = None;
                 }
-                if snap.generation != cfg_generation || cur_ports_sig != ports_sig {
+                if snap.generation != cfg_generation
+                    || cur_ports_sig != ports_sig
+                    || explicit_reload
+                {
                     let prev_up = upstream_port;
                     let prev_active = proxy_active;
                     let prev_env = env_cascade_enabled;
@@ -687,6 +704,7 @@ fn main() {
                         )
                         .ok();
                         ports_sig = cur_ports_sig;
+                        ports_generation = ports_generation.saturating_add(1);
                     }
                     (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
                         c.resolve_proxy_ports(
@@ -1357,7 +1375,9 @@ fn main() {
                     last_wake_utc: last_wake_utc.as_deref(),
                     unclean_restart_detected,
                     config_generation: cfg_generation,
+                    ports_generation,
                     hot_reload_lkg,
+                    last_reload_error: last_reload_err.as_deref(),
                     telemetry_digest_enabled: td_enabled,
                     telemetry_push_seq: td_seq,
                     telemetry_push_endpoint: td_ep,
@@ -1413,7 +1433,7 @@ fn main() {
         }
         let wait_ms = https_probe.clamp_wait(wait_ms);
         let _keep_eco_qos = &eco_qos;
-        let wait_rc = NamedEvent::wait_any(
+        match NamedEvent::wait_any(
             &[
                 &stop_ev,
                 &wake_ev,
@@ -1422,13 +1442,21 @@ fn main() {
                 &net_change_wake,
             ],
             wait_ms,
-        );
-        if wait_rc == Some(1) {
-            external_wake_requested = true;
-        } else if wait_rc == Some(2) {
-            reload_requested = true;
-        } else if wait_rc == Some(4) {
-            net_change_requested = true;
+        ) {
+            Some(0) => {
+                request_stop();
+                break;
+            }
+            Some(1) => {
+                external_wake_requested = true;
+            }
+            Some(2) => {
+                reload_requested = true;
+            }
+            Some(4) => {
+                net_change_requested = true;
+            }
+            _ => {}
         }
     }
 
@@ -1488,7 +1516,9 @@ fn main() {
             last_wake_utc: last_wake_utc.as_deref(),
             unclean_restart_detected,
             config_generation: cfg_generation,
+            ports_generation,
             hot_reload_lkg,
+            last_reload_error: last_reload_err.as_deref(),
             telemetry_digest_enabled: td_enabled,
             telemetry_push_seq: td_seq,
             telemetry_push_endpoint: td_ep,

@@ -273,15 +273,15 @@ pub fn winhttp_post_json(
     )
 }
 
-fn winhttp_request_with_policy_and_body(
-    method: &str,
+fn send_winhttp_get_and_receive(
     url: &str,
+    method: &str,
     proxy_host_port: Option<&str>,
     extra_headers: Option<&str>,
     request_body: Option<&[u8]>,
     timeout_ms: i32,
     policy: &HttpClientPolicyCfg,
-) -> Result<HttpResponse> {
+) -> Result<(u32, WinHttpHandle, WinHttpHandle)> {
     if policy.session_pool_max > 0 {
         set_winhttp_session_pool_max_entries(policy.session_pool_max);
     }
@@ -381,15 +381,18 @@ fn winhttp_request_with_policy_and_body(
             std::ptr::null_mut(),
         );
     }
+    Ok((status_code, conn, req))
+}
 
-    let mut body = Vec::new();
-    let max_body = if policy.max_response_bytes > 0 {
-        policy.max_response_bytes.clamp(4096, 16 * 1024 * 1024)
-    } else {
-        2 * 1024 * 1024
-    };
+fn read_winhttp_body_into(
+    req: &WinHttpHandle,
+    url: &str,
+    max_bytes: usize,
+    mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<usize> {
     let mut scratch = global_io_buffer_pool().acquire();
     let scratch_cap = scratch.len().max(1);
+    let mut total = 0usize;
     loop {
         let mut avail = 0u32;
         // SAFETY: queries chunk byte size ready to read.
@@ -405,12 +408,13 @@ fn winhttp_request_with_policy_and_body(
         if avail == 0 {
             break;
         }
-        let to_read = (avail as usize)
-            .min(scratch_cap)
-            .min(max_body.saturating_sub(body.len()));
-        if to_read == 0 {
-            break;
+        let remaining = max_bytes.saturating_sub(total);
+        if remaining == 0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "WinHTTP response from {url} exceeded max size limit ({max_bytes} bytes)"
+            )));
         }
+        let to_read = (avail as usize).min(scratch_cap).min(remaining);
         let mut downloaded = 0u32;
         // SAFETY: `scratch` holds at least `to_read` writable bytes.
         if unsafe {
@@ -434,13 +438,105 @@ fn winhttp_request_with_policy_and_body(
         if n == 0 {
             break;
         }
-        body.extend_from_slice(&scratch[..n]);
+        total = total.saturating_add(n);
+        sink(&scratch[..n])?;
     }
+    Ok(total)
+}
+
+fn winhttp_request_with_policy_and_body(
+    method: &str,
+    url: &str,
+    proxy_host_port: Option<&str>,
+    extra_headers: Option<&str>,
+    request_body: Option<&[u8]>,
+    timeout_ms: i32,
+    policy: &HttpClientPolicyCfg,
+) -> Result<HttpResponse> {
+    let (status_code, _conn, req) = send_winhttp_get_and_receive(
+        url,
+        method,
+        proxy_host_port,
+        extra_headers,
+        request_body,
+        timeout_ms,
+        policy,
+    )?;
+    let mut body = Vec::new();
+    let max_body = if policy.max_response_bytes > 0 {
+        policy.max_response_bytes.clamp(4096, 16 * 1024 * 1024)
+    } else {
+        2 * 1024 * 1024
+    };
+    let _ = read_winhttp_body_into(&req, url, max_body, |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })?;
 
     Ok(HttpResponse {
         status: status_code,
         body,
     })
+}
+
+/// Stream an HTTPS GET response directly to `dest_path` (atomic temp + rename) and return `(http_status, sha256_hex)`.
+pub fn winhttp_download_to_file(
+    url: &str,
+    dest_path: &std::path::Path,
+    proxy_host_port: Option<&str>,
+    extra_headers: Option<&str>,
+    timeout_ms: i32,
+    max_bytes: usize,
+    policy: &HttpClientPolicyCfg,
+) -> Result<(u32, String)> {
+    use std::io::Write as _;
+    if !url.trim().to_ascii_lowercase().starts_with("https://") {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing non-HTTPS release download URL: {url}"
+        )));
+    }
+    let (status_code, _conn, req) = send_winhttp_get_and_receive(
+        url,
+        "GET",
+        proxy_host_port,
+        extra_headers,
+        None,
+        timeout_ms,
+        policy,
+    )?;
+    if !(200..300).contains(&status_code) {
+        return Err(MaintError::ExternalCommand {
+            cmd: format!("GET {url}"),
+            exit_code: status_code as i32,
+            stderr: format!("HTTP status {status_code}"),
+        });
+    }
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = dest_path.with_extension("dl-tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .map_err(|source| MaintError::IoPath {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    let res = read_winhttp_body_into(&req, url, max_bytes.max(4096), |chunk| f.write_all(chunk));
+    let flush_res = f.sync_all();
+    drop(f);
+    if let Err(err) = res.and_then(|_| flush_res.map_err(MaintError::from)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let (sha_hex, _) = maint_core::sha256_hex_file(&tmp_path)?;
+    std::fs::rename(&tmp_path, dest_path).map_err(|source| MaintError::IoPath {
+        path: dest_path.to_path_buf(),
+        source,
+    })?;
+    Ok((status_code, sha_hex))
 }
 
 /// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) for a specific domain.

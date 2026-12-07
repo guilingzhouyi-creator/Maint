@@ -179,6 +179,10 @@ pub const REL_LIB_DIR: &str = DIR_LIB;
 pub const REL_RELEASES_DIR: &str = DIR_RELEASES;
 pub const REL_BACKUP_ROOT: &str = DIR_BACKUP;
 pub const REL_LAST_GOOD_BACKUP: &str = r".deploy-backup\last-good";
+pub const REL_PURGATORY_BACKUP: &str = r".deploy-backup\purgatory";
+pub const REL_DEPLOY_GENERATIONS_DIR: &str = r".deploy-backup\generations";
+pub const FILE_ROLLBACK_META_JSON: &str = "snapshot-meta.json";
+pub const FILE_AGENT_CATALOG_DEF_EXT: &str = ".sha256";
 
 pub const REL_BUILD_MANIFEST: &str = r"bin\maint-build-manifest.json";
 pub const REL_POLICY_JSON: &str = r"config\policy.json";

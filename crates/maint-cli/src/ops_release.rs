@@ -851,22 +851,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         Some(run_deploy(&DeployOpts {
             source_bin_dir: Some(bundle_bin),
             target_home: target_home.clone(),
-            out_dir_override: None,
-            site_overlay_dir: None,
             git_commit_msg: Some(format!("chore(prod): deploy v{next_ver}")),
-            include_devmem_bridge: false,
-            optimize_dev_drive_defender: false,
-            cleanup_legacy_shims: false,
-            install_tasks: false,
-            include_elevated_tasks: false,
-            with_statistics: false,
-            without_statistics: false,
-            run_bench: false,
-            rollback: false,
-            force_restart_daemons: false,
-            no_auto_rollback: false,
-            ignore_pending_reboot: false,
-            dry_run: false,
+            ..Default::default()
         })?)
     } else {
         None

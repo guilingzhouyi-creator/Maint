@@ -481,6 +481,8 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         }
         Cmd::Deploy {
             source_bin_dir,
+            from_archive,
+            from_release,
             target,
             site_overlay_dir,
             git_commit_msg,
@@ -493,12 +495,15 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             without_statistics,
             run_bench,
             rollback,
+            rollback_gen,
             force_restart_daemons,
             no_auto_rollback,
             ignore_pending_reboot,
         } => {
             let rep = run_deploy(&DeployOpts {
                 source_bin_dir,
+                from_archive,
+                from_release,
                 target_home: target.unwrap_or_else(|| main_dir.to_owned()),
                 out_dir_override,
                 site_overlay_dir,
@@ -512,6 +517,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 without_statistics,
                 run_bench,
                 rollback,
+                rollback_gen,
                 force_restart_daemons,
                 no_auto_rollback,
                 ignore_pending_reboot,

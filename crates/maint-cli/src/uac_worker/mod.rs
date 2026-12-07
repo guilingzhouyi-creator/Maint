@@ -89,6 +89,10 @@ pub struct UacPlan {
     pub notify_hot_reload: bool,
     #[serde(rename = "backupDir", default)]
     pub backup_dir: Option<String>,
+    #[serde(rename = "rollbackKeepGenerations", default)]
+    pub rollback_keep_generations: usize,
+    #[serde(rename = "isRollback", default)]
+    pub is_rollback: bool,
     #[serde(rename = "installTasks")]
     pub install_tasks: bool,
     #[serde(rename = "installElevatedTasks")]
@@ -285,13 +289,30 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
 
     apply_tasks_and_restart(&plan, &main_dir, &policy, &mut executed, &mut errors);
     if plan.notify_hot_reload {
-        let usr_ok = maint_win32::sync::NamedEvent::signal_existing(
-            policy.hot_reload.resolved_user_reload_event(),
-        );
-        let sys_ok = maint_win32::sync::NamedEvent::signal_existing(
-            policy.hot_reload.resolved_sys_reload_event(),
-        );
-        executed.push(format!("HotReload:user={usr_ok},sys={sys_ok}"));
+        match maint_win32::trigger_daemon_reload_and_verify(&main_dir, &out_dir) {
+            Ok(rep) => {
+                let ok = rep
+                    .get("ok")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                executed.push(format!("HotReload:verified={ok}"));
+                if !ok {
+                    let msg = rep
+                        .get("errors")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "daemon hot-reload verification failed".to_owned());
+                    errors.push(format!("HotReload verify failed: {msg}"));
+                }
+            }
+            Err(e) => errors.push(format!("HotReload verify failed: {e}")),
+        }
     }
     apply_manual_note_and_git(&plan, &main_dir, &policy, &mut executed, &mut errors);
 
@@ -313,6 +334,102 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     })
 }
 
+fn copy_dir_recursive_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let p = ent.path();
+        let target = dst.join(ent.file_name());
+        if ent.file_type()?.is_dir() {
+            copy_dir_recursive_plain(&p, &target)?;
+        } else if ent.file_type()?.is_file() {
+            fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_ledger_append_only_rel(rel: &Path) -> bool {
+    let s = rel
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    s == maint_core::config::catalog::REL_DEPLOYMENT_LEDGER.to_ascii_lowercase()
+        || s == r"releases\readme.md"
+}
+
+fn rotate_last_good_into_generations(
+    bdir: &Path,
+    main_dir: &Path,
+    keep_gens: usize,
+) -> Option<String> {
+    let cur_maint = bdir
+        .join(maint_core::config::catalog::REL_BIN_DIR)
+        .join(maint_core::config::catalog::BIN_MAINT_EXE);
+    if !cur_maint.is_file() {
+        return None;
+    }
+    let live_maint = main_dir
+        .join(maint_core::config::catalog::REL_BIN_DIR)
+        .join(maint_core::config::catalog::BIN_MAINT_EXE);
+    let snap_sha = maint_core::sha256_hex_file(&cur_maint).ok().map(|x| x.0);
+    let live_sha = maint_core::sha256_hex_file(&live_maint).ok().map(|x| x.0);
+    // When redeploying the exact same binary hash already occupying `last-good`, keep existing `last-good`
+    // only if we already saved the prior generation; archiving always preserves distinct binaries.
+    let gens_root = main_dir.join(maint_core::config::catalog::REL_DEPLOY_GENERATIONS_DIR);
+    let snap_ver = read_json_no_bom::<serde_json::Value>(
+        &bdir.join(maint_core::config::catalog::REL_BUILD_MANIFEST),
+    )
+    .ok()
+    .and_then(|v| {
+        v.get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+    .unwrap_or_else(|| "unknown".to_owned());
+    let stamp = maint_core::utc_compact_iso_stamp();
+    let gen_name = format!("{stamp}-v{snap_ver}");
+    let gen_dir = gens_root.join(&gen_name);
+
+    let duplicate_latest = fs::read_dir(&gens_root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .any(|e| {
+            let p = e
+                .path()
+                .join(maint_core::config::catalog::REL_BIN_DIR)
+                .join(maint_core::config::catalog::BIN_MAINT_EXE);
+            snap_sha.is_some() && maint_core::sha256_hex_file(&p).ok().map(|x| x.0) == snap_sha
+        });
+
+    let archived = if keep_gens > 1 && (!duplicate_latest || snap_sha != live_sha) {
+        if copy_dir_recursive_plain(bdir, &gen_dir).is_ok() {
+            Some(gen_name)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Ok(rd) = fs::read_dir(&gens_root) {
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        let excess = dirs.len().saturating_sub(keep_gens);
+        for stale in dirs.into_iter().take(excess) {
+            let _ = fs::remove_dir_all(stale);
+        }
+    }
+    archived
+}
+
 fn sync_plan_files_and_reload(
     plan: &UacPlan,
     main_dir: &Path,
@@ -322,9 +439,7 @@ fn sync_plan_files_and_reload(
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
-    let purgatory_dir = main_dir
-        .join(maint_core::config::catalog::REL_BACKUP_ROOT)
-        .join("purgatory");
+    let purgatory_dir = main_dir.join(maint_core::config::catalog::REL_PURGATORY_BACKUP);
     let backup_root = plan
         .backup_dir
         .as_deref()
@@ -332,11 +447,27 @@ fn sync_plan_files_and_reload(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     if let Some(ref bdir) = backup_root {
+        if !plan.is_rollback {
+            let keep_gens = if plan.rollback_keep_generations > 0 {
+                plan.rollback_keep_generations
+            } else {
+                policy.deploy_pipeline.resolved_rollback_keep_generations()
+            };
+            if let Some(gen_name) = rotate_last_good_into_generations(bdir, main_dir, keep_gens) {
+                executed.push(format!("BackupGenerationArchived:{gen_name}"));
+            }
+            if bdir.is_dir() {
+                let _ = fs::remove_dir_all(bdir);
+            }
+        }
         let _ = fs::create_dir_all(bdir);
         for sp in &plan.sync_pairs {
             let dst = PathBuf::from(expand_env_vars(&sp.dst));
             if dst.is_file() {
                 if let Ok(rel) = dst.strip_prefix(main_dir) {
+                    if is_ledger_append_only_rel(rel) {
+                        continue;
+                    }
                     let bdst = bdir.join(rel);
                     if let Some(par) = bdst.parent() {
                         let _ = fs::create_dir_all(par);
@@ -345,6 +476,15 @@ fn sync_plan_files_and_reload(
                 }
             }
         }
+        let meta = serde_json::json!({
+            "opId": plan.op_id,
+            "capturedAtUtc": maint_core::now_iso_utc(),
+            "mainDir": main_dir.display().to_string(),
+        });
+        let _ = write_atomic_utf8(
+            &bdir.join(maint_core::config::catalog::FILE_ROLLBACK_META_JSON),
+            &format!("{meta}\n"),
+        );
         executed.push(format!("BackupSnapshot:{}", bdir.display()));
     }
     for sp in &plan.sync_pairs {

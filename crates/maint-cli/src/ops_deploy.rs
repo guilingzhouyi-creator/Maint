@@ -7,26 +7,32 @@ use crate::uac_worker::{
     UacPlan,
 };
 use maint_analytics::discovery::probe_capabilities;
-use maint_core::capabilities::init_maint_home;
+use maint_core::capabilities::{build_upgrade_ssot_files, init_maint_home};
 use maint_core::config::{catalog, expand_env_vars};
 use maint_core::discovery::resolve_out_dir_from_home;
-use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
+use maint_core::sync::{
+    extract_zip_archive_safe, read_json_no_bom, read_utf8_no_bom, write_atomic_utf8,
+    ZipExtractLimits,
+};
 use maint_core::{
     append_deployment_ledger_jsonl, extract_version_section, find_repo_root_near,
     parse_deployment_ledger, render_deployments_index_markdown,
     rewrite_unresolvable_doc_links_for_doc, rewrite_unresolvable_doc_links_for_prod,
     sha256_hex_file, DeploymentLedgerEntry, MaintError, SemVer3, TempSandboxDir,
 };
-use maint_win32::hidden_command;
+use maint_win32::network_win::winhttp_request_with_policy;
+use maint_win32::{hidden_command, winhttp_download_to_file};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct DeployOpts {
     pub source_bin_dir: Option<PathBuf>,
+    pub from_archive: Option<PathBuf>,
+    pub from_release: Option<String>,
     pub target_home: PathBuf,
     pub out_dir_override: Option<PathBuf>,
     pub site_overlay_dir: Option<PathBuf>,
@@ -40,6 +46,7 @@ pub(crate) struct DeployOpts {
     pub without_statistics: bool,
     pub run_bench: bool,
     pub rollback: bool,
+    pub rollback_gen: Option<String>,
     pub force_restart_daemons: bool,
     pub no_auto_rollback: bool,
     pub ignore_pending_reboot: bool,
@@ -264,6 +271,16 @@ fn run_verify_prod_out_of_process(
     })
 }
 
+fn is_rollback_skipped_rel(rel: &Path) -> bool {
+    let s = rel
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    s == catalog::REL_DEPLOYMENT_LEDGER.to_ascii_lowercase()
+        || s == r"releases\readme.md"
+        || s == catalog::FILE_ROLLBACK_META_JSON.to_ascii_lowercase()
+}
+
 fn collect_backup_sync_pairs(
     backup_root: &Path,
     cur_dir: &Path,
@@ -277,6 +294,9 @@ fn collect_backup_sync_pairs(
             collect_backup_sync_pairs(backup_root, &p, target_home, out)?;
         } else if p.is_file() {
             if let Ok(rel) = p.strip_prefix(backup_root) {
+                if is_rollback_skipped_rel(rel) {
+                    continue;
+                }
                 out.push(SyncPair {
                     src: p.display().to_string(),
                     dst: target_home.join(rel).display().to_string(),
@@ -287,6 +307,50 @@ fn collect_backup_sync_pairs(
     Ok(())
 }
 
+fn resolve_rollback_snapshot_dir(
+    target_home: &Path,
+    gen_opt: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let Some(raw) = gen_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(target_home.join(catalog::REL_LAST_GOOD_BACKUP));
+    };
+    let valid_chars = raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid_chars || raw.contains("..") {
+        return Err(
+            MaintError::InvalidConfig(format!("unsafe rollback generation id `{raw}`")).into(),
+        );
+    }
+    let gens_root = target_home.join(catalog::REL_DEPLOY_GENERATIONS_DIR);
+    let exact = gens_root.join(raw);
+    if exact.is_dir() {
+        return Ok(exact);
+    }
+    if let Ok(rd) = fs::read_dir(&gens_root) {
+        let mut matched: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&raw.to_ascii_lowercase())
+            })
+            .map(|e| e.path())
+            .collect();
+        matched.sort();
+        if let Some(last) = matched.pop() {
+            return Ok(last);
+        }
+    }
+    Err(MaintError::InvalidConfig(format!(
+        "rollback generation `{raw}` not found under {}",
+        gens_root.display()
+    ))
+    .into())
+}
+
 fn record_deploy_audit(target_home: &Path, out_dir_override: Option<&Path>, row: &Value) {
     let eff_out_dir = resolve_out_dir_from_home(target_home, out_dir_override);
     let audit_path = eff_out_dir.join(catalog::REL_DEPLOY_AUDIT_LOG);
@@ -295,13 +359,14 @@ fn record_deploy_audit(target_home: &Path, out_dir_override: Option<&Path>, row:
         .append_capped(row);
 }
 
-/// Restore the last-good deployment snapshot from `<target_home>\.deploy-backup\last-good`.
+/// Restore the last-good deployment snapshot from `<target_home>\.deploy-backup\last-good` (or `--rollback-gen`).
 pub(crate) fn run_deploy_rollback(
     target_home: &Path,
     out_dir_override: Option<&Path>,
+    gen_opt: Option<&str>,
     dry_run: bool,
 ) -> anyhow::Result<DeployReport> {
-    let last_good_dir = target_home.join(catalog::REL_LAST_GOOD_BACKUP);
+    let last_good_dir = resolve_rollback_snapshot_dir(target_home, gen_opt)?;
     let backup_maint = last_good_dir.join(catalog::REL_BIN_DIR).join("maint.exe");
     if !backup_maint.is_file() {
         return Err(MaintError::InvalidConfig(format!(
@@ -327,6 +392,93 @@ pub(crate) fn run_deploy_rollback(
         .map(|s| s.policy)
         .unwrap_or_default();
     let has_resident_daemons = detect_resident_daemons(target_home, &pol_cfg);
+
+    let _rollback_ledger_td: Option<TempSandboxDir> = if !dry_run {
+        let cur_ver = read_json_no_bom::<Value>(&target_home.join(catalog::REL_BUILD_MANIFEST))
+            .ok()
+            .and_then(|v| {
+                v.get("version")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+        if let Ok(restored_mv) =
+            read_json_no_bom::<Value>(&last_good_dir.join(catalog::REL_BUILD_MANIFEST))
+        {
+            if let (Some(ver), Some(files_obj)) = (
+                restored_mv.get("version").and_then(Value::as_str),
+                restored_mv.get("files").and_then(Value::as_object),
+            ) {
+                let mut artifact_shas = BTreeMap::new();
+                for (k, v) in files_obj {
+                    if let Some(s) = v.get("sha256").and_then(Value::as_str) {
+                        artifact_shas.insert(k.clone(), s.to_owned());
+                    }
+                }
+                let src_commit = restored_mv
+                    .get("gitCommit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let entry = DeploymentLedgerEntry {
+                    schema: 1,
+                    deployed_at_utc: maint_core::now_iso_utc(),
+                    op_id: op_id.clone(),
+                    previous_deployed_version: cur_ver,
+                    version: ver.to_owned(),
+                    source_git_commit: src_commit,
+                    git_tag: format!("v{ver}"),
+                    toolchain: restored_mv
+                        .get("toolchain")
+                        .and_then(Value::as_str)
+                        .unwrap_or(detect_target_toolchain())
+                        .to_owned(),
+                    target_home: target_home.display().to_string(),
+                    restart_daemons: has_resident_daemons,
+                    artifact_sha256s: artifact_shas,
+                    dossier_file: format!("v{ver}.md"),
+                };
+                if let Ok(td) = TempSandboxDir::create("maint_rb_ledger") {
+                    let existing =
+                        read_utf8_no_bom(&target_home.join(catalog::REL_DEPLOYMENT_LEDGER))
+                            .unwrap_or_default();
+                    if let Ok(next_ledger) = append_deployment_ledger_jsonl(&existing, &entry) {
+                        if let Ok(parsed) = parse_deployment_ledger(&next_ledger) {
+                            let idx_md = render_deployments_index_markdown(&parsed);
+                            let sl = td.path().join("deployments.jsonl");
+                            let si = td.path().join("README.md");
+                            if write_atomic_utf8(&sl, &next_ledger).is_ok()
+                                && write_atomic_utf8(&si, &idx_md).is_ok()
+                            {
+                                sync_pairs.push(SyncPair {
+                                    src: sl.display().to_string(),
+                                    dst: target_home
+                                        .join(catalog::REL_DEPLOYMENT_LEDGER)
+                                        .display()
+                                        .to_string(),
+                                });
+                                sync_pairs.push(SyncPair {
+                                    src: si.display().to_string(),
+                                    dst: target_home
+                                        .join(r"releases\README.md")
+                                        .display()
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Some(td)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let plan = UacPlan {
         schema: 2,
         op_id: op_id.clone(),
@@ -335,6 +487,7 @@ pub(crate) fn run_deploy_rollback(
         restart_daemons: has_resident_daemons,
         notify_hot_reload: false,
         backup_dir: None,
+        is_rollback: true,
         sync_pairs,
         ..Default::default()
     };
@@ -439,25 +592,236 @@ pub(crate) fn run_deploy_rollback(
     })
 }
 
+fn parse_github_owner_repo(repo_url: &str) -> Option<(String, String)> {
+    let clean = repo_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    let rest = clean.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    (!owner.is_empty() && !repo.is_empty()).then(|| (owner.to_owned(), repo.to_owned()))
+}
+
+fn verify_archive_sha256_sidecar(archive_path: &Path) -> anyhow::Result<()> {
+    let sidecar = PathBuf::from(format!("{}.sha256", archive_path.display()));
+    if !sidecar.is_file() {
+        return Ok(());
+    }
+    let raw = read_utf8_no_bom(&sidecar)?;
+    let expected = raw
+        .split_whitespace()
+        .next()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            MaintError::InvalidConfig(format!("invalid SHA-256 sidecar: {}", sidecar.display()))
+        })?;
+    let (actual, _) = sha256_hex_file(archive_path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(MaintError::InvalidConfig(format!(
+            "archive SHA-256 mismatch for {}: expected {expected}, got {actual}",
+            archive_path.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn locate_extracted_bin_dir(root: &Path) -> anyhow::Result<PathBuf> {
+    if root.join(catalog::BIN_MAINT_EXE).is_file() {
+        return Ok(root.to_path_buf());
+    }
+    let direct_bin = root.join(catalog::REL_BIN_DIR);
+    if direct_bin.join(catalog::BIN_MAINT_EXE).is_file() {
+        return Ok(direct_bin);
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                if p.join(catalog::BIN_MAINT_EXE).is_file() {
+                    return Ok(p);
+                }
+                let nested_bin = p.join(catalog::REL_BIN_DIR);
+                if nested_bin.join(catalog::BIN_MAINT_EXE).is_file() {
+                    return Ok(nested_bin);
+                }
+            }
+        }
+    }
+    Err(MaintError::InvalidConfig(format!(
+        "extracted archive {} missing bin\\{}",
+        root.display(),
+        catalog::BIN_MAINT_EXE
+    ))
+    .into())
+}
+
+fn prepare_release_source_dir(
+    tag_or_latest: &str,
+    target_home: &Path,
+    pol_cfg: &maint_core::Policy,
+    stage_parent: &Path,
+) -> anyhow::Result<PathBuf> {
+    let repo_url = pol_cfg.deploy_pipeline.resolved_release_repo_url();
+    let (owner, repo) = parse_github_owner_repo(repo_url).ok_or_else(|| {
+        MaintError::InvalidConfig(format!("unsupported release repository URL: {repo_url}"))
+    })?;
+    let tag_clean = tag_or_latest.trim();
+    let api_url = if tag_clean.eq_ignore_ascii_case("latest") {
+        format!("https://api.github.com/repos/{owner}/{repo}/releases/latest")
+    } else {
+        let norm_tag = if tag_clean.starts_with('v') {
+            tag_clean.to_owned()
+        } else {
+            format!("v{tag_clean}")
+        };
+        format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{norm_tag}")
+    };
+    let proxy = pol_cfg
+        .network_profile
+        .enabled
+        .then(|| {
+            maint_core::cached_ports_config(&target_home.join(catalog::REL_PORTS_JSON))
+                .ok()
+                .and_then(|c| {
+                    c.roles
+                        .get(&pol_cfg.network_profile.upstream_role)
+                        .map(|r| r.port)
+                })
+                .filter(|&p| p > 0)
+                .map(|p| format!("127.0.0.1:{p}"))
+        })
+        .flatten();
+    let hdrs = "Accept: application/vnd.github+json\r\nUser-Agent: Maint-Updater/1.0";
+    let resp = winhttp_request_with_policy(
+        "GET",
+        &api_url,
+        proxy.as_deref(),
+        Some(hdrs),
+        15_000,
+        &pol_cfg.network_profile.http_client,
+    )?;
+    if !(200..300).contains(&resp.status) {
+        return Err(MaintError::ExternalCommand {
+            cmd: format!("GET {api_url}"),
+            exit_code: resp.status as i32,
+            stderr: String::from_utf8_lossy(&resp.body).into_owned(),
+        }
+        .into());
+    }
+    let rel_json: Value = serde_json::from_slice(&resp.body)?;
+    let assets = rel_json
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            MaintError::InvalidConfig("GitHub release missing assets list".to_owned())
+        })?;
+    let zip_asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.ends_with("-win64.zip"))
+        })
+        .ok_or_else(|| {
+            MaintError::InvalidConfig("GitHub release missing `-win64.zip` asset".to_owned())
+        })?;
+    let zip_name = zip_asset
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("maint-release.zip");
+    let zip_url = zip_asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MaintError::InvalidConfig("ZIP asset missing download URL".to_owned()))?;
+
+    let zip_path = stage_parent.join(zip_name);
+    let dl_hdr = "User-Agent: Maint-Updater/1.0\r\nAccept: application/octet-stream";
+    let (_, actual_sha) = winhttp_download_to_file(
+        zip_url,
+        &zip_path,
+        proxy.as_deref(),
+        Some(dl_hdr),
+        60_000,
+        64 * 1024 * 1024,
+        &pol_cfg.network_profile.http_client,
+    )?;
+
+    if let Some(sha_asset) = assets.iter().find(|a| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n == format!("{zip_name}.sha256"))
+    }) {
+        if let Some(sha_url) = sha_asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+        {
+            let sha_path = stage_parent.join(format!("{zip_name}.sha256"));
+            let _ = winhttp_download_to_file(
+                sha_url,
+                &sha_path,
+                proxy.as_deref(),
+                Some("User-Agent: Maint-Updater/1.0"),
+                15_000,
+                16 * 1024,
+                &pol_cfg.network_profile.http_client,
+            )?;
+            verify_archive_sha256_sidecar(&zip_path)?;
+        }
+    } else if actual_sha.is_empty() {
+        return Err(MaintError::InvalidConfig("downloaded ZIP SHA-256 empty".to_owned()).into());
+    }
+    Ok(zip_path)
+}
+
 /// Native single-bundle zero-test, zero-debug deployer replacing `deploy-prod.ps1`.
 pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
-    if opts.rollback {
+    if opts.rollback || opts.rollback_gen.is_some() {
         return run_deploy_rollback(
             &opts.target_home,
             opts.out_dir_override.as_deref(),
+            opts.rollback_gen.as_deref(),
             opts.dry_run,
         );
     }
     let os_ready = maint_win32::query_os_readiness_telemetry();
-    let (deploy_warnings, _) =
+    let (mut deploy_warnings, _) =
         evaluate_pending_reboot_guard(os_ready.pending_reboot, false, opts.ignore_pending_reboot);
 
+    let pol_cfg = maint_core::global_policy_pool()
+        .snapshot_for(&opts.target_home)
+        .map(|s| s.policy)
+        .unwrap_or_default();
+
+    let _archive_stage_td: Option<TempSandboxDir>;
     let cur_exe = std::env::current_exe()?;
-    let source_bin_dir = opts
-        .source_bin_dir
-        .clone()
-        .or_else(|| cur_exe.parent().map(Path::to_path_buf))
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve source binary directory"))?;
+    let source_bin_dir = if let Some(ref tag_or_latest) = opts.from_release {
+        let td = TempSandboxDir::create("maint_release_dl")?;
+        let zip_p =
+            prepare_release_source_dir(tag_or_latest, &opts.target_home, &pol_cfg, td.path())?;
+        let unpack_dir = td.path().join("unpacked");
+        let _ = extract_zip_archive_safe(&zip_p, &unpack_dir, ZipExtractLimits::default())?;
+        let bin_dir = locate_extracted_bin_dir(&unpack_dir)?;
+        _archive_stage_td = Some(td);
+        bin_dir
+    } else if let Some(ref archive_path) = opts.from_archive {
+        verify_archive_sha256_sidecar(archive_path)?;
+        let td = TempSandboxDir::create("maint_archive_unpack")?;
+        let unpack_dir = td.path().join("unpacked");
+        let _ = extract_zip_archive_safe(archive_path, &unpack_dir, ZipExtractLimits::default())?;
+        let bin_dir = locate_extracted_bin_dir(&unpack_dir)?;
+        _archive_stage_td = Some(td);
+        bin_dir
+    } else {
+        _archive_stage_td = None;
+        opts.source_bin_dir
+            .clone()
+            .or_else(|| cur_exe.parent().map(Path::to_path_buf))
+            .ok_or_else(|| anyhow::anyhow!("cannot resolve source binary directory"))?
+    };
     if !source_bin_dir.is_dir() {
         return Err(MaintError::InvalidConfig(format!(
             "missing source binary directory: {}",
@@ -466,10 +830,6 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         .into());
     }
 
-    let pol_cfg = maint_core::global_policy_pool()
-        .snapshot_for(&opts.target_home)
-        .map(|s| s.policy)
-        .unwrap_or_default();
     let cleanup_legacy =
         opts.cleanup_legacy_shims || pol_cfg.deploy_pipeline.cleanup_legacy_shims_default;
 
@@ -818,6 +1178,20 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                     .to_string(),
             });
         }
+    } else {
+        let mut cap = probe_capabilities(Some(stage_dir), opts.out_dir_override.as_deref());
+        cap.maint_home = opts.target_home.display().to_string();
+        if cap.out_dir.trim().is_empty() {
+            cap.out_dir = maint_core::config::DEFAULT_OUT_DIR.to_owned();
+        }
+        let ssot_plan = build_upgrade_ssot_files(stage_dir, &opts.target_home, &cap)?;
+        for (rel_dst, staged_src) in ssot_plan.staged_files {
+            sync_pairs.push(SyncPair {
+                src: staged_src.display().to_string(),
+                dst: opts.target_home.join(rel_dst).display().to_string(),
+            });
+        }
+        deploy_warnings.extend(ssot_plan.warnings);
     }
 
     if let Some(ref ov_dir) = opts.site_overlay_dir {
@@ -908,6 +1282,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             || opts.force_restart_daemons
             || !pol_cfg.deploy_pipeline.skip_daemon_restart_on_config_only);
     let notify_hot_reload = has_resident_daemons && !need_restart;
+    let effective_install_tasks = opts.install_tasks
+        || (binaries_changed && pol_cfg.deploy_pipeline.reconcile_tasks_on_binary_upgrade);
+    let effective_elevated_tasks =
+        opts.include_elevated_tasks || (effective_install_tasks && pol_cfg.network_profile.enabled);
     let mut git_commits = Vec::new();
     if opts.target_home.join(".git").exists() {
         if let Some(ref msg) = opts.git_commit_msg {
@@ -992,8 +1370,10 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         restart_daemons: need_restart,
         notify_hot_reload,
         backup_dir: backup_dir_opt,
-        install_tasks: opts.install_tasks,
-        install_elevated_tasks: opts.include_elevated_tasks,
+        rollback_keep_generations: pol_cfg.deploy_pipeline.resolved_rollback_keep_generations(),
+        is_rollback: false,
+        install_tasks: effective_install_tasks,
+        install_elevated_tasks: effective_elevated_tasks,
         install_digest_task: opts.with_statistics && !opts.without_statistics,
         sync_pairs,
         remove_files,
@@ -1015,6 +1395,14 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             verify: None,
             warnings: deploy_warnings,
         });
+    }
+
+    let eff_out_dir =
+        resolve_out_dir_from_home(&opts.target_home, opts.out_dir_override.as_deref());
+    if binaries_changed {
+        deploy_warnings.extend(crate::ops_migrate::checkpoint_canonical_wal_stores(
+            &eff_out_dir,
+        ));
     }
 
     let plan_path = std::env::temp_dir().join(format!("maint_uac_deploy_{stamp}.json"));
@@ -1040,15 +1428,60 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     };
     let _ = fs::remove_file(&plan_path);
     let _ = fs::remove_file(plan_path.with_extension("done"));
-    let uac = uac_res?;
-    if !uac.ok {
-        return Err(MaintError::ExternalCommand {
-            cmd: "uac-batch(deploy)".to_owned(),
-            exit_code: 1,
-            stderr: uac.errors.join("; "),
+
+    let can_auto_rollback = !opts.no_auto_rollback
+        && pol_cfg.deploy_pipeline.auto_rollback_on_verify_fail
+        && opts
+            .target_home
+            .join(catalog::REL_LAST_GOOD_BACKUP)
+            .join(catalog::REL_BIN_DIR)
+            .join("maint.exe")
+            .is_file();
+
+    let uac = match uac_res {
+        Ok(u) if u.ok => u,
+        Ok(u) => {
+            let err_msg = u.errors.join("; ");
+            let rb_ok = can_auto_rollback
+                && run_deploy_rollback(
+                    &opts.target_home,
+                    opts.out_dir_override.as_deref(),
+                    None,
+                    false,
+                )
+                .is_ok();
+            record_deploy_audit(
+                &opts.target_home,
+                opts.out_dir_override.as_deref(),
+                &json!({
+                    "schema": 1,
+                    "ts": maint_core::now_iso_utc(),
+                    "opId": op_id,
+                    "action": "deploy_uac_error",
+                    "version": maint_ver.to_string(),
+                    "rolledBack": rb_ok,
+                    "errors": err_msg,
+                }),
+            );
+            return Err(MaintError::ExternalCommand {
+                cmd: "uac-batch(deploy)".to_owned(),
+                exit_code: 1,
+                stderr: format!("{err_msg} (autoRollback={rb_ok})"),
+            }
+            .into());
         }
-        .into());
-    }
+        Err(e) => {
+            if can_auto_rollback {
+                let _ = run_deploy_rollback(
+                    &opts.target_home,
+                    opts.out_dir_override.as_deref(),
+                    None,
+                    false,
+                );
+            }
+            return Err(e.into());
+        }
+    };
 
     if cleanup_legacy {
         let shim_dir = opts
@@ -1073,14 +1506,31 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     {
         Ok(o) if o.status.success() => {}
         Ok(o) => {
+            let stderr_s = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+            let rb_ok = can_auto_rollback
+                && run_deploy_rollback(
+                    &opts.target_home,
+                    opts.out_dir_override.as_deref(),
+                    None,
+                    false,
+                )
+                .is_ok();
             return Err(maint_core::error::MaintError::ExternalCommand {
                 cmd: format!("{} schema audit", deployed_maint.display()),
                 exit_code: o.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                stderr: format!("{stderr_s} (autoRollback={rb_ok})"),
             }
             .into());
         }
         Err(e) => {
+            if can_auto_rollback {
+                let _ = run_deploy_rollback(
+                    &opts.target_home,
+                    opts.out_dir_override.as_deref(),
+                    None,
+                    false,
+                );
+            }
             return Err(maint_core::error::MaintError::Io(e).into());
         }
     }
@@ -1108,7 +1558,13 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .join(catalog::REL_BIN_DIR)
             .join("maint.exe")
             .is_file()
-        && run_deploy_rollback(&opts.target_home, opts.out_dir_override.as_deref(), false).is_ok()
+        && run_deploy_rollback(
+            &opts.target_home,
+            opts.out_dir_override.as_deref(),
+            None,
+            false,
+        )
+        .is_ok()
     {
         rolled_back = true;
     }

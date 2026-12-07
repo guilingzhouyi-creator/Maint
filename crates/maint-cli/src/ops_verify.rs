@@ -632,23 +632,28 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         );
     }
 
-    // 6. Resident daemons, MCP serve, and log report compactness
+    // 6. Resident daemons, runtime version parity, purgatory process check, MCP serve, and logs
     if opts.expect_daemons {
         let dmn = run_cmd_capture(&maint_exe, &["--home", &home_str, "daemon", "status"]);
-        let pol_net_enabled = maint_core::global_policy_pool()
-            .snapshot_for(home)
-            .is_ok_and(|s| s.policy.network_profile.enabled);
+        let pol_snap = maint_core::global_policy_pool().snapshot_for(home).ok();
+        let pol_net_enabled = pol_snap
+            .as_ref()
+            .is_some_and(|s| s.policy.network_profile.enabled);
+        let verify_runtime_ver = pol_snap
+            .as_ref()
+            .is_none_or(|s| s.policy.deploy_pipeline.verify_runtime_daemon_version);
         let expect_sys = opts.expect_network_proxy || pol_net_enabled;
-        let dmn_ok = dmn.as_ref().is_ok_and(|(c, txt)| {
-            *c == 0
-                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
-                    let user_ok =
-                        v.pointer("/userDaemon/mutexAlive").and_then(Value::as_bool) == Some(true);
-                    let sys_ok = !expect_sys
-                        || v.pointer("/sysDaemon/mutexAlive").and_then(Value::as_bool)
-                            == Some(true);
-                    user_ok && sys_ok
-                })
+        let dmn_val = dmn.as_ref().ok().and_then(|(c, txt)| {
+            (*c == 0)
+                .then(|| serde_json::from_str::<Value>(txt.trim()).ok())
+                .flatten()
+        });
+        let dmn_ok = dmn_val.as_ref().is_some_and(|v| {
+            let user_ok =
+                v.pointer("/userDaemon/mutexAlive").and_then(Value::as_bool) == Some(true);
+            let sys_ok = !expect_sys
+                || v.pointer("/sysDaemon/mutexAlive").and_then(Value::as_bool) == Some(true);
+            user_ok && sys_ok
         });
         check(
             dmn_ok,
@@ -659,6 +664,56 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                     .to_owned()
             },
         );
+        if let Some(ref dv) = dmn_val {
+            let no_purg_daemons = dv
+                .get("purgatoryDaemons")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            check(
+                no_purg_daemons,
+                "Resident daemon (maintd-user/maintd-sys) is still executing from .deploy-backup\\purgatory (.old-sync)".to_owned(),
+            );
+            let u_lkg = dv
+                .pointer("/userDaemon/snapshot/hotReloadLkg")
+                .and_then(Value::as_bool)
+                == Some(true);
+            let s_lkg = expect_sys
+                && dv
+                    .pointer("/sysDaemon/snapshot/hotReloadLkg")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            check(
+                !u_lkg && !s_lkg,
+                "Resident daemon reports hotReloadLkg=true after deploy/verify".to_owned(),
+            );
+            if verify_runtime_ver {
+                if let Some(expected_ver) = manifest_version {
+                    let expected_str = expected_ver.to_string();
+                    let u_ver = dv
+                        .pointer("/userDaemon/snapshot/version")
+                        .and_then(Value::as_str);
+                    check(
+                        u_ver == Some(expected_str.as_str()),
+                        format!(
+                            "Running userDaemon version `{:?}` mismatches deployed `{expected_str}`",
+                            u_ver
+                        ),
+                    );
+                    if expect_sys {
+                        let s_ver = dv
+                            .pointer("/sysDaemon/snapshot/version")
+                            .and_then(Value::as_str);
+                        check(
+                            s_ver == Some(expected_str.as_str()),
+                            format!(
+                                "Running sysDaemon version `{:?}` mismatches deployed `{expected_str}`",
+                                s_ver
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";

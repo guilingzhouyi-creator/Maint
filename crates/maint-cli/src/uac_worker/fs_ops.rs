@@ -226,8 +226,11 @@ pub(super) fn wait_stop_resident_daemons(
     let poll_ms = dp.resolved_daemon_stop_poll_ms().max(50);
     let max_wait_ms = dp.resolved_daemon_stop_wait_ms().max(1000);
     let kill_after_ms = dp.resolved_daemon_force_kill_after_ms();
+    let purgatory_dir = bin_dir
+        .parent()
+        .map(|home| home.join(maint_core::config::catalog::REL_PURGATORY_BACKUP));
 
-    // Respect active AutoGC briefly before tearing down user daemon.
+    // Respect active AutoGC lock and transient `--bg-*` workers within bounded drain budget.
     let gc_grace_iters = 10u32;
     for _ in 0..gc_grace_iters {
         if !autogc_lock_is_alive(out_dir) {
@@ -235,8 +238,21 @@ pub(super) fn wait_stop_resident_daemons(
         }
         std::thread::sleep(std::time::Duration::from_millis(poll_ms));
     }
+    if dp.drain_bg_workers_on_deploy {
+        if let Some(home_dir) = bin_dir.parent() {
+            let drain_iters = (dp.resolved_drain_wait_ms() / poll_ms).max(1) as u32;
+            for _ in 0..drain_iters {
+                let snap = maint_win32::discover_resident_daemons(home_dir, policy);
+                if snap.bg_worker_pids.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+            }
+        }
+    }
 
-    // 1. Signal clean in-process shutdown via NamedEvent first.
+    // 1. Signal clean in-process shutdown via NamedEvent first and wait before calling Task Scheduler Stop,
+    //    because IRegisteredTask::Stop immediately hard-terminates active task processes.
     let _ = maint_win32::sync::NamedEvent::signal_existing(
         policy.network_profile.resolved_sys_stop_event(),
     );
@@ -254,22 +270,33 @@ pub(super) fn wait_stop_resident_daemons(
     {
         tasks.insert(0, st);
     }
-    for tn in tasks {
-        let _ = stop_scheduled_task(tn);
-    }
 
     let max_attempts = (max_wait_ms / poll_ms).max(1) as u32;
-    let kill_attempt = (kill_after_ms / poll_ms).max(1) as u32;
+    let task_stop_attempt = ((kill_after_ms.min(1800)) / poll_ms).max(4) as u32;
+    let kill_attempt = ((kill_after_ms / poll_ms) as u32).max(task_stop_attempt + 2);
+    let mut task_stopped_once = false;
     let mut terminated_once = false;
     for attempt in 0..max_attempts {
         let procs = snapshot_process_names();
         let alive: Vec<u32> = procs
             .iter()
             .filter(|p| maint_win32::canonical_daemon_bin_name(&p.name_lower).is_some())
+            .filter(|p| {
+                let cmd = maint_win32::query_process_command_line(p.pid)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                !cmd.contains("--bg-exec") && !cmd.contains("--bg-doh-nudge")
+            })
             .map(|p| p.pid)
             .collect();
         if alive.is_empty() {
             break;
+        }
+        if !task_stopped_once && attempt >= task_stop_attempt {
+            task_stopped_once = true;
+            for tn in &tasks {
+                let _ = stop_scheduled_task(tn);
+            }
         }
         if !terminated_once && attempt >= kill_attempt {
             terminated_once = true;
@@ -284,6 +311,12 @@ pub(super) fn wait_stop_resident_daemons(
         bin_dir,
         std::time::Duration::from_secs(60),
     );
+    if let Some(ref pdir) = purgatory_dir {
+        let _ = maint_core::sync::sweep_stale_sync_artifacts_in(
+            pdir,
+            std::time::Duration::from_secs(1),
+        );
+    }
 }
 
 /// Start supervisor and user resident daemons via scheduled tasks and verify processes appear.

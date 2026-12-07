@@ -35,7 +35,8 @@ use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
-    query_os_boot_and_uptime, query_power_transition, stop_requested, take_wake_requested,
+    query_os_boot_and_uptime, query_power_transition, request_stop, stop_requested,
+    take_wake_requested,
 };
 use maint_win32::tz_lookup::{
     query_current_windows_tz, read_tz_sync_request, set_windows_tz, write_tz_sync_request,
@@ -163,7 +164,9 @@ struct SysStateSnap<'a> {
     last_mem_rescue_utc: Option<&'a str>,
     mem_rescue_count: u32,
     config_generation: u64,
+    ports_generation: u64,
     hot_reload_lkg: bool,
+    last_reload_error: Option<&'a str>,
     telemetry: &'a UsnTelemetryBatch,
 }
 
@@ -204,8 +207,12 @@ struct SysStateRecord<'a> {
     mem_rescue_count: u32,
     #[serde(rename = "configGeneration")]
     config_generation: u64,
+    #[serde(rename = "portsGeneration")]
+    ports_generation: u64,
     #[serde(rename = "hotReloadLkg")]
     hot_reload_lkg: bool,
+    #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
+    last_reload_error: Option<&'a str>,
     #[serde(rename = "systemUsnJournalId")]
     system_usn_journal_id: Option<u64>,
     #[serde(rename = "systemUsnNext")]
@@ -247,7 +254,9 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         last_mem_rescue_utc: snap.last_mem_rescue_utc,
         mem_rescue_count: snap.mem_rescue_count,
         config_generation: snap.config_generation,
+        ports_generation: snap.ports_generation,
         hot_reload_lkg: snap.hot_reload_lkg,
+        last_reload_error: snap.last_reload_error,
         system_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
         system_usn_next: snap.telemetry.usn_journal.map(|u| u.next_usn),
         system_usn_lowest_valid: snap.telemetry.usn_journal.map(|u| u.lowest_valid_usn),
@@ -259,6 +268,14 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     write_daemon_state_json(path, &rec);
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SysWaitOutcome {
+    stop: bool,
+    reload: bool,
+    mem_rescue: bool,
+    tz_sync: bool,
+}
+
 fn wait_sys_events(
     stop_ev: &NamedEvent,
     wake_ev: &NamedEvent,
@@ -266,15 +283,28 @@ fn wait_sys_events(
     mem_rescue_ev: &NamedEvent,
     tz_sync_ev: &NamedEvent,
     timeout_ms: u32,
-) -> (bool, bool, bool) {
+) -> SysWaitOutcome {
     match NamedEvent::wait_any(
         &[stop_ev, wake_ev, reload_ev, mem_rescue_ev, tz_sync_ev],
         timeout_ms,
     ) {
-        Some(2) => (true, false, false),
-        Some(3) => (false, true, false),
-        Some(4) => (false, false, true),
-        _ => (false, false, false),
+        Some(0) => SysWaitOutcome {
+            stop: true,
+            ..Default::default()
+        },
+        Some(2) => SysWaitOutcome {
+            reload: true,
+            ..Default::default()
+        },
+        Some(3) => SysWaitOutcome {
+            mem_rescue: true,
+            ..Default::default()
+        },
+        Some(4) => SysWaitOutcome {
+            tz_sync: true,
+            ..Default::default()
+        },
+        _ => SysWaitOutcome::default(),
     }
 }
 
@@ -708,6 +738,7 @@ fn main() {
     }
     let mut last_wake_utc: Option<String> = None;
     let mut usn_tracker = UsnDirtyTracker::new();
+    let mut ports_generation: u64 = 1;
     let mut last_usn_micro = Instant::now();
     const USN_MICRO_POLL_SEC: u64 = 20;
     let init_telem = usn_tracker.collect(&policy.resolved_system_drive());
@@ -734,7 +765,9 @@ fn main() {
             last_mem_rescue_utc: None,
             mem_rescue_count: 0,
             config_generation: cfg_generation,
+            ports_generation,
             hot_reload_lkg,
+            last_reload_error: None,
             telemetry: &init_telem,
         },
     );
@@ -768,10 +801,16 @@ fn main() {
                         );
                         last_reload_err = Some(err_s.clone());
                     }
+                    if explicit_reload {
+                        state_changed = true;
+                    }
                 } else {
                     last_reload_err = None;
                 }
-                if snap.generation != cfg_generation || cur_ports_sig != ports_sig {
+                if snap.generation != cfg_generation
+                    || cur_ports_sig != ports_sig
+                    || explicit_reload
+                {
                     let prev_up = upstream_port;
                     let prev_br = bridge_port;
                     let prev_en = bridge_enabled;
@@ -783,6 +822,7 @@ fn main() {
                         )
                         .ok();
                         ports_sig = cur_ports_sig;
+                        ports_generation = ports_generation.saturating_add(1);
                     }
                     (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
                         c.resolve_proxy_ports(
@@ -832,6 +872,7 @@ fn main() {
                         stable_hits = 0;
                     }
                     state_changed = true;
+                    let _ = doh_wake_ev.signal();
                     usn_tracker.record_event(
                         maint_win32::KernelEventKind::ConfigHotReload,
                         cfg_generation.min(u32::MAX as u64) as u32,
@@ -896,7 +937,9 @@ fn main() {
                             last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
                             mem_rescue_count,
                             config_generation: cfg_generation,
+                            ports_generation,
                             hot_reload_lkg,
+                            last_reload_error: last_reload_err.as_deref(),
                             telemetry: &telem,
                         },
                     );
@@ -916,7 +959,7 @@ fn main() {
             }
             let idle_wait_ms =
                 stable_poll_ms.min(idle_usn_sec.saturating_mul(1000).min(u32::MAX as u64) as u32);
-            (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
+            let wait_out = wait_sys_events(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
@@ -924,6 +967,13 @@ fn main() {
                 &tz_sync_ev,
                 idle_wait_ms,
             );
+            if wait_out.stop {
+                request_stop();
+                break;
+            }
+            reload_requested = wait_out.reload;
+            mem_rescue_requested = wait_out.mem_rescue;
+            tz_sync_requested = wait_out.tz_sync;
             continue;
         }
         let generic_upstream_fallbacks = generic_upstream_fallbacks_cached();
@@ -982,7 +1032,9 @@ fn main() {
                         last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
                         mem_rescue_count,
                         config_generation: cfg_generation,
+                        ports_generation,
                         hot_reload_lkg,
+                        last_reload_error: last_reload_err.as_deref(),
                         telemetry: &telem,
                     },
                 );
@@ -999,7 +1051,7 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
+            let wait_out = wait_sys_events(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
@@ -1007,6 +1059,13 @@ fn main() {
                 &tz_sync_ev,
                 stable_poll_ms,
             );
+            if wait_out.stop {
+                request_stop();
+                break;
+            }
+            reload_requested = wait_out.reload;
+            mem_rescue_requested = wait_out.mem_rescue;
+            tz_sync_requested = wait_out.tz_sync;
             continue;
         }
 
@@ -1216,7 +1275,9 @@ fn main() {
                         last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
                         mem_rescue_count,
                         config_generation: cfg_generation,
+                        ports_generation,
                         hot_reload_lkg,
+                        last_reload_error: last_reload_err.as_deref(),
                         telemetry: &telem,
                     },
                 );
@@ -1237,7 +1298,7 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        (reload_requested, mem_rescue_requested, tz_sync_requested) = wait_sys_events(
+        let wait_out = wait_sys_events(
             &stop_ev,
             &wake_ev,
             &reload_ev,
@@ -1245,6 +1306,13 @@ fn main() {
             &tz_sync_ev,
             next_wait_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),
         );
+        if wait_out.stop {
+            request_stop();
+            break;
+        }
+        reload_requested = wait_out.reload;
+        mem_rescue_requested = wait_out.mem_rescue;
+        tz_sync_requested = wait_out.tz_sync;
     }
 
     let _ = doh_wake_ev.signal();
@@ -1284,7 +1352,9 @@ fn main() {
             last_mem_rescue_utc: last_mem_rescue_utc.as_deref(),
             mem_rescue_count,
             config_generation: cfg_generation,
+            ports_generation,
             hot_reload_lkg,
+            last_reload_error: last_reload_err.as_deref(),
             telemetry: &telem,
         },
     );
@@ -1417,7 +1487,10 @@ mod tests {
                     &tz_sync_ev,
                     50
                 ),
-                (false, true, false)
+                SysWaitOutcome {
+                    mem_rescue: true,
+                    ..Default::default()
+                }
             );
             assert!(NamedEvent::signal_existing(&format!(
                 r"Local\MaintSysTest_tz_{suffix}"
@@ -1431,7 +1504,27 @@ mod tests {
                     &tz_sync_ev,
                     50
                 ),
-                (false, false, true)
+                SysWaitOutcome {
+                    tz_sync: true,
+                    ..Default::default()
+                }
+            );
+            assert!(NamedEvent::signal_existing(&format!(
+                r"Local\MaintSysTest_stop_{suffix}"
+            )));
+            assert_eq!(
+                wait_sys_events(
+                    &stop_ev,
+                    &wake_ev,
+                    &reload_ev,
+                    &mem_rescue_ev,
+                    &tz_sync_ev,
+                    50
+                ),
+                SysWaitOutcome {
+                    stop: true,
+                    ..Default::default()
+                }
             );
         }
     }

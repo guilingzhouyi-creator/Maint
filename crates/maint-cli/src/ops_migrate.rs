@@ -116,6 +116,24 @@ fn is_sqlite_sidecar(p: &Path) -> bool {
     s.ends_with("-wal") || s.ends_with("-shm") || s.ends_with("-journal")
 }
 
+/// Best-effort checkpoint of canonical SQLite WAL sidecars before binary/schema upgrades.
+pub(crate) fn checkpoint_canonical_wal_stores(out_dir: &Path) -> Vec<String> {
+    let out_paths = maint_core::OutPaths::new(out_dir);
+    let mut warnings = Vec::new();
+    for db_p in [
+        out_paths.sessions_catalog_sqlite(),
+        out_paths.usage_ledger_sqlite(),
+    ] {
+        let wal_p = PathBuf::from(format!("{}-wal", db_p.display()));
+        if db_p.is_file() && wal_p.is_file() && wal_p.metadata().map_or(0, |m| m.len()) > 0 {
+            if let Err(e) = checkpoint_sqlite_wal_file(&db_p) {
+                warnings.push(format!("WAL checkpoint skipped on {}: {e}", db_p.display()));
+            }
+        }
+    }
+    warnings
+}
+
 /// Reconcile host Maint runtime stores (WAL checkpoint + COM task convergence + optional SHA-256 directory merge).
 pub(crate) fn run_migrate(
     home_res: &MaintHomeResolution,

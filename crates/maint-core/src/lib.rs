@@ -45,8 +45,9 @@ pub use arena::{
     Unchecked, Validated,
 };
 pub use capabilities::{
-    build_capability_registry, init_maint_home, init_maint_home_with_network, CapabilityRegistry,
-    InitReport, NetworkInitMode, NetworkManagementDisclosure, ProbeSnapshot,
+    build_capability_registry, build_upgrade_ssot_files, init_maint_home,
+    init_maint_home_with_network, CapabilityRegistry, InitReport, NetworkInitMode,
+    NetworkManagementDisclosure, ProbeSnapshot, UpgradeSsotPlan,
 };
 #[cfg(feature = "dev-ops")]
 pub use changelog::{
@@ -148,11 +149,13 @@ pub use rules::{
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use sync::{
-    camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri, find_repo_root_near,
-    is_safe_op_id, lexically_normalize_abs, named_mutex_key, path_mutex_name, read_json_no_bom,
-    read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file,
-    sha256_reader_raw, starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
+    camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri,
+    extract_zip_archive_safe, find_repo_root_near, is_safe_op_id, lexically_normalize_abs,
+    named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw,
+    sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_reader_raw,
+    starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
+    ZipExtractLimits,
 };
 pub use tz_state::{
     dedup_semicolon_list, parse_geoip_json, ExitInfo, TzSwitchDecision, TzSwitchStabilizer,

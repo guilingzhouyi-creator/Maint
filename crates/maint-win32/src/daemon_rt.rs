@@ -1,4 +1,4 @@
-use crate::memory_pdh::{query_pid_exe_path, snapshot_process_names};
+use crate::memory_pdh::{query_pid_exe_path, query_process_command_line, snapshot_process_names};
 use crate::sync::{NamedEvent, NamedMutex};
 use maint_core::config::catalog;
 use maint_core::config::Policy;
@@ -59,6 +59,9 @@ pub fn create_named_event_or_exit(
 pub struct ResidentDaemonsSnapshot {
     pub sys_pids: Vec<u32>,
     pub user_pids: Vec<u32>,
+    pub bg_worker_pids: Vec<u32>,
+    pub purgatory_processes: Vec<(u32, String)>,
+    pub purgatory_daemons: Vec<(u32, String)>,
     pub sys_mutex_alive: bool,
     pub user_mutex_alive: bool,
 }
@@ -92,36 +95,74 @@ pub fn canonical_daemon_bin_name(name_lower: &str) -> Option<&'static str> {
     }
 }
 
-/// Discover resident daemons anchored to `target_home\bin` alongside their IPC mutex liveness.
+/// Discover resident daemons, transient `--bg-*` workers, and stale purgatory `.old-sync` images anchored to `target_home`.
 #[must_use]
 pub fn discover_resident_daemons(target_home: &Path, pol: &Policy) -> ResidentDaemonsSnapshot {
     let target_bin_dir = maint_core::HomePaths::new(target_home).bin_dir();
+    let target_purgatory_dir = target_home.join(catalog::REL_PURGATORY_BACKUP);
     let target_bin_norm =
         maint_core::config::normalize_win_path(&target_bin_dir).to_ascii_lowercase();
+    let target_purg_norm =
+        maint_core::config::normalize_win_path(&target_purgatory_dir).to_ascii_lowercase();
     let target_bin_prefix = format!("{target_bin_norm}\\");
+    let target_purg_prefix = format!("{target_purg_norm}\\");
     let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
     let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
+    let self_pid = std::process::id();
     let mut snap = ResidentDaemonsSnapshot {
         sys_mutex_alive: NamedMutex::is_existing(sup_mutex),
         user_mutex_alive: NamedMutex::is_existing(user_mutex),
         ..Default::default()
     };
     for p in snapshot_process_names() {
-        let Some(canon) = canonical_daemon_bin_name(&p.name_lower) else {
+        let is_maint_cli = p.name_lower == "maint"
+            || p.name_lower == catalog::BIN_MAINT_EXE
+            || p.name_lower.starts_with("maint.exe.");
+        let canon = canonical_daemon_bin_name(&p.name_lower);
+        if canon.is_none() && !is_maint_cli {
             continue;
-        };
-        let in_target_home = match query_pid_exe_path(p.pid) {
+        }
+        let exe_opt = query_pid_exe_path(p.pid);
+        let (in_target_home, in_purgatory, exe_display) = match exe_opt {
             Some(exe) if !exe.trim().is_empty() => {
                 let exe_norm =
                     maint_core::config::normalize_win_path(Path::new(&exe)).to_ascii_lowercase();
-                exe_norm.starts_with(&target_bin_prefix)
+                let purg =
+                    exe_norm.starts_with(&target_purg_prefix) || exe_norm.ends_with(".old-sync");
+                let in_home = exe_norm.starts_with(&target_bin_prefix) || purg;
+                (in_home, purg, exe)
             }
-            _ => target_bin_dir.join(canon).is_file(),
+            _ => {
+                let fallback = canon.is_some_and(|c| target_bin_dir.join(c).is_file());
+                (fallback, false, p.name_lower.clone())
+            }
         };
         if !in_target_home {
             continue;
         }
-        if canon == catalog::BIN_MAINTD_SYS_EXE {
+        let cmd_lower = query_process_command_line(p.pid)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_daemon_img = canon.is_some()
+            && !cmd_lower.contains("--bg-exec")
+            && !cmd_lower.contains("--bg-doh-nudge");
+        if in_purgatory && p.pid != self_pid {
+            snap.purgatory_processes.push((p.pid, exe_display.clone()));
+            if is_daemon_img {
+                snap.purgatory_daemons.push((p.pid, exe_display));
+            }
+        }
+        if is_maint_cli {
+            if p.pid != self_pid && !cmd_lower.contains("mcp-serve") {
+                snap.bg_worker_pids.push(p.pid);
+            }
+            continue;
+        }
+        if !is_daemon_img {
+            snap.bg_worker_pids.push(p.pid);
+            continue;
+        }
+        if canon == Some(catalog::BIN_MAINTD_SYS_EXE) {
             snap.sys_pids.push(p.pid);
         } else {
             snap.user_pids.push(p.pid);
@@ -136,6 +177,14 @@ fn read_daemon_state_val(path: &Path) -> Value {
 
 fn state_generation(state: &Value) -> Option<u64> {
     state.get("configGeneration").and_then(Value::as_u64)
+}
+
+fn state_ports_generation(state: &Value) -> Option<u64> {
+    state.get("portsGeneration").and_then(Value::as_u64)
+}
+
+fn state_hot_reload_lkg(state: &Value) -> bool {
+    state.get("hotReloadLkg").and_then(Value::as_bool) == Some(true)
 }
 
 /// Build the unified JSON status payload for `maint daemon status` and MCP `maint_daemon_status`.
@@ -156,6 +205,9 @@ pub fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
         "ok": true,
         "maintHome": main_dir.display().to_string(),
         "outDir": out_dir.display().to_string(),
+        "bgWorkerPids": daemons.bg_worker_pids,
+        "purgatoryProcesses": daemons.purgatory_processes.iter().map(|(pid, exe)| json!({ "pid": pid, "exe": exe })).collect::<Vec<_>>(),
+        "purgatoryDaemons": daemons.purgatory_daemons.iter().map(|(pid, exe)| json!({ "pid": pid, "exe": exe })).collect::<Vec<_>>(),
         "sysDaemon": {
             "il": "High",
             "mutex": sup_mutex,
@@ -173,7 +225,7 @@ pub fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
     })
 }
 
-/// Validate policy, signal user/system daemon hot-reload events, and poll generation advancement.
+/// Validate policy, signal user/system daemon hot-reload events, and poll generation advancement + LKG health.
 pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Result<Value> {
     let pol = maint_core::global_policy_pool()
         .force_reload(main_dir)?
@@ -187,33 +239,62 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
     let user_before = read_daemon_state_val(&user_state_path);
     let sys_gen_before = state_generation(&sys_before);
     let user_gen_before = state_generation(&user_before);
+    let sys_ports_before = state_ports_generation(&sys_before);
+    let user_ports_before = state_ports_generation(&user_before);
+    let user_alive = NamedMutex::is_existing(pol.network_profile.resolved_user_daemon_mutex());
+    let sys_alive = NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex());
 
     let user_ev = pol.hot_reload.resolved_user_reload_event();
     let sys_ev = pol.hot_reload.resolved_sys_reload_event();
     let user_signaled = NamedEvent::signal_existing(user_ev);
     let sys_signaled = NamedEvent::signal_existing(sys_ev);
 
-    let mut sys_after = sys_before;
-    let mut user_after = user_before;
+    let mut sys_after = sys_before.clone();
+    let mut user_after = user_before.clone();
+    let mut user_verified = !user_alive || !user_signaled;
+    let mut sys_verified = !sys_alive || !sys_signaled;
     if user_signaled || sys_signaled {
-        for _ in 0..10 {
+        for _ in 0..20 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if user_signaled {
                 user_after = read_daemon_state_val(&user_state_path);
+                let gen_bumped = state_generation(&user_after) != user_gen_before;
+                let ports_bumped = state_ports_generation(&user_after) != user_ports_before;
+                let ts_bumped = user_after.get("ts") != user_before.get("ts");
+                user_verified = gen_bumped || ports_bumped || ts_bumped;
             }
             if sys_signaled {
                 sys_after = read_daemon_state_val(&sys_state_path);
+                let gen_bumped = state_generation(&sys_after) != sys_gen_before;
+                let ports_bumped = state_ports_generation(&sys_after) != sys_ports_before;
+                let ts_bumped = sys_after.get("ts") != sys_before.get("ts");
+                sys_verified = gen_bumped || ports_bumped || ts_bumped;
             }
-            let u_bumped = !user_signaled || state_generation(&user_after) != user_gen_before;
-            let s_bumped = !sys_signaled || state_generation(&sys_after) != sys_gen_before;
-            if u_bumped && s_bumped {
+            if user_verified && sys_verified {
                 break;
             }
         }
     }
 
+    let user_lkg = user_alive && state_hot_reload_lkg(&user_after);
+    let sys_lkg = sys_alive && state_hot_reload_lkg(&sys_after);
+    let mut errors = Vec::new();
+    if user_alive && !user_verified {
+        errors.push("userDaemon failed to acknowledge reload within 2s".to_owned());
+    }
+    if sys_alive && !sys_verified {
+        errors.push("sysDaemon failed to acknowledge reload within 2s".to_owned());
+    }
+    if user_lkg {
+        errors.push("userDaemon fell back to hotReloadLkg=true after reload".to_owned());
+    }
+    if sys_lkg {
+        errors.push("sysDaemon fell back to hotReloadLkg=true after reload".to_owned());
+    }
+
     Ok(json!({
-        "ok": true,
+        "ok": errors.is_empty(),
+        "errors": errors,
         "maintHome": main_dir.display().to_string(),
         "outDir": out_dir.display().to_string(),
         "policyVersion": pol.version,
@@ -224,16 +305,22 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
             "sysSignaled": sys_signaled,
         },
         "userDaemon": {
-            "mutexAlive": NamedMutex::is_existing(pol.network_profile.resolved_user_daemon_mutex()),
+            "mutexAlive": user_alive,
+            "acknowledged": user_verified,
             "generationBefore": user_gen_before,
             "generationAfter": state_generation(&user_after),
+            "portsGenerationAfter": state_ports_generation(&user_after),
             "hotReloadLkg": user_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
+            "lastReloadError": user_after.get("lastReloadError").cloned().unwrap_or(Value::Null),
         },
         "sysDaemon": {
-            "mutexAlive": NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex()),
+            "mutexAlive": sys_alive,
+            "acknowledged": sys_verified,
             "generationBefore": sys_gen_before,
             "generationAfter": state_generation(&sys_after),
+            "portsGenerationAfter": state_ports_generation(&sys_after),
             "hotReloadLkg": sys_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
+            "lastReloadError": sys_after.get("lastReloadError").cloned().unwrap_or(Value::Null),
         }
     }))
 }

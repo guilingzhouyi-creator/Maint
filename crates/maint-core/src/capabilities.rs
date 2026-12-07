@@ -499,6 +499,123 @@ pub fn init_maint_home_with_network(
     })
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeSsotPlan {
+    /// `(relative_target_path, staged_source_path)` for non-destructive config alignment on upgrades.
+    pub staged_files: Vec<(String, PathBuf)>,
+    pub updated_keys: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Stage machine-agnostic SSOT baseline updates (`governance-matrix.json`, missing `agent-catalog.json` /
+/// `logging-policy.json` / `elevation-registry.json`) without clobbering existing `policy.json` or `*.local.json`.
+pub fn build_upgrade_ssot_files(
+    stage_dir: &Path,
+    target_home: &Path,
+    cap: &CapabilityRegistry,
+) -> Result<UpgradeSsotPlan> {
+    let target_hp = crate::HomePaths::new(target_home);
+    let stage_hp = crate::HomePaths::new(stage_dir);
+    let stage_cfg = stage_hp.config_dir();
+    fs::create_dir_all(&stage_cfg)?;
+
+    let mut plan = UpgradeSsotPlan::default();
+    let baseline_gm = GovernanceMatrix::default_baseline();
+    let cur_gm =
+        crate::sync::read_json_no_bom::<GovernanceMatrix>(&target_hp.governance_matrix()).ok();
+    let gm_needs_refresh = match cur_gm {
+        None => true,
+        Some(ref gm) => {
+            gm.schema < baseline_gm.schema
+                || gm.constraints.len() != baseline_gm.constraints.len()
+                || gm
+                    .constraints
+                    .iter()
+                    .zip(baseline_gm.constraints.iter())
+                    .any(|(a, b)| a.id != b.id || a.tier != b.tier || a.rule != b.rule)
+        }
+    };
+    if gm_needs_refresh {
+        let out_p = stage_hp.governance_matrix();
+        let body = format!("{}\n", serde_json::to_string_pretty(&baseline_gm)?);
+        write_atomic_utf8(&out_p, &body)?;
+        plan.staged_files.push((
+            crate::config::catalog::REL_GOVERNANCE_MATRIX_JSON.to_owned(),
+            out_p,
+        ));
+        plan.updated_keys.push("governance_matrix".to_owned());
+    }
+
+    if !target_hp.agent_catalog().is_file() {
+        let out_p = stage_hp.agent_catalog();
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(crate::config::default_agent_catalog_doc())?
+        );
+        write_atomic_utf8(&out_p, &body)?;
+        plan.staged_files.push((
+            format!(
+                "{}\\{}",
+                crate::config::catalog::REL_CONFIG_DIR,
+                crate::config::catalog::FILE_AGENT_CATALOG_JSON
+            ),
+            out_p,
+        ));
+        plan.updated_keys.push("agent_catalog".to_owned());
+    }
+
+    if !target_hp.logging_policy().is_file() {
+        let out_p = stage_hp.logging_policy();
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&LoggingPolicy::default())?
+        );
+        write_atomic_utf8(&out_p, &body)?;
+        plan.staged_files.push((
+            crate::config::catalog::REL_LOGGING_POLICY_JSON.to_owned(),
+            out_p,
+        ));
+        plan.updated_keys.push("logging_policy".to_owned());
+    }
+
+    if !target_hp.elevation_registry().is_file() {
+        let home_ref = if cap.maint_home.trim().is_empty() {
+            target_home
+        } else {
+            Path::new(&cap.maint_home)
+        };
+        let out_p = stage_hp.elevation_registry();
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&ElevationRegistry::default_for_capabilities(
+                cap.proxy_stack.configured,
+                home_ref,
+            ))?
+        );
+        write_atomic_utf8(&out_p, &body)?;
+        plan.staged_files.push((
+            crate::config::catalog::REL_ELEVATION_REGISTRY_JSON.to_owned(),
+            out_p,
+        ));
+        plan.updated_keys.push("elevation_registry".to_owned());
+    }
+
+    if let Ok(raw_pol) = crate::sync::read_json_no_bom::<serde_json::Value>(&target_hp.policy()) {
+        if raw_pol
+            .get("dev_drive_root")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            plan.warnings.push(
+                "config\\policy.json still defines non-empty `dev_drive_root`; prefer moving host-specific overrides into config\\policy.local.json"
+                    .to_owned(),
+            );
+        }
+    }
+
+    Ok(plan)
+}
+
 impl NetworkManagementDisclosure {
     #[must_use]
     pub fn discovered_ports(&self) -> Vec<(u16, String, String)> {

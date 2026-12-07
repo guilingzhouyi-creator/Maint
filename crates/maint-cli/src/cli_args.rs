@@ -378,6 +378,10 @@ pub(crate) enum Cmd {
         #[arg(long)]
         source_bin_dir: Option<PathBuf>,
         #[arg(long)]
+        from_archive: Option<PathBuf>,
+        #[arg(long)]
+        from_release: Option<String>,
+        #[arg(long)]
         target: Option<PathBuf>,
         #[arg(long)]
         site_overlay_dir: Option<PathBuf>,
@@ -403,6 +407,8 @@ pub(crate) enum Cmd {
         run_bench: bool,
         #[arg(long)]
         rollback: bool,
+        #[arg(long)]
+        rollback_gen: Option<String>,
         #[arg(long)]
         force_restart_daemons: bool,
         #[arg(long)]

@@ -372,6 +372,11 @@ pub struct DeployPipelineCfg {
     pub daemon_start_probe_ms: u64,
     pub sandbox_verify_bench_iterations: usize,
     pub cleanup_legacy_shims_default: bool,
+    pub reconcile_tasks_on_binary_upgrade: bool,
+    pub drain_bg_workers_on_deploy: bool,
+    pub drain_wait_ms: u64,
+    pub verify_runtime_daemon_version: bool,
+    pub release_repo_url: String,
     pub elevated_temp_paths: Vec<String>,
     pub elevated_update_paths: Vec<String>,
     pub elevated_nvidia_paths: Vec<String>,
@@ -383,7 +388,7 @@ impl Default for DeployPipelineCfg {
             uac_timeout_sec: 240,
             use_shadow_uac_worker: true,
             auto_rollback_on_verify_fail: true,
-            rollback_keep_generations: 1,
+            rollback_keep_generations: 2,
             skip_daemon_restart_on_config_only: true,
             daemon_stop_wait_ms: 5000,
             daemon_stop_poll_ms: 150,
@@ -393,6 +398,11 @@ impl Default for DeployPipelineCfg {
             daemon_start_probe_ms: 250,
             sandbox_verify_bench_iterations: 2,
             cleanup_legacy_shims_default: true,
+            reconcile_tasks_on_binary_upgrade: true,
+            drain_bg_workers_on_deploy: true,
+            drain_wait_ms: 4000,
+            verify_runtime_daemon_version: true,
+            release_repo_url: String::new(),
             elevated_temp_paths: Vec::new(),
             elevated_update_paths: Vec::new(),
             elevated_nvidia_paths: Vec::new(),
@@ -424,6 +434,21 @@ impl DeployPipelineCfg {
     #[must_use]
     pub fn resolved_daemon_force_kill_after_ms(&self) -> u64 {
         or_pos_u64(self.daemon_force_kill_after_ms, 2500)
+    }
+
+    #[must_use]
+    pub fn resolved_drain_wait_ms(&self) -> u64 {
+        or_pos_u64(self.drain_wait_ms, 4000)
+    }
+
+    #[must_use]
+    pub fn resolved_release_repo_url(&self) -> &str {
+        let trimmed = self.release_repo_url.trim();
+        if trimmed.is_empty() {
+            env!("CARGO_PKG_REPOSITORY")
+        } else {
+            trimmed
+        }
     }
 
     #[must_use]

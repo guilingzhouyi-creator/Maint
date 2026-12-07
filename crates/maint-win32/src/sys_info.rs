@@ -83,6 +83,14 @@ pub fn stop_requested() -> bool {
     STOP_FLAG.load(Ordering::Relaxed)
 }
 
+/// Signal an in-process graceful stop and wake the registered shutdown event (if installed).
+pub fn request_stop() {
+    STOP_FLAG.store(true, Ordering::SeqCst);
+    if let Some(ev) = SHUTDOWN_EVENT.get() {
+        let _ = ev.signal();
+    }
+}
+
 #[must_use]
 pub fn take_wake_requested() -> bool {
     WAKE_FLAG.swap(false, Ordering::SeqCst)

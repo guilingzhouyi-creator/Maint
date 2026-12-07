@@ -379,3 +379,76 @@ fn uac_worker_blocks_op_id_traversal_and_corrupt_policy_fail_closed() {
     let pol_err = execute_uac_plan_inner(&corrupt_pol_plan);
     assert!(pol_err.is_err(), "corrupt policy.json must fail-closed");
 }
+
+#[test]
+fn uac_backup_cleans_stale_files_rotates_generations_and_skips_append_only_ledger() {
+    let Ok(td) = tempfile::tempdir() else {
+        return;
+    };
+    let root = td.path();
+    let main_dir = root.join("home");
+    let stage = root.join("stage");
+    let out_dir = root.join("out");
+    let last_good = main_dir.join(maint_core::config::catalog::REL_LAST_GOOD_BACKUP);
+    assert!(fs::create_dir_all(main_dir.join("bin")).is_ok());
+    assert!(fs::create_dir_all(main_dir.join("config")).is_ok());
+    assert!(fs::create_dir_all(main_dir.join("releases")).is_ok());
+    assert!(fs::create_dir_all(last_good.join("stale")).is_ok());
+    assert!(fs::create_dir_all(&stage).is_ok());
+    assert!(fs::create_dir_all(&out_dir).is_ok());
+
+    assert!(fs::write(
+        main_dir.join("config").join("policy.json"),
+        serde_json::json!({"output_dir": out_dir.display().to_string()}).to_string()
+    )
+    .is_ok());
+    assert!(fs::write(main_dir.join("bin").join("maint.exe"), b"v1-bin").is_ok());
+    assert!(fs::write(
+        main_dir.join("bin").join("maint-build-manifest.json"),
+        r#"{"version":"0.24.0"}"#
+    )
+    .is_ok());
+    assert!(fs::write(main_dir.join("releases").join("deployments.jsonl"), "{}\n").is_ok());
+    assert!(fs::write(last_good.join("stale").join("ancient.md"), "old garbage").is_ok());
+
+    let new_bin = stage.join("maint.exe");
+    let new_ledger = stage.join("deployments.jsonl");
+    assert!(fs::write(&new_bin, b"v2-bin").is_ok());
+    assert!(fs::write(&new_ledger, "{}\n{\"v\":2}\n").is_ok());
+
+    let plan_path = root.join("plan_rot.json");
+    assert!(fs::write(
+        &plan_path,
+        serde_json::json!({
+            "schema": 2,
+            "opId": "rot-test-1",
+            "mainDir": main_dir.display().to_string(),
+            "backupDir": last_good.display().to_string(),
+            "rollbackKeepGenerations": 2,
+            "syncPairs": [
+                {
+                    "src": new_bin.display().to_string(),
+                    "dst": main_dir.join("bin").join("maint.exe").display().to_string()
+                },
+                {
+                    "src": new_ledger.display().to_string(),
+                    "dst": main_dir.join("releases").join("deployments.jsonl").display().to_string()
+                }
+            ]
+        })
+        .to_string()
+    )
+    .is_ok());
+
+    let res = execute_uac_plan_inner(&plan_path);
+    assert!(res.is_ok(), "rotation plan failed: {res:?}");
+    assert!(!last_good.join("stale").join("ancient.md").exists());
+    assert_eq!(
+        fs::read(last_good.join("bin").join("maint.exe")).unwrap_or_default(),
+        b"v1-bin"
+    );
+    assert!(!last_good
+        .join("releases")
+        .join("deployments.jsonl")
+        .exists());
+}
