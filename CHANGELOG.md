@@ -7,6 +7,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-07
+
+### Added
+- **deploy,daemons**: add graceful stop, hot-reload verification, multi-gen rollback, and archive upgrade (`7cc2e5d`)
+
+### Changed
+- **Scope & Changed Modules (21 files, `+1851` / `-147` lines)**: `maint-cli` (9 files: cli_args.rs, dispatch_admin.rs), `maint-core` (5 files: capabilities.rs, catalog.rs), `maint-win32` (5 files: daemon_rt.rs, lib.rs), `maintd-sys` (1 files: main.rs), `maintd-user` (1 files: main.rs)
+
 ## [0.25.0] - 2026-12-07
 
 ### Added

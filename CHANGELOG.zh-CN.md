@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-07
+
+### 新增能力（Added）
+- **deploy,daemons**: add graceful stop, hot-reload verification, multi-gen rollback, and archive upgrade (`7cc2e5d`)
+
+### 架构与变更（Changed）
+- **改动范围与涉及模块（21 个文件，`+1851` / `-147` 行）**：`maint-cli` (9 files: cli_args.rs, dispatch_admin.rs)、`maint-core` (5 files: capabilities.rs, catalog.rs)、`maint-win32` (5 files: daemon_rt.rs, lib.rs)、`maintd-sys` (1 files: main.rs)、`maintd-user` (1 files: main.rs)
+
 ## [0.25.0] - 2026-12-07
 
 ### 新增能力（Added）
