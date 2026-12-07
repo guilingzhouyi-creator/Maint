@@ -12,6 +12,7 @@ use crate::ops_changelog::{
 use crate::ops_compat::run_compat_audit;
 use crate::ops_config::{
     config_get, config_inventory, config_patch_or_set, config_reset_overlay, config_schema_summary,
+    config_split_local,
 };
 #[cfg(feature = "dev-ops")]
 use crate::ops_deploy::resolve_repo_root;
@@ -742,6 +743,23 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     rep
                 }
                 ConfigCmd::Schema { target } => config_schema_summary(main_dir, target.as_deref())?,
+                ConfigCmd::SplitLocal {
+                    clean_legacy_backups,
+                } => {
+                    let rep = config_split_local(main_dir, clean_legacy_backups, g_dry, g_approve)?;
+                    if rep
+                        .get("persisted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let _ = NamedEvent::signal_existing(
+                            pol.hot_reload.resolved_user_reload_event(),
+                        );
+                        let _ =
+                            NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+                    }
+                    rep
+                }
             };
             print_value(&out, g_fmt, g_agent)?;
             Ok(0)

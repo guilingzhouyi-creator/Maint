@@ -6,9 +6,10 @@ use maint_core::config::{
     LoggingPolicy, PortsConfig,
 };
 use maint_core::pool::{
-    apply_json_pointer_value, global_doh_cache, global_governance_cache,
-    global_logging_policy_cache, global_policy_pool, global_ports_cache, read_json_pointer_value,
-    reset_config_local_overlay, update_config_local_overlay,
+    apply_json_pointer_value, global_agent_catalog_cache, global_doh_cache,
+    global_elevation_registry_cache, global_governance_cache, global_logging_policy_cache,
+    global_policy_pool, global_ports_cache, read_json_pointer_value, reset_config_local_overlay,
+    update_config_local_overlay,
 };
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_core::{is_shallow_system_root, sha256_hex_bytes, HomePaths, MaintError, Policy, Result};
@@ -286,8 +287,252 @@ fn invalidate_target_cache(main_dir: &Path, target: ConfigTargetKind, base_path:
         ConfigTargetKind::GovernanceMatrix => {
             global_governance_cache().invalidate(base_path);
         }
-        ConfigTargetKind::AgentCatalog | ConfigTargetKind::ElevationRegistry => {}
+        ConfigTargetKind::AgentCatalog => {
+            global_agent_catalog_cache().invalidate(main_dir);
+        }
+        ConfigTargetKind::ElevationRegistry => {
+            global_elevation_registry_cache().invalidate(base_path);
+        }
     }
+}
+
+const HOST_LOCAL_POLICY_KEYS: &[&str] = &[
+    "dev_drive_root",
+    "code_roots",
+    "extra_workspace_roots",
+    "workspace_aliases",
+    "archive_path",
+    "manual_path",
+    "network_ssot_path",
+];
+
+/// Split host-bound keys out of `config\policy.json` into `config\policy.local.json` and optionally prune legacy `.bak` backups.
+pub fn config_split_local(
+    main_dir: &Path,
+    clean_legacy_backups: bool,
+    dry_run: bool,
+    approve: bool,
+) -> Result<Value> {
+    let hp = HomePaths::new(main_dir);
+    let cfg_dir = hp.config_dir();
+    let base_p = hp.policy();
+    let local_p = local_overlay_path(&base_p).unwrap_or_else(|| hp.policy_local());
+
+    let default_val = serde_json::to_value(Policy::default())?;
+    let empty_map = Map::new();
+    let default_map = default_val.as_object().unwrap_or(&empty_map);
+
+    let base_val = if base_p.is_file() {
+        read_json_no_bom(&base_p)?
+    } else {
+        Value::Object(Map::new())
+    };
+    let local_val = if local_p.is_file() {
+        read_json_no_bom(&local_p)?
+    } else {
+        Value::Object(Map::new())
+    };
+    let mut next_base_map = base_val.as_object().cloned().unwrap_or_default();
+    let mut next_local_map = local_val.as_object().cloned().unwrap_or_default();
+
+    let mut moved_keys: Vec<String> = Vec::new();
+    let mut skipped_already_overridden: Vec<String> = Vec::new();
+    for &key in HOST_LOCAL_POLICY_KEYS {
+        let Some(base_entry) = next_base_map.get(key).cloned() else {
+            continue;
+        };
+        let default_entry = default_map.get(key).cloned().unwrap_or(Value::Null);
+        if base_entry == default_entry {
+            continue;
+        }
+        let local_has_override = next_local_map
+            .get(key)
+            .is_some_and(|v| v != &default_entry && !v.is_null());
+        if local_has_override {
+            skipped_already_overridden.push(key.to_owned());
+        } else {
+            next_local_map.insert(key.to_owned(), base_entry);
+        }
+        if default_map.contains_key(key) {
+            next_base_map.insert(key.to_owned(), default_entry);
+        } else {
+            next_base_map.remove(key);
+        }
+        moved_keys.push(key.to_owned());
+    }
+
+    let next_base_val = Value::Object(next_base_map);
+    let next_local_val = Value::Object(next_local_map);
+    let mut merged = next_base_val.clone();
+    merge_json_overlay(&mut merged, next_local_val.clone());
+    let validated_pol: Policy = serde_json::from_value(merged)?;
+    validated_pol.validate()?;
+
+    let mut legacy_backups_found: Vec<PathBuf> = Vec::new();
+    if cfg_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&cfg_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let low = name.to_ascii_lowercase();
+                        if low.ends_with(".pre-migrate.bak") || low.ends_with(".bak") {
+                            legacy_backups_found.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    legacy_backups_found.sort();
+
+    let will_persist = !dry_run && approve;
+    let base_changed = !moved_keys.is_empty();
+    let local_changed = !moved_keys.is_empty() && next_local_val != local_val;
+    let mut legacy_backups_removed: Vec<String> = Vec::new();
+    let mut used_uac = false;
+
+    if will_persist {
+        let mut need_uac = false;
+        let mut wrote_local_directly = false;
+        let mut wrote_base_directly = false;
+        if base_changed {
+            let local_pretty = serde_json::to_string_pretty(&next_local_val)?;
+            let base_pretty = serde_json::to_string_pretty(&next_base_val)?;
+            // Persist local overlay before neutralizing base policy so effective host config never drops transiently.
+            if local_changed || !local_p.is_file() {
+                match write_atomic_utf8(&local_p, &format!("{local_pretty}\n")) {
+                    Ok(()) => wrote_local_directly = true,
+                    Err(MaintError::IoPath { ref source, .. })
+                        if source.kind() == std::io::ErrorKind::PermissionDenied
+                            && !maint_win32::is_current_process_admin() =>
+                    {
+                        need_uac = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !need_uac {
+                match write_atomic_utf8(&base_p, &format!("{base_pretty}\n")) {
+                    Ok(()) => wrote_base_directly = true,
+                    Err(MaintError::IoPath { ref source, .. })
+                        if source.kind() == std::io::ErrorKind::PermissionDenied
+                            && !maint_win32::is_current_process_admin() =>
+                    {
+                        need_uac = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let mut uac_remove_baks: Vec<PathBuf> = Vec::new();
+        if clean_legacy_backups {
+            for bak in &legacy_backups_found {
+                if need_uac {
+                    uac_remove_baks.push(bak.clone());
+                    continue;
+                }
+                match std::fs::remove_file(bak) {
+                    Ok(()) => legacy_backups_removed.push(bak.display().to_string()),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && !maint_win32::is_current_process_admin() =>
+                    {
+                        need_uac = true;
+                        uac_remove_baks.push(bak.clone());
+                    }
+                    Err(e) => {
+                        return Err(MaintError::IoPath {
+                            path: bak.clone(),
+                            source: e,
+                        });
+                    }
+                }
+            }
+        }
+
+        if need_uac {
+            let op_id = maint_core::logging::new_op_id("cfgsplit");
+            let stage_dir = std::env::temp_dir().join(format!("maint_{op_id}"));
+            std::fs::create_dir_all(&stage_dir).map_err(|source| MaintError::IoPath {
+                path: stage_dir.clone(),
+                source,
+            })?;
+            let mut sync_pairs: Vec<crate::uac_worker::SyncPair> = Vec::new();
+            if base_changed {
+                if (local_changed || !local_p.is_file()) && !wrote_local_directly {
+                    let st_local = stage_dir.join("policy.local.json");
+                    let local_pretty = serde_json::to_string_pretty(&next_local_val)?;
+                    write_atomic_utf8(&st_local, &format!("{local_pretty}\n"))?;
+                    sync_pairs.push(crate::uac_worker::SyncPair {
+                        src: st_local.display().to_string(),
+                        dst: local_p.display().to_string(),
+                    });
+                }
+                if !wrote_base_directly {
+                    let st_base = stage_dir.join("policy.json");
+                    let base_pretty = serde_json::to_string_pretty(&next_base_val)?;
+                    write_atomic_utf8(&st_base, &format!("{base_pretty}\n"))?;
+                    sync_pairs.push(crate::uac_worker::SyncPair {
+                        src: st_base.display().to_string(),
+                        dst: base_p.display().to_string(),
+                    });
+                }
+            }
+            let plan_path = stage_dir.join("uac-plan.json");
+            let plan = crate::uac_worker::UacPlan {
+                schema: 2,
+                op_id,
+                main_dir: main_dir.display().to_string(),
+                sync_pairs,
+                remove_files: uac_remove_baks
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+                notify_hot_reload: base_changed,
+                ..Default::default()
+            };
+            write_atomic_utf8(&plan_path, &serde_json::to_string_pretty(&plan)?)?;
+            let uac_res = crate::uac_worker::launch_uac_batch(&plan_path, 120);
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            let done = uac_res?;
+            if !done.ok {
+                return Err(MaintError::ExternalCommand {
+                    cmd: "uac-batch(config-split-local)".to_owned(),
+                    exit_code: 1,
+                    stderr: done.errors.join("; "),
+                });
+            }
+            used_uac = true;
+            for bak in &uac_remove_baks {
+                if !bak.exists() {
+                    legacy_backups_removed.push(bak.display().to_string());
+                }
+            }
+        }
+
+        if base_changed {
+            let _ = global_policy_pool().force_reload(main_dir);
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "dryRun": !will_persist,
+        "persisted": will_persist && (base_changed || !legacy_backups_removed.is_empty()),
+        "usedUac": used_uac,
+        "requiresApprove": !will_persist && (base_changed || (clean_legacy_backups && !legacy_backups_found.is_empty())),
+        "basePath": base_p.display().to_string(),
+        "localPath": local_p.display().to_string(),
+        "movedKeys": moved_keys,
+        "preservedLocalKeys": skipped_already_overridden,
+        "baseChanged": base_changed,
+        "localChanged": local_changed,
+        "cleanLegacyBackups": clean_legacy_backups,
+        "legacyBackupsFound": legacy_backups_found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "legacyBackupsRemoved": legacy_backups_removed,
+    }))
 }
 
 fn compute_top_level_diff(before: &Value, after: &Value) -> Vec<Value> {
@@ -699,5 +944,54 @@ mod tests {
 
         let schema = config_schema_summary(home, Some("dns_doh"));
         assert!(schema.is_ok());
+
+        // Host keys placed in base policy.json should migrate cleanly into policy.local.json.
+        let mut polluted = pol.clone();
+        polluted.dev_drive_root = r"Z:\Dev".to_owned();
+        polluted.code_roots = vec![r"Z:\Code".to_owned()];
+        polluted.archive_path = r"Z:\Archive".to_owned();
+        assert!(std::fs::write(
+            cfg_dir.join("policy.json"),
+            serde_json::to_string_pretty(&polluted).unwrap_or_default()
+        )
+        .is_ok());
+        let bak_file = cfg_dir.join("policy.json.pre-migrate.bak");
+        assert!(std::fs::write(&bak_file, "{}").is_ok());
+
+        let dry_split = config_split_local(home, true, true, false);
+        assert!(dry_split.is_ok());
+        assert_eq!(
+            dry_split
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("persisted"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(bak_file.is_file());
+
+        let app_split = config_split_local(home, true, false, true);
+        assert!(app_split.is_ok());
+        assert_eq!(
+            app_split
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("persisted"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(!bak_file.is_file());
+
+        let base_after = read_json_no_bom(&cfg_dir.join("policy.json")).unwrap_or(Value::Null);
+        assert_eq!(
+            base_after.get("dev_drive_root").and_then(Value::as_str),
+            Some("")
+        );
+        let local_after =
+            read_json_no_bom(&cfg_dir.join("policy.local.json")).unwrap_or(Value::Null);
+        assert_eq!(
+            local_after.get("dev_drive_root").and_then(Value::as_str),
+            Some(r"Z:\Dev")
+        );
     }
 }

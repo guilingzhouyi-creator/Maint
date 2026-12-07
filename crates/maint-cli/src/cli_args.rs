@@ -902,4 +902,9 @@ pub(crate) enum ConfigCmd {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Split host-bound keys out of `config\policy.json` into `config\policy.local.json` (requires `--approve` to persist)
+    SplitLocal {
+        #[arg(long)]
+        clean_legacy_backups: bool,
+    },
 }
