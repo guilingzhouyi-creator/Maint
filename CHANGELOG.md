@@ -7,10 +7,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-07
+
 ### Added
 - **Opt-In Win32 Kernel `.git` Bloat Probe & Dormant Precision (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`)**: Added default-off `AutoGcCfg.git_gc` (`GitGcCfg`), `ACTION_KIND_GIT_MAINTAIN`, and single-pass `NtQueryDirectoryFileEx` `.git` probe (`maint_win32::git_probe`) without spawning `git.exe` during scans, detecting loose object bloat, fragmented packs, stale `tmp_pack_*`/`.git/lfs/tmp`, broken linked worktrees, and advisory `.git/lfs/objects` while failing closed on `*.lock` / `MERGE_HEAD` / `REBASE_HEAD` / `CHERRY_PICK_HEAD` / targeted `git.exe` processes (`has_active_git_process_for_repo`), refusing `--prune=now`, and never deleting LFS objects; added opt-in `dormant_subcache_independent_age`, `dormant_include_nested_artifacts`, `report_protected_dev_artifacts` (`T0_READONLY` visibility without relaxing `protected_prefixes`), and `--include-git` / `includeGit` CLI & MCP flags.
 - **Full SubAgent Coverage, Rollups & Opt-In SubAgent GC (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`)**: Added `SubAgentGcCfg` (`session_governance.subagent_gc`, default off / 4 fail-closed modes), Antigravity `.system_generated/subagents/*.json` + SQLite `steps` protobuf fallback distillation, Codex `state_5.sqlite` SubAgent role/parent parsing, parent `subagentRollups`, incremental `.json.gz` FTS5 backfill, `distill --subagent-gc-mode`, and `maint_extensions` `subagent_gc` management/preview routes.
 - **GPG-Signed Release Tags (`maint-cli`)**: Updated `maint-dev release --git-tag` (`ops_release.rs`) to automatically use `git tag -s` when `user.signingkey` is configured so published GitHub release tags carry GPG signatures alongside commit signatures.
+
+- **autogc,sessions**: add subagent GC, kernel WOF/SSOT optimizations, opt-in Git probe, and signed release tags (`5e631f8`)
 
 ### Fixed
 - **SQLite 0-Byte Sidecar Lock Misclassification & Hermetic CI MCP Test (`maint-win32`, `maint-cli`)**: Fixed `sqlite_has_active_sidecar` treating 0-byte unlocked `-wal`/`-shm` sidecars as locked; isolated `mcp_session_lifecycle_customization_and_opt_in_roundtrip` from host `%USERPROFILE%`/`%APPDATA%` adapter state so `maint-cli` tests pass cleanly on fresh Windows CI runners.
