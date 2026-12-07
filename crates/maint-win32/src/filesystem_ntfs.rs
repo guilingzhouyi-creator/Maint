@@ -1003,10 +1003,8 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
     vol_serial: u32,
     sink: &S,
     local_state: &mut S::Local,
-    local_q: &crossbeam_deque::Worker<(Vec<u16>, usize)>,
-    pend: &std::sync::atomic::AtomicUsize,
+    push_child: &mut impl FnMut(Vec<u16>, usize),
 ) {
-    use std::sync::atomic::Ordering;
     let mut fd = WIN32_FIND_DATAW::default();
     let mut pat = maint_core::global_u16_scratch_pool().acquire();
     append_search_wildcard_from_wide(dir_wide, &mut pat);
@@ -1075,8 +1073,7 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
             if is_dir {
                 if can_descend && sink.should_enter_dir(local_state, &kentry) {
                     append_child_extended_wide(dir_wide, nm_slice, &mut child_wide);
-                    pend.fetch_add(1, Ordering::AcqRel);
-                    local_q.push((child_wide.clone(), depth + 1));
+                    push_child(child_wide.clone(), depth + 1);
                 }
             } else {
                 sink.on_file(local_state, &kentry);
@@ -1090,6 +1087,113 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
     // SAFETY: valid handle returned by `FindFirstFileExW`.
     unsafe {
         let _ = FindClose(h);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_dir_into_sink<S: DirVisitSink>(
+    dir_wide: &[u16],
+    depth: usize,
+    keep_ext_prefix: bool,
+    opts: KernelDirScanOpts,
+    is_refs: bool,
+    vol_serial: u32,
+    bg_priority: bool,
+    sink: &S,
+    local_state: &mut S::Local,
+    raw_buf: &mut [u64],
+    child_wide: &mut Vec<u16>,
+    push_child: &mut impl FnMut(Vec<u16>, usize),
+) {
+    let cur = wide_to_display_path(dir_wide, keep_ext_prefix);
+    let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
+    // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle closed before returning.
+    let handle = unsafe {
+        CreateFileW(
+            dir_wide.as_ptr(),
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        fallback_findfirst_into_sink(
+            &cur,
+            dir_wide,
+            depth,
+            opts,
+            is_refs,
+            vol_serial,
+            sink,
+            local_state,
+            push_child,
+        );
+        return;
+    }
+    if bg_priority {
+        let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle);
+    }
+
+    let ok_nt = scan_dir_handle_nt(handle, raw_buf, |parsed| {
+        let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let (eff_logical, eff_phys) = if is_dir {
+            (0, 0)
+        } else {
+            resolve_kernel_entry_sizes(
+                parsed.attributes,
+                parsed.reparse_tag,
+                parsed.end_of_file,
+                parsed.allocation_size,
+                opts.compute_physical,
+                opts.probe_wof_physical,
+                is_refs,
+                dir_wide,
+                parsed.name_u16,
+                child_wide,
+            )
+        };
+        let kentry = KernelEntryRef {
+            parent_dir: &cur,
+            parent_wide: dir_wide,
+            name_u16: parsed.name_u16,
+            is_dir,
+            attributes: parsed.attributes,
+            reparse_tag: parsed.reparse_tag,
+            logical_eof: eff_logical,
+            allocation_size: parsed.allocation_size,
+            physical_bytes: eff_phys,
+            last_write_ft: parsed.write_ft,
+            file_id_128: parsed.file_id_128,
+            volume_serial: vol_serial,
+        };
+        if is_dir {
+            if can_descend && sink.should_enter_dir(local_state, &kentry) {
+                append_child_extended_wide(dir_wide, parsed.name_u16, child_wide);
+                push_child(child_wide.clone(), depth + 1);
+            }
+        } else {
+            sink.on_file(local_state, &kentry);
+        }
+    });
+    // SAFETY: valid directory handle opened above.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok_nt {
+        fallback_findfirst_into_sink(
+            &cur,
+            dir_wide,
+            depth,
+            opts,
+            is_refs,
+            vol_serial,
+            sink,
+            local_state,
+            push_child,
+        );
     }
 }
 
@@ -1152,6 +1256,37 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
 
     let keep_ext_prefix = root_has_extended_prefix(root);
     let worker_cnt = workers.clamp(1, 8);
+    if worker_cnt <= 1 {
+        const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
+        let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
+        let mut local_state = S::Local::default();
+        let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+        if raw_buf.len() < SCAN_U64S {
+            raw_buf.resize(SCAN_U64S, 0);
+        }
+        let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
+        let mut stack: Vec<(Vec<u16>, usize)> = Vec::with_capacity(64);
+        stack.push((to_extended_wide(root), 0));
+        while let Some((dir_wide, depth)) = stack.pop() {
+            visit_dir_into_sink(
+                &dir_wide,
+                depth,
+                keep_ext_prefix,
+                opts,
+                is_refs,
+                vol_serial,
+                bg_priority,
+                sink,
+                &mut local_state,
+                &mut raw_buf[..SCAN_U64S],
+                &mut child_wide,
+                &mut |next_wide, next_depth| stack.push((next_wide, next_depth)),
+            );
+        }
+        sink.merge(vec![local_state]);
+        return;
+    }
+
     let injector: Injector<(Vec<u16>, usize)> = Injector::new();
     let pending = AtomicUsize::new(1);
     injector.push((to_extended_wide(root), 0));
@@ -1211,109 +1346,23 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                         };
                         empty_spins = 0;
 
-                        let cur = wide_to_display_path(&dir_wide, keep_ext_prefix);
-                        let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
-                        // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle closed before next iteration.
-                        let handle = unsafe {
-                            CreateFileW(
-                                dir_wide.as_ptr(),
-                                FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                std::ptr::null(),
-                                OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS
-                                    | FILE_FLAG_SEQUENTIAL_SCAN
-                                    | FILE_FLAG_OPEN_REPARSE_POINT,
-                                std::ptr::null_mut(),
-                            )
-                        };
-                        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                            fallback_findfirst_into_sink(
-                                &cur,
-                                &dir_wide,
-                                depth,
-                                opts,
-                                is_refs,
-                                vol_serial,
-                                sink,
-                                &mut local_state,
-                                &local_q,
-                                pend,
-                            );
-                            pend.fetch_sub(1, Ordering::Release);
-                            continue;
-                        }
-                        if bg_priority {
-                            let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle);
-                        }
-
-                        let ok_nt =
-                            scan_dir_handle_nt(handle, &mut raw_buf[..SCAN_U64S], |parsed| {
-                                let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                                let (eff_logical, eff_phys) = if is_dir {
-                                    (0, 0)
-                                } else {
-                                    resolve_kernel_entry_sizes(
-                                        parsed.attributes,
-                                        parsed.reparse_tag,
-                                        parsed.end_of_file,
-                                        parsed.allocation_size,
-                                        opts.compute_physical,
-                                        opts.probe_wof_physical,
-                                        is_refs,
-                                        &dir_wide,
-                                        parsed.name_u16,
-                                        &mut child_wide,
-                                    )
-                                };
-                                let kentry = KernelEntryRef {
-                                    parent_dir: &cur,
-                                    parent_wide: &dir_wide,
-                                    name_u16: parsed.name_u16,
-                                    is_dir,
-                                    attributes: parsed.attributes,
-                                    reparse_tag: parsed.reparse_tag,
-                                    logical_eof: eff_logical,
-                                    allocation_size: parsed.allocation_size,
-                                    physical_bytes: eff_phys,
-                                    last_write_ft: parsed.write_ft,
-                                    file_id_128: parsed.file_id_128,
-                                    volume_serial: vol_serial,
-                                };
-                                if is_dir {
-                                    if can_descend
-                                        && sink.should_enter_dir(&mut local_state, &kentry)
-                                    {
-                                        append_child_extended_wide(
-                                            &dir_wide,
-                                            parsed.name_u16,
-                                            &mut child_wide,
-                                        );
-                                        pend.fetch_add(1, Ordering::AcqRel);
-                                        local_q.push((child_wide.clone(), depth + 1));
-                                    }
-                                } else {
-                                    sink.on_file(&mut local_state, &kentry);
-                                }
-                            });
-                        // SAFETY: valid directory handle opened above.
-                        unsafe {
-                            let _ = CloseHandle(handle);
-                        }
-                        if !ok_nt {
-                            fallback_findfirst_into_sink(
-                                &cur,
-                                &dir_wide,
-                                depth,
-                                opts,
-                                is_refs,
-                                vol_serial,
-                                sink,
-                                &mut local_state,
-                                &local_q,
-                                pend,
-                            );
-                        }
+                        visit_dir_into_sink(
+                            &dir_wide,
+                            depth,
+                            keep_ext_prefix,
+                            opts,
+                            is_refs,
+                            vol_serial,
+                            bg_priority,
+                            sink,
+                            &mut local_state,
+                            &mut raw_buf[..SCAN_U64S],
+                            &mut child_wide,
+                            &mut |next_wide, next_depth| {
+                                pend.fetch_add(1, Ordering::AcqRel);
+                                local_q.push((next_wide, next_depth));
+                            },
+                        );
                         pend.fetch_sub(1, Ordering::Release);
                     }
                     local_state
@@ -1415,29 +1464,50 @@ impl DirVisitSink for ParallelStatsSink {
 
     fn merge(&self, locals: Vec<Self::Local>) {
         let mut total = DirStats::default();
+        if locals.len() == 1 && !self.dedup_hardlinks {
+            if let Some(only) = locals.first() {
+                total = only.stats;
+                if !self.compute_physical {
+                    total.physical_bytes = total.logical_bytes;
+                }
+            }
+            if let Ok(mut guard) = self.out.lock() {
+                *guard = total;
+            }
+            return;
+        }
         if self.dedup_hardlinks {
             let cap = locals
                 .iter()
                 .map(|l| l.seen_ids.len())
                 .sum::<usize>()
                 .min(self.max_tracked_file_ids);
-            let mut seen =
-                maint_core::FastHashSet::with_capacity_and_hasher(cap, Default::default());
+            let mut seen = if cap > 0 {
+                Some(maint_core::FastHashSet::with_capacity_and_hasher(
+                    cap,
+                    Default::default(),
+                ))
+            } else {
+                None
+            };
             for l in &locals {
                 total.logical_bytes = total.logical_bytes.saturating_add(l.stats.logical_bytes);
                 total.physical_bytes = total.physical_bytes.saturating_add(l.stats.physical_bytes);
                 total.max_write_ft = total.max_write_ft.max(l.stats.max_write_ft);
                 total.file_count = total.file_count.saturating_add(l.stats.file_count);
-                for &(fid, sz, phys) in &l.seen_ids {
-                    if seen.len() >= self.max_tracked_file_ids {
-                        break;
-                    }
-                    if !seen.insert(fid) {
-                        total.hardlink_dedup_skipped += 1;
-                        total.hardlink_saved_bytes = total.hardlink_saved_bytes.saturating_add(sz);
-                        total.logical_bytes = total.logical_bytes.saturating_sub(sz);
-                        if self.compute_physical {
-                            total.physical_bytes = total.physical_bytes.saturating_sub(phys);
+                if let Some(ref mut seen_set) = seen {
+                    for &(fid, sz, phys) in &l.seen_ids {
+                        if seen_set.len() >= self.max_tracked_file_ids {
+                            break;
+                        }
+                        if !seen_set.insert(fid) {
+                            total.hardlink_dedup_skipped += 1;
+                            total.hardlink_saved_bytes =
+                                total.hardlink_saved_bytes.saturating_add(sz);
+                            total.logical_bytes = total.logical_bytes.saturating_sub(sz);
+                            if self.compute_physical {
+                                total.physical_bytes = total.physical_bytes.saturating_sub(phys);
+                            }
                         }
                     }
                 }
@@ -3452,6 +3522,11 @@ mod tests {
             );
             assert_eq!(d1.file_count, 1);
             assert_eq!(d1.logical_bytes, 512);
+
+            let par = get_dir_stats_parallel(td.path(), true);
+            assert_eq!(st.file_count, par.file_count);
+            assert_eq!(st.logical_bytes, par.logical_bytes);
+            assert_eq!(st.physical_bytes, par.physical_bytes);
         }
     }
 }

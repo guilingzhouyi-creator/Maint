@@ -111,15 +111,17 @@ pub use pal::{
     UnprivilegedPort,
 };
 pub use pool::{
-    all_core_pool_stats, apply_json_pointer_value, cached_doh_config, cached_governance_matrix,
-    cached_logging_policy, cached_ports_config, global_aligned_u64_pool, global_doh_cache,
-    global_governance_cache, global_io_buffer_pool, global_logging_policy_cache,
-    global_path_vec_pool, global_policy_pool, global_ports_cache, global_regex_pool,
-    global_u16_scratch_pool, ports_file_sig, read_json_pointer_value, remove_json_pointer_value,
-    reset_config_local_overlay, update_config_local_overlay, update_policy_local_overlay,
-    AlignedU64Pool, BoundedLruCache, ByteBufferPool, CachedSnapshot, ConfigSnapshotCache,
-    ConfigSnapshotPool, CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats,
-    PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
+    all_core_pool_stats, apply_json_pointer_value, aux_configs_sig, cached_agent_catalog,
+    cached_doh_config, cached_elevation_registry, cached_governance_matrix, cached_logging_policy,
+    cached_ports_config, global_agent_catalog_cache, global_aligned_u64_pool, global_doh_cache,
+    global_elevation_registry_cache, global_governance_cache, global_io_buffer_pool,
+    global_logging_policy_cache, global_path_vec_pool, global_policy_pool, global_ports_cache,
+    global_regex_pool, global_u16_scratch_pool, invalidate_all_config_caches, ports_file_sig,
+    read_json_pointer_value, remove_json_pointer_value, reset_config_local_overlay,
+    update_config_local_overlay, update_policy_local_overlay, AlignedU64Pool, BoundedLruCache,
+    ByteBufferPool, CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool, CorePoolsSummary,
+    ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf, PooledGuard, RegexPool,
+    U16ScratchPool,
 };
 pub use probe_ir::{
     evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, project_target, MatchedLeaf,
@@ -152,7 +154,7 @@ pub use sync::{
     camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri,
     extract_zip_archive_safe, find_repo_root_near, is_safe_op_id, lexically_normalize_abs,
     named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw,
-    sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_reader_raw,
+    sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_parts_hex_buf, sha256_reader_raw,
     starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
     ZipExtractLimits,
@@ -171,6 +173,19 @@ pub use version::{
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn sha256_parts_hex_buf_matches_concatenated_hex_bytes() {
+        let mut buf = [0u8; 64];
+        let streamed = sha256_parts_hex_buf(
+            &[b"magpie", b"|", b"2026-12-07T00:00:00Z", b"|", b"ok"],
+            &mut buf,
+        );
+        assert_eq!(
+            streamed,
+            sha256_hex_bytes(b"magpie|2026-12-07T00:00:00Z|ok")
+        );
+    }
 
     #[test]
     fn bom_helpers_strip_leading_bom_and_parse_json() {

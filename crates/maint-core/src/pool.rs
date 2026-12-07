@@ -1,7 +1,8 @@
 //! Bounded kernel object, regex, buffer, and hot-reload configuration snapshot pools.
 
 use crate::config::{
-    local_overlay_path, DnsDohConfig, GovernanceMatrix, LoggingPolicy, Policy, PortsConfig,
+    load_agent_catalog_doc, local_overlay_path, AgentCatalogDoc, DnsDohConfig, ElevationRegistry,
+    GovernanceMatrix, LoggingPolicy, Policy, PortsConfig,
 };
 use crate::error::{MaintError, Result};
 use crate::sync::sha256_hex_file;
@@ -677,6 +678,10 @@ impl ConfigSnapshotPool {
     pub fn stats(&self) -> PoolStats {
         self.inner.stats()
     }
+
+    pub fn invalidate(&self, main_dir: &Path) {
+        self.inner.invalidate(main_dir);
+    }
 }
 
 impl Default for ConfigSnapshotPool {
@@ -690,6 +695,9 @@ static GLOBAL_PORTS_CACHE: OnceLock<ConfigSnapshotCache<PortsConfig>> = OnceLock
 static GLOBAL_DOH_CACHE: OnceLock<ConfigSnapshotCache<DnsDohConfig>> = OnceLock::new();
 static GLOBAL_GOVERNANCE_CACHE: OnceLock<ConfigSnapshotCache<GovernanceMatrix>> = OnceLock::new();
 static GLOBAL_LOGGING_POLICY_CACHE: OnceLock<ConfigSnapshotCache<LoggingPolicy>> = OnceLock::new();
+static GLOBAL_AGENT_CATALOG_CACHE: OnceLock<ConfigSnapshotCache<AgentCatalogDoc>> = OnceLock::new();
+static GLOBAL_ELEVATION_REGISTRY_CACHE: OnceLock<ConfigSnapshotCache<ElevationRegistry>> =
+    OnceLock::new();
 
 #[must_use]
 pub fn global_policy_pool() -> &'static ConfigSnapshotPool {
@@ -714,6 +722,16 @@ pub fn global_governance_cache() -> &'static ConfigSnapshotCache<GovernanceMatri
 #[must_use]
 pub fn global_logging_policy_cache() -> &'static ConfigSnapshotCache<LoggingPolicy> {
     GLOBAL_LOGGING_POLICY_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+#[must_use]
+pub fn global_agent_catalog_cache() -> &'static ConfigSnapshotCache<AgentCatalogDoc> {
+    GLOBAL_AGENT_CATALOG_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
+}
+
+#[must_use]
+pub fn global_elevation_registry_cache() -> &'static ConfigSnapshotCache<ElevationRegistry> {
+    GLOBAL_ELEVATION_REGISTRY_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
 }
 
 /// Stat+SHA256 cached loader for [`LoggingPolicy`], invalidating on `policy(.local).json` or `logging-policy(.local).json` changes.
@@ -796,6 +814,89 @@ pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatr
         matrix_path,
         GovernanceMatrix::load,
     )
+}
+
+/// Stat+SHA256 cached loader for [`AgentCatalogDoc`], invalidating on `agent-catalog(.local).json` changes.
+#[inline(never)]
+pub fn cached_agent_catalog(main_dir: &Path) -> Result<Arc<AgentCatalogDoc>> {
+    let base = main_dir
+        .join(crate::config::catalog::DIR_CONFIG)
+        .join(crate::config::catalog::FILE_AGENT_CATALOG_JSON);
+    let local = local_overlay_path(&base).unwrap_or_else(|| {
+        main_dir
+            .join(crate::config::catalog::DIR_CONFIG)
+            .join(crate::config::catalog::FILE_AGENT_CATALOG_LOCAL_JSON)
+    });
+    global_agent_catalog_cache()
+        .get_or_load_with(main_dir, &[base.as_path(), local.as_path()], false, || {
+            load_agent_catalog_doc(Some(main_dir))
+        })
+        .map(|s| s.value)
+}
+
+/// Thin non-generic convenience loader for `elevation-registry(.local).json` using [`global_elevation_registry_cache`].
+#[inline(never)]
+pub fn cached_elevation_registry(reg_path: &Path) -> Result<Arc<ElevationRegistry>> {
+    cached_overlay_file(
+        global_elevation_registry_cache(),
+        reg_path,
+        ElevationRegistry::load,
+    )
+}
+
+/// Compute a lightweight combined stat signature for auxiliary configuration overlays watched by daemons.
+#[must_use]
+#[inline(never)]
+pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) -> u128 {
+    let cfg_dir = main_dir.join(crate::config::catalog::DIR_CONFIG);
+    let lp_base = cfg_dir.join(crate::config::catalog::FILE_LOGGING_POLICY_JSON);
+    let lp_local = cfg_dir.join(crate::config::catalog::FILE_LOGGING_POLICY_LOCAL_JSON);
+    let gov_base = cfg_dir.join(crate::config::catalog::FILE_GOVERNANCE_MATRIX_JSON);
+    let gov_local = cfg_dir.join(crate::config::catalog::FILE_GOVERNANCE_MATRIX_LOCAL_JSON);
+    let elev_base = cfg_dir.join(crate::config::catalog::FILE_ELEVATION_REGISTRY_JSON);
+    let elev_local = cfg_dir.join(crate::config::catalog::FILE_ELEVATION_REGISTRY_LOCAL_JSON);
+    let cat_base = cfg_dir.join(crate::config::catalog::FILE_AGENT_CATALOG_JSON);
+    let cat_local = cfg_dir.join(crate::config::catalog::FILE_AGENT_CATALOG_LOCAL_JSON);
+    let doh_cfg = cfg_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    let doh_cfg_local = cfg_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_LOCAL_JSON);
+    let doh_arch = archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    let doh_arch_local = archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_LOCAL_JSON);
+    let doh_setup = setup_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    files_stat_sig(&[
+        lp_base.as_path(),
+        lp_local.as_path(),
+        gov_base.as_path(),
+        gov_local.as_path(),
+        elev_base.as_path(),
+        elev_local.as_path(),
+        cat_base.as_path(),
+        cat_local.as_path(),
+        doh_cfg.as_path(),
+        doh_cfg_local.as_path(),
+        doh_arch.as_path(),
+        doh_arch_local.as_path(),
+        doh_setup.as_path(),
+    ])
+}
+
+/// Invalidate all 7 cached configuration snapshot pools after an atomic config mutation or hot-reload signal.
+pub fn invalidate_all_config_caches(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) {
+    global_policy_pool().invalidate(main_dir);
+    global_logging_policy_cache().invalidate(main_dir);
+    global_agent_catalog_cache().invalidate(main_dir);
+    global_governance_cache()
+        .invalidate(&main_dir.join(crate::config::catalog::REL_GOVERNANCE_MATRIX_JSON));
+    global_elevation_registry_cache()
+        .invalidate(&main_dir.join(crate::config::catalog::REL_ELEVATION_REGISTRY_JSON));
+    global_ports_cache().invalidate(&setup_dir.join(crate::config::catalog::FILE_PORTS_JSON));
+    global_ports_cache().invalidate(&main_dir.join(crate::config::catalog::REL_PORTS_JSON));
+    global_doh_cache()
+        .invalidate(&archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON));
+    global_doh_cache().invalidate(
+        &main_dir
+            .join(crate::config::catalog::DIR_CONFIG)
+            .join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON),
+    );
 }
 
 fn decode_pointer_tokens(pointer: &str) -> Result<Vec<String>> {
@@ -1105,6 +1206,8 @@ pub struct CorePoolsSummary {
     pub doh: PoolStats,
     pub governance: PoolStats,
     pub logging_policy: PoolStats,
+    pub agent_catalog: PoolStats,
+    pub elevation_registry: PoolStats,
 }
 
 #[must_use]
@@ -1120,6 +1223,8 @@ pub fn all_core_pool_stats() -> CorePoolsSummary {
         doh: global_doh_cache().stats(),
         governance: global_governance_cache().stats(),
         logging_policy: global_logging_policy_cache().stats(),
+        agent_catalog: global_agent_catalog_cache().stats(),
+        elevation_registry: global_elevation_registry_cache().stats(),
     }
 }
 

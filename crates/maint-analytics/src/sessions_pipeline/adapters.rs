@@ -17,8 +17,7 @@ use maint_core::config::catalog::{
     RULE_SESSION_TRANSCRIPT_FULL, SESSION_ROLE_SUBAGENT,
 };
 use maint_core::config::{
-    default_agent_catalog_doc, load_agent_catalog_doc, ActionTier, AgentAdapterSpec, GeminiGovCfg,
-    Policy,
+    default_agent_catalog_doc, ActionTier, AgentAdapterSpec, GeminiGovCfg, Policy,
 };
 use maint_core::math::{round_n, SECS_PER_DAY_F64};
 use maint_core::{glob_match_relpath_ci, FastHashMap, FastHashSet};
@@ -314,7 +313,8 @@ pub fn resolve_effective_adapters_for_home(
     main_dir: Option<&Path>,
 ) -> Vec<AgentAdapterSpec> {
     let cat_doc = main_dir
-        .and_then(|d| load_agent_catalog_doc(Some(d)).ok())
+        .and_then(|d| maint_core::cached_agent_catalog(d).ok())
+        .map(|arc| (*arc).clone())
         .unwrap_or_else(|| default_agent_catalog_doc().clone());
     let configured = policy.map(|p| p.agent_adapters.as_slice()).unwrap_or(&[]);
     let mut out: Vec<AgentAdapterSpec> = if !configured.is_empty() {

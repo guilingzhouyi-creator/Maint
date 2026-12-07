@@ -4,8 +4,8 @@ use maint_core::capabilities::{
     WindowsOptimizationCapability,
 };
 use maint_core::config::{
-    default_agent_catalog_doc, expand_env_vars, load_agent_catalog_doc, AgentAdapterSpec,
-    ContextGovCfg, InferenceGovCfg, MemoryBridgeCfg, MonitoredPluginSpec, Policy, WslGovCfg,
+    default_agent_catalog_doc, expand_env_vars, AgentAdapterSpec, ContextGovCfg, InferenceGovCfg,
+    MemoryBridgeCfg, MonitoredPluginSpec, Policy, WslGovCfg,
 };
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
@@ -297,7 +297,8 @@ pub fn probe_capabilities(
     };
 
     let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let cat_doc = load_agent_catalog_doc(Some(&res.main_dir))
+    let cat_doc = maint_core::cached_agent_catalog(&res.main_dir)
+        .map(|arc| (*arc).clone())
         .unwrap_or_else(|_| default_agent_catalog_doc().clone());
     let mut agent_stores: Vec<DiscoveredAgentStore> = cat_doc
         .adapters
@@ -489,8 +490,8 @@ pub fn build_live_normalized_port_map(
 }
 
 fn known_discoverable_adapters(main_dir: &Path) -> Vec<AgentAdapterSpec> {
-    load_agent_catalog_doc(Some(main_dir))
-        .map(|d| d.adapters)
+    maint_core::cached_agent_catalog(main_dir)
+        .map(|d| d.adapters.clone())
         .unwrap_or_else(|_| default_agent_catalog_doc().adapters.clone())
 }
 

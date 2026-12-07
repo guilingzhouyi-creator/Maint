@@ -165,6 +165,7 @@ struct SysStateSnap<'a> {
     mem_rescue_count: u32,
     config_generation: u64,
     ports_generation: u64,
+    aux_generation: u64,
     hot_reload_lkg: bool,
     last_reload_error: Option<&'a str>,
     telemetry: &'a UsnTelemetryBatch,
@@ -209,6 +210,8 @@ struct SysStateRecord<'a> {
     config_generation: u64,
     #[serde(rename = "portsGeneration")]
     ports_generation: u64,
+    #[serde(rename = "auxGeneration")]
+    aux_generation: u64,
     #[serde(rename = "hotReloadLkg")]
     hot_reload_lkg: bool,
     #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
@@ -255,6 +258,7 @@ fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         mem_rescue_count: snap.mem_rescue_count,
         config_generation: snap.config_generation,
         ports_generation: snap.ports_generation,
+        aux_generation: snap.aux_generation,
         hot_reload_lkg: snap.hot_reload_lkg,
         last_reload_error: snap.last_reload_error,
         system_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
@@ -738,7 +742,10 @@ fn main() {
     }
     let mut last_wake_utc: Option<String> = None;
     let mut usn_tracker = UsnDirtyTracker::new();
+    usn_tracker.set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
     let mut ports_generation: u64 = 1;
+    let mut aux_sig = maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir);
+    let mut aux_generation: u64 = 1;
     let mut last_usn_micro = Instant::now();
     const USN_MICRO_POLL_SEC: u64 = 20;
     let init_telem = usn_tracker.collect(&policy.resolved_system_drive());
@@ -766,6 +773,7 @@ fn main() {
             mem_rescue_count: 0,
             config_generation: cfg_generation,
             ports_generation,
+            aux_generation,
             hot_reload_lkg,
             last_reload_error: None,
             telemetry: &init_telem,
@@ -790,6 +798,7 @@ fn main() {
             } else {
                 ports_sig
             };
+            let cur_aux_sig = maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir);
             if let Ok(snap) = snap_res {
                 hot_reload_lkg = snap.loaded_from_lkg;
                 if let Some(ref err_s) = snap.last_error {
@@ -809,6 +818,7 @@ fn main() {
                 }
                 if snap.generation != cfg_generation
                     || cur_ports_sig != ports_sig
+                    || cur_aux_sig != aux_sig
                     || explicit_reload
                 {
                     let prev_up = upstream_port;
@@ -816,6 +826,17 @@ fn main() {
                     let prev_en = bridge_enabled;
                     policy = snap.policy;
                     cfg_generation = snap.generation;
+                    usn_tracker
+                        .set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
+                    if cur_aux_sig != aux_sig || explicit_reload {
+                        maint_core::invalidate_all_config_caches(
+                            &main_dir,
+                            &setup_dir,
+                            &archive_dir,
+                        );
+                        aux_sig = cur_aux_sig;
+                        aux_generation = aux_generation.saturating_add(1);
+                    }
                     if cur_ports_sig != ports_sig {
                         ports_cfg_opt = maint_core::cached_ports_config(
                             &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
@@ -938,6 +959,7 @@ fn main() {
                             mem_rescue_count,
                             config_generation: cfg_generation,
                             ports_generation,
+                            aux_generation,
                             hot_reload_lkg,
                             last_reload_error: last_reload_err.as_deref(),
                             telemetry: &telem,
@@ -1033,6 +1055,7 @@ fn main() {
                         mem_rescue_count,
                         config_generation: cfg_generation,
                         ports_generation,
+                        aux_generation,
                         hot_reload_lkg,
                         last_reload_error: last_reload_err.as_deref(),
                         telemetry: &telem,
@@ -1276,6 +1299,7 @@ fn main() {
                         mem_rescue_count,
                         config_generation: cfg_generation,
                         ports_generation,
+                        aux_generation,
                         hot_reload_lkg,
                         last_reload_error: last_reload_err.as_deref(),
                         telemetry: &telem,
@@ -1353,6 +1377,7 @@ fn main() {
             mem_rescue_count,
             config_generation: cfg_generation,
             ports_generation,
+            aux_generation,
             hot_reload_lkg,
             last_reload_error: last_reload_err.as_deref(),
             telemetry: &telem,

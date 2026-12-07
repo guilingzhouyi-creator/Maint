@@ -174,6 +174,18 @@ impl DaemonScheduleCfg {
     }
 }
 
+pub const DEFAULT_USN_NOISE_SUBSTRINGS: &[&str] = &[
+    r"\appdata\local\temp",
+    r"\windows\temp",
+    r"\windows\prefetch",
+    r"\cache_data",
+    r"\gpucache",
+    r"\dawngraphitecache",
+    r"\dawnwebgpucache",
+    r"\shadercache",
+    r"\code cache",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScanZoneCfg {
@@ -186,6 +198,7 @@ pub struct ScanZoneCfg {
     pub volume_delta_reprobe_gb: f64,
     pub defer_on_battery: bool,
     pub defer_on_active_fullscreen: bool,
+    pub usn_noise_substrings: Vec<String>,
 }
 
 impl Default for ScanZoneCfg {
@@ -200,7 +213,25 @@ impl Default for ScanZoneCfg {
             volume_delta_reprobe_gb: 0.5,
             defer_on_battery: true,
             defer_on_active_fullscreen: true,
+            usn_noise_substrings: DEFAULT_USN_NOISE_SUBSTRINGS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
         }
+    }
+}
+
+impl ScanZoneCfg {
+    /// Normalize configured USN dirty-prefix transient noise substrings to lowercase non-empty tokens.
+    #[must_use]
+    pub fn resolved_usn_noise_substrings(&self) -> Vec<String> {
+        self.usn_noise_substrings
+            .iter()
+            .filter_map(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_ascii_lowercase())
+            })
+            .collect()
     }
 }
 

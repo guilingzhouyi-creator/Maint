@@ -1,11 +1,14 @@
 use crate::sessions_core::open_wal_sqlite;
+use chrono::Datelike;
 use maint_core::config::catalog::DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
-use maint_core::{sha256_hex_bytes, FastHashMap};
+use maint_core::sha256_parts_hex_buf;
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -252,50 +255,298 @@ pub fn pull_magpie_usage_incremental(
     pull_magpie_usage_incremental_with_args(con, magpie_bin, &[], full_sync)
 }
 
-fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut cur_row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
+#[inline]
+fn next_csv_record<'a>(
+    text: &'a str,
+    pos: &mut usize,
+    row: &mut Vec<Cow<'a, str>>,
+    quote_buf: &mut String,
+) -> bool {
+    let bytes = text.as_bytes();
+    if *pos >= bytes.len() {
+        return false;
+    }
+    row.clear();
+    loop {
+        if *pos >= bytes.len() {
+            row.push(Cow::Borrowed(""));
+            return true;
+        }
+        if bytes[*pos] == b'"' {
+            *pos += 1;
+            let seg_start = *pos;
+            if let Some(rel) = memchr::memchr(b'"', &bytes[*pos..]) {
+                let first_close = *pos + rel;
+                if bytes.get(first_close + 1) == Some(&b'"') {
+                    quote_buf.clear();
+                    quote_buf.push_str(&text[seg_start..first_close]);
+                    quote_buf.push('"');
+                    *pos = first_close + 2;
+                    while *pos < bytes.len() {
+                        if let Some(next_rel) = memchr::memchr(b'"', &bytes[*pos..]) {
+                            let q_pos = *pos + next_rel;
+                            quote_buf.push_str(&text[*pos..q_pos]);
+                            if bytes.get(q_pos + 1) == Some(&b'"') {
+                                quote_buf.push('"');
+                                *pos = q_pos + 2;
+                            } else {
+                                *pos = q_pos + 1;
+                                break;
+                            }
+                        } else {
+                            quote_buf.push_str(&text[*pos..]);
+                            *pos = bytes.len();
+                            break;
+                        }
+                    }
+                    while *pos < bytes.len() && !matches!(bytes[*pos], b',' | b'\r' | b'\n') {
+                        let ch_start = *pos;
+                        if let Some(d_rel) = memchr::memchr3(b',', b'\r', b'\n', &bytes[*pos..]) {
+                            quote_buf.push_str(&text[ch_start..*pos + d_rel]);
+                            *pos += d_rel;
+                        } else {
+                            quote_buf.push_str(&text[ch_start..]);
+                            *pos = bytes.len();
+                        }
+                    }
+                    row.push(Cow::Owned(quote_buf.clone()));
                 } else {
-                    in_quotes = false;
+                    let field_slice = &text[seg_start..first_close];
+                    *pos = first_close + 1;
+                    if *pos < bytes.len() && !matches!(bytes[*pos], b',' | b'\r' | b'\n') {
+                        quote_buf.clear();
+                        quote_buf.push_str(field_slice);
+                        if let Some(d_rel) = memchr::memchr3(b',', b'\r', b'\n', &bytes[*pos..]) {
+                            quote_buf.push_str(&text[*pos..*pos + d_rel]);
+                            *pos += d_rel;
+                        } else {
+                            quote_buf.push_str(&text[*pos..]);
+                            *pos = bytes.len();
+                        }
+                        row.push(Cow::Owned(quote_buf.clone()));
+                    } else {
+                        row.push(Cow::Borrowed(field_slice));
+                    }
                 }
             } else {
-                field.push(c);
+                row.push(Cow::Borrowed(&text[seg_start..]));
+                *pos = bytes.len();
+                return true;
             }
         } else {
-            match c {
-                '"' => in_quotes = true,
-                ',' => {
-                    cur_row.push(std::mem::take(&mut field));
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    cur_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut cur_row));
-                }
-                '\n' => {
-                    cur_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut cur_row));
-                }
-                _ => field.push(c),
+            let start = *pos;
+            if let Some(rel) = memchr::memchr3(b',', b'\r', b'\n', &bytes[*pos..]) {
+                let end = *pos + rel;
+                row.push(Cow::Borrowed(&text[start..end]));
+                *pos = end;
+            } else {
+                row.push(Cow::Borrowed(&text[start..]));
+                *pos = bytes.len();
+                return true;
             }
         }
+
+        if *pos >= bytes.len() {
+            return true;
+        }
+        match bytes[*pos] {
+            b',' => {
+                *pos += 1;
+            }
+            b'\r' => {
+                *pos += 1;
+                if bytes.get(*pos) == Some(&b'\n') {
+                    *pos += 1;
+                }
+                return true;
+            }
+            b'\n' => {
+                *pos += 1;
+                return true;
+            }
+            _ => return true,
+        }
     }
-    if !field.is_empty() || !cur_row.is_empty() {
-        cur_row.push(field);
-        rows.push(cur_row);
+}
+
+#[inline]
+fn parse_u32_2(b: &[u8]) -> Option<u32> {
+    let [a, c] = b else { return None };
+    if a.is_ascii_digit() && c.is_ascii_digit() {
+        Some(u32::from(a - b'0') * 10 + u32::from(c - b'0'))
+    } else {
+        None
     }
-    rows
+}
+
+#[inline]
+fn parse_u32_4(b: &[u8]) -> Option<u32> {
+    let [a, b1, c, d] = b else { return None };
+    if a.is_ascii_digit() && b1.is_ascii_digit() && c.is_ascii_digit() && d.is_ascii_digit() {
+        Some(
+            u32::from(a - b'0') * 1000
+                + u32::from(b1 - b'0') * 100
+                + u32::from(c - b'0') * 10
+                + u32::from(d - b'0'),
+        )
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[inline]
+fn write_ymd_10(y: i32, m: u32, d: u32, buf: &mut [u8; 10]) -> bool {
+    if !(0..=9999).contains(&y) || m > 99 || d > 99 {
+        return false;
+    }
+    let y = y as u32;
+    buf[0] = b'0' + (y / 1000) as u8;
+    buf[1] = b'0' + ((y / 100) % 10) as u8;
+    buf[2] = b'0' + ((y / 10) % 10) as u8;
+    buf[3] = b'0' + (y % 10) as u8;
+    buf[4] = b'-';
+    buf[5] = b'0' + (m / 10) as u8;
+    buf[6] = b'0' + (m % 10) as u8;
+    buf[7] = b'-';
+    buf[8] = b'0' + (d / 10) as u8;
+    buf[9] = b'0' + (d % 10) as u8;
+    true
+}
+
+#[inline]
+fn parse_utc_rfc3339_fast(s: &str) -> Option<(f64, &str, &str)> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y = parse_u32_4(&b[0..4])?;
+    let m = parse_u32_2(&b[5..7])?;
+    let d = parse_u32_2(&b[8..10])?;
+    let hh = parse_u32_2(&b[11..13])?;
+    let mm = parse_u32_2(&b[14..16])?;
+    let ss = parse_u32_2(&b[17..19])?;
+    if !(1970..=2100).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || hh >= 24
+        || mm >= 60
+        || ss >= 60
+    {
+        return None;
+    }
+    let max_d = match m {
+        2 => {
+            let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > max_d {
+        return None;
+    }
+    let mut idx = 19usize;
+    let mut nanos: u32 = 0;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        let mut mul: u32 = 100_000_000;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            if mul > 0 {
+                nanos += u32::from(b[idx] - b'0') * mul;
+                mul /= 10;
+            }
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+    let tz = &b[idx..];
+    let is_utc = matches!(tz, [b'Z'] | [b'z']) || tz == b"+00:00" || tz == b"-00:00";
+    if !is_utc {
+        return None;
+    }
+    let days = days_from_civil(i64::from(y), i64::from(m), i64::from(d));
+    let secs = days * 86_400 + i64::from(hh) * 3_600 + i64::from(mm) * 60 + i64::from(ss);
+    let ep = secs as f64 + (f64::from(nanos) / 1e9);
+    Some((ep, &s[..10], &s[..7]))
+}
+
+#[derive(Default)]
+struct MagpieCsvCols {
+    time: Option<usize>,
+    source: Option<usize>,
+    agent: Option<usize>,
+    model: Option<usize>,
+    served_model: Option<usize>,
+    requested_model: Option<usize>,
+    provider: Option<usize>,
+    session: Option<usize>,
+    input_tokens: Option<usize>,
+    output_tokens: Option<usize>,
+    cache_write_tokens: Option<usize>,
+    cache_read_tokens: Option<usize>,
+    reasoning_tokens: Option<usize>,
+    cost_usd: Option<usize>,
+    credits: Option<usize>,
+    duration_ms: Option<usize>,
+    ttft_ms: Option<usize>,
+    status: Option<usize>,
+    error: Option<usize>,
+}
+
+impl MagpieCsvCols {
+    fn from_header(header: &[Cow<'_, str>]) -> Self {
+        let mut cols = Self::default();
+        for (i, h) in header.iter().enumerate() {
+            match h.trim() {
+                "time" => cols.time = Some(i),
+                "source" => cols.source = Some(i),
+                "agent" => cols.agent = Some(i),
+                "model" => cols.model = Some(i),
+                "served_model" => cols.served_model = Some(i),
+                "requested_model" => cols.requested_model = Some(i),
+                "provider" => cols.provider = Some(i),
+                "session" => cols.session = Some(i),
+                "input_tokens" => cols.input_tokens = Some(i),
+                "output_tokens" => cols.output_tokens = Some(i),
+                "cache_write_tokens" => cols.cache_write_tokens = Some(i),
+                "cache_read_tokens" => cols.cache_read_tokens = Some(i),
+                "reasoning_tokens" => cols.reasoning_tokens = Some(i),
+                "cost_usd" => cols.cost_usd = Some(i),
+                "credits" => cols.credits = Some(i),
+                "duration_ms" => cols.duration_ms = Some(i),
+                "ttft_ms" => cols.ttft_ms = Some(i),
+                "status" => cols.status = Some(i),
+                "error" => cols.error = Some(i),
+                _ => {}
+            }
+        }
+        cols
+    }
+}
+
+#[inline]
+fn col_slice<'a>(row: &'a [Cow<'a, str>], idx: Option<usize>) -> &'a str {
+    idx.and_then(|i| row.get(i)).map_or("", |s| s.trim())
 }
 
 fn parse_int_flex(raw: &str) -> i64 {
@@ -317,27 +568,23 @@ fn parse_f64_flex(raw: &str) -> f64 {
     s.parse::<f64>().unwrap_or(0.0)
 }
 
-fn parse_iso_ts_triple(raw: &str) -> (f64, String, String) {
+fn parse_iso_ts_fast<'a>(raw: &'a str, buf: &'a mut [u8; 10]) -> (f64, &'a str, &'a str) {
     let s = raw.trim();
     if s.is_empty() {
-        return (0.0, "1970-01-01".to_owned(), "1970-01".to_owned());
+        return (0.0, "1970-01-01", "1970-01");
+    }
+    if let Some(hit) = parse_utc_rfc3339_fast(s) {
+        return hit;
     }
     if let Some(dt) = parse_utc_flex(s) {
         let ep = dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64 / 1e9);
-        return (
-            ep,
-            dt.format("%Y-%m-%d").to_string(),
-            dt.format("%Y-%m").to_string(),
-        );
+        if write_ymd_10(dt.year(), dt.month(), dt.day(), buf) {
+            let ymd = std::str::from_utf8(buf).unwrap_or("1970-01-01");
+            return (ep, ymd, &ymd[..7]);
+        }
     }
-    let day = s
-        .get(..10)
-        .filter(|d| d.is_ascii())
-        .map_or_else(|| "1970-01-01".to_owned(), ToOwned::to_owned);
-    let month = s
-        .get(..7)
-        .filter(|m| m.is_ascii())
-        .map_or_else(|| "1970-01".to_owned(), ToOwned::to_owned);
+    let day = s.get(..10).filter(|d| d.is_ascii()).unwrap_or("1970-01-01");
+    let month = s.get(..7).filter(|m| m.is_ascii()).unwrap_or("1970-01");
     (0.0, day, month)
 }
 
@@ -353,36 +600,44 @@ pub struct IngestStats {
 
 /// Idempotently insert Magpie CSV usage calls into SQLite via SHA-256 call keys.
 pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats> {
-    let head: String = csv_text.chars().take(512).collect();
-    if csv_text.is_empty() || !head.contains("input_tokens") {
+    if csv_text.is_empty() {
         return Ok(IngestStats {
             total_csv_rows: 0,
             inserted_rows: 0,
             window: None,
         });
     }
-    let records = parse_csv_records(maint_core::strip_utf8_bom(csv_text));
-    if records.len() < 2 {
+    let head_end = csv_text
+        .char_indices()
+        .find(|(idx, _)| *idx >= 512)
+        .map_or(csv_text.len(), |(idx, _)| idx);
+    if !csv_text[..head_end].contains("input_tokens") {
         return Ok(IngestStats {
             total_csv_rows: 0,
             inserted_rows: 0,
             window: None,
         });
     }
-    let mut col_idx: FastHashMap<String, usize> = FastHashMap::default();
-    for (i, h) in records[0].iter().enumerate() {
-        col_idx.insert(h.trim().to_owned(), i);
+    let stripped = maint_core::strip_utf8_bom(csv_text);
+    let mut pos = 0usize;
+    let mut row: Vec<Cow<'_, str>> = Vec::with_capacity(24);
+    let mut quote_buf = String::with_capacity(64);
+    if !next_csv_record(stripped, &mut pos, &mut row, &mut quote_buf) || pos >= stripped.len() {
+        return Ok(IngestStats {
+            total_csv_rows: 0,
+            inserted_rows: 0,
+            window: None,
+        });
     }
-    fn col<'a>(col_idx: &FastHashMap<String, usize>, row: &'a [String], name: &str) -> &'a str {
-        col_idx
-            .get(name)
-            .and_then(|&i| row.get(i))
-            .map(|s| s.trim())
-            .unwrap_or("")
-    }
+    let cols = MagpieCsvCols::from_header(&row);
 
     let mut inserted_rows = 0usize;
     let mut total_rows = 0usize;
+    let mut agent_buf = String::with_capacity(32);
+    let mut session_buf = String::with_capacity(64);
+    let mut key_buf = String::with_capacity(256);
+    let mut key_hex = [0u8; 64];
+    let mut ymd_buf = [0u8; 10];
 
     let tx = con.unchecked_transaction()?;
     {
@@ -394,62 +649,74 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
         )?;
 
-        for row in records.iter().skip(1) {
-            let t_raw = col(&col_idx, row, "time");
+        while next_csv_record(stripped, &mut pos, &mut row, &mut quote_buf) {
+            let t_raw = col_slice(&row, cols.time);
             if t_raw.is_empty() {
                 continue;
             }
             total_rows += 1;
-            let src = match col(&col_idx, row, "source") {
+            let src = match col_slice(&row, cols.source) {
                 "" => "gateway",
                 v => v,
             };
-            let agent_raw = col(&col_idx, row, "agent");
-            let agent = if agent_raw.is_empty() {
-                "unknown".to_owned()
+            let agent_raw = col_slice(&row, cols.agent);
+            let agent: &str = if agent_raw.is_empty() {
+                "unknown"
             } else {
-                agent_raw.to_ascii_lowercase()
+                agent_buf.clear();
+                agent_buf.push_str(agent_raw);
+                agent_buf.make_ascii_lowercase();
+                agent_buf.as_str()
             };
             let model = [
-                col(&col_idx, row, "model"),
-                col(&col_idx, row, "served_model"),
-                col(&col_idx, row, "requested_model"),
+                col_slice(&row, cols.model),
+                col_slice(&row, cols.served_model),
+                col_slice(&row, cols.requested_model),
             ]
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or("unknown");
-            let provider = col(&col_idx, row, "provider");
-            let session = col(&col_idx, row, "session").to_ascii_lowercase();
-            let in_tok = parse_int_flex(col(&col_idx, row, "input_tokens"));
-            let out_tok = parse_int_flex(col(&col_idx, row, "output_tokens"));
-            let cw_tok = parse_int_flex(col(&col_idx, row, "cache_write_tokens"));
-            let cr_tok = parse_int_flex(col(&col_idx, row, "cache_read_tokens"));
-            let reas_tok = parse_int_flex(col(&col_idx, row, "reasoning_tokens"));
-            let cost_usd = parse_f64_flex(col(&col_idx, row, "cost_usd"));
-            let credits = parse_f64_flex(col(&col_idx, row, "credits"));
-            let dur_ms = parse_int_flex(col(&col_idx, row, "duration_ms"));
-            let ttft_ms = parse_int_flex(col(&col_idx, row, "ttft_ms"));
-            let status = col(&col_idx, row, "status");
-            let err = col(&col_idx, row, "error");
-            let status_l = status.to_ascii_lowercase();
-            let err_l = err.to_ascii_lowercase();
-            let has_err_flag = !matches!(
-                err_l.as_str(),
-                "" | "0" | "false" | "none" | "null" | "nil" | "-"
-            );
+            let provider = col_slice(&row, cols.provider);
+            let session_raw = col_slice(&row, cols.session);
+            session_buf.clear();
+            session_buf.push_str(session_raw);
+            session_buf.make_ascii_lowercase();
+            let session = session_buf.as_str();
+
+            let in_tok = parse_int_flex(col_slice(&row, cols.input_tokens));
+            let out_tok = parse_int_flex(col_slice(&row, cols.output_tokens));
+            let cw_tok = parse_int_flex(col_slice(&row, cols.cache_write_tokens));
+            let cr_tok = parse_int_flex(col_slice(&row, cols.cache_read_tokens));
+            let reas_tok = parse_int_flex(col_slice(&row, cols.reasoning_tokens));
+            let cost_usd = parse_f64_flex(col_slice(&row, cols.cost_usd));
+            let credits = parse_f64_flex(col_slice(&row, cols.credits));
+            let dur_ms = parse_int_flex(col_slice(&row, cols.duration_ms));
+            let ttft_ms = parse_int_flex(col_slice(&row, cols.ttft_ms));
+            let status = col_slice(&row, cols.status);
+            let err = col_slice(&row, cols.error);
+            let has_err_flag = !(err.is_empty()
+                || err == "0"
+                || err == "-"
+                || err.eq_ignore_ascii_case("false")
+                || err.eq_ignore_ascii_case("none")
+                || err.eq_ignore_ascii_case("null")
+                || err.eq_ignore_ascii_case("nil"));
             let bad_status = !status.is_empty()
                 && !(status.starts_with('2')
-                    || matches!(
-                        status_l.as_str(),
-                        "0" | "ok" | "done" | "completed" | "success"
-                    ));
+                    || status == "0"
+                    || status.eq_ignore_ascii_case("ok")
+                    || status.eq_ignore_ascii_case("done")
+                    || status.eq_ignore_ascii_case("completed")
+                    || status.eq_ignore_ascii_case("success"));
             let is_err: i64 = i64::from(has_err_flag || bad_status);
 
-            let (epoch, day, month) = parse_iso_ts_triple(t_raw);
-            let key_raw = format!(
+            let (epoch, day, month) = parse_iso_ts_fast(t_raw, &mut ymd_buf);
+            key_buf.clear();
+            let _ = write!(
+                key_buf,
                 "{src}|{t_raw}|{agent}|{model}|{session}|{in_tok}|{out_tok}|{cw_tok}|{cr_tok}|{reas_tok}|{dur_ms}|{status}"
             );
-            let call_key = sha256_hex_bytes(key_raw.as_bytes());
+            let call_key = sha256_parts_hex_buf(&[key_buf.as_bytes()], &mut key_hex);
 
             inserted_rows += stmt.execute(params![
                 call_key, t_raw, epoch, day, month, src, agent, model, provider, session, in_tok,
@@ -494,6 +761,39 @@ mod tests {
             let merged_again = merge_usage_ledger_sqlite(&src_db, &dst_db);
             assert_eq!(merged_again.ok(), Some(0));
             assert!(dst_db.is_file());
+        }
+    }
+
+    #[test]
+    fn ingest_magpie_csv_preserves_call_key_and_parses_fast_and_offset_ts() {
+        let Ok(con) = Connection::open_in_memory() else {
+            return;
+        };
+        assert!(con.execute_batch(DDL_SQL).is_ok());
+        let csv = "\u{FEFF}time,source,agent,model,provider,session,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,reasoning_tokens,cost_usd,credits,duration_ms,ttft_ms,status,error\n\
+2026-12-07T12:34:56.25Z,gateway,Codex,\"gpt-5.4\",openai,S1,100,20,0,50,5,0.01,0,320,80,200,false\n\
+2026-02-28T23:59:59+09:00,proxy,Gemini,gemini-2.5,\"google,vertex\",\"sess \"\"q\"\"\",10,20,1,2,3,0.0,0,100,10,ok,\n";
+        let stats = ingest_magpie_csv(&con, csv).ok();
+        assert_eq!(stats.as_ref().map(|s| s.total_csv_rows), Some(2));
+        assert_eq!(stats.as_ref().map(|s| s.inserted_rows), Some(2));
+        let re = ingest_magpie_csv(&con, csv).ok();
+        assert_eq!(re.as_ref().map(|s| s.inserted_rows), Some(0));
+
+        let expected_key = maint_core::sha256_hex_bytes(
+            b"gateway|2026-12-07T12:34:56.25Z|codex|gpt-5.4|s1|100|20|0|50|5|320|200",
+        );
+        let row1: std::result::Result<(String, String, String, f64, i64), _> = con.query_row(
+            "SELECT call_key, day, month, epoch, is_error FROM api_calls WHERE session='s1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        );
+        assert!(row1.is_ok());
+        if let Ok((ck, day, month, ep, err)) = row1 {
+            assert_eq!(ck, expected_key);
+            assert_eq!(day, "2026-12-07");
+            assert_eq!(month, "2026-12");
+            assert!((ep - 1796646896.25).abs() < 1e-4);
+            assert_eq!(err, 0);
         }
     }
 }

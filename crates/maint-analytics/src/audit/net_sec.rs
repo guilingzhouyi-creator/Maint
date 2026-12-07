@@ -1,7 +1,5 @@
 use crate::discovery::build_live_normalized_port_map;
-use maint_core::config::{
-    expand_env_vars, DnsHealthState, ElevationRegistry, NormalizedPortSummary, Policy,
-};
+use maint_core::config::{expand_env_vars, DnsHealthState, NormalizedPortSummary, Policy};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
@@ -538,7 +536,7 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
     let mut admin_scripts_total = 0usize;
     let mut admin_scripts_bad: Vec<String> = Vec::new();
 
-    if let Ok(reg) = ElevationRegistry::load(&reg_path) {
+    if let Ok(reg) = maint_core::cached_elevation_registry(&reg_path) {
         let reg_highest = reg.registered_highest_names_lower();
         let reg_all = reg.registered_task_names_lower();
         if let Ok(tasks) = tasks_res {

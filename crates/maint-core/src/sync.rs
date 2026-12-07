@@ -70,6 +70,30 @@ pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(sha256_bytes_raw(bytes))
 }
 
+/// Compute lowercase hex SHA-256 digest across ordered byte slices into a caller-owned `[u8; 64]` stack buffer.
+#[must_use]
+pub fn sha256_parts_hex_buf<'a>(parts: &[&[u8]], hex_out: &'a mut [u8; 64]) -> &'a str {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let raw: [u8; 32] = hasher.finalize().into();
+    for (idx, byte) in raw.iter().enumerate() {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&h), Some(&l), Some([dh, dl])) = (
+            HEX_DIGITS.get(hi),
+            HEX_DIGITS.get(lo),
+            hex_out.get_mut(idx * 2..idx * 2 + 2),
+        ) {
+            *dh = h;
+            *dl = l;
+        }
+    }
+    std::str::from_utf8(hex_out).unwrap_or("")
+}
+
 /// Stream-hash an arbitrary reader directly into the pooled I/O buffer, returning `(raw_32B_sha256, byte_len)`.
 pub fn sha256_reader_raw<R: Read>(mut reader: R) -> std::io::Result<([u8; 32], u64)> {
     let mut hasher = Sha256::new();

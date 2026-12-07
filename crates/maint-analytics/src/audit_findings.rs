@@ -44,28 +44,93 @@ pub struct FindingsSummary {
     pub findings: Vec<AuditFinding>,
 }
 
+#[derive(Default)]
+struct DirStatsSessionState {
+    depth: usize,
+    entries: FastHashMap<(String, bool), u64>,
+}
+
+static DIR_STATS_SESSION_CACHE: std::sync::OnceLock<std::sync::Mutex<DirStatsSessionState>> =
+    std::sync::OnceLock::new();
+
+struct DirStatsSessionGuard;
+
+impl DirStatsSessionGuard {
+    fn enter() -> Self {
+        let lock = DIR_STATS_SESSION_CACHE
+            .get_or_init(|| std::sync::Mutex::new(DirStatsSessionState::default()));
+        if let Ok(mut g) = lock.lock() {
+            g.depth = g.depth.saturating_add(1);
+        }
+        Self
+    }
+}
+
+impl Drop for DirStatsSessionGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = DIR_STATS_SESSION_CACHE.get() {
+            if let Ok(mut g) = lock.lock() {
+                g.depth = g.depth.saturating_sub(1);
+                if g.depth == 0 {
+                    g.entries.clear();
+                    if g.entries.capacity() > 1024 {
+                        g.entries.shrink_to(256);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dir_stats_session_cached(p: &Path, use_phys: bool, compute: impl FnOnce() -> u64) -> u64 {
+    if let Some(lock) = DIR_STATS_SESSION_CACHE.get() {
+        let key = (p.to_string_lossy().to_ascii_lowercase(), use_phys);
+        if let Ok(g) = lock.lock() {
+            if g.depth == 0 {
+                drop(g);
+                return compute();
+            }
+            if let Some(&cached) = g.entries.get(&key) {
+                return cached;
+            }
+        }
+        let val = compute();
+        if let Ok(mut g) = lock.lock() {
+            if g.depth > 0 {
+                g.entries.insert(key, val);
+            }
+        }
+        return val;
+    }
+    compute()
+}
+
 fn dir_finding_bytes(p: &Path, use_phys: bool) -> u64 {
     if !p.exists() {
         return 0;
     }
-    let st = get_dir_stats_kernel_simple(p, use_phys);
-    if use_phys && st.physical_bytes > 0 {
-        st.physical_bytes
-    } else {
-        st.logical_bytes
-    }
+    dir_stats_session_cached(p, use_phys, || {
+        let st = get_dir_stats_kernel_simple(p, use_phys);
+        if use_phys && st.physical_bytes > 0 {
+            st.physical_bytes
+        } else {
+            st.logical_bytes
+        }
+    })
 }
 
 fn dir_finding_bytes_parallel(p: &Path, use_phys: bool) -> u64 {
     if !p.exists() {
         return 0;
     }
-    let st = get_dir_stats_parallel(p, use_phys);
-    if use_phys && st.physical_bytes > 0 {
-        st.physical_bytes
-    } else {
-        st.logical_bytes
-    }
+    dir_stats_session_cached(p, use_phys, || {
+        let st = get_dir_stats_parallel(p, use_phys);
+        if use_phys && st.physical_bytes > 0 {
+            st.physical_bytes
+        } else {
+            st.logical_bytes
+        }
+    })
 }
 
 struct FindingInput<'a> {
@@ -529,6 +594,7 @@ pub fn scan_audit_findings_dynamic(
     full_scan: bool,
     active_zone_ids: Option<&HashSet<String>>,
 ) -> (FindingsSummary, BTreeMap<String, Vec<AuditFinding>>) {
+    let _dir_cache_guard = DirStatsSessionGuard::enter();
     let want_zone = |zid: &str| active_zone_ids.is_none_or(|s| s.contains(zid));
     let env = build_host_path_env(policy);
     let zones = effective_recognition_zones(policy);

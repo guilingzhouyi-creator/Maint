@@ -183,6 +183,10 @@ fn state_ports_generation(state: &Value) -> Option<u64> {
     state.get("portsGeneration").and_then(Value::as_u64)
 }
 
+fn state_aux_generation(state: &Value) -> Option<u64> {
+    state.get("auxGeneration").and_then(Value::as_u64)
+}
+
 fn state_hot_reload_lkg(state: &Value) -> bool {
     state.get("hotReloadLkg").and_then(Value::as_bool) == Some(true)
 }
@@ -231,6 +235,13 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
         .force_reload(main_dir)?
         .policy;
     pol.validate()?;
+    let setup_dir = if pol.network_ssot_path.trim().is_empty() {
+        maint_core::ProxySetupPaths::new(main_dir).setup_dir()
+    } else {
+        pol.resolved_proxy_setup_dir()
+    };
+    let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+    maint_core::invalidate_all_config_caches(main_dir, &setup_dir, &archive_dir);
 
     let outp = maint_core::OutPaths::new(out_dir);
     let sys_state_path = outp.daemon_sys_state();
@@ -241,6 +252,8 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
     let user_gen_before = state_generation(&user_before);
     let sys_ports_before = state_ports_generation(&sys_before);
     let user_ports_before = state_ports_generation(&user_before);
+    let sys_aux_before = state_aux_generation(&sys_before);
+    let user_aux_before = state_aux_generation(&user_before);
     let user_alive = NamedMutex::is_existing(pol.network_profile.resolved_user_daemon_mutex());
     let sys_alive = NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex());
 
@@ -260,15 +273,17 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
                 user_after = read_daemon_state_val(&user_state_path);
                 let gen_bumped = state_generation(&user_after) != user_gen_before;
                 let ports_bumped = state_ports_generation(&user_after) != user_ports_before;
+                let aux_bumped = state_aux_generation(&user_after) != user_aux_before;
                 let ts_bumped = user_after.get("ts") != user_before.get("ts");
-                user_verified = gen_bumped || ports_bumped || ts_bumped;
+                user_verified = gen_bumped || ports_bumped || aux_bumped || ts_bumped;
             }
             if sys_signaled {
                 sys_after = read_daemon_state_val(&sys_state_path);
                 let gen_bumped = state_generation(&sys_after) != sys_gen_before;
                 let ports_bumped = state_ports_generation(&sys_after) != sys_ports_before;
+                let aux_bumped = state_aux_generation(&sys_after) != sys_aux_before;
                 let ts_bumped = sys_after.get("ts") != sys_before.get("ts");
-                sys_verified = gen_bumped || ports_bumped || ts_bumped;
+                sys_verified = gen_bumped || ports_bumped || aux_bumped || ts_bumped;
             }
             if user_verified && sys_verified {
                 break;
@@ -310,6 +325,8 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
             "generationBefore": user_gen_before,
             "generationAfter": state_generation(&user_after),
             "portsGenerationAfter": state_ports_generation(&user_after),
+            "auxGenerationBefore": user_aux_before,
+            "auxGenerationAfter": state_aux_generation(&user_after),
             "hotReloadLkg": user_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
             "lastReloadError": user_after.get("lastReloadError").cloned().unwrap_or(Value::Null),
         },
@@ -319,6 +336,8 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
             "generationBefore": sys_gen_before,
             "generationAfter": state_generation(&sys_after),
             "portsGenerationAfter": state_ports_generation(&sys_after),
+            "auxGenerationBefore": sys_aux_before,
+            "auxGenerationAfter": state_aux_generation(&sys_after),
             "hotReloadLkg": sys_after.get("hotReloadLkg").cloned().unwrap_or(Value::Null),
             "lastReloadError": sys_after.get("lastReloadError").cloned().unwrap_or(Value::Null),
         }

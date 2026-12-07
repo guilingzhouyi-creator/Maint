@@ -1117,6 +1117,7 @@ pub struct UsnDirtyTracker {
     refs_watchers: Vec<(String, RefsDirWatcher)>,
     sticky_dirty_prefixes: std::collections::VecDeque<(String, u8)>,
     sticky_dirty_set: FastHashSet<String>,
+    noise_substrings: Vec<String>,
     ring: crate::event_ring::LockFreeRing<crate::event_ring::KernelEventSample, 64>,
 }
 
@@ -1134,8 +1135,54 @@ impl UsnDirtyTracker {
             refs_watchers: Vec::new(),
             sticky_dirty_prefixes: std::collections::VecDeque::with_capacity(128),
             sticky_dirty_set: Default::default(),
+            noise_substrings: maint_core::config::DEFAULT_USN_NOISE_SUBSTRINGS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
             ring: crate::event_ring::LockFreeRing::new(),
         }
+    }
+
+    /// Replace transient USN dirty-prefix filter substrings (pre-lowercased tokens).
+    pub fn set_noise_substrings(&mut self, patterns: Vec<String>) {
+        self.noise_substrings = patterns
+            .into_iter()
+            .filter_map(|p| {
+                let t = p.trim();
+                (!t.is_empty()).then(|| t.to_ascii_lowercase())
+            })
+            .collect();
+    }
+
+    fn is_transient_noise_path(&self, lower_path: &str) -> bool {
+        self.noise_substrings
+            .iter()
+            .any(|pat| !pat.is_empty() && lower_path.contains(pat.as_str()))
+    }
+
+    fn push_dirty_prefix(&mut self, prefix: String) -> bool {
+        let p_low = prefix.to_ascii_lowercase();
+        if self.is_transient_noise_path(&p_low) {
+            return false;
+        }
+        if self.sticky_dirty_set.contains(&p_low) {
+            if let Some((_, ttl)) = self
+                .sticky_dirty_prefixes
+                .iter_mut()
+                .find(|(x, _)| x.eq_ignore_ascii_case(&prefix))
+            {
+                *ttl = 6;
+            }
+        } else {
+            if self.sticky_dirty_prefixes.len() >= 128 {
+                if let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front() {
+                    self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
+                }
+            }
+            self.sticky_dirty_set.insert(p_low);
+            self.sticky_dirty_prefixes.push_back((prefix, 6));
+        }
+        true
     }
 
     pub fn ensure_refs_watchers(&mut self, vols: &[crate::filesystem_ntfs::VolumeSpaceInfo]) {
@@ -1227,7 +1274,6 @@ impl UsnDirtyTracker {
                             newly_dirty.push(format!("{drv}\\"));
                         }
                         if !summary.dirty_paths.is_empty() {
-                            any_wrap_or_dirty = true;
                             newly_dirty.extend(summary.dirty_paths);
                         }
                         self.record_event(
@@ -1243,7 +1289,6 @@ impl UsnDirtyTracker {
         for (_drv, watcher) in &mut self.refs_watchers {
             let refs_dirty = watcher.poll_dirty_prefixes(32);
             if !refs_dirty.is_empty() {
-                any_wrap_or_dirty = true;
                 refs_dirty_total = refs_dirty_total.saturating_add(refs_dirty.len());
                 newly_dirty.extend(refs_dirty);
             }
@@ -1263,26 +1308,9 @@ impl UsnDirtyTracker {
                 true
             }
         });
-        if any_wrap_or_dirty {
-            for p in newly_dirty {
-                let p_low = p.to_ascii_lowercase();
-                if self.sticky_dirty_set.contains(&p_low) {
-                    if let Some((_, ttl)) = self
-                        .sticky_dirty_prefixes
-                        .iter_mut()
-                        .find(|(x, _)| x.eq_ignore_ascii_case(&p))
-                    {
-                        *ttl = 6;
-                    }
-                } else {
-                    if self.sticky_dirty_prefixes.len() >= 128 {
-                        if let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front() {
-                            self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
-                        }
-                    }
-                    self.sticky_dirty_set.insert(p_low);
-                    self.sticky_dirty_prefixes.push_back((p, 6));
-                }
+        for p in newly_dirty {
+            if self.push_dirty_prefix(p) {
+                any_wrap_or_dirty = true;
             }
         }
         let (ring_drained, last_event_kind, last_event_qpc) = self.drain_telemetry();
@@ -1408,5 +1436,21 @@ mod tests {
             .get(&fs_node)
             .and_then(|m| m.get("sample.dat"))
             .is_some_and(|m| m.logical_eof == 4096));
+    }
+
+    #[test]
+    fn usn_tracker_filters_transient_noise_prefixes() {
+        let mut tracker = UsnDirtyTracker::new();
+        assert!(!tracker.push_dirty_prefix(
+            r"C:\Users\demo\AppData\Local\Microsoft\Edge\User Data\Default\GPUCache".to_owned(),
+        ));
+        assert!(
+            !tracker.push_dirty_prefix(r"C:\Users\demo\AppData\Local\Temp\cargo-tmp".to_owned())
+        );
+        assert!(tracker.push_dirty_prefix(r"R:\CODE\pc-maintenance-rs\target".to_owned()));
+        assert_eq!(tracker.sticky_dirty_prefixes.len(), 1);
+        tracker.set_noise_substrings(vec![r"\custom_noise".to_owned()]);
+        assert!(!tracker.push_dirty_prefix(r"D:\work\CUSTOM_NOISE\bin".to_owned()));
+        assert!(tracker.push_dirty_prefix(r"C:\Users\demo\AppData\Local\Temp\ok".to_owned()));
     }
 }
