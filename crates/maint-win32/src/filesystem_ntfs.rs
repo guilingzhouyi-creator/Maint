@@ -30,15 +30,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_ALLOCATED_RANGE_BUFFER, FILE_LEVEL_TRIM_OUTPUT, FILE_LEVEL_TRIM_RANGE,
-    FILE_ZERO_DATA_INFORMATION, FSCTL_FILE_LEVEL_TRIM, FSCTL_GET_EXTERNAL_BACKING,
-    FSCTL_GET_REPARSE_POINT, FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES,
-    FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
+    FILE_ZERO_DATA_INFORMATION, FSCTL_FILE_LEVEL_TRIM, FSCTL_GET_REPARSE_POINT,
+    FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
+    FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
 
 const DRIVE_FIXED_U32: u32 = 3;
-const WOF_COMPRESSION_LZX: u32 = 1;
 
 fn stat_root_file(
     root: &Path,
@@ -477,6 +476,9 @@ fn resolve_kernel_entry_sizes(
     (logical_eof, phys)
 }
 
+/// Minimum on-disk savings delta (bytes) treated as NTFS/WOF-compressed when file attributes omit `FILE_ATTRIBUTE_COMPRESSED`.
+const WOF_SIGNIFICANT_SAVINGS_DELTA_BYTES: u64 = 4096;
+
 /// Read logical/physical size, compression status, and UNIX epoch seconds for `path` without leaking Win32 traits.
 #[must_use]
 pub fn stat_file_physical(path: &Path) -> PhysicalFileStat {
@@ -490,14 +492,17 @@ pub fn stat_file_physical(path: &Path) -> PhysicalFileStat {
     let is_cloud = (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0;
     let physical = if is_cloud {
         get_physical_file_size(path).map_or(0, |p| p.min(logical))
-    } else if (attrs & (FILE_ATTR_COMPRESSED_U32 | FILE_ATTR_SPARSE_U32)) != 0 || logical >= 8192 {
+    } else if (attrs & (FILE_ATTR_COMPRESSED_U32 | FILE_ATTR_SPARSE_U32)) != 0
+        || logical >= WOF_PROBE_MIN_BYTES
+    {
         get_physical_file_size(path).unwrap_or(logical)
     } else {
         logical
     };
     let is_compressed = !is_cloud
         && (((attrs & FILE_ATTR_COMPRESSED_U32) != 0)
-            || (logical >= 8192 && physical.saturating_add(4096) < logical));
+            || (logical >= WOF_PROBE_MIN_BYTES
+                && physical.saturating_add(WOF_SIGNIFICANT_SAVINGS_DELTA_BYTES) < logical));
     let mtime_secs = meta
         .modified()
         .ok()
@@ -2179,7 +2184,8 @@ pub fn is_ntfs_or_wof_compressed_with_attrs(path: &Path, known_attrs: Option<u32
     if known_attrs.is_some_and(|a| (a & FILE_ATTRIBUTE_COMPRESSED) != 0) {
         return true;
     }
-    let w = to_extended_wide(path);
+    let mut w = maint_core::global_u16_scratch_pool().acquire();
+    to_extended_wide_into(path, &mut w);
     // SAFETY: opens file metadata handle with zero data-lock share conflict.
     let h = unsafe {
         CreateFileW(
@@ -2196,26 +2202,7 @@ pub fn is_ntfs_or_wof_compressed_with_attrs(path: &Path, known_attrs: Option<u32
         return false;
     }
     let _guard = OwnedWinHandle(h);
-    let mut out = crate::wof::WofBackingQueryOut::default();
-    let mut bytes_ret = 0u32;
-    // SAFETY: `h` valid handle; output buffer is exact 20-byte `WOF_EXTERNAL_INFO + FILE_PROVIDER_EXTERNAL_INFO_V1`.
-    let wof_ok = unsafe {
-        DeviceIoControl(
-            h,
-            FSCTL_GET_EXTERNAL_BACKING,
-            std::ptr::null(),
-            0,
-            (&raw mut out).cast(),
-            std::mem::size_of::<crate::wof::WofBackingQueryOut>() as u32,
-            &mut bytes_ret,
-            std::ptr::null_mut(),
-        ) != 0
-    };
-    if wof_ok
-        && bytes_ret >= std::mem::size_of::<crate::wof::WofBackingQueryOut>() as u32
-        && out.wof.Provider == crate::wof::WOF_PROVIDER_FILE
-        && out.provider.Algorithm <= WOF_COMPRESSION_LZX + 3
-    {
+    if crate::wof::query_handle_wof_algo(h).is_some() {
         return true;
     }
     if known_attrs.is_some() {

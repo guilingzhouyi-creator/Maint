@@ -4,6 +4,7 @@ pub mod doh;
 pub mod dxgi_gpu;
 pub mod event_ring;
 pub mod filesystem_ntfs;
+pub mod git_probe;
 pub mod hw_guard;
 pub mod lock_probe;
 pub mod memory_pdh;

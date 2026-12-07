@@ -281,6 +281,38 @@ pub(super) struct LiveCargoProject {
     pub member_subpaths: Vec<String>,
 }
 
+pub(super) fn is_kondo_skip_dir_public(name: &str) -> bool {
+    is_kondo_skip_dir(name)
+}
+
+pub(super) fn ecosystem_for_nested_safe_cache(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case(".mypy_cache")
+        || name.eq_ignore_ascii_case(".ruff_cache")
+        || name.eq_ignore_ascii_case(".pytest_cache")
+        || name.eq_ignore_ascii_case("__pycache__")
+    {
+        Some("python")
+    } else if name.eq_ignore_ascii_case(".turbo")
+        || name.eq_ignore_ascii_case(".vite")
+        || name.eq_ignore_ascii_case(".parcel-cache")
+    {
+        Some("node")
+    } else {
+        None
+    }
+}
+
+fn dir_has_pyinstaller_spec(dir: &Path) -> bool {
+    fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("spec"))
+        })
+    })
+}
+
 fn is_kondo_skip_dir(name: &str) -> bool {
     if PROJECT_MARKERS
         .iter()
@@ -412,10 +444,23 @@ fn file_age_days(p: &Path) -> f64 {
 /// Declarative `tbillington/kondo`-inspired project discovery with kernel `DirVisitSink` prune-on-match.
 #[must_use]
 pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<DiscoveredProject> {
-    let mut scan_roots: Vec<(PathBuf, usize)> = policy
+    discover_dev_projects_kondo_with_opts(
+        policy,
+        home,
+        policy.autogc.dormant_include_nested_artifacts,
+    )
+}
+
+#[must_use]
+pub(super) fn discover_dev_projects_kondo_with_opts(
+    policy: &Policy,
+    home: &Path,
+    include_nested_artifacts: bool,
+) -> Vec<DiscoveredProject> {
+    let mut scan_roots: Vec<PathBuf> = policy
         .code_roots
         .iter()
-        .map(|r| (PathBuf::from(expand_env_vars(r)), 6usize))
+        .map(|r| PathBuf::from(expand_env_vars(r)))
         .collect();
     for ad in &policy.agent_adapters {
         if !ad.enabled {
@@ -423,11 +468,22 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         }
         for raw_wt in &ad.worktree_dirs {
             let wt_p = maint_core::expand_home_and_env(raw_wt, home);
-            if wt_p.is_dir() && !scan_roots.iter().any(|(existing, _)| existing == &wt_p) {
-                scan_roots.push((wt_p, 6usize));
+            if wt_p.is_dir() && !scan_roots.iter().any(|existing| existing == &wt_p) {
+                scan_roots.push(wt_p);
             }
         }
     }
+    discover_dev_projects_in_roots(policy, home, &scan_roots, include_nested_artifacts)
+}
+
+#[must_use]
+pub(super) fn discover_dev_projects_in_roots(
+    policy: &Policy,
+    home: &Path,
+    roots_in: &[PathBuf],
+    include_nested_artifacts: bool,
+) -> Vec<DiscoveredProject> {
+    let scan_roots: Vec<(PathBuf, usize)> = roots_in.iter().cloned().map(|r| (r, 6usize)).collect();
 
     let dev_root_opt = policy.resolved_dev_drive();
     let cargo_env = std::env::var_os("CARGO_HOME").map(PathBuf::from);
@@ -495,16 +551,25 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
 
     type MarkerHit = (PathBuf, &'static ProjectMarkerSpec);
     type CustomMarkerHit = (PathBuf, usize);
+    type NestedCacheHit = (PathBuf, &'static str);
+    #[derive(Default)]
+    struct KondoWalkHits {
+        found: Vec<MarkerHit>,
+        custom_found: Vec<CustomMarkerHit>,
+        nested_caches: Vec<NestedCacheHit>,
+    }
     #[derive(Default)]
     struct KondoLocal {
         leaf_memo: maint_core::FastHashMap<PathBuf, bool>,
         found: Vec<MarkerHit>,
         custom_found: Vec<CustomMarkerHit>,
+        nested_caches: Vec<NestedCacheHit>,
     }
     struct KondoProjectSink<'a> {
         toolchain_trie: &'a maint_core::PathPrefixTrie,
         custom_markers: &'a [maint_core::config::CustomProjectMarkerSpec],
-        out: std::sync::Mutex<(Vec<MarkerHit>, Vec<CustomMarkerHit>)>,
+        include_nested_artifacts: bool,
+        out: std::sync::Mutex<KondoWalkHits>,
     }
     impl DirVisitSink for KondoProjectSink<'_> {
         type Local = KondoLocal;
@@ -513,14 +578,22 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             use std::os::windows::ffi::OsStringExt;
             let name_os = std::ffi::OsString::from_wide(entry.name_u16);
             let nm = name_os.to_string_lossy();
+            let dir_path = entry.parent_dir.join(&name_os);
             if is_kondo_skip_dir(&nm) {
+                if self.include_nested_artifacts {
+                    if let Some(eco) = ecosystem_for_nested_safe_cache(&nm) {
+                        local.nested_caches.push((dir_path, eco));
+                    }
+                }
                 return false;
             }
-            let dir_path = entry.parent_dir.join(&name_os);
             if self.toolchain_trie.contains_or_is_descendant(&dir_path)
                 || is_kondo_monorepo_frontend_src(&dir_path)
             {
                 return false;
+            }
+            if self.include_nested_artifacts {
+                return true;
             }
             let is_leaf = *local
                 .leaf_memo
@@ -564,46 +637,49 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         fn merge(&self, locals: Vec<Self::Local>) {
             if let Ok(mut g) = self.out.lock() {
                 for l in locals {
-                    g.0.extend(l.found);
-                    g.1.extend(l.custom_found);
+                    g.found.extend(l.found);
+                    g.custom_found.extend(l.custom_found);
+                    g.nested_caches.extend(l.nested_caches);
                 }
             }
         }
     }
-    let (parallel_hits, custom_parallel_hits): (Vec<MarkerHit>, Vec<CustomMarkerHit>) =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
-            level_dirs
-                .into_par_iter()
-                .map(|(sub_root, sub_depth)| {
-                    if sub_depth == 0 {
-                        return (Vec::new(), Vec::new());
-                    }
-                    let sink = KondoProjectSink {
-                        toolchain_trie: &toolchain_trie,
-                        custom_markers,
-                        out: std::sync::Mutex::new((Vec::new(), Vec::new())),
-                    };
-                    walk_kernel_tree_with(
-                        &sub_root,
-                        KernelDirScanOpts {
-                            max_depth: Some(sub_depth.saturating_sub(1)),
-                            ..Default::default()
-                        },
-                        1,
-                        true,
-                        &sink,
-                    );
-                    sink.out.into_inner().unwrap_or_default()
-                })
-                .reduce(
-                    || (Vec::new(), Vec::new()),
-                    |(mut acc_f, mut acc_c), (f, c)| {
-                        acc_f.extend(f);
-                        acc_c.extend(c);
-                        (acc_f, acc_c)
+    let KondoWalkHits {
+        found: parallel_hits,
+        custom_found: custom_parallel_hits,
+        nested_caches: nested_cache_hits,
+    } = crate::compute_guard::run_in_default_bounded_pool(|| {
+        level_dirs
+            .into_par_iter()
+            .map(|(sub_root, sub_depth)| {
+                if sub_depth == 0 {
+                    return KondoWalkHits::default();
+                }
+                let sink = KondoProjectSink {
+                    toolchain_trie: &toolchain_trie,
+                    custom_markers,
+                    include_nested_artifacts,
+                    out: std::sync::Mutex::new(KondoWalkHits::default()),
+                };
+                walk_kernel_tree_with(
+                    &sub_root,
+                    KernelDirScanOpts {
+                        max_depth: Some(sub_depth.saturating_sub(1)),
+                        ..Default::default()
                     },
-                )
-        });
+                    1,
+                    true,
+                    &sink,
+                );
+                sink.out.into_inner().unwrap_or_default()
+            })
+            .reduce(KondoWalkHits::default, |mut acc, cur| {
+                acc.found.extend(cur.found);
+                acc.custom_found.extend(cur.custom_found);
+                acc.nested_caches.extend(cur.nested_caches);
+                acc
+            })
+    });
 
     let mut extra_custom_projects: Vec<DiscoveredProject> = Vec::new();
     let mut seen_custom: FastHashSet<String> = FastHashSet::default();
@@ -658,14 +734,16 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         let Some(parent) = mf_path.parent() else {
             continue;
         };
-        if spec.ecosystem == "node"
+        if !include_nested_artifacts
+            && spec.ecosystem == "node"
             && non_ws_node_roots
                 .iter()
                 .any(|r| parent != r.as_path() && parent.starts_with(r))
         {
             continue;
         }
-        if spec.ecosystem == "python"
+        if !include_nested_artifacts
+            && spec.ecosystem == "python"
             && py_roots
                 .iter()
                 .any(|r| parent != r.as_path() && parent.starts_with(r))
@@ -699,12 +777,21 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
         } else {
             (fallback.to_owned(), false)
         };
-        let artifact_dirs = spec
+        let mut artifact_dirs: Vec<PathBuf> = spec
             .artifact_dirs
             .iter()
             .map(|d| parent.join(d))
             .filter(|p| p.is_dir())
             .collect();
+        if include_nested_artifacts
+            && spec.ecosystem == "python"
+            && (parent.join("dist").is_dir() || dir_has_pyinstaller_spec(parent))
+        {
+            let py_build = parent.join("build");
+            if py_build.is_dir() && !artifact_dirs.contains(&py_build) {
+                artifact_dirs.push(py_build);
+            }
+        }
         projects.push(DiscoveredProject {
             ecosystem: spec.ecosystem,
             pkg_name,
@@ -714,6 +801,39 @@ pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<Discover
             is_workspace: is_ws,
             custom_marker_idx: None,
         });
+    }
+    if include_nested_artifacts && !nested_cache_hits.is_empty() {
+        let mut known_art_dirs: FastHashSet<String> = FastHashSet::default();
+        for p in &projects {
+            for ad in &p.artifact_dirs {
+                known_art_dirs
+                    .insert(maint_core::config::normalize_win_path(ad).to_ascii_lowercase());
+            }
+        }
+        for (cache_dir, eco) in nested_cache_hits {
+            let norm = maint_core::config::normalize_win_path(&cache_dir).to_ascii_lowercase();
+            if norm.is_empty() || !known_art_dirs.insert(norm) || !cache_dir.is_dir() {
+                continue;
+            }
+            let Some(parent) = cache_dir.parent() else {
+                continue;
+            };
+            let pkg_name = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(eco)
+                .to_owned();
+            let age = file_age_days(&cache_dir);
+            projects.push(DiscoveredProject {
+                ecosystem: eco,
+                pkg_name,
+                root_dir: parent.to_path_buf(),
+                artifact_dirs: vec![cache_dir],
+                manifest_age_days: age,
+                is_workspace: false,
+                custom_marker_idx: None,
+            });
+        }
     }
     projects.extend(extra_custom_projects);
     projects

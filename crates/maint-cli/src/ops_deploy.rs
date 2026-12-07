@@ -804,10 +804,13 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         let overlay_has_local = opts
             .site_overlay_dir
             .as_ref()
-            .is_some_and(|d| d.join("policy.local.json").is_file());
-        if !overlay_has_local && stage_cfg.join("policy.local.json").is_file() {
+            .is_some_and(|d| d.join(catalog::FILE_POLICY_LOCAL_JSON).is_file());
+        if !overlay_has_local && stage_cfg.join(catalog::FILE_POLICY_LOCAL_JSON).is_file() {
             sync_pairs.push(SyncPair {
-                src: stage_cfg.join("policy.local.json").display().to_string(),
+                src: stage_cfg
+                    .join(catalog::FILE_POLICY_LOCAL_JSON)
+                    .display()
+                    .to_string(),
                 dst: opts
                     .target_home
                     .join(catalog::REL_POLICY_LOCAL_JSON)
@@ -839,7 +842,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     if opts.with_statistics || opts.without_statistics {
         let enable_stats = opts.with_statistics && !opts.without_statistics;
         let target_local = opts.target_home.join(catalog::REL_POLICY_LOCAL_JSON);
-        let stage_local = stage_cfg.join("policy.local.json");
+        let stage_local = stage_cfg.join(catalog::FILE_POLICY_LOCAL_JSON);
         let mut base_ov = if stage_local.is_file() {
             read_json_no_bom(&stage_local).unwrap_or_else(|_| json!({}))
         } else if target_local.is_file() {

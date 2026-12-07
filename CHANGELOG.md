@@ -7,6 +7,20 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Opt-In Win32 Kernel `.git` Bloat Probe & Dormant Precision (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`)**: Added default-off `AutoGcCfg.git_gc` (`GitGcCfg`), `ACTION_KIND_GIT_MAINTAIN`, and single-pass `NtQueryDirectoryFileEx` `.git` probe (`maint_win32::git_probe`) without spawning `git.exe` during scans, detecting loose object bloat, fragmented packs, stale `tmp_pack_*`/`.git/lfs/tmp`, broken linked worktrees, and advisory `.git/lfs/objects` while failing closed on `*.lock` / `MERGE_HEAD` / `REBASE_HEAD` / `CHERRY_PICK_HEAD` / targeted `git.exe` processes (`has_active_git_process_for_repo`), refusing `--prune=now`, and never deleting LFS objects; added opt-in `dormant_subcache_independent_age`, `dormant_include_nested_artifacts`, `report_protected_dev_artifacts` (`T0_READONLY` visibility without relaxing `protected_prefixes`), and `--include-git` / `includeGit` CLI & MCP flags.
+- **Full SubAgent Coverage, Rollups & Opt-In SubAgent GC (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`)**: Added `SubAgentGcCfg` (`session_governance.subagent_gc`, default off / 4 fail-closed modes), Antigravity `.system_generated/subagents/*.json` + SQLite `steps` protobuf fallback distillation, Codex `state_5.sqlite` SubAgent role/parent parsing, parent `subagentRollups`, incremental `.json.gz` FTS5 backfill, `distill --subagent-gc-mode`, and `maint_extensions` `subagent_gc` management/preview routes.
+- **GPG-Signed Release Tags (`maint-cli`)**: Updated `maint-dev release --git-tag` (`ops_release.rs`) to automatically use `git tag -s` when `user.signingkey` is configured so published GitHub release tags carry GPG signatures alongside commit signatures.
+
+### Fixed
+- **SQLite 0-Byte Sidecar Lock Misclassification & Hermetic CI MCP Test (`maint-win32`, `maint-cli`)**: Fixed `sqlite_has_active_sidecar` treating 0-byte unlocked `-wal`/`-shm` sidecars as locked; isolated `mcp_session_lifecycle_customization_and_opt_in_roundtrip` from host `%USERPROFILE%`/`%APPDATA%` adapter state so `maint-cli` tests pass cleanly on fresh Windows CI runners.
+
+### Performance & Architecture
+- **Release Binary Size (`opt-level = "z"`), Shared WOF/Sidecar Deduplication & Workspace SSOT Constants (`Cargo.toml`, `maint-core`, `maint-win32`, `maint-analytics`, `maintd-user`, `maintd-sys`, `maint-cli`)**: Switched `[profile.release]` to `opt-level = "z"` (`maint.exe` ~`9.12 MB`, all `25` sandbox benchmarks PASS with `0` warnings); converged `AutoGC` / session pipelines onto single-pass WOF+sidecar probing (`FastHashMap`), unified `open_wal_sqlite` / `SQLITE_WAL_PRAGMAS` / `SQLITE_SIDECAR_SUFFIXES`, central byte/time helpers (`math.rs`), and `ActionKind` / `catalog.rs` SSOT constants.
+
+### Documentation
+- **Config & Contract Parity (`docs/`)**: Updated [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md), [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md), [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md), and [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) for opt-in Git probes, dormant precision flags, and `--include-git`.
+
 ## [0.24.0] - 2026-12-06
 
 ### Added

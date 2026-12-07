@@ -174,6 +174,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         include_dormant_scan: bool,
         #[arg(long)]
+        include_git: bool,
+        #[arg(long)]
         force_cargo_sweep: bool,
         #[arg(long)]
         auto_compact_cold: bool,
@@ -243,6 +245,12 @@ pub(crate) enum Cmd {
         include_l4_seal: Option<bool>,
         #[arg(long)]
         sync_devmem: Option<bool>,
+        #[arg(long)]
+        subagent_gc_mode: Option<String>,
+        #[arg(long)]
+        subagent_min_age_days: Option<u32>,
+        #[arg(long)]
+        backfill_fts_limit: Option<usize>,
         #[arg(long)]
         skip_magpie: bool,
         #[arg(long)]

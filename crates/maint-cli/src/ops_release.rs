@@ -829,9 +829,17 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     if opts.git_tag {
         let tag_name = format!("v{next_ver}");
         let tag_msg = format!("Release {tag_name}");
+        let has_signing_key = hidden_command("git.exe")
+            .current_dir(&repo_root)
+            .args(["config", "--get", "user.signingkey"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+            });
+        let tag_flag = if has_signing_key { "-s" } else { "-a" };
         let st_tag = hidden_command("git.exe")
             .current_dir(&repo_root)
-            .args(["tag", "-a", &tag_name, "-m", &tag_msg])
+            .args(["tag", tag_flag, &tag_name, "-m", &tag_msg])
             .status()?;
         if !st_tag.success() {
             anyhow::bail!("git tag {tag_name} failed (tag may already exist)");

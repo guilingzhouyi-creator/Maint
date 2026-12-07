@@ -18,6 +18,9 @@ use crate::scan_zones::{
     ZoneAutoGcCacheEntry, ZoneProbeInput,
 };
 use chrono::Utc;
+use maint_core::config::catalog::{
+    ACTION_KIND_CARGO_SWEEP, ACTION_KIND_COMPACT_NTFS_PATHS, ACTION_KIND_REMOVE_DIR,
+};
 use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
@@ -44,6 +47,7 @@ pub struct AutoGcOpts<'a> {
     pub auto_safe_tier1: bool,
     pub dry_run: bool,
     pub include_dormant_scan: bool,
+    pub include_git: bool,
     pub force_cargo_sweep: bool,
     pub auto_compact_cold: bool,
     pub skip_context_audit: bool,
@@ -76,6 +80,7 @@ impl<'a> AutoGcOpts<'a> {
             auto_safe_tier1: false,
             dry_run: false,
             include_dormant_scan: false,
+            include_git: false,
             force_cargo_sweep: false,
             auto_compact_cold: false,
             skip_context_audit: true,
@@ -210,6 +215,9 @@ fn resolve_effective_autogc(base: &AutoGcCfg, opts: &AutoGcOpts<'_>) -> Result<A
     }
     if let Some(rp) = opts.red_pct_override {
         cfg.watermark_red_pct = rp;
+    }
+    if opts.include_git {
+        cfg.git_gc.enabled = true;
     }
     cfg.validate()?;
     Ok(cfg)
@@ -582,8 +590,13 @@ fn run_auto_gc_inner(
     };
 
     let has_safe_custom_markers = policy.custom_project_markers.iter().any(|m| m.safe_auto);
+    let want_git = eff_autogc.git_gc.enabled || opts.include_git;
     let want_eco = opts.include_dormant_scan
         || eff_autogc.auto_clean_dormant_artifacts
+        || eff_autogc.report_protected_dev_artifacts
+        || eff_autogc.dormant_subcache_independent_age
+        || eff_autogc.dormant_include_nested_artifacts
+        || (want_git && eff_autogc.git_gc.scan_linked_worktree_artifacts)
         || has_safe_custom_markers;
     let shared_kondo_projects: Vec<DiscoveredProject> =
         if want_zone(maint_core::rules::ZONE_DEV_DRIVE) || want_eco {
@@ -1196,8 +1209,8 @@ fn run_auto_gc_inner(
                             locked,
                         },
                     );
-                    if ar.wof_compress_only && cand.action_kind != "CompactNtfsPaths" {
-                        cand.action_kind = "CompactNtfsPaths".to_owned();
+                    if ar.wof_compress_only && cand.action_kind != ACTION_KIND_COMPACT_NTFS_PATHS {
+                        cand.action_kind = ACTION_KIND_COMPACT_NTFS_PATHS.to_owned();
                     }
                     let cand_idx = candidates.len();
                     candidates.push(cand);
@@ -1286,12 +1299,39 @@ fn run_auto_gc_inner(
             }));
         }
     }
+    let mut extra_worktree_projects: Vec<DiscoveredProject> = Vec::new();
+    if want_git {
+        let mut eff_policy_git = (*policy).clone();
+        eff_policy_git.autogc = eff_autogc.clone();
+        let gc_roots =
+            super::ecosystem::GcRootsIndex::build(&eff_policy_git, &home, &shared_kondo_projects);
+        let include_prot_git = eff_autogc.report_protected_dev_artifacts || opts.include_git;
+        let git_scan = super::git_probe::scan_git_repositories_for_autogc(
+            &eff_policy_git,
+            &home,
+            &gc_roots,
+            include_prot_git,
+            &shared_kondo_projects,
+            &mut alloc_id,
+        );
+        candidates.extend(git_scan.candidates);
+        sidecar.extend(git_scan.sidecar);
+        extra_worktree_projects = git_scan.linked_worktree_projects;
+    }
     if want_eco {
         let include_non_auto = opts.include_dormant_scan;
+        let mut combined_projects: Vec<DiscoveredProject>;
+        let eco_projects: &[DiscoveredProject] = if extra_worktree_projects.is_empty() {
+            &shared_kondo_projects
+        } else {
+            combined_projects = shared_kondo_projects.clone();
+            combined_projects.extend(extra_worktree_projects);
+            &combined_projects
+        };
         let (eco_hits, _gc_roots_cnt) = evaluate_ecosystem_artifacts_with_projects(
             policy,
             &home,
-            &shared_kondo_projects,
+            eco_projects,
             eff_autogc.resolved_dormant_min_age_days(),
             eff_autogc.resolved_dormant_artifact_min_mb() * 1_048_576,
             include_non_auto,
@@ -1299,6 +1339,7 @@ fn run_auto_gc_inner(
         for h in eco_hits {
             let id = alloc_id();
             let is_rust_surgical = h.ecosystem == "rust-target";
+            let is_protected = h.protected_by.is_some();
             candidates.push(build_candidate(CandidateSpec {
                 id,
                 category: if is_rust_surgical {
@@ -1327,18 +1368,26 @@ fn run_auto_gc_inner(
                 },
                 path: &h.path,
                 total_bytes_for_display: h.logical_bytes,
-                reclaimable_bytes: h.effective_reclaimable_bytes,
-                safe_auto: if is_rust_surgical {
+                reclaimable_bytes: if is_protected {
+                    0
+                } else {
+                    h.effective_reclaimable_bytes
+                },
+                safe_auto: if is_protected {
+                    false
+                } else if is_rust_surgical {
                     !cargo_busy && h.safe_auto
                 } else {
                     h.safe_auto
                 },
-                locked: is_rust_surgical && cargo_busy,
+                locked: is_protected || (is_rust_surgical && cargo_busy),
                 reason: h.reason,
-                action_kind: if is_rust_surgical {
-                    "CargoSweep"
+                action_kind: if is_protected {
+                    maint_core::config::catalog::ACTION_KIND_NONE
+                } else if is_rust_surgical {
+                    ACTION_KIND_CARGO_SWEEP
                 } else {
-                    "RemoveDir"
+                    ACTION_KIND_REMOVE_DIR
                 },
                 action_meta: if is_rust_surgical {
                     json!({
@@ -1350,6 +1399,7 @@ fn run_auto_gc_inner(
                         "forceSweep": h.age_days >= eff_autogc.resolved_dormant_min_age_days(),
                         "preserveBinaries": eff_autogc.preserve_cargo_binaries,
                         "keepIncremental": eff_autogc.resolved_cargo_incremental_keep_sessions(),
+                        "protectedBy": h.protected_by,
                     })
                 } else {
                     json!({
@@ -1357,6 +1407,7 @@ fn run_auto_gc_inner(
                         "package": h.pkg_name,
                         "ageDays": h.age_days,
                         "casHardlinked": h.cas_hardlinked,
+                        "protectedBy": h.protected_by,
                     })
                 },
             }));

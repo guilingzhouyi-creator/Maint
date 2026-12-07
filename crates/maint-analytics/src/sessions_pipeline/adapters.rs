@@ -8,11 +8,19 @@ use crate::sessions_other::{
     collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
 };
 use crate::usage_ledger::LedgerSessionTokens;
+use maint_core::config::catalog::{
+    ACTION_KIND_QUARANTINE_CLEAN, ACTION_KIND_SEAL_COLD_ARCHIVE,
+    RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE, RULE_SESSION_BRAIN_MEDIA, RULE_SESSION_BRAIN_SCRATCH,
+    RULE_SESSION_ELECTRON_CACHE, RULE_SESSION_LOGS_CHUNKS, RULE_SESSION_OLD_BIN,
+    RULE_SESSION_ORPHAN_WAL, RULE_SESSION_ROLLOUT_LOGS, RULE_SESSION_SCRATCH_TARGETS,
+    RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD, RULE_SESSION_SYSGEN_SHARDS,
+    RULE_SESSION_TRANSCRIPT_FULL, SESSION_ROLE_SUBAGENT,
+};
 use maint_core::config::{
     default_agent_catalog_doc, load_agent_catalog_doc, ActionTier, AgentAdapterSpec, GeminiGovCfg,
     Policy,
 };
-use maint_core::math::round_n;
+use maint_core::math::{round_n, SECS_PER_DAY_F64};
 use maint_core::{glob_match_relpath_ci, FastHashMap, FastHashSet};
 use maint_win32::filesystem_ntfs::{
     walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
@@ -43,6 +51,16 @@ pub struct ReclaimCandidateItem {
     pub require_distilled: bool,
     #[serde(default)]
     pub distilled_verified: bool,
+    #[serde(default)]
+    pub is_subagent: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_label: String,
+    #[serde(default)]
+    pub signal_score: u32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub parent_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,10 +146,10 @@ pub(super) fn scan_agent_archive_dirs(
         .into_par_iter()
         .map(|(p, comp_days, prune_days)| {
             let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
-            let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
+            let age_d = ((now_ts - mt) / SECS_PER_DAY_F64).max(0.0);
             if age_d >= prune_days {
                 (p_sz, RaFileClass::Prune(p.display().to_string(), p_sz))
-            } else if age_d >= comp_days && !is_c && l >= 8192 {
+            } else if age_d >= comp_days && !is_c && l >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES {
                 (p_sz, RaFileClass::Compact(p.display().to_string(), l))
             } else {
                 (p_sz, RaFileClass::Keep)
@@ -614,7 +632,7 @@ pub(super) fn collect_by_adapter_specs(
     (all_rows, agent_stats)
 }
 
-/// Extract normalized session ID hint from brain/conversation path when applicable.
+/// Extract normalized session ID hint from brain/conversation/rollout/subagent path when applicable.
 fn infer_session_id_from_path(raw: &str) -> String {
     let p = Path::new(raw);
     for comp in p.components() {
@@ -622,6 +640,21 @@ fn infer_session_id_from_path(raw: &str) -> String {
         let stem = s.strip_suffix(".db").unwrap_or(&s);
         if maint_core::is_ascii_uuid(stem) {
             return stem.to_ascii_lowercase();
+        }
+    }
+    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+        if let Some(uid) = crate::sessions_other::helpers::extract_uuid_from_filename(fname) {
+            return uid;
+        }
+        let clean = fname
+            .strip_suffix(".jsonl.zstd")
+            .or_else(|| fname.strip_suffix(".jsonl.zst"))
+            .or_else(|| fname.strip_suffix(".jsonl"))
+            .or_else(|| fname.strip_suffix(".json"))
+            .unwrap_or(fname)
+            .to_ascii_lowercase();
+        if clean.starts_with("agent-") || clean.contains("subagent") {
+            return clean;
         }
     }
     String::new()
@@ -638,13 +671,27 @@ pub(super) fn collect_reclaim_candidates(
     agent_stats: &[AgentStats],
     ra_cands: &MagpieRequestArchiveCands,
 ) -> Vec<ReclaimCandidateItem> {
-    let mut distilled_by_session: FastHashSet<(String, String)> = FastHashSet::default();
-    let mut age_by_session: FastHashMap<(String, String), f64> = FastHashMap::default();
+    let mut row_by_key: FastHashMap<(String, String), &SessionIndexRow> = FastHashMap::default();
+    let mut active_sessions: FastHashSet<(String, String)> = FastHashSet::default();
+    let mut pinned_sessions: FastHashSet<(String, String)> = FastHashSet::default();
     for r in all_rows {
         let key = (r.agent.to_ascii_lowercase(), r.id.to_ascii_lowercase());
-        age_by_session.insert(key.clone(), r.age_days);
-        if !r.distilled_path.is_empty() {
-            distilled_by_session.insert(key);
+        if r.hot {
+            active_sessions.insert(key.clone());
+        }
+        if r.pinned {
+            pinned_sessions.insert(key.clone());
+        }
+        row_by_key.insert(key, r);
+    }
+    let mut source_to_key: FastHashMap<String, (String, String)> = FastHashMap::default();
+    for st in agent_stats {
+        let ag_low = st.agent.to_ascii_lowercase();
+        for (sid, spath) in &st.source_paths {
+            source_to_key.insert(
+                spath.to_ascii_lowercase(),
+                (ag_low.clone(), sid.to_ascii_lowercase()),
+            );
         }
     }
 
@@ -669,26 +716,57 @@ pub(super) fn collect_reclaim_candidates(
             maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple(Path::new(&path), true)
                 .physical_bytes
         };
-        if eff_bytes == 0 {
+        if eff_bytes == 0 && !rule_id.eq(RULE_SESSION_ORPHAN_WAL) {
             return;
         }
-        let session_id = infer_session_id_from_path(&path);
+        let path_low = path.to_ascii_lowercase();
+        let session_id = source_to_key
+            .get(&path_low)
+            .map(|(_, sid)| sid.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| infer_session_id_from_path(&path));
         let sess_key = (agent.to_ascii_lowercase(), session_id.clone());
+        let row_opt = (!session_id.is_empty())
+            .then(|| row_by_key.get(&sess_key).copied())
+            .flatten();
         let distilled_verified = if !session_id.is_empty() {
-            distilled_by_session.contains(&sess_key)
+            row_opt.is_some_and(|r| !r.distilled_path.is_empty())
         } else {
             !req_distilled
         };
-        let age_days = age_override
-            .or_else(|| {
-                (!session_id.is_empty())
-                    .then(|| age_by_session.get(&sess_key).copied())
-                    .flatten()
+        let is_subagent = row_opt.is_some_and(|r| r.role == SESSION_ROLE_SUBAGENT)
+            || rule_id == RULE_SESSION_SUBAGENT_COLD
+            || rule_id == RULE_SESSION_SUBAGENT_ARTIFACTS
+            || rule_id.contains(SESSION_ROLE_SUBAGENT);
+        let role_label = row_opt
+            .and_then(|r| r.subagent_meta.as_ref())
+            .map(|m| {
+                if !m.role_label.is_empty() {
+                    m.role_label.clone()
+                } else {
+                    m.type_name.clone()
+                }
             })
+            .unwrap_or_default();
+        let signal_score = row_opt.map_or(0, |r| r.signal_score);
+        let parent_pinned = row_opt.is_some_and(|r| {
+            !r.parent_id.is_empty()
+                && pinned_sessions
+                    .contains(&(agent.to_ascii_lowercase(), r.parent_id.to_ascii_lowercase()))
+        });
+        let pinned = row_opt.is_some_and(|r| r.pinned) || parent_pinned;
+        let parent_active = row_opt.is_some_and(|r| {
+            r.hot
+                || (!r.parent_id.is_empty()
+                    && active_sessions
+                        .contains(&(agent.to_ascii_lowercase(), r.parent_id.to_ascii_lowercase())))
+        });
+        let age_days = age_override
+            .or_else(|| row_opt.map(|r| r.age_days))
             .unwrap_or_else(|| {
                 let (_, _, _, mt) = stat_file_ntfs(Path::new(&path));
                 if mt > 0.0 {
-                    round_n(((now_ts - mt) / 86_400.0).max(0.0), 1)
+                    round_n(((now_ts - mt) / SECS_PER_DAY_F64).max(0.0), 1)
                 } else {
                     0.0
                 }
@@ -707,6 +785,11 @@ pub(super) fn collect_reclaim_candidates(
             age_days,
             require_distilled: req_distilled,
             distilled_verified,
+            is_subagent,
+            role_label,
+            signal_score,
+            pinned,
+            parent_active,
         });
     };
 
@@ -714,12 +797,12 @@ pub(super) fn collect_reclaim_candidates(
         let c = &s.candidates;
         for p in &c.old_bin_files {
             push_item(
-                "session.old_bin",
+                RULE_SESSION_OLD_BIN,
                 &s.agent,
                 "Old language-server binary remnants",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
@@ -728,12 +811,12 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.scratch_dirs {
             push_item(
-                "session.scratch_targets",
+                RULE_SESSION_SCRATCH_TARGETS,
                 &s.agent,
                 "Stale scratch directories",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
@@ -742,12 +825,12 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.tf_files {
             push_item(
-                "session.transcript_full",
+                RULE_SESSION_TRANSCRIPT_FULL,
                 &s.agent,
                 "Redundant transcript_full.jsonl backup",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
@@ -756,12 +839,12 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.logs_chunks_dirs {
             push_item(
-                "session.logs_chunks",
+                RULE_SESSION_LOGS_CHUNKS,
                 &s.agent,
                 "Cold transcript log chunks",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
@@ -770,12 +853,12 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.brain_media_files {
             push_item(
-                "session.brain_media",
+                RULE_SESSION_BRAIN_MEDIA,
                 &s.agent,
                 "Aged non-uploaded screenshots/recordings",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T2UserApprovalGated,
                 false,
                 None,
@@ -784,12 +867,12 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.shard_dirs {
             push_item(
-                "session.sysgen_shards",
+                RULE_SESSION_SYSGEN_SHARDS,
                 &s.agent,
                 "Aged .system_generated temp shards",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
@@ -798,12 +881,12 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.zcode_cache_dirs {
             push_item(
-                "session.electron_cache",
+                RULE_SESSION_ELECTRON_CACHE,
                 &s.agent,
                 "Rebuildable Electron GPU/Code caches",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
@@ -812,26 +895,68 @@ pub(super) fn collect_reclaim_candidates(
         }
         for p in &c.zcode_rollout_files {
             push_item(
-                "session.rollout_logs",
+                RULE_SESSION_ROLLOUT_LOGS,
                 &s.agent,
                 "Aged model-io rollout logs",
                 p.clone(),
                 0,
-                "QuarantineClean",
+                ACTION_KIND_QUARANTINE_CLEAN,
                 ActionTier::T1UserAutoSafe,
                 true,
                 None,
                 false,
             );
         }
+        for p in &c.subagent_artifact_paths {
+            push_item(
+                RULE_SESSION_SUBAGENT_ARTIFACTS,
+                &s.agent,
+                "Cold SubAgent heavy payload artifacts (scratch/chunks/steps)",
+                p.clone(),
+                0,
+                ACTION_KIND_QUARANTINE_CLEAN,
+                ActionTier::T1UserAutoSafe,
+                false,
+                None,
+                true,
+            );
+        }
+        for p in &c.brain_scratch_dirs {
+            push_item(
+                RULE_SESSION_BRAIN_SCRATCH,
+                &s.agent,
+                "Cold brain/<id>/scratch sandbox directories",
+                p.clone(),
+                0,
+                ACTION_KIND_QUARANTINE_CLEAN,
+                ActionTier::T1UserAutoSafe,
+                true,
+                None,
+                false,
+            );
+        }
+        for p in &c.orphan_wal_files {
+            push_item(
+                RULE_SESSION_ORPHAN_WAL,
+                &s.agent,
+                "Orphan SQLite -wal/-shm sidecar without parent .db",
+                p.clone(),
+                0,
+                ACTION_KIND_QUARANTINE_CLEAN,
+                ActionTier::T1UserAutoSafe,
+                true,
+                Some(3.0),
+                false,
+            );
+        }
         for p in &c.sub_arch_paths {
             push_item(
-                "session.subagent_cold",
+                RULE_SESSION_SUBAGENT_COLD,
                 &s.agent,
                 "Cold subagent/archived session store",
                 p.clone(),
                 0,
-                "SealColdArchive",
+                ACTION_KIND_SEAL_COLD_ARCHIVE,
                 ActionTier::T2UserApprovalGated,
                 false,
                 None,
@@ -842,12 +967,12 @@ pub(super) fn collect_reclaim_candidates(
 
     for p in &ra_cands.prune_files {
         push_item(
-            "gateway.request_archive_prune",
+            RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE,
             "magpie",
             "Aged gateway request-archive payloads",
             p.clone(),
             0,
-            "QuarantineClean",
+            ACTION_KIND_QUARANTINE_CLEAN,
             ActionTier::T1UserAutoSafe,
             true,
             None,

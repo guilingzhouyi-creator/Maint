@@ -2,9 +2,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::VecDeque;
 
-pub const BYTES_PER_KIB: f64 = 1024.0;
+pub const BYTES_PER_KIB_U64: u64 = 1_024;
+pub const BYTES_PER_MIB_U64: u64 = 1_048_576;
+pub const BYTES_PER_GIB_U64: u64 = 1_073_741_824;
+pub const BYTES_PER_KIB: f64 = 1_024.0;
 pub const BYTES_PER_MIB: f64 = 1_048_576.0;
 pub const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+pub const SECS_PER_HOUR_F64: f64 = 3_600.0;
+pub const SECS_PER_DAY_U64: u64 = 86_400;
+pub const SECS_PER_DAY_I64: i64 = 86_400;
+pub const SECS_PER_DAY_F64: f64 = 86_400.0;
 /// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
 pub const UNIX_EPOCH_IN_FILETIME_SECS: i64 = 11_644_473_600;
 /// 100-nanosecond ticks per second for Win32 `FILETIME`.
@@ -68,6 +75,20 @@ pub fn round_n(val: f64, digits: i32) -> f64 {
     }
     let f = 10f64.powi(digits);
     (val * f).round() / f
+}
+
+/// Convert raw byte count into rounded MiB (`digits` decimal places).
+#[inline]
+#[must_use]
+pub fn bytes_to_mb(bytes: u64, digits: i32) -> f64 {
+    round_n(bytes as f64 / BYTES_PER_MIB, digits)
+}
+
+/// Convert raw byte count into rounded GiB (`digits` decimal places).
+#[inline]
+#[must_use]
+pub fn bytes_to_gb(bytes: u64, digits: i32) -> f64 {
+    round_n(bytes as f64 / BYTES_PER_GIB, digits)
 }
 
 /// Linear-interpolated quantile using O(N) Quickselect.

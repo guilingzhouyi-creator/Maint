@@ -1392,6 +1392,26 @@ fn mcp_session_lifecycle_customization_and_opt_in_roundtrip() {
     base.mcp.expose_mutation_tools = true;
     base.mcp.default_dry_run = true;
     base.protected_prefixes = Vec::new();
+    let mock_ag = dir.path().join("mock_antigravity");
+    let mock_cx = dir.path().join("mock_codex");
+    let _ = std::fs::create_dir_all(&mock_ag);
+    let _ = std::fs::create_dir_all(&mock_cx);
+    base.agent_adapters = vec![
+        maint_core::config::AgentAdapterSpec {
+            id: "antigravity".to_owned(),
+            label: "Antigravity".to_owned(),
+            enabled: true,
+            store_paths: vec![mock_ag.display().to_string()],
+            ..Default::default()
+        },
+        maint_core::config::AgentAdapterSpec {
+            id: "codex".to_owned(),
+            label: "Codex".to_owned(),
+            enabled: true,
+            store_paths: vec![mock_cx.display().to_string()],
+            ..Default::default()
+        },
+    ];
     let _ = write_atomic_utf8(
         &home.join("config").join("policy.json"),
         &serde_json::to_string_pretty(&base).unwrap_or_default(),
@@ -1675,4 +1695,85 @@ fn mcp_session_lifecycle_customization_and_opt_in_roundtrip() {
         .and_then(|v| v.pointer("/result/contents/0/text"))
         .and_then(Value::as_str)
         .is_some_and(|t| t.contains("\"balanced_hygiene\"")));
+
+    // 6. SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc)
+    let sg_get = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 110,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": { "action": "get_subagent_gc" }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        sg_get
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/subagentGc/enabled"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let sg_set = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 111,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "set_subagent_gc",
+                    "dryRun": false,
+                    "approve": true,
+                    "subagentGcPolicy": {
+                        "enabled": true,
+                        "mode": "quarantine_after_distill",
+                        "preserve_high_signal_above": 80,
+                        "compact_maint_analytics_dbs": true
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        sg_set
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/persisted"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let sg_prev = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_extensions",
+                "arguments": {
+                    "action": "preview_subagent_gc",
+                    "subagentGcMode": "trim_artifacts",
+                    "agents": ["codex"]
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        sg_prev
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/subagentGcMode"))
+            .and_then(Value::as_str),
+        Some("trim_artifacts")
+    );
 }

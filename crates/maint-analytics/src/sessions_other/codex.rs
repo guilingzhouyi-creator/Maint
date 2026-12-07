@@ -8,8 +8,8 @@ use crate::sessions_antigravity::{
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     redact_secret_text, sha1_hex, strip_boilerplate, summarize_tool_call, write_distilled_gz,
-    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, WorkspaceNormCfg,
-    DISTILL_SCHEMA_VERSION,
+    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, SubagentDescriptorMeta,
+    WorkspaceNormCfg, DISTILL_SCHEMA_VERSION,
 };
 use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
@@ -29,6 +29,76 @@ struct CodexStateMeta {
     archived: bool,
     pinned: bool,
     first_msg: String,
+    is_sub: bool,
+    parent_id: String,
+    subagent_meta: Option<SubagentDescriptorMeta>,
+}
+
+fn parse_codex_subagent_source(
+    source_raw: Option<&str>,
+    agent_role: Option<&str>,
+    agent_nick: Option<&str>,
+    attached_parent: Option<&str>,
+) -> (bool, String, Option<SubagentDescriptorMeta>) {
+    let mut parent = attached_parent.unwrap_or("").trim().to_ascii_lowercase();
+    let mut is_sub = !parent.is_empty();
+    let mut type_name = String::new();
+    let mut role_label = agent_role.unwrap_or("").trim().to_owned();
+    if role_label.is_empty() {
+        if let Some(nick) = agent_nick.map(str::trim).filter(|s| !s.is_empty()) {
+            role_label = nick.to_owned();
+        }
+    }
+    if let Some(src) = source_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if src.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(src) {
+                if let Some(sa) = v.get("subagent") {
+                    is_sub = true;
+                    type_name = "subagent".to_owned();
+                    if let Some(ts_obj) = sa.get("thread_spawn") {
+                        if parent.is_empty() {
+                            parent = ts_obj
+                                .get("parent_thread_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                        }
+                        if role_label.is_empty() {
+                            role_label = ts_obj
+                                .get("agent_role")
+                                .and_then(Value::as_str)
+                                .unwrap_or("thread_spawn")
+                                .trim()
+                                .to_owned();
+                        }
+                    } else if let Some(oth) = sa.get("other").and_then(Value::as_str) {
+                        if role_label.is_empty() {
+                            role_label = oth.trim().to_owned();
+                        }
+                    } else if let Some(s) = sa.as_str() {
+                        if role_label.is_empty() {
+                            role_label = s.trim().to_owned();
+                        }
+                    }
+                }
+            }
+        } else if src.to_ascii_lowercase().contains("subagent") {
+            is_sub = true;
+            type_name = "subagent".to_owned();
+        }
+    }
+    let meta = is_sub.then(|| SubagentDescriptorMeta {
+        type_name: if type_name.is_empty() {
+            "subagent".to_owned()
+        } else {
+            type_name
+        },
+        role_label,
+        state: String::new(),
+        spawn_step_index: 0,
+    });
+    (is_sub, parent, meta)
 }
 
 #[derive(Clone, Default)]
@@ -82,13 +152,28 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         }
     }
 
+    let mut sub_arch_paths = Vec::new();
+    let mut sub_arch_bytes = 0u64;
     let mut state_meta: HashMap<String, CodexStateMeta> = HashMap::new();
     let s5 = ctx.base_dir.join("state_5.sqlite");
     if s5.is_file() {
         if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&s5, 600) {
-            if let Ok(mut st) = con.prepare(
-                "SELECT id, cwd, title, updated_at, tokens_used, archived, is_pinned, first_user_message FROM threads",
-            ) {
+            let mut cols: HashSet<String> = HashSet::new();
+            if let Ok(mut pst) = con.prepare("PRAGMA table_info('threads')") {
+                if let Ok(c_iter) = pst.query_map([], |r| r.get::<_, String>(1)) {
+                    for cname in c_iter.flatten() {
+                        cols.insert(cname);
+                    }
+                }
+            }
+            let sel = format!(
+                "SELECT id, cwd, title, updated_at, tokens_used, archived, is_pinned, first_user_message, {}, {}, {}, {} FROM threads",
+                if cols.contains("source") { "source" } else { "''" },
+                if cols.contains("agent_role") { "agent_role" } else { "''" },
+                if cols.contains("agent_nickname") { "agent_nickname" } else { "''" },
+                if cols.contains("attached_thread_parent_id") { "attached_thread_parent_id" } else { "''" },
+            );
+            if let Ok(mut st) = con.prepare(&sel) {
                 if let Ok(iter) = st.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -99,9 +184,21 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                         r.get::<_, Option<i64>>(5)?,
                         r.get::<_, Option<i64>>(6)?,
                         r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
                     ))
                 }) {
-                    for (tid, cwd, title, upd, tok, arch, pin, fmsg) in iter.flatten() {
+                    for (tid, cwd, title, upd, tok, arch, pin, fmsg, src, a_role, a_nick, att_p) in
+                        iter.flatten()
+                    {
+                        let (is_sub, parent_id, subagent_meta) = parse_codex_subagent_source(
+                            src.as_deref(),
+                            a_role.as_deref(),
+                            a_nick.as_deref(),
+                            att_p.as_deref(),
+                        );
                         state_meta.insert(
                             tid.to_ascii_lowercase(),
                             CodexStateMeta {
@@ -112,6 +209,9 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                 archived: arch.unwrap_or(0) != 0,
                                 pinned: pin.unwrap_or(0) != 0,
                                 first_msg: fmsg.unwrap_or_default(),
+                                is_sub,
+                                parent_id,
+                                subagent_meta,
                             },
                         );
                     }
@@ -630,6 +730,22 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             eff_in = it.sm.tokens;
         }
 
+        let mut eff_is_sub = it.sm.is_sub;
+        let mut eff_parent_id = it.sm.parent_id.clone();
+        let mut eff_sub_meta = it.sm.subagent_meta.clone();
+        if !eff_is_sub {
+            if let Some(cd_v) = it.cd.as_ref() {
+                if cd_v.get("isSub").and_then(Value::as_bool) == Some(true) {
+                    eff_is_sub = true;
+                    eff_parent_id = val_str(cd_v, "parentId").unwrap_or_default();
+                    if eff_sub_meta.is_none() {
+                        eff_sub_meta = cd_v
+                            .get("subagentMeta")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    }
+                }
+            }
+        }
         let ws_can: String;
         if it.need_extract {
             let steps_n = steps_eff;
@@ -667,8 +783,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 agent: ctx.agent_name.to_owned(),
                 id: it.sid.clone(),
                 title: title_eff,
-                role: "root".to_owned(),
-                parent_id: String::new(),
+                role: if eff_is_sub { "subagent" } else { "root" }.to_owned(),
+                parent_id: eff_parent_id.clone(),
                 workspace: ws_inferred.clone(),
                 last_modified_ts: it.eff_ts,
                 step_count: steps_n,
@@ -692,6 +808,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
                 errors_count: 0,
                 errors_sample: Vec::new(),
+                subagent_meta: eff_sub_meta.clone(),
+                subagent_rollups: Vec::new(),
             };
             if write_distilled_gz(&digest, &it.distill_gz).is_ok() {
                 new_digests.push(digest);
@@ -703,6 +821,9 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                         "signalScore": art.signal_score,
                         "kindHint": art.kind_hint,
                         "workspace": ws_inferred,
+                        "isSub": eff_is_sub,
+                        "parentId": eff_parent_id,
+                        "subagentMeta": eff_sub_meta,
                     }),
                 );
                 newly_distilled += 1;
@@ -723,6 +844,10 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         if has_dist {
             distilled_cnt += 1;
         }
+        if eff_is_sub && !it.sm.pinned && !it.is_hot && it.age_days >= 7.0 {
+            sub_arch_paths.push(it.sf.display().to_string());
+            sub_arch_bytes += it.p_sz;
+        }
         let cd_now = ctx.db_cache.get(&it.ck);
         let title_row = if !it.sm.title.is_empty() {
             it.sm.title.as_str()
@@ -734,8 +859,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         rows.push(SessionIndexRow {
             agent: ctx.agent_name.to_owned(),
             id: it.sid,
-            role: "root".to_owned(),
-            parent_id: String::new(),
+            role: if eff_is_sub { "subagent" } else { "root" }.to_owned(),
+            parent_id: eff_parent_id,
             archived: it.sm.archived,
             pinned: it.sm.pinned,
             hot: it.is_hot,
@@ -768,9 +893,12 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             } else {
                 String::new()
             },
+            subagent_meta: eff_sub_meta,
         });
     }
 
+    let roots_cnt = rows.iter().filter(|r| r.role == "root").count();
+    let sub_cnt = rows.len() - roots_cnt;
     let stats = AgentStats {
         agent: ctx.agent_name.to_owned(),
         logical_bytes: tot_st.logical,
@@ -778,8 +906,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         files: tot_st.files,
         compressed_files: tot_st.compressed_files,
         sessions: rows.len(),
-        roots: rows.len(),
-        subagents: 0,
+        roots: roots_cnt,
+        subagents: sub_cnt,
         distilled: distilled_cnt,
         newly_distilled,
         magpie_gob_matched: gob_matched,
@@ -787,6 +915,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         candidates: AgentCandidates {
             compact_paths,
             compact_logical,
+            sub_arch_paths,
+            sub_arch_bytes,
             ..Default::default()
         },
         new_digests,

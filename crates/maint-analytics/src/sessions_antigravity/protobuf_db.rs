@@ -1,5 +1,5 @@
 use crate::shared::val_f64;
-use maint_core::math::round_n;
+use maint_core::math::{bytes_to_gb, bytes_to_mb, round_n};
 use maint_core::sha256_hex_bytes;
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc as filetime_to_utc, get_dir_stats_kernel_simple, stat_file_physical,
@@ -28,13 +28,13 @@ pub const STATIC_ASSET_DIRS: &[&str] = &[
 #[inline]
 #[must_use]
 pub fn mb_f(bytes: u64) -> f64 {
-    round_n(bytes as f64 / 1_048_576.0, 2)
+    bytes_to_mb(bytes, 2)
 }
 
 #[inline]
 #[must_use]
 pub fn gb_f(bytes: u64) -> f64 {
-    round_n(bytes as f64 / 1_073_741_824.0, 2)
+    bytes_to_gb(bytes, 2)
 }
 
 #[must_use]
@@ -209,6 +209,12 @@ pub struct SessionIndexRow {
     pub magpie_distilled: bool,
     #[serde(rename = "distilledPath")]
     pub distilled_path: String,
+    #[serde(
+        rename = "subagentMeta",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_meta: Option<crate::sessions_core::SubagentDescriptorMeta>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -217,6 +223,10 @@ pub struct AgentCandidates {
     pub old_bin_bytes: u64,
     pub scratch_dirs: Vec<String>,
     pub scratch_bytes: u64,
+    pub brain_scratch_dirs: Vec<String>,
+    pub brain_scratch_bytes: u64,
+    pub orphan_wal_files: Vec<String>,
+    pub orphan_wal_bytes: u64,
     pub tf_files: Vec<String>,
     pub tf_bytes: u64,
     pub logs_chunks_dirs: Vec<String>,
@@ -229,6 +239,8 @@ pub struct AgentCandidates {
     pub compact_logical: u64,
     pub sub_arch_paths: Vec<String>,
     pub sub_arch_bytes: u64,
+    pub subagent_artifact_paths: Vec<String>,
+    pub subagent_artifact_bytes: u64,
     pub zcode_cache_dirs: Vec<String>,
     pub zcode_cache_bytes: u64,
     pub zcode_rollout_files: Vec<String>,

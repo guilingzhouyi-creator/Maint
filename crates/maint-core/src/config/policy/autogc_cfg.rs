@@ -1,6 +1,150 @@
 use super::*;
 
-/// Safe cleanup behavior toggles (`policy.json -> clean_behavior`).
+/// Opt-in configuration for Win32 single-pass `.git` repository bloat probes and safe maintenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitGcCfg {
+    /// Opt-in master toggle for read-only `.git` repository health probing (defaults `false`).
+    pub enabled: bool,
+    /// Optional safe auto cleanup of orphaned `tmp_pack_*` / `.git/lfs/tmp/*` older than `tmp_min_age_hours`.
+    pub safe_auto_clean_tmp_objects: bool,
+    /// Optional safe auto pruning of dead `.git/worktrees/<name>` entries whose target `.git` file is missing and unlocked.
+    pub safe_auto_prune_dead_worktrees: bool,
+    /// Optional safe auto maintenance (`loose-objects` + `incremental-repack`, never `--prune=now`) when idle & unlocked.
+    pub safe_auto_repack_loose: bool,
+    /// Opt-in correlation of alive linked worktree artifact folders (`target`, `node_modules`, `.venv`) via `.git/worktrees/*/gitdir`.
+    pub scan_linked_worktree_artifacts: bool,
+    /// Optional extra parent directories to scan for `.git` repositories alongside `code_roots`.
+    pub extra_repo_roots: Vec<String>,
+    /// Minimum loose objects (`objects/??/*`) before reporting/recommending incremental repack (default `2000`).
+    pub loose_object_threshold: u64,
+    /// Minimum `.pack` files in `objects/pack` before recommending incremental repack (default `3`).
+    pub pack_fragment_threshold: u64,
+    /// Minimum hours since `.git` last write before `safe_auto_repack_loose` may run (default `4.0`).
+    pub min_idle_hours: f64,
+    /// Minimum age in hours before `tmp_pack_*` / `lfs/tmp` entries are considered abandoned (default `6.0`).
+    pub tmp_min_age_hours: f64,
+    /// Minimum bloat size in MiB for advisory Git findings such as LFS object stores (default `16`).
+    pub min_report_mb: u64,
+    /// Directory names recognized as Git metadata roots (default `[".git"]`; never auto-touches `.taxis` unless explicitly opted in).
+    pub include_vcs_dirs: Vec<String>,
+}
+
+impl Default for GitGcCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            safe_auto_clean_tmp_objects: false,
+            safe_auto_prune_dead_worktrees: false,
+            safe_auto_repack_loose: false,
+            scan_linked_worktree_artifacts: false,
+            extra_repo_roots: Vec::new(),
+            loose_object_threshold: DEFAULT_GIT_LOOSE_OBJECT_THRESHOLD,
+            pack_fragment_threshold: DEFAULT_GIT_PACK_FRAGMENT_THRESHOLD,
+            min_idle_hours: DEFAULT_GIT_MIN_IDLE_HOURS,
+            tmp_min_age_hours: DEFAULT_GIT_TMP_MIN_AGE_HOURS,
+            min_report_mb: DEFAULT_GIT_MIN_REPORT_MB,
+            include_vcs_dirs: vec![".git".to_owned()],
+        }
+    }
+}
+
+impl GitGcCfg {
+    #[must_use]
+    pub fn resolved_loose_object_threshold(&self) -> u64 {
+        or_pos_u64(
+            self.loose_object_threshold,
+            DEFAULT_GIT_LOOSE_OBJECT_THRESHOLD,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_pack_fragment_threshold(&self) -> u64 {
+        or_pos_u64(
+            self.pack_fragment_threshold,
+            DEFAULT_GIT_PACK_FRAGMENT_THRESHOLD,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_min_idle_hours(&self) -> f64 {
+        or_pos_f64(self.min_idle_hours, DEFAULT_GIT_MIN_IDLE_HOURS)
+    }
+
+    #[must_use]
+    pub fn resolved_tmp_min_age_hours(&self) -> f64 {
+        or_pos_f64(self.tmp_min_age_hours, DEFAULT_GIT_TMP_MIN_AGE_HOURS)
+    }
+
+    #[must_use]
+    pub fn resolved_min_report_bytes(&self) -> u64 {
+        or_pos_u64(self.min_report_mb, DEFAULT_GIT_MIN_REPORT_MB).saturating_mul(1_048_576)
+    }
+
+    /// Return sanitized single-segment VCS directory names (defaults to `[".git"]`).
+    #[must_use]
+    pub fn resolved_vcs_dirs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.include_vcs_dirs {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains('\\')
+                && !trimmed.contains('/')
+                && !trimmed.contains("..")
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+        if out.is_empty() {
+            out.push(".git".to_owned());
+        }
+        out
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_non_neg("autogc.git_gc.min_idle_hours", self.min_idle_hours)?;
+        validate_non_neg("autogc.git_gc.tmp_min_age_hours", self.tmp_min_age_hours)?;
+        for raw in &self.extra_repo_roots {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.contains("..") {
+                return Err(MaintError::InvalidConfig(format!(
+                    "autogc.git_gc.extra_repo_roots cannot contain '..': {t}"
+                )));
+            }
+            let p = PathBuf::from(expand_env_vars(t));
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "autogc.git_gc.extra_repo_roots expanded path cannot contain '..': {}",
+                    p.display()
+                )));
+            }
+            if crate::rules::is_shallow_system_root(&p) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "autogc.git_gc.extra_repo_roots refuses shallow OS/drive root `{}`",
+                    p.display()
+                )));
+            }
+        }
+        for vcs in &self.include_vcs_dirs {
+            let t = vcs.trim();
+            if !t.is_empty() && (t.contains('\\') || t.contains('/') || t.contains("..")) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "autogc.git_gc.include_vcs_dirs must contain single directory names (got `{t}`)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CleanBehaviorCfg {
@@ -81,6 +225,14 @@ pub struct AutoGcCfg {
     /// When `true` (default), keep top-level `<profile>\*.exe` and `*.dll` artifacts untouched during Cargo pruning.
     pub preserve_cargo_binaries: bool,
     pub gc_protected_roots: Vec<String>,
+    /// Opt-in independent age evaluation for derived sub-caches (`.mypy_cache`, `.pytest_cache`, `__pycache__`, `.turbo`, `.vite`).
+    pub dormant_subcache_independent_age: bool,
+    /// Opt-in recursive scan for nested subproject & derived sub-caches inside active repositories.
+    pub dormant_include_nested_artifacts: bool,
+    /// Opt-in `T0_READONLY` reporting of dormant/Git bloat inside paths protected by `protected_prefixes` or `gc_protected_roots`.
+    pub report_protected_dev_artifacts: bool,
+    /// Opt-in Win32 kernel Git repository bloat probe and safe incremental maintenance settings.
+    pub git_gc: GitGcCfg,
 }
 
 impl Default for AutoGcCfg {
@@ -140,6 +292,10 @@ impl Default for AutoGcCfg {
             prune_in_repo_targets: true,
             preserve_cargo_binaries: true,
             gc_protected_roots: Vec::new(),
+            dormant_subcache_independent_age: false,
+            dormant_include_nested_artifacts: false,
+            report_protected_dev_artifacts: false,
+            git_gc: GitGcCfg::default(),
         }
     }
 }
@@ -363,6 +519,9 @@ impl AutoGcCfg {
         next.auto_dedup_refs_clone = false;
         next.auto_dedup_ntfs_hardlink = false;
         next.auto_sparse_punch_cold = false;
+        next.git_gc.safe_auto_clean_tmp_objects = false;
+        next.git_gc.safe_auto_prune_dead_worktrees = false;
+        next.git_gc.safe_auto_repack_loose = false;
         next
     }
 
@@ -498,6 +657,7 @@ impl AutoGcCfg {
                 self.cargo_cap_red_mb, self.cargo_cap_yellow_mb, self.cargo_cap_green_mb
             )));
         }
+        self.git_gc.validate()?;
         Ok(())
     }
 

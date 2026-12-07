@@ -2,6 +2,7 @@ pub mod cargo_buckets;
 pub mod cargo_pruner;
 pub mod ecosystem;
 pub mod executors;
+pub mod git_probe;
 pub mod rules;
 pub mod runner;
 pub mod scanners;
@@ -621,5 +622,173 @@ mod tests {
             "hits={:?}",
             hits.iter().map(|h| &h.ecosystem).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn dormant_subcache_independent_age_nested_and_protected_advisory_behave_cleanly() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let repo = td.path().join("active-py-repo");
+        let active_venv = repo.join(".venv").join("Lib");
+        let nested_mypy = repo.join("app").join("svc").join(".mypy_cache");
+        let _ = fs::create_dir_all(&active_venv);
+        let _ = fs::create_dir_all(&nested_mypy);
+        let _ = fs::write(
+            repo.join("pyproject.toml"),
+            "[project]\nname='active-py-repo'\n",
+        );
+        let _ = fs::write(active_venv.join("pkg.py"), vec![b'v'; 2 * 1_048_576]);
+        let _ = fs::write(nested_mypy.join("mod.json"), vec![b'm'; 2 * 1_048_576]);
+
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(45 * 86_400);
+        if let Ok(f) = fs::OpenOptions::new()
+            .write(true)
+            .open(nested_mypy.join("mod.json"))
+        {
+            let _ = f.set_modified(old_time);
+        }
+        let _ = maint_win32::set_dir_modified(&nested_mypy, old_time);
+
+        let mut pol = maint_core::config::Policy {
+            code_roots: vec![td.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        // Default off: neither nested cache nor recent root manifest triggers.
+        let (hits_default, _) =
+            super::evaluate_ecosystem_artifacts(&pol, td.path(), 30.0, 512 * 1024, true);
+        assert!(hits_default.is_empty(), "hits_default={hits_default:?}");
+
+        // Opt in nested discovery + independent subcache age: catches cold nested .mypy_cache while sparing active .venv.
+        pol.autogc.dormant_include_nested_artifacts = true;
+        pol.autogc.dormant_subcache_independent_age = true;
+        let (hits_opt, _) =
+            super::evaluate_ecosystem_artifacts(&pol, td.path(), 30.0, 512 * 1024, false);
+        assert!(
+            hits_opt
+                .iter()
+                .any(|h| h.path == nested_mypy && h.safe_auto && h.protected_by.is_none()),
+            "hits_opt={hits_opt:?}"
+        );
+        assert!(
+            !hits_opt.iter().any(|h| h.path == repo.join(".venv")),
+            "active .venv must stay spared: {hits_opt:?}"
+        );
+
+        // With protected_prefixes + report_protected_dev_artifacts: surfaced strictly as read-only advisory.
+        pol.protected_prefixes = vec![repo.to_string_lossy().into_owned()];
+        pol.autogc.report_protected_dev_artifacts = true;
+        let (hits_prot, _) =
+            super::evaluate_ecosystem_artifacts(&pol, td.path(), 30.0, 512 * 1024, false);
+        assert!(
+            hits_prot.iter().any(|h| {
+                h.path == nested_mypy
+                    && !h.safe_auto
+                    && h.effective_reclaimable_bytes == 0
+                    && h.protected_by == Some("protected_prefixes")
+            }),
+            "hits_prot={hits_prot:?}"
+        );
+    }
+
+    #[test]
+    fn git_probe_candidates_respect_protected_prefixes_and_index_lock_fail_closed() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let repo = td.path().join("git-bloat-repo");
+        let git_dir = repo.join(".git");
+        let obj_aa = git_dir.join("objects").join("aa");
+        let obj_pack = git_dir.join("objects").join("pack");
+        let wt_dead = git_dir.join("worktrees").join("dead-wt");
+        let _ = fs::create_dir_all(&obj_aa);
+        let _ = fs::create_dir_all(&obj_pack);
+        let _ = fs::create_dir_all(&wt_dead);
+        let old_tm = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 3600);
+        for obj in ["obj1", "obj2", "obj3"] {
+            let p = obj_aa.join(obj);
+            let _ = fs::write(&p, vec![b'1'; 2048]);
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&p) {
+                let _ = f.set_modified(old_tm);
+            }
+        }
+        let tmp_p = obj_pack.join("tmp_pack_old");
+        let _ = fs::write(&tmp_p, vec![b't'; 4096]);
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&tmp_p) {
+            let _ = f.set_modified(old_tm);
+        }
+        let missing = td.path().join("missing-wt").join(".git");
+        let _ = fs::write(
+            wt_dead.join("gitdir"),
+            missing.to_string_lossy().replace('\\', "/"),
+        );
+
+        let mut pol = maint_core::config::Policy {
+            code_roots: vec![td.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        pol.autogc.git_gc.enabled = true;
+        pol.autogc.git_gc.loose_object_threshold = 2;
+        pol.autogc.git_gc.safe_auto_prune_dead_worktrees = true;
+        pol.autogc.git_gc.safe_auto_clean_tmp_objects = true;
+        pol.autogc.git_gc.safe_auto_repack_loose = true;
+        pol.autogc.git_gc.min_idle_hours = 0.0;
+
+        let gc_roots = super::GcRootsIndex::build(&pol, td.path(), &[]);
+        let mut nid = 0usize;
+        let mut alloc = || {
+            nid += 1;
+            format!("GC-{nid:02}")
+        };
+        let scan1 = super::git_probe::scan_git_repositories_for_autogc(
+            &pol,
+            td.path(),
+            &gc_roots,
+            true,
+            &[],
+            &mut alloc,
+        );
+        assert_eq!(scan1.candidates.len(), 3, "cands={:?}", scan1.candidates);
+        assert!(scan1
+            .candidates
+            .iter()
+            .any(|c| c.action_kind == "RemovePathsSidecar" && c.safe_auto));
+        assert!(scan1
+            .candidates
+            .iter()
+            .any(|c| c.action_kind == "GitMaintain" && c.safe_auto));
+
+        // Adding `.git/index.lock` forces every finding to `locked=true` and `safe_auto=false`.
+        let _ = fs::write(git_dir.join("index.lock"), b"");
+        let scan_locked = super::git_probe::scan_git_repositories_for_autogc(
+            &pol,
+            td.path(),
+            &gc_roots,
+            true,
+            &[],
+            &mut alloc,
+        );
+        assert!(scan_locked
+            .candidates
+            .iter()
+            .all(|c| c.locked && !c.safe_auto));
+
+        // Adding repo to `protected_prefixes` downgrades everything to read-only `None`.
+        let _ = fs::remove_file(git_dir.join("index.lock"));
+        pol.protected_prefixes = vec![repo.to_string_lossy().into_owned()];
+        let gc_roots_prot = super::GcRootsIndex::build(&pol, td.path(), &[]);
+        let scan_prot = super::git_probe::scan_git_repositories_for_autogc(
+            &pol,
+            td.path(),
+            &gc_roots_prot,
+            true,
+            &[],
+            &mut alloc,
+        );
+        assert!(!scan_prot.candidates.is_empty());
+        assert!(scan_prot
+            .candidates
+            .iter()
+            .all(|c| c.action_kind == "None" && !c.safe_auto && c.reclaimable_bytes == 0));
     }
 }

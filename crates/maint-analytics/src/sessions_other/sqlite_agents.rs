@@ -357,6 +357,8 @@ pub fn collect_sqlite_opencode_or_zcode(
                         dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
                         errors_count: 0,
                         errors_sample: Vec::new(),
+                        subagent_meta: None,
+                        subagent_rollups: Vec::new(),
                     };
                     if write_distilled_gz(&digest, &distill_gz).is_ok() {
                         new_digests.push(digest);
@@ -438,6 +440,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                     } else {
                         String::new()
                     },
+                    subagent_meta: None,
                 });
             }
         }

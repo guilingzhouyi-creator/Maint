@@ -98,7 +98,39 @@ pub struct EnrichedDormantArtifact {
     pub age_days: f64,
     pub cas_hardlinked: bool,
     pub safe_auto: bool,
+    pub protected_by: Option<&'static str>,
     pub reason: String,
+}
+
+#[inline]
+#[must_use]
+pub fn is_safe_auto_cache_dir(dir: &Path) -> bool {
+    dir.file_name().and_then(|n| n.to_str()).is_some_and(|nm| {
+        matches!(
+            nm,
+            ".mypy_cache"
+                | ".ruff_cache"
+                | ".pytest_cache"
+                | "__pycache__"
+                | ".turbo"
+                | ".vite"
+                | ".parcel-cache"
+        )
+    })
+}
+
+fn dir_protection_reason(
+    policy: &Policy,
+    gc_roots: &GcRootsIndex,
+    dir: &Path,
+) -> Option<&'static str> {
+    if policy.is_protected_path(dir) {
+        Some("protected_prefixes")
+    } else if gc_roots.is_protected(dir) {
+        Some("gc_protected_roots")
+    } else {
+        None
+    }
 }
 
 /// Inspect non-Rust & custom build artifacts while enforcing `GcRootsIndex`, `protect_if_present`,
@@ -132,26 +164,17 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
             .map_or(default_min_bytes, |mb| mb.saturating_mul(1_048_576));
         let marker_safe_auto = custom_spec.is_some_and(|c| c.safe_auto)
             || matches!(proj.ecosystem, "python" | "node" | "llvm")
-                && proj.artifact_dirs.iter().any(|d| {
-                    d.file_name().and_then(|n| n.to_str()).is_some_and(|nm| {
-                        matches!(
-                            nm,
-                            ".mypy_cache"
-                                | ".ruff_cache"
-                                | ".pytest_cache"
-                                | "__pycache__"
-                                | ".turbo"
-                                | ".vite"
-                                | ".parcel-cache"
-                        )
-                    })
-                });
+                && proj.artifact_dirs.iter().any(|d| is_safe_auto_cache_dir(d));
         let allow_auto = marker_safe_auto || policy.autogc.auto_clean_dormant_artifacts;
 
         if proj.ecosystem == "rust" {
             // In-repo `target/` dirs: run safe surgical incremental & aged-artifact analysis via NativeCargoPruner.
             for dir in &proj.artifact_dirs {
-                if !dir.is_dir() || policy.is_protected_path(dir) || gc_roots.is_protected(dir) {
+                if !dir.is_dir() {
+                    continue;
+                }
+                let prot_by = dir_protection_reason(policy, &gc_roots, dir);
+                if prot_by.is_some() && !policy.autogc.report_protected_dev_artifacts {
                     continue;
                 }
                 let stats = get_dir_stats_kernel_simple(dir, true);
@@ -179,21 +202,31 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
                     },
                 ) {
                     if prune_rep.reclaimed_bytes >= min_bytes.min(32 * 1024 * 1024) {
+                        let base_reason = format!(
+                            "rust '{}' 仓库内 target 原生指纹图可安全精剪 {:.1} MB ({} 项，保留活跃可执行体)",
+                            proj.pkg_name,
+                            prune_rep.reclaimed_bytes as f64 / 1_048_576.0,
+                            prune_rep.pruned_entries
+                        );
                         items.push(EnrichedDormantArtifact {
                             ecosystem: "rust-target",
                             pkg_name: proj.pkg_name.clone(),
                             path: dir.clone(),
                             logical_bytes: stats.logical_bytes,
-                            effective_reclaimable_bytes: prune_rep.reclaimed_bytes,
+                            effective_reclaimable_bytes: if prot_by.is_some() {
+                                0
+                            } else {
+                                prune_rep.reclaimed_bytes
+                            },
                             age_days,
                             cas_hardlinked: false,
-                            safe_auto: true,
-                            reason: format!(
-                                "rust '{}' 仓库内 target 原生指纹图可安全精剪 {:.1} MB ({} 项，保留活跃可执行体)",
-                                proj.pkg_name,
-                                prune_rep.reclaimed_bytes as f64 / 1_048_576.0,
-                                prune_rep.pruned_entries
-                            ),
+                            safe_auto: prot_by.is_none(),
+                            protected_by: prot_by,
+                            reason: if let Some(pb) = prot_by {
+                                format!("[只读-受 {pb} 保护] {base_reason}")
+                            } else {
+                                base_reason
+                            },
                         });
                     }
                 }
@@ -204,12 +237,26 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
         if !include_non_auto && !marker_safe_auto {
             continue;
         }
-        if proj.manifest_age_days < min_age {
+        let proj_has_independent_subcache = policy.autogc.dormant_subcache_independent_age
+            && proj
+                .artifact_dirs
+                .iter()
+                .any(|d| is_safe_auto_cache_dir(d) || custom_spec.is_some_and(|c| c.safe_auto));
+        if !proj_has_independent_subcache && proj.manifest_age_days < min_age {
             continue;
         }
 
         for dir in &proj.artifact_dirs {
-            if !dir.is_dir() || policy.is_protected_path(dir) || gc_roots.is_protected(dir) {
+            if !dir.is_dir() {
+                continue;
+            }
+            let prot_by = dir_protection_reason(policy, &gc_roots, dir);
+            if prot_by.is_some() && !policy.autogc.report_protected_dev_artifacts {
+                continue;
+            }
+            let dir_independent_age = policy.autogc.dormant_subcache_independent_age
+                && (is_safe_auto_cache_dir(dir) || custom_spec.is_some_and(|c| c.safe_auto));
+            if !dir_independent_age && proj.manifest_age_days < min_age {
                 continue;
             }
             if let Some(cs) = custom_spec {
@@ -257,8 +304,8 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
                 continue;
             }
 
-            let safe_auto = allow_auto && !cas_linked;
-            let reason = if cas_linked {
+            let safe_auto = prot_by.is_none() && allow_auto && !cas_linked;
+            let base_reason = if cas_linked {
                 format!(
                     "{} '{}' 已闲置 {:.1} 天; 检测到外部CAS硬链接 ({}/{}) 物理独立占用仅 {:.1} MB",
                     proj.ecosystem,
@@ -279,16 +326,22 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
                     proj.ecosystem, proj.pkg_name, age_days
                 )
             };
+            let reason = if let Some(pb) = prot_by {
+                format!("[只读-受 {pb} 保护] {base_reason}")
+            } else {
+                base_reason
+            };
 
             items.push(EnrichedDormantArtifact {
                 ecosystem: proj.ecosystem,
                 pkg_name: proj.pkg_name.clone(),
                 path: dir.clone(),
                 logical_bytes: stats.logical_bytes,
-                effective_reclaimable_bytes: effective_recl,
+                effective_reclaimable_bytes: if prot_by.is_some() { 0 } else { effective_recl },
                 age_days,
                 cas_hardlinked: cas_linked,
                 safe_auto,
+                protected_by: prot_by,
                 reason,
             });
         }

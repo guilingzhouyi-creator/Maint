@@ -1,3 +1,5 @@
+use crate::sessions_core::open_wal_sqlite;
+use maint_core::config::catalog::DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::{sha256_hex_bytes, FastHashMap};
@@ -8,9 +10,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DDL_SQL: &str = r#"
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA temp_store=MEMORY;
 CREATE TABLE IF NOT EXISTS api_calls (
     call_key TEXT PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -76,7 +75,7 @@ pub fn checkpoint_sqlite_wal_file(db_path: &Path) -> Result<()> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    con.busy_timeout(Duration::from_millis(5000))?;
+    con.busy_timeout(Duration::from_millis(DEFAULT_SQLITE_BUSY_TIMEOUT_MS))?;
     let _: (i32, i32, i32) = con.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })?;
@@ -131,18 +130,7 @@ pub fn merge_usage_ledger_sqlite(src_db: &Path, dst_db: &Path) -> Result<usize> 
 
 /// Open (or create/migrate) persistent WAL SQLite `usage-ledger.sqlite`.
 pub fn open_ledger(ledger_path: &Path) -> Result<Connection> {
-    if let Some(parent) = ledger_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let con = Connection::open_with_flags(
-        ledger_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    con.busy_timeout(Duration::from_millis(5000))?;
+    let con = open_wal_sqlite(ledger_path, DEFAULT_SQLITE_BUSY_TIMEOUT_MS)?;
     con.execute_batch(DDL_SQL)?;
 
     let mig: Option<String> = con

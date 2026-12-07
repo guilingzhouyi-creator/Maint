@@ -10,7 +10,7 @@ use crate::sessions_catalog::{
 };
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Duration, Utc};
-use maint_core::config::catalog::FILE_ROLLBACK_JSON;
+use maint_core::config::catalog::{self, FILE_ROLLBACK_JSON};
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_TTL_MINUTES: i64 = 30;
-pub const PLAN_KIND_QUARANTINE_CLEAN: &str = "QuarantineClean";
-pub const PLAN_KIND_LZX_COMPRESS: &str = "LzxCompress";
-pub const PLAN_KIND_XPRESS4K_COMPRESS: &str = "Xpress4kCompress";
-pub const PLAN_KIND_REFS_CLONE_DEDUP: &str = "RefsCloneDedup";
-pub const PLAN_KIND_NTFS_HARDLINK_DEDUP: &str = "NtfsHardlinkDedup";
-pub const PLAN_KIND_SEAL_COLD_ARCHIVE: &str = "SealColdArchive";
+pub const PLAN_KIND_QUARANTINE_CLEAN: &str = catalog::ACTION_KIND_QUARANTINE_CLEAN;
+pub const PLAN_KIND_LZX_COMPRESS: &str = catalog::ACTION_KIND_LZX_COMPRESS;
+pub const PLAN_KIND_XPRESS4K_COMPRESS: &str = catalog::ACTION_KIND_XPRESS4K_COMPRESS;
+pub const PLAN_KIND_REFS_CLONE_DEDUP: &str = catalog::ACTION_KIND_REFS_CLONE_DEDUP;
+pub const PLAN_KIND_NTFS_HARDLINK_DEDUP: &str = catalog::ACTION_KIND_NTFS_HARDLINK_DEDUP;
+pub const PLAN_KIND_SEAL_COLD_ARCHIVE: &str = catalog::ACTION_KIND_SEAL_COLD_ARCHIVE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanTarget {
@@ -924,7 +924,7 @@ fn append_session_plan_steps(
             continue;
         }
         let p = Path::new(&cand.path);
-        if cand.action_kind == "QuarantineClean" && cand.safe_auto {
+        if cand.action_kind == PLAN_KIND_QUARANTINE_CLEAN && cand.safe_auto {
             if policy.ensure_safe_to_delete_tree(p).is_err() {
                 continue;
             }
@@ -938,7 +938,7 @@ fn append_session_plan_steps(
                 safe_auto: true,
             });
             *next_idx += 1;
-        } else if cand.action_kind == "SealColdArchive"
+        } else if cand.action_kind == PLAN_KIND_SEAL_COLD_ARCHIVE
             && include_cold_seal.unwrap_or(policy.session_governance.archive_vault.enabled)
             && policy.ensure_unprotected(p).is_ok()
         {

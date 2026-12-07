@@ -121,7 +121,17 @@ pub const FILE_DEPLOY_AUDIT_JSONL: &str = "deploy-audit.jsonl";
 pub const FILE_DEPLOYMENTS_JSONL: &str = "deployments.jsonl";
 pub const FILE_DEPLOYMENTS_README: &str = "README.md";
 
-pub const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm"];
+pub const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
+pub const SQLITE_JOURNAL_EXT_SUFFIXES: &[&str] = &[
+    "db-wal",
+    "db-shm",
+    "db-journal",
+    "sqlite-wal",
+    "sqlite-shm",
+    "sqlite-journal",
+];
+pub const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_SQLITE_READONLY_TIMEOUT_MS: u64 = 3_000;
 
 pub const FILE_CARGO_TOML: &str = "Cargo.toml";
 pub const FILE_CARGO_LOCK: &str = "Cargo.lock";
@@ -241,6 +251,48 @@ pub const DEFAULT_SUBPROCESS_TIMEOUT_SEC: u64 = 15;
 pub const DEFAULT_WSL_SUBPROCESS_TIMEOUT_SEC: u64 = 8;
 pub const DEFAULT_NETSH_TIMEOUT_SEC: u64 = 5;
 pub const DEFAULT_MAX_HARDLINK_TRACK_IDS: usize = 250_000;
+pub const DEFAULT_USER_BOOT_GOV_DELAY_SEC: u64 = 15;
+pub const DEFAULT_USER_CLASH_WARMUP_SEC: u64 = 30;
+pub const DEFAULT_USER_TZ_RECONCILE_INTERVAL_SEC: u64 = 30;
+pub const DEFAULT_USER_SESSION_LC_DEBOUNCE_SEC: u64 = 600;
+pub const DEFAULT_SYS_BRIDGE_RETRY_SEC: u64 = 30;
+pub const DEFAULT_SYS_CHILD_POLL_MS: u64 = 1_000;
+
+pub const ACTION_KIND_NONE: &str = "None";
+pub const ACTION_KIND_QUARANTINE_CLEAN: &str = "QuarantineClean";
+pub const ACTION_KIND_SEAL_COLD_ARCHIVE: &str = "SealColdArchive";
+pub const ACTION_KIND_COMPACT_NTFS_PATHS: &str = "CompactNtfsPaths";
+pub const ACTION_KIND_REMOVE_PATHS_SIDECAR: &str = "RemovePathsSidecar";
+pub const ACTION_KIND_REMOVE_DIR: &str = "RemoveDir";
+pub const ACTION_KIND_TRIM_SCCACHE_LRU: &str = "TrimSccacheLru";
+pub const ACTION_KIND_CARGO_SWEEP: &str = "CargoSweep";
+pub const ACTION_KIND_REFS_BLOCK_CLONE: &str = "RefsBlockClone";
+pub const ACTION_KIND_NTFS_IMMUTABLE_HARDLINK: &str = "NtfsImmutableHardlink";
+pub const ACTION_KIND_SPARSE_ZERO_PUNCH: &str = "SparseZeroPunch";
+pub const ACTION_KIND_SQLITE_VACUUM: &str = "SqliteVacuum";
+pub const ACTION_KIND_VHDX_COMPACT: &str = "VhdxCompact";
+pub const ACTION_KIND_LZX_COMPRESS: &str = "LzxCompress";
+pub const ACTION_KIND_XPRESS4K_COMPRESS: &str = "Xpress4kCompress";
+pub const ACTION_KIND_REFS_CLONE_DEDUP: &str = "RefsCloneDedup";
+pub const ACTION_KIND_NTFS_HARDLINK_DEDUP: &str = "NtfsHardlinkDedup";
+pub const ACTION_KIND_GIT_MAINTAIN: &str = "GitMaintain";
+
+pub const SESSION_ROLE_ROOT: &str = "root";
+pub const SESSION_ROLE_SUBAGENT: &str = "subagent";
+
+pub const RULE_SESSION_OLD_BIN: &str = "session.old_bin";
+pub const RULE_SESSION_SCRATCH_TARGETS: &str = "session.scratch_targets";
+pub const RULE_SESSION_TRANSCRIPT_FULL: &str = "session.transcript_full";
+pub const RULE_SESSION_LOGS_CHUNKS: &str = "session.logs_chunks";
+pub const RULE_SESSION_BRAIN_MEDIA: &str = "session.brain_media";
+pub const RULE_SESSION_SYSGEN_SHARDS: &str = "session.sysgen_shards";
+pub const RULE_SESSION_ELECTRON_CACHE: &str = "session.electron_cache";
+pub const RULE_SESSION_ROLLOUT_LOGS: &str = "session.rollout_logs";
+pub const RULE_SESSION_SUBAGENT_ARTIFACTS: &str = "session.subagent_artifacts";
+pub const RULE_SESSION_BRAIN_SCRATCH: &str = "session.brain_scratch";
+pub const RULE_SESSION_ORPHAN_WAL: &str = "session.orphan_wal";
+pub const RULE_SESSION_SUBAGENT_COLD: &str = "session.subagent_cold";
+pub const RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE: &str = "gateway.request_archive_prune";
 pub const REL_DEPLOYMENT_LEDGER: &str = r"releases\deployments.jsonl";
 pub const REL_DEPLOYMENTS_README: &str = r"releases\README.md";
 

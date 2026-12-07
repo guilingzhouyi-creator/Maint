@@ -1094,7 +1094,9 @@ fn main() {
                 if !bridge_pids.is_empty() {
                     rapid_fails = rapid_fails.saturating_add(1);
                     stop_all_bridges(&mut child, &bridge_pids);
-                    std::thread::sleep(Duration::from_millis(1000));
+                    std::thread::sleep(Duration::from_millis(
+                        maint_core::config::catalog::DEFAULT_SYS_CHILD_POLL_MS,
+                    ));
                 }
                 let backoff_ready = bridge_retry_not_before.is_none_or(|t| Instant::now() >= t);
                 if backoff_ready && test_socks5_upstream("127.0.0.1", upstream_port, probe_timeout)
@@ -1181,8 +1183,10 @@ fn main() {
                             "ERROR",
                             "Missing ProxyBridge_CLI.exe or antigravity.pbprofile",
                         );
-                        next_wait_ms = 30_000;
-                        bridge_retry_not_before = Some(Instant::now() + Duration::from_secs(30));
+                        let retry_sec = maint_core::config::catalog::DEFAULT_SYS_BRIDGE_RETRY_SEC;
+                        next_wait_ms = (retry_sec * 1000) as u32;
+                        bridge_retry_not_before =
+                            Some(Instant::now() + Duration::from_secs(retry_sec));
                     }
                 }
             }

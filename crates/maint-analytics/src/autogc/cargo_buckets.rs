@@ -5,9 +5,16 @@ use super::scanners::{
     discover_live_cargo_projects, is_bucket_locked, latest_write_age_days,
     resolve_bucket_workspace_hint_with_crates, DiscoveredProject,
 };
+use maint_core::config::catalog::{
+    ACTION_KIND_CARGO_SWEEP, ACTION_KIND_NONE, ACTION_KIND_REMOVE_DIR,
+    ACTION_KIND_REMOVE_PATHS_SIDECAR,
+};
 use maint_core::config::{AutoGcCfg, Policy};
+use maint_core::math::{
+    bytes_to_gb, bytes_to_mb, round_n, BYTES_PER_GIB, BYTES_PER_GIB_U64, BYTES_PER_KIB_U64,
+    BYTES_PER_MIB_U64, SECS_PER_DAY_F64,
+};
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel, KernelDirScanOpts};
-use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -73,7 +80,7 @@ pub(super) fn scan_cargo_buckets_into(
 
     let base_cap_mb = autogc.resolved_cargo_cap_mb(watermark);
     let sweep_days = autogc.resolved_cargo_sweep_days(watermark, opts.force_cargo_sweep);
-    let min_report_bytes = autogc.resolved_cargo_bucket_min_report_mb() * 1_048_576;
+    let min_report_bytes = autogc.resolved_cargo_bucket_min_report_mb() * BYTES_PER_MIB_U64;
     let inc_window_h = autogc.resolved_cargo_incremental_window_hours();
     let inc_keep = autogc.resolved_cargo_incremental_keep_sessions();
     let red_soft_cap_mb = autogc.resolved_cargo_cap_mb("RED");
@@ -187,7 +194,8 @@ pub(super) fn scan_cargo_buckets_into(
                     let age_days = if b_stats.max_write_ft > 0 {
                         let dt = maint_win32::filetime_to_datetime_utc(b_stats.max_write_ft);
                         round_n(
-                            ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+                            ((chrono::Utc::now() - dt).num_seconds().max(0) as f64)
+                                / SECS_PER_DAY_F64,
                             1,
                         )
                     } else {
@@ -220,7 +228,7 @@ pub(super) fn scan_cargo_buckets_into(
     let cargo_build_tot_bytes: u64 = cached_reused_bytes
         .saturating_add(scanned_buckets.iter().map(|(phys, _)| *phys).sum::<u64>());
     // Apply soft 4 GiB per-bucket target when cumulative cargo-build exceeds 16 GiB across buckets.
-    let cap_mb = if cargo_build_tot_bytes > 16 * 1_073_741_824 {
+    let cap_mb = if cargo_build_tot_bytes > 16 * BYTES_PER_GIB_U64 {
         base_cap_mb.min(red_soft_cap_mb)
     } else {
         base_cap_mb
@@ -234,8 +242,8 @@ pub(super) fn scan_cargo_buckets_into(
         };
         let bkt_key = maint_core::config::normalize_win_path(&bkt).to_ascii_lowercase();
         bucket_bytes_out.insert(bkt_key, b_stats.physical_bytes);
-        let tot_gb = round_n(b_stats.physical_bytes as f64 / 1_073_741_824.0, 2);
-        let tot_mb = round_n(b_stats.physical_bytes as f64 / 1_048_576.0, 1);
+        let tot_gb = bytes_to_gb(b_stats.physical_bytes, 2);
+        let tot_mb = bytes_to_mb(b_stats.physical_bytes, 1);
 
         if let Some((pkg, mf_dir)) = matched_owned.as_ref() {
             let inc_recl_b = inc_res.0;
@@ -253,7 +261,7 @@ pub(super) fn scan_cargo_buckets_into(
                 sidecar,
                 alloc_id,
             );
-            let cap_bytes = cap_mb * 1_048_576;
+            let cap_bytes = cap_mb * BYTES_PER_MIB_U64;
             let post_inc_bytes = b_stats.physical_bytes.saturating_sub(inc_recl_b);
             let excess_bytes = post_inc_bytes.saturating_sub(cap_bytes);
             if excess_bytes > 0 || opts.force_cargo_sweep {
@@ -267,8 +275,8 @@ pub(super) fn scan_cargo_buckets_into(
                     total_gb: tot_gb,
                     total_mb: tot_mb,
                     reclaimable_bytes: excess_bytes,
-                    reclaimable_gb: round_n(excess_bytes as f64 / 1_073_741_824.0, 2),
-                    reclaimable_mb: round_n(excess_bytes as f64 / 1_048_576.0, 1),
+                    reclaimable_gb: bytes_to_gb(excess_bytes, 2),
+                    reclaimable_mb: bytes_to_mb(excess_bytes, 1),
                     safe_auto: !locked,
                     locked,
                     soft_locked: false,
@@ -277,15 +285,15 @@ pub(super) fn scan_cargo_buckets_into(
                         if excess_bytes > 0 {
                             format!(
                                 "扣除增量后超上限({}GB)可裁 {:.2}GB",
-                                cap_mb / 1024,
-                                excess_bytes as f64 / 1_073_741_824.0
+                                cap_mb / BYTES_PER_KIB_U64,
+                                excess_bytes as f64 / BYTES_PER_GIB
                             )
                         } else {
                             "强制 Cargo sweep".to_owned()
                         },
                         mf_dir.display()
                     ),
-                    action_kind: "CargoSweep".to_owned(),
+                    action_kind: ACTION_KIND_CARGO_SWEEP.to_owned(),
                     action_meta: json!({
                         "manifestDir": mf_dir.display().to_string(),
                         "capMb": cap_mb,
@@ -317,7 +325,7 @@ pub(super) fn scan_cargo_buckets_into(
                     && !locked
                     && autogc
                         .resolved_tier1_max_item_gb()
-                        .is_none_or(|cap| (recl_b as f64 / 1_073_741_824.0) <= cap),
+                        .is_none_or(|cap| (recl_b as f64 / BYTES_PER_GIB) <= cap),
                 locked,
                 reason: format!(
                     "闲置{age_days}天; 特征crate=[{}]",
@@ -327,7 +335,11 @@ pub(super) fn scan_cargo_buckets_into(
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                action_kind: if is_orphan { "RemoveDir" } else { "None" },
+                action_kind: if is_orphan {
+                    ACTION_KIND_REMOVE_DIR
+                } else {
+                    ACTION_KIND_NONE
+                },
                 action_meta: json!({ "targetDir": bkt.display().to_string(), "ageDays": age_days }),
             }));
             if !is_orphan {
@@ -349,7 +361,7 @@ pub(super) fn scan_cargo_buckets_into(
     }
     dev_breakdown.insert(
         "cargo-build".to_owned(),
-        round_n(cargo_build_tot_bytes as f64 / 1_073_741_824.0, 3),
+        round_n(cargo_build_tot_bytes as f64 / BYTES_PER_GIB, 3),
     );
 }
 
@@ -406,7 +418,7 @@ fn push_incremental_prune_candidate(
             "保留每crate最新增量会话及<{inc_window_h:.0}h活跃分片，安全裁枝 {} 个历史副本",
             inc_victims.len()
         ),
-        action_kind: "RemovePathsSidecar",
+        action_kind: ACTION_KIND_REMOVE_PATHS_SIDECAR,
         action_meta: json!({
             "pathCount": inc_victims.len(),
             "samplePaths": samples,

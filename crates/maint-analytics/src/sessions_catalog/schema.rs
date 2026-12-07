@@ -1,19 +1,17 @@
 //! SQLite WAL DDL and schema definitions for unified AI session catalog, FTS5 search,
 //! LRU incremental parse cache, WOF skip ledger, and sealed cold archive manifests.
 
-use maint_core::config::catalog::OutPaths;
+use crate::sessions_core::{open_readonly_sqlite, open_wal_sqlite};
+use maint_core::config::catalog::{
+    OutPaths, DEFAULT_SQLITE_BUSY_TIMEOUT_MS, DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+};
 use maint_core::error::Result;
 use rusqlite::Connection;
 use std::path::Path;
-use std::time::Duration;
 
 pub const SESSIONS_CATALOG_SCHEMA_VERSION: u32 = 1;
 
 const DDL_SQL: &str = r#"
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA temp_store=MEMORY;
-
 CREATE TABLE IF NOT EXISTS catalog_meta (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
@@ -154,21 +152,16 @@ pub fn open_sessions_catalog_readonly(out_dir: &Path) -> Result<Connection> {
     if !db_path.is_file() {
         return open_sessions_catalog(out_dir);
     }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let con = Connection::open_with_flags(&db_path, flags)?;
-    con.busy_timeout(Duration::from_millis(3000))?;
-    Ok(con)
+    Ok(open_readonly_sqlite(
+        &db_path,
+        DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+    )?)
 }
 
 /// Open (or initialize) `<out_dir>/analytics/sessions/sessions-catalog.sqlite` with WAL + FTS5 schema.
 pub fn open_sessions_catalog(out_dir: &Path) -> Result<Connection> {
     let db_path = sessions_catalog_db_path(out_dir);
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let con = Connection::open(&db_path)?;
-    con.busy_timeout(Duration::from_millis(5000))?;
+    let con = open_wal_sqlite(&db_path, DEFAULT_SQLITE_BUSY_TIMEOUT_MS)?;
     con.execute_batch(DDL_SQL)?;
     let _ = con.execute_batch(FTS5_DDL_SQL);
     let schema_ver: Option<String> = con

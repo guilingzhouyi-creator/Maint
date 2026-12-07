@@ -66,7 +66,7 @@ pub use session_cfg::{
     AdapterOverrideSpec, AgentCatalogDoc, AgentParserSpec, AgentTierPolicySpec, ArchiveVaultCfg,
     GatewayInteropProfileCfg, ProtobufWireMapSpec, ReclaimRuleOverrideSpec,
     SessionAutoLifecycleCfg, SessionGovernanceCfg, SessionLifecyclePreset, SessionReclaimRuleSpec,
-    SqliteSessionQuerySpec,
+    SqliteSessionQuerySpec, SubAgentGcCfg,
 };
 pub use telemetry_cfg::{
     DigestPushCfg, DigestWebhookSpec, TelemetryDigestCfg, DEFAULT_DIGEST_PIPE_NAME,

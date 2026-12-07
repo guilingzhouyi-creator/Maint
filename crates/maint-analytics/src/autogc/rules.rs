@@ -1,5 +1,11 @@
 use super::runner::AutoGcCandidate;
-use maint_win32::memory_pdh::round_n;
+use maint_core::config::catalog::{
+    ACTION_KIND_CARGO_SWEEP, ACTION_KIND_COMPACT_NTFS_PATHS, ACTION_KIND_GIT_MAINTAIN,
+    ACTION_KIND_NONE, ACTION_KIND_NTFS_IMMUTABLE_HARDLINK, ACTION_KIND_REFS_BLOCK_CLONE,
+    ACTION_KIND_REMOVE_DIR, ACTION_KIND_REMOVE_PATHS_SIDECAR, ACTION_KIND_SPARSE_ZERO_PUNCH,
+    ACTION_KIND_SQLITE_VACUUM, ACTION_KIND_TRIM_SCCACHE_LRU, ACTION_KIND_VHDX_COMPACT,
+};
+use maint_core::math::{bytes_to_gb, bytes_to_mb};
 use serde_json::Value;
 use std::path::Path;
 
@@ -16,109 +22,115 @@ pub const AUTOGC_RULES: &[AutoGcRuleSpec] = &[
     AutoGcRuleSpec {
         category: "IncrementalPrune",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "RemovePathsSidecar",
+        default_action_kind: ACTION_KIND_REMOVE_PATHS_SIDECAR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "OrphanBucket",
         action_tier: "T2_USER_APPROVAL_GATED",
-        default_action_kind: "RemoveDir",
+        default_action_kind: ACTION_KIND_REMOVE_DIR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "UnindexedProject",
         action_tier: "T0_READONLY",
-        default_action_kind: "None",
+        default_action_kind: ACTION_KIND_NONE,
         auto_safe_eligible: false,
     },
     AutoGcRuleSpec {
         category: "SccacheTrim",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "TrimSccacheLru",
+        default_action_kind: ACTION_KIND_TRIM_SCCACHE_LRU,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "GradleCache",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "RemovePathsSidecar",
+        default_action_kind: ACTION_KIND_REMOVE_PATHS_SIDECAR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "ToolLogs",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "RemoveDir",
+        default_action_kind: ACTION_KIND_REMOVE_DIR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "DormantTool",
         action_tier: "T0_READONLY",
-        default_action_kind: "None",
+        default_action_kind: ACTION_KIND_NONE,
         auto_safe_eligible: false,
     },
     AutoGcRuleSpec {
         category: "ToolchainCache",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "RemoveDir",
+        default_action_kind: ACTION_KIND_REMOVE_DIR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "DeadToolchainFingerprint",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "RemoveDir",
+        default_action_kind: ACTION_KIND_REMOVE_DIR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "DormantProjectArtifact",
         action_tier: "T2_USER_APPROVAL_GATED",
-        default_action_kind: "RemoveDir",
+        default_action_kind: ACTION_KIND_REMOVE_DIR,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "AgentNtfsCompact",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "CompactNtfsPaths",
+        default_action_kind: ACTION_KIND_COMPACT_NTFS_PATHS,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "ColdWofCompress",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "CompactNtfsPaths",
+        default_action_kind: ACTION_KIND_COMPACT_NTFS_PATHS,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "RefsBlockClone",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "RefsBlockClone",
+        default_action_kind: ACTION_KIND_REFS_BLOCK_CLONE,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "NtfsImmutableHardlink",
         action_tier: "T2_USER_APPROVAL_GATED",
-        default_action_kind: "NtfsImmutableHardlink",
+        default_action_kind: ACTION_KIND_NTFS_IMMUTABLE_HARDLINK,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "SparseZeroPunch",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "SparseZeroPunch",
+        default_action_kind: ACTION_KIND_SPARSE_ZERO_PUNCH,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "SqliteVacuum",
         action_tier: "T1_USER_AUTO_SAFE",
-        default_action_kind: "SqliteVacuum",
+        default_action_kind: ACTION_KIND_SQLITE_VACUUM,
         auto_safe_eligible: true,
     },
     AutoGcRuleSpec {
         category: "VhdxCompact",
         action_tier: "T3_ELEVATED_BATCH",
-        default_action_kind: "VhdxCompact",
+        default_action_kind: ACTION_KIND_VHDX_COMPACT,
         auto_safe_eligible: false,
     },
     AutoGcRuleSpec {
         category: "CustomAutoGc",
         action_tier: "T2_CONFIRM",
-        default_action_kind: "RemovePathsSidecar",
+        default_action_kind: ACTION_KIND_REMOVE_PATHS_SIDECAR,
+        auto_safe_eligible: true,
+    },
+    AutoGcRuleSpec {
+        category: "GitRepoBloat",
+        action_tier: "T2_USER_APPROVAL_GATED",
+        default_action_kind: ACTION_KIND_GIT_MAINTAIN,
         auto_safe_eligible: true,
     },
 ];
@@ -144,13 +156,17 @@ pub enum AutoGcAction {
     SparseZeroPunch,
     SqliteVacuum,
     VhdxCompact,
+    GitMaintain {
+        repo_root: String,
+        mode: String,
+    },
 }
 
 impl AutoGcAction {
     #[must_use]
     pub fn from_candidate(cand: &AutoGcCandidate, policy: &maint_core::config::Policy) -> Self {
         match cand.action_kind.as_str() {
-            "CargoSweep" => {
+            ACTION_KIND_CARGO_SWEEP => {
                 let manifest_dir = cand
                     .action_meta
                     .get("manifestDir")
@@ -194,15 +210,29 @@ impl AutoGcAction {
                     keep_incremental,
                 }
             }
-            "RemoveDir" => Self::RemoveDir,
-            "TrimSccacheLru" => Self::TrimSccacheLru,
-            "RemovePathsSidecar" => Self::RemovePathsSidecar,
-            "CompactNtfsPaths" => Self::CompactNtfsPaths,
-            "RefsBlockClone" => Self::RefsBlockClone,
-            "NtfsImmutableHardlink" => Self::NtfsImmutableHardlink,
-            "SparseZeroPunch" => Self::SparseZeroPunch,
-            "SqliteVacuum" => Self::SqliteVacuum,
-            "VhdxCompact" => Self::VhdxCompact,
+            ACTION_KIND_REMOVE_DIR => Self::RemoveDir,
+            ACTION_KIND_TRIM_SCCACHE_LRU => Self::TrimSccacheLru,
+            ACTION_KIND_REMOVE_PATHS_SIDECAR => Self::RemovePathsSidecar,
+            ACTION_KIND_COMPACT_NTFS_PATHS => Self::CompactNtfsPaths,
+            ACTION_KIND_REFS_BLOCK_CLONE => Self::RefsBlockClone,
+            ACTION_KIND_NTFS_IMMUTABLE_HARDLINK => Self::NtfsImmutableHardlink,
+            ACTION_KIND_SPARSE_ZERO_PUNCH => Self::SparseZeroPunch,
+            ACTION_KIND_SQLITE_VACUUM => Self::SqliteVacuum,
+            ACTION_KIND_VHDX_COMPACT => Self::VhdxCompact,
+            ACTION_KIND_GIT_MAINTAIN => Self::GitMaintain {
+                repo_root: cand
+                    .action_meta
+                    .get("repoRoot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                mode: cand
+                    .action_meta
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("incremental_repack")
+                    .to_owned(),
+            },
             _ => Self::None,
         }
     }
@@ -229,11 +259,11 @@ pub(crate) fn build_candidate(spec: CandidateSpec<'_>) -> AutoGcCandidate {
         title: spec.title,
         path: spec.path.display().to_string(),
         total_bytes: None,
-        total_gb: round_n(spec.total_bytes_for_display as f64 / 1_073_741_824.0, 2),
-        total_mb: round_n(spec.total_bytes_for_display as f64 / 1_048_576.0, 1),
+        total_gb: bytes_to_gb(spec.total_bytes_for_display, 2),
+        total_mb: bytes_to_mb(spec.total_bytes_for_display, 1),
         reclaimable_bytes: spec.reclaimable_bytes,
-        reclaimable_gb: round_n(spec.reclaimable_bytes as f64 / 1_073_741_824.0, 2),
-        reclaimable_mb: round_n(spec.reclaimable_bytes as f64 / 1_048_576.0, 1),
+        reclaimable_gb: bytes_to_gb(spec.reclaimable_bytes, 2),
+        reclaimable_mb: bytes_to_mb(spec.reclaimable_bytes, 1),
         safe_auto: spec.safe_auto,
         locked: spec.locked,
         soft_locked: false,

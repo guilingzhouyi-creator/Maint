@@ -112,14 +112,27 @@ pub fn sqlite_has_active_sidecar(path: &Path) -> bool {
     if !is_db {
         return false;
     }
+    if is_file_locked(path) {
+        return true;
+    }
     let raw = path.as_os_str().to_string_lossy();
-    for sfx in ["-wal", "-shm", "-journal"] {
-        let sidecar = PathBuf::from(format!("{raw}{sfx}"));
-        if sidecar.exists() {
-            return true;
+    let mut sidecar = String::with_capacity(raw.len() + 8);
+    for sfx in maint_core::config::catalog::SQLITE_SIDECAR_SUFFIXES {
+        sidecar.clear();
+        sidecar.push_str(&raw);
+        sidecar.push_str(sfx);
+        let sp = Path::new(&sidecar);
+        if *sfx == "-shm" {
+            if sp.exists() && is_file_locked(sp) {
+                return true;
+            }
+        } else if let Ok(meta) = std::fs::metadata(sp) {
+            if meta.len() > 0 || is_file_locked(sp) {
+                return true;
+            }
         }
     }
-    is_file_locked(path)
+    false
 }
 
 const LZX_SKIP_EXTENSIONS: &[&str] = &[
@@ -186,6 +199,7 @@ pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         if LZX_SKIP_EXTENSIONS
             .iter()
+            .chain(maint_core::config::catalog::SQLITE_JOURNAL_EXT_SUFFIXES.iter())
             .any(|skip| ext.eq_ignore_ascii_case(skip))
         {
             return true;
@@ -474,7 +488,9 @@ pub(crate) struct WofBackingQueryOut {
     pub(crate) provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
 }
 
-fn query_handle_wof_algo(h: windows_sys::Win32::Foundation::HANDLE) -> Option<WofAlgorithm> {
+pub(crate) fn query_handle_wof_algo(
+    h: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<WofAlgorithm> {
     let mut out = WofBackingQueryOut::default();
     let mut ret = 0u32;
     // SAFETY: valid handle & 20-byte `WOF_EXTERNAL_INFO + FILE_PROVIDER_EXTERNAL_INFO_V1` output buffer.
@@ -518,7 +534,8 @@ pub fn query_wof_backing_state(path: &Path) -> WofBackingState {
     {
         return WofBackingState::OtherCompressedOrSparse;
     }
-    let wide = to_extended_wide(path);
+    let mut wide = maint_core::global_u16_scratch_pool().acquire();
+    crate::filesystem_ntfs::to_extended_wide_into(path, &mut wide);
     // SAFETY: read-attributes handle query without modifying file contents or triggering decompression.
     let h = unsafe {
         CreateFileW(
@@ -901,10 +918,14 @@ mod tests {
         ));
         let _ = query_compact_os_status();
 
-        // Active WAL guard test
+        // Active WAL guard test (zero-byte unlocked WAL does not falsely block; non-empty WAL blocks)
         let db_file = dir.join("active.db");
         let wal_file = dir.join("active.db-wal");
+        let shm_file = dir.join("active.db-shm");
         let _ = std::fs::write(&db_file, vec![b'B'; 64 * 1024]);
+        let _ = std::fs::write(&wal_file, []);
+        let _ = std::fs::write(&shm_file, vec![b'S'; 32]);
+        assert!(!sqlite_has_active_sidecar(&db_file));
         let _ = std::fs::write(&wal_file, vec![b'W'; 128]);
         assert!(sqlite_has_active_sidecar(&db_file));
         assert_eq!(
@@ -914,6 +935,7 @@ mod tests {
             Some(false)
         );
         let _ = std::fs::remove_file(&wal_file);
+        let _ = std::fs::remove_file(&shm_file);
         assert!(!sqlite_has_active_sidecar(&db_file));
 
         // Unachievable `99.9%` threshold triggers measured low-gain auto-reversion on NTFS.

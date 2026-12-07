@@ -3,9 +3,12 @@ use super::protobuf_db::{
     cached_dir_stats, dir_stats_full, inspect_agy_db, is_uuid_name, magpie_gob_matches_any, mb_f,
     stat_file_ntfs, AgentCandidates, AgentStats, AgyDbMetrics, SessionIndexRow, STATIC_ASSET_DIRS,
 };
-use super::transcript_distill::{distill_antigravity_transcript, TranscriptDistillInput};
+use super::transcript_distill::{
+    distill_antigravity_db_fallback, distill_antigravity_transcript, TranscriptDistillInput,
+};
 use crate::sessions_core::{
-    infer_workspace_from_texts_with, redact_secret_text, WorkspaceNormCfg, DISTILL_SCHEMA_VERSION,
+    infer_workspace_from_texts_with, redact_secret_text, SubagentDescriptorMeta, WorkspaceNormCfg,
+    DISTILL_SCHEMA_VERSION,
 };
 use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
@@ -137,6 +140,8 @@ pub fn collect_antigravity_family(
     }
 
     let mut conv_dbs: HashMap<String, (PathBuf, u64, u64)> = HashMap::new();
+    let mut cands = AgentCandidates::default();
+    let mut raw_conv_sidecars: Vec<(String, PathBuf, u64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&conv_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
@@ -158,12 +163,32 @@ pub fn collect_antigravity_family(
                     conv_dbs.insert(stem.to_ascii_lowercase(), (p, meta.len(), mtime_ns));
                     continue;
                 }
+            } else {
+                for sfx in [".db-wal", ".db-shm", ".db-journal"] {
+                    if let Some(stem) = nm.strip_suffix(sfx) {
+                        if is_uuid_name(stem) {
+                            let (l, _, _, _) = stat_file_ntfs(&p);
+                            raw_conv_sidecars.push((
+                                stem.to_ascii_lowercase(),
+                                p.clone(),
+                                l.max(meta.len()),
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
             let (l, p_s, c, _) = stat_file_ntfs(&p);
             other_l += l;
             other_p += p_s;
             other_f += 1;
             other_c += u64::from(c);
+        }
+    }
+    for (stem_low, sc_path, sc_bytes) in raw_conv_sidecars {
+        if !conv_dbs.contains_key(&stem_low) && !maint_win32::is_file_locked(&sc_path) {
+            cands.orphan_wal_files.push(sc_path.display().to_string());
+            cands.orphan_wal_bytes += sc_bytes;
         }
     }
 
@@ -312,7 +337,20 @@ pub fn collect_antigravity_family(
         all_uuids.iter().map(scan_one).collect()
     };
 
-    let mut cands = AgentCandidates::default();
+    let mut subagent_desc_map: HashMap<String, (String, SubagentDescriptorMeta)> = HashMap::new();
+    for sc in &scanned {
+        for desc in &sc.b_stat.subagent_descriptors {
+            subagent_desc_map
+                .entry(desc.conversation_id.clone())
+                .or_insert_with(|| (sc.uid.clone(), desc.meta.clone()));
+        }
+    }
+    let mut sub_meta_out = Vec::new();
+    for (k, (_, m)) in &subagent_desc_map {
+        sub_meta_out.push((k.clone(), m.clone()));
+    }
+    let _ = sub_meta_out.len();
+
     if let Some(bd) = ctx.bin_dir {
         if let Ok(rd) = std::fs::read_dir(bd) {
             for ent in rd.flatten() {
@@ -349,12 +387,19 @@ pub fn collect_antigravity_family(
         tot_c += sc.b_stat.compressed_files + u64::from(sc.db_comp);
 
         let sm = summaries.get(&sc.uid).cloned().unwrap_or_default();
+        let sub_link = subagent_desc_map.get(&sc.uid).cloned();
+        let eff_parent_id = if !sm.parent_id.is_empty() {
+            sm.parent_id.clone()
+        } else {
+            sub_link.as_ref().map(|x| x.0.clone()).unwrap_or_default()
+        };
+        let eff_sub_meta = sub_link.map(|x| x.1);
         let eff_ts = [sm.last_modified_ts, sc.b_stat.latest_mtime, sc.db_mt]
             .into_iter()
             .fold(0.0_f64, f64::max);
         let eff_ts = if eff_ts > 0.0 { eff_ts } else { now_ts };
         let age_days = ((now_ts - eff_ts) / 86_400.0).max(0.0);
-        let is_sub = !sm.parent_id.is_empty();
+        let is_sub = !eff_parent_id.is_empty() || eff_sub_meta.is_some();
         let is_hot = age_days <= ctx.hot_days as f64
             || sc.uid == ctx.active_conv
             || sc.wal_l > 0
@@ -434,26 +479,56 @@ pub fn collect_antigravity_family(
             .as_ref()
             .map(|t| PathBuf::from(&t.0))
             .or_else(|| sc.b_stat.tr_full.as_ref().map(|t| PathBuf::from(&t.0)));
-        if let (true, Some(tr_path)) = (need_extract, src_tr) {
-            if let Some(d_out) = distill_antigravity_transcript(TranscriptDistillInput {
-                agent_name: ctx.agent_name,
-                uid: &sc.uid,
-                is_sub,
-                eff_ts,
-                tr_path: &tr_path,
-                distill_gz: &distill_gz,
-                db_m: &sc.db_m,
-                sm_title: &sm.title,
-                sm_parent_id: &sm.parent_id,
-                sm_workspaces: &sm.workspaces,
-                sm_step_count: sm.step_count,
-                eff_in_tok,
-                eff_out_tok,
-                eff_cache_tok,
-                eff_reqs,
-                noise_keywords: ctx.noise_keywords,
-                workspace_norm: ctx.workspace_norm,
-            }) {
+        if need_extract {
+            let distill_res = if let Some(tr_path) = src_tr {
+                distill_antigravity_transcript(TranscriptDistillInput {
+                    agent_name: ctx.agent_name,
+                    uid: &sc.uid,
+                    is_sub,
+                    eff_ts,
+                    tr_path: &tr_path,
+                    distill_gz: &distill_gz,
+                    db_m: &sc.db_m,
+                    sm_title: &sm.title,
+                    sm_parent_id: &eff_parent_id,
+                    sm_workspaces: &sm.workspaces,
+                    sm_step_count: sm.step_count,
+                    eff_in_tok,
+                    eff_out_tok,
+                    eff_cache_tok,
+                    eff_reqs,
+                    noise_keywords: ctx.noise_keywords,
+                    workspace_norm: ctx.workspace_norm,
+                    subagent_meta: eff_sub_meta.as_ref(),
+                })
+            } else if let Some(ref dbp) = sc.db_path {
+                distill_antigravity_db_fallback(
+                    dbp,
+                    TranscriptDistillInput {
+                        agent_name: ctx.agent_name,
+                        uid: &sc.uid,
+                        is_sub,
+                        eff_ts,
+                        tr_path: dbp,
+                        distill_gz: &distill_gz,
+                        db_m: &sc.db_m,
+                        sm_title: &sm.title,
+                        sm_parent_id: &eff_parent_id,
+                        sm_workspaces: &sm.workspaces,
+                        sm_step_count: sm.step_count,
+                        eff_in_tok,
+                        eff_out_tok,
+                        eff_cache_tok,
+                        eff_reqs,
+                        noise_keywords: ctx.noise_keywords,
+                        workspace_norm: ctx.workspace_norm,
+                        subagent_meta: eff_sub_meta.as_ref(),
+                    },
+                )
+            } else {
+                None
+            };
+            if let Some(d_out) = distill_res {
                 has_distill = true;
                 signal_score = d_out.signal_score;
                 kind_hint = d_out.kind_hint;
@@ -487,12 +562,26 @@ pub fn collect_antigravity_family(
                     cands.scratch_dirs.push(tp.clone());
                     cands.scratch_bytes += *tp_phys;
                 }
+                if !is_hot && age_days >= 3.0 {
+                    for (sp, _, sp_phys) in &sc.b_stat.brain_scratch_dirs {
+                        cands.brain_scratch_dirs.push(sp.clone());
+                        cands.brain_scratch_bytes += *sp_phys;
+                        if is_sub && !sm.pinned {
+                            cands.subagent_artifact_paths.push(sp.clone());
+                            cands.subagent_artifact_bytes += *sp_phys;
+                        }
+                    }
+                }
                 if age_days >= tf_days && !is_hot {
                     if let (Some(tf), Some(tj)) = (&sc.b_stat.tr_full, &sc.b_stat.tr_json) {
                         if tj.1 > 0 {
                             cands.tf_files.push(tf.0.clone());
                             cands.tf_bytes += tf.2;
                             tf_seen.insert(tf.0.clone());
+                            if is_sub && !sm.pinned {
+                                cands.subagent_artifact_paths.push(tf.0.clone());
+                                cands.subagent_artifact_bytes += tf.2;
+                            }
                         }
                     }
                 }
@@ -505,6 +594,10 @@ pub fn collect_antigravity_family(
                     for (cp, _, cp_phys, _) in &sc.b_stat.chunks_dirs {
                         cands.logs_chunks_dirs.push(cp.clone());
                         cands.logs_chunks_bytes += *cp_phys;
+                        if is_sub && !sm.pinned {
+                            cands.subagent_artifact_paths.push(cp.clone());
+                            cands.subagent_artifact_bytes += *cp_phys;
+                        }
                     }
                 }
                 if !is_hot {
@@ -519,6 +612,22 @@ pub fn collect_antigravity_family(
                     for (sp, _, sp_phys) in &sc.b_stat.shard_dirs {
                         cands.shard_dirs.push(sp.clone());
                         cands.shard_bytes += *sp_phys;
+                        if is_sub && !sm.pinned {
+                            cands.subagent_artifact_paths.push(sp.clone());
+                            cands.subagent_artifact_bytes += *sp_phys;
+                        }
+                    }
+                }
+                if is_sub && !sm.pinned && !is_hot && age_days >= sub_days {
+                    let logs_dir = bp.join(".system_generated").join("logs");
+                    if logs_dir.is_dir() && has_distill {
+                        let ls = crate::sessions_antigravity::dir_stats_full(&logs_dir, false);
+                        if ls.physical > 0 {
+                            cands
+                                .subagent_artifact_paths
+                                .push(logs_dir.display().to_string());
+                            cands.subagent_artifact_bytes += ls.physical;
+                        }
                     }
                 }
                 if age_days >= sub_days
@@ -570,7 +679,7 @@ pub fn collect_antigravity_family(
             agent: ctx.agent_name.to_owned(),
             id: sc.uid,
             role: if is_sub { "subagent" } else { "root" }.to_owned(),
-            parent_id: sm.parent_id,
+            parent_id: eff_parent_id,
             archived: sm.archived,
             pinned: sm.pinned,
             hot: is_hot,
@@ -599,6 +708,7 @@ pub fn collect_antigravity_family(
             } else {
                 String::new()
             },
+            subagent_meta: eff_sub_meta,
         });
     }
 

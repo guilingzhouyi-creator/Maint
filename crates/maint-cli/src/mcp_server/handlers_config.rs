@@ -48,6 +48,9 @@ struct ExtensionsArgs {
     include_l1_compact: Option<bool>,
     include_l4_seal: Option<bool>,
     sync_devmem: Option<bool>,
+    subagent_gc_policy: Option<Value>,
+    subagent_gc_mode: Option<String>,
+    subagent_min_age_days: Option<u32>,
 }
 
 fn merge_typed_component<T: Serialize + DeserializeOwned>(
@@ -79,6 +82,7 @@ fn apply_session_policy_patch(
         .into());
     };
     let looks_like_full_session_gov = obj.contains_key("auto_lifecycle")
+        || obj.contains_key("subagent_gc")
         || obj.contains_key("adapter_overrides")
         || obj.contains_key("adapter_discovery_mode")
         || obj.contains_key("autogc_distill_mode")
@@ -149,9 +153,9 @@ pub(super) fn handle_maint_zones(
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: ZonesArgs = parse_typed_args(args)?;
     let action = parsed.action.as_deref().unwrap_or("list");
-    let pol_path = main_dir.join("config").join("policy.json");
-    let local_path = local_overlay_path(&pol_path)
-        .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
+    let hp = maint_core::HomePaths::new(main_dir);
+    let pol_path = hp.policy();
+    let local_path = local_overlay_path(&pol_path).unwrap_or_else(|| hp.policy_local());
     let current_pol = maint_core::pool::global_policy_pool()
         .snapshot_for(main_dir)?
         .policy;
@@ -664,9 +668,9 @@ pub(super) fn handle_maint_extensions(
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: ExtensionsArgs = parse_typed_args(args)?;
     let action = parsed.action.as_deref().unwrap_or("list");
-    let pol_path = main_dir.join("config").join("policy.json");
-    let local_path = local_overlay_path(&pol_path)
-        .unwrap_or_else(|| main_dir.join("config").join("policy.local.json"));
+    let hp = maint_core::HomePaths::new(main_dir);
+    let pol_path = hp.policy();
+    let local_path = local_overlay_path(&pol_path).unwrap_or_else(|| hp.policy_local());
     let current_pol = maint_core::pool::global_policy_pool()
         .snapshot_for(main_dir)?
         .policy;
@@ -688,6 +692,7 @@ pub(super) fn handle_maint_extensions(
                 "devMemorySync": current_pol.dev_memory_sync,
                 "sessionGovernance": current_pol.session_governance,
                 "sessionAutoLifecycle": current_pol.session_governance.auto_lifecycle,
+                "subagentGc": current_pol.session_governance.subagent_gc,
                 "geminiGovernance": current_pol.gemini_governance,
                 "telemetryDigest": current_pol.telemetry_digest,
             },
@@ -709,11 +714,23 @@ pub(super) fn handle_maint_extensions(
                 "lifecycleStatus": lifecycle_status,
                 "sessionGovernance": current_pol.session_governance,
                 "autoLifecycle": current_pol.session_governance.auto_lifecycle,
+                "subagentGc": current_pol.session_governance.subagent_gc,
                 "adapterOverrides": current_pol.session_governance.adapter_overrides,
                 "effectiveAdapters": effective_adapters,
                 "geminiGovernance": current_pol.gemini_governance,
                 "devMemorySync": current_pol.dev_memory_sync,
                 "memoryBridge": current_pol.memory_bridge,
+            }))
+        }
+        "get_subagent_gc" => {
+            let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &current_pol);
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "subagentGc": current_pol.session_governance.subagent_gc,
+                "resolvedMode": current_pol.session_governance.subagent_gc.resolved_mode(),
+                "resolvedMinAgeDays": current_pol.session_governance.subagent_gc.resolved_min_age_days(),
+                "lifecycleStatus": lifecycle_status,
             }))
         }
         "list_session_presets" => {
@@ -786,6 +803,9 @@ pub(super) fn handle_maint_extensions(
                 include_l1_compact: parsed.include_l1_compact,
                 include_l4_seal: parsed.include_l4_seal,
                 sync_devmem: parsed.sync_devmem,
+                subagent_gc_mode_override: parsed.subagent_gc_mode.as_deref(),
+                subagent_min_age_override: parsed.subagent_min_age_days,
+                backfill_fts_limit: Some(0),
             })?;
             Ok(json!({
                 "ok": rep.ok,
@@ -794,6 +814,66 @@ pub(super) fn handle_maint_extensions(
                 "persisted": false,
                 "detectedPreset": preview_pol.session_governance.detected_lifecycle_preset(),
                 "report": rep,
+            }))
+        }
+        "preview_subagent_gc" => {
+            let mut preview_pol = (*current_pol).clone();
+            let merge_objects = parsed.merge_objects.unwrap_or(true);
+            if let Some(patch) = parsed
+                .subagent_gc_policy
+                .as_ref()
+                .or(parsed.config.as_ref())
+            {
+                preview_pol.session_governance.subagent_gc = merge_typed_component(
+                    &preview_pol.session_governance.subagent_gc,
+                    patch,
+                    merge_objects,
+                )?;
+            }
+            if let Some(ref m) = parsed.subagent_gc_mode {
+                preview_pol.session_governance.subagent_gc.mode = m.clone();
+                preview_pol.session_governance.subagent_gc.enabled = m != "off";
+            }
+            if let Some(d) = parsed.subagent_min_age_days {
+                preview_pol.session_governance.subagent_gc.min_age_days = d;
+            }
+            preview_pol.validate()?;
+            let agents_slice = parsed.agents.as_deref().unwrap_or(&[]);
+            let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                main_dir,
+                home: &home,
+                out_dir,
+                policy: &preview_pol,
+                dry_run: true,
+                approve: false,
+                lifecycle_auto: false,
+                force_interval: true,
+                skip_magpie: true,
+                full_ledger_sync: false,
+                skip_ledger_write: true,
+                mode_override: Some("audit"),
+                target_agents: agents_slice,
+                reclaim_categories: &[],
+                include_l1_compact: Some(false),
+                include_l4_seal: Some(false),
+                sync_devmem: Some(false),
+                subagent_gc_mode_override: Some(
+                    preview_pol.session_governance.subagent_gc.resolved_mode(),
+                ),
+                subagent_min_age_override: parsed.subagent_min_age_days,
+                backfill_fts_limit: Some(0),
+            })?;
+            Ok(json!({
+                "ok": rep.ok,
+                "action": action,
+                "dryRun": true,
+                "persisted": false,
+                "subagentGcConfig": preview_pol.session_governance.subagent_gc,
+                "subagentGcMode": rep.subagent_gc_mode,
+                "subagentCandidateCount": rep.subagent_candidate_count,
+                "subagentCandidateMb": rep.subagent_candidate_mb,
+                "previewSubagentItems": rep.preview_subagent_items,
+                "warnings": rep.warnings,
             }))
         }
         "discover_optional" => {
@@ -864,6 +944,7 @@ pub(super) fn handle_maint_extensions(
                         "ageDays": (h.age_days * 10.0).round() / 10.0,
                         "casHardlinked": h.cas_hardlinked,
                         "safeAuto": h.safe_auto,
+                        "protectedBy": h.protected_by,
                         "reason": h.reason,
                     })
                 })
@@ -888,6 +969,7 @@ pub(super) fn handle_maint_extensions(
         | "set_component_policy"
         | "apply_session_preset"
         | "set_session_lifecycle"
+        | "set_subagent_gc"
         | "upsert_adapter_rule"
         | "remove_adapter_rule" => {
             let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
@@ -1135,6 +1217,19 @@ pub(super) fn handle_maint_extensions(
                                     .map_err(MaintError::from)?,
                             ));
                         }
+                        "subagent_gc" => {
+                            let next: maint_core::config::SubAgentGcCfg = merge_typed_component(
+                                &simulated.session_governance.subagent_gc,
+                                cfg_val,
+                                merge_objects,
+                            )?;
+                            simulated.session_governance.subagent_gc = next;
+                            overlay_patches.push((
+                                "session_governance",
+                                serde_json::to_value(&simulated.session_governance)
+                                    .map_err(MaintError::from)?,
+                            ));
+                        }
                         "gemini_governance" => {
                             let next: maint_core::config::GeminiGovCfg = merge_typed_component(
                                 &simulated.gemini_governance,
@@ -1273,6 +1368,30 @@ pub(super) fn handle_maint_extensions(
                         patch,
                         merge_objects,
                     )?;
+                    overlay_patches.push((
+                        "session_governance",
+                        serde_json::to_value(&simulated.session_governance)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "set_subagent_gc" => {
+                    let patch = parsed
+                        .subagent_gc_policy
+                        .as_ref()
+                        .or(parsed.config.as_ref())
+                        .or(parsed.session_policy.as_ref())
+                        .ok_or_else(|| {
+                            MaintError::InvalidConfig(
+                                "missing `subagentGcPolicy` or `config` object for set_subagent_gc"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let next: maint_core::config::SubAgentGcCfg = merge_typed_component(
+                        &simulated.session_governance.subagent_gc,
+                        patch,
+                        merge_objects,
+                    )?;
+                    simulated.session_governance.subagent_gc = next;
                     overlay_patches.push((
                         "session_governance",
                         serde_json::to_value(&simulated.session_governance)

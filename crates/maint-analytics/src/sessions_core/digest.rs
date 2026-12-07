@@ -1,4 +1,5 @@
 use super::redact::{redact_secret_text, rxs, CompactTurn};
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use maint_core::config::{expand_env_vars, Policy, WorkspaceAliasCfg};
@@ -7,7 +8,7 @@ use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::percent_decode;
 pub use maint_core::redaction::sha1_hex;
 use maint_core::redaction::sha1_hex8;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -607,7 +608,38 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentDescriptorMeta {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub spawn_step_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChildSubagentRollupItem {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_label: String,
+    pub signal_score: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conclusions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DistilledTokens {
     #[serde(rename = "in")]
     pub in_tok: i64,
@@ -616,7 +648,8 @@ pub struct DistilledTokens {
     pub cache: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DistilledDigest {
     pub schema: u32,
     pub agent: String,
@@ -659,6 +692,18 @@ pub struct DistilledDigest {
     pub errors_count: usize,
     #[serde(rename = "errorsSample")]
     pub errors_sample: Vec<String>,
+    #[serde(
+        rename = "subagentMeta",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_meta: Option<SubagentDescriptorMeta>,
+    #[serde(
+        rename = "subagentRollups",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub subagent_rollups: Vec<ChildSubagentRollupItem>,
 }
 
 /// Write compacted V3 dialogue digest atomically as `<out>.json.gz`.
@@ -679,6 +724,14 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
     }
     std::fs::rename(&tmp_path, out_gz)?;
     Ok(())
+}
+
+/// Read and decode a distilled `.json.gz` capsule back into `DistilledDigest`.
+pub fn read_distilled_gz(in_gz: &Path) -> Result<DistilledDigest> {
+    let f = File::open(in_gz)?;
+    let dec = GzDecoder::new(f);
+    let parsed: DistilledDigest = serde_json::from_reader(dec)?;
+    Ok(parsed)
 }
 
 #[inline]

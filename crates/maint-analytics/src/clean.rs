@@ -576,7 +576,9 @@ pub fn prune_sqlite_event_table(db_path: &Path, dry_run: bool) -> Result<(u64, u
     };
     let con = rusqlite::Connection::open_with_flags(db_path, flags)
         .map_err(|e| maint_core::error::MaintError::InvalidConfig(e.to_string()))?;
-    let _ = con.busy_timeout(StdDuration::from_millis(1500));
+    let _ = con.busy_timeout(StdDuration::from_millis(
+        maint_core::config::catalog::DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    ));
     let event_cnt: i64 = con
         .query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))
         .unwrap_or(0);

@@ -5,12 +5,14 @@ use crate::gc::{gc_drive_key, GcLedgerItem};
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline_filtered, UnifiedPipelineOpts};
 use maint_core::config::Policy;
+use maint_core::math::{BYTES_PER_MIB, BYTES_PER_MIB_U64};
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, punch_zero_ranges_sparse, remove_tree_safe,
 };
+use maint_win32::git_probe::has_active_git_process_for_repo;
 use maint_win32::memory_pdh::round_n;
 use maint_win32::ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
 use maint_win32::os_env::run_command_in_bounded;
@@ -30,7 +32,7 @@ use std::time::Duration as StdDuration;
 
 #[inline]
 fn bytes_to_mb1(bytes: u64) -> f64 {
-    round_n(bytes as f64 / 1_048_576.0, 1)
+    round_n(bytes as f64 / BYTES_PER_MIB, 1)
 }
 
 pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec<String> {
@@ -595,10 +597,21 @@ pub(crate) fn session_reclaim_category_for(rule_id: &str, action_kind: &str) -> 
         "zcode.rollout_old" | "session.rollout_logs" | "session.electron_cache" => {
             "ZCodeCacheAndRollout".to_owned()
         }
-        "magpie.request_archive_prune" | "gateway.request_archive_prune" => {
+        "magpie.request_archive_prune"
+        | maint_core::config::catalog::RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE => {
             "MagpieArchivePrune".to_owned()
         }
-        _ if action_kind == "SealColdArchive" => "AgentColdSeal".to_owned(),
+        maint_core::config::catalog::RULE_SESSION_SUBAGENT_ARTIFACTS => {
+            "SubAgentArtifacts".to_owned()
+        }
+        maint_core::config::catalog::RULE_SESSION_BRAIN_SCRATCH => "GeminiBrainScratch".to_owned(),
+        maint_core::config::catalog::RULE_SESSION_ORPHAN_WAL => "OrphanSqliteSidecar".to_owned(),
+        maint_core::config::catalog::RULE_SESSION_SUBAGENT_COLD | "claude.subagent_cold" => {
+            "SubAgentColdSession".to_owned()
+        }
+        _ if action_kind == maint_core::config::catalog::ACTION_KIND_SEAL_COLD_ARCHIVE => {
+            "AgentColdSeal".to_owned()
+        }
         _ => "SessionReclaim".to_owned(),
     }
 }
@@ -644,7 +657,7 @@ pub(super) fn execute_candidates_and_lzx(
                     continue;
                 }
                 let before_b = get_dir_stats_kernel_simple(bkt, true).physical_bytes;
-                if !force_sweep && cap_mb > 0 && before_b <= cap_mb * 1_048_576 {
+                if !force_sweep && cap_mb > 0 && before_b <= cap_mb * BYTES_PER_MIB_U64 {
                     cand.reason = "增量会话裁枝后已低于桶上限，跳过 Cargo 裁枝".to_owned();
                     continue;
                 } else {
@@ -684,7 +697,7 @@ pub(super) fn execute_candidates_and_lzx(
                         );
                     }
                     let after_b = get_dir_stats_kernel_simple(bkt, true).physical_bytes;
-                    round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
+                    round_n(before_b.saturating_sub(after_b) as f64 / BYTES_PER_MIB, 1)
                 }
             }
             AutoGcAction::RemoveDir => {
@@ -698,7 +711,7 @@ pub(super) fn execute_candidates_and_lzx(
                     } else {
                         0
                     };
-                    round_n(before_b.saturating_sub(after_b) as f64 / 1_048_576.0, 1)
+                    round_n(before_b.saturating_sub(after_b) as f64 / BYTES_PER_MIB, 1)
                 } else {
                     continue;
                 }
@@ -820,11 +833,81 @@ pub(super) fn execute_candidates_and_lzx(
                         dry_run: false,
                     },
                 ) {
-                    Ok(rep) if rep.vacuumed => round_n(rep.reclaimed_bytes as f64 / 1_048_576.0, 2),
+                    Ok(rep) if rep.vacuumed => {
+                        round_n(rep.reclaimed_bytes as f64 / BYTES_PER_MIB, 2)
+                    }
                     _ => continue,
                 }
                 #[cfg(not(feature = "sqlite-sessions"))]
                 continue;
+            }
+            AutoGcAction::GitMaintain { repo_root, mode } => {
+                let repo_dir = if !repo_root.trim().is_empty() {
+                    Path::new(&repo_root).to_path_buf()
+                } else {
+                    Path::new(&cand.path)
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default()
+                };
+                let git_dir = Path::new(&cand.path);
+                let has_lock = [
+                    "index.lock",
+                    "MERGE_HEAD",
+                    "REBASE_HEAD",
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "rebase-merge",
+                    "rebase-apply",
+                ]
+                .iter()
+                .any(|rel| git_dir.join(rel).exists());
+                if !repo_dir.is_dir()
+                    || !git_dir.is_dir()
+                    || policy.ensure_unprotected(&repo_dir).is_err()
+                    || has_lock
+                    || has_active_git_process_for_repo(&repo_dir)
+                {
+                    continue;
+                }
+                let git_exes = find_path_executables(&["git"]);
+                let Some(git_exe) = git_exes.get("git").and_then(|v| v.first()) else {
+                    continue;
+                };
+                let obj_dir = git_dir.join("objects");
+                let before_b = get_dir_stats_kernel_simple(&obj_dir, true).physical_bytes;
+                let res = if mode == "incremental_repack" {
+                    let m_res = run_command_in_bounded(
+                        Path::new(git_exe),
+                        &[
+                            "maintenance",
+                            "run",
+                            "--task=loose-objects",
+                            "--task=incremental-repack",
+                        ],
+                        Some(&repo_dir),
+                        &[],
+                        StdDuration::from_secs(120),
+                    );
+                    if m_res == Some(true) {
+                        m_res
+                    } else {
+                        run_command_in_bounded(
+                            Path::new(git_exe),
+                            &["repack", "-d", "-l"],
+                            Some(&repo_dir),
+                            &[],
+                            StdDuration::from_secs(120),
+                        )
+                    }
+                } else {
+                    continue;
+                };
+                if res != Some(true) {
+                    continue;
+                }
+                let after_b = get_dir_stats_kernel_simple(&obj_dir, true).physical_bytes;
+                bytes_to_mb1(before_b.saturating_sub(after_b))
             }
             AutoGcAction::None => continue,
         };
@@ -938,10 +1021,32 @@ pub(super) fn execute_candidates_and_lzx(
             )
         };
         if let Ok(pr) = pipe_res {
-            if pr.reclaim_executed_count > 0 && pr.reclaim_executed_mb > 0.0 {
+            let mut exec_items = pr.reclaim_executed_items.clone();
+            if allow_session_exec && !opts.compact_only {
+                let already_paths: FastHashSet<String> =
+                    exec_items.iter().map(|e| e.path.clone()).collect();
+                let remaining_cands: Vec<_> = pr
+                    .reclaim_candidates
+                    .iter()
+                    .filter(|c| !already_paths.contains(&c.path))
+                    .cloned()
+                    .collect();
+                let (_sub_cnt, _sub_mb, sub_items, _sub_warn) =
+                    crate::sessions_pipeline::run_subagent_gc_for_autogc(
+                        out_dir,
+                        Some(opts.main_dir),
+                        policy,
+                        &remaining_cands,
+                    );
+                exec_items.extend(sub_items);
+            }
+            if !exec_items.is_empty() {
                 let sys_drv = policy.resolved_system_drive();
                 let mut cat_mb: BTreeMap<String, (f64, String, usize)> = BTreeMap::new();
-                for it in &pr.reclaim_executed_items {
+                for it in &exec_items {
+                    if it.mb <= 0.0 {
+                        continue;
+                    }
                     let cn = session_reclaim_category_for(&it.rule_id, &it.action_kind);
                     let entry = cat_mb
                         .entry(cn)
@@ -980,7 +1085,7 @@ pub(super) fn execute_candidates_and_lzx(
                         category: cn,
                         title: format!("多助手会话冗余隔离 ({cnt} 项)"),
                         path: sample_path,
-                        total_bytes: Some((mb_r * 1_048_576.0) as u64),
+                        total_bytes: Some((mb_r * BYTES_PER_MIB) as u64),
                         total_gb: round_n(mb_r / 1024.0, 2),
                         total_mb: mb_r,
                         reclaimable_bytes: 0,
@@ -990,7 +1095,8 @@ pub(super) fn execute_candidates_and_lzx(
                         locked: false,
                         soft_locked: false,
                         reason: "已完成 L3 蒸馏核验与可逆 QuarantineClean 隔离".to_owned(),
-                        action_kind: "RemovePathsSidecar".to_owned(),
+                        action_kind: maint_core::config::catalog::ACTION_KIND_REMOVE_PATHS_SIDECAR
+                            .to_owned(),
                         action_meta: json!({ "itemCount": cnt }),
                         executed: true,
                     });
@@ -1022,7 +1128,7 @@ pub(super) fn execute_candidates_and_lzx(
                     lzx_stats =
                         compact_paths_lzx_detailed(policy, home, Some(out_dir), &paths, log_file);
                     lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
-                    saved_mb = round_n(lzx_stats.saved_bytes as f64 / 1_048_576.0, 1);
+                    saved_mb = round_n(lzx_stats.saved_bytes as f64 / BYTES_PER_MIB, 1);
                     ex = true;
                     executed.push(AutoGcExecutedEntry {
                         id: id.clone(),
@@ -1030,8 +1136,8 @@ pub(super) fn execute_candidates_and_lzx(
                         reclaimed_mb: saved_mb,
                     });
                     let title_str = format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len());
-                    let before_mb_disp = round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1);
-                    let after_mb_disp = round_n(lzx_stats.bytes_after as f64 / 1_048_576.0, 1);
+                    let before_mb_disp = round_n(lzx_stats.bytes_before as f64 / BYTES_PER_MIB, 1);
+                    let after_mb_disp = round_n(lzx_stats.bytes_after as f64 / BYTES_PER_MIB, 1);
                     append_gc_log(
                         log_file,
                         &format!(
@@ -1067,7 +1173,7 @@ pub(super) fn execute_candidates_and_lzx(
                     .and_then(|first| Path::new(first).parent().map(Path::to_path_buf))
                     .unwrap_or_else(|| home.to_path_buf());
                 let show_mb = if ex {
-                    round_n(lzx_stats.bytes_before as f64 / 1_048_576.0, 1).max(saved_mb)
+                    round_n(lzx_stats.bytes_before as f64 / BYTES_PER_MIB, 1).max(saved_mb)
                 } else {
                     est_mb
                 };
@@ -1082,7 +1188,7 @@ pub(super) fn execute_candidates_and_lzx(
                     reclaimable_bytes: if ex {
                         0
                     } else {
-                        (show_mb * 1_048_576.0) as u64
+                        (show_mb * BYTES_PER_MIB) as u64
                     },
                     reclaimable_gb: if ex {
                         0.0
@@ -1103,7 +1209,7 @@ pub(super) fn execute_candidates_and_lzx(
                     } else {
                         "原位 NTFS LZX 透明压缩冷数据，兼顾回溯与空间".to_owned()
                     },
-                    action_kind: "CompactNtfsPaths".to_owned(),
+                    action_kind: maint_core::config::catalog::ACTION_KIND_COMPACT_NTFS_PATHS.to_owned(),
                     action_meta: json!({
                         "pathCount": paths.len(),
                         "sourceBreakdown": lzx_stats.by_source,

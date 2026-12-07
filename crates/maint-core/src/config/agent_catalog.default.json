@@ -281,7 +281,7 @@
       "enabled": true,
       "parser": {
         "driver": "jsonl_turns",
-        "session_globs": ["projects/**/*.jsonl"]
+        "session_globs": ["projects/**/*.jsonl", "projects/**/subagents/*.jsonl"]
       },
       "reclaim_rules": [
         {
@@ -293,6 +293,17 @@
           "action_kind": "QuarantineClean",
           "tier": "T1_USER_AUTO_SAFE",
           "safe_auto": true
+        },
+        {
+          "id": "claude.subagent_cold",
+          "title": "Claude Code aged distilled SubAgent session transcripts",
+          "scope": "session_subagent",
+          "rel_globs": ["projects/**/subagents/*.jsonl", "projects/**/agent-*.jsonl"],
+          "min_age_days": 7,
+          "require_distilled_backup": true,
+          "action_kind": "QuarantineClean",
+          "tier": "T2_USER_APPROVAL_GATED",
+          "safe_auto": false
         }
       ]
     },

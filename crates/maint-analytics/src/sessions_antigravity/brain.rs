@@ -1,9 +1,16 @@
 use super::protobuf_db::stat_file_ntfs;
-use crate::sessions_core::{decode_uri_or_path, parse_ts_flex};
+use crate::sessions_core::{decode_uri_or_path, parse_ts_flex, SubagentDescriptorMeta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct BrainSubagentDescriptor {
+    pub conversation_id: String,
+    pub meta: SubagentDescriptorMeta,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct BrainWalkResult {
@@ -16,6 +23,8 @@ pub(super) struct BrainWalkResult {
     pub latest_mtime: f64,
     #[serde(rename = "scratchTargets")]
     pub scratch_targets: Vec<(String, u64, u64)>,
+    #[serde(rename = "brainScratchDirs", default)]
+    pub brain_scratch_dirs: Vec<(String, u64, u64)>,
     #[serde(rename = "shardDirs")]
     pub shard_dirs: Vec<(String, u64, u64)>,
     #[serde(rename = "chunksDirs")]
@@ -26,6 +35,53 @@ pub(super) struct BrainWalkResult {
     pub tr_json: Option<(String, u64, u64, bool)>,
     #[serde(rename = "trFull")]
     pub tr_full: Option<(String, u64, u64, bool)>,
+    #[serde(rename = "subagentDescriptors", default)]
+    pub subagent_descriptors: Vec<BrainSubagentDescriptor>,
+}
+
+fn parse_subagent_descriptor_json(path: &Path) -> Option<BrainSubagentDescriptor> {
+    let raw = std::fs::read(path).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let cid = val
+        .get("conversationId")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if cid.is_empty() {
+        return None;
+    }
+    let desc = val.get("subagentDescriptor");
+    let type_name = desc
+        .and_then(|d| d.get("typeName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let role_label = desc
+        .and_then(|d| d.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let state = val
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let spawn_step_index = val
+        .get("spawnStepIndex")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    Some(BrainSubagentDescriptor {
+        conversation_id: cid,
+        meta: SubagentDescriptorMeta {
+            type_name,
+            role_label,
+            state,
+            spawn_step_index,
+        },
+    })
 }
 
 pub(super) fn is_media_ext(ext: &str) -> bool {
@@ -38,13 +94,15 @@ pub(super) fn is_media_ext(ext: &str) -> bool {
 pub(super) fn agy_brain_walk(b_path: &Path, collect_subtrees: bool) -> BrainWalkResult {
     let mut out = BrainWalkResult::default();
     let mut scratch_targets: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut brain_scratch_dirs: HashMap<String, (u64, u64)> = HashMap::new();
     let mut shard_dirs: HashMap<String, (u64, u64)> = HashMap::new();
     let mut chunks_dirs: HashMap<String, (u64, u64, f64)> = HashMap::new();
 
     #[derive(Clone)]
     enum SubTarget {
         None,
-        Scratch(String),
+        ScratchTarget(String),
+        BrainScratch(String),
         Shard(String),
     }
 
@@ -78,19 +136,28 @@ pub(super) fn agy_brain_walk(b_path: &Path, collect_subtrees: bool) -> BrainWalk
                 let mut child_acc = active_acc.clone();
                 let mut child_chunk = chunk_acc.clone();
                 if collect_subtrees {
-                    if matches!(child_acc, SubTarget::None) {
-                        if depth == 2 && name == "target" && rel.starts_with("scratch/") {
-                            let key = p.display().to_string();
-                            scratch_targets.entry(key.clone()).or_insert((0, 0));
-                            child_acc = SubTarget::Scratch(key);
-                        } else if depth == 1
-                            && rel == ".system_generated"
-                            && matches!(name.as_str(), "steps" | "tasks" | "messages")
-                        {
-                            let key = p.display().to_string();
-                            shard_dirs.entry(key.clone()).or_insert((0, 0));
-                            child_acc = SubTarget::Shard(key);
+                    if matches!(child_acc, SubTarget::None) && depth == 0 && name == "scratch" {
+                        let key = p.display().to_string();
+                        brain_scratch_dirs.entry(key.clone()).or_insert((0, 0));
+                        child_acc = SubTarget::BrainScratch(key);
+                    } else if matches!(child_acc, SubTarget::None | SubTarget::BrainScratch(_))
+                        && depth == 2
+                        && name == "target"
+                        && rel.starts_with("scratch/")
+                    {
+                        let key = p.display().to_string();
+                        scratch_targets.entry(key.clone()).or_insert((0, 0));
+                        if matches!(child_acc, SubTarget::None) {
+                            child_acc = SubTarget::ScratchTarget(key);
                         }
+                    } else if matches!(child_acc, SubTarget::None)
+                        && depth == 1
+                        && rel == ".system_generated"
+                        && matches!(name.as_str(), "steps" | "tasks" | "messages")
+                    {
+                        let key = p.display().to_string();
+                        shard_dirs.entry(key.clone()).or_insert((0, 0));
+                        child_acc = SubTarget::Shard(key);
                     }
                     if child_chunk.is_none()
                         && depth == 2
@@ -104,6 +171,16 @@ pub(super) fn agy_brain_walk(b_path: &Path, collect_subtrees: bool) -> BrainWalk
                 }
                 stack.push((p, sub_rel, depth + 1, child_acc, child_chunk));
             } else if meta.is_file() {
+                if depth == 2
+                    && rel == ".system_generated/subagents"
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    if let Some(desc) = parse_subagent_descriptor_json(&p) {
+                        out.subagent_descriptors.push(desc);
+                    }
+                }
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 let (l, phys, c, mt) = if chunk_acc.is_some() || is_media_ext(ext) {
                     let l_s = meta.len();
@@ -127,8 +204,14 @@ pub(super) fn agy_brain_walk(b_path: &Path, collect_subtrees: bool) -> BrainWalk
                     out.latest_mtime = mt;
                 }
                 match &active_acc {
-                    SubTarget::Scratch(k) => {
+                    SubTarget::ScratchTarget(k) => {
                         if let Some(e) = scratch_targets.get_mut(k) {
+                            e.0 += l;
+                            e.1 += phys;
+                        }
+                    }
+                    SubTarget::BrainScratch(k) => {
+                        if let Some(e) = brain_scratch_dirs.get_mut(k) {
                             e.0 += l;
                             e.1 += phys;
                         }
@@ -189,6 +272,11 @@ pub(super) fn agy_brain_walk(b_path: &Path, collect_subtrees: bool) -> BrainWalk
     out.scratch_targets = scratch_targets
         .into_iter()
         .filter(|(_, (l, _))| *l > 5 * 1_048_576)
+        .map(|(k, (l, p))| (k, l, p))
+        .collect();
+    out.brain_scratch_dirs = brain_scratch_dirs
+        .into_iter()
+        .filter(|(_, (_, phys))| *phys > 0)
         .map(|(k, (l, p))| (k, l, p))
         .collect();
     out.shard_dirs = shard_dirs

@@ -9,7 +9,8 @@ use crate::sessions_antigravity::{
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     redact_secret_text, strip_boilerplate, summarize_tool_call, write_distilled_gz,
-    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, DISTILL_SCHEMA_VERSION,
+    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, SubagentDescriptorMeta,
+    DISTILL_SCHEMA_VERSION,
 };
 use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::now_unix_secs;
@@ -27,6 +28,8 @@ pub fn collect_workbuddy_or_dsh(
     let mut rows = Vec::new();
     let mut compact_paths = Vec::new();
     let mut compact_logical = 0u64;
+    let mut sub_arch_paths = Vec::new();
+    let mut sub_arch_bytes = 0u64;
     let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
     let mut new_digests = Vec::new();
     let mut source_paths: HashMap<String, String> = HashMap::new();
@@ -183,6 +186,28 @@ pub fn collect_workbuddy_or_dsh(
             .contains("subagent")
             || sid.starts_with("agent-");
         let (sm_cwd, sm_title, sm_ts) = wb_meta.get(&sid).cloned().unwrap_or_default();
+        let path_parent_hint = sf
+            .parent()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("subagents"))
+            })
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let sub_meta_opt = is_sub.then(|| SubagentDescriptorMeta {
+            type_name: "subagent".to_owned(),
+            role_label: if sid.starts_with("agent-") {
+                "agent".to_owned()
+            } else {
+                "subagent".to_owned()
+            },
+            state: String::new(),
+            spawn_step_index: 0,
+        });
         let eff_ts = if sm_ts > 0.0 { sm_ts } else { mt };
         let month_tag = DateTime::<Utc>::from_timestamp(eff_ts as i64, 0)
             .unwrap_or_else(Utc::now)
@@ -486,14 +511,27 @@ pub fn collect_workbuddy_or_dsh(
                     sid.chars().take(16).collect()
                 }
             };
-            extracted_meta = Some((steps_n, parent_id.clone(), title_eff.clone()));
+            extracted_meta = Some((
+                steps_n,
+                if !parent_id.is_empty() {
+                    parent_id.clone()
+                } else {
+                    path_parent_hint.clone()
+                },
+                title_eff.clone(),
+            ));
+            let eff_pid_digest = if !parent_id.is_empty() {
+                parent_id
+            } else {
+                path_parent_hint.clone()
+            };
             let digest = DistilledDigest {
                 schema: DISTILL_SCHEMA_VERSION,
                 agent: ctx.agent_name.to_owned(),
                 id: sid.clone(),
                 title: title_eff.clone(),
                 role: if is_sub { "subagent" } else { "root" }.to_owned(),
-                parent_id,
+                parent_id: eff_pid_digest,
                 workspace: ws_inf.clone(),
                 last_modified_ts: eff_ts,
                 step_count: steps_n,
@@ -521,6 +559,8 @@ pub fn collect_workbuddy_or_dsh(
                 dialogue: compact_dialogue_turns(&raw_turns, 48, 24_000),
                 errors_count: 0,
                 errors_sample: Vec::new(),
+                subagent_meta: sub_meta_opt.clone(),
+                subagent_rollups: Vec::new(),
             };
             if write_distilled_gz(&digest, &distill_gz).is_ok() {
                 new_digests.push(digest);
@@ -556,17 +596,26 @@ pub fn collect_workbuddy_or_dsh(
         }
         let cd_now = ctx.db_cache.get(&ck);
         let has_mp_dist = ctx.mp_distill_ids.contains(&sid);
-        let (steps_out, parent_out, title_out) = extracted_meta.unwrap_or_else(|| {
+        let (steps_out, parent_out_raw, title_out) = extracted_meta.unwrap_or_else(|| {
             (
                 cd_now
                     .and_then(|c| c.get("steps").and_then(Value::as_u64))
                     .unwrap_or(0) as usize,
-                String::new(),
+                path_parent_hint.clone(),
                 cd_now
                     .and_then(|c| val_str(c, "title"))
                     .unwrap_or_else(|| sm_title.clone()),
             )
         });
+        let parent_out = if !parent_out_raw.is_empty() {
+            parent_out_raw
+        } else {
+            path_parent_hint
+        };
+        if is_sub && !is_hot && age_days >= 7.0 {
+            sub_arch_paths.push(sf.display().to_string());
+            sub_arch_bytes += p_sz;
+        }
         source_paths.insert(sid.clone(), sf.display().to_string());
         rows.push(SessionIndexRow {
             agent: ctx.agent_name.to_owned(),
@@ -605,6 +654,7 @@ pub fn collect_workbuddy_or_dsh(
             } else {
                 String::new()
             },
+            subagent_meta: sub_meta_opt,
         });
     }
 
@@ -629,6 +679,8 @@ pub fn collect_workbuddy_or_dsh(
             candidates: AgentCandidates {
                 compact_paths,
                 compact_logical,
+                sub_arch_paths,
+                sub_arch_bytes,
                 ..Default::default()
             },
             new_digests,
@@ -760,6 +812,7 @@ pub fn collect_misc_light_agent(
             magpie_gob: gob_matched > 0,
             magpie_distilled: false,
             distilled_path: String::new(),
+            subagent_meta: None,
         });
     }
     let cnt = rows.len();

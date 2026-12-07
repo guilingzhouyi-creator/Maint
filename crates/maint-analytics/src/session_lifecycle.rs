@@ -27,6 +27,9 @@ pub struct SessionLifecycleState {
     pub last_l2_reclaimed_mb: f64,
     pub last_l4_sealed_count: usize,
     pub last_l4_saved_mb: f64,
+    pub last_subagent_reclaimed_count: usize,
+    pub last_subagent_reclaimed_mb: f64,
+    pub last_fts_backfilled: usize,
     pub last_devmem_sync_utc: Option<String>,
     pub last_devmem_ok: Option<bool>,
     pub next_eligible_utc: Option<String>,
@@ -39,6 +42,8 @@ pub struct SessionLifecycleDueStatus {
     pub enabled: bool,
     pub due: bool,
     pub devmem_due: bool,
+    pub subagent_gc_enabled: bool,
+    pub subagent_gc_mode: String,
     pub preset: String,
     pub mode: String,
     pub interval_hours: f64,
@@ -97,14 +102,16 @@ pub fn evaluate_session_lifecycle_due(
     policy: &Policy,
 ) -> SessionLifecycleDueStatus {
     let lc = &policy.session_governance.auto_lifecycle;
+    let sg = &policy.session_governance.subagent_gc;
+    let any_enabled = lc.enabled || sg.enabled;
     let iv_h = lc.resolved_interval_hours();
     let dev_iv_h = lc.resolved_devmem_sync_interval_hours();
     let state_path = OutPaths::new(out_dir).session_lifecycle_state();
     let state = load_session_lifecycle_state(out_dir);
     let now = chrono::Utc::now();
     let hours_since = hours_since_iso(state.last_run_utc.as_deref(), now);
-    let due = lc.enabled && hours_since.is_none_or(|h| h >= iv_h);
-    let hours_until = if !lc.enabled {
+    let due = any_enabled && hours_since.is_none_or(|h| h >= iv_h);
+    let hours_until = if !any_enabled {
         0.0
     } else {
         match hours_since {
@@ -117,7 +124,7 @@ pub fn evaluate_session_lifecycle_due(
         && lc.auto_sync_devmem
         && policy.memory_bridge_active()
         && devmem_since.is_none_or(|h| h >= dev_iv_h);
-    let next_utc = if !lc.enabled {
+    let next_utc = if !any_enabled {
         None
     } else {
         match state
@@ -136,9 +143,11 @@ pub fn evaluate_session_lifecycle_due(
         SessionLifecyclePreset::DisabledReadOnly.as_str()
     };
     SessionLifecycleDueStatus {
-        enabled: lc.enabled,
+        enabled: any_enabled,
         due,
         devmem_due,
+        subagent_gc_enabled: sg.enabled,
+        subagent_gc_mode: sg.resolved_mode().to_owned(),
         preset: preset.to_owned(),
         mode: lc.resolved_mode().to_owned(),
         interval_hours: iv_h,

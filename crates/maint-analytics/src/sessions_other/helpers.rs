@@ -95,7 +95,7 @@ pub(super) fn safe_session_filename(sid: &str) -> String {
         .collect()
 }
 
-pub(super) fn extract_uuid_from_filename(name: &str) -> Option<String> {
+pub(crate) fn extract_uuid_from_filename(name: &str) -> Option<String> {
     static RX: OnceLock<Regex> = OnceLock::new();
     #[allow(clippy::expect_used)]
     let rx = RX.get_or_init(|| {

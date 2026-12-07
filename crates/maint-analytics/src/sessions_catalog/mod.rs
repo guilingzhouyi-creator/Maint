@@ -9,7 +9,7 @@ pub use schema::{
 };
 
 use crate::sessions_antigravity::protobuf_db::SessionIndexRow;
-use crate::sessions_core::DistilledDigest;
+use crate::sessions_core::{read_distilled_gz, DistilledDigest};
 use crate::usage_ledger::now_unix_secs;
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
@@ -276,11 +276,33 @@ pub fn upsert_digest_fts(con: &Connection, digest: &DistilledDigest) -> Result<(
 }
 
 fn upsert_digest_fts_stmt(con: &Connection, digest: &DistilledDigest) -> Result<()> {
-    let headings = digest.headings.join(" | ");
-    let file_paths = digest.file_paths.join(" ");
+    let mut headings_parts = digest.headings.clone();
+    if let Some(ref sm) = digest.subagent_meta {
+        if !sm.role_label.is_empty() {
+            headings_parts.push(sm.role_label.clone());
+        }
+        if !sm.type_name.is_empty() {
+            headings_parts.push(sm.type_name.clone());
+        }
+    }
+    let headings = headings_parts.join(" | ");
+    let mut fp_parts = digest.file_paths.clone();
+    let mut conc_parts = digest.conclusions.clone();
+    for ch in &digest.subagent_rollups {
+        fp_parts.extend(ch.file_paths.iter().take(8).cloned());
+        if !ch.role_label.is_empty() || !ch.conclusions.is_empty() {
+            conc_parts.push(format!(
+                "[subagent {} ({})] {}",
+                ch.session_id,
+                ch.role_label,
+                ch.conclusions.join(" | ")
+            ));
+        }
+    }
+    let file_paths = fp_parts.join(" ");
     let symbols = digest.symbols.join(" ");
     let commands = digest.commands.join(" | ");
-    let conclusions = digest.conclusions.join("\n");
+    let conclusions = conc_parts.join("\n");
     let user_head = digest.user_head.join("\n");
     let body_compact: String = digest
         .dialogue
@@ -331,6 +353,152 @@ pub fn upsert_digests_fts_batch(
     }
     tx.commit()?;
     Ok(indexed)
+}
+
+/// Incrementally backfill existing distilled `.json.gz` capsules missing from `session_capsules_fts`.
+pub fn backfill_missing_fts_from_distilled(
+    con: &mut Connection,
+    max_per_run: usize,
+) -> Result<usize> {
+    let cap = max_per_run.clamp(1, 2048) as i64;
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = con.prepare(
+            "SELECT s.agent, s.session_id, s.distilled_path
+             FROM agent_sessions s
+             WHERE s.distilled_path != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM session_capsules_fts f
+                   WHERE f.agent = s.agent AND f.session_id = s.session_id
+               )
+             ORDER BY s.last_modified_ts DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([cap], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            candidates.push(r);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let mut digests = Vec::with_capacity(candidates.len());
+    for (agent, sid, dpath) in candidates {
+        let p = Path::new(&dpath);
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(mut dig) = read_distilled_gz(p) {
+            if dig.agent.is_empty() {
+                dig.agent = agent;
+            }
+            if dig.id.is_empty() {
+                dig.id = sid;
+            }
+            digests.push(dig);
+        }
+    }
+    upsert_digests_fts_batch(con, &digests)
+}
+
+/// Return `(distilled_sessions, fts_indexed_sessions)` coverage counts from `sessions-catalog.sqlite`.
+pub fn fts_coverage_stats(con: &Connection) -> Result<(usize, usize)> {
+    let distilled_cnt: i64 = con
+        .query_row(
+            "SELECT COUNT(*) FROM agent_sessions WHERE distilled_path != ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let fts_cnt: i64 = con
+        .query_row("SELECT COUNT(*) FROM session_capsules_fts", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    Ok((distilled_cnt.max(0) as usize, fts_cnt.max(0) as usize))
+}
+
+/// Mark a batch of reclaimed sessions cleanly in `agent_sessions.archive_state`.
+pub fn mark_sessions_reclaimed(
+    con: &mut Connection,
+    entries: &[(String, String)],
+    archive_state: &str,
+) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let now = now_unix_secs();
+    let tx = con.transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE agent_sessions
+             SET archive_state = ?1, updated_epoch = ?2
+             WHERE LOWER(agent) = LOWER(?3) AND LOWER(session_id) = LOWER(?4)",
+        )?;
+        for (ag, sid) in entries {
+            if let Ok(n) = stmt.execute(params![archive_state, now, ag, sid]) {
+                updated += n;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentCatalogSummaryRow {
+    pub agent: String,
+    pub session_id: String,
+    pub title: String,
+    pub parent_id: String,
+    pub pinned: bool,
+    pub hot: bool,
+    pub signal_score: i64,
+    pub age_days: f64,
+    pub physical_mb: f64,
+    pub distilled: bool,
+    pub archive_state: String,
+}
+
+/// Query recent child SubAgent sessions from `agent_sessions` safely.
+pub fn query_recent_subagent_sessions(
+    con: &Connection,
+    agent_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SubagentCatalogSummaryRow>> {
+    let cap = limit.clamp(1, 200) as i64;
+    let sql = "SELECT agent, session_id, title, parent_id, pinned, hot, signal_score, age_days, physical_mb, distilled_path, archive_state
+         FROM agent_sessions
+         WHERE role = 'subagent'
+           AND (?1 IS NULL OR LOWER(agent) = LOWER(?1))
+         ORDER BY last_modified_ts DESC
+         LIMIT ?2";
+    let mut stmt = con.prepare(sql)?;
+    let ag = agent_filter.map(str::trim).filter(|s| !s.is_empty());
+    let rows = stmt.query_map(params![ag, cap], |r| {
+        Ok(SubagentCatalogSummaryRow {
+            agent: r.get(0)?,
+            session_id: r.get(1)?,
+            title: r.get(2)?,
+            parent_id: r.get(3)?,
+            pinned: r.get::<_, i64>(4)? != 0,
+            hot: r.get::<_, i64>(5)? != 0,
+            signal_score: r.get(6)?,
+            age_days: r.get(7)?,
+            physical_mb: r.get(8)?,
+            distilled: !r.get::<_, String>(9)?.is_empty(),
+            archive_state: r.get(10)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
 }
 
 /// Build an FTS5 MATCH string safely from freeform user query words (quotes tokens to prevent syntax injection).
@@ -630,6 +798,7 @@ mod tests {
             dialogue: vec![],
             errors_count: 0,
             errors_sample: vec![],
+            ..Default::default()
         };
         assert!(upsert_digest_fts(&con, &digest).is_ok());
 
@@ -658,5 +827,62 @@ mod tests {
             assert!(is_wof_skip_cached(&ro_con, &dummy, 123_456, 8192));
             assert!(!is_wof_skip_cached(&ro_con, &dummy, 123_457, 8192));
         }
+    }
+
+    #[test]
+    fn backfill_missing_fts_indexes_historical_distilled_gz_and_marks_reclaimed() {
+        let Ok(td) = tempdir() else { return };
+        let out = td.path();
+        let Ok(mut con) = open_sessions_catalog(out) else {
+            return;
+        };
+        let bf_gz = out
+            .join("distilled")
+            .join("claude")
+            .join("backfill-01.json.gz");
+        let bf_dig = DistilledDigest {
+            schema: 3,
+            agent: "claude".to_owned(),
+            id: "backfill-01".to_owned(),
+            role: "subagent".to_owned(),
+            parent_id: "root-01".to_owned(),
+            workspace: r"R:\CODE\demo".to_owned(),
+            title: "SubAgent orphan cleanup verification".to_owned(),
+            conclusions: vec!["Verified unique marker SUBAGENT_BACKFILL_TOKEN_99".to_owned()],
+            ..Default::default()
+        };
+        assert!(crate::sessions_core::write_distilled_gz(&bf_dig, &bf_gz).is_ok());
+        let bf_row = SessionIndexRow {
+            agent: "claude".to_owned(),
+            id: "backfill-01".to_owned(),
+            role: "subagent".to_owned(),
+            parent_id: "root-01".to_owned(),
+            distilled_path: bf_gz.display().to_string(),
+            ..Default::default()
+        };
+        let extra = BTreeMap::new();
+        assert_eq!(
+            upsert_session_catalog_rows(&mut con, &[bf_row], &extra).ok(),
+            Some(1)
+        );
+        assert_eq!(fts_coverage_stats(&con).ok(), Some((1, 0)));
+        assert_eq!(
+            backfill_missing_fts_from_distilled(&mut con, 32).ok(),
+            Some(1)
+        );
+        assert_eq!(fts_coverage_stats(&con).ok(), Some((1, 1)));
+        let bf_hits =
+            search_sessions_fts(&con, "SUBAGENT_BACKFILL_TOKEN_99", None, 10).unwrap_or_default();
+        assert_eq!(bf_hits.len(), 1);
+        assert_eq!(bf_hits[0].session_id, "backfill-01");
+        assert_eq!(
+            mark_sessions_reclaimed(
+                &mut con,
+                &[("claude".to_owned(), "backfill-01".to_owned())],
+                "reclaimed"
+            )
+            .ok(),
+            Some(1)
+        );
     }
 }

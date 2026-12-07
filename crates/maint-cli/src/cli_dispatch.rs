@@ -274,6 +274,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             all_safe,
             auto_safe_tier1,
             include_dormant_scan,
+            include_git,
             force_cargo_sweep,
             auto_compact_cold,
             compact_only,
@@ -299,6 +300,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             ag_opts.auto_safe_tier1 = all_safe || auto_safe_tier1;
             ag_opts.dry_run = g_dry;
             ag_opts.include_dormant_scan = include_dormant_scan;
+            ag_opts.include_git = include_git;
             ag_opts.force_cargo_sweep = force_cargo_sweep;
             ag_opts.auto_compact_cold = auto_compact_cold;
             ag_opts.skip_context_audit = skip_context_audit;
@@ -557,6 +559,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             include_l1_compact,
             include_l4_seal,
             sync_devmem,
+            subagent_gc_mode,
+            subagent_min_age_days,
+            backfill_fts_limit,
             skip_magpie,
             full_ledger_sync,
             json_only,
@@ -602,6 +607,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 || include_l1_compact.is_some()
                 || include_l4_seal.is_some()
                 || sync_devmem.is_some()
+                || subagent_gc_mode.is_some()
+                || subagent_min_age_days.is_some()
+                || backfill_fts_limit.is_some()
             {
                 let target_agents: Vec<String> = agent
                     .as_deref()
@@ -627,6 +635,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     include_l1_compact,
                     include_l4_seal,
                     sync_devmem,
+                    subagent_gc_mode_override: subagent_gc_mode.as_deref(),
+                    subagent_min_age_override: subagent_min_age_days,
+                    backfill_fts_limit,
                 })?;
                 if !g_quiet {
                     print_value(&rep, g_fmt, json_only || g_agent)?;

@@ -4,10 +4,15 @@ use crate::sessions_antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
 use crate::sessions_core::DISTILL_SCHEMA_VERSION;
 use crate::usage_ledger::BuiltTokenAnalytics;
 use chrono::{DateTime, Utc};
+use maint_core::config::catalog::{
+    RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD, SESSION_ROLE_ROOT,
+    SESSION_ROLE_SUBAGENT,
+};
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::math::{fmt_commas_u64, fmt_commas_usd, round_n};
 use maint_core::sync::write_atomic_utf8;
+use maint_core::FastHashMap;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,8 +46,11 @@ pub(super) struct ReportBuildInput<'a> {
     pub reclaim_executed_mb: f64,
     pub reclaim_executed_items: Vec<super::UnifiedReclaimExecItem>,
     pub fts_indexed_count: usize,
+    pub fts_backfilled_count: usize,
+    pub fts_total_count: usize,
     pub ir_exported_count: usize,
     pub cold_archive_count: usize,
+    pub wof_probe_map: &'a FastHashMap<String, (maint_win32::WofBackingState, bool)>,
 }
 
 struct DevMemSummary {
@@ -226,7 +234,7 @@ pub(super) fn build_unified_reports_and_summary(
     let high_sig_total = inp
         .all_rows
         .iter()
-        .filter(|r| r.role == "root" && r.signal_score >= 70)
+        .filter(|r| r.role == SESSION_ROLE_ROOT && r.signal_score >= 70)
         .count();
 
     let gen_at = DateTime::<Utc>::from_timestamp(inp.now_ts as i64, 0)
@@ -258,6 +266,8 @@ pub(super) fn build_unified_reports_and_summary(
     let zcode_tot_mb = mb_f(zc_cache_bytes + zc_roll_bytes);
     let gem_safe_bytes = gm_c.old_bin_bytes
         + gm_c.scratch_bytes
+        + gm_c.brain_scratch_bytes
+        + gm_c.orphan_wal_bytes
         + gm_c.tf_bytes
         + gm_c.logs_chunks_bytes
         + gm_c.brain_media_bytes
@@ -282,19 +292,49 @@ pub(super) fn build_unified_reports_and_summary(
         .chain(other_compact_paths.iter())
         .chain(inp.ra_cands.compact_paths.iter())
     {
-        let pp = Path::new(path_str);
-        if maint_win32::sqlite_has_active_sidecar(pp)
-            || !matches!(
-                maint_win32::query_wof_backing_state(pp),
-                maint_win32::WofBackingState::Uncompressed
-            )
-        {
+        let (wof_state, has_active_sidecar) =
+            inp.wof_probe_map.get(path_str).copied().unwrap_or_else(|| {
+                let pp = Path::new(path_str);
+                (
+                    maint_win32::query_wof_backing_state(pp),
+                    maint_win32::sqlite_has_active_sidecar(pp),
+                )
+            });
+        if has_active_sidecar || !matches!(wof_state, maint_win32::WofBackingState::Uncompressed) {
             continue;
         }
         if lzx_seen.insert(path_str.clone()) {
             lzx_pending_paths.push(path_str.clone());
         }
     }
+
+    let sub_rows: Vec<&SessionIndexRow> = inp
+        .all_rows
+        .iter()
+        .filter(|r| r.role == SESSION_ROLE_SUBAGENT)
+        .collect();
+    let sub_dist = sub_rows
+        .iter()
+        .filter(|r| !r.distilled_path.is_empty())
+        .count();
+    let sub_cold = inp
+        .reclaim_candidates
+        .iter()
+        .filter(|c| c.is_subagent && c.rule_id == RULE_SESSION_SUBAGENT_COLD)
+        .count();
+    let sub_trim = inp
+        .reclaim_candidates
+        .iter()
+        .filter(|c| c.is_subagent && c.rule_id == RULE_SESSION_SUBAGENT_ARTIFACTS)
+        .count();
+    let sub_mb = round_n(sub_rows.iter().map(|r| r.physical_mb).sum::<f64>(), 2);
+    let subagent_summary_json = json!({
+        "total": sub_rows.len(),
+        "distilled": sub_dist,
+        "physicalMb": sub_mb,
+        "coldStoreCandidates": sub_cold,
+        "artifactTrimCandidates": sub_trim,
+    });
 
     let unified = json!({
         "schemaVersion": DISTILL_SCHEMA_VERSION,
@@ -323,6 +363,9 @@ pub(super) fn build_unified_reports_and_summary(
             "gemini": {
                 "oldBin": {"count": gm_c.old_bin_files.len(), "reclaimableMb": mb_f(gm_c.old_bin_bytes), "files": gm_c.old_bin_files},
                 "scratchTargets": {"count": gm_c.scratch_dirs.len(), "reclaimableMb": mb_f(gm_c.scratch_bytes), "dirs": gm_c.scratch_dirs},
+                "brainScratch": {"count": gm_c.brain_scratch_dirs.len(), "reclaimableMb": mb_f(gm_c.brain_scratch_bytes)},
+                "orphanWalSidecars": {"count": gm_c.orphan_wal_files.len(), "reclaimableMb": mb_f(gm_c.orphan_wal_bytes)},
+                "subagentArtifactsGt7d": {"count": gm_c.subagent_artifact_paths.len(), "reclaimableMb": mb_f(gm_c.subagent_artifact_bytes)},
                 "transcriptFullGt7d": {"count": gm_c.tf_files.len(), "reclaimableMb": mb_f(gm_c.tf_bytes), "files": gm_c.tf_files},
                 "logsChunksGt3d": {"count": gm_c.logs_chunks_dirs.len(), "reclaimableMb": mb_f(gm_c.logs_chunks_bytes), "dirs": gm_c.logs_chunks_dirs},
                 "brainMediaGt7d": {"count": gm_c.brain_media_files.len(), "reclaimableMb": mb_f(gm_c.brain_media_bytes), "files": gm_c.brain_media_files},
@@ -380,9 +423,17 @@ pub(super) fn build_unified_reports_and_summary(
             "l2ExecutedMb": inp.reclaim_executed_mb,
             "l3DistilledTotal": tot_dist,
             "l3FtsIndexedNew": inp.fts_indexed_count,
+            "l3FtsBackfilled": inp.fts_backfilled_count,
+            "l3FtsTotal": inp.fts_total_count,
+            "l3FtsCoveragePct": if tot_dist > 0 {
+                round_n((inp.fts_total_count as f64 / tot_dist as f64) * 100.0, 1)
+            } else {
+                0.0
+            },
             "l4ColdSealedCount": inp.cold_archive_count,
             "irExportedCount": inp.ir_exported_count,
         },
+        "subagentSummary": subagent_summary_json,
         "reclaimCandidates": inp.reclaim_candidates,
         "topWorkspaces": top_ws,
     });
@@ -548,6 +599,8 @@ pub(super) fn build_unified_reports_and_summary(
         reclaim_executed_mb: inp.reclaim_executed_mb,
         reclaim_executed_items: inp.reclaim_executed_items,
         fts_indexed_count: inp.fts_indexed_count,
+        fts_backfilled_count: inp.fts_backfilled_count,
+        fts_total_count: inp.fts_total_count,
         ir_exported_count: inp.ir_exported_count,
     })
 }

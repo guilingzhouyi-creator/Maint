@@ -5,6 +5,10 @@ use crate::autogc::rules::{build_candidate, CandidateSpec};
 use crate::autogc::runner::AutoGcCandidate;
 use crate::autogc::scanners::scan_dormant_tools;
 use crate::clean_catalog::build_host_path_env;
+use maint_core::config::catalog::{
+    ACTION_KIND_COMPACT_NTFS_PATHS, ACTION_KIND_NONE, ACTION_KIND_REMOVE_DIR,
+    ACTION_KIND_REMOVE_PATHS_SIDECAR,
+};
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::rules::resolve_origin_path;
@@ -393,21 +397,22 @@ impl ProbeProjection<AutoGcCandProjCtx> for AutoGcPathRuleSpec {
             self.note.clone()
         };
         let samples: Vec<String> = eval.sample_targets.iter().map(|s| s.path.clone()).collect();
-        let meta =
-            if self.action_kind == "RemovePathsSidecar" || self.action_kind == "CompactNtfsPaths" {
-                json!({
-                    "customRuleId": self.id,
-                    "pathCount": eval.victim_paths.len(),
-                    "samplePaths": samples,
-                    "sidecarRef": format!("autogc-paths.json#{}", ctx.allocated_id),
-                })
-            } else {
-                json!({
-                    "customRuleId": self.id,
-                    "targetDir": path_str,
-                    "samplePaths": samples,
-                })
-            };
+        let meta = if self.action_kind == ACTION_KIND_REMOVE_PATHS_SIDECAR
+            || self.action_kind == ACTION_KIND_COMPACT_NTFS_PATHS
+        {
+            json!({
+                "customRuleId": self.id,
+                "pathCount": eval.victim_paths.len(),
+                "samplePaths": samples,
+                "sidecarRef": format!("autogc-paths.json#{}", ctx.allocated_id),
+            })
+        } else {
+            json!({
+                "customRuleId": self.id,
+                "targetDir": path_str,
+                "samplePaths": samples,
+            })
+        };
         let c = build_candidate(CandidateSpec {
             id: ctx.allocated_id.clone(),
             category: &self.category,
@@ -423,10 +428,10 @@ impl ProbeProjection<AutoGcCandProjCtx> for AutoGcPathRuleSpec {
             locked: ctx.locked,
             reason,
             action_kind: match self.action_kind.as_str() {
-                "RemoveDir" => "RemoveDir",
-                "RemovePathsSidecar" => "RemovePathsSidecar",
-                "CompactNtfsPaths" => "CompactNtfsPaths",
-                _ => "None",
+                "RemoveDir" => ACTION_KIND_REMOVE_DIR,
+                "RemovePathsSidecar" => ACTION_KIND_REMOVE_PATHS_SIDECAR,
+                "CompactNtfsPaths" => ACTION_KIND_COMPACT_NTFS_PATHS,
+                _ => ACTION_KIND_NONE,
             },
             action_meta: meta,
         });

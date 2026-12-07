@@ -43,6 +43,7 @@ fn maint_maintain_properties(ctx: &McpExposureContext) -> Value {
         "allSafe": { "type": "boolean", "default": true },
         "autoCompactCold": { "type": "boolean", "default": false },
         "includeDormantScan": { "type": "boolean", "default": false },
+        "includeGit": { "type": "boolean", "default": false },
         "forceCargoSweep": { "type": "boolean", "default": false },
         "compactOnly": { "type": "boolean", "default": false },
         "ignoreBootQuiet": { "type": "boolean", "default": false },
@@ -99,6 +100,9 @@ fn maint_maintain_properties(ctx: &McpExposureContext) -> Value {
         "includeL1Compact": { "type": "boolean" },
         "includeL4Seal": { "type": "boolean" },
         "syncDevmem": { "type": "boolean" },
+        "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"] },
+        "subagentMinAgeDays": { "type": "integer", "minimum": 1 },
+        "backfillFtsLimit": { "type": "integer", "minimum": 0 },
         "reason": { "type": "string", "default": "mcp" }
     });
     if let Value::Object(m) = part1 {
@@ -190,6 +194,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                             "all",
                             "tiers",
                             "reclaim",
+                            "subagents",
                             "search",
                             "archives",
                             "gateway"
@@ -518,7 +523,10 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "apply_session_preset",
                     "upsert_adapter_rule",
                     "remove_adapter_rule",
-                    "preview_session_lifecycle"
+                    "preview_session_lifecycle",
+                    "get_subagent_gc",
+                    "set_subagent_gc",
+                    "preview_subagent_gc"
                 ])
             } else {
                 json!([
@@ -528,7 +536,9 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "probe_custom_markers",
                     "get_session_lifecycle",
                     "list_session_presets",
-                    "preview_session_lifecycle"
+                    "preview_session_lifecycle",
+                    "get_subagent_gc",
+                    "preview_subagent_gc"
                 ])
             };
             let ext_annotations = if ctx.expose_mutations {
@@ -539,7 +549,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             tools.push(json!({
                 "name": "maint_extensions",
                 "title": "Manage Agent Adapters & Optional Extensions",
-                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, gemini_governance, telemetry_digest), per-adapter reclaim/compression rules, session lifecycle presets, and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, subagent_gc, gemini_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
                 "annotations": ext_annotations,
                 "inputSchema": {
                     "type": "object",
@@ -565,6 +575,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                                 "dev_memory_sync",
                                 "session_governance",
                                 "session_auto_lifecycle",
+                                "subagent_gc",
                                 "gemini_governance",
                                 "telemetry_digest",
                                 "extras"
@@ -572,6 +583,9 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         },
                         "config": { "type": "object" },
                         "sessionPolicy": { "type": "object" },
+                        "subagentGcPolicy": { "type": "object" },
+                        "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"] },
+                        "subagentMinAgeDays": { "type": "integer", "minimum": 1 },
                         "preset": {
                             "type": "string",
                             "enum": [

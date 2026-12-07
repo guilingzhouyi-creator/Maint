@@ -446,6 +446,155 @@ impl SessionLifecyclePreset {
     }
 }
 
+/// Opt-in policy governing automated garbage collection & compaction of cold SubAgent sessions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubAgentGcCfg {
+    /// Opt-in master toggle (default false).
+    pub enabled: bool,
+    /// `"off" | "trim_artifacts" | "quarantine_after_distill" | "seal_cold_vault"`
+    pub mode: String,
+    /// Minimum inactivity age in days before a cold SubAgent is eligible (default 7).
+    pub min_age_days: u32,
+    /// Fail-closed guard: require verified L3 distilled `.json.gz` before quarantining/sealing main files.
+    pub require_distilled_backup: bool,
+    /// Skip SubAgents whose parent session is still active (`running`, `hot`, or locked).
+    pub require_parent_inactive: bool,
+    /// Protect pinned SubAgents and SubAgents under pinned parent sessions.
+    pub preserve_pinned: bool,
+    /// Protect SubAgents scoring at/above this threshold (`0` disables threshold; recommended `75`).
+    pub preserve_high_signal_above: u32,
+    /// Cap reclaimed SubAgent items per run (`0` = default 32).
+    pub max_items_per_run: usize,
+    /// Cap reclaimed MB per run (`0` = default 1024.0 MB).
+    pub max_mb_per_run: f64,
+    /// Optional allowlist of adapter IDs (`empty` = all file-isolated adapters supporting SubAgent GC).
+    pub target_agents: Vec<String>,
+    /// Case-insensitive role/type substrings excluded from SubAgent GC.
+    pub exclude_roles: Vec<String>,
+    /// Also execute bounded SubAgent GC inside `AutoGC` when `ai_agents` zone runs (default false).
+    pub sync_with_autogc: bool,
+    /// Checkpoint & lossless-WOF compress idle Maint analytics SQLite DBs (`usage-ledger.sqlite`, `sessions-catalog.sqlite`).
+    pub compact_maint_analytics_dbs: bool,
+}
+
+impl Default for SubAgentGcCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "off".to_owned(),
+            min_age_days: 7,
+            require_distilled_backup: true,
+            require_parent_inactive: true,
+            preserve_pinned: true,
+            preserve_high_signal_above: 75,
+            max_items_per_run: 32,
+            max_mb_per_run: 1024.0,
+            target_agents: Vec::new(),
+            exclude_roles: Vec::new(),
+            sync_with_autogc: false,
+            compact_maint_analytics_dbs: false,
+        }
+    }
+}
+
+impl SubAgentGcCfg {
+    #[must_use]
+    pub fn resolved_mode(&self) -> &str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "trim_artifacts" | "trim" => "trim_artifacts",
+            "quarantine_after_distill" | "quarantine" => "quarantine_after_distill",
+            "seal_cold_vault" | "seal" => "seal_cold_vault",
+            _ => {
+                if self.enabled {
+                    "quarantine_after_distill"
+                } else {
+                    "off"
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_min_age_days(&self) -> u32 {
+        match self.resolved_mode() {
+            "quarantine_after_distill" | "seal_cold_vault" => self.min_age_days.max(3),
+            "trim_artifacts" => self.min_age_days.max(1),
+            _ => self.min_age_days.max(7),
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_max_items_per_run(&self) -> usize {
+        if self.max_items_per_run > 0 {
+            self.max_items_per_run.clamp(1, 512)
+        } else {
+            32
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_max_mb_per_run(&self) -> f64 {
+        if self.max_mb_per_run.is_finite() && self.max_mb_per_run > 0.0 {
+            self.max_mb_per_run.clamp(16.0, 16_384.0)
+        } else {
+            1024.0
+        }
+    }
+
+    pub fn validate(&self, archive_vault_enabled: bool) -> Result<()> {
+        if !self.max_mb_per_run.is_finite() || self.max_mb_per_run < 0.0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "session_governance.subagent_gc.max_mb_per_run must be finite and >= 0 (got {})",
+                self.max_mb_per_run
+            )));
+        }
+        if self.preserve_high_signal_above > 100 {
+            return Err(MaintError::InvalidConfig(format!(
+                "session_governance.subagent_gc.preserve_high_signal_above must be <= 100 (got {})",
+                self.preserve_high_signal_above
+            )));
+        }
+        let raw_mode = self.mode.trim().to_ascii_lowercase();
+        if !raw_mode.is_empty()
+            && !matches!(
+                raw_mode.as_str(),
+                "off"
+                    | "trim_artifacts"
+                    | "trim"
+                    | "quarantine_after_distill"
+                    | "quarantine"
+                    | "seal_cold_vault"
+                    | "seal"
+            )
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid session_governance.subagent_gc.mode `{}`",
+                self.mode
+            )));
+        }
+        if self.enabled {
+            let rm = self.resolved_mode();
+            if rm == "seal_cold_vault" && !archive_vault_enabled {
+                return Err(MaintError::InvalidConfig(
+                    "session_governance.subagent_gc.mode = seal_cold_vault requires session_governance.archive_vault.enabled = true"
+                        .to_owned(),
+                ));
+            }
+            if matches!(rm, "quarantine_after_distill" | "seal_cold_vault")
+                && self.min_age_days > 0
+                && self.min_age_days < 3
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "session_governance.subagent_gc.min_age_days must be >= 3 for `{rm}` (got {})",
+                    self.min_age_days
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionGovernanceCfg {
@@ -463,6 +612,7 @@ pub struct SessionGovernanceCfg {
     pub archive_vault: ArchiveVaultCfg,
     pub gateway_interop: Vec<GatewayInteropProfileCfg>,
     pub auto_lifecycle: SessionAutoLifecycleCfg,
+    pub subagent_gc: SubAgentGcCfg,
     pub adapter_overrides: BTreeMap<String, AdapterOverrideSpec>,
 }
 
@@ -482,6 +632,7 @@ impl Default for SessionGovernanceCfg {
             archive_vault: ArchiveVaultCfg::default(),
             gateway_interop: cat.gateways.clone(),
             auto_lifecycle: SessionAutoLifecycleCfg::default(),
+            subagent_gc: SubAgentGcCfg::default(),
             adapter_overrides: BTreeMap::new(),
         }
     }
@@ -603,6 +754,7 @@ impl SessionGovernanceCfg {
             ));
         }
         self.auto_lifecycle.validate(self.archive_vault.enabled)?;
+        self.subagent_gc.validate(self.archive_vault.enabled)?;
         for (ad_id, ov) in &self.adapter_overrides {
             if ad_id.trim().is_empty() {
                 return Err(MaintError::InvalidConfig(
@@ -747,5 +899,28 @@ mod tests {
         let mut bad_iv = bal;
         bad_iv.auto_lifecycle.interval_hours = 0.25;
         assert!(bad_iv.validate().is_err());
+    }
+
+    #[test]
+    fn subagent_gc_defaults_opt_in_and_validates_bounds() {
+        let cfg = SessionGovernanceCfg::default();
+        assert!(!cfg.subagent_gc.enabled);
+        assert_eq!(cfg.subagent_gc.resolved_mode(), "off");
+        assert!(!cfg.subagent_gc.sync_with_autogc);
+        assert!(!cfg.subagent_gc.compact_maint_analytics_dbs);
+        assert_eq!(cfg.subagent_gc.preserve_high_signal_above, 75);
+        assert!(cfg.validate().is_ok());
+
+        let mut invalid_age = cfg.clone();
+        invalid_age.subagent_gc.enabled = true;
+        invalid_age.subagent_gc.mode = "quarantine_after_distill".to_owned();
+        invalid_age.subagent_gc.min_age_days = 1;
+        assert!(invalid_age.validate().is_err());
+
+        let mut invalid_vault = cfg;
+        invalid_vault.archive_vault.enabled = false;
+        invalid_vault.subagent_gc.enabled = true;
+        invalid_vault.subagent_gc.mode = "seal_cold_vault".to_owned();
+        assert!(invalid_vault.validate().is_err());
     }
 }

@@ -33,7 +33,7 @@ use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp
 use maint_analytics::session_lifecycle::evaluate_session_lifecycle_due;
 use maint_analytics::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
-    search_sessions_fts,
+    query_recent_subagent_sessions, search_sessions_fts,
 };
 use maint_analytics::sessions_pipeline::{
     resolve_effective_adapters_for_home, run_session_lifecycle_tick, run_unified_pipeline,
@@ -467,6 +467,7 @@ fn read_mcp_resource(
                 "detectedPreset": pol.session_governance.detected_lifecycle_preset(),
                 "lifecycleStatus": due,
                 "sessionGovernance": pol.session_governance,
+                "subagentGc": pol.session_governance.subagent_gc,
                 "geminiGovernance": pol.gemini_governance,
                 "devMemorySync": pol.dev_memory_sync,
                 "memoryBridge": pol.memory_bridge,
@@ -1296,6 +1297,8 @@ fn dispatch_tool_call_inner(
                         | "get_session_lifecycle"
                         | "list_session_presets"
                         | "preview_session_lifecycle"
+                        | "get_subagent_gc"
+                        | "preview_subagent_gc"
                 )
             {
                 return Err(DispatchErr::Protocol(

@@ -18,6 +18,7 @@ struct MaintainArgs {
     all_safe: Option<bool>,
     auto_compact_cold: Option<bool>,
     include_dormant_scan: Option<bool>,
+    include_git: Option<bool>,
     force_cargo_sweep: Option<bool>,
     compact_only: Option<bool>,
     ignore_boot_quiet: Option<bool>,
@@ -57,6 +58,9 @@ struct MaintainArgs {
     include_l1_compact: Option<bool>,
     include_l4_seal: Option<bool>,
     sync_devmem: Option<bool>,
+    subagent_gc_mode: Option<String>,
+    subagent_min_age_days: Option<u32>,
+    backfill_fts_limit: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -134,6 +138,7 @@ pub(super) fn handle_maint_maintain(
             opts.auto_safe_tier1 = allow_mut && parsed.all_safe.unwrap_or(true);
             opts.auto_compact_cold = allow_mut && parsed.auto_compact_cold.unwrap_or(false);
             opts.include_dormant_scan = parsed.include_dormant_scan.unwrap_or(false);
+            opts.include_git = parsed.include_git.unwrap_or(false);
             opts.force_cargo_sweep = parsed.force_cargo_sweep.unwrap_or(false);
             opts.compact_only = parsed.compact_only.unwrap_or(false);
             opts.ignore_boot_quiet = parsed.ignore_boot_quiet.unwrap_or(false);
@@ -291,6 +296,9 @@ pub(super) fn handle_maint_maintain(
                 || parsed.include_l1_compact.is_some()
                 || parsed.include_l4_seal.is_some()
                 || parsed.sync_devmem.is_some()
+                || parsed.subagent_gc_mode.is_some()
+                || parsed.subagent_min_age_days.is_some()
+                || parsed.backfill_fts_limit.is_some()
                 || parsed.force_interval.unwrap_or(false)
             {
                 let mut agents = parsed.agents.unwrap_or_default();
@@ -325,6 +333,9 @@ pub(super) fn handle_maint_maintain(
                     include_l1_compact: parsed.include_l1_compact,
                     include_l4_seal: parsed.include_l4_seal,
                     sync_devmem: parsed.sync_devmem,
+                    subagent_gc_mode_override: parsed.subagent_gc_mode.as_deref(),
+                    subagent_min_age_override: parsed.subagent_min_age_days,
+                    backfill_fts_limit: parsed.backfill_fts_limit,
                 })?;
                 return serde_json::to_value(rep)
                     .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))));
@@ -683,6 +694,52 @@ pub(super) fn handle_maint_reports(
                         "lifecycleStatus": lifecycle_status,
                         "reclaimSummary": v.get("reclaimSummary"),
                         "reclaimCandidates": cands,
+                    }))
+                }
+                "subagents" => {
+                    let pol = cached_policy_or_default(main_dir);
+                    let p = OutPaths::new(out_dir).sessions_analytics_latest();
+                    let v: Value = read_json_no_bom(&p)?;
+                    let cands: Vec<Value> = v
+                        .get("reclaimCandidates")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|item| {
+                                    let is_sub = item
+                                        .get("isSubagent")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false)
+                                        || item
+                                            .get("ruleId")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|r| r.contains("subagent"));
+                                    is_sub
+                                        && agent_filter.is_none_or(|af| {
+                                            item.get("agent")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|a| a.eq_ignore_ascii_case(af))
+                                        })
+                                })
+                                .take(limit)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let recent_sub_rows = open_sessions_catalog_readonly(out_dir)
+                        .ok()
+                        .and_then(|con| {
+                            query_recent_subagent_sessions(&con, agent_filter, limit).ok()
+                        })
+                        .unwrap_or_default();
+                    Ok(json!({
+                        "ok": true,
+                        "generatedAt": v.get("generatedAt"),
+                        "subagentGcConfig": pol.session_governance.subagent_gc,
+                        "subagentSummary": v.get("subagentSummary"),
+                        "tiers": v.get("tiers"),
+                        "subagentCandidates": cands,
+                        "recentSubagents": recent_sub_rows,
                     }))
                 }
                 _ => {

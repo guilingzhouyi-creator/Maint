@@ -5,6 +5,7 @@ use crate::clean_catalog::{
 use crate::probe_engine::{evaluate_registered_rule_host, AuditFindingProjCtx};
 use crate::shared::is_proc_macro_temp_dir;
 use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64, Policy, DEFAULT_A6_MIN_REPORT_MB};
+use maint_core::math::{bytes_to_gb, bytes_to_mb, BYTES_PER_MIB_U64, SECS_PER_DAY_U64};
 use maint_core::rules::{
     RegisteredRuleSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
@@ -13,7 +14,7 @@ use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel, is_file_locked,
     list_top_level_entries_win32, KernelDirScanOpts,
 };
-use maint_win32::memory_pdh::{round_n, WinProcessInfo};
+use maint_win32::memory_pdh::WinProcessInfo;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -85,8 +86,8 @@ fn make_finding(f: FindingInput<'_>) -> AuditFinding {
         name: f.name.to_owned(),
         path: f.path.display().to_string(),
         bytes: f.bytes,
-        gb: round_n(f.bytes as f64 / 1_073_741_824.0, 2),
-        mb: round_n(f.bytes as f64 / 1_048_576.0, 1),
+        gb: bytes_to_gb(f.bytes, 2),
+        mb: bytes_to_mb(f.bytes, 1),
         approval: f.approval.to_owned(),
         elevate: f.elevate,
         cleanable: f.cleanable,
@@ -245,7 +246,7 @@ fn is_orphan_app_candidate_with_ft(
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-        .is_some_and(|d| d.as_secs() >= 45 * 86_400)
+        .is_some_and(|d| d.as_secs() >= 45 * SECS_PER_DAY_U64)
 }
 
 fn scan_blind_spot_dirs(
@@ -258,7 +259,7 @@ fn scan_blind_spot_dirs(
     let min_bytes: u64 = policy
         .thresholds
         .resolved_rule_default_min_mb()
-        .saturating_mul(1_048_576);
+        .saturating_mul(BYTES_PER_MIB_U64);
     let installed_cell: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let get_installed = || {
         installed_cell.get_or_init(|| {
@@ -302,11 +303,13 @@ fn scan_blind_spot_dirs(
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| {
-            d.as_secs().checked_sub(45 * 86_400).map(|unix_cut| {
-                unix_cut
-                    .saturating_add(maint_core::UNIX_EPOCH_IN_FILETIME_SECS.max(0) as u64)
-                    .saturating_mul(maint_core::FILETIME_TICKS_PER_SEC)
-            })
+            d.as_secs()
+                .checked_sub(45 * SECS_PER_DAY_U64)
+                .map(|unix_cut| {
+                    unix_cut
+                        .saturating_add(maint_core::UNIX_EPOCH_IN_FILETIME_SECS.max(0) as u64)
+                        .saturating_mul(maint_core::FILETIME_TICKS_PER_SEC)
+                })
         })
         .unwrap_or(0);
     let list_all: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
@@ -1156,10 +1159,10 @@ pub fn summarize_audit_findings(policy: &Policy, items: Vec<AuditFinding>) -> Fi
 
     let totals = json!({
         "cleanableBytes": cleanable_b,
-        "cleanableGb": round_n(cleanable_b as f64 / 1_073_741_824.0, 2),
-        "r1Gb": round_n(r1_c_b as f64 / 1_073_741_824.0, 2),
-        "r1DevDriveGb": round_n(r1_r_b as f64 / 1_073_741_824.0, 2),
-        "approvalGb": round_n(appr_b as f64 / 1_073_741_824.0, 2),
+        "cleanableGb": bytes_to_gb(cleanable_b, 2),
+        "r1Gb": bytes_to_gb(r1_c_b, 2),
+        "r1DevDriveGb": bytes_to_gb(r1_r_b, 2),
+        "approvalGb": bytes_to_gb(appr_b, 2),
         "totalFindingsCount": items.len(),
     });
     FindingsSummary {

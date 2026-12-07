@@ -840,8 +840,9 @@ fn main() {
                 policy.network_profile.resolved_user_log_keep_files(),
             );
             last_geo_wall = now_wall - chrono::Duration::seconds(geo_poll_sec as i64 + 1);
-            wall_next_gov_at = now_wall + chrono::Duration::seconds(15);
-            next_gov_at = Instant::now() + std::time::Duration::from_secs(15);
+            let delay = maint_core::config::catalog::DEFAULT_USER_BOOT_GOV_DELAY_SEC;
+            wall_next_gov_at = now_wall + chrono::Duration::seconds(delay as i64);
+            next_gov_at = Instant::now() + std::time::Duration::from_secs(delay);
         }
         let net_changed = std::mem::take(&mut net_change_requested);
         if net_changed {
@@ -870,7 +871,10 @@ fn main() {
                         .daemon_schedule
                         .resolved_upstream_down_thresh_no_proc()
                 };
-                if last_clash_state.is_none() && started_at.elapsed().as_secs() < 30 {
+                if last_clash_state.is_none()
+                    && started_at.elapsed().as_secs()
+                        < maint_core::config::catalog::DEFAULT_USER_CLASH_WARMUP_SEC
+                {
                     None
                 } else if down_count >= thresh {
                     Some(false)
@@ -1034,7 +1038,10 @@ fn main() {
                 if let Some(active_iana) = tz_stabilizer.active_iana().map(str::to_owned) {
                     let need_reconcile = state_changed
                         || last_tz_reconcile_iana.as_deref() != Some(active_iana.as_str())
-                        || last_tz_reconcile.is_none_or(|t| t.elapsed().as_secs() >= 30);
+                        || last_tz_reconcile.is_none_or(|t| {
+                            t.elapsed().as_secs()
+                                >= maint_core::config::catalog::DEFAULT_USER_TZ_RECONCILE_INTERVAL_SEC
+                        });
                     if need_reconcile {
                         reconcile_toolchain_tz_conflicts(TzConflictReconcileCtx {
                             expected_exit_iana: &active_iana,
@@ -1242,9 +1249,13 @@ fn main() {
 
         if !args.dry_run
             && !args.skip_governor
-            && policy.session_governance.auto_lifecycle.enabled
+            && (policy.session_governance.auto_lifecycle.enabled
+                || policy.session_governance.subagent_gc.enabled)
             && !session_lc_in_flight.load(std::sync::atomic::Ordering::Acquire)
-            && last_session_lc_spawn.is_none_or(|t| t.elapsed().as_secs() >= 600)
+            && last_session_lc_spawn.is_none_or(|t| {
+                t.elapsed().as_secs()
+                    >= maint_core::config::catalog::DEFAULT_USER_SESSION_LC_DEBOUNCE_SEC
+            })
             && maint_core::HomePaths::new(&main_dir).policy().is_file()
         {
             let due_st = maint_analytics::session_lifecycle::evaluate_session_lifecycle_due(

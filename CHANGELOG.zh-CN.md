@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **可选 Win32 内核 `.git` 仓体检与开发冗余精细感知（`maint-core`、`maint-win32`、`maint-analytics`、`maint-cli`）**：新增默认关闭的 `AutoGcCfg.git_gc`（`GitGcCfg`）、`ACTION_KIND_GIT_MAINTAIN` 与基于单趟 `NtQueryDirectoryFileEx` 的无子进程 `.git` 探针（`maint_win32::git_probe`），精准感知松散对象堆积、碎片 Pack、过期 `tmp_pack_*`/`.git/lfs/tmp`、失联死链 Worktree 与只读 `.git/lfs/objects` 占比；遇 `*.lock` / `MERGE_HEAD` / `REBASE_HEAD` / `CHERRY_PICK_HEAD` 或命中目标仓命令行的 `git.exe`（`has_active_git_process_for_repo`）自动 Fail-Closed 锁定，严禁 `--prune=now` 且永不自动删 LFS objects；新增默认关闭的 `dormant_subcache_independent_age`（子缓存独立冷龄）、`dormant_include_nested_artifacts`（嵌套子工程/缓存发现）、`report_protected_dev_artifacts`（不削弱 `protected_prefixes` 前提下产出 `T0_READONLY` 只读提示）及 `--include-git` / `includeGit` CLI 与 MCP 参数。
+- **全端 SubAgent 蒸馏、父级汇总与可选 SubAgent 自动 GC（`maint-core`、`maint-analytics`、`maint-cli`、`maintd-user`）**：新增默认关闭的 `SubAgentGcCfg`（`session_governance.subagent_gc` 四重安全防线），支持 Antigravity `subagents/*.json` 与 SQLite `steps` Protobuf 回退蒸馏、Codex `state_5.sqlite` SubAgent 角色/父 ID 解析、父会话 `subagentRollups` 回卷、历史 `.json.gz` 增量 FTS5 回填、`distill --subagent-gc-mode` 与 MCP `maint_extensions` `subagent_gc` 控制面。
+- **发版 Tag 自动 GPG 签名（`maint-cli`）**：升级 `maint-dev release --git-tag`（`ops_release.rs`），当检测到本地配置 `user.signingkey` 时自动使用 `git tag -s` 签名 Annotated Tag，消除 GitHub Releases Tag `unsigned` 状态。
+
+### 问题修复（Fixed）
+- **SQLite 0 字节侧车误判与 CI 无环境依赖测试修复（`maint-win32`、`maint-cli`）**：修复 `sqlite_has_active_sidecar` 对 0 字节无句柄锁 `-wal`/`-shm` 误判锁定问题；重构 `mcp_session_lifecycle_customization_and_opt_in_roundtrip` 使用沙箱隔离的模拟适配器，消除对宿主 `%USERPROFILE%`/`%APPDATA%` 的隐式依赖以彻底修复干净 Windows CI Runner 上的单测失败。
+
+### 性能优化与架构收敛（Performance & Architecture）
+- **发布产物体积优化（`opt-level = "z"`）、WOF/侧车合并探测与全库常量 SSOT 收拢（`Cargo.toml`、`maint-core`、`maint-win32`、`maint-analytics`、`maintd-user`、`maintd-sys`、`maint-cli`）**：将 `[profile.release]` 切换为 `opt-level = "z"`（`maint.exe` 缩减至约 `9.12 MB`，全部 `25` 项沙箱基准测试 `0` 警告通过）；将会话与 AutoGC 管线上的重复 WOF/侧车 `DeviceIoControl` 收拢为单趟 `FastHashMap` 查找，并统一 `open_wal_sqlite` / `SQLITE_WAL_PRAGMAS` / `SQLITE_SIDECAR_SUFFIXES`、字节与时间工具常量（`math.rs`）及 `ActionKind` / `catalog.rs` 命名常量。
+
+### 文档完善（Documentation）
+- **双语架构与契约同步（`docs/`）**：同步更新 [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md)、[`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md)、[`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) 与 [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md)，对齐可选 Git 仓探针、生态精细开关与 `--include-git`。
+
 ## [0.24.0] - 2026-12-06
 
 ### 新增能力（Added）

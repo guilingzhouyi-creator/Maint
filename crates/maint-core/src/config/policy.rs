@@ -45,6 +45,11 @@ pub const DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS: usize = 1;
 pub const DEFAULT_DORMANT_MIN_AGE_DAYS: f64 = 30.0;
 pub const DEFAULT_DORMANT_TOOL_MIN_MB: u64 = 64;
 pub const DEFAULT_DORMANT_ARTIFACT_MIN_MB: u64 = 128;
+pub const DEFAULT_GIT_LOOSE_OBJECT_THRESHOLD: u64 = 2_000;
+pub const DEFAULT_GIT_PACK_FRAGMENT_THRESHOLD: u64 = 3;
+pub const DEFAULT_GIT_MIN_IDLE_HOURS: f64 = 4.0;
+pub const DEFAULT_GIT_TMP_MIN_AGE_HOURS: f64 = 6.0;
+pub const DEFAULT_GIT_MIN_REPORT_MB: u64 = 16;
 pub const DEFAULT_SQLITE_VACUUM_MIN_FREELIST_PCT: f64 = 20.0;
 pub const DEFAULT_SQLITE_VACUUM_MIN_WAL_MB: u64 = 4;
 pub const DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB: u64 = 500;
@@ -1458,5 +1463,38 @@ mod tests {
                 ..Default::default()
             });
         assert!(shallow_rule_pol.validate().is_err());
+    }
+
+    #[test]
+    fn git_gc_defaults_validation_and_read_only_preset() {
+        let mut pol = Policy::default();
+        assert!(!pol.autogc.git_gc.enabled);
+        assert!(!pol.autogc.git_gc.safe_auto_clean_tmp_objects);
+        assert!(!pol.autogc.git_gc.safe_auto_prune_dead_worktrees);
+        assert!(!pol.autogc.git_gc.safe_auto_repack_loose);
+        assert!(!pol.autogc.dormant_subcache_independent_age);
+        assert!(!pol.autogc.dormant_include_nested_artifacts);
+        assert!(!pol.autogc.report_protected_dev_artifacts);
+        assert_eq!(
+            pol.autogc.git_gc.resolved_vcs_dirs(),
+            vec![".git".to_owned()]
+        );
+        assert!(pol.validate().is_ok());
+
+        pol.autogc.git_gc.safe_auto_repack_loose = true;
+        pol.autogc.git_gc.safe_auto_prune_dead_worktrees = true;
+        pol.autogc.git_gc.safe_auto_clean_tmp_objects = true;
+        let ro = AutoGcCfg::preset_read_only(&pol.autogc);
+        assert!(!ro.git_gc.safe_auto_repack_loose);
+        assert!(!ro.git_gc.safe_auto_prune_dead_worktrees);
+        assert!(!ro.git_gc.safe_auto_clean_tmp_objects);
+
+        pol.autogc.git_gc.extra_repo_roots = vec![r"C:\Windows".to_owned()];
+        assert!(pol.validate().is_err());
+        pol.autogc.git_gc.extra_repo_roots = vec![r"..\escape".to_owned()];
+        assert!(pol.validate().is_err());
+        pol.autogc.git_gc.extra_repo_roots.clear();
+        pol.autogc.git_gc.include_vcs_dirs = vec![r"foo/bar".to_owned()];
+        assert!(pol.validate().is_err());
     }
 }
