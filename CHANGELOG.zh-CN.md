@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-07
+
+### 新增能力（Added）
+- **宿主机配置一键剥离工具（`maint-cli`）**：新增 `maint config split-local [--clean-legacy-backups]`（默认 `--dry-run` 只读预演，加 `--approve` 落盘并在遇 High-IL 权限拦截时自动回落单次 `UacPlan` 提权），将 `policy.json` 中宿主机绑定键（`dev_drive_root`、`code_roots`、`extra_workspace_roots`、`workspace_aliases`、`archive_path`、`manual_path`、`network_ssot_path`）迁出至 `policy.local.json` 并按需清理 `.bak` / `.pre-migrate.bak` 遗留备份。
+- **USN 瞬态噪声前置过滤与 `auxGeneration` 重载遥测（`maint-core`、`maint-win32`、`maintd-user`、`maintd-sys`）**：在 `ScanZoneCfg` 新增中性可配置 `usn_noise_substrings`（`DEFAULT_USN_NOISE_SUBSTRINGS`），在写入 128 槽 `sticky_dirty_prefixes` 前过滤 OS/浏览器缓存及着色器暂态目录；新增 `aux_configs_sig`、`invalidate_all_config_caches` 与 `auxGeneration` / `auxGenerationBefore` / `auxGenerationAfter`，完善双守护辅助配置热重载核验。
+
+- **cli**: add maint config split-local command and full cache invalidation (`58a2c1e`)
+
+### 性能优化（Performance）
+- **零分配 Magpie CSV 流式入库（`maint-core`、`maint-analytics`）**：将 `ingest_magpie_csv` 重构为基于 `memchr` 的单趟流式切片（复用 `Vec<Cow<str>>` 与键/小写缓冲）、内联 UTC RFC3339 快速解析路径 `parse_utc_rfc3339_fast` 及栈上 `sha256_parts_hex_buf`，将 `usage_ledger_idempotent_reingest_1k` 由 `1976.65 us`（`+50.20%` WARN）压缩至 `323.60 us`（较基线 `1316.30 us` 提速 **75.4%**）。
+- **单线程无锁原地 DFS 与审计目录会话缓存（`maint-win32`、`maint-analytics`）**：抽出共享 `visit_dir_into_sink`，使 `walk_kernel_tree_with` 在 `workers <= 1` 时彻底跳过 `crossbeam_deque` 与 `std::thread::scope` 线程创建，直接在调用栈上迭代 DFS 并优化单槽 `ParallelStatsSink::merge`；为 `scan_audit_findings_dynamic` 引入单次会话级 `DirStatsSessionCache` 消除重复目录核统计。
+- **7 目标配置快照缓存池统一收拢（`maint-core`、`maint-analytics`、`maint-cli`）**：补齐 `GLOBAL_AGENT_CATALOG_CACHE`（`cached_agent_catalog`）与 `GLOBAL_ELEVATION_REGISTRY_CACHE`（`cached_elevation_registry`），切换 `discovery`、`adapters` 与 `net_sec` 热调用路径，并在 `invalidate_target_cache` 补全全部 7 个配置目标的缓存失效。
+- **kernel,analytics**: zero-alloc csv ingest, single-worker dfs, usn filter, and 7-target cache pool (`e93a904`)
+
 ## [0.25.1] - 2026-12-07
 
 ### 新增能力（Added）

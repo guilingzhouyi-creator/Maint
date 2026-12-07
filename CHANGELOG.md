@@ -7,6 +7,20 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-07
+
+### Added
+- **Universal Config Split Helper (`maint-cli`)**: Added `maint config split-local [--clean-legacy-backups]` (dry-run by default; requires `--approve` with automatic single-UAC fallback when target `config\` is High-IL protected) to relocate host-bound keys (`dev_drive_root`, `code_roots`, `extra_workspace_roots`, `workspace_aliases`, `archive_path`, `manual_path`, `network_ssot_path`) from `policy.json` into `policy.local.json` and optionally prune historical `.bak` / `.pre-migrate.bak` files.
+- **USN Transient Noise Filtering & `auxGeneration` Reload Telemetry (`maint-core`, `maint-win32`, `maintd-user`, `maintd-sys`)**: Added neutral configurable `ScanZoneCfg::usn_noise_substrings` (`DEFAULT_USN_NOISE_SUBSTRINGS`) to filter transient OS/browser temp/GPU/shader paths in `UsnDirtyTracker` prior to enqueueing the 128-slot `sticky_dirty_prefixes` ring; added `aux_configs_sig`, `invalidate_all_config_caches`, and `auxGeneration` / `auxGenerationBefore` / `auxGenerationAfter` verification in daemon state snapshots and `maint daemon reload`.
+
+- **cli**: add maint config split-local command and full cache invalidation (`58a2c1e`)
+
+### Performance
+- **Zero-Allocation Magpie CSV Ingestion (`maint-core`, `maint-analytics`)**: Rewrote `ingest_magpie_csv` around streaming `memchr` row slicing (`Vec<Cow<'_, str>>`), inline UTC RFC3339 fast-path parsing (`parse_utc_rfc3339_fast`), and stack-allocated `sha256_parts_hex_buf`, cutting `usage_ledger_idempotent_reingest_1k` from `1976.65 us` (`+50.20%` WARN) down to `323.60 us` (`-75.4%` vs `1316.30 us` baseline).
+- **Single-Worker Lockless DFS & Session Directory Cache (`maint-win32`, `maint-analytics`)**: Bypassed `crossbeam_deque` and `std::thread::scope` spawn/join in `walk_kernel_tree_with` when `workers <= 1` via an in-place iterative DFS stack (sharing `visit_dir_into_sink` + single-local `ParallelStatsSink::merge` fast path), and added scoped `DirStatsSessionCache` deduplication inside `scan_audit_findings_dynamic`.
+- **Unified 7-Target Config Snapshot Cache Pool (`maint-core`, `maint-analytics`, `maint-cli`)**: Added `GLOBAL_AGENT_CATALOG_CACHE` (`cached_agent_catalog`) and `GLOBAL_ELEVATION_REGISTRY_CACHE` (`cached_elevation_registry`), switched analytics hot callers (`discovery`, `adapters`, `net_sec`), and wired all 7 targets in `invalidate_target_cache`.
+- **kernel,analytics**: zero-alloc csv ingest, single-worker dfs, usn filter, and 7-target cache pool (`e93a904`)
+
 ## [0.25.1] - 2026-12-07
 
 ### Added
