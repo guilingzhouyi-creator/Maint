@@ -17,24 +17,17 @@ pub mod plan_engine;
 pub mod probe_engine;
 pub mod scan_zones;
 pub mod session_lifecycle;
+pub use maint_sessions::sessions_core;
 #[cfg(feature = "sqlite-sessions")]
-pub mod sessions_antigravity;
-#[cfg(feature = "sqlite-sessions")]
-pub mod sessions_archive;
-#[cfg(feature = "sqlite-sessions")]
-pub mod sessions_catalog;
-pub mod sessions_core;
-#[cfg(feature = "sqlite-sessions")]
-pub mod sessions_other;
+pub use maint_sessions::{
+    sessions_antigravity, sessions_archive, sessions_catalog, sessions_other, sqlite_maint,
+    usage_ledger,
+};
 #[cfg(feature = "sqlite-sessions")]
 pub mod sessions_pipeline;
 pub mod shared;
-#[cfg(feature = "sqlite-sessions")]
-pub mod sqlite_maint;
 #[cfg(feature = "telemetry-digest")]
 pub mod telemetry_digest;
-#[cfg(feature = "sqlite-sessions")]
-pub mod usage_ledger;
 pub mod wsl_clean;
 
 #[cfg(all(test, feature = "sqlite-sessions"))]

@@ -1,5 +1,5 @@
 use crate::sessions_core::parse_ts_flex;
-use crate::shared::val_str;
+use maint_core::val_str;
 use regex::Regex;
 use serde_json::Value;
 use std::fs::File;
@@ -95,7 +95,7 @@ pub(super) fn safe_session_filename(sid: &str) -> String {
         .collect()
 }
 
-pub(crate) fn extract_uuid_from_filename(name: &str) -> Option<String> {
+pub fn extract_uuid_from_filename(name: &str) -> Option<String> {
     static RX: OnceLock<Regex> = OnceLock::new();
     #[allow(clippy::expect_used)]
     let rx = RX.get_or_init(|| {

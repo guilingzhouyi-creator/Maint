@@ -13,7 +13,7 @@
 | 维度 | 含义解读 | 工程映射 |
 | :--- | :--- | :--- |
 | **直觉缩写** | **Maintenance**（系统维护）的标准 Unix 工程简写 | 主命令 `maint.exe` · GitHub 仓库 `guilingzhouyi-creator/Maint` |
-| **架构缩写** | **M**achine-agnostic **A**I-native **I**nfrastructure & **N**etwork **T**elemetry | `maint-core` · `maint-win32` · `maint-analytics` · `maint-cli` |
+| **架构缩写** | **M**achine-agnostic **A**I-native **I**nfrastructure & **N**etwork **T**elemetry | `maint-core` · `maint-win32` · `maint-sessions` · `maint-analytics` · `maint-cli` |
 | **运行族谱** | 核心 `maint` + 守护 `d`（`daemon`）+ 开发 `dev` | `maintd-user.exe`（Medium IL）、`maintd-sys.exe`（High IL）、`maint-dev.exe` |
 
 ---

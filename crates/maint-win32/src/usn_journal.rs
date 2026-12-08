@@ -871,21 +871,57 @@ pub fn stat_mft_parent_dirs_batch(
     out
 }
 
-/// Asynchronous Win32 `ReadDirectoryChangesW` watcher giving ReFS / Dev Drive volumes incremental dirty-prefix awareness.
+/// Asynchronous Win32 `ReadDirectoryChangesExW` (`ReadDirectoryNotifyExtendedInformation`, fallback `ReadDirectoryChangesW`)
+/// watcher giving ReFS / Dev Drive volumes incremental dirty-prefix awareness with zero-syscall attribute/reparse filtering.
 pub struct RefsDirWatcher {
     root: std::path::PathBuf,
     dir_handle: HANDLE,
     event_handle: HANDLE,
     overlapped: std::pin::Pin<Box<windows_sys::Win32::System::IO::OVERLAPPED>>,
-    buffer: std::pin::Pin<Box<[u32; 16_384]>>,
+    buffer: std::pin::Pin<Box<[u32; 32_768]>>,
     pending_read: bool,
+    extended_mode: bool,
+}
+
+type ReadDirectoryChangesExFn = unsafe extern "system" fn(
+    HANDLE,
+    *mut core::ffi::c_void,
+    u32,
+    i32,
+    u32,
+    *mut u32,
+    *mut windows_sys::Win32::System::IO::OVERLAPPED,
+    windows_sys::Win32::System::IO::LPOVERLAPPED_COMPLETION_ROUTINE,
+    windows_sys::Win32::Storage::FileSystem::READ_DIRECTORY_NOTIFY_INFORMATION_CLASS,
+) -> i32;
+
+fn resolve_read_dir_changes_ex() -> Option<ReadDirectoryChangesExFn> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    static FN: OnceLock<Option<ReadDirectoryChangesExFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        let k32 = crate::os_env::to_wide_nul("kernel32.dll");
+        // SAFETY: `kernel32.dll` stays resident for process lifetime.
+        let hmod = unsafe { GetModuleHandleW(k32.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        // SAFETY: NUL-terminated ASCII proc name; signature matches `ReadDirectoryChangesExW`.
+        let proc_ptr = unsafe { GetProcAddress(hmod, c"ReadDirectoryChangesExW".as_ptr().cast()) }?;
+        // SAFETY: non-null proc pointer resolved from `kernel32!ReadDirectoryChangesExW`.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadDirectoryChangesExFn>(
+                proc_ptr,
+            )
+        })
+    })
 }
 
 // SAFETY: handles are kernel objects synchronized solely by single owner `&mut self` (never shared across threads).
 unsafe impl Send for RefsDirWatcher {}
 
 impl RefsDirWatcher {
-    /// Open an asynchronous recursive `ReadDirectoryChangesW` watcher on `root`.
+    /// Open an asynchronous recursive directory watcher (`ReadDirectoryChangesExW` / `ReadDirectoryChangesW`) on `root`.
     #[must_use]
     pub fn start(root: &std::path::Path) -> Option<Self> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY};
@@ -925,8 +961,9 @@ impl RefsDirWatcher {
             dir_handle,
             event_handle,
             overlapped,
-            buffer: Box::pin([0u32; 16_384]),
+            buffer: Box::pin([0u32; 32_768]),
             pending_read: false,
+            extended_mode: resolve_read_dir_changes_ex().is_some(),
         };
         if !watcher.arm_read() {
             return None;
@@ -942,7 +979,8 @@ impl RefsDirWatcher {
     fn arm_read(&mut self) -> bool {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING};
         use windows_sys::Win32::Storage::FileSystem::{
-            ReadDirectoryChangesW, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            ReadDirectoryChangesW, ReadDirectoryNotifyExtendedInformation,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
             FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
         };
         use windows_sys::Win32::System::Threading::ResetEvent;
@@ -963,18 +1001,63 @@ impl RefsDirWatcher {
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_SIZE;
-        // SAFETY: `self.buffer` and `self.overlapped` are heap-pinned for the lifetime of the IO and cancelled cleanly in `Drop`.
-        let ok = unsafe {
-            ReadDirectoryChangesW(
-                self.dir_handle,
-                self.buffer.as_mut_ptr().cast(),
-                buf_bytes,
-                1,
-                filter,
-                &mut bytes_ret,
-                &raw mut *self.overlapped,
-                None,
-            )
+        let ok = if self.extended_mode {
+            if let Some(ex_fn) = resolve_read_dir_changes_ex() {
+                // SAFETY: `self.buffer` and `self.overlapped` are heap-pinned for IO lifetime.
+                let rc = unsafe {
+                    ex_fn(
+                        self.dir_handle,
+                        self.buffer.as_mut_ptr().cast(),
+                        buf_bytes,
+                        1,
+                        filter,
+                        &mut bytes_ret,
+                        &raw mut *self.overlapped,
+                        None,
+                        ReadDirectoryNotifyExtendedInformation,
+                    )
+                };
+                if rc == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_IO_PENDING && matches!(err, 1 | 50 | 87) {
+                        self.extended_mode = false;
+                        // SAFETY: fallback to legacy `ReadDirectoryChangesW` on unsupported FS/OS.
+                        unsafe {
+                            ReadDirectoryChangesW(
+                                self.dir_handle,
+                                self.buffer.as_mut_ptr().cast(),
+                                buf_bytes,
+                                1,
+                                filter,
+                                &mut bytes_ret,
+                                &raw mut *self.overlapped,
+                                None,
+                            )
+                        }
+                    } else {
+                        rc
+                    }
+                } else {
+                    rc
+                }
+            } else {
+                self.extended_mode = false;
+                0
+            }
+        } else {
+            // SAFETY: `self.buffer` and `self.overlapped` are heap-pinned for IO lifetime.
+            unsafe {
+                ReadDirectoryChangesW(
+                    self.dir_handle,
+                    self.buffer.as_mut_ptr().cast(),
+                    buf_bytes,
+                    1,
+                    filter,
+                    &mut bytes_ret,
+                    &raw mut *self.overlapped,
+                    None,
+                )
+            }
         };
         if ok != 0 {
             self.pending_read = true;
@@ -989,10 +1072,34 @@ impl RefsDirWatcher {
         }
     }
 
+    fn decode_notify_rel_name(
+        view: &[u8],
+        fn_off: usize,
+        fn_bytes: usize,
+    ) -> maint_core::CompactName {
+        let wchar_cnt = fn_bytes / 2;
+        let name_ptr = view.as_ptr().wrapping_add(fn_off);
+        if (name_ptr as usize).is_multiple_of(2) {
+            // SAFETY: even UTF-16 slice bounded inside `view` and 2-byte aligned.
+            let wslice = unsafe { std::slice::from_raw_parts(name_ptr.cast::<u16>(), wchar_cnt) };
+            crate::simd_utf16::utf16_decode_compact(wslice)
+        } else {
+            let mut scratch = [0u16; 260];
+            let take = wchar_cnt.min(scratch.len());
+            for (i, slot) in scratch[..take].iter_mut().enumerate() {
+                *slot = u16::from_le_bytes([view[fn_off + i * 2], view[fn_off + i * 2 + 1]]);
+            }
+            crate::simd_utf16::utf16_decode_compact(&scratch[..take])
+        }
+    }
+
     /// Non-blocking poll draining changed relative parent directory paths (`root\sub`), re-arming automatically.
     pub fn poll_dirty_prefixes(&mut self, max_items: usize) -> Vec<String> {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-        use windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_INFORMATION;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ACTION_MODIFIED, FILE_ATTRIBUTE_DIRECTORY, FILE_NOTIFY_EXTENDED_INFORMATION,
+            FILE_NOTIFY_INFORMATION,
+        };
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         use windows_sys::Win32::System::IO::GetOverlappedResult;
 
@@ -1024,50 +1131,80 @@ impl RefsDirWatcher {
             let view =
                 unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), max_bytes) };
             let mut off = 0usize;
-            while off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) <= max_bytes {
-                // SAFETY: header bounds verified above; `read_unaligned` prevents alignment UB.
-                let info = unsafe {
-                    std::ptr::read_unaligned(
-                        view.as_ptr().add(off).cast::<FILE_NOTIFY_INFORMATION>(),
-                    )
-                };
-                let fn_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-                let fn_bytes = info.FileNameLength as usize;
-                if fn_off + fn_bytes <= max_bytes && fn_bytes >= 2 {
-                    let wchar_cnt = fn_bytes / 2;
-                    let name_ptr = view.as_ptr().wrapping_add(fn_off);
-                    let rel_compact = if (name_ptr as usize).is_multiple_of(2) {
-                        // SAFETY: even UTF-16 slice bounded inside `view` and 2-byte aligned.
-                        let wslice = unsafe {
-                            std::slice::from_raw_parts(name_ptr.cast::<u16>(), wchar_cnt)
-                        };
-                        crate::simd_utf16::utf16_decode_compact(wslice)
-                    } else {
-                        let mut scratch = [0u16; 260];
-                        let take = wchar_cnt.min(scratch.len());
-                        for (i, slot) in scratch[..take].iter_mut().enumerate() {
-                            *slot = u16::from_le_bytes([
-                                view[fn_off + i * 2],
-                                view[fn_off + i * 2 + 1],
-                            ]);
-                        }
-                        crate::simd_utf16::utf16_decode_compact(&scratch[..take])
+            if self.extended_mode {
+                while off + std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName)
+                    <= max_bytes
+                {
+                    // SAFETY: header bounds verified above; `read_unaligned` prevents alignment UB.
+                    let info = unsafe {
+                        std::ptr::read_unaligned(
+                            view.as_ptr()
+                                .add(off)
+                                .cast::<FILE_NOTIFY_EXTENDED_INFORMATION>(),
+                        )
                     };
-                    let full = self.root.join(rel_compact.as_str());
-                    let dir_str = full
-                        .parent()
-                        .unwrap_or(&self.root)
-                        .to_string_lossy()
-                        .into_owned();
-                    dirs.insert(dir_str);
-                    if dirs.len() >= max_items.max(1) {
+                    // SAFETY: `ReparsePointTag` is a plain `u32` union field populated when `FILE_ATTRIBUTE_REPARSE_POINT` is set.
+                    let reparse_tag = unsafe { info.Anonymous.ReparsePointTag };
+                    let skip_cloud_or_link = crate::constants::is_link_or_cloud_dehydrated(
+                        info.FileAttributes,
+                        reparse_tag,
+                    );
+                    let pure_dir_mtime_noise = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                        != 0
+                        && info.Action == FILE_ACTION_MODIFIED;
+                    let fn_off =
+                        off + std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName);
+                    let fn_bytes = info.FileNameLength as usize;
+                    if !skip_cloud_or_link
+                        && !pure_dir_mtime_noise
+                        && fn_off + fn_bytes <= max_bytes
+                        && fn_bytes >= 2
+                    {
+                        let rel_compact = Self::decode_notify_rel_name(view, fn_off, fn_bytes);
+                        let full = self.root.join(rel_compact.as_str());
+                        let dir_str = full
+                            .parent()
+                            .unwrap_or(&self.root)
+                            .to_string_lossy()
+                            .into_owned();
+                        dirs.insert(dir_str);
+                        if dirs.len() >= max_items.max(1) {
+                            break;
+                        }
+                    }
+                    if info.NextEntryOffset == 0 {
                         break;
                     }
+                    off = off.saturating_add(info.NextEntryOffset as usize);
                 }
-                if info.NextEntryOffset == 0 {
-                    break;
+            } else {
+                while off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) <= max_bytes {
+                    // SAFETY: header bounds verified above; `read_unaligned` prevents alignment UB.
+                    let info = unsafe {
+                        std::ptr::read_unaligned(
+                            view.as_ptr().add(off).cast::<FILE_NOTIFY_INFORMATION>(),
+                        )
+                    };
+                    let fn_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                    let fn_bytes = info.FileNameLength as usize;
+                    if fn_off + fn_bytes <= max_bytes && fn_bytes >= 2 {
+                        let rel_compact = Self::decode_notify_rel_name(view, fn_off, fn_bytes);
+                        let full = self.root.join(rel_compact.as_str());
+                        let dir_str = full
+                            .parent()
+                            .unwrap_or(&self.root)
+                            .to_string_lossy()
+                            .into_owned();
+                        dirs.insert(dir_str);
+                        if dirs.len() >= max_items.max(1) {
+                            break;
+                        }
+                    }
+                    if info.NextEntryOffset == 0 {
+                        break;
+                    }
+                    off = off.saturating_add(info.NextEntryOffset as usize);
                 }
-                off = off.saturating_add(info.NextEntryOffset as usize);
             }
         } else if ok == 0 {
             dirs.insert(self.root.to_string_lossy().into_owned());
@@ -1452,5 +1589,35 @@ mod tests {
         tracker.set_noise_substrings(vec![r"\custom_noise".to_owned()]);
         assert!(!tracker.push_dirty_prefix(r"D:\work\CUSTOM_NOISE\bin".to_owned()));
         assert!(tracker.push_dirty_prefix(r"C:\Users\demo\AppData\Local\Temp\ok".to_owned()));
+    }
+
+    #[test]
+    fn refs_dir_watcher_extended_detects_new_file_dir() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let sub = td.path().join("watched_sub");
+        assert!(std::fs::create_dir_all(&sub).is_ok());
+        let Some(mut watcher) = RefsDirWatcher::start(td.path()) else {
+            return;
+        };
+        let target = sub.join("hello.txt");
+        assert!(std::fs::write(&target, b"ping").is_ok());
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let batch = watcher.poll_dirty_prefixes(16);
+            if !batch.is_empty() {
+                seen.extend(batch);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            seen.iter()
+                .any(|p| p.eq_ignore_ascii_case(&sub.to_string_lossy())),
+            "expected dirty prefix {}, got {:?}",
+            sub.display(),
+            seen
+        );
     }
 }

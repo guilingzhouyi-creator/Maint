@@ -6,7 +6,7 @@ use crate::sessions_core::{
     ExtractArtifactsInput, RawTurn, SubagentDescriptorMeta, WorkspaceNormCfg,
     DISTILL_SCHEMA_VERSION,
 };
-use crate::shared::val_str;
+use maint_core::val_str;
 use maint_core::FastHashMap;
 use serde_json::Value;
 use std::fs::File;

@@ -109,8 +109,13 @@ pub const fn is_link_or_cloud_dehydrated(attrs: u32, reparse_tag: u32) -> bool {
 }
 
 /// `NtQuerySystemInformation` / `NtSetSystemInformation` class & command constants (`System Informer / phnt`).
+pub const SYSTEM_FILECACHE_INFORMATION_CLASS: i32 = 21;
 pub const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: i32 = 80;
+pub const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION_CLASS: i32 = 130;
 pub const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: i32 = 5;
+pub const OBJ_CASE_INSENSITIVE_U32: u32 = 0x0000_0040;
+pub const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE_U32: u32 = 0x0000_0040;
+pub const FILE_DISPOSITION_UNSUPPORTED_ERRS: [u32; 3] = [1, 50, 87];
 /// Architecture-fixed user-mode read-only mapping address of `KUSER_SHARED_DATA` on x86/x64 Windows.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub const KUSER_SHARED_DATA_VA: usize = 0x7FFE_0000;

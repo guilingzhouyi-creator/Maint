@@ -15,11 +15,11 @@ use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{is_safe_op_id, lexically_normalize_abs, sha256_hex_bytes, OutPaths};
-use maint_win32::move_cross_volume_safe;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::wof::{
     compress_file_wof, compress_tree_wof, WofAlgorithm, WofCompressOpts, DEFAULT_LZX_MIN_BYTES,
 };
+use maint_win32::{move_cross_volume_safe, move_to_quarantine_resilient};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -496,190 +496,228 @@ pub fn apply_plan_file(
     let mut rollback_items = Vec::new();
     let mut step_results = Vec::new();
 
-    for step in &plan.steps {
-        let target = Path::new(&step.target_path);
-        if step.kind == PLAN_KIND_QUARANTINE_CLEAN {
-            policy.ensure_safe_to_delete_tree(target)?;
-        } else {
-            policy.ensure_unprotected(target)?;
-        }
-        if !target.exists() {
-            step_results.push(json!({
-                "stepId": step.step_id,
-                "status": "SKIPPED_MISSING",
-                "target": step.target_path,
-            }));
-            continue;
-        }
-        if effective_dry_run {
-            step_results.push(json!({
-                "stepId": step.step_id,
-                "kind": step.kind,
-                "status": "DRYRUN",
-                "target": step.target_path,
-            }));
-            continue;
-        }
-        match step.kind.as_str() {
-            PLAN_KIND_QUARANTINE_CLEAN => {
-                let dst = q_dir.join("items").join(&step.step_id);
-                move_cross_volume_safe(target, &dst, false)?;
-                rollback_items.push(RollbackItem {
-                    step_id: step.step_id.clone(),
-                    item_kind: "quarantine".to_owned(),
-                    original_path: step.target_path.clone(),
-                    quarantined_path: dst.display().to_string(),
-                    archive_id: String::new(),
-                });
+    let apply_res: Result<()> = (|| {
+        for step in &plan.steps {
+            let target = Path::new(&step.target_path);
+            if step.kind == PLAN_KIND_QUARANTINE_CLEAN {
+                policy.ensure_safe_to_delete_tree(target)?;
+            } else {
+                policy.ensure_unprotected(target)?;
+            }
+            if !target.exists() {
                 step_results.push(json!({
                     "stepId": step.step_id,
-                    "status": "QUARANTINED",
+                    "status": "SKIPPED_MISSING",
                     "target": step.target_path,
-                    "quarantinedPath": dst.display().to_string(),
                 }));
+                continue;
             }
-            PLAN_KIND_LZX_COMPRESS => {
-                if target.is_dir() {
-                    let sum = compress_tree_wof(
-                        target,
-                        &WofCompressOpts {
-                            min_bytes: 4096.max(DEFAULT_LZX_MIN_BYTES),
-                            ..Default::default()
-                        },
-                    );
-                    step_results.push(json!({
-                        "stepId": step.step_id,
-                        "status": "COMPRESSED",
-                        "compressedFiles": sum.files_compressed,
-                    }));
-                } else if target.is_file() {
-                    let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
-                    let high_entropy =
-                        maint_win32::should_skip_wof_file_with_entropy(target, len, 0, 4096, None);
-                    let ok = if high_entropy {
-                        false
-                    } else {
-                        compress_file_wof(target, WofAlgorithm::Lzx, None)?.compressed
-                    };
-                    step_results.push(json!({
-                        "stepId": step.step_id,
-                        "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
-                    }));
-                } else {
-                    step_results.push(json!({
-                        "stepId": step.step_id,
-                        "status": "SKIPPED_NON_FILE",
-                    }));
-                }
-            }
-            PLAN_KIND_XPRESS4K_COMPRESS => {
-                if target.is_file() {
-                    let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
-                    let ok = if maint_win32::should_skip_wof_file_with_entropy(
-                        target, len, 0, 4096, None,
-                    ) {
-                        false
-                    } else {
-                        compress_file_wof(target, WofAlgorithm::Xpress4k, None)?.compressed
-                    };
-                    step_results.push(json!({
-                        "stepId": step.step_id,
-                        "status": if ok { "COMPRESSED_XPRESS4K" } else { "SKIPPED_WOF" },
-                    }));
-                } else {
-                    step_results.push(json!({
-                        "stepId": step.step_id,
-                        "status": "SKIPPED_NON_FILE",
-                    }));
-                }
-            }
-            PLAN_KIND_SEAL_COLD_ARCHIVE => {
-                let (agent, session_id) = parse_seal_action_id(&step.action_id, &step.step_id);
-                let receipt = seal_cold_session(
-                    out_dir,
-                    agent,
-                    session_id,
-                    &[target.to_path_buf()],
-                    &policy.session_governance.archive_vault,
-                    true,
-                    |p| policy.is_protected_path(p),
-                )?;
-                rollback_items.push(RollbackItem {
-                    step_id: step.step_id.clone(),
-                    item_kind: "sealed_archive".to_owned(),
-                    original_path: step.target_path.clone(),
-                    quarantined_path: String::new(),
-                    archive_id: receipt.archive_id.clone(),
-                });
+            if effective_dry_run {
                 step_results.push(json!({
                     "stepId": step.step_id,
-                    "status": "SEALED",
-                    "archiveId": receipt.archive_id,
-                    "packPath": receipt.pack_path,
-                    "rawBytes": receipt.raw_bytes,
-                    "packedBytes": receipt.packed_bytes,
-                    "dedupSavedBytes": receipt.dedup_saved_bytes,
+                    "kind": step.kind,
+                    "status": "DRYRUN",
+                    "target": step.target_path,
                 }));
+                continue;
             }
-            PLAN_KIND_REFS_CLONE_DEDUP => {
-                let src = Path::new(&step.action_id);
-                if policy.is_protected_path(src) {
-                    return Err(MaintError::ProtectedPath {
-                        path: step.action_id.clone(),
-                    });
-                }
-                match clone_file_extents_refs(src, target)? {
-                    RefsCloneOutcome::Cloned {
-                        logical_bytes,
-                        cluster_bytes,
-                    } => {
+            match step.kind.as_str() {
+                PLAN_KIND_QUARANTINE_CLEAN => {
+                    let dst = q_dir.join("items").join(&step.step_id);
+                    let transfer = move_to_quarantine_resilient(target, &dst)?;
+                    if transfer.moved_files > 0 || dst.exists() {
+                        rollback_items.push(RollbackItem {
+                            step_id: step.step_id.clone(),
+                            item_kind: "quarantine".to_owned(),
+                            original_path: step.target_path.clone(),
+                            quarantined_path: dst.display().to_string(),
+                            archive_id: String::new(),
+                        });
+                    }
+                    if transfer.is_clean() {
                         step_results.push(json!({
                             "stepId": step.step_id,
-                            "status": "CLONED",
-                            "source": step.action_id,
+                            "status": "QUARANTINED",
                             "target": step.target_path,
-                            "logicalBytes": logical_bytes,
-                            "clusterBytes": cluster_bytes,
+                            "quarantinedPath": dst.display().to_string(),
                         }));
-                    }
-                    RefsCloneOutcome::SkippedUnsupported(reason) => {
+                    } else {
+                        let locked_samples: Vec<Value> = transfer
+                            .skipped_locked
+                            .iter()
+                            .take(5)
+                            .map(|l| {
+                                json!({
+                                    "path": l.path.display().to_string(),
+                                    "osError": l.os_error,
+                                    "lockingProcesses": l.locking_processes,
+                                })
+                            })
+                            .collect();
                         step_results.push(json!({
                             "stepId": step.step_id,
-                            "status": "SKIPPED_REFS_CLONE",
-                            "reason": reason,
-                        }));
-                    }
-                }
-            }
-            PLAN_KIND_NTFS_HARDLINK_DEDUP => {
-                let src = Path::new(&step.action_id);
-                if policy.is_protected_path(src) {
-                    return Err(MaintError::ProtectedPath {
-                        path: step.action_id.clone(),
-                    });
-                }
-                match maint_win32::link_immutable_duplicate_ntfs(src, target)? {
-                    maint_win32::NtfsImmutableLinkOutcome::Linked { saved_bytes } => {
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": "HARDLINKED",
-                            "source": step.action_id,
+                            "status": if transfer.moved_files > 0 {
+                                "PARTIAL_QUARANTINED"
+                            } else {
+                                "SKIPPED_LOCKED"
+                            },
                             "target": step.target_path,
-                            "savedBytes": saved_bytes,
-                        }));
-                    }
-                    maint_win32::NtfsImmutableLinkOutcome::Skipped(reason) => {
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": "SKIPPED_NTFS_HARDLINK",
-                            "reason": reason,
+                            "movedFiles": transfer.moved_files,
+                            "lockedCount": transfer.skipped_locked.len(),
+                            "lockedSamples": locked_samples,
+                            "quarantinedPath": if dst.exists() {
+                                Some(dst.display().to_string())
+                            } else {
+                                None
+                            },
                         }));
                     }
                 }
+                PLAN_KIND_LZX_COMPRESS => {
+                    if target.is_dir() {
+                        let sum = compress_tree_wof(
+                            target,
+                            &WofCompressOpts {
+                                min_bytes: 4096.max(DEFAULT_LZX_MIN_BYTES),
+                                ..Default::default()
+                            },
+                        );
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "COMPRESSED",
+                            "compressedFiles": sum.files_compressed,
+                        }));
+                    } else if target.is_file() {
+                        let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+                        let high_entropy = maint_win32::should_skip_wof_file_with_entropy(
+                            target, len, 0, 4096, None,
+                        );
+                        let ok = if high_entropy {
+                            false
+                        } else {
+                            compress_file_wof(target, WofAlgorithm::Lzx, None)?.compressed
+                        };
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
+                        }));
+                    } else {
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "SKIPPED_NON_FILE",
+                        }));
+                    }
+                }
+                PLAN_KIND_XPRESS4K_COMPRESS => {
+                    if target.is_file() {
+                        let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+                        let ok = if maint_win32::should_skip_wof_file_with_entropy(
+                            target, len, 0, 4096, None,
+                        ) {
+                            false
+                        } else {
+                            compress_file_wof(target, WofAlgorithm::Xpress4k, None)?.compressed
+                        };
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": if ok { "COMPRESSED_XPRESS4K" } else { "SKIPPED_WOF" },
+                        }));
+                    } else {
+                        step_results.push(json!({
+                            "stepId": step.step_id,
+                            "status": "SKIPPED_NON_FILE",
+                        }));
+                    }
+                }
+                PLAN_KIND_SEAL_COLD_ARCHIVE => {
+                    let (agent, session_id) = parse_seal_action_id(&step.action_id, &step.step_id);
+                    let receipt = seal_cold_session(
+                        out_dir,
+                        agent,
+                        session_id,
+                        &[target.to_path_buf()],
+                        &policy.session_governance.archive_vault,
+                        true,
+                        |p| policy.is_protected_path(p),
+                    )?;
+                    rollback_items.push(RollbackItem {
+                        step_id: step.step_id.clone(),
+                        item_kind: "sealed_archive".to_owned(),
+                        original_path: step.target_path.clone(),
+                        quarantined_path: String::new(),
+                        archive_id: receipt.archive_id.clone(),
+                    });
+                    step_results.push(json!({
+                        "stepId": step.step_id,
+                        "status": "SEALED",
+                        "archiveId": receipt.archive_id,
+                        "packPath": receipt.pack_path,
+                        "rawBytes": receipt.raw_bytes,
+                        "packedBytes": receipt.packed_bytes,
+                        "dedupSavedBytes": receipt.dedup_saved_bytes,
+                    }));
+                }
+                PLAN_KIND_REFS_CLONE_DEDUP => {
+                    let src = Path::new(&step.action_id);
+                    if policy.is_protected_path(src) {
+                        return Err(MaintError::ProtectedPath {
+                            path: step.action_id.clone(),
+                        });
+                    }
+                    match clone_file_extents_refs(src, target)? {
+                        RefsCloneOutcome::Cloned {
+                            logical_bytes,
+                            cluster_bytes,
+                        } => {
+                            step_results.push(json!({
+                                "stepId": step.step_id,
+                                "status": "CLONED",
+                                "source": step.action_id,
+                                "target": step.target_path,
+                                "logicalBytes": logical_bytes,
+                                "clusterBytes": cluster_bytes,
+                            }));
+                        }
+                        RefsCloneOutcome::SkippedUnsupported(reason) => {
+                            step_results.push(json!({
+                                "stepId": step.step_id,
+                                "status": "SKIPPED_REFS_CLONE",
+                                "reason": reason,
+                            }));
+                        }
+                    }
+                }
+                PLAN_KIND_NTFS_HARDLINK_DEDUP => {
+                    let src = Path::new(&step.action_id);
+                    if policy.is_protected_path(src) {
+                        return Err(MaintError::ProtectedPath {
+                            path: step.action_id.clone(),
+                        });
+                    }
+                    match maint_win32::link_immutable_duplicate_ntfs(src, target)? {
+                        maint_win32::NtfsImmutableLinkOutcome::Linked { saved_bytes } => {
+                            step_results.push(json!({
+                                "stepId": step.step_id,
+                                "status": "HARDLINKED",
+                                "source": step.action_id,
+                                "target": step.target_path,
+                                "savedBytes": saved_bytes,
+                            }));
+                        }
+                        maint_win32::NtfsImmutableLinkOutcome::Skipped(reason) => {
+                            step_results.push(json!({
+                                "stepId": step.step_id,
+                                "status": "SKIPPED_NTFS_HARDLINK",
+                                "reason": reason,
+                            }));
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
+        Ok(())
+    })();
 
     let receipt_path = q_dir.join(FILE_ROLLBACK_JSON);
     if !effective_dry_run && !rollback_items.is_empty() {
@@ -693,6 +731,7 @@ pub fn apply_plan_file(
         s.push('\n');
         write_atomic_utf8(&receipt_path, &s)?;
     }
+    apply_res?;
     #[cfg(feature = "telemetry-digest")]
     if !effective_dry_run
         && !step_results.is_empty()
@@ -1210,5 +1249,99 @@ mod tests {
         )
         .is_ok());
         assert!(load_and_validate_plan(&plan_p).is_ok());
+    }
+
+    #[test]
+    fn apply_plan_writes_rollback_receipt_on_partial_locked_quarantine() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Ok(td) = tempfile::tempdir() else { return };
+        let home = td.path().join("home");
+        let out_dir = td.path().join("out");
+        let reg = build_capability_registry(ProbeSnapshot {
+            maint_home: home.clone(),
+            home_source: "test".to_owned(),
+            out_dir: out_dir.clone(),
+            system_drive: "C:".to_owned(),
+            ..Default::default()
+        });
+        assert!(init_maint_home(&home, &reg, true).is_ok());
+
+        let target_dir = td.path().join("cache_partial");
+        assert!(fs::create_dir_all(&target_dir).is_ok());
+        let ok_file = target_dir.join("ok.bin");
+        let locked_file = target_dir.join("busy.bin");
+        assert!(fs::write(&ok_file, b"reclaimable").is_ok());
+        assert!(fs::write(&locked_file, b"held").is_ok());
+        let Ok(hold) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+        else {
+            return;
+        };
+
+        let now = Utc::now();
+        let steps = vec![PlanStep {
+            step_id: "S001".to_owned(),
+            kind: PLAN_KIND_QUARANTINE_CLEAN.to_owned(),
+            tier: "T1_USER_AUTO_SAFE".to_owned(),
+            action_id: "A1".to_owned(),
+            target_path: target_dir.display().to_string(),
+            estimated_mb: 0.01,
+            safe_auto: true,
+        }];
+        let created = now.to_rfc3339();
+        let expires = (now + Duration::minutes(30)).to_rfc3339();
+        let home_s = home.display().to_string();
+        let out_s = out_dir.display().to_string();
+        let fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-partial-lock-test",
+            created_at_utc: &created,
+            expires_at_utc: &expires,
+            maint_home: &home_s,
+            out_dir: &out_s,
+            target: "clean",
+            steps: &steps,
+        })
+        .unwrap_or_default();
+        let plan = MaintPlan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: "plan-partial-lock-test".to_owned(),
+            created_at_utc: created,
+            expires_at_utc: expires,
+            maint_home: home_s,
+            out_dir: out_s,
+            target: "clean".to_owned(),
+            steps,
+            fingerprint_sha256: fp,
+        };
+        let plan_p = td.path().join("plan_partial.json");
+        assert!(fs::write(
+            &plan_p,
+            serde_json::to_string_pretty(&plan).unwrap_or_default()
+        )
+        .is_ok());
+
+        let applied = apply_plan_file(&plan_p, &out_dir, false, true);
+        assert!(applied.is_ok(), "apply_plan_file failed: {applied:?}");
+        if let Ok(val) = applied {
+            assert_eq!(val.get("ok").and_then(Value::as_bool), Some(true));
+            assert!(val
+                .get("rollbackManifest")
+                .and_then(Value::as_str)
+                .is_some_and(|p| Path::new(p).is_file()));
+            let st = val
+                .get("steps")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|s| s.get("status"))
+                .and_then(Value::as_str);
+            assert_eq!(st, Some("PARTIAL_QUARANTINED"));
+        }
+        assert!(!ok_file.exists());
+        assert!(locked_file.is_file());
+        drop(hold);
     }
 }

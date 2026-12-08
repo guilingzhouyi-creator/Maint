@@ -25,13 +25,14 @@ flowchart TB
     P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48
 ```
 
-### 六大 Workspace Crate 边界分层
+### 七大 Workspace Crate 边界分层
 
 | Crate | 职责分层 | 依赖方向 |
 | :--- | :--- | :--- |
 | `maint-core` | 跨平台 SSOT 配置模型、`Policy`、`PathPrefixTrie`、`ObjectPool`、SQLite 台账 | 纯 Rust std |
 | `maint-win32` | 原生 Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI 底层引擎 | `maint-core` |
-| `maint-analytics` | 规则引擎、`22` 条 `CON-*`、AutoGC、`dedup`、`discovery`、`docs-verify` | `maint-core`、`maint-win32` |
+| `maint-sessions` | AI 会话脱敏/蒸馏、`usage-ledger`、多助手适配器与 `.maintpack` 金库 | `maint-core`、`maint-win32` |
+| `maint-analytics` | 规则引擎、`22` 条 `CON-*`、AutoGC、`dedup`、`discovery`、`docs-verify` | `maint-core`、`maint-win32`、`maint-sessions` |
 | `maint-cli` | 生产 `maint.exe` 与 MCP 服务端（`--features dev-ops` 编译 `maint-dev.exe`） | `maint-analytics` |
 | `maintd-user` / `maintd-sys` | 无窗口 Medium-IL / High-IL 常驻守护进程与计划任务跳板 | `maint-core` .. `maint-analytics` |
 

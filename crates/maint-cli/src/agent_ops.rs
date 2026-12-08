@@ -87,9 +87,27 @@ pub(crate) fn build_capabilities_payload_for_home(
     };
     #[cfg(not(feature = "telemetry-digest"))]
     let open_bus = Value::Null;
+    let disk_maint_exe = maint_core::HomePaths::new(main_dir).maint_exe();
+    let disk_pe_ver = if disk_maint_exe.is_file() {
+        maint_win32::read_pe_file_version(&disk_maint_exe)
+    } else {
+        None
+    };
+    let running_ver = env!("CARGO_PKG_VERSION");
+    let running_drift = disk_pe_ver
+        .as_deref()
+        .filter(|dv| *dv != running_ver)
+        .map(|dv| {
+            json!({
+                "runningVersion": running_ver,
+                "diskPeVersion": dv,
+                "restartRequired": true,
+            })
+        });
     json!({
         "ok": true,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": running_ver,
+        "runningBinaryDrift": running_drift,
         "admin": is_current_process_admin(),
         "maintHome": main_dir.display().to_string(),
         "homeSource": home_res.source,

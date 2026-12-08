@@ -31,6 +31,7 @@ windows = { workspace = true, features = [
     "Win32_System_Wmi",
 ] }
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Wdk_System_SystemInformation",
     "Wdk_System_SystemServices",

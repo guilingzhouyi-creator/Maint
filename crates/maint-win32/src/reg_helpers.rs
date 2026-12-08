@@ -1,11 +1,13 @@
 use crate::constants::{
-    NT_DEVICE_PREFIX, REG_APP_PATHS_SUBKEY, REG_RUNONCE_SUBKEY, REG_RUN_SUBKEY,
-    REG_SERVICES_SUBKEY, REG_SESSION_ENV_SUBKEY, REG_UNINSTALL_SUBKEY, REG_UNINSTALL_WOW64_SUBKEY,
+    NT_DEVICE_PREFIX, REG_APP_PATHS_SUBKEY, REG_FILESYSTEM_SUBKEY, REG_MEMORY_MGMT_SUBKEY,
+    REG_RUNONCE_SUBKEY, REG_RUN_SUBKEY, REG_SERVICES_SUBKEY, REG_SESSION_ENV_SUBKEY,
+    REG_SESSION_POWER_SUBKEY, REG_UNINSTALL_SUBKEY, REG_UNINSTALL_WOW64_SUBKEY,
 };
 use maint_core::config::expand_env_vars;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::path::Path;
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 /// Write string registry value only if absent or different, returning `true` on mutation.
@@ -165,11 +167,14 @@ pub struct OrphanAuditSummary {
     pub samples: Vec<OrphanSystemEntry>,
 }
 
-/// Export an HKLM uninstall subkey via `reg.exe export` prior to elevated deletion (`A14` backup).
+/// Export an HKLM uninstall or filesystem subkey via `reg.exe export` prior to elevated mutation (`A14` backup).
 pub fn export_hklm_subkey_backup(subkey: &str, out_reg_path: &Path) -> std::io::Result<()> {
     let valid_p1 = format!(r"{REG_UNINSTALL_SUBKEY}\");
     let valid_p2 = format!(r"{REG_UNINSTALL_WOW64_SUBKEY}\");
-    if !(subkey.starts_with(&valid_p1) || subkey.starts_with(&valid_p2)) {
+    let is_allowed = subkey.starts_with(&valid_p1)
+        || subkey.starts_with(&valid_p2)
+        || subkey == REG_FILESYSTEM_SUBKEY;
+    if !is_allowed {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "disallowed registry backup subkey",
@@ -483,6 +488,94 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
     }
 
     sum
+}
+
+/// Export a safety `.reg` backup and delete a validated dead HKLM uninstall subkey.
+pub fn prune_dead_hklm_uninstall_subkey(
+    subkey: &str,
+    bak_dir: &Path,
+    op_id: &str,
+    idx: usize,
+) -> Result<String, String> {
+    let allow_u1 = format!(r"{REG_UNINSTALL_SUBKEY}\");
+    let allow_u2 = format!(r"{REG_UNINSTALL_WOW64_SUBKEY}\");
+    if !(subkey.starts_with(&allow_u1) || subkey.starts_with(&allow_u2)) {
+        return Err(format!("Disallowed HKLM uninstall path: {subkey}"));
+    }
+    let safe_leaf: String = subkey
+        .rsplit('\\')
+        .next()
+        .unwrap_or("key")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let bak_file = bak_dir.join(format!("{op_id}-{idx}-{safe_leaf}.reg"));
+    if let Err(be) = export_hklm_subkey_backup(subkey, &bak_file) {
+        return Err(format!("RegBackup {subkey}: {be}"));
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    hklm.delete_subkey_all(subkey)
+        .map(|()| format!("PruneDeadHklm:{subkey}(bak={})", bak_file.display()))
+        .map_err(|e| format!("PruneDeadHklm {subkey}: {e}"))
+}
+
+/// Apply elevated `Memory Management` and Fast Startup (`HiberbootEnabled`) registry tuning,
+/// returning captured telemetry JSON plus any non-fatal registry errors.
+pub fn apply_memory_mgmt_and_hiberboot_tuning(
+    disable_paging_executive: bool,
+) -> (Value, Vec<String>) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let mut errors = Vec::new();
+    let mut mm_reg_val = Value::Null;
+    match hklm.open_subkey_with_flags(REG_MEMORY_MGMT_SUBKEY, KEY_READ | KEY_WRITE) {
+        Ok(mm) => {
+            let dpe = u32::from(disable_paging_executive);
+            if let Err(e) = mm.set_value("DisablePagingExecutive", &dpe) {
+                errors.push(format!("Set DisablePagingExecutive: {e}"));
+            }
+            if let Err(e) = mm.set_value("LargeSystemCache", &0u32) {
+                errors.push(format!("Set LargeSystemCache: {e}"));
+            }
+            mm_reg_val = json!({
+                "disablePagingExecutive": mm.get_value::<u32, _>("DisablePagingExecutive").ok(),
+                "largeSystemCache": mm.get_value::<u32, _>("LargeSystemCache").ok(),
+                "clearPageFileAtShutdown": mm.get_value::<u32, _>("ClearPageFileAtShutdown").ok(),
+                "pagingFiles": mm.get_value::<Vec<String>, _>("PagingFiles").unwrap_or_default(),
+            });
+        }
+        Err(e) => errors.push(format!("Open Memory Management registry failed: {e}")),
+    }
+    match hklm.open_subkey_with_flags(REG_SESSION_POWER_SUBKEY, KEY_READ | KEY_WRITE) {
+        Ok(pwr) => {
+            if let Err(e) = pwr.set_value("HiberbootEnabled", &0u32) {
+                errors.push(format!("Set HiberbootEnabled: {e}"));
+            }
+        }
+        Err(e) => errors.push(format!("Open Power registry failed: {e}")),
+    }
+    (mm_reg_val, errors)
+}
+
+/// Export a `.reg` backup of `HKLM\...\FileSystem` and enable `LongPathsEnabled = 1`.
+pub fn enable_win32_long_paths(bak_dir: &Path, op_id: &str) -> Result<String, String> {
+    let bak_file = bak_dir.join(format!("{op_id}-longpaths.reg"));
+    if let Err(be) = export_hklm_subkey_backup(REG_FILESYSTEM_SUBKEY, &bak_file) {
+        return Err(format!("RegBackup LongPathsEnabled: {be}"));
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let fs_key = hklm
+        .open_subkey_with_flags(REG_FILESYSTEM_SUBKEY, KEY_READ | KEY_WRITE)
+        .map_err(|e| format!("Open FileSystem registry failed: {e}"))?;
+    fs_key
+        .set_value("LongPathsEnabled", &1u32)
+        .map(|()| format!("EnableLongPaths:1(bak={})", bak_file.display()))
+        .map_err(|e| format!("Set LongPathsEnabled: {e}"))
 }
 
 #[cfg(test)]

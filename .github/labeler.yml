@@ -15,6 +15,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/maint-analytics/**"
+          - "crates/maint-sessions/**"
 
 "area: cli":
   - changed-files:

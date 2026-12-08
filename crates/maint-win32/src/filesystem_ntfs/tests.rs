@@ -299,3 +299,76 @@ fn kernel_entry_size_resolution_handles_wof_allocation_and_nested_utf16_stack() 
         assert_eq!(st.physical_bytes, par.physical_bytes);
     }
 }
+
+#[test]
+fn posix_delete_rename_and_resilient_quarantine_handle_readonly_and_locks() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(td) = tempfile::tempdir() else {
+        return;
+    };
+    let ro_file = td.path().join("readonly_item.txt");
+    assert!(std::fs::write(&ro_file, b"readonly-payload").is_ok());
+    if let Ok(meta) = std::fs::metadata(&ro_file) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let _ = std::fs::set_permissions(&ro_file, perms);
+    }
+    let ro_renamed = td.path().join("readonly_renamed.txt");
+    assert!(rename_posix_or_std(&ro_file, &ro_renamed).is_ok());
+    assert!(!ro_file.exists());
+    assert!(ro_renamed.is_file());
+    assert!(delete_path_posix_or_clear_readonly(&ro_renamed).is_ok());
+    assert!(!ro_renamed.exists());
+
+    // Verify resilient quarantine transfers unlocked siblings even if one child is exclusively locked.
+    let src_dir = td.path().join("uv_cache_sim");
+    let dst_dir = td.path().join("quar_out");
+    assert!(std::fs::create_dir_all(&src_dir).is_ok());
+    let unlocked = src_dir.join("ok.bin");
+    let locked = src_dir.join("locked.bin");
+    assert!(std::fs::write(&unlocked, b"ok").is_ok());
+    assert!(std::fs::write(&locked, b"busy").is_ok());
+    let Ok(hold_lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked)
+    else {
+        return;
+    };
+    let rep = move_to_quarantine_resilient(&src_dir, &dst_dir);
+    assert!(rep.is_ok(), "resilient quarantine failed: {rep:?}");
+    if let Ok(r) = rep {
+        assert_eq!(r.moved_files, 1);
+        assert_eq!(r.skipped_locked.len(), 1);
+        assert!(dst_dir.join("ok.bin").is_file());
+        assert!(!unlocked.exists());
+        assert!(locked.is_file());
+    }
+    drop(hold_lock);
+}
+
+#[test]
+fn unbuffered_sequential_reader_matches_standard_read_on_unaligned_size() {
+    use std::io::Read;
+    let Ok(td) = tempfile::tempdir() else {
+        return;
+    };
+    let p = td.path().join("unaligned_1m.bin");
+    let len = 1_048_579usize; // 1 MiB + 3 bytes (not sector-aligned)
+    let mut expected = vec![0u8; len];
+    for (i, b) in expected.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) & 0xFF) as u8;
+    }
+    if std::fs::write(&p, &expected).is_err() {
+        return;
+    }
+    let reader = open_unbuffered_sequential_reader(&p);
+    assert!(reader.is_ok(), "unbuffered open failed: {reader:?}");
+    if let Ok(mut r) = reader {
+        let mut actual = Vec::with_capacity(len);
+        assert!(r.read_to_end(&mut actual).is_ok());
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+    }
+}

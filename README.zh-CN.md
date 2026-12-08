@@ -4,7 +4,7 @@
 >
 > **`Maint` 含义：** 既是系统维护（**Maintenance**）的工程简写，也代表 **M**achine-agnostic、**A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(前身仓库标识 `pc-maintenance-rs`)*。
 >
-> 最后验证：2026-12-08（`v0.28.0`）· **最新发布：** [`v0.28.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v0.28.0) · **[下载 `maint-v0.28.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-win64.zip)** · **[SHA256 校验文件](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/SHA256SUMS-v0.28.0.txt)** · **[CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-sbom.cdx.json)**
+> 最后验证：2026-12-09（`v0.29.0`）· **最新发布：** [`v0.29.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v0.29.0) · **[下载 `maint-v0.29.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.29.0/maint-v0.29.0-win64.zip)** · **[SHA256 校验文件](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.29.0/SHA256SUMS-v0.29.0.txt)** · **[CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.29.0/maint-v0.29.0-sbom.cdx.json)**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [文档中心](docs/README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 
@@ -89,9 +89,12 @@ flowchart LR
     Agent["人工 / Coding Agent / IDE"] -->|"JSON / JSONL / 语义退出码 / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
     Dev["维护者 / CI 流水线"] -->|"release / bench / changelog / git (dev-ops)"| DevCLI["maint-dev.exe"]
     subgraph Kernel["纯 Rust 核心工作区"]
-        CLI --> Analytics["maint-analytics<br/>窄域审计 / Zone AutoGC / Governor / 去重 / SQLite"]
+        CLI --> Analytics["maint-analytics<br/>窄域审计 / Zone AutoGC / Governor / 去重 / SSE 总线"]
         DevCLI --> CLI
+        Analytics --> Sessions["maint-sessions<br/>会话脱敏 / 蒸馏 / SQLite 台账 / .maintpack 金库"]
         Analytics --> Win32["maint-win32<br/>NT / MFT / USN / DXGI / PDH / COM / WOF / RM / VHDX / NVML"]
+        Sessions --> Win32
+        Sessions --> Core
         Analytics --> Core["maint-core<br/>SSOT 覆盖层 / ProbeIR / PrefixTrie / 对象池 / PAL"]
         Win32 --> Core
     end
@@ -194,7 +197,8 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 | :--- | :--- |
 | `crates/maint-core` | OS 无关 SSOT 配置层、`ConfigSnapshotCache<T>`、`RollingStore<T>`、`BoundedRing`/`BoundedTopK`/`BoundedLruCache`、`PathPrefixTrie`、`ProbeIR`、`pal::testing` |
 | `crates/maint-win32` | 原生 Win32/NT/MFT/USN/DXGI/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH 与共享 `daemon_rt` |
-| `crates/maint-analytics` | 窄域审计、4-Zone AutoGC、`RuntimeGovernor`、`memcache` OLS、`blake3`/ReFS 去重、多助手会话蒸馏、SQLite 台账 |
+| `crates/maint-sessions` | AI 会话脱敏/蒸馏、`usage-ledger` SQLite WAL + FTS5、多助手适配器、`.maintpack` 压缩金库与 SQLite 维护 |
+| `crates/maint-analytics` | 窄域审计、4-Zone AutoGC、`RuntimeGovernor`、`memcache` OLS、`blake3`/ReFS 去重与 SSE 开放总线（重导出 `maint-sessions`） |
 | `crates/maint-cli` | 生产二进制 `maint.exe`（维护、`uac-batch`、`deploy`、`verify-prod`、`mcp-serve`）+ 开发二进制 `maint-dev.exe`（`release`/`bench`/`changelog`/`git`） |
 | `crates/maintd-user` | 无窗口 Medium-IL 守护进程（`3s`/`9s` 自适应看护、`EcoQoS` Governor、生命周期状态机） |
 | `crates/maintd-sys` | 无窗口 High-IL 守护进程（可选代理监管、`NotifyIpInterfaceChange` DoH 守卫、`LockFreeRing` 遥测） |

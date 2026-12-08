@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/maint-core",
     "crates/maint-win32",
+    "crates/maint-sessions",
     "crates/maint-analytics",
     "crates/maint-cli",
     "crates/maintd-user",
@@ -37,6 +38,7 @@ unimplemented = "deny"
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }
 maint-win32 = { path = "crates/maint-win32" }
+maint-sessions = { path = "crates/maint-sessions", default-features = false }
 maint-analytics = { path = "crates/maint-analytics", default-features = false }
 
 anyhow = "1.0"
@@ -72,6 +74,14 @@ opt-level = 2
 [profile.dev.package.flate2]
 opt-level = 2
 [profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.blake3]
+opt-level = 2
+[profile.dev.package.zstd]
+opt-level = 2
+[profile.dev.package.aho-corasick]
+opt-level = 2
+[profile.dev.package.memchr]
 opt-level = 2
 
 [profile.release]

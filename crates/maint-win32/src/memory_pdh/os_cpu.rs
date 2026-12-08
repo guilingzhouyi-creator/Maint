@@ -498,6 +498,137 @@ fn enable_profile_single_process_privilege() -> bool {
     })
 }
 
+/// Aggregated mean CPU time counters across all logical processors (`NtQuerySystemInformation(8)`),
+/// expressed in 100-nanosecond ticks matching PDH `_Total` semantics alongside current FILETIME `ts_100ns`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NtCpuPerfTotals {
+    pub ts_100ns: u64,
+    pub idle_100ns: i64,
+    pub priv_100ns: i64,
+    pub int_100ns: i64,
+    pub dpc_100ns: i64,
+    pub cpu_count: usize,
+}
+
+/// Query per-logical-CPU idle/privileged/interrupt/DPC ticks via
+/// `NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8)` in a single syscall.
+#[must_use]
+pub fn query_cpu_perf_nt() -> Option<NtCpuPerfTotals> {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    };
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
+
+    let mut ft = FILETIME::default();
+    // SAFETY: `ft` is valid stack storage for current UTC FILETIME (100ns ticks).
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    let ts_100ns = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+
+    let mut buf = [SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 256];
+    let max_bytes = std::mem::size_of_val(&buf) as u32;
+    let mut ret_len = 0u32;
+    // SAFETY: `buf` is contiguous writable array for up to 256 logical CPUs; `ret_len` receives written bytes.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemProcessorPerformanceInformation,
+            buf.as_mut_ptr().cast(),
+            max_bytes,
+            &mut ret_len,
+        )
+    };
+    let elem_sz = std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
+    if status != crate::constants::NT_STATUS_SUCCESS || (ret_len as usize) < elem_sz {
+        return None;
+    }
+    let count = ((ret_len as usize) / elem_sz).min(buf.len());
+    if count == 0 {
+        return None;
+    }
+    let (mut sum_idle, mut sum_priv, mut sum_dpc, mut sum_int) = (0i128, 0i128, 0i128, 0i128);
+    for cpu in &buf[..count] {
+        let idle = i128::from(cpu.IdleTime);
+        let kernel_excl_idle = i128::from(cpu.KernelTime).saturating_sub(idle).max(0);
+        sum_idle += idle;
+        sum_priv += kernel_excl_idle;
+        sum_dpc += i128::from(cpu.Reserved1[0]);
+        sum_int += i128::from(cpu.Reserved1[1]);
+    }
+    let n = count as i128;
+    Some(NtCpuPerfTotals {
+        ts_100ns,
+        idle_100ns: i64::try_from(sum_idle / n).unwrap_or(i64::MAX),
+        priv_100ns: i64::try_from(sum_priv / n).unwrap_or(i64::MAX),
+        int_100ns: i64::try_from(sum_int / n).unwrap_or(i64::MAX),
+        dpc_100ns: i64::try_from(sum_dpc / n).unwrap_or(i64::MAX),
+        cpu_count: count,
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawMemoryCombineInfoEx {
+    handle: usize,
+    pages_combined: usize,
+    flags: u32,
+}
+
+/// Request non-destructive physical page deduplication (`SystemCombinePhysicalMemoryInformation = 130`)
+/// via `NtSetSystemInformation`. Requires `SeProfileSingleProcessPrivilege`; returns `Ok(None)` when unprivileged/unsupported.
+pub fn combine_physical_memory_pages() -> Result<Option<u64>> {
+    use crate::constants::{NT_STATUS_SUCCESS, SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION_CLASS};
+    type NtSetSysInfoMutFn = unsafe extern "system" fn(i32, *mut core::ffi::c_void, u32) -> i32;
+    struct NtSetSysHolder {
+        _lib: libloading::Library,
+        func: NtSetSysInfoMutFn,
+    }
+    static NT_SET_SYS_COMBINE: OnceLock<
+        std::result::Result<NtSetSysHolder, (&'static str, u32, String)>,
+    > = OnceLock::new();
+
+    if !enable_profile_single_process_privilege() {
+        return Ok(None);
+    }
+    let holder = NT_SET_SYS_COMBINE
+        .get_or_init(|| {
+            // SAFETY: `ntdll.dll` stays resident for process lifetime.
+            let lib = unsafe { libloading::Library::new("ntdll.dll") }
+                .map_err(|e| ("LoadLibrary(ntdll.dll)", 126u32, e.to_string()))?;
+            let sym = unsafe { lib.get::<NtSetSysInfoMutFn>(b"NtSetSystemInformation\0") }
+                .map_err(|e| {
+                    (
+                        "GetProcAddress(NtSetSystemInformation)",
+                        127u32,
+                        e.to_string(),
+                    )
+                })?;
+            let func = *sym;
+            Ok(NtSetSysHolder { _lib: lib, func })
+        })
+        .as_ref()
+        .map_err(|(api, code, detail)| MaintError::Win32 {
+            api,
+            code: *code,
+            detail: detail.clone(),
+        })?;
+
+    let mut info = RawMemoryCombineInfoEx::default();
+    // SAFETY: `info` is `#[repr(C)]` matching `MEMORY_COMBINE_INFORMATION_EX`.
+    let status = unsafe {
+        (holder.func)(
+            SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION_CLASS,
+            (&raw mut info).cast(),
+            std::mem::size_of::<RawMemoryCombineInfoEx>() as u32,
+        )
+    };
+    if status == NT_STATUS_SUCCESS {
+        Ok(Some(info.pages_combined as u64))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Purge only the **Low-Priority** Standby page list (`MemoryPurgeLowPriorityStandbyList = 5`) via `NtSetSystemInformation`.
 /// Requires `SeProfileSingleProcessPrivilege` (typically Administrator/SYSTEM); returns `Ok(false)` on insufficient privilege.
 pub fn purge_low_priority_standby_list() -> Result<bool> {
@@ -855,5 +986,17 @@ mod tests {
         if let Some(lists) = query_system_memory_lists() {
             assert!(lists.standby_total_gb >= 0.0);
         }
+    }
+
+    #[test]
+    fn query_cpu_perf_nt_and_combine_memory_pages_behave_safely() {
+        let cpu = query_cpu_perf_nt();
+        assert!(cpu.is_some());
+        if let Some(c) = cpu {
+            assert!(c.cpu_count >= 1);
+            assert!(c.ts_100ns > 0);
+        }
+        let comb = combine_physical_memory_pages();
+        assert!(comb.is_ok());
     }
 }

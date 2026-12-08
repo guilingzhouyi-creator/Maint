@@ -6,7 +6,10 @@ use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::{get_physical_file_size, query_file_sparse_flag};
 use maint_win32::memory_pdh::round_n;
 use maint_win32::os_env::{decode_win_cli_bytes, hidden_command};
-use maint_win32::reg_helpers::export_hklm_subkey_backup;
+use maint_win32::reg_helpers::{
+    apply_memory_mgmt_and_hiberboot_tuning, enable_win32_long_paths,
+    prune_dead_hklm_uninstall_subkey,
+};
 use maint_win32::sys_info::query_defender_telemetry;
 use maint_win32::win_tasks::{delete_scheduled_task, set_scheduled_task_enabled};
 use maint_win32::wmi_storage::{
@@ -15,8 +18,6 @@ use maint_win32::wmi_storage::{
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
-use winreg::RegKey;
 
 pub(super) fn is_valid_msi_guid(s: &str) -> bool {
     let b = s.trim().as_bytes();
@@ -86,38 +87,11 @@ pub(super) fn apply_task_and_msi_actions(
         }
     }
     if !plan.prune_dead_hklm.is_empty() {
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let bak_dir = maint_core::OutPaths::new(out_dir).reg_backups_dir();
         for (idx, sub) in plan.prune_dead_hklm.iter().enumerate() {
-            let allow_u1 = format!(r"{}\", maint_win32::constants::REG_UNINSTALL_SUBKEY);
-            let allow_u2 = format!(r"{}\", maint_win32::constants::REG_UNINSTALL_WOW64_SUBKEY);
-            if sub.starts_with(&allow_u1) || sub.starts_with(&allow_u2) {
-                let safe_leaf = sub
-                    .rsplit('\\')
-                    .next()
-                    .unwrap_or("key")
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect::<String>();
-                let bak_file = bak_dir.join(format!("{}-{idx}-{safe_leaf}.reg", plan.op_id));
-                if let Err(be) = export_hklm_subkey_backup(sub, &bak_file) {
-                    errors.push(format!("RegBackup {sub}: {be}"));
-                    continue;
-                }
-                match hklm.delete_subkey_all(sub) {
-                    Ok(()) => {
-                        executed.push(format!("PruneDeadHklm:{sub}(bak={})", bak_file.display()))
-                    }
-                    Err(e) => errors.push(format!("PruneDeadHklm {sub}: {e}")),
-                }
-            } else {
-                errors.push(format!("Disallowed HKLM uninstall path: {sub}"));
+            match prune_dead_hklm_uninstall_subkey(sub, &bak_dir, &plan.op_id, idx) {
+                Ok(msg) => executed.push(msg),
+                Err(msg) => errors.push(msg),
             }
         }
     }
@@ -236,40 +210,9 @@ pub(super) fn apply_system_tuning(
     }
 
     if plan.tune_memory_agent || plan.system_hygiene {
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        let mut mm_reg_val = Value::Null;
-        match hklm.open_subkey_with_flags(
-            maint_win32::constants::REG_MEMORY_MGMT_SUBKEY,
-            KEY_READ | KEY_WRITE,
-        ) {
-            Ok(mm) => {
-                let dpe = u32::from(policy.system_tuning.disable_paging_executive);
-                if let Err(e) = mm.set_value("DisablePagingExecutive", &dpe) {
-                    errors.push(format!("Set DisablePagingExecutive: {e}"));
-                }
-                if let Err(e) = mm.set_value("LargeSystemCache", &0u32) {
-                    errors.push(format!("Set LargeSystemCache: {e}"));
-                }
-                mm_reg_val = json!({
-                    "disablePagingExecutive": mm.get_value::<u32, _>("DisablePagingExecutive").ok(),
-                    "largeSystemCache": mm.get_value::<u32, _>("LargeSystemCache").ok(),
-                    "clearPageFileAtShutdown": mm.get_value::<u32, _>("ClearPageFileAtShutdown").ok(),
-                    "pagingFiles": mm.get_value::<Vec<String>, _>("PagingFiles").unwrap_or_default(),
-                });
-            }
-            Err(e) => errors.push(format!("Open Memory Management registry failed: {e}")),
-        }
-        match hklm.open_subkey_with_flags(
-            maint_win32::constants::REG_SESSION_POWER_SUBKEY,
-            KEY_READ | KEY_WRITE,
-        ) {
-            Ok(pwr) => {
-                if let Err(e) = pwr.set_value("HiberbootEnabled", &0u32) {
-                    errors.push(format!("Set HiberbootEnabled: {e}"));
-                }
-            }
-            Err(e) => errors.push(format!("Open Power registry failed: {e}")),
-        }
+        let (mm_reg_val, mut reg_errs) =
+            apply_memory_mgmt_and_hiberboot_tuning(policy.system_tuning.disable_paging_executive);
+        errors.append(&mut reg_errs);
         if plan.tune_memory_agent {
             let mm_agent_val = query_mmagent_status();
             if let Some(m) = snap_obj.as_object_mut() {
@@ -297,27 +240,10 @@ pub(super) fn apply_system_tuning(
     }
 
     if plan.enable_long_paths {
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let bak_dir = maint_core::OutPaths::new(out_dir).reg_backups_dir();
-        let bak_file = bak_dir.join(format!("{}-longpaths.reg", plan.op_id));
-        if let Err(be) =
-            export_hklm_subkey_backup(maint_win32::constants::REG_FILESYSTEM_SUBKEY, &bak_file)
-        {
-            errors.push(format!("RegBackup LongPathsEnabled: {be}"));
-        } else {
-            match hklm.open_subkey_with_flags(
-                maint_win32::constants::REG_FILESYSTEM_SUBKEY,
-                KEY_READ | KEY_WRITE,
-            ) {
-                Ok(fs_key) => {
-                    if let Err(e) = fs_key.set_value("LongPathsEnabled", &1u32) {
-                        errors.push(format!("Set LongPathsEnabled: {e}"));
-                    } else {
-                        executed.push(format!("EnableLongPaths:1(bak={})", bak_file.display()));
-                    }
-                }
-                Err(e) => errors.push(format!("Open FileSystem registry failed: {e}")),
-            }
+        match enable_win32_long_paths(&bak_dir, &plan.op_id) {
+            Ok(msg) => executed.push(msg),
+            Err(msg) => errors.push(msg),
         }
     }
 

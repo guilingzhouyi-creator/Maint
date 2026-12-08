@@ -33,14 +33,15 @@
 ### Crate Dependency DAG
 
 ```text
-maint-core  <───  maint-win32  <───  maint-analytics  <───  maint-cli (maint + maint-dev)
-    ▲                                       ▲
-    └──────── maintd-sys ───────────────────┴──── maintd-user
+maint-core  <───  maint-win32  <───  maint-sessions  <───  maint-analytics  <───  maint-cli (maint + maint-dev)
+    ▲                                                               ▲
+    └──────── maintd-sys ───────────────────────────────────────────┴──── maintd-user
 ```
 
 - **Editing OS-agnostic logic, SSOT structs, generics, pools, or `ProbeIR`?** Look in `crates/maint-core/src/`.
 - **Editing Windows APIs, IOCTLs, PDH, WMI, MFT/USN, WOF, VHDX, or SIMD UTF-16?** Look in `crates/maint-win32/src/`.
-- **Editing audit rules, `22` `CON-*` constraints, AutoGC zones, Governor, dedup, or SQLite distillation?** Look in `crates/maint-analytics/src/`.
+- **Editing AI session redaction/distillation, `usage-ledger`, multi-agent adapters, or `.maintpack` archives?** Look in `crates/maint-sessions/src/`.
+- **Editing audit rules, `22` `CON-*` constraints, AutoGC zones, Governor, or dedup?** Look in `crates/maint-analytics/src/`.
 - **Editing CLI flags, MCP tools (`mcp_server.rs`), `uac-batch`, `deploy`, `verify-prod`, or `release`/`bench`?** Look in `crates/maint-cli/src/`.
 
 ---

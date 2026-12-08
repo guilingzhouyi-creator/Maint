@@ -10,12 +10,12 @@ use crate::sessions_core::{
     infer_workspace_from_texts_with, redact_secret_text, SubagentDescriptorMeta, WorkspaceNormCfg,
     DISTILL_SCHEMA_VERSION,
 };
-use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
 use maint_core::config::AgentStorageGovCfg;
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
+use maint_core::{val_f64, val_str};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -330,9 +330,7 @@ pub fn collect_antigravity_family(
     };
 
     let scanned: Vec<ScannedUuid> = if all_uuids.len() >= 24 {
-        crate::compute_guard::run_in_default_bounded_pool(|| {
-            all_uuids.par_iter().map(scan_one).collect()
-        })
+        crate::pool::run_in_default_bounded_pool(|| all_uuids.par_iter().map(scan_one).collect())
     } else {
         all_uuids.iter().map(scan_one).collect()
     };

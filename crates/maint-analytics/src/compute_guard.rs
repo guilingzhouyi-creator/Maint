@@ -4,11 +4,12 @@
 use maint_core::config::HardwareGuardCfg;
 use maint_win32::{
     query_max_nvme_temp_c_cached, query_power_and_idle_status, set_global_simd_mode,
-    snapshot_processes_soa, update_win32_scan_hints, BackgroundThreadPriorityGuard,
-    PowerAndIdleStatus,
+    snapshot_processes_soa, update_win32_scan_hints, PowerAndIdleStatus,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+
+pub use maint_sessions::pool::{
+    active_guard_pool_hints, run_in_bounded_pool, run_in_default_bounded_pool,
+};
 
 #[derive(Debug, Clone)]
 pub struct HardwareGuardEval {
@@ -23,17 +24,6 @@ pub struct HardwareGuardEval {
     pub fullscreen: bool,
     pub active_build: bool,
     pub active_user_input: bool,
-}
-
-static ACTIVE_SCAN_THREADS: AtomicUsize = AtomicUsize::new(4);
-static ACTIVE_BG_PRIORITY: AtomicBool = AtomicBool::new(true);
-
-#[must_use]
-pub fn active_guard_pool_hints() -> (usize, bool) {
-    (
-        ACTIVE_SCAN_THREADS.load(Ordering::Relaxed).max(1),
-        ACTIVE_BG_PRIORITY.load(Ordering::Relaxed),
-    )
 }
 
 #[must_use]
@@ -194,8 +184,7 @@ pub fn evaluate_hardware_guard_with_mode(
         force_ignore,
         is_emergency_red,
     );
-    ACTIVE_SCAN_THREADS.store(eval.effective_threads, Ordering::Relaxed);
-    ACTIVE_BG_PRIORITY.store(eval.background_io_priority, Ordering::Relaxed);
+    maint_sessions::pool::set_guard_pool_hints(eval.effective_threads, eval.background_io_priority);
     update_win32_scan_hints(eval.effective_threads, eval.background_io_priority);
     eval
 }
@@ -241,64 +230,6 @@ pub fn evaluate_hardware_guard(
         is_emergency_red,
         HardwareGuardMode::FullThermal,
     )
-}
-
-type PoolCacheMap = Mutex<maint_core::FastHashMap<(usize, bool), Arc<rayon::ThreadPool>>>;
-
-fn bounded_pools() -> &'static PoolCacheMap {
-    static POOLS: OnceLock<PoolCacheMap> = OnceLock::new();
-    POOLS.get_or_init(|| Mutex::new(Default::default()))
-}
-
-/// Run parallel Rayon work inside a cached bounded worker pool (`1..=8` threads), optionally setting `THREAD_MODE_BACKGROUND_BEGIN`.
-pub fn run_in_bounded_pool<R: Send>(
-    threads: usize,
-    bg_priority: bool,
-    f: impl FnOnce() -> R + Send,
-) -> R {
-    let clamped = threads.clamp(1, 8);
-    if clamped <= 1 {
-        let _bg = BackgroundThreadPriorityGuard::enter(bg_priority);
-        return f();
-    }
-    let cached = bounded_pools()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&(clamped, bg_priority)).cloned());
-    let pool_opt = if let Some(p) = cached {
-        Some(p)
-    } else {
-        let mut builder = rayon::ThreadPoolBuilder::new()
-            .num_threads(clamped)
-            .thread_name(move |idx| format!("maint-hwg-{clamped}-{idx}"));
-        if bg_priority {
-            builder = builder.start_handler(|_| {
-                // Keep dedicated background pool worker threads in `THREAD_MODE_BACKGROUND_BEGIN` across their lifetime.
-                std::mem::forget(BackgroundThreadPriorityGuard::enter(true));
-            });
-        }
-        builder.build().ok().map(|built| {
-            let arc = Arc::new(built);
-            if let Ok(mut g) = bounded_pools().lock() {
-                if g.len() < 16 {
-                    g.insert((clamped, bg_priority), Arc::clone(&arc));
-                }
-            }
-            arc
-        })
-    };
-    if let Some(pool) = pool_opt {
-        pool.install(f)
-    } else {
-        let _bg = BackgroundThreadPriorityGuard::enter(bg_priority);
-        f()
-    }
-}
-
-/// Run parallel Rayon work using the most recently evaluated `HardwareGuard` pool limits (`4` threads, background I/O by default).
-pub fn run_in_default_bounded_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    let (threads, bg_priority) = active_guard_pool_hints();
-    run_in_bounded_pool(threads, bg_priority, f)
 }
 
 #[cfg(test)]

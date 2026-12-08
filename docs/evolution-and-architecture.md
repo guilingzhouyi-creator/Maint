@@ -25,13 +25,14 @@ flowchart TB
     P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48
 ```
 
-### 6-Crate Workspace Boundary
+### 7-Crate Workspace Boundary
 
 | Crate | Layer Role | Dependencies |
 | :--- | :--- | :--- |
 | `maint-core` | OS-agnostic SSOT schemas, `Policy`, `PathPrefixTrie`, `ObjectPool`, SQLite ledger | Pure Rust std |
 | `maint-win32` | Native Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI primitives | `maint-core` |
-| `maint-analytics` | Rule engines, `22` `CON-*`, AutoGC, `dedup`, `discovery`, `docs-verify` | `maint-core`, `maint-win32` |
+| `maint-sessions` | Session redaction/distillation, `usage-ledger`, multi-agent adapters, `.maintpack` vault | `maint-core`, `maint-win32` |
+| `maint-analytics` | Rule engines, `22` `CON-*`, AutoGC, `dedup`, `discovery`, `docs-verify` | `maint-core`, `maint-win32`, `maint-sessions` |
 | `maint-cli` | Production `maint.exe` + MCP server (`--features dev-ops` builds `maint-dev.exe`) | `maint-analytics` |
 | `maintd-user` / `maintd-sys` | Windowless Medium-IL & High-IL background daemons + Task trampolines | `maint-core` .. `maint-analytics` |
 

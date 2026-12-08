@@ -1,0 +1,756 @@
+use super::ct_eq_bytes;
+use super::sse::serve_sse_stream;
+use super::PushRuntimeState;
+use crate::telemetry_digest::{
+    build_otlp_metrics_json, build_telemetry_asyncapi_3_0_with, build_telemetry_digest_report,
+    build_telemetry_json_schema_2020_12, read_latest_push_seq, render_openmetrics_1_0,
+    wire_standards, DigestWindowQuery, QuantitativeCurve,
+};
+use maint_core::config::TelemetryDigestCfg;
+use maint_core::store::RollingStore;
+use maint_core::sync::read_json_no_bom;
+use maint_core::{HomePaths, OutPaths};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_HTTP_HDR_BYTES: usize = 16 * 1024;
+
+fn parse_query_param(target: &str, key: &str) -> Option<String> {
+    let (_, qs) = target.split_once('?')?;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(maint_core::percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn parse_query_bool(target: &str, key: &str) -> Option<bool> {
+    parse_query_param(target, key).map(|v| {
+        let low = v.trim().to_ascii_lowercase();
+        !matches!(low.as_str(), "" | "0" | "false" | "no" | "off")
+    })
+}
+
+fn parse_sse_type_filters(target: &str) -> Vec<String> {
+    let Some(raw) = parse_query_param(target, "types") else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+/// Filter [`QuantitativeCurve`] items by domain identifier (`disk_gc`, `memory_cache`, `audit_health`, `ai_sessions`).
+#[must_use]
+pub fn filter_curves_by_domain(
+    curves: &[QuantitativeCurve],
+    domain: Option<&str>,
+) -> Vec<QuantitativeCurve> {
+    let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return curves.to_vec();
+    };
+    curves
+        .iter()
+        .filter(|c| c.domain.eq_ignore_ascii_case(dom))
+        .cloned()
+        .collect()
+}
+
+/// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
+#[must_use]
+pub fn build_open_bus_discovery_payload(
+    main_dir: &Path,
+    out_dir: &Path,
+    cfg: &TelemetryDigestCfg,
+    live_endpoint: Option<&str>,
+    live_pipe: Option<&str>,
+) -> Value {
+    let outp = OutPaths::new(out_dir);
+    let configured_ep = format!(
+        "http://{}:{}",
+        cfg.push.resolved_bind_addr(),
+        cfg.push.sse_port
+    );
+    let configured_pipe = cfg.push.resolved_pipe_name().to_owned();
+    let seq = read_latest_push_seq(out_dir);
+    let token_p = outp.telemetry_push_token_file();
+    let base_url = live_endpoint.unwrap_or(&configured_ep);
+    json!({
+        "ok": true,
+        "schemaVersion": "1.0",
+        "maintHome": main_dir.display().to_string(),
+        "outDir": out_dir.display().to_string(),
+        "enabled": cfg.enabled,
+        "sseEnabled": cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled,
+        "namedPipeEnabled": cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled,
+        "endpoint": live_endpoint,
+        "configuredEndpoint": configured_ep,
+        "pipeName": live_pipe,
+        "configuredPipeName": configured_pipe,
+        "latestSeq": seq,
+        "protocols": [
+            "cloudevents/1.0",
+            "openmetrics/1.0",
+            "otlp-http-json/1.0",
+            "json-schema/2020-12",
+            "asyncapi/3.0",
+            "mcp/2025-11-25"
+        ],
+        "auth": {
+            "bearerRequired": cfg.push.sse_require_bearer,
+            "tokenFile": token_p.display().to_string(),
+            "tokenFileExists": token_p.is_file(),
+            "loopbackCorsOnly": true,
+            "methods": ["GET", "OPTIONS"]
+        },
+        "routes": {
+            "health": format!("{base_url}/v1/telemetry/health"),
+            "discovery": format!("{base_url}/v1/telemetry/discovery"),
+            "snapshot": format!("{base_url}/v1/telemetry/snapshot{{?window,bucket,days,hours}}"),
+            "series": format!("{base_url}/v1/telemetry/series{{?window,bucket,domain}}"),
+            "streamSse": format!("{base_url}/v1/telemetry/stream{{?lastEventId,types,includeSnapshot}}"),
+            "schema": format!("{base_url}/v1/telemetry/schema"),
+            "asyncapi": format!("{base_url}/v1/telemetry/asyncapi"),
+            "openmetrics": format!("{base_url}/metrics"),
+            "otlpMetrics": format!("{base_url}/v1/otlp/metrics"),
+            "runtimeDaemons": format!("{base_url}/v1/runtime/daemons"),
+            "runtimeCapabilities": format!("{base_url}/v1/runtime/capabilities"),
+            "reportsAuditLatest": format!("{base_url}/v1/reports/audit-latest"),
+            "reportsMemcache": format!("{base_url}/v1/reports/memcache{{?hours}}"),
+            "reportsGcTrend": format!("{base_url}/v1/reports/gc-trend"),
+            "reportsAuditHistory": format!("{base_url}/v1/reports/audit-history{{?limit}}"),
+            "reportsLogs": format!("{base_url}/v1/reports/logs{{?hours,domain,level,component,opId,traceId,compact}}"),
+            "logsHealth": format!("{base_url}/v1/logs/health"),
+            "otlpLogs": format!("{base_url}/v1/otlp/logs{{?hours,limit}}")
+        },
+        "mcpResources": [
+            "maint://runtime/daemons",
+            "maint://config/capabilities",
+            "maint://config/catalog",
+            "maint://reports/audit-latest",
+            "maint://reports/autogc-latest",
+            "maint://reports/memcache",
+            "maint://reports/gc-trend",
+            "maint://reports/audit-history",
+            "maint://reports/logs",
+            "maint://logs/health",
+            "maint://telemetry/endpoints",
+            "maint://telemetry/snapshot",
+            "maint://telemetry/series",
+            "maint://telemetry/openmetrics",
+            "maint://telemetry/otlp-metrics",
+            "maint://telemetry/push-stream",
+            "maint://telemetry/schema",
+            "maint://telemetry/asyncapi"
+        ],
+        "cloudEventTypes": [
+            "dev.maint.telemetry.connected.v1",
+            "dev.maint.telemetry.digest.ready.v1",
+            "dev.maint.telemetry.audit.completed.v1",
+            "dev.maint.telemetry.gc.completed.v1",
+            "dev.maint.telemetry.config.reloaded.v1",
+            "dev.maint.telemetry.log.alert.v1"
+        ],
+        "enableHint": "maint config patch --target policy --pointer /telemetry_digest/push/sse_enabled --json-value true --approve"
+    })
+}
+
+#[must_use]
+pub fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
+    DigestWindowQuery {
+        preset: parse_query_param(target, "window"),
+        days: parse_query_param(target, "days").and_then(|s| s.parse::<f64>().ok()),
+        hours: parse_query_param(target, "hours").and_then(|s| s.parse::<i64>().ok()),
+        from_utc: parse_query_param(target, "fromUtc"),
+        to_utc: parse_query_param(target, "toUtc"),
+        bucket: parse_query_param(target, "bucket"),
+        tz_offset_minutes: parse_query_param(target, "tzOffsetMinutes")
+            .and_then(|s| s.parse::<i32>().ok()),
+        week_start_day: parse_query_param(target, "weekStartDay"),
+    }
+}
+
+fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut acc = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_HTTP_HDR_BYTES.saturating_sub(acc.len()));
+                acc.extend_from_slice(&chunk[..take]);
+                if acc.windows(4).any(|w| w == b"\r\n\r\n")
+                    || acc.windows(2).any(|w| w == b"\n\n")
+                    || acc.len() >= MAX_HTTP_HDR_BYTES
+                {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+    (!acc.is_empty()).then(|| String::from_utf8_lossy(&acc).into_owned())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let low = origin.trim().to_ascii_lowercase();
+    low.starts_with("http://127.0.0.1")
+        || low.starts_with("http://localhost")
+        || low.starts_with("http://[::1]")
+}
+
+pub(super) fn handle_http_conn(
+    mut stream: TcpStream,
+    shared: Arc<PushRuntimeState>,
+    stop: Arc<AtomicBool>,
+) {
+    struct HttpConnGuard(Arc<PushRuntimeState>);
+    impl Drop for HttpConnGuard {
+        fn drop(&mut self) {
+            self.0.active_http_conns.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let _conn_guard = HttpConnGuard(Arc::clone(&shared));
+    // Windows Winsock accepted sockets inherit listener non-blocking mode; restore blocking before setting timeouts to avoid a 100% CPU WouldBlock spin.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Some(req_txt) = read_http_request_head(&mut stream) else {
+        return;
+    };
+    let mut lines = req_txt.lines();
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    let mut auth_header: Option<String> = None;
+    let mut last_event_id: Option<u64> = None;
+    let mut origin_header: Option<String> = None;
+    for ln in lines {
+        if ln.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = ln.split_once(':') {
+            if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("last-event-id") {
+                last_event_id = v.trim().parse::<u64>().ok();
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.trim().to_owned());
+            }
+        }
+    }
+    let cors_origin = origin_header.as_deref().filter(|o| is_loopback_origin(o));
+
+    if method == "OPTIONS" {
+        write_http_response(
+            &mut stream,
+            "204 No Content",
+            "text/plain",
+            b"",
+            cors_origin,
+        );
+        return;
+    }
+    if method != "GET" {
+        write_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"ok":false,"error":"method_not_allowed"}"#,
+            cors_origin,
+        );
+        return;
+    }
+    if last_event_id.is_none() {
+        last_event_id =
+            parse_query_param(target, "lastEventId").and_then(|s| s.trim().parse::<u64>().ok());
+    }
+
+    let cfg_snap = shared.cfg.read().map(|c| c.clone()).unwrap_or_default();
+    if cfg_snap.push.sse_require_bearer {
+        let expected = format!("Bearer {}", shared.bearer_token);
+        let authorized = auth_header
+            .as_deref()
+            .is_some_and(|hdr| ct_eq_bytes(hdr.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                br#"{"ok":false,"error":"unauthorized"}"#,
+                cors_origin,
+            );
+            return;
+        }
+    }
+
+    let path = target.split('?').next().unwrap_or("/");
+    if !cfg_snap.enabled && path != "/v1/telemetry/health" {
+        write_http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "application/json; charset=utf-8",
+            br#"{"ok":false,"error":"telemetry_digest_disabled"}"#,
+            cors_origin,
+        );
+        return;
+    }
+
+    match path {
+        "/v1/telemetry/health" => {
+            let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+            let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+            let outp = OutPaths::new(&shared.out_dir);
+            let payload = json!({
+                "ok": true,
+                "enabled": cfg_snap.enabled,
+                "schema": "maint.telemetry.open_bus.v1",
+                "protocols": [
+                    "cloudevents/1.0",
+                    "openmetrics/1.0",
+                    "otlp-http-json/1.0",
+                    "json-schema/2020-12",
+                    "asyncapi/3.0"
+                ],
+                "seq": shared.latest_seq.load(Ordering::Relaxed),
+                "endpoint": ep,
+                "pipeName": pipe,
+                "sseRequireBearer": cfg_snap.push.sse_require_bearer,
+                "tokenFile": outp.telemetry_push_token_file().display().to_string(),
+                "discoveryPath": "/v1/telemetry/discovery",
+                "runtimeStatusPath": "/v1/runtime/daemons",
+            });
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/telemetry/discovery" => {
+            let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+            let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+            let payload = build_open_bus_discovery_payload(
+                &shared.main_dir,
+                &shared.out_dir,
+                &cfg_snap,
+                ep.as_deref(),
+                pipe.as_deref(),
+            );
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/metrics" => {
+            if !cfg_snap.openmetrics_enabled {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"ok":false,"error":"openmetrics_disabled"}"#,
+                    cors_origin,
+                );
+                return;
+            }
+            let q = parse_digest_window_query(target);
+            match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
+            {
+                Ok(built) => {
+                    let body = render_openmetrics_1_0(&built.digest).into_bytes();
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": e.to_string() }),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/otlp/metrics" => {
+            if !cfg_snap.otlp_http_json_enabled {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"ok":false,"error":"otlp_disabled"}"#,
+                    cors_origin,
+                );
+                return;
+            }
+            let q = parse_digest_window_query(target);
+            match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
+            {
+                Ok(built) => write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &build_otlp_metrics_json(&built.digest),
+                    cors_origin,
+                ),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": e.to_string() }),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/telemetry/schema" => {
+            if !cfg_snap.schema_discovery_enabled {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"ok":false,"error":"schema_discovery_disabled"}"#,
+                    cors_origin,
+                );
+                return;
+            }
+            let body =
+                serde_json::to_vec(&build_telemetry_json_schema_2020_12()).unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/schema+json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/telemetry/asyncapi" => {
+            if !cfg_snap.schema_discovery_enabled {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"ok":false,"error":"schema_discovery_disabled"}"#,
+                    cors_origin,
+                );
+                return;
+            }
+            let live_ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+            let fallback_ep = format!(
+                "{}:{}",
+                cfg_snap.push.resolved_bind_addr(),
+                cfg_snap.push.sse_port
+            );
+            let live_pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+            let pipe = live_pipe
+                .as_deref()
+                .unwrap_or_else(|| cfg_snap.push.resolved_pipe_name());
+            let body =
+                build_telemetry_asyncapi_3_0_with(live_ep.as_deref().unwrap_or(&fallback_ep), pipe)
+                    .into_bytes();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/yaml; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/telemetry/snapshot" | "/v1/telemetry/series" => {
+            let q = parse_digest_window_query(target);
+            let domain_filter = parse_query_param(target, "domain");
+            match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
+            {
+                Ok(built) => {
+                    if path == "/v1/telemetry/series" {
+                        let filtered =
+                            filter_curves_by_domain(&built.digest.curves, domain_filter.as_deref());
+                        write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            &json!({
+                                "ok": true,
+                                "schemaVersion": built.digest.schema_version,
+                                "generatedAtUtc": built.digest.generated_at_utc,
+                                "domainFilter": domain_filter,
+                                "window": built.digest.window,
+                                "kpis": built.digest.kpis,
+                                "series": filtered,
+                            }),
+                            cors_origin,
+                        );
+                    } else {
+                        write_json_response(&mut stream, "200 OK", &built.digest, cors_origin);
+                    }
+                }
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": e.to_string() }),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/runtime/daemons" => {
+            let payload =
+                maint_win32::build_daemon_status_payload(&shared.main_dir, &shared.out_dir);
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/runtime/capabilities" => {
+            let cap =
+                crate::discovery::probe_capabilities(Some(&shared.main_dir), Some(&shared.out_dir));
+            let hp = HomePaths::new(&shared.main_dir);
+            let payload = json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "maintHome": shared.main_dir.display().to_string(),
+                "outDir": shared.out_dir.display().to_string(),
+                "capabilities": cap,
+                "configsPresent": {
+                    "policy": hp.policy().is_file(),
+                    "policyLocal": hp.policy_local().is_file(),
+                    "loggingPolicy": hp.logging_policy().is_file(),
+                    "ports": hp.ports_config().is_file(),
+                    "agentCatalog": hp.agent_catalog().is_file(),
+                    "governanceMatrix": hp.governance_matrix().is_file(),
+                    "elevationRegistry": hp.elevation_registry().is_file(),
+                }
+            });
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/reports/audit-latest" => {
+            let audit_p = OutPaths::new(&shared.out_dir).audit_latest_json();
+            match read_json_no_bom::<Value>(&audit_p) {
+                Ok(v) => write_json_response(&mut stream, "200 OK", &v, cors_origin),
+                Err(_) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json; charset=utf-8",
+                        br#"{"ok":false,"error":"audit_latest_not_found"}"#,
+                        cors_origin,
+                    );
+                }
+            }
+        }
+        "/v1/reports/memcache" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let include_live = parse_query_param(target, "includeLive")
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            let live_val = if include_live {
+                crate::memcache::sample_live_memcache_value(&shared.main_dir, "open_bus_live").ok()
+            } else {
+                None
+            };
+            match crate::memcache::build_maint_mem_cache_report(
+                &shared.out_dir,
+                &shared.main_dir,
+                hours,
+                live_val.as_ref(),
+            ) {
+                Ok(built) => write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "hours": hours,
+                        "analytics": built.analytics,
+                    }),
+                    cors_origin,
+                ),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": e.to_string() }),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/reports/gc-trend" => {
+            match crate::gc::build_maint_gc_trend_report(&shared.out_dir, &shared.main_dir, false) {
+                Ok(built) => write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "analytics": built.analytics,
+                    }),
+                    cors_origin,
+                ),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": e.to_string() }),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/reports/audit-history" => {
+            let limit = parse_query_param(target, "limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 500);
+            let hist_p = OutPaths::new(&shared.out_dir).history_metrics();
+            let rows = if hist_p.is_file() {
+                RollingStore::<Value>::new(&hist_p, 0).read_tail(limit)
+            } else {
+                Vec::new()
+            };
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "count": rows.len(),
+                    "limit": limit,
+                    "rows": rows,
+                }),
+                cors_origin,
+            );
+        }
+        "/v1/reports/logs" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let compact = parse_query_bool(target, "compact").unwrap_or(true);
+            let op_id = parse_query_param(target, "opId").unwrap_or_default();
+            let trace_id = parse_query_param(target, "traceId").unwrap_or_default();
+            let opts = crate::logs::LogFilterOpts {
+                hours,
+                levels: parse_query_param(target, "level").into_iter().collect(),
+                components: parse_query_param(target, "component").into_iter().collect(),
+                domains: parse_query_param(target, "domain").into_iter().collect(),
+                op_id: op_id.clone(),
+                trace_id,
+                include_external: parse_query_bool(target, "includeExternal").unwrap_or(false),
+            };
+            match crate::logs::get_maint_log_analytics(
+                Some(&shared.out_dir),
+                &shared.main_dir,
+                &opts,
+            ) {
+                Ok(an) => {
+                    let payload = if compact {
+                        let mut v = crate::logs::format_logs_agent_summary_value(&an, &op_id);
+                        if let Some(m) = v.as_object_mut() {
+                            m.insert("ok".to_owned(), json!(true));
+                        }
+                        v
+                    } else {
+                        json!({
+                            "ok": true,
+                            "analytics": an,
+                        })
+                    };
+                    write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+                }
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": e.to_string() }),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/logs/health" => {
+            let health =
+                crate::logs::build_log_health_snapshot(Some(&shared.out_dir), &shared.main_dir);
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "schemaVersion": "1.0",
+                    "logHealth": health,
+                }),
+                cors_origin,
+            );
+        }
+        "/v1/otlp/logs" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let limit = parse_query_param(target, "limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 500);
+            let payload = wire_standards::build_otlp_logs_json(
+                &shared.out_dir,
+                &shared.main_dir,
+                hours,
+                limit,
+            );
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/telemetry/stream" => {
+            let type_filters = parse_sse_type_filters(target);
+            let include_snapshot = parse_query_bool(target, "includeSnapshot").unwrap_or(true);
+            serve_sse_stream(
+                stream,
+                shared,
+                stop,
+                last_event_id,
+                cors_origin,
+                &type_filters,
+                include_snapshot,
+            );
+        }
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                br#"{"ok":false,"error":"not_found"}"#,
+                cors_origin,
+            );
+        }
+    }
+}
+fn write_json_response<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    status: &str,
+    payload: &T,
+    cors_origin: Option<&str>,
+) {
+    let body = serde_json::to_vec(payload).unwrap_or_default();
+    write_http_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &body,
+        cors_origin,
+    );
+}
+
+pub(super) fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    cors_origin: Option<&str>,
+) {
+    let mut hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(org) = cors_origin {
+        hdr.push_str(&format!(
+            "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Last-Event-ID\r\nVary: Origin\r\n"
+        ));
+    }
+    hdr.push_str("\r\n");
+    let _ = stream.write_all(hdr.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}

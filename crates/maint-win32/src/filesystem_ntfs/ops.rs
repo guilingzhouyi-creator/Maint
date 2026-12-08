@@ -61,12 +61,142 @@ pub(crate) fn clear_readonly_attr(p: &Path, cur_attrs: u32) {
     }
 }
 
-fn remove_file_clearing_readonly(p: &Path, attrs: u32) -> bool {
-    if std::fs::remove_file(p).is_ok() {
-        return true;
+/// Delete a file or empty directory via `SetFileInformationByHandle(FileDispositionInfoEx)`
+/// using `FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`,
+/// falling back cleanly to clearing `FILE_ATTRIBUTE_READONLY` + standard removal on older filesystems.
+pub fn delete_path_posix_or_clear_readonly(path: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX,
+    };
+
+    let meta = std::fs::symlink_metadata(path)?;
+    let wide = to_extended_wide(path);
+    // SAFETY: `wide` is NUL-terminated extended UTF-16 path; opens file or directory without following reparse points.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h != INVALID_HANDLE_VALUE && !h.is_null() {
+        let _guard = OwnedWinHandle(h);
+        let mut info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: `h` opened with `DELETE` access; `info` is `#[repr(C)]` `FILE_DISPOSITION_INFO_EX`.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileDispositionInfoEx,
+                (&raw mut info).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        // SAFETY: immediate Win32 error check after failed `SetFileInformationByHandle`.
+        let err = unsafe { GetLastError() };
+        if !crate::constants::FILE_DISPOSITION_UNSUPPORTED_ERRS.contains(&err) {
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
     }
-    clear_readonly_attr(p, attrs);
-    std::fs::remove_file(p).is_ok()
+
+    use std::os::windows::fs::MetadataExt;
+    clear_readonly_attr(path, meta.file_attributes());
+    if meta.is_dir() {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Rename `src` -> `dst` on the same volume, retrying via `SetFileInformationByHandle(FileRenameInfoEx)`
+/// with `FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE` if `std::fs::rename`
+/// hits `ERROR_ACCESS_DENIED (5)` or `ERROR_SHARING_VIOLATION (32)` on read-only/shared targets.
+pub fn rename_posix_or_std(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if !matches!(e.raw_os_error(), Some(5 | 32)) => return Err(e),
+        Err(_) => {}
+    }
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfoEx, SetFileInformationByHandle, DELETE, FILE_RENAME_INFO,
+    };
+    use windows_sys::Win32::System::WindowsProgramming::{
+        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+    };
+
+    let src_w = to_extended_wide(src);
+    // SAFETY: `src_w` is NUL-terminated UTF-16 path; requests `DELETE` for handle-based rename.
+    let h = unsafe {
+        CreateFileW(
+            src_w.as_ptr(),
+            DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h != INVALID_HANDLE_VALUE && !h.is_null() {
+        let _guard = OwnedWinHandle(h);
+        let dst_abs =
+            maint_core::lexically_normalize_abs(dst).unwrap_or_else(|_| dst.to_path_buf());
+        let mut dst_w = to_extended_wide(&dst_abs);
+        if dst_w.last() == Some(&0) {
+            dst_w.pop();
+        }
+        let fn_bytes = dst_w.len() * std::mem::size_of::<u16>();
+        let header_off = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let total_bytes = header_off + fn_bytes + std::mem::size_of::<u16>();
+        let mut buf = vec![0u64; total_bytes.div_ceil(8)];
+        // SAFETY: `buf` is 8-byte aligned and large enough for `FILE_RENAME_INFO` header + UTF-16 target + NUL.
+        unsafe {
+            let info = &mut *buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            info.Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+                | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                | crate::constants::FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE_U32;
+            info.RootDirectory = std::ptr::null_mut();
+            info.FileNameLength = fn_bytes as u32;
+            let dst_ptr = buf.as_mut_ptr().cast::<u8>().add(header_off).cast::<u16>();
+            std::ptr::copy_nonoverlapping(dst_w.as_ptr(), dst_ptr, dst_w.len());
+            *dst_ptr.add(dst_w.len()) = 0;
+        }
+        // SAFETY: `h` valid with `DELETE`; `buf` holds valid `FILE_RENAME_INFO` of `total_bytes` length.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileRenameInfoEx,
+                buf.as_mut_ptr().cast(),
+                total_bytes as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(src) {
+        use std::os::windows::fs::MetadataExt;
+        clear_readonly_attr(src, meta.file_attributes());
+    }
+    std::fs::rename(src, dst)
+}
+
+fn remove_file_clearing_readonly(p: &Path, _attrs: u32) -> bool {
+    delete_path_posix_or_clear_readonly(p).is_ok()
 }
 
 fn remove_dir_tree_clearing_readonly(policy: &Policy, dir: &Path) -> u32 {
@@ -103,13 +233,8 @@ fn remove_dir_tree_clearing_readonly(policy: &Policy, dir: &Path) -> u32 {
             skipped += 1;
         }
     }
-    if std::fs::remove_dir(dir).is_err() {
-        if let Ok(dmeta) = std::fs::symlink_metadata(dir) {
-            clear_readonly_attr(dir, dmeta.file_attributes());
-        }
-        if std::fs::remove_dir(dir).is_err() {
-            skipped += 1;
-        }
+    if delete_path_posix_or_clear_readonly(dir).is_err() {
+        skipped += 1;
     }
     skipped
 }
@@ -358,9 +483,32 @@ pub fn join_nonempty_children(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Move a file or directory safely across volumes with reparse-point / symlink refusal.
+/// Detailed lock entry captured during resilient quarantine transfer.
+#[derive(Debug, Clone)]
+pub struct QuarantineLockedItem {
+    pub path: PathBuf,
+    pub os_error: i32,
+    pub locking_processes: Vec<String>,
+}
+
+/// Summary of moving a file or tree into quarantine with per-entry lock isolation.
+#[derive(Debug, Clone, Default)]
+pub struct QuarantineTransferReport {
+    pub moved_files: usize,
+    pub skipped_locked: Vec<QuarantineLockedItem>,
+}
+
+impl QuarantineTransferReport {
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.skipped_locked.is_empty()
+    }
+}
+
+/// Move a file or directory safely across volumes with reparse-point / symlink refusal
+/// and POSIX read-only-tolerant deletion semantics.
 ///
-/// Only falls back to recursive copy + delete when `std::fs::rename` fails with
+/// Only falls back to recursive copy + delete when same-volume rename fails with
 /// `ERROR_NOT_SAME_DEVICE` (Win32 error 17) unless `always_fallback` is true.
 pub fn move_cross_volume_safe(
     src: &Path,
@@ -377,7 +525,7 @@ pub fn move_cross_volume_safe(
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::rename(src, dst) {
+    match rename_posix_or_std(src, dst) {
         Ok(()) => return Ok(()),
         Err(e) if !always_fallback && e.raw_os_error() != Some(17) => return Err(e),
         Err(_) => {}
@@ -395,12 +543,111 @@ pub fn move_cross_volume_safe(
             }
             move_cross_volume_safe(&ent.path(), &dst.join(ent.file_name()), true)?;
         }
-        std::fs::remove_dir_all(src)?;
+        delete_path_posix_or_clear_readonly(src)?;
     } else {
         std::fs::copy(src, dst)?;
-        std::fs::remove_file(src)?;
+        delete_path_posix_or_clear_readonly(src)?;
     }
     Ok(())
+}
+
+fn probe_locking_labels(path: &Path) -> Vec<String> {
+    crate::lock_probe::query_locking_processes(path, 4)
+        .into_iter()
+        .map(|p| format!("{}({})", p.app_name, p.pid))
+        .collect()
+}
+
+fn quarantine_tree_resilient_inner(
+    src: &Path,
+    dst: &Path,
+    report: &mut QuarantineTransferReport,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if crate::os_env::metadata_is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink/reparse point",
+        ));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        let entries = match std::fs::read_dir(src) {
+            Ok(rd) => rd,
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                report.skipped_locked.push(QuarantineLockedItem {
+                    path: src.to_path_buf(),
+                    os_error: e.raw_os_error().unwrap_or(5),
+                    locking_processes: Vec::new(),
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        for ent in entries {
+            let ent = ent?;
+            let child_src = ent.path();
+            let child_dst = dst.join(ent.file_name());
+            quarantine_tree_resilient_inner(&child_src, &child_dst, report)?;
+        }
+        if let Err(e) = delete_path_posix_or_clear_readonly(src) {
+            if !matches!(e.raw_os_error(), Some(5 | 32 | 145)) {
+                return Err(e);
+            }
+        }
+    } else {
+        let op_res = std::fs::copy(src, dst).and_then(|_| delete_path_posix_or_clear_readonly(src));
+        match op_res {
+            Ok(()) => {
+                report.moved_files += 1;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                // Clean up copied destination stub if deleting `src` failed due to a lock.
+                if dst.exists() {
+                    let _ = delete_path_posix_or_clear_readonly(dst);
+                }
+                report.skipped_locked.push(QuarantineLockedItem {
+                    path: src.to_path_buf(),
+                    os_error: e.raw_os_error().unwrap_or(5),
+                    locking_processes: probe_locking_labels(src),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Move `src` -> `dst` into quarantine with POSIX semantics and per-file lock isolation.
+/// Unlike [`move_cross_volume_safe`], an individual locked (`os error 5` / `32`) child file
+/// is attributed via Restart Manager and skipped instead of aborting the entire batch.
+pub fn move_to_quarantine_resilient(
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<QuarantineTransferReport> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if crate::os_env::metadata_is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink/reparse point",
+        ));
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match rename_posix_or_std(src, dst) {
+        Ok(()) => {
+            return Ok(QuarantineTransferReport {
+                moved_files: 1,
+                skipped_locked: Vec::new(),
+            });
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 17 | 32)) => {}
+        Err(e) => return Err(e),
+    }
+    let mut report = QuarantineTransferReport::default();
+    quarantine_tree_resilient_inner(src, dst, &mut report)?;
+    Ok(report)
 }
 
 /// Recursively collect `.pdb` symbol files beneath `dir` (skipping `.git` and optionally Cargo scratch subdirs).

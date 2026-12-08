@@ -1,0 +1,955 @@
+use super::companion_loop::CompanionSlot;
+use super::task_watch::{MonitoredTaskSlot, MonitoredTaskWatchSnap};
+use crate::Args;
+use chrono::{DateTime, Utc};
+use maint_analytics::discovery::resolve_wsl_distro;
+#[cfg(feature = "telemetry-digest")]
+use maint_analytics::telemetry_digest::PushBusRuntime;
+use maint_core::config::catalog::{
+    DIR_ARCHIVE, FILE_PORTS_JSON, REL_AUTOGC_ACTIVE_LOCK, REL_CASCADE_PROXY_STATE,
+    REL_DAEMON_USER_STATE,
+};
+use maint_core::config::{
+    expand_env_vars, or_pos_u64, Policy, PortsConfig, ProxySetupPaths, ProxyTransportKind,
+};
+use maint_core::discovery::resolve_out_dir_from_home;
+use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
+use maint_core::pool::global_policy_pool;
+use maint_core::{now_iso_utc, ports_file_sig, TzSwitchStabilizer};
+use maint_win32::daemon_rt::{read_prev_daemon_meta, write_daemon_state_json};
+use maint_win32::is_pid_alive_fast;
+use maint_win32::network_win::{
+    append_user_log_cfg, append_user_log_for_home, invalidate_winhttp_sessions,
+    reconcile_inactive_cascade_state, restore_cascade_env_and_tz,
+    set_winhttp_session_pool_max_entries, teardown_stale_upstream_port, HttpsProbeRuntime,
+    HttpsProbeTargetState, InactiveCascadeCtx, RestoreEnvTzCtx,
+};
+use maint_win32::os_env::write_maint_event;
+use maint_win32::sys_info::query_os_boot_and_uptime;
+use maint_win32::tz_lookup::query_current_windows_tz;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AutoGcActiveLockMeta {
+    pid: u32,
+}
+
+struct UserStateSnap<'a> {
+    uptime_sec: u64,
+    status: &'a str,
+    proxy_active: bool,
+    proxy_online: Option<bool>,
+    last_exit_ip: &'a str,
+    target_win_tz: Option<&'a str>,
+    boot_time_utc: &'a str,
+    clean_shutdown: bool,
+    last_clean_shutdown_utc: Option<&'a str>,
+    last_wake_utc: Option<&'a str>,
+    unclean_restart_detected: bool,
+    config_generation: u64,
+    ports_generation: u64,
+    aux_generation: u64,
+    hot_reload_lkg: bool,
+    last_reload_error: Option<&'a str>,
+    telemetry_digest_enabled: bool,
+    telemetry_push_seq: u64,
+    telemetry_push_endpoint: Option<String>,
+    telemetry_pipe_name: Option<String>,
+    https_probe: Option<&'a [HttpsProbeTargetState]>,
+    monitored_tasks: &'a [MonitoredTaskWatchSnap],
+}
+
+#[derive(Serialize)]
+struct UserStateRecord<'a> {
+    schema: u8,
+    daemon: &'static str,
+    version: &'static str,
+    il: &'static str,
+    pid: u32,
+    ts: String,
+    #[serde(rename = "uptimeSec")]
+    uptime_sec: u64,
+    status: &'a str,
+    #[serde(rename = "proxyActive")]
+    proxy_active: bool,
+    #[serde(rename = "proxyOnline")]
+    proxy_online: Option<bool>,
+    #[serde(rename = "lastExitIp")]
+    last_exit_ip: &'a str,
+    #[serde(rename = "targetWinTz")]
+    target_win_tz: Option<&'a str>,
+    #[serde(rename = "currentWinTz")]
+    current_win_tz: String,
+    #[serde(rename = "bootTimeUtc")]
+    boot_time_utc: &'a str,
+    #[serde(rename = "cleanShutdown")]
+    clean_shutdown: bool,
+    #[serde(rename = "lastCleanShutdownUtc")]
+    last_clean_shutdown_utc: Option<&'a str>,
+    #[serde(rename = "lastWakeUtc")]
+    last_wake_utc: Option<&'a str>,
+    #[serde(rename = "uncleanRestartDetected")]
+    unclean_restart_detected: bool,
+    #[serde(rename = "configGeneration")]
+    config_generation: u64,
+    #[serde(rename = "portsGeneration")]
+    ports_generation: u64,
+    #[serde(rename = "auxGeneration")]
+    aux_generation: u64,
+    #[serde(rename = "hotReloadLkg")]
+    hot_reload_lkg: bool,
+    #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
+    last_reload_error: Option<&'a str>,
+    #[serde(rename = "telemetryDigestEnabled")]
+    telemetry_digest_enabled: bool,
+    #[serde(rename = "telemetryPushSeq")]
+    telemetry_push_seq: u64,
+    #[serde(rename = "telemetryPushEndpoint")]
+    telemetry_push_endpoint: Option<String>,
+    #[serde(rename = "telemetryPipeName")]
+    telemetry_pipe_name: Option<String>,
+    #[serde(rename = "httpsProbe", skip_serializing_if = "Option::is_none")]
+    https_probe: Option<&'a [HttpsProbeTargetState]>,
+    #[serde(rename = "monitoredTasks", skip_serializing_if = "Vec::is_empty")]
+    monitored_tasks: Vec<MonitoredTaskWatchSnap>,
+}
+
+fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
+    let rec = UserStateRecord {
+        schema: 2,
+        daemon: "maintd-user",
+        version: env!("CARGO_PKG_VERSION"),
+        il: "Medium",
+        pid: std::process::id(),
+        ts: now_iso_utc(),
+        uptime_sec: snap.uptime_sec,
+        status: snap.status,
+        proxy_active: snap.proxy_active,
+        proxy_online: snap.proxy_online,
+        last_exit_ip: snap.last_exit_ip,
+        target_win_tz: snap.target_win_tz,
+        current_win_tz: query_current_windows_tz(),
+        boot_time_utc: snap.boot_time_utc,
+        clean_shutdown: snap.clean_shutdown,
+        last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
+        last_wake_utc: snap.last_wake_utc,
+        unclean_restart_detected: snap.unclean_restart_detected,
+        config_generation: snap.config_generation,
+        ports_generation: snap.ports_generation,
+        aux_generation: snap.aux_generation,
+        hot_reload_lkg: snap.hot_reload_lkg,
+        last_reload_error: snap.last_reload_error,
+        telemetry_digest_enabled: snap.telemetry_digest_enabled,
+        telemetry_push_seq: snap.telemetry_push_seq,
+        telemetry_push_endpoint: snap.telemetry_push_endpoint.clone(),
+        telemetry_pipe_name: snap.telemetry_pipe_name.clone(),
+        https_probe: snap.https_probe,
+        monitored_tasks: snap.monitored_tasks.to_vec(),
+    };
+    write_daemon_state_json(path, &rec);
+}
+
+pub(crate) struct DaemonBootstrapConfig {
+    pub policy: Arc<Policy>,
+    pub cfg_generation: u64,
+    pub setup_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub tz_log: PathBuf,
+    pub ports_sig: u128,
+    pub aux_sig: u128,
+    pub ports_cfg_opt: Option<Arc<PortsConfig>>,
+    pub upstream_port: u16,
+    pub bridge_port: u16,
+    pub sup_mutex_name: String,
+    pub tz_mutex_name: String,
+    pub user_mutex_name: String,
+    pub wake_ev_name: String,
+    pub stop_ev_name: String,
+    pub reload_ev_name: String,
+}
+
+impl DaemonBootstrapConfig {
+    pub fn load(args: &Args, main_dir: &Path) -> Self {
+        let initial_snap = global_policy_pool().snapshot_for(main_dir).ok();
+        let policy = initial_snap
+            .as_ref()
+            .map_or_else(|| Arc::new(Policy::default()), |s| Arc::clone(&s.policy));
+        let cfg_generation = initial_snap.as_ref().map_or(0, |s| s.generation);
+        let root = args
+            .root_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)));
+        let proxy_paths = ProxySetupPaths::new(&root);
+        let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
+            proxy_paths.setup_dir()
+        } else {
+            policy.resolved_proxy_setup_dir()
+        };
+        let archive_dir = setup_dir.join(DIR_ARCHIVE);
+        let tz_log = proxy_paths.timezone_cascade_log();
+        let ports_sig = ports_file_sig(&setup_dir);
+        let aux_sig = maint_core::aux_configs_sig(main_dir, &setup_dir, &archive_dir);
+        let ports_cfg_opt = maint_core::cached_ports_config(&setup_dir.join(FILE_PORTS_JSON)).ok();
+        let (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
+            c.resolve_proxy_ports(
+                &policy.network_profile.upstream_role,
+                &policy.network_profile.bridge_role,
+            )
+        });
+        let sup_mutex_name = policy
+            .network_profile
+            .resolved_supervisor_mutex()
+            .to_owned();
+        let tz_mutex_name = policy.network_profile.resolved_tz_mutex().to_owned();
+        let user_mutex_name = policy
+            .network_profile
+            .resolved_user_daemon_mutex()
+            .to_owned();
+        let wake_ev_name = policy.network_profile.resolved_user_wake_event().to_owned();
+        let stop_ev_name = policy.network_profile.resolved_user_stop_event().to_owned();
+        let reload_ev_name = policy.hot_reload.resolved_user_reload_event().to_owned();
+        set_winhttp_session_pool_max_entries(policy.runtime_pools.http_session_pool_max_entries);
+        maint_core::global_io_buffer_pool()
+            .set_max_slots(policy.runtime_pools.io_buffer_pool_max_slots);
+
+        Self {
+            policy,
+            cfg_generation,
+            setup_dir,
+            archive_dir,
+            tz_log,
+            ports_sig,
+            aux_sig,
+            ports_cfg_opt,
+            upstream_port,
+            bridge_port,
+            sup_mutex_name,
+            tz_mutex_name,
+            user_mutex_name,
+            wake_ev_name,
+            stop_ev_name,
+            reload_ev_name,
+        }
+    }
+}
+
+pub(crate) struct DaemonRuntimeState {
+    pub main_dir: PathBuf,
+    pub exe_p: Option<PathBuf>,
+    pub dry_run: bool,
+    pub skip_governor: bool,
+    pub op_id: String,
+    pub started_at: Instant,
+    pub out_dir: PathBuf,
+    pub setup_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub tz_log: PathBuf,
+    pub state_path: PathBuf,
+    pub cascade_state_path: PathBuf,
+    pub boot_time_utc: String,
+    pub unclean_restart_detected: bool,
+    pub last_clean_shutdown_utc: Option<String>,
+    pub policy: Arc<Policy>,
+    pub cfg_generation: u64,
+    pub ports_generation: u64,
+    pub aux_generation: u64,
+    pub hot_reload_lkg: bool,
+    pub last_reload_err: Option<String>,
+    pub ports_sig: u128,
+    pub aux_sig: u128,
+    pub ports_cfg_opt: Option<Arc<PortsConfig>>,
+    pub upstream_port: u16,
+    pub bridge_port: u16,
+    pub proxy_active: bool,
+    pub env_cascade_enabled: bool,
+    pub tz_cascade_enabled: bool,
+    pub sys_tz_sync_event: String,
+    pub geoip_endpoints: Vec<String>,
+    pub sup_mutex_name: String,
+    pub sup_task_name: String,
+    pub wsl_proxy_script: String,
+    pub wsl_distro: Option<String>,
+    pub last_clash_state: Option<bool>,
+    pub last_wake_utc: Option<String>,
+    pub last_wsl_file_tz: String,
+    pub last_wsl_live_tz: String,
+    #[cfg(feature = "telemetry-digest")]
+    pub push_bus: PushBusRuntime,
+    pub https_probe: HttpsProbeRuntime,
+    pub down_count: u32,
+    pub target_win_tz: Option<String>,
+    pub last_exit_ip: String,
+    pub active_cascade_port: u16,
+    pub last_runtime_transport: ProxyTransportKind,
+    pub pending_tz_stabilizing: bool,
+    pub last_stabilize_log: Option<(String, u32)>,
+    pub net_change_requested: bool,
+    pub tz_stabilizer: TzSwitchStabilizer,
+    pub last_geo: Option<Instant>,
+    pub last_geo_wall: DateTime<Utc>,
+    pub last_sup_poke: Option<Instant>,
+    pub last_tz_reconcile: Option<Instant>,
+    pub last_tz_reconcile_iana: Option<String>,
+    pub next_gov_at: Instant,
+    pub wall_next_gov_at: DateTime<Utc>,
+    pub last_loop_wall: DateTime<Utc>,
+    pub active_gov_iv_sec: u64,
+    pub last_hb: Instant,
+    pub last_snap: Instant,
+    pub last_cfg_poll: Instant,
+    pub reload_requested: bool,
+    pub external_wake_requested: bool,
+    pub steady_polls: u32,
+    pub geo_poll_sec: u64,
+    pub gov_interval_sec: u64,
+    pub hb_interval_sec: u64,
+    pub poll_sleep_ms: u32,
+    pub stable_poll_ms: u32,
+    pub snap_interval_sec: u64,
+    pub stable_req: u32,
+    pub boot_spike_win_sec: u64,
+    pub boot_spike_iv: u64,
+    pub eco_qos: Option<maint_win32::ProcessEcoQosGuard>,
+    pub mem_prio: Option<maint_win32::ProcessMemoryPriorityGuard>,
+    pub gov_in_flight: Arc<AtomicBool>,
+    pub gov_done_flag: Arc<AtomicU64>,
+    pub gov_rec_sec: Arc<AtomicU64>,
+    pub session_lc_in_flight: Arc<AtomicBool>,
+    pub last_session_lc_spawn: Option<Instant>,
+    pub companion_slots: HashMap<String, CompanionSlot>,
+    pub pending_companion_down: bool,
+    pub monitored_task_slots: HashMap<String, MonitoredTaskSlot>,
+    pub monitored_task_snaps: Vec<MonitoredTaskWatchSnap>,
+    pub task_watch_iv_sec: u64,
+    pub next_task_watch_at: Instant,
+}
+
+impl DaemonRuntimeState {
+    pub fn init(
+        boot: DaemonBootstrapConfig,
+        args: &Args,
+        main_dir: PathBuf,
+        exe_p: Option<PathBuf>,
+    ) -> Self {
+        let policy = boot.policy;
+        let op_id = new_op_id("usrd");
+        let _ = write_maint_event(MaintEvent {
+            out_dir: None,
+            main_dir: &main_dir,
+            component: "maintd-user",
+            event: "daemon_start",
+            message: "Medium-IL Cascade + RuntimeGovernor daemon online",
+            level: LogLevel::Info,
+            op_id: &op_id,
+            data: None,
+        });
+        append_user_log_cfg(
+            &boot.tz_log,
+            "INFO",
+            &format!(
+                "maintd-user online upstream={} bridge={} gen={}",
+                boot.upstream_port, boot.bridge_port, boot.cfg_generation
+            ),
+            policy.network_profile.resolved_user_log_rotate_bytes(),
+            policy.network_profile.resolved_user_log_keep_files(),
+        );
+
+        let started_at = Instant::now();
+        let out_dir = resolve_out_dir_from_home(&main_dir, None);
+        let state_path = out_dir.join(REL_DAEMON_USER_STATE);
+        let cascade_state_path = out_dir.join(REL_CASCADE_PROXY_STATE);
+        let (boot_dt, _, _) = query_os_boot_and_uptime();
+        let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let prev_state = read_prev_daemon_meta(&state_path);
+        let unclean_restart_detected = prev_state.clean_shutdown == Some(false);
+        let last_clean_shutdown_utc = prev_state.last_clean_shutdown_utc;
+        if unclean_restart_detected {
+            let active_gc_lock = out_dir.join(REL_AUTOGC_ACTIVE_LOCK);
+            if active_gc_lock.is_file() {
+                let lock_meta: AutoGcActiveLockMeta =
+                    maint_core::sync::read_json_no_bom(&active_gc_lock).unwrap_or_default();
+                if !(lock_meta.pid > 4 && is_pid_alive_fast(lock_meta.pid)) {
+                    let _ = std::fs::remove_file(&active_gc_lock);
+                }
+            }
+            let msg = format!(
+                "previous daemon exit was ungraceful (prevBoot={} prevTs={} curBoot={boot_time_utc})",
+                prev_state.boot_time_utc, prev_state.ts
+            );
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(&out_dir),
+                main_dir: &main_dir,
+                component: "maintd-user",
+                event: "daemon_unclean_restart",
+                message: &msg,
+                level: LogLevel::Warn,
+                op_id: &op_id,
+                data: None,
+            });
+            append_user_log_cfg(
+                &boot.tz_log,
+                "WARN",
+                &msg,
+                policy.network_profile.resolved_user_log_rotate_bytes(),
+                policy.network_profile.resolved_user_log_keep_files(),
+            );
+        }
+
+        let proxy_active = policy.network_profile.enabled;
+        let env_cascade_enabled =
+            policy.network_profile.enabled && policy.network_profile.proxy_env_cascade;
+        let tz_cascade_enabled =
+            policy.network_profile.enabled && policy.network_profile.timezone_cascade;
+        let sys_tz_sync_event = policy
+            .network_profile
+            .resolved_sys_tz_sync_event()
+            .to_owned();
+        let geoip_endpoints: Vec<String> = policy
+            .network_profile
+            .resolved_geoip_endpoints()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let sup_task_name = policy
+            .network_profile
+            .resolved_supervisor_task_name()
+            .to_owned();
+        let wsl_proxy_script = policy
+            .network_profile
+            .resolved_wsl_proxy_script()
+            .to_owned();
+        let wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
+        let mut last_wsl_file_tz = String::new();
+        let mut last_wsl_live_tz = String::new();
+        if !proxy_active || !env_cascade_enabled || !tz_cascade_enabled {
+            reconcile_inactive_cascade_state(InactiveCascadeCtx {
+                cascade_state_path: &cascade_state_path,
+                wsl_proxy_script: &wsl_proxy_script,
+                no_proxy: policy.network_profile.http_client.resolved_no_proxy(),
+                fallback_iana_tz: policy.network_profile.fallback_iana_tz.as_deref(),
+                wsl_distro: wsl_distro.as_deref(),
+                sys_tz_sync_event: &sys_tz_sync_event,
+                force_teardown: false,
+                archive_dir: &boot.archive_dir,
+                log_path: &boot.tz_log,
+                main_dir: &main_dir,
+                out_dir: &out_dir,
+                last_file_tz: &mut last_wsl_file_tz,
+                last_live_tz: &mut last_wsl_live_tz,
+                dry_run: args.dry_run,
+            });
+        }
+
+        #[cfg(feature = "telemetry-digest")]
+        let push_bus = PushBusRuntime::start(
+            main_dir.clone(),
+            out_dir.clone(),
+            policy.telemetry_digest.clone(),
+        );
+        let tz_stabilizer = TzSwitchStabilizer::new(
+            policy.network_profile.resolved_tz_switch_stabilize_sec(),
+            policy.network_profile.resolved_tz_switch_min_confirm_hits(),
+            policy.network_profile.resolved_tz_flap_max_switches(),
+            policy.network_profile.resolved_tz_flap_window_sec(),
+            policy.network_profile.resolved_tz_flap_cooldown_sec(),
+        );
+        let geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 150);
+        let gov_interval_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
+        let hb_interval_sec = or_pos_u64(policy.daemon_schedule.user_heartbeat_sec, 1800);
+        let poll_sleep_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
+        let stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+        let snap_interval_sec = policy
+            .daemon_schedule
+            .resolved_state_snapshot_interval_sec();
+        let stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
+        let boot_spike_win_sec = policy
+            .daemon_schedule
+            .boot_spike_window_min
+            .saturating_mul(60);
+        let boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
+        let task_watch_iv_sec = policy.daemon_schedule.resolved_task_watch_interval_sec();
+        let eco_qos = Some(maint_win32::ProcessEcoQosGuard::enter(
+            policy.runtime_monitoring.worker_eco_qos,
+        ));
+        let mem_prio = Some(maint_win32::ProcessMemoryPriorityGuard::enter(
+            policy.runtime_monitoring.worker_eco_qos,
+        ));
+
+        let rt = Self {
+            main_dir,
+            exe_p,
+            dry_run: args.dry_run,
+            skip_governor: args.skip_governor,
+            op_id,
+            started_at,
+            out_dir,
+            setup_dir: boot.setup_dir,
+            archive_dir: boot.archive_dir,
+            tz_log: boot.tz_log,
+            state_path,
+            cascade_state_path,
+            boot_time_utc,
+            unclean_restart_detected,
+            last_clean_shutdown_utc,
+            policy,
+            cfg_generation: boot.cfg_generation,
+            ports_generation: 1,
+            aux_generation: 1,
+            hot_reload_lkg: false,
+            last_reload_err: None,
+            ports_sig: boot.ports_sig,
+            aux_sig: boot.aux_sig,
+            ports_cfg_opt: boot.ports_cfg_opt,
+            upstream_port: boot.upstream_port,
+            bridge_port: boot.bridge_port,
+            proxy_active,
+            env_cascade_enabled,
+            tz_cascade_enabled,
+            sys_tz_sync_event,
+            geoip_endpoints,
+            sup_mutex_name: boot.sup_mutex_name,
+            sup_task_name,
+            wsl_proxy_script,
+            wsl_distro,
+            last_clash_state: None,
+            last_wake_utc: None,
+            last_wsl_file_tz,
+            last_wsl_live_tz,
+            #[cfg(feature = "telemetry-digest")]
+            push_bus,
+            https_probe: HttpsProbeRuntime::default(),
+            down_count: 0,
+            target_win_tz: None,
+            last_exit_ip: String::new(),
+            active_cascade_port: 0,
+            last_runtime_transport: ProxyTransportKind::TunnelOrDirect,
+            pending_tz_stabilizing: false,
+            last_stabilize_log: None,
+            net_change_requested: false,
+            tz_stabilizer,
+            last_geo: None,
+            last_geo_wall: Utc::now() - chrono::Duration::seconds(180),
+            last_sup_poke: None,
+            last_tz_reconcile: None,
+            last_tz_reconcile_iana: None,
+            next_gov_at: Instant::now(),
+            wall_next_gov_at: Utc::now(),
+            last_loop_wall: Utc::now(),
+            active_gov_iv_sec: gov_interval_sec,
+            last_hb: Instant::now(),
+            last_snap: Instant::now(),
+            last_cfg_poll: Instant::now(),
+            reload_requested: false,
+            external_wake_requested: false,
+            steady_polls: 0,
+            geo_poll_sec,
+            gov_interval_sec,
+            hb_interval_sec,
+            poll_sleep_ms,
+            stable_poll_ms,
+            snap_interval_sec,
+            stable_req,
+            boot_spike_win_sec,
+            boot_spike_iv,
+            eco_qos,
+            mem_prio,
+            gov_in_flight: Arc::new(AtomicBool::new(false)),
+            gov_done_flag: Arc::new(AtomicU64::new(0)),
+            gov_rec_sec: Arc::new(AtomicU64::new(gov_interval_sec)),
+            session_lc_in_flight: Arc::new(AtomicBool::new(false)),
+            last_session_lc_spawn: None,
+            companion_slots: HashMap::new(),
+            pending_companion_down: false,
+            monitored_task_slots: HashMap::new(),
+            monitored_task_snaps: Vec::new(),
+            task_watch_iv_sec,
+            next_task_watch_at: Instant::now(),
+        };
+        rt.emit_snapshot("online", None, false, None);
+        rt
+    }
+
+    pub fn emit_snapshot(
+        &self,
+        status: &str,
+        proxy_online: Option<bool>,
+        clean_shutdown: bool,
+        clean_ts: Option<&str>,
+    ) {
+        #[cfg(feature = "telemetry-digest")]
+        let (td_enabled, td_seq, td_ep, td_pipe) = self.push_bus.snapshot_meta();
+        #[cfg(not(feature = "telemetry-digest"))]
+        let (td_enabled, td_seq, td_ep, td_pipe) = (false, 0, None, None);
+
+        let clean_ref = if clean_shutdown {
+            clean_ts
+        } else {
+            self.last_clean_shutdown_utc.as_deref()
+        };
+        write_user_state_snapshot(
+            &self.state_path,
+            &UserStateSnap {
+                uptime_sec: self.started_at.elapsed().as_secs(),
+                status,
+                proxy_active: self.proxy_active,
+                proxy_online,
+                last_exit_ip: &self.last_exit_ip,
+                target_win_tz: self.target_win_tz.as_deref(),
+                boot_time_utc: &self.boot_time_utc,
+                clean_shutdown,
+                last_clean_shutdown_utc: clean_ref,
+                last_wake_utc: self.last_wake_utc.as_deref(),
+                unclean_restart_detected: self.unclean_restart_detected,
+                config_generation: self.cfg_generation,
+                ports_generation: self.ports_generation,
+                aux_generation: self.aux_generation,
+                hot_reload_lkg: self.hot_reload_lkg,
+                last_reload_error: self.last_reload_err.as_deref(),
+                telemetry_digest_enabled: td_enabled,
+                telemetry_push_seq: td_seq,
+                telemetry_push_endpoint: td_ep,
+                telemetry_pipe_name: td_pipe,
+                https_probe: self.https_probe.snapshot(),
+                monitored_tasks: &self.monitored_task_snaps,
+            },
+        );
+    }
+
+    pub fn check_hot_reload(&mut self, state_changed: &mut bool) {
+        let explicit_reload = std::mem::take(&mut self.reload_requested);
+        let reload_iv = self.policy.hot_reload.resolved_check_interval_sec();
+        if !explicit_reload
+            && (!self.policy.hot_reload.enabled
+                || self.last_cfg_poll.elapsed().as_secs() < reload_iv)
+        {
+            return;
+        }
+        self.last_cfg_poll = Instant::now();
+        let snap_res = if explicit_reload {
+            global_policy_pool().force_reload(&self.main_dir)
+        } else {
+            global_policy_pool().snapshot_for(&self.main_dir)
+        };
+        let cur_ports_sig = if self.policy.hot_reload.watch_ports_json {
+            ports_file_sig(&self.setup_dir)
+        } else {
+            self.ports_sig
+        };
+        let cur_aux_sig =
+            maint_core::aux_configs_sig(&self.main_dir, &self.setup_dir, &self.archive_dir);
+        let Ok(snap) = snap_res else {
+            return;
+        };
+        self.hot_reload_lkg = snap.loaded_from_lkg;
+        if let Some(ref err_s) = snap.last_error {
+            if self.last_reload_err.as_deref() != Some(err_s.as_str()) {
+                append_user_log_for_home(
+                    &self.main_dir,
+                    Some(&self.out_dir),
+                    &self.tz_log,
+                    "WARN",
+                    &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
+                );
+                self.last_reload_err = Some(err_s.clone());
+            }
+            if explicit_reload {
+                *state_changed = true;
+            }
+        } else {
+            self.last_reload_err = None;
+        }
+        if snap.generation == self.cfg_generation
+            && cur_ports_sig == self.ports_sig
+            && cur_aux_sig == self.aux_sig
+            && !explicit_reload
+        {
+            return;
+        }
+
+        let prev_up = self.upstream_port;
+        let prev_active = self.proxy_active;
+        let prev_env = self.env_cascade_enabled;
+        let prev_tz = self.tz_cascade_enabled;
+        self.policy = snap.policy;
+        self.cfg_generation = snap.generation;
+        if cur_aux_sig != self.aux_sig || explicit_reload {
+            maint_core::invalidate_aux_config_caches(
+                &self.main_dir,
+                &self.setup_dir,
+                &self.archive_dir,
+            );
+            self.aux_sig = cur_aux_sig;
+            self.aux_generation = self.aux_generation.saturating_add(1);
+        }
+        if cur_ports_sig != self.ports_sig {
+            self.ports_cfg_opt =
+                maint_core::cached_ports_config(&self.setup_dir.join(FILE_PORTS_JSON)).ok();
+            self.ports_sig = cur_ports_sig;
+            self.ports_generation = self.ports_generation.saturating_add(1);
+        }
+        (self.upstream_port, self.bridge_port) = self.ports_cfg_opt.as_ref().map_or((0, 0), |c| {
+            c.resolve_proxy_ports(
+                &self.policy.network_profile.upstream_role,
+                &self.policy.network_profile.bridge_role,
+            )
+        });
+        self.proxy_active = self.policy.network_profile.enabled;
+        self.env_cascade_enabled =
+            self.policy.network_profile.enabled && self.policy.network_profile.proxy_env_cascade;
+        self.tz_cascade_enabled =
+            self.policy.network_profile.enabled && self.policy.network_profile.timezone_cascade;
+        self.sys_tz_sync_event = self
+            .policy
+            .network_profile
+            .resolved_sys_tz_sync_event()
+            .to_owned();
+        self.geoip_endpoints = self
+            .policy
+            .network_profile
+            .resolved_geoip_endpoints()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        self.tz_stabilizer.update_tuning(
+            self.policy
+                .network_profile
+                .resolved_tz_switch_stabilize_sec(),
+            self.policy
+                .network_profile
+                .resolved_tz_switch_min_confirm_hits(),
+            self.policy.network_profile.resolved_tz_flap_max_switches(),
+            self.policy.network_profile.resolved_tz_flap_window_sec(),
+            self.policy.network_profile.resolved_tz_flap_cooldown_sec(),
+        );
+        self.sup_task_name = self
+            .policy
+            .network_profile
+            .resolved_supervisor_task_name()
+            .to_owned();
+        self.wsl_proxy_script = self
+            .policy
+            .network_profile
+            .resolved_wsl_proxy_script()
+            .to_owned();
+        self.wsl_distro = resolve_wsl_distro(&self.policy.wsl_governor.distro);
+        self.geo_poll_sec = or_pos_u64(self.policy.daemon_schedule.geoip_poll_sec, 150);
+        self.gov_interval_sec = or_pos_u64(self.policy.daemon_schedule.governor_interval_sec, 300);
+        self.hb_interval_sec = or_pos_u64(self.policy.daemon_schedule.user_heartbeat_sec, 1800);
+        self.poll_sleep_ms = self.policy.daemon_schedule.resolved_poll_sleep_ms();
+        self.stable_poll_ms = self.policy.daemon_schedule.resolved_stable_poll_sleep_ms();
+        self.snap_interval_sec = self
+            .policy
+            .daemon_schedule
+            .resolved_state_snapshot_interval_sec();
+        #[cfg(feature = "telemetry-digest")]
+        self.push_bus.reconcile(&self.policy.telemetry_digest);
+        self.stable_req = self
+            .policy
+            .daemon_schedule
+            .resolved_stable_polls_after_start();
+        self.boot_spike_win_sec = self
+            .policy
+            .daemon_schedule
+            .boot_spike_window_min
+            .saturating_mul(60);
+        self.boot_spike_iv = or_pos_u64(self.policy.daemon_schedule.boot_spike_interval_sec, 60);
+        self.task_watch_iv_sec = self
+            .policy
+            .daemon_schedule
+            .resolved_task_watch_interval_sec();
+        for slot in self.monitored_task_slots.values_mut() {
+            slot.circuit_open = false;
+        }
+        self.next_task_watch_at = Instant::now();
+        set_winhttp_session_pool_max_entries(
+            self.policy.runtime_pools.http_session_pool_max_entries,
+        );
+        maint_core::global_io_buffer_pool()
+            .set_max_slots(self.policy.runtime_pools.io_buffer_pool_max_slots);
+        drop(self.eco_qos.take());
+        self.eco_qos = Some(maint_win32::ProcessEcoQosGuard::enter(
+            self.policy.runtime_monitoring.worker_eco_qos,
+        ));
+        drop(self.mem_prio.take());
+        self.mem_prio = Some(maint_win32::ProcessMemoryPriorityGuard::enter(
+            self.policy.runtime_monitoring.worker_eco_qos,
+        ));
+
+        if prev_up != self.upstream_port
+            || prev_active != self.proxy_active
+            || prev_env != self.env_cascade_enabled
+            || prev_tz != self.tz_cascade_enabled
+        {
+            invalidate_winhttp_sessions();
+            self.last_clash_state = None;
+            if (prev_active && !self.proxy_active) || (prev_env && !self.env_cascade_enabled) {
+                self.active_cascade_port = 0;
+                self.target_win_tz = None;
+                self.last_exit_ip.clear();
+                self.pending_tz_stabilizing = false;
+                self.tz_stabilizer.reset();
+                reconcile_inactive_cascade_state(InactiveCascadeCtx {
+                    cascade_state_path: &self.cascade_state_path,
+                    wsl_proxy_script: &self.wsl_proxy_script,
+                    no_proxy: self.policy.network_profile.http_client.resolved_no_proxy(),
+                    fallback_iana_tz: self.policy.network_profile.fallback_iana_tz.as_deref(),
+                    wsl_distro: self.wsl_distro.as_deref(),
+                    sys_tz_sync_event: &self.sys_tz_sync_event,
+                    force_teardown: true,
+                    archive_dir: &self.archive_dir,
+                    log_path: &self.tz_log,
+                    main_dir: &self.main_dir,
+                    out_dir: &self.out_dir,
+                    last_file_tz: &mut self.last_wsl_file_tz,
+                    last_live_tz: &mut self.last_wsl_live_tz,
+                    dry_run: self.dry_run,
+                });
+            } else if prev_tz && !self.tz_cascade_enabled {
+                self.target_win_tz = None;
+                self.last_exit_ip.clear();
+                self.pending_tz_stabilizing = false;
+                self.tz_stabilizer.reset();
+                let _ = restore_cascade_env_and_tz(RestoreEnvTzCtx {
+                    fallback_iana_tz: self.policy.network_profile.fallback_iana_tz.as_deref(),
+                    wsl_distro: self.wsl_distro.as_deref(),
+                    sys_tz_sync_event: &self.sys_tz_sync_event,
+                    archive_dir: &self.archive_dir,
+                    main_dir: &self.main_dir,
+                    out_dir: &self.out_dir,
+                    log_path: &self.tz_log,
+                    last_file_tz: &mut self.last_wsl_file_tz,
+                    last_live_tz: &mut self.last_wsl_live_tz,
+                    dry_run: self.dry_run,
+                });
+            } else if prev_active
+                && self.proxy_active
+                && prev_up != self.upstream_port
+                && prev_up > 0
+            {
+                teardown_stale_upstream_port(
+                    prev_up,
+                    &self.wsl_proxy_script,
+                    self.policy.network_profile.http_client.resolved_no_proxy(),
+                    &self.tz_log,
+                    self.dry_run,
+                );
+            }
+        }
+        *state_changed = true;
+        #[cfg(feature = "telemetry-digest")]
+        self.push_bus.emit_lifecycle_event(
+            "dev.maint.telemetry.config.reloaded.v1",
+            "maintd-user",
+            vec![
+                format!("configGeneration={}", self.cfg_generation),
+                format!("auxGeneration={}", self.aux_generation),
+                format!("portsGeneration={}", self.ports_generation),
+                format!("hotReloadLkg={}", self.hot_reload_lkg),
+            ],
+        );
+        append_user_log_for_home(
+            &self.main_dir,
+            Some(&self.out_dir),
+            &self.tz_log,
+            "INFO",
+            &format!(
+                "[HOT_RELOAD] gen={} proxy_active={} env={} tz={} upstream={} bridge={}",
+                self.cfg_generation,
+                self.proxy_active,
+                self.env_cascade_enabled,
+                self.tz_cascade_enabled,
+                self.upstream_port,
+                self.bridge_port
+            ),
+        );
+        let reload_op = new_op_id("usrrld");
+        let _ = write_maint_event(MaintEvent {
+            out_dir: Some(&self.out_dir),
+            main_dir: &self.main_dir,
+            component: "maintd-user",
+            event: "config_reloaded",
+            message: &format!(
+                "gen={} auxGen={} portsGen={} lkg={}",
+                self.cfg_generation,
+                self.aux_generation,
+                self.ports_generation,
+                self.hot_reload_lkg
+            ),
+            level: LogLevel::Info,
+            op_id: &reload_op,
+            data: None,
+        });
+    }
+
+    pub fn shutdown(&mut self) {
+        if !self.dry_run {
+            reconcile_inactive_cascade_state(InactiveCascadeCtx {
+                cascade_state_path: &self.cascade_state_path,
+                wsl_proxy_script: &self.wsl_proxy_script,
+                no_proxy: self.policy.network_profile.http_client.resolved_no_proxy(),
+                fallback_iana_tz: self.policy.network_profile.fallback_iana_tz.as_deref(),
+                wsl_distro: self.wsl_distro.as_deref(),
+                sys_tz_sync_event: &self.sys_tz_sync_event,
+                force_teardown: self.active_cascade_port > 0,
+                archive_dir: &self.archive_dir,
+                log_path: &self.tz_log,
+                main_dir: &self.main_dir,
+                out_dir: &self.out_dir,
+                last_file_tz: &mut self.last_wsl_file_tz,
+                last_live_tz: &mut self.last_wsl_live_tz,
+                dry_run: false,
+            });
+        }
+
+        let gov_state_path = maint_core::OutPaths::new(&self.out_dir).runtime_governor_state();
+        if let Ok(mut gov_st) = maint_core::sync::read_json_no_bom::<
+            maint_analytics::governor::GovernorState,
+        >(&gov_state_path)
+        {
+            if !gov_st.eco_throttled_pids.is_empty() {
+                let released =
+                    maint_analytics::governor::release_all_eco_throttled_pids(&mut gov_st);
+                if released > 0 {
+                    if let Ok(mut s) = serde_json::to_string_pretty(&gov_st) {
+                        s.push('\n');
+                        let _ = maint_core::sync::write_atomic_utf8(&gov_state_path, &s);
+                    }
+                }
+            }
+        }
+
+        self.https_probe.shutdown();
+        if !self.dry_run {
+            for spec in &self.policy.companion_supervisors {
+                if spec.enabled
+                    && spec.stop_on_daemon_exit
+                    && !spec.stop_command.trim().is_empty()
+                    && maint_win32::probe_companion_health(spec).any_companion_up
+                {
+                    let _ = maint_win32::exec_companion_command(
+                        &spec.stop_command,
+                        &spec.stop_arguments,
+                        &spec.working_dir,
+                    );
+                }
+            }
+        }
+
+        let clean_ts = now_iso_utc();
+        self.emit_snapshot("stopped", Some(false), true, Some(&clean_ts));
+        append_user_log_cfg(
+            &self.tz_log,
+            "INFO",
+            "maintd-user shutdown complete",
+            self.policy.network_profile.resolved_user_log_rotate_bytes(),
+            self.policy.network_profile.resolved_user_log_keep_files(),
+        );
+        let _ = Ordering::AcqRel;
+    }
+}

@@ -13,7 +13,7 @@
 | Layer | Meaning | Artifact Mapping |
 | :--- | :--- | :--- |
 | **Shorthand Identity** | Standard engineering shorthand for **Maintenance** | `maint.exe` CLI · `guilingzhouyi-creator/Maint` repo |
-| **Architectural Acronym** | **M**achine-agnostic, **A**I-native **I**nfrastructure & **N**etwork **T**elemetry | `maint-core`, `maint-win32`, `maint-analytics`, `maint-cli` |
+| **Architectural Acronym** | **M**achine-agnostic, **A**I-native **I**nfrastructure & **N**etwork **T**elemetry | `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-cli` |
 | **Dual-IL Runtime** | `maint` + daemon suffix `d` (`maintd-user`, `maintd-sys`) + dev domain | `maintd-user.exe` (Medium IL), `maintd-sys.exe` (High IL), `maint-dev.exe` |
 
 ---

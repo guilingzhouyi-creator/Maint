@@ -536,6 +536,146 @@ pub fn open_file_sequential_read(path: &Path) -> std::io::Result<std::fs::File> 
     Ok(f)
 }
 
+const UNBUFFERED_CHUNK_BYTES: usize = 256 * 1024;
+const UNBUFFERED_ALIGN_BYTES: usize = 4096;
+
+struct PageAlignedChunk {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+impl PageAlignedChunk {
+    fn new() -> std::io::Result<Self> {
+        let layout =
+            std::alloc::Layout::from_size_align(UNBUFFERED_CHUNK_BYTES, UNBUFFERED_ALIGN_BYTES)
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad align layout")
+                })?;
+        // SAFETY: `layout` has non-zero size (256 KiB) and power-of-two alignment (4096).
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "failed to allocate 4 KiB-aligned unbuffered read buffer",
+            ));
+        };
+        Ok(Self { ptr, layout })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `UNBUFFERED_CHUNK_BYTES` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), UNBUFFERED_CHUNK_BYTES) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` points to uniquely owned `UNBUFFERED_CHUNK_BYTES` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), UNBUFFERED_CHUNK_BYTES) }
+    }
+}
+
+impl Drop for PageAlignedChunk {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` in `PageAlignedChunk::new`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Cache-bypassing sequential Win32 reader (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN`)
+/// backed by a 4 KiB-aligned 256 KiB heap slab so bulk dedup hashing never evicts hot Standby pages.
+pub struct UnbufferedSequentialReader {
+    handle: OwnedWinHandle,
+    buf: PageAlignedChunk,
+    valid: usize,
+    pos: usize,
+    eof: bool,
+}
+
+impl std::fmt::Debug for UnbufferedSequentialReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnbufferedSequentialReader")
+            .field("valid", &self.valid)
+            .field("pos", &self.pos)
+            .field("eof", &self.eof)
+            .finish()
+    }
+}
+
+impl std::io::Read for UnbufferedSequentialReader {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.valid {
+            if self.eof {
+                return Ok(0);
+            }
+            let mut got = 0u32;
+            let raw_buf = self.buf.as_mut_slice();
+            // SAFETY: `raw_buf` is 4 KiB aligned and `UNBUFFERED_CHUNK_BYTES` (256 KiB, multiple of 4 KiB),
+            // satisfying `FILE_FLAG_NO_BUFFERING` sector alignment requirements.
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.0,
+                    raw_buf.as_mut_ptr(),
+                    raw_buf.len() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if got == 0 {
+                self.eof = true;
+                return Ok(0);
+            }
+            self.valid = (got as usize).min(raw_buf.len());
+            self.pos = 0;
+        }
+        let avail = self.valid - self.pos;
+        let n = avail.min(dst.len());
+        dst[..n].copy_from_slice(&self.buf.as_slice()[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Open a read-only stream with `FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN` and
+/// `IoPriorityHintVeryLow` to prevent polluting the OS Standby File Cache during cold bulk scans.
+pub fn open_unbuffered_sequential_reader(
+    path: &Path,
+) -> std::io::Result<UnbufferedSequentialReader> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+    let buf = PageAlignedChunk::new()?;
+    let wide = to_extended_wide(path);
+    // SAFETY: `wide` is NUL-terminated extended UTF-16 path; opens read-only unbuffered stream.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let handle = OwnedWinHandle(h);
+    let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle.0);
+    Ok(UnbufferedSequentialReader {
+        handle,
+        buf,
+        valid: 0,
+        pos: 0,
+        eof: false,
+    })
+}
+
 #[inline]
 pub(super) fn get_physical_file_size_wide(wide_nul: &[u16]) -> Option<u64> {
     let mut high = 0u32;

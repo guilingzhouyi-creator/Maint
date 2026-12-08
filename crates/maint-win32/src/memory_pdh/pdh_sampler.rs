@@ -70,15 +70,11 @@ pub struct PerfSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PdhCounterKey {
-    Avail,
     SbNorm,
     SbRes,
     SbCore,
     ModList,
     FreeZero,
-    SysCache,
-    PoolNp,
-    PoolPg,
     Pin,
     Pout,
     Pread,
@@ -106,10 +102,126 @@ enum PdhCounterKey {
     DiskQueueLen,
 }
 
-/// RAII PDH Query wrapper calling `PdhOpenQueryW` + `PdhAddEnglishCounterW` (locale-independent).
+/// RAII PDH Query wrapper calling `PdhOpenQueryW` + `PdhAddEnglishCounterW` (locale-independent),
+/// paired with direct NT syscall CPU (`NtQuerySystemInformation(8)`), `GetPerformanceInfo`/`GlobalMemoryStatusEx`
+/// memory counters, and `IOCTL_DISK_PERFORMANCE` (when permitted at current IL) to eliminate heavy PDH lookups.
 pub struct PdhSampler {
     query: PDH_HQUERY,
     counters: Vec<(PdhCounterKey, PDH_HCOUNTER, bool)>,
+    native_cpu: bool,
+    native_disk_indices: Vec<u32>,
+}
+
+fn query_disks_ioctl_into(
+    indices: &[u32],
+    disks: &mut FastHashMap<String, DiskRawSample>,
+) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let mut active = Vec::new();
+    for &idx in indices {
+        let dev = format!("\\\\.\\PhysicalDrive{idx}");
+        let ok_dev = with_wide_nul(&dev, |wp| {
+            // SAFETY: NUL-terminated device path opened with 0 data access for `IOCTL_DISK_PERFORMANCE`.
+            let h = unsafe {
+                CreateFileW(
+                    wp,
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return None;
+            }
+            let mut dp = DISK_PERFORMANCE::default();
+            let mut ret = 0u32;
+            // SAFETY: `dp` is `#[repr(C)]` `DISK_PERFORMANCE` buffer; `h` is open disk handle.
+            let ioctl_ok = unsafe {
+                DeviceIoControl(
+                    h,
+                    IOCTL_DISK_PERFORMANCE,
+                    std::ptr::null(),
+                    0,
+                    (&raw mut dp).cast(),
+                    std::mem::size_of::<DISK_PERFORMANCE>() as u32,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: valid handle opened above.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            if ioctl_ok != 0 && ret as usize >= std::mem::size_of::<DISK_PERFORMANCE>() {
+                Some(dp)
+            } else {
+                None
+            }
+        });
+        if let Some(dp) = ok_dev {
+            active.push(idx);
+            let name = idx.to_string();
+            disks.insert(
+                name.clone(),
+                DiskRawSample {
+                    name,
+                    idle_100ns: dp.IdleTime,
+                    ts_100ns: u64::try_from(dp.QueryTime).unwrap_or(0),
+                    read_bytes: dp.BytesRead,
+                    write_bytes: dp.BytesWritten,
+                    avg_read_ticks: dp.ReadTime,
+                    avg_read_base: i64::from(dp.ReadCount),
+                    avg_write_ticks: dp.WriteTime,
+                    avg_write_base: i64::from(dp.WriteCount),
+                    queue_len: i64::from(dp.QueueDepth),
+                },
+            );
+        }
+    }
+    active
+}
+
+fn fill_native_mem_quick(snap: &mut PerfSnapshot) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` initialized to struct byte size.
+    if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+        snap.avail_bytes = ms.ullAvailPhys as f64;
+    }
+    let mut pi = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cb` initialized to struct byte size.
+    if unsafe { GetPerformanceInfo(&mut pi, pi.cb) } != 0 && pi.PageSize > 0 {
+        let ps = pi.PageSize as f64;
+        snap.pool_nonpaged_bytes = pi.KernelNonpaged as f64 * ps;
+        snap.pool_paged_bytes = pi.KernelPaged as f64 * ps;
+        snap.sys_cache_res_bytes = pi.SystemCache as f64 * ps;
+    }
+    if snap.mem_ts_100ns == 0 {
+        let mut ft = FILETIME::default();
+        // SAFETY: valid stack `FILETIME`.
+        unsafe { GetSystemTimeAsFileTime(&mut ft) };
+        snap.mem_ts_100ns = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    }
 }
 
 // SAFETY: `PDH_HQUERY`/`PDH_HCOUNTER` handles are valid across threads when access is strictly
@@ -136,8 +248,16 @@ impl PdhSampler {
                 detail: "failed to open PDH query".to_owned(),
             });
         }
+        let native_cpu = super::os_cpu::query_cpu_perf_nt().is_some();
+        let native_disk_indices = if include_cpu_and_disk {
+            let mut probe = FastHashMap::default();
+            query_disks_ioctl_into(&[0, 1, 2, 3, 4, 5, 6, 7], &mut probe)
+        } else {
+            Vec::new()
+        };
+        let native_disks = !native_disk_indices.is_empty();
+
         let mut paths: Vec<(PdhCounterKey, &'static str, bool)> = vec![
-            (PdhCounterKey::Avail, r"\Memory\Available Bytes", false),
             (
                 PdhCounterKey::SbNorm,
                 r"\Memory\Standby Cache Normal Priority Bytes",
@@ -163,13 +283,6 @@ impl PdhSampler {
                 r"\Memory\Free & Zero Page List Bytes",
                 false,
             ),
-            (
-                PdhCounterKey::SysCache,
-                r"\Memory\System Cache Resident Bytes",
-                false,
-            ),
-            (PdhCounterKey::PoolNp, r"\Memory\Pool Nonpaged Bytes", false),
-            (PdhCounterKey::PoolPg, r"\Memory\Pool Paged Bytes", false),
             (PdhCounterKey::Pin, r"\Memory\Pages Input/sec", false),
             (PdhCounterKey::Pout, r"\Memory\Pages Output/sec", false),
             (PdhCounterKey::Pread, r"\Memory\Page Reads/sec", false),
@@ -192,11 +305,6 @@ impl PdhSampler {
             (PdhCounterKey::Wcopy, r"\Memory\Write Copies/sec", false),
             (PdhCounterKey::CopyHit, r"\Cache\Copy Read Hits %", false),
             (
-                PdhCounterKey::CpuTime,
-                r"\Processor Information(_Total)\% Processor Time",
-                false,
-            ),
-            (
                 PdhCounterKey::GpuDed,
                 r"\GPU Adapter Memory(*)\Dedicated Usage",
                 true,
@@ -207,23 +315,34 @@ impl PdhSampler {
                 true,
             ),
         ];
+        if !native_cpu {
+            paths.push((
+                PdhCounterKey::CpuTime,
+                r"\Processor Information(_Total)\% Processor Time",
+                false,
+            ));
+        }
         if include_cpu_and_disk {
+            if !native_cpu {
+                paths.extend_from_slice(&[
+                    (
+                        PdhCounterKey::CpuPriv,
+                        r"\Processor Information(_Total)\% Privileged Time",
+                        false,
+                    ),
+                    (
+                        PdhCounterKey::CpuInt,
+                        r"\Processor Information(_Total)\% Interrupt Time",
+                        false,
+                    ),
+                    (
+                        PdhCounterKey::CpuDpc,
+                        r"\Processor Information(_Total)\% DPC Time",
+                        false,
+                    ),
+                ]);
+            }
             paths.extend_from_slice(&[
-                (
-                    PdhCounterKey::CpuPriv,
-                    r"\Processor Information(_Total)\% Privileged Time",
-                    false,
-                ),
-                (
-                    PdhCounterKey::CpuInt,
-                    r"\Processor Information(_Total)\% Interrupt Time",
-                    false,
-                ),
-                (
-                    PdhCounterKey::CpuDpc,
-                    r"\Processor Information(_Total)\% DPC Time",
-                    false,
-                ),
                 (
                     PdhCounterKey::CpuPerf,
                     r"\Processor Information(_Total)\% Processor Performance",
@@ -235,37 +354,41 @@ impl PdhSampler {
                     false,
                 ),
                 (PdhCounterKey::CtxSw, r"\System\Context Switches/sec", false),
-                (
-                    PdhCounterKey::DiskIdle,
-                    r"\PhysicalDisk(*)\% Idle Time",
-                    true,
-                ),
-                (
-                    PdhCounterKey::DiskReadBytes,
-                    r"\PhysicalDisk(*)\Disk Read Bytes/sec",
-                    true,
-                ),
-                (
-                    PdhCounterKey::DiskWriteBytes,
-                    r"\PhysicalDisk(*)\Disk Write Bytes/sec",
-                    true,
-                ),
-                (
-                    PdhCounterKey::DiskReadLat,
-                    r"\PhysicalDisk(*)\Avg. Disk sec/Read",
-                    true,
-                ),
-                (
-                    PdhCounterKey::DiskWriteLat,
-                    r"\PhysicalDisk(*)\Avg. Disk sec/Write",
-                    true,
-                ),
-                (
-                    PdhCounterKey::DiskQueueLen,
-                    r"\PhysicalDisk(*)\Current Disk Queue Length",
-                    true,
-                ),
             ]);
+            if !native_disks {
+                paths.extend_from_slice(&[
+                    (
+                        PdhCounterKey::DiskIdle,
+                        r"\PhysicalDisk(*)\% Idle Time",
+                        true,
+                    ),
+                    (
+                        PdhCounterKey::DiskReadBytes,
+                        r"\PhysicalDisk(*)\Disk Read Bytes/sec",
+                        true,
+                    ),
+                    (
+                        PdhCounterKey::DiskWriteBytes,
+                        r"\PhysicalDisk(*)\Disk Write Bytes/sec",
+                        true,
+                    ),
+                    (
+                        PdhCounterKey::DiskReadLat,
+                        r"\PhysicalDisk(*)\Avg. Disk sec/Read",
+                        true,
+                    ),
+                    (
+                        PdhCounterKey::DiskWriteLat,
+                        r"\PhysicalDisk(*)\Avg. Disk sec/Write",
+                        true,
+                    ),
+                    (
+                        PdhCounterKey::DiskQueueLen,
+                        r"\PhysicalDisk(*)\Current Disk Queue Length",
+                        true,
+                    ),
+                ]);
+            }
         }
         if include_gpu_engine {
             paths.push((
@@ -286,7 +409,12 @@ impl PdhSampler {
                 counters.push((key, ch, is_arr));
             }
         }
-        Ok(Self { query, counters })
+        Ok(Self {
+            query,
+            counters,
+            native_cpu,
+            native_disk_indices,
+        })
     }
 
     pub fn collect(&self) -> Result<PerfSnapshot> {
@@ -300,6 +428,18 @@ impl PdhSampler {
             });
         }
         let mut snap = PerfSnapshot::default();
+        if self.native_cpu {
+            if let Some(cpu) = super::os_cpu::query_cpu_perf_nt() {
+                snap.cpu_ts_100ns = cpu.ts_100ns;
+                snap.proc_time = cpu.idle_100ns;
+                snap.priv_time = cpu.priv_100ns;
+                snap.int_time = cpu.int_100ns;
+                snap.dpc_time = cpu.dpc_100ns;
+            }
+        }
+        if !self.native_disk_indices.is_empty() {
+            let _ = query_disks_ioctl_into(&self.native_disk_indices, &mut snap.disks);
+        }
         let mut scratch = maint_core::global_aligned_u64_pool().acquire();
         for &(key, ch, is_arr) in &self.counters {
             if is_arr {
@@ -322,18 +462,16 @@ impl PdhSampler {
                 continue;
             }
             match key {
-                PdhCounterKey::Avail => {
-                    snap.avail_bytes = r.first as f64;
-                    snap.mem_ts_100ns = r.ts_100ns;
+                PdhCounterKey::SbNorm => {
+                    snap.standby_norm_bytes = r.first as f64;
+                    if snap.mem_ts_100ns == 0 {
+                        snap.mem_ts_100ns = r.ts_100ns;
+                    }
                 }
-                PdhCounterKey::SbNorm => snap.standby_norm_bytes = r.first as f64,
                 PdhCounterKey::SbRes => snap.standby_res_bytes = r.first as f64,
                 PdhCounterKey::SbCore => snap.standby_core_bytes = r.first as f64,
                 PdhCounterKey::ModList => snap.modified_bytes = r.first as f64,
                 PdhCounterKey::FreeZero => snap.free_zero_bytes = r.first as f64,
-                PdhCounterKey::SysCache => snap.sys_cache_res_bytes = r.first as f64,
-                PdhCounterKey::PoolNp => snap.pool_nonpaged_bytes = r.first as f64,
-                PdhCounterKey::PoolPg => snap.pool_paged_bytes = r.first as f64,
                 PdhCounterKey::Pin => snap.pages_input = r.first,
                 PdhCounterKey::Pout => snap.pages_output = r.first,
                 PdhCounterKey::Pread => snap.page_reads = r.first,
@@ -362,6 +500,7 @@ impl PdhSampler {
                 _ => {}
             }
         }
+        fill_native_mem_quick(&mut snap);
         Ok(snap)
     }
 }

@@ -6,8 +6,9 @@ use maint_core::{
 };
 use maint_win32::filesystem_ntfs::{
     files_share_same_extents, is_file_locked, is_refs_volume_path, is_rotational_disk,
-    open_file_sequential_read, query_file_allocated_ranges, query_file_first_lcn,
-    query_volume_serial, walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+    open_file_sequential_read, open_unbuffered_sequential_reader, query_file_allocated_ranges,
+    query_file_first_lcn, query_volume_serial, walk_kernel_tree_with, DirVisitSink,
+    KernelDirScanOpts, KernelEntryRef,
 };
 use maint_win32::memory_pdh::round_n;
 use maint_win32::ntfs_dedup::{
@@ -372,6 +373,17 @@ pub fn bench_mded05_lookup(entry_count: usize, queries: usize) -> usize {
 }
 
 fn hash_file_stream_blake3(path: &Path, len: u64, attributes: u32) -> std::io::Result<[u8; 32]> {
+    const UNBUFFERED_DEDUP_MIN_BYTES: u64 = 1_048_576;
+    let special_attrs = maint_win32::constants::FILE_ATTR_SPARSE_U32
+        | maint_win32::constants::FILE_ATTR_COMPRESSED_U32
+        | maint_win32::constants::FILE_ATTR_REPARSE_POINT_U32;
+    if len >= UNBUFFERED_DEDUP_MIN_BYTES && (attributes & special_attrs) == 0 {
+        if let Ok(unbuf) = open_unbuffered_sequential_reader(path) {
+            if let Ok(digest) = hash_reader_blake3(unbuf) {
+                return Ok(digest);
+            }
+        }
+    }
     let f = open_file_sequential_read(path)?;
     if (attributes & maint_win32::constants::FILE_ATTR_SPARSE_U32) != 0 && len > 0 {
         if let Some(ranges) = query_file_allocated_ranges(path, len) {

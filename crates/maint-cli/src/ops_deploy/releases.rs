@@ -1,0 +1,337 @@
+use super::resolve_repo_root;
+use maint_core::config::catalog;
+use maint_core::sync::{read_json_no_bom, read_utf8_no_bom};
+use maint_core::{parse_deployment_ledger, sha256_hex_file, MaintError, SemVer3};
+use maint_win32::network_win::winhttp_request_with_policy;
+use maint_win32::winhttp_download_to_file;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn parse_github_owner_repo(repo_url: &str) -> Option<(String, String)> {
+    let clean = repo_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    let rest = clean.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    (!owner.is_empty() && !repo.is_empty()).then(|| (owner.to_owned(), repo.to_owned()))
+}
+
+pub(super) fn verify_archive_sha256_sidecar(archive_path: &Path) -> anyhow::Result<()> {
+    let sidecar = PathBuf::from(format!("{}.sha256", archive_path.display()));
+    if !sidecar.is_file() {
+        return Ok(());
+    }
+    let raw = read_utf8_no_bom(&sidecar)?;
+    let expected = raw
+        .split_whitespace()
+        .next()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            MaintError::InvalidConfig(format!("invalid SHA-256 sidecar: {}", sidecar.display()))
+        })?;
+    let (actual, _) = sha256_hex_file(archive_path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(MaintError::InvalidConfig(format!(
+            "archive SHA-256 mismatch for {}: expected {expected}, got {actual}",
+            archive_path.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn locate_extracted_bin_dir(root: &Path) -> anyhow::Result<PathBuf> {
+    if root.join(catalog::BIN_MAINT_EXE).is_file() {
+        return Ok(root.to_path_buf());
+    }
+    let direct_bin = root.join(catalog::REL_BIN_DIR);
+    if direct_bin.join(catalog::BIN_MAINT_EXE).is_file() {
+        return Ok(direct_bin);
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                if p.join(catalog::BIN_MAINT_EXE).is_file() {
+                    return Ok(p);
+                }
+                let nested_bin = p.join(catalog::REL_BIN_DIR);
+                if nested_bin.join(catalog::BIN_MAINT_EXE).is_file() {
+                    return Ok(nested_bin);
+                }
+            }
+        }
+    }
+    Err(MaintError::InvalidConfig(format!(
+        "extracted archive {} missing bin\\{}",
+        root.display(),
+        catalog::BIN_MAINT_EXE
+    ))
+    .into())
+}
+
+pub(super) fn prepare_release_source_dir(
+    tag_or_latest: &str,
+    target_home: &Path,
+    pol_cfg: &maint_core::Policy,
+    stage_parent: &Path,
+) -> anyhow::Result<PathBuf> {
+    let repo_url = pol_cfg.deploy_pipeline.resolved_release_repo_url();
+    let (owner, repo) = parse_github_owner_repo(repo_url).ok_or_else(|| {
+        MaintError::InvalidConfig(format!("unsupported release repository URL: {repo_url}"))
+    })?;
+    let tag_clean = tag_or_latest.trim();
+    let api_url = if tag_clean.eq_ignore_ascii_case("latest") {
+        format!("https://api.github.com/repos/{owner}/{repo}/releases/latest")
+    } else {
+        let norm_tag = if tag_clean.starts_with('v') {
+            tag_clean.to_owned()
+        } else {
+            format!("v{tag_clean}")
+        };
+        format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{norm_tag}")
+    };
+    let proxy = pol_cfg
+        .network_profile
+        .enabled
+        .then(|| {
+            maint_core::cached_ports_config(&target_home.join(catalog::REL_PORTS_JSON))
+                .ok()
+                .and_then(|c| {
+                    c.roles
+                        .get(&pol_cfg.network_profile.upstream_role)
+                        .map(|r| r.port)
+                })
+                .filter(|&p| p > 0)
+                .map(|p| format!("127.0.0.1:{p}"))
+        })
+        .flatten();
+    let hdrs = "Accept: application/vnd.github+json\r\nUser-Agent: Maint-Updater/1.0";
+    let resp = winhttp_request_with_policy(
+        "GET",
+        &api_url,
+        proxy.as_deref(),
+        Some(hdrs),
+        15_000,
+        &pol_cfg.network_profile.http_client,
+    )?;
+    if !(200..300).contains(&resp.status) {
+        return Err(MaintError::ExternalCommand {
+            cmd: format!("GET {api_url}"),
+            exit_code: resp.status as i32,
+            stderr: String::from_utf8_lossy(&resp.body).into_owned(),
+        }
+        .into());
+    }
+    let rel_json: Value = serde_json::from_slice(&resp.body)?;
+    let assets = rel_json
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            MaintError::InvalidConfig("GitHub release missing assets list".to_owned())
+        })?;
+    let zip_asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.ends_with("-win64.zip"))
+        })
+        .ok_or_else(|| {
+            MaintError::InvalidConfig("GitHub release missing `-win64.zip` asset".to_owned())
+        })?;
+    let zip_name = zip_asset
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("maint-release.zip");
+    let zip_url = zip_asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MaintError::InvalidConfig("ZIP asset missing download URL".to_owned()))?;
+
+    let zip_path = stage_parent.join(zip_name);
+    let dl_hdr = "User-Agent: Maint-Updater/1.0\r\nAccept: application/octet-stream";
+    let (_, actual_sha) = winhttp_download_to_file(
+        zip_url,
+        &zip_path,
+        proxy.as_deref(),
+        Some(dl_hdr),
+        60_000,
+        64 * 1024 * 1024,
+        &pol_cfg.network_profile.http_client,
+    )?;
+
+    if let Some(sha_asset) = assets.iter().find(|a| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n == format!("{zip_name}.sha256"))
+    }) {
+        if let Some(sha_url) = sha_asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+        {
+            let sha_path = stage_parent.join(format!("{zip_name}.sha256"));
+            let _ = winhttp_download_to_file(
+                sha_url,
+                &sha_path,
+                proxy.as_deref(),
+                Some("User-Agent: Maint-Updater/1.0"),
+                15_000,
+                16 * 1024,
+                &pol_cfg.network_profile.http_client,
+            )?;
+            verify_archive_sha256_sidecar(&zip_path)?;
+        }
+    } else if actual_sha.is_empty() {
+        return Err(MaintError::InvalidConfig("downloaded ZIP SHA-256 empty".to_owned()).into());
+    }
+    Ok(zip_path)
+}
+
+/// Read deployment ledger rows from `<main_dir>\releases\deployments.jsonl` or fallback workspace dossiers.
+pub(crate) fn run_releases_list(main_dir: &Path, out_dir: &Path) -> anyhow::Result<Value> {
+    let ledger_p = main_dir.join(catalog::REL_DEPLOYMENT_LEDGER);
+    let entries = if ledger_p.is_file() {
+        let raw = read_utf8_no_bom(&ledger_p)?;
+        parse_deployment_ledger(&raw)?
+    } else {
+        Vec::new()
+    };
+
+    let audit_rows: Vec<Value> =
+        maint_core::read_tail_lines(&out_dir.join(catalog::REL_DEPLOY_AUDIT_LOG), 16)
+            .into_iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .collect();
+
+    let mut workspace_dossiers = Vec::new();
+    if let Ok(root) = resolve_repo_root() {
+        let dir = root.join("docs").join("releases");
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().is_some_and(|e| e == "md") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        if let Ok(v) = SemVer3::parse_cli(stem) {
+                            workspace_dossiers.push((v, stem.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    workspace_dossiers.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let cur_manifest =
+        read_json_no_bom::<Value>(&main_dir.join(r"bin\maint-build-manifest.json")).ok();
+    Ok(json!({
+        "ok": true,
+        "maintHome": main_dir.display().to_string(),
+        "ledgerPath": ledger_p.display().to_string(),
+        "ledgerPresent": ledger_p.is_file(),
+        "currentDeployed": cur_manifest,
+        "deploymentsCount": entries.len(),
+        "deployments": entries,
+        "recentVerifyAudit": audit_rows.into_iter().rev().take(10).collect::<Vec<_>>(),
+        "workspaceDossiers": workspace_dossiers.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+    }))
+}
+
+/// Inspect a specific deployed or workspace release dossier (`releases\vX.Y.Z.md` -> `docs/releases/vX.Y.Z.md`).
+pub(crate) fn run_releases_show(
+    main_dir: &Path,
+    version_opt: Option<&str>,
+) -> anyhow::Result<Value> {
+    let ver = match version_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => SemVer3::parse_cli(v)?,
+        None => {
+            if let Ok(mv) =
+                read_json_no_bom::<Value>(&main_dir.join(r"bin\maint-build-manifest.json"))
+            {
+                if let Some(vs) = mv.get("version").and_then(Value::as_str) {
+                    SemVer3::parse_strict(vs)?
+                } else {
+                    SemVer3::parse_strict(env!("CARGO_PKG_VERSION"))?
+                }
+            } else {
+                SemVer3::parse_strict(env!("CARGO_PKG_VERSION"))?
+            }
+        }
+    };
+
+    let prod_md = main_dir.join("releases").join(format!("v{ver}.md"));
+    let prod_js = main_dir
+        .join("releases")
+        .join(format!("v{ver}.manifest.json"));
+    if prod_md.is_file() {
+        let md = read_utf8_no_bom(&prod_md)?;
+        let mf = read_json_no_bom::<Value>(&prod_js).ok();
+        return Ok(json!({
+            "ok": true,
+            "version": ver.to_string(),
+            "source": "deployed_home",
+            "path": prod_md.display().to_string(),
+            "markdown": md,
+            "manifest": mf,
+        }));
+    }
+
+    if let Ok(root) = resolve_repo_root() {
+        let ws_md = root
+            .join("docs")
+            .join("releases")
+            .join(format!("v{ver}.md"));
+        let ws_js = root
+            .join("docs")
+            .join("releases")
+            .join(format!("release-manifest-v{ver}.json"));
+        if ws_md.is_file() {
+            let md = read_utf8_no_bom(&ws_md)?;
+            let mf = read_json_no_bom::<Value>(&ws_js).ok();
+            return Ok(json!({
+                "ok": true,
+                "version": ver.to_string(),
+                "source": "workspace_docs",
+                "path": ws_md.display().to_string(),
+                "markdown": md,
+                "manifest": mf,
+            }));
+        }
+    }
+
+    Err(MaintError::InvalidConfig(format!(
+        "release dossier for v{ver} not found under {}\\releases or workspace docs/releases",
+        main_dir.display()
+    ))
+    .into())
+}
+
+pub(crate) fn find_dossier_sources(
+    repo_root: Option<&Path>,
+    source_bin_dir: &Path,
+    ver: SemVer3,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let md_name = format!("v{ver}.md");
+    let js_name = format!("release-manifest-v{ver}.json");
+    let mut candidates = Vec::new();
+    if let Some(root) = repo_root {
+        candidates.push(root.join("docs").join("releases"));
+    }
+    if let Some(parent) = source_bin_dir.parent() {
+        candidates.push(parent.join("docs").join("releases"));
+        candidates.push(parent.join("releases"));
+    }
+    for dir in candidates {
+        let md_p = dir.join(&md_name);
+        if md_p.is_file() {
+            let js_p = dir.join(&js_name);
+            return (Some(md_p), js_p.is_file().then_some(js_p));
+        }
+    }
+    (None, None)
+}

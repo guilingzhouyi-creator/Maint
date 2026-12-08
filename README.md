@@ -4,7 +4,7 @@
 >
 > **What `Maint` means:** POSIX shorthand for **Maintenance** (`maint.exe` CLI / `maintd-*` daemons) and **M**achine-agnostic, **A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(formerly `pc-maintenance-rs`)*.
 >
-> Last Verified: 2026-12-08 (`v0.28.0`) · **Latest Release:** [`v0.28.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v0.28.0) · **[Download `maint-v0.28.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-win64.zip)** · **[SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/SHA256SUMS-v0.28.0.txt)** · **[CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-sbom.cdx.json)**
+> Last Verified: 2026-12-09 (`v0.29.0`) · **Latest Release:** [`v0.29.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v0.29.0) · **[Download `maint-v0.29.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.29.0/maint-v0.29.0-win64.zip)** · **[SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.29.0/SHA256SUMS-v0.29.0.txt)** · **[CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.29.0/maint-v0.29.0-sbom.cdx.json)**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
@@ -89,9 +89,12 @@ flowchart LR
     Agent["User / Coding Agent / IDE"] -->|"JSON / JSONL / Exit Codes / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
     Dev["Maintainer / CI"] -->|"release / bench / changelog / git (dev-ops)"| DevCLI["maint-dev.exe"]
     subgraph Kernel["Workspace Crates"]
-        CLI --> Analytics["maint-analytics<br/>Scoped Audit / Zoned AutoGC / Governor / Dedup / SQLite"]
+        CLI --> Analytics["maint-analytics<br/>Scoped Audit / Zoned AutoGC / Governor / Dedup / SSE Bus"]
         DevCLI --> CLI
+        Analytics --> Sessions["maint-sessions<br/>Redaction / Distillation / Usage Ledger / .maintpack Vault"]
         Analytics --> Win32["maint-win32<br/>NT / MFT / USN / DXGI / PDH / COM / WOF / RM / VHDX / NVML"]
+        Sessions --> Win32
+        Sessions --> Core
         Analytics --> Core["maint-core<br/>SSOT Overlays / ProbeIR / PrefixTrie / Pools / PAL"]
         Win32 --> Core
     end
@@ -194,7 +197,8 @@ Evaluated on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, stripped
 | :--- | :--- |
 | `crates/maint-core` | OS-agnostic SSOT configs, `ConfigSnapshotCache<T>`, `RollingStore<T>`, `BoundedRing`/`BoundedTopK`/`BoundedLruCache`, `PathPrefixTrie`, `ProbeIR`, `pal::testing` |
 | `crates/maint-win32` | Native Win32/NT/MFT/USN/DXGI/PDH/COM/WMI/WOF/Restart Manager/`virtdisk`/SIMD/NVML/Task Scheduler/DNS-DoH & shared `daemon_rt` |
-| `crates/maint-analytics` | Scoped audit, 4-zone AutoGC, `RuntimeGovernor`, `memcache` OLS, `blake3`/ReFS `dedup`, multi-agent distillation, SQLite ledger |
+| `crates/maint-sessions` | AI session redaction, distillation, `usage-ledger` SQLite WAL + FTS5, multi-agent adapters, `.maintpack` vault & SQLite maintenance |
+| `crates/maint-analytics` | Scoped audit, 4-zone AutoGC, `RuntimeGovernor`, `memcache` OLS, `blake3`/ReFS `dedup`, Open Bus SSE (re-exporting `maint-sessions`) |
 | `crates/maint-cli` | Production `maint.exe` CLI, `uac-batch`, `deploy`, `verify-prod`, `mcp-serve` + dev-gated `maint-dev.exe` (`release`/`bench`/`changelog`/`git`) |
 | `crates/maintd-user` | Windowless Medium-IL guardian (`3s`/`9s` backoff, `EcoQoS` governor, lifecycle pump) |
 | `crates/maintd-sys` | Windowless High-IL supervisor (`NotifyIpInterfaceChange` DoH guard, `LockFreeRing` telemetry, UAC batching) |

@@ -474,9 +474,9 @@ version = "0.28.0"
 dependencies = [
  "blake3",
  "chrono",
- "fastcdc",
  "flate2",
  "maint-core",
+ "maint-sessions",
  "maint-win32",
  "memchr",
  "rayon",
@@ -485,7 +485,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "zstd",
 ]
 
 [[package]]
@@ -503,7 +502,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "winreg",
 ]
 
 [[package]]
@@ -523,6 +521,25 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "maint-sessions"
+version = "0.28.0"
+dependencies = [
+ "chrono",
+ "fastcdc",
+ "flate2",
+ "maint-core",
+ "maint-win32",
+ "memchr",
+ "rayon",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zstd",
 ]
 
 [[package]]
@@ -552,7 +569,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "winreg",
 ]
 
 [[package]]
@@ -566,7 +582,6 @@ dependencies = [
  "mimalloc",
  "serde",
  "serde_json",
- "winreg",
 ]
 
 [[package]]

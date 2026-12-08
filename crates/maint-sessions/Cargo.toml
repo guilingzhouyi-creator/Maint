@@ -1,0 +1,35 @@
+[package]
+name = "maint-sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:zstd", "dep:fastcdc"]
+
+[dependencies]
+maint-core.workspace = true
+maint-win32.workspace = true
+chrono.workspace = true
+fastcdc = { workspace = true, optional = true }
+flate2.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+regex.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+zstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+maint-core = { workspace = true, features = ["testing", "dev-ops"] }
+tempfile.workspace = true

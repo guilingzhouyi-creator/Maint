@@ -21,10 +21,12 @@ macro_rules! static_regex {
 }
 pub mod capabilities;
 pub mod changelog;
+#[cfg(any(feature = "dev-ops", test))]
 pub mod compat;
 pub mod config;
 pub mod discovery;
 pub mod error;
+pub mod json_val;
 pub mod logging;
 pub mod manual;
 pub mod math;
@@ -66,6 +68,7 @@ pub use changelog::{
     normalize_subsection_key, rewrite_unresolvable_doc_links_for_doc,
     rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
+#[cfg(any(feature = "dev-ops", test))]
 pub use compat::{
     evaluate_compat_workspace, CompatAuditReport, CompatBudgetCeiling, CompatCategory,
     CompatDimensionMetrics, CompatEntry, CompatEntryStatus, CompatViolation, COMPAT_REGISTRY,
@@ -88,6 +91,7 @@ pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
+pub use json_val::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 pub use logging::{
     append_raw, append_rotating_component_lines_with, append_rotating_component_log,
     compress_file_to_gz, current_trace_context, flush_pending_rotated_archives,

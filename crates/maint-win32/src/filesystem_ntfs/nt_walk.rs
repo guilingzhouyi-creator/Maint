@@ -564,35 +564,136 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
     }
 }
 
+const MAX_OPEN_PARENT_HANDLES: usize = 512;
+
+struct SharedDirHandle {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    active_counter: *const std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: read-only NT directory handles (`FILE_LIST_DIRECTORY | SYNCHRONIZE`) are kernel-thread-safe
+// for relative `NtOpenFile` opens and closed once via `Arc` on last drop.
+unsafe impl Send for SharedDirHandle {}
+unsafe impl Sync for SharedDirHandle {}
+
+impl Drop for SharedDirHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null()
+            && self.handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+        {
+            // SAFETY: valid directory handle owned by this `SharedDirHandle`.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+        if !self.active_counter.is_null() {
+            // SAFETY: `active_counter` points to stack-scoped `AtomicUsize` outliving all worker threads.
+            unsafe {
+                (*self.active_counter).fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+type WalkWorkItem = (
+    Vec<u16>,
+    usize,
+    Option<(std::sync::Arc<SharedDirHandle>, Vec<u16>)>,
+);
+
+/// Open a direct child directory relative to an already-open parent directory handle
+/// using `NtOpenFile` + `OBJECT_ATTRIBUTES.RootDirectory`, bypassing Object Manager root traversal
+/// and path-concatenation TOCTOU windows.
+fn open_dir_relative_nt(
+    parent_handle: windows_sys::Win32::Foundation::HANDLE,
+    child_name_u16: &[u16],
+) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        NtOpenFile, FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+
+    if child_name_u16.is_empty() {
+        return None;
+    }
+    let byte_len = u16::try_from(child_name_u16.len().saturating_mul(2)).ok()?;
+    let mut uname = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: child_name_u16.as_ptr().cast_mut(),
+    };
+    let oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent_handle,
+        ObjectName: &raw mut uname,
+        Attributes: crate::constants::OBJ_CASE_INSENSITIVE_U32,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let open_opts = FILE_DIRECTORY_FILE
+        | FILE_SYNCHRONOUS_IO_NONALERT
+        | FILE_OPEN_FOR_BACKUP_INTENT
+        | FILE_OPEN_REPARSE_POINT;
+    // SAFETY: `parent_handle` is a valid open directory handle, `uname` points to live UTF-16 slice
+    // of `byte_len` bytes, and `handle`/`iosb` are valid writable stack outputs.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            &oa,
+            &mut iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            open_opts,
+        )
+    };
+    if status == NT_STATUS_SUCCESS && !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+        Some(handle)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_dir_into_sink<S: DirVisitSink>(
     dir_wide: &[u16],
+    rel_open: Option<&(std::sync::Arc<SharedDirHandle>, Vec<u16>)>,
     depth: usize,
     keep_ext_prefix: bool,
     opts: KernelDirScanOpts,
     is_refs: bool,
     vol_serial: u32,
     bg_priority: bool,
+    active_parent_handles: &std::sync::atomic::AtomicUsize,
     sink: &S,
     local_state: &mut S::Local,
     raw_buf: &mut [u64],
     child_wide: &mut Vec<u16>,
-    push_child: &mut impl FnMut(Vec<u16>, usize),
+    push_child: &mut impl FnMut(WalkWorkItem),
 ) {
     let cur = wide_to_display_path(dir_wide, keep_ext_prefix);
     let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
-    // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; handle closed before returning.
-    let handle = unsafe {
-        CreateFileW(
-            dir_wide.as_ptr(),
-            FILE_LIST_DIRECTORY | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
+    let handle = rel_open
+        .and_then(|(parent, rel_name)| open_dir_relative_nt(parent.handle, rel_name))
+        .unwrap_or_else(|| {
+            // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; fallback open for root or stolen paths.
+            unsafe {
+                CreateFileW(
+                    dir_wide.as_ptr(),
+                    FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS
+                        | FILE_FLAG_SEQUENTIAL_SCAN
+                        | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            }
+        });
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         fallback_findfirst_into_sink(
             &cur,
@@ -603,7 +704,7 @@ fn visit_dir_into_sink<S: DirVisitSink>(
             vol_serial,
             sink,
             local_state,
-            push_child,
+            &mut |next_wide, next_depth| push_child((next_wide, next_depth, None)),
         );
         return;
     }
@@ -611,6 +712,7 @@ fn visit_dir_into_sink<S: DirVisitSink>(
         let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle);
     }
 
+    let mut shared_self: Option<std::sync::Arc<SharedDirHandle>> = None;
     let ok_nt = scan_dir_handle_nt(handle, raw_buf, |parsed| {
         let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let (eff_logical, eff_phys) = if is_dir {
@@ -646,15 +748,30 @@ fn visit_dir_into_sink<S: DirVisitSink>(
         if is_dir {
             if can_descend && sink.should_enter_dir(local_state, &kentry) {
                 append_child_extended_wide(dir_wide, parsed.name_u16, child_wide);
-                push_child(child_wide.clone(), depth + 1);
+                if shared_self.is_none()
+                    && active_parent_handles.load(std::sync::atomic::Ordering::Relaxed)
+                        < MAX_OPEN_PARENT_HANDLES
+                {
+                    active_parent_handles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    shared_self = Some(std::sync::Arc::new(SharedDirHandle {
+                        handle,
+                        active_counter: active_parent_handles,
+                    }));
+                }
+                let rel = shared_self
+                    .as_ref()
+                    .map(|arc| (std::sync::Arc::clone(arc), parsed.name_u16.to_vec()));
+                push_child((child_wide.clone(), depth + 1, rel));
             }
         } else {
             sink.on_file(local_state, &kentry);
         }
     });
-    // SAFETY: valid directory handle opened above.
-    unsafe {
-        let _ = CloseHandle(handle);
+    if shared_self.is_none() {
+        // SAFETY: `handle` was not transferred to `SharedDirHandle`; close it here.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
     }
     if !ok_nt {
         fallback_findfirst_into_sink(
@@ -666,7 +783,7 @@ fn visit_dir_into_sink<S: DirVisitSink>(
             vol_serial,
             sink,
             local_state,
-            push_child,
+            &mut |next_wide, next_depth| push_child((next_wide, next_depth, None)),
         );
     }
 }
@@ -729,6 +846,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
     }
 
     let keep_ext_prefix = root_has_extended_prefix(root);
+    let active_parent_handles = std::sync::atomic::AtomicUsize::new(0);
     let worker_cnt = workers.clamp(1, 8);
     if worker_cnt <= 1 {
         const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
@@ -739,33 +857,35 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
             raw_buf.resize(SCAN_U64S, 0);
         }
         let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
-        let mut stack: Vec<(Vec<u16>, usize)> = Vec::with_capacity(64);
-        stack.push((to_extended_wide(root), 0));
-        while let Some((dir_wide, depth)) = stack.pop() {
+        let mut stack: Vec<WalkWorkItem> = Vec::with_capacity(64);
+        stack.push((to_extended_wide(root), 0, None));
+        while let Some((dir_wide, depth, rel_open)) = stack.pop() {
             visit_dir_into_sink(
                 &dir_wide,
+                rel_open.as_ref(),
                 depth,
                 keep_ext_prefix,
                 opts,
                 is_refs,
                 vol_serial,
                 bg_priority,
+                &active_parent_handles,
                 sink,
                 &mut local_state,
                 &mut raw_buf[..SCAN_U64S],
                 &mut child_wide,
-                &mut |next_wide, next_depth| stack.push((next_wide, next_depth)),
+                &mut |item| stack.push(item),
             );
         }
         sink.merge(vec![local_state]);
         return;
     }
 
-    let injector: Injector<(Vec<u16>, usize)> = Injector::new();
+    let injector: Injector<WalkWorkItem> = Injector::new();
     let pending = AtomicUsize::new(1);
-    injector.push((to_extended_wide(root), 0));
+    injector.push((to_extended_wide(root), 0, None));
 
-    let mut local_queues: Vec<Worker<(Vec<u16>, usize)>> =
+    let mut local_queues: Vec<Worker<WalkWorkItem>> =
         (0..worker_cnt).map(|_| Worker::new_lifo()).collect();
     let stealers: Vec<_> = local_queues.iter().map(Worker::stealer).collect();
 
@@ -777,6 +897,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                 let inj = &injector;
                 let all_stealers = &stealers;
                 let pend = &pending;
+                let act_handles = &active_parent_handles;
                 scope.spawn(move || {
                     let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
                     const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
@@ -804,7 +925,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                             .and_then(Steal::success)
                         });
 
-                        let Some((dir_wide, depth)) = task else {
+                        let Some((dir_wide, depth, rel_open)) = task else {
                             if pend.load(Ordering::Acquire) == 0 {
                                 break;
                             }
@@ -822,19 +943,21 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
 
                         visit_dir_into_sink(
                             &dir_wide,
+                            rel_open.as_ref(),
                             depth,
                             keep_ext_prefix,
                             opts,
                             is_refs,
                             vol_serial,
                             bg_priority,
+                            act_handles,
                             sink,
                             &mut local_state,
                             &mut raw_buf[..SCAN_U64S],
                             &mut child_wide,
-                            &mut |next_wide, next_depth| {
+                            &mut |item| {
                                 pend.fetch_add(1, Ordering::AcqRel);
-                                local_q.push((next_wide, next_depth));
+                                local_q.push(item);
                             },
                         );
                         pend.fetch_sub(1, Ordering::Release);

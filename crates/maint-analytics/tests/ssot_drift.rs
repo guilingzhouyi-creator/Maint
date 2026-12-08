@@ -280,14 +280,17 @@ fn agent_catalog_ssot_and_session_governance_stay_declarative_and_generic() {
     assert_eq!(sg.resolved_autogc_distill_mode(), "distill");
     assert!(Policy::default().validate().is_ok());
 
-    let digest_src = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("sessions_core")
-            .join("digest.rs"),
-    )
-    .ok()
-    .unwrap_or_default();
+    let digest_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|crates_dir| {
+            crates_dir
+                .join("maint-sessions")
+                .join("src")
+                .join("sessions_core")
+                .join("digest.rs")
+        })
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     assert!(!digest_src.is_empty());
     assert!(!digest_src.contains("超星"));
     assert!(!digest_src.contains("学习通"));

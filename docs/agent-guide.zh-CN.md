@@ -33,14 +33,15 @@
 ### Crate 依赖拓扑
 
 ```text
-maint-core  <───  maint-win32  <───  maint-analytics  <───  maint-cli (maint + maint-dev)
-    ▲                                       ▲
-    └──────── maintd-sys ───────────────────┴──── maintd-user
+maint-core  <───  maint-win32  <───  maint-sessions  <───  maint-analytics  <───  maint-cli (maint + maint-dev)
+    ▲                                                               ▲
+    └──────── maintd-sys ───────────────────────────────────────────┴──── maintd-user
 ```
 
 - **修改 OS 无关策略结构、配置缓存泛型、对象池或 `ProbeIR`**：检查 `crates/maint-core/src/`。
 - **修改 Windows API、IOCTL、MFT/USN、WOF、VHDX、Restart Manager、PDH、WMI 或 SIMD UTF-16**：检查 `crates/maint-win32/src/`。
-- **修改巡检规则、`22` 条 `CON-*`、4-Zone AutoGC、Governor、`dedup` 或 SQLite 会话蒸馏**：检查 `crates/maint-analytics/src/`。
+- **修改 AI 会话脱敏/蒸馏、`usage-ledger`、多助手适配器或 `.maintpack` 压缩金库**：检查 `crates/maint-sessions/src/`。
+- **修改巡检规则、`22` 条 `CON-*`、4-Zone AutoGC、Governor 或 `dedup`**：检查 `crates/maint-analytics/src/`。
 - **修改 CLI 参数、MCP 路由（`mcp_server.rs`）、`uac-batch`、`deploy`/`verify-prod` 或发版/基准工具**：检查 `crates/maint-cli/src/`。
 
 ---

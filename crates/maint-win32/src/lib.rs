@@ -49,19 +49,21 @@ pub use event_ring::{
     query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing, RingConsumer, RingProducer,
 };
 pub use filesystem_ntfs::{
-    align_up_cluster, check_no_pdbs_in, collect_pdb_files_in, empty_recycle_bin_safe,
-    files_share_same_extents, filetime_to_datetime_utc, find_dangling_reparse_points,
-    get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
-    get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed,
+    align_up_cluster, check_no_pdbs_in, collect_pdb_files_in, delete_path_posix_or_clear_readonly,
+    empty_recycle_bin_safe, files_share_same_extents, filetime_to_datetime_utc,
+    find_dangling_reparse_points, get_dir_stats_kernel, get_dir_stats_kernel_simple,
+    get_dir_stats_parallel, get_physical_file_size, is_file_locked, is_ntfs_or_wof_compressed,
     is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, is_rotational_disk,
-    move_cross_volume_safe, normalized_drive_prefix_upper, normalized_drive_root_upper,
-    open_file_sequential_read, probe_binary_version, probe_cli_version, punch_zero_ranges_sparse,
-    query_drive_free_gb, query_file_allocated_ranges, query_file_extents_lcns,
-    query_file_first_lcn, query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
-    query_volume_cluster_bytes, query_volume_serial, remove_tree_safe, sample_dir_hardlink_sharing,
-    schedule_delete_on_reboot, stat_file_physical, trim_file_allocated_ranges,
-    walk_files_worksteal, walk_kernel_tree_with, CasLinkSample, DirFilterPredicate, DirStats,
-    DirVisitSink, FileExtentSlice, KernelDirScanOpts, KernelEntryRef, PhysicalFileStat,
+    move_cross_volume_safe, move_to_quarantine_resilient, normalized_drive_prefix_upper,
+    normalized_drive_root_upper, open_file_sequential_read, open_unbuffered_sequential_reader,
+    probe_binary_version, probe_cli_version, punch_zero_ranges_sparse, query_drive_free_gb,
+    query_file_allocated_ranges, query_file_extents_lcns, query_file_first_lcn,
+    query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
+    query_volume_cluster_bytes, query_volume_serial, remove_tree_safe, rename_posix_or_std,
+    sample_dir_hardlink_sharing, schedule_delete_on_reboot, stat_file_physical,
+    trim_file_allocated_ranges, walk_files_worksteal, walk_kernel_tree_with, CasLinkSample,
+    DirFilterPredicate, DirStats, DirVisitSink, FileExtentSlice, KernelDirScanOpts, KernelEntryRef,
+    PhysicalFileStat, QuarantineLockedItem, QuarantineTransferReport, UnbufferedSequentialReader,
     VolumeSpaceInfo, WalkFileMeta, Win32KernelFsPort,
 };
 pub use hw_guard::{
@@ -72,16 +74,17 @@ pub use hw_guard::{
 };
 pub use lock_probe::{query_locking_processes, LockingProcessInfo};
 pub use memory_pdh::{
-    any_process_matches_ci, compute_mem_cache_delta, compute_proc_perf_deltas_soa,
-    evaluate_low_priority_standby_rescue, find_matching_process_pids_ci, is_pid_alive_fast,
-    match_process_names_dual_ci, purge_low_priority_standby_list, query_cpu_hardware_info,
+    any_process_matches_ci, combine_physical_memory_pages, compute_mem_cache_delta,
+    compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
+    find_matching_process_pids_ci, is_pid_alive_fast, match_process_names_dual_ci,
+    purge_low_priority_standby_list, query_cpu_hardware_info, query_cpu_perf_nt,
     query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
     query_process_command_line, query_system_memory_lists, query_visible_window_pids,
     read_kuser_interrupt_time_ms, round_n, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
     snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
-    trim_process_working_set_measured, CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick,
-    PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline, ProcPerfRates,
-    ProcessRowRef, ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason,
+    trim_process_working_set_measured, CpuHwInfo, DiskRawSample, MemCacheDelta, NtCpuPerfTotals,
+    OsMemoryQuick, PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline,
+    ProcPerfRates, ProcessRowRef, ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason,
     SystemMemoryListStats,
 };
 pub use network_win::{
@@ -120,7 +123,8 @@ pub use pe_audit::{
 };
 pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
-    export_hklm_subkey_backup, list_installed_app_footprints, list_installed_display_names,
+    apply_memory_mgmt_and_hiberboot_tuning, enable_win32_long_paths, export_hklm_subkey_backup,
+    list_installed_app_footprints, list_installed_display_names, prune_dead_hklm_uninstall_subkey,
     reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
     scan_orphan_registry_and_path, scan_orphan_registry_tasks_and_path, scan_task_script_orphans,
     OrphanAuditSummary, OrphanSystemEntry,

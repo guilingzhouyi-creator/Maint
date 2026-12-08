@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **独立 `maint-sessions` 会话内核 Crate 与原生 NT/ReFS 遥测扩展（`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`）**：
+  - 将多 Agent 会话脱敏/蒸馏、`usage-ledger` SQLite 台账、AI 助手适配器、`.maintpack` 冷备归档及 SQLite 压缩工具正式拆分为独立工作区 Crate `crates/maint-sessions`（默认零 SQLite 依赖，按需启用 `sqlite-sessions` 特性），通过 `maint_sessions::pool` 共享有界 Rayon 调度池并通过 `maint_core::json_val` 复用 JSON 解析原语，同时在 `maint_analytics` 保持 100% 向后兼容的重导出路径。
+  - 在 `maint_win32::memory_pdh::os_cpu` 新增原生 NT CPU 性能计数器采集（`query_cpu_perf_nt` / `NtQuerySystemInformation`）与物理内存页合并原语（`combine_physical_memory_pages`），在 `pdh_sampler` 新增原生磁盘 IOCTL 与内存采样填充（`query_disks_ioctl_into`、`fill_native_mem_quick`），并在 `maint_win32::usn_journal` 引入基于 `ReadDirectoryChangesExW` 与 `CompactName` 的扩展目录监控回落路径（`resolve_read_dir_changes_ex`）。
+
+### 性能优化（Performance）
+- **无缓冲页对齐顺序去重哈希、NT 相对父句柄遍历与开发档位编译提速（`maint-win32`、`maint-analytics`、`Cargo.toml`）**：
+  - 在 `maint_win32::filesystem_ntfs::wof_sparse` 新增页对齐无缓冲顺序读取器（`UnbufferedSequentialReader`：`FILE_FLAG_NO_BUFFERING` + `FILE_FLAG_SEQUENTIAL_SCAN`，256 KiB 块对齐），供 `maint_analytics::dedup` 对 `>= 1 MiB` 大文件执行 BLAKE3 哈希时绕过 OS 页缓存抖动。
+  - 在 `maint_win32::filesystem_ntfs::nt_walk` 引入有界相对父目录句柄复用（`open_dir_relative_nt`、`SharedDirHandle`，上限 512 个），并在根 `Cargo.toml` `[profile.dev.package]` 为 `blake3`、`zstd`、`aho-corasick`、`memchr` 启用 `opt-level = 2`。
+
+### 问题修复（Fixed）
+- **弹性 POSIX 隔离区迁移与 `LongPathsEnabled` 注册表备份修复（`maint-win32`、`maint-analytics`）**：
+  - 在 `maint_win32::filesystem_ntfs::ops` 与 `maint_analytics::plan_engine` 新增 POSIX 删除/重命名回落及锁感知弹性隔离迁移（`delete_path_posix_or_clear_readonly`、`rename_posix_or_std`、`move_to_quarantine_resilient`、`QuarantineTransferReport` + RestartManager 占用进程定位），确保遭遇局部文件锁时仍能准确记录可回滚清单。
+  - 修复 `maint_win32::reg_helpers::export_hklm_subkey_backup` 未放行 `REG_FILESYSTEM_SUBKEY`（`LongPathsEnabled`）导致提权修改前 `.reg` 安全备份失败的问题。
+
+### 架构与变更（Changed）
+- **100% OS FFI 边界收拢与超大单文件模块化治理（全工作区）**：
+  - 将 `maint-cli/src/uac_worker/sys_ops.rs` 剩余 HKLM 注册表提权操作迁移至 `maint_win32::reg_helpers`（`prune_dead_hklm_uninstall_subkey`、`apply_memory_mgmt_and_hiberboot_tuning`、`enable_win32_long_paths`），彻底移除 `maint-cli`、`maintd-user`、`maintd-sys` 的直接 `winreg` 依赖。
+  - 将 9 组超长源文件（`catalog.rs`、`clean_catalog.rs`、`push_bus.rs`、`autogc/runner.rs`、`sessions_pipeline/mod.rs`、`mcp_server.rs`、`handlers_config.rs`、`ops_deploy.rs`、`maintd-user/src/main.rs`）拆解为清晰子模块树，消除配置覆盖层/HTTP 响应/生命周期占位逻辑重复，并将开发态 `maint_core::compat` 限定于 `#[cfg(any(feature = "dev-ops", test))]`。
+
 ## [0.28.0] - 2026-12-08
 
 ### 安全与协议加固（Security）

@@ -4,11 +4,12 @@ pub mod processes;
 
 pub use maint_core::math::round_n;
 pub use os_cpu::{
-    evaluate_low_priority_standby_rescue, purge_low_priority_standby_list, query_cpu_hardware_info,
+    combine_physical_memory_pages, evaluate_low_priority_standby_rescue,
+    purge_low_priority_standby_list, query_cpu_hardware_info, query_cpu_perf_nt,
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
     read_kuser_interrupt_time_ms, trim_process_working_set, trim_process_working_set_measured,
-    CpuHwInfo, OsMemoryQuick, PowerAndIdleStatus, StandbyRescueDecision, StandbyRescueSkipReason,
-    SystemMemoryListStats,
+    CpuHwInfo, NtCpuPerfTotals, OsMemoryQuick, PowerAndIdleStatus, StandbyRescueDecision,
+    StandbyRescueSkipReason, SystemMemoryListStats,
 };
 pub use pdh_sampler::{
     compute_mem_cache_delta, DiskRawSample, MemCacheDelta, PdhSampler, PerfSnapshot,

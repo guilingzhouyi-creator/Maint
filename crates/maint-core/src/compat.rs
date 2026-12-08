@@ -179,7 +179,7 @@ const UNREGISTERED_BRAND_PATTERNS: &[&str] = &[
 ];
 
 const ALLOWED_PROXYPAIR_PRESET_FILES: &[&str] = &[
-    "crates/maint-core/src/config/catalog.rs",
+    "crates/maint-core/src/config/catalog/constants.rs",
     "crates/maint-core/src/config/policy/network_profile_cfg.rs",
 ];
 
