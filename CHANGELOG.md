@@ -7,25 +7,37 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-08
+
 ### Added
 - **Dedicated `maint-sessions` Crate & Native NT/ReFS Telemetry Extensions (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`)**:
   - Extracted session redaction, distillation, `usage-ledger` SQLite analytics, multi-agent adapters, archive `.maintpack` vaulting, and SQLite vacuum helpers into the dedicated `crates/maint-sessions` workspace crate (`sqlite-sessions` feature opt-in, default-feature-free core), sharing bounded Rayon pool hints via `maint_sessions::pool` and JSON extraction helpers via `maint_core::json_val` while preserving full backwards-compatible re-exports on `maint_analytics`.
   - Added native NT CPU performance counter telemetry (`query_cpu_perf_nt` via `NtQuerySystemInformation` `SystemProcessorPerformanceInformation`) and physical memory page combining (`combine_physical_memory_pages`) in `maint_win32::memory_pdh::os_cpu`, native storage IOCTL/memory fills (`query_disks_ioctl_into`, `fill_native_mem_quick` in `pdh_sampler`), and extended ReFS/NTFS directory watcher fallback (`resolve_read_dir_changes_ex` using `ReadDirectoryChangesExW` + `CompactName`) in `maint_win32::usn_journal`.
 
-### Performance
-- **Unbuffered Sequential Hashing, Relative NT Tree Walk & Dev Profile Optimization (`maint-win32`, `maint-analytics`, `Cargo.toml`)**:
-  - Added page-aligned unbuffered sequential reader (`UnbufferedSequentialReader` via `FILE_FLAG_NO_BUFFERING` + `FILE_FLAG_SEQUENTIAL_SCAN` with 256 KiB alignment in `maint_win32::filesystem_ntfs::wof_sparse`) for >= 1 MiB BLAKE3 hashing in `maint_analytics::dedup`, preventing OS page cache thrashing during deduplication scans.
-  - Enhanced `maint_win32::filesystem_ntfs::nt_walk` with bounded relative parent directory handle opening (`open_dir_relative_nt`, `SharedDirHandle`, `MAX_OPEN_PARENT_HANDLES = 512`) and raised workspace dev optimization (`opt-level = 2`) for `blake3`, `zstd`, `aho-corasick`, and `memchr`.
+- **kernel,sessions,win32**: isolate winreg FFI, extract maint-sessions crate, and upgrade Win32 NT/ReFS I/O (`a319cbf`)
 
 ### Fixed
 - **Resilient POSIX Quarantine Transfer & `LongPathsEnabled` Registry Backup (`maint-win32`, `maint-analytics`)**:
   - Added POSIX delete/rename fallbacks and lock-aware resilient quarantine transfer (`delete_path_posix_or_clear_readonly`, `rename_posix_or_std`, `move_to_quarantine_resilient`, `QuarantineTransferReport` with RestartManager lock-holder attribution) in `maint_win32::filesystem_ntfs::ops` and `maint_analytics::plan_engine`, accurately persisting partial rollback receipts even under transient file locks.
   - Updated `export_hklm_subkey_backup` in `maint_win32::reg_helpers` to allow `REG_FILESYSTEM_SUBKEY` (`LongPathsEnabled`) safety `.reg` backups prior to elevated modification.
 
+### Performance
+- **Unbuffered Sequential Hashing, Relative NT Tree Walk & Dev Profile Optimization (`maint-win32`, `maint-analytics`, `Cargo.toml`)**:
+  - Added page-aligned unbuffered sequential reader (`UnbufferedSequentialReader` via `FILE_FLAG_NO_BUFFERING` + `FILE_FLAG_SEQUENTIAL_SCAN` with 256 KiB alignment in `maint_win32::filesystem_ntfs::wof_sparse`) for >= 1 MiB BLAKE3 hashing in `maint_analytics::dedup`, preventing OS page cache thrashing during deduplication scans.
+  - Enhanced `maint_win32::filesystem_ntfs::nt_walk` with bounded relative parent directory handle opening (`open_dir_relative_nt`, `SharedDirHandle`, `MAX_OPEN_PARENT_HANDLES = 512`) and raised workspace dev optimization (`opt-level = 2`) for `blake3`, `zstd`, `aho-corasick`, and `memchr`.
+
 ### Changed
 - **100% OS FFI Boundary Isolation & Monolith Modularization (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-cli`, `maintd-user`, `maintd-sys`)**:
   - Moved elevated HKLM registry helpers (`prune_dead_hklm_uninstall_subkey`, `apply_memory_mgmt_and_hiberboot_tuning`, `enable_win32_long_paths`) out of `maint-cli/src/uac_worker/sys_ops.rs` into `maint_win32::reg_helpers`, and removed direct `winreg` dependencies from `maint-cli`, `maintd-user`, and `maintd-sys`.
   - Decomposed oversized source modules (`catalog.rs`, `clean_catalog.rs`, `push_bus.rs`, `autogc/runner.rs`, `sessions_pipeline/mod.rs`, `mcp_server.rs`, `handlers_config.rs`, `ops_deploy.rs`, `maintd-user/src/main.rs`) into cohesive submodule trees, deduplicated shared config/overlay/HTTP/lifecycle helpers, and gated dev-only `maint_core::compat` behind `#[cfg(any(feature = "dev-ops", test))]` while preserving zero-panic and `CompatGate` (`T1–T4 = 0`) guarantees.
+
+### Documentation
+- synchronize full documentation library to v0.28.0 and expand domain label taxonomy (`0a4cd75`)
+  - Update bilingual guide headers and architecture docs (evolution, config-driven, win32-kernel, agent-guide, benchmarking, compat-policy, contract) to v0.28.0
+  - Add 6 functional domain labels (domain: open-bus, logging, mcp, storage-gc, network-tz, governance) to .github/labels.yml, labeler.yml, and issue-triage.yml
+
+### CI & Build
+- drop retired --cleanup-legacy-shims flag from sandbox-deploy (`fcedae3`)
 
 ## [0.28.0] - 2026-12-08
 
