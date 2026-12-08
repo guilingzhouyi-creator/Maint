@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-08
+
 ### 新增能力（Added）
 - **Adapter 配置统一 SSOT 收拢与无损台账压缩（`maint-core`、`maint-analytics`）**：
   - 将 `expand_adapter_path`、`apply_adapter_overrides`、`resolve_effective_adapters` 与 `resolve_effective_adapters_for_home` 收拢至 `maint_analytics::discovery`，并将审计、AutoGC、清理、上下文遥测（`context_telemetry`）、CLI 与 MCP 读取路径统一接入 `agent-catalog.json` + `policy.agent_adapters` 合并 SSOT，解决未覆写本地 Adapter 时 Context 遥测归零问题。
@@ -13,6 +15,8 @@
 - **伴生服务防抖动状态机与零入侵端口探测（`maint-core`、`maint-win32`、`maintd-user`）**：
   - 为 `CompanionSupervisorSpec` 新增 `probe_mode`（`"auto" | "listen_socket" | "tcp_connect"`）、`unhealthy_threshold`（默认连续失败 `3` 次触发重启）与 `probe_interval_sec`（默认 `15s`）并纳入 `Policy::validate()` 校验。
   - 在 `probe_companion_health` 新增基于内核回环监听表的 `query_listening_port_set()` 非入侵式探测，配合 `evaluate_companion_transition` 连续失败迟滞计数，彻底消除面向 WebSocket 等伴生服务的无效 TCP 握手报错与频繁抖动重启。
+
+- **perf,companion,telemetry**: unify adapter ssot, companion anti-flap, rollup compaction, and payload reduction (`952be85`)
 
 ### 性能优化（Performance）
 - **审计报告瘦身、AutoGC 热缓存复用与锁/IO 热路径优化（`maint-win32`、`maint-analytics`、`logs`）**：

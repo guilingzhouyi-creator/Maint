@@ -7,6 +7,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-08
+
 ### Added
 - **Unified Adapter SSOT & Lossless Usage Rollup Compaction (`maint-core`, `maint-analytics`)**:
   - Moved `expand_adapter_path`, `apply_adapter_overrides`, `resolve_effective_adapters`, and `resolve_effective_adapters_for_home` into `maint_analytics::discovery`, and routed all audit, AutoGC, cleanup, context-telemetry, CLI, and MCP readers through the merged `agent-catalog.json` + `policy.agent_adapters` SSOT so zero-config global hosts report live Context transcripts cleanly.
@@ -14,6 +16,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Anti-Flap Companion Hysteresis & Kernel Port Probing (`maint-core`, `maint-win32`, `maintd-user`)**:
   - Added `CompanionSupervisorSpec` fields `probe_mode` (`"auto" | "listen_socket" | "tcp_connect"`), `unhealthy_threshold` (default `3` consecutive failures before restart), and `probe_interval_sec` (default `15s`) with validation in `Policy::validate()`.
   - Added `query_listening_port_set()` non-invasive loopback socket inspection in `probe_companion_health`, eliminating bogus TCP handshake warnings in WebSocket/HTTP companion servers and restarting flaps cleanly in `evaluate_companion_transition`.
+
+- **perf,companion,telemetry**: unify adapter ssot, companion anti-flap, rollup compaction, and payload reduction (`952be85`)
 
 ### Performance
 - **Audit Payload Reduction, Warm Session Reuse & Lock-Free Hot-Path Improvements (`maint-win32`, `maint-analytics`, `logs`)**:
