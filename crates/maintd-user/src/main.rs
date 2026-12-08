@@ -4,11 +4,14 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use maint_analytics::audit::SCHED_NON_FAILURE_CODES;
 use maint_analytics::discovery::resolve_wsl_distro;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::PushBusRuntime;
-use maint_core::config::{expand_env_vars, or_pos_u64, Policy, ProxyTransportKind};
+use maint_core::config::{
+    expand_env_vars, or_pos_u64, Policy, ProxyTransportKind, ScheduledTaskTemplateSpec,
+};
 #[cfg(test)]
 use maint_core::dedup_semicolon_list;
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
@@ -40,7 +43,13 @@ use maint_win32::sys_info::{
 #[cfg(test)]
 use maint_win32::tz_lookup::iana_to_windows_tz;
 use maint_win32::tz_lookup::{query_current_windows_tz, resolve_iana_to_windows_tz};
-use maint_win32::win_tasks::run_scheduled_task;
+use maint_win32::win_tasks::{
+    query_task, resolve_catalog_templates, run_scheduled_task, ScheduledTaskInfo, TaskRunState,
+};
+use maint_win32::{
+    evaluate_companion_transition, exec_companion_command, probe_companion_health, CompanionAction,
+    CompanionEvalInput, CompanionEvalState,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "testing")]
 use std::io::Write;
@@ -163,6 +172,7 @@ struct UserStateSnap<'a> {
     telemetry_push_endpoint: Option<String>,
     telemetry_pipe_name: Option<String>,
     https_probe: Option<&'a [HttpsProbeTargetState]>,
+    monitored_tasks: &'a [MonitoredTaskWatchSnap],
 }
 
 #[derive(Serialize)]
@@ -216,6 +226,518 @@ struct UserStateRecord<'a> {
     telemetry_pipe_name: Option<String>,
     #[serde(rename = "httpsProbe", skip_serializing_if = "Option::is_none")]
     https_probe: Option<&'a [HttpsProbeTargetState]>,
+    #[serde(rename = "monitoredTasks", skip_serializing_if = "Vec::is_empty")]
+    monitored_tasks: Vec<MonitoredTaskWatchSnap>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitoredTaskWatchSnap {
+    id: String,
+    task_path: String,
+    registered: bool,
+    enabled: Option<bool>,
+    state: Option<TaskRunState>,
+    last_task_result: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_run_time: Option<String>,
+    consecutive_failures: u32,
+    circuit_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct MonitoredTaskSlot {
+    last_seen_run_time: Option<String>,
+    last_seen_result: Option<i32>,
+    consecutive_failures: u32,
+    circuit_open: bool,
+    stuck_warned_for_run: Option<String>,
+    overdue_warned: bool,
+    last_restart_at: Option<Instant>,
+    snap: MonitoredTaskWatchSnap,
+}
+
+struct MonitoredTaskDecision {
+    event: Option<(&'static str, LogLevel, String)>,
+    should_restart: bool,
+    changed: bool,
+}
+
+fn evaluate_monitored_task_slot(
+    slot: &mut MonitoredTaskSlot,
+    tpl: &ScheduledTaskTemplateSpec,
+    live: Option<&ScheduledTaskInfo>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    now_inst: Instant,
+) -> MonitoredTaskDecision {
+    let mut decision = MonitoredTaskDecision {
+        event: None,
+        should_restart: false,
+        changed: false,
+    };
+    let prev_issue = slot.snap.issue.clone();
+    let prev_state = slot.snap.state;
+    let mut issue: Option<String> = None;
+
+    match live {
+        None => {
+            issue = Some("not_registered".to_owned());
+            if prev_issue.as_deref() != Some("not_registered") {
+                decision.event = Some((
+                    "task_missing",
+                    LogLevel::Warn,
+                    format!("task={} id={} not registered", tpl.task_path, tpl.id),
+                ));
+                decision.changed = true;
+            }
+        }
+        Some(info) => {
+            if !info.enabled || info.state == TaskRunState::Disabled {
+                issue = Some("disabled".to_owned());
+                if prev_issue.as_deref() != Some("disabled") {
+                    decision.event = Some((
+                        "task_disabled",
+                        LogLevel::Warn,
+                        format!("task={} id={} is disabled", tpl.task_path, tpl.id),
+                    ));
+                    decision.changed = true;
+                }
+            } else if info.state == TaskRunState::Running {
+                if tpl.health_check.max_running_sec > 0 {
+                    if let Some(ref lr) = info.last_run_time {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
+                            let elapsed = now_utc
+                                .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                                .num_seconds();
+                            if elapsed
+                                > i64::try_from(tpl.health_check.max_running_sec)
+                                    .unwrap_or(i64::MAX)
+                            {
+                                let msg = format!(
+                                    "task={} id={} stuck_running={}s limit={}s",
+                                    tpl.task_path,
+                                    tpl.id,
+                                    elapsed,
+                                    tpl.health_check.max_running_sec
+                                );
+                                issue = Some(format!("stuck_running_{elapsed}s"));
+                                if slot.stuck_warned_for_run.as_deref() != Some(lr.as_str()) {
+                                    slot.stuck_warned_for_run = Some(lr.clone());
+                                    decision.event =
+                                        Some(("task_stuck_timeout", LogLevel::Warn, msg));
+                                    decision.changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rc) = info.last_task_result {
+                let normal = tpl.health_check.is_exit_code_allowed(rc)
+                    || SCHED_NON_FAILURE_CODES.contains(&rc);
+                let new_run = slot.last_seen_run_time != info.last_run_time
+                    || slot.last_seen_result != Some(rc);
+                if !normal {
+                    let iss = format!("last_task_result={rc} (0x{:08X})", rc as u32);
+                    issue = Some(iss.clone());
+                    if new_run {
+                        slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+                        let cap = tpl.health_check.max_consecutive_failures;
+                        if tpl.health_check.restart_on_failure
+                            && cap > 0
+                            && slot.consecutive_failures <= cap
+                        {
+                            let cd_sec = tpl.health_check.restart_cooldown_sec.max(30);
+                            let cd_ok = slot
+                                .last_restart_at
+                                .is_none_or(|t| now_inst.duration_since(t).as_secs() >= cd_sec);
+                            if cd_ok {
+                                slot.last_restart_at = Some(now_inst);
+                                decision.should_restart = true;
+                            }
+                            decision.event = Some((
+                                "task_run_failed",
+                                LogLevel::Warn,
+                                format!(
+                                    "task={} id={} {iss} failures={}/{}",
+                                    tpl.task_path, tpl.id, slot.consecutive_failures, cap
+                                ),
+                            ));
+                        } else if tpl.health_check.restart_on_failure
+                            && cap > 0
+                            && !slot.circuit_open
+                        {
+                            slot.circuit_open = true;
+                            decision.event = Some((
+                                "task_circuit_open",
+                                LogLevel::Warn,
+                                format!(
+                                    "task={} id={} {iss} exceeded max_consecutive_failures={cap}",
+                                    tpl.task_path, tpl.id
+                                ),
+                            ));
+                        } else {
+                            decision.event = Some((
+                                "task_run_failed",
+                                LogLevel::Warn,
+                                format!("task={} id={} {iss}", tpl.task_path, tpl.id),
+                            ));
+                        }
+                        decision.changed = true;
+                    }
+                } else if new_run && slot.consecutive_failures > 0 {
+                    slot.consecutive_failures = 0;
+                    slot.circuit_open = false;
+                    slot.overdue_warned = false;
+                    decision.event = Some((
+                        "task_recovered",
+                        LogLevel::Info,
+                        format!("task={} id={} recovered rc={rc}", tpl.task_path, tpl.id),
+                    ));
+                    decision.changed = true;
+                }
+                slot.last_seen_run_time = info.last_run_time.clone();
+                slot.last_seen_result = Some(rc);
+            }
+
+            if issue.is_none() && tpl.health_check.expected_max_interval_sec > 0 {
+                if let Some(ref lr) = info.last_run_time {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
+                        let age = now_utc
+                            .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                            .num_seconds();
+                        if age
+                            > i64::try_from(tpl.health_check.expected_max_interval_sec)
+                                .unwrap_or(i64::MAX)
+                        {
+                            issue = Some(format!("overdue_{age}s"));
+                            if !slot.overdue_warned {
+                                slot.overdue_warned = true;
+                                decision.event = Some((
+                                    "task_overdue",
+                                    LogLevel::Warn,
+                                    format!(
+                                        "task={} id={} overdue={}s limit={}s",
+                                        tpl.task_path,
+                                        tpl.id,
+                                        age,
+                                        tpl.health_check.expected_max_interval_sec
+                                    ),
+                                ));
+                                decision.changed = true;
+                            }
+                        } else {
+                            slot.overdue_warned = false;
+                        }
+                    }
+                }
+            }
+            if issue.is_none() && info.missed_runs.unwrap_or(0) > 0 {
+                let mr = info.missed_runs.unwrap_or(0);
+                issue = Some(format!("missed_runs={mr}"));
+                if prev_issue.as_deref() != issue.as_deref() {
+                    decision.event = Some((
+                        "task_missed_runs",
+                        LogLevel::Warn,
+                        format!("task={} id={} missed_runs={mr}", tpl.task_path, tpl.id),
+                    ));
+                    decision.changed = true;
+                }
+            }
+        }
+    }
+
+    if prev_issue != issue || prev_state != live.map(|l| l.state) {
+        decision.changed = true;
+    }
+
+    slot.snap = MonitoredTaskWatchSnap {
+        id: tpl.id.clone(),
+        task_path: tpl.task_path.clone(),
+        registered: live.is_some(),
+        enabled: live.map(|l| l.enabled),
+        state: live.map(|l| l.state),
+        last_task_result: live.and_then(|l| l.last_task_result),
+        last_run_time: live.and_then(|l| l.last_run_time.clone()),
+        consecutive_failures: slot.consecutive_failures,
+        circuit_open: slot.circuit_open,
+        issue,
+    };
+
+    decision
+}
+
+struct TaskWatchCtx<'a> {
+    main_dir: &'a Path,
+    out_dir: &'a Path,
+    tz_log: &'a Path,
+    policy: &'a Policy,
+    op_id: &'a str,
+    dry_run: bool,
+}
+
+fn tick_monitored_tasks(
+    slots: &mut std::collections::HashMap<String, MonitoredTaskSlot>,
+    snaps: &mut Vec<MonitoredTaskWatchSnap>,
+    ctx: &TaskWatchCtx<'_>,
+    state_changed: &mut bool,
+) {
+    let monitored: Vec<ScheduledTaskTemplateSpec> = resolve_catalog_templates(ctx.policy)
+        .into_iter()
+        .filter(|t| t.enabled && t.health_check.enabled)
+        .collect();
+    if monitored.is_empty() {
+        if !slots.is_empty() || !snaps.is_empty() {
+            slots.clear();
+            snaps.clear();
+            *state_changed = true;
+        }
+        return;
+    }
+
+    let rotate_bytes = ctx.policy.network_profile.resolved_user_log_rotate_bytes();
+    let keep_files = ctx.policy.network_profile.resolved_user_log_keep_files();
+    let now_utc = chrono::Utc::now();
+    let now_inst = Instant::now();
+    let active_keys: std::collections::HashSet<String> = monitored
+        .iter()
+        .map(|t| t.task_path.trim().to_ascii_lowercase())
+        .collect();
+    slots.retain(|k, _| active_keys.contains(k));
+
+    let mut next_snaps = Vec::with_capacity(monitored.len());
+    for tpl in &monitored {
+        let key = tpl.task_path.trim().to_ascii_lowercase();
+        let slot = slots.entry(key).or_default();
+        let live_opt = match query_task(&tpl.task_path) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let dec = evaluate_monitored_task_slot(slot, tpl, live_opt.as_ref(), now_utc, now_inst);
+        if let Some((ev_name, lvl, msg)) = dec.event {
+            append_user_log_cfg(ctx.tz_log, lvl.as_str(), &msg, rotate_bytes, keep_files);
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(ctx.out_dir),
+                main_dir: ctx.main_dir,
+                component: "maintd-user",
+                event: ev_name,
+                message: &msg,
+                level: lvl,
+                op_id: ctx.op_id,
+                data: None,
+            });
+        }
+        if dec.should_restart && !ctx.dry_run {
+            let restart_res = run_scheduled_task(&tpl.task_path);
+            let (ev_name, lvl, msg) = match restart_res {
+                Ok(()) => (
+                    "task_auto_restarted",
+                    LogLevel::Info,
+                    format!("task={} id={} auto_restarted=true", tpl.task_path, tpl.id),
+                ),
+                Err(e) => (
+                    "task_auto_restart_failed",
+                    LogLevel::Warn,
+                    format!("task={} id={} auto_restart_err={e}", tpl.task_path, tpl.id),
+                ),
+            };
+            append_user_log_cfg(ctx.tz_log, lvl.as_str(), &msg, rotate_bytes, keep_files);
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(ctx.out_dir),
+                main_dir: ctx.main_dir,
+                component: "maintd-user",
+                event: ev_name,
+                message: &msg,
+                level: lvl,
+                op_id: ctx.op_id,
+                data: None,
+            });
+        }
+        *state_changed |= dec.changed;
+        next_snaps.push(slot.snap.clone());
+    }
+    *snaps = next_snaps;
+}
+
+struct CompanionSlot {
+    eval: CompanionEvalState,
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
+    result_code: Arc<std::sync::atomic::AtomicI32>,
+    pending_op: Option<CompanionAction>,
+}
+
+impl Default for CompanionSlot {
+    fn default() -> Self {
+        Self {
+            eval: CompanionEvalState::default(),
+            in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            result_code: Arc::new(std::sync::atomic::AtomicI32::new(i32::MIN)),
+            pending_op: None,
+        }
+    }
+}
+
+struct CompanionTickCtx<'a> {
+    main_dir: &'a Path,
+    out_dir: &'a Path,
+    tz_log: &'a Path,
+    policy: &'a Policy,
+    op_id: &'a str,
+    dry_run: bool,
+}
+
+fn tick_companions(
+    slots: &mut std::collections::HashMap<String, CompanionSlot>,
+    ctx: &CompanionTickCtx<'_>,
+    state_changed: &mut bool,
+    pending_down_grace: &mut bool,
+) {
+    let specs = &ctx.policy.companion_supervisors;
+    let rotate_bytes = ctx.policy.network_profile.resolved_user_log_rotate_bytes();
+    let keep_files = ctx.policy.network_profile.resolved_user_log_keep_files();
+    let now = Instant::now();
+    *pending_down_grace = false;
+
+    for spec in specs {
+        let slot = slots.entry(spec.id.clone()).or_default();
+        let rc = slot
+            .result_code
+            .swap(i32::MIN, std::sync::atomic::Ordering::AcqRel);
+        if rc != i32::MIN {
+            slot.eval.in_flight = false;
+            let op_label = match slot.pending_op.take() {
+                Some(CompanionAction::Start) => "start",
+                Some(CompanionAction::Stop) => "stop",
+                _ => "cmd",
+            };
+            if rc == 0 {
+                slot.eval.consecutive_failures = 0;
+                if op_label == "start" {
+                    slot.eval.managed_running = true;
+                }
+            } else {
+                slot.eval.consecutive_failures = slot.eval.consecutive_failures.saturating_add(1);
+            }
+            let ev_name = match (op_label, rc) {
+                ("start", 0) => "companion_started",
+                ("stop", 0) => "companion_stopped",
+                ("start", _) => "companion_start_failed",
+                ("stop", _) => "companion_stop_failed",
+                _ => "companion_cmd_done",
+            };
+            let msg = format!("companion={} op={} rc={rc}", spec.id, op_label);
+            let lvl = if rc == 0 {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            };
+            append_user_log_cfg(ctx.tz_log, lvl.as_str(), &msg, rotate_bytes, keep_files);
+            let _ = write_maint_event(MaintEvent {
+                out_dir: Some(ctx.out_dir),
+                main_dir: ctx.main_dir,
+                component: "maintd-user",
+                event: ev_name,
+                message: &msg,
+                level: lvl,
+                op_id: ctx.op_id,
+                data: None,
+            });
+            *state_changed = true;
+        }
+        slot.eval.in_flight = slot.in_flight.load(std::sync::atomic::Ordering::Acquire);
+
+        if !spec.enabled {
+            continue;
+        }
+        let live = probe_companion_health(spec);
+        let action = evaluate_companion_transition(
+            &mut slot.eval,
+            CompanionEvalInput {
+                enabled: spec.enabled,
+                keep_alive: spec.keep_alive,
+                stop_on_dependency_down: spec.stop_on_dependency_down,
+                dep_alive: live.dependency_up,
+                all_companions_up: live.all_companions_up,
+                any_companion_up: live.any_companion_up,
+                paused: live.paused,
+                has_stop_cmd: !spec.stop_command.trim().is_empty(),
+                startup_grace_sec: spec.startup_grace_sec,
+                down_grace_sec: spec.down_grace_sec,
+                restart_cooldown_sec: spec.restart_cooldown_sec,
+                now,
+            },
+        );
+        if slot.eval.dep_down_since.is_some()
+            && live.any_companion_up
+            && spec.stop_on_dependency_down
+        {
+            *pending_down_grace = true;
+        }
+        if ctx.dry_run || action == CompanionAction::None {
+            continue;
+        }
+
+        let (cmd_s, args_s, label) = match action {
+            CompanionAction::Start => (&spec.start_command, &spec.start_arguments, "start"),
+            CompanionAction::Stop => (&spec.stop_command, &spec.stop_arguments, "stop"),
+            CompanionAction::None => continue,
+        };
+        if cmd_s.trim().is_empty() {
+            continue;
+        }
+        if slot
+            .in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            slot.eval.in_flight = true;
+            slot.pending_op = Some(action);
+            let flag = Arc::clone(&slot.in_flight);
+            let res_out = Arc::clone(&slot.result_code);
+            let cmd_owned = cmd_s.clone();
+            let args_owned = args_s.clone();
+            let wd_owned = spec.working_dir.clone();
+            let id_owned = spec.id.clone();
+            append_user_log_cfg(
+                ctx.tz_log,
+                "INFO",
+                &format!(
+                    "companion={} op={} reason={} (spawning windowless worker)",
+                    spec.id,
+                    label,
+                    if action == CompanionAction::Start {
+                        "dependency_up"
+                    } else {
+                        "dependency_down"
+                    }
+                ),
+                rotate_bytes,
+                keep_files,
+            );
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("companion-{}", spec.id))
+                .spawn(move || {
+                    let lock_name = format!(r"Local\MaintCompanionSync_{id_owned}");
+                    let _guard = NamedMutex::acquire(&lock_name, 15_000).ok().flatten();
+                    let code =
+                        exec_companion_command(&cmd_owned, &args_owned, &wd_owned).unwrap_or(-1);
+                    res_out.store(code, std::sync::atomic::Ordering::Release);
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                });
+            if spawn_res.is_err() {
+                slot.in_flight
+                    .store(false, std::sync::atomic::Ordering::Release);
+                slot.eval.in_flight = false;
+                slot.pending_op = None;
+            }
+        }
+    }
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -248,6 +770,7 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         telemetry_push_endpoint: snap.telemetry_push_endpoint.clone(),
         telemetry_pipe_name: snap.telemetry_pipe_name.clone(),
         https_probe: snap.https_probe,
+        monitored_tasks: snap.monitored_tasks.to_vec(),
     };
     write_daemon_state_json(path, &rec);
 }
@@ -564,6 +1087,7 @@ fn main() {
             telemetry_push_endpoint: td_ep,
             telemetry_pipe_name: td_pipe,
             https_probe: https_probe.snapshot(),
+            monitored_tasks: &[],
         },
     );
     let mut down_count = 0u32;
@@ -623,6 +1147,14 @@ fn main() {
     let gov_rec_sec = Arc::new(std::sync::atomic::AtomicU64::new(gov_interval_sec));
     let session_lc_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut last_session_lc_spawn: Option<Instant> = None;
+    let mut companion_slots: std::collections::HashMap<String, CompanionSlot> =
+        std::collections::HashMap::new();
+    let mut pending_companion_down = false;
+    let mut monitored_task_slots: std::collections::HashMap<String, MonitoredTaskSlot> =
+        std::collections::HashMap::new();
+    let mut monitored_task_snaps: Vec<MonitoredTaskWatchSnap> = Vec::new();
+    let mut task_watch_iv_sec = policy.daemon_schedule.resolved_task_watch_interval_sec();
+    let mut next_task_watch_at = Instant::now();
 
     while !stop_requested() {
         let now_wall = chrono::Utc::now();
@@ -708,7 +1240,7 @@ fn main() {
                     policy = snap.policy;
                     cfg_generation = snap.generation;
                     if cur_aux_sig != aux_sig || explicit_reload {
-                        maint_core::invalidate_all_config_caches(
+                        maint_core::invalidate_aux_config_caches(
                             &main_dir,
                             &setup_dir,
                             &archive_dir,
@@ -773,6 +1305,11 @@ fn main() {
                         .boot_spike_window_min
                         .saturating_mul(60);
                     boot_spike_iv = or_pos_u64(policy.daemon_schedule.boot_spike_interval_sec, 60);
+                    task_watch_iv_sec = policy.daemon_schedule.resolved_task_watch_interval_sec();
+                    for slot in monitored_task_slots.values_mut() {
+                        slot.circuit_open = false;
+                    }
+                    next_task_watch_at = Instant::now();
                     set_winhttp_session_pool_max_entries(
                         policy.runtime_pools.http_session_pool_max_entries,
                     );
@@ -853,6 +1390,17 @@ fn main() {
                         }
                     }
                     state_changed = true;
+                    #[cfg(feature = "telemetry-digest")]
+                    push_bus.emit_lifecycle_event(
+                        "dev.maint.telemetry.config.reloaded.v1",
+                        "maintd-user",
+                        vec![
+                            format!("configGeneration={cfg_generation}"),
+                            format!("auxGeneration={aux_generation}"),
+                            format!("portsGeneration={ports_generation}"),
+                            format!("hotReloadLkg={hot_reload_lkg}"),
+                        ],
+                    );
                     append_user_log_cfg(
                         &tz_log,
                         "INFO",
@@ -1335,6 +1883,35 @@ fn main() {
         }
 
         let probe_cfg = &policy.network_profile.https_probe;
+        if Instant::now() >= next_task_watch_at {
+            next_task_watch_at = Instant::now() + std::time::Duration::from_secs(task_watch_iv_sec);
+            tick_monitored_tasks(
+                &mut monitored_task_slots,
+                &mut monitored_task_snaps,
+                &TaskWatchCtx {
+                    main_dir: &main_dir,
+                    out_dir: &out_dir,
+                    tz_log: &tz_log,
+                    policy: &policy,
+                    op_id: &op_id,
+                    dry_run: args.dry_run,
+                },
+                &mut state_changed,
+            );
+        }
+        tick_companions(
+            &mut companion_slots,
+            &CompanionTickCtx {
+                main_dir: &main_dir,
+                out_dir: &out_dir,
+                tz_log: &tz_log,
+                policy: &policy,
+                op_id: &op_id,
+                dry_run: args.dry_run,
+            },
+            &mut state_changed,
+            &mut pending_companion_down,
+        );
         state_changed |= https_probe.tick(
             (!args.dry_run && policy.network_profile.enabled && probe_cfg.enabled)
                 .then_some(probe_cfg),
@@ -1402,6 +1979,7 @@ fn main() {
                     telemetry_push_endpoint: td_ep,
                     telemetry_pipe_name: td_pipe,
                     https_probe: https_probe.snapshot(),
+                    monitored_tasks: &monitored_task_snaps,
                 },
             );
             last_snap = Instant::now();
@@ -1451,6 +2029,11 @@ fn main() {
             wait_ms = wait_ms.min(clamped);
         }
         let wait_ms = https_probe.clamp_wait(wait_ms);
+        let wait_ms = if pending_companion_down {
+            wait_ms.min(2500)
+        } else {
+            wait_ms
+        };
         let _keep_eco_qos = &eco_qos;
         match NamedEvent::wait_any(
             &[
@@ -1519,6 +2102,22 @@ fn main() {
     #[cfg(not(feature = "telemetry-digest"))]
     let (td_enabled, td_seq, td_ep, td_pipe) = (false, 0, None, None);
     https_probe.shutdown();
+    if !args.dry_run {
+        for spec in &policy.companion_supervisors {
+            if spec.enabled
+                && spec.stop_on_daemon_exit
+                && !spec.stop_command.trim().is_empty()
+                && probe_companion_health(spec).any_companion_up
+            {
+                let _ = exec_companion_command(
+                    &spec.stop_command,
+                    &spec.stop_arguments,
+                    &spec.working_dir,
+                );
+            }
+        }
+    }
+
     let clean_ts = now_iso_utc();
     write_user_state_snapshot(
         &state_path,
@@ -1544,6 +2143,7 @@ fn main() {
             telemetry_push_endpoint: td_ep,
             telemetry_pipe_name: td_pipe,
             https_probe: https_probe.snapshot(),
+            monitored_tasks: &monitored_task_snaps,
         },
     );
     append_user_log_cfg(
@@ -1694,5 +2294,59 @@ mod tests {
                 vec!["audit", "--scope", "Quick", "--no-wsl", "--quiet"]
             );
         }
+    }
+
+    #[test]
+    fn monitored_task_slot_tracks_failure_recovery_and_circuit_breaker() {
+        use maint_core::config::TaskHealthPolicyCfg;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T12:00:00Z")
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let t0 = Instant::now();
+        let tpl = ScheduledTaskTemplateSpec {
+            id: "demo_job".to_owned(),
+            task_path: r"\Maint-DemoJob".to_owned(),
+            health_check: TaskHealthPolicyCfg {
+                enabled: true,
+                restart_on_failure: true,
+                max_consecutive_failures: 1,
+                restart_cooldown_sec: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut slot = MonitoredTaskSlot::default();
+        let fail1 = ScheduledTaskInfo {
+            uri: r"\Maint-DemoJob".to_owned(),
+            name: "Maint-DemoJob".to_owned(),
+            enabled: true,
+            highest_run_level: false,
+            state: TaskRunState::Ready,
+            last_run_time: Some("2026-12-08T11:50:00Z".to_owned()),
+            next_run_time: None,
+            last_task_result: Some(1),
+            missed_runs: Some(0),
+            exec_command: None,
+            exec_arguments: None,
+        };
+        let d1 = evaluate_monitored_task_slot(&mut slot, &tpl, Some(&fail1), now, t0);
+        assert!(d1.should_restart);
+        assert_eq!(slot.consecutive_failures, 1);
+        assert!(!slot.circuit_open);
+
+        let mut fail2 = fail1.clone();
+        fail2.last_run_time = Some("2026-12-08T11:51:00Z".to_owned());
+        let d2 = evaluate_monitored_task_slot(&mut slot, &tpl, Some(&fail2), now, t0);
+        assert!(!d2.should_restart);
+        assert_eq!(slot.consecutive_failures, 2);
+        assert!(slot.circuit_open);
+
+        let mut recovered = fail2;
+        recovered.last_run_time = Some("2026-12-08T11:55:00Z".to_owned());
+        recovered.last_task_result = Some(0);
+        let d3 = evaluate_monitored_task_slot(&mut slot, &tpl, Some(&recovered), now, t0);
+        assert_eq!(d3.event.map(|e| e.0), Some("task_recovered"));
+        assert_eq!(slot.consecutive_failures, 0);
+        assert!(!slot.circuit_open);
     }
 }

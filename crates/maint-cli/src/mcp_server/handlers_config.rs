@@ -34,6 +34,9 @@ struct ExtensionsArgs {
     enabled: Option<bool>,
     measure: Option<Value>,
     custom_marker: Option<Value>,
+    companion: Option<Value>,
+    wait_sec: Option<u64>,
+    stop_if_dep_down: Option<bool>,
     component: Option<String>,
     config: Option<Value>,
     session_policy: Option<Value>,
@@ -876,6 +879,40 @@ pub(super) fn handle_maint_extensions(
                 "warnings": rep.warnings,
             }))
         }
+        "list_companions" => {
+            let rep = crate::ops_companion::execute_companion_report(
+                crate::cli_args::CompanionCmd::Status { id: parsed.id },
+                &current_pol,
+                true,
+            );
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "sync_companion" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let eff_dry = dry_run || !approve;
+            let rep = crate::ops_companion::execute_companion_report(
+                crate::cli_args::CompanionCmd::Sync {
+                    id: parsed.id,
+                    wait_sec: parsed.wait_sec.unwrap_or(0),
+                    stop_if_dep_down: parsed.stop_if_dep_down.unwrap_or(false),
+                },
+                &current_pol,
+                eff_dry,
+            );
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "stop_companion" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let eff_dry = dry_run || !approve;
+            let rep = crate::ops_companion::execute_companion_report(
+                crate::cli_args::CompanionCmd::Stop { id: parsed.id },
+                &current_pol,
+                eff_dry,
+            );
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
         "discover_optional" => {
             let discovered = discover_suggested_extensions(
                 &home,
@@ -966,6 +1003,8 @@ pub(super) fn handle_maint_extensions(
         | "remove_custom_measure"
         | "upsert_custom_marker"
         | "remove_custom_marker"
+        | "upsert_companion"
+        | "remove_companion"
         | "set_component_policy"
         | "apply_session_preset"
         | "set_session_lifecycle"
@@ -1127,6 +1166,37 @@ pub(super) fn handle_maint_extensions(
                     overlay_patches.push((
                         "custom_project_markers",
                         serde_json::to_value(&simulated.custom_project_markers)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "upsert_companion" => {
+                    let cv = parsed.companion.as_ref().ok_or_else(|| {
+                        MaintError::InvalidConfig("missing `companion` object".to_owned())
+                    })?;
+                    let spec: maint_core::config::CompanionSupervisorSpec =
+                        serde_json::from_value(cv.clone()).map_err(MaintError::from)?;
+                    simulated
+                        .companion_supervisors
+                        .retain(|c| !c.id.eq_ignore_ascii_case(&spec.id));
+                    simulated.companion_supervisors.push(spec);
+                    overlay_patches.push((
+                        "companion_supervisors",
+                        serde_json::to_value(&simulated.companion_supervisors)
+                            .map_err(MaintError::from)?,
+                    ));
+                }
+                "remove_companion" => {
+                    let id_raw = parsed.id.as_deref().ok_or_else(|| {
+                        MaintError::InvalidConfig(
+                            "missing companion `id` for remove_companion".to_owned(),
+                        )
+                    })?;
+                    simulated
+                        .companion_supervisors
+                        .retain(|c| !c.id.eq_ignore_ascii_case(id_raw));
+                    overlay_patches.push((
+                        "companion_supervisors",
+                        serde_json::to_value(&simulated.companion_supervisors)
                             .map_err(MaintError::from)?,
                     ));
                 }

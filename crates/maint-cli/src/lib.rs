@@ -9,6 +9,7 @@ mod mcp_server;
 mod ops_bench;
 #[cfg(feature = "dev-ops")]
 mod ops_changelog;
+mod ops_companion;
 #[cfg(feature = "dev-ops")]
 mod ops_compat;
 mod ops_config;

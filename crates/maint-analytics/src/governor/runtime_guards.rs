@@ -354,20 +354,27 @@ pub(super) fn govern_inference_daemon(
     ("healthy_idle".to_owned(), 0.0, vram_mb)
 }
 
-fn is_mcp_worker_python(pid: u32) -> bool {
+fn is_mcp_worker_python(pid: u32, extra_tokens: &[String]) -> bool {
     let Some(cmd) = query_process_command_line(pid) else {
         return false;
     };
     let cl = cmd.to_ascii_lowercase();
-    cl.contains("mcp")
-        || cl.contains("fastmcp")
-        || cl.contains("devmem")
-        || cl.contains("dev-memory")
-        || cl.contains("stdio")
-        || cl.contains("antigravity")
-        || cl.contains("codex")
-        || cl.contains("claude")
-        || cl.contains("rag")
+    const BUILTIN_TOKENS: &[&str] = &[
+        "mcp",
+        "fastmcp",
+        "devmem",
+        "dev-memory",
+        "stdio",
+        "antigravity",
+        "codex",
+        "claude",
+        "rag",
+    ];
+    BUILTIN_TOKENS.iter().any(|t| cl.contains(t))
+        || extra_tokens.iter().any(|raw| {
+            let t = raw.trim().to_ascii_lowercase();
+            !t.is_empty() && cl.contains(&t)
+        })
 }
 
 struct ProtectedProcSet {
@@ -563,7 +570,7 @@ pub(super) fn prune_orphans_and_idle_daemons(
             && is_idle_now
             && private_mb > max_mcp_priv
             && age > min_age_m
-            && is_mcp_worker_python(pid)
+            && is_mcp_worker_python(pid, &policy.runtime_monitoring.mcp_worker_cmd_tokens_extra)
         {
             if !dry_run && terminate_process_pid(pid) {
                 pruned += 1;

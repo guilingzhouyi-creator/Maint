@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root README](../README.md) · [Changelog](../CHANGELOG.md)
 >
-> Last Verified: 2026-12-05 (`v0.20.0`)
+> Last Verified: 2026-12-08 (`v0.26.0`)
 >
 > Unified documentation map for **Maint** — formerly `pc-maintenance-rs`, the Pure-Rust Windows 10/11 host maintenance kernel, Dual-IL background governor, vendor-agnostic proxy/timezone orchestrator, and AI-native MCP 2.0 control plane.
 

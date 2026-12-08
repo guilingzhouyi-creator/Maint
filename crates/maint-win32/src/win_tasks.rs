@@ -1,13 +1,24 @@
 use crate::os_env::ComGuard;
 use maint_core::error::{MaintError, Result};
 use windows::core::BSTR;
-use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::Foundation::{SYSTEMTIME, VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::TaskScheduler::{
     IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE,
     TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
+    TASK_STATE, TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VariantTimeToSystemTime, VARIANT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRunState {
+    Unknown,
+    Disabled,
+    Queued,
+    Ready,
+    Running,
+}
 
 #[derive(Debug, Clone)]
 pub struct ScheduledTaskInfo {
@@ -15,8 +26,59 @@ pub struct ScheduledTaskInfo {
     pub name: String,
     pub enabled: bool,
     pub highest_run_level: bool,
+    pub state: TaskRunState,
+    pub last_run_time: Option<String>,
+    pub next_run_time: Option<String>,
+    pub last_task_result: Option<i32>,
+    pub missed_runs: Option<u32>,
     pub exec_command: Option<String>,
     pub exec_arguments: Option<String>,
+}
+
+fn map_task_state(st: TASK_STATE) -> TaskRunState {
+    if st == TASK_STATE_DISABLED {
+        TaskRunState::Disabled
+    } else if st == TASK_STATE_QUEUED {
+        TaskRunState::Queued
+    } else if st == TASK_STATE_READY {
+        TaskRunState::Ready
+    } else if st == TASK_STATE_RUNNING {
+        TaskRunState::Running
+    } else {
+        TaskRunState::Unknown
+    }
+}
+
+/// Convert a COM OLE Automation `DATE` (`f64` local timestamp) to RFC3339, filtering Task Scheduler
+/// "never ran" sentinel dates (`<= 1900-01-01` and COM variant zero-epoch sentinel `1999-11-30`).
+#[must_use]
+pub fn ole_date_to_rfc3339(ole_days: f64) -> Option<String> {
+    use chrono::{Local, NaiveDate, TimeZone};
+
+    if !ole_days.is_finite() || ole_days <= 2.0 {
+        return None;
+    }
+    let mut st = SYSTEMTIME::default();
+    // SAFETY: `st` is an initialized stack out-struct and `VariantTimeToSystemTime` returns 0 on error.
+    let ok = unsafe { VariantTimeToSystemTime(ole_days, &mut st) };
+    if ok == 0 || st.wYear <= 1900 || (st.wYear == 1999 && st.wMonth == 11 && st.wDay == 30) {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(
+        i32::from(st.wYear),
+        u32::from(st.wMonth),
+        u32::from(st.wDay),
+    )?;
+    let naive = date.and_hms_opt(
+        u32::from(st.wHour),
+        u32::from(st.wMinute),
+        u32::from(st.wSecond),
+    )?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .or_else(|| Local.from_local_datetime(&naive).earliest())
+        .map(|dt| dt.to_rfc3339())
 }
 
 fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
@@ -97,6 +159,66 @@ fn resolve_task(svc: &ITaskService, task_path: &str) -> Result<IRegisteredTask> 
     })
 }
 
+fn extract_registered_task_info(t: &IRegisteredTask, read_xml: bool) -> Option<ScheduledTaskInfo> {
+    // SAFETY: COM getters operate on valid `IRegisteredTask` interface pointer and release wrappers on Drop.
+    unsafe {
+        let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
+        let uri = t
+            .Path()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|_| name.clone());
+        if uri.is_empty() {
+            return None;
+        }
+        let enabled = t.Enabled().is_ok_and(|b: VARIANT_BOOL| b == VARIANT_TRUE);
+        let highest_run_level = t.Definition().and_then(|d| d.Principal()).is_ok_and(|p| {
+            let mut rl = TASK_RUNLEVEL_TYPE::default();
+            p.RunLevel(&mut rl).is_ok() && rl == TASK_RUNLEVEL_HIGHEST
+        });
+        let state = t
+            .State()
+            .map(map_task_state)
+            .unwrap_or(TaskRunState::Unknown);
+        let last_run_time = t.LastRunTime().ok().and_then(ole_date_to_rfc3339);
+        let next_run_time = t.NextRunTime().ok().and_then(ole_date_to_rfc3339);
+        let last_task_result = t.LastTaskResult().ok();
+        let missed_runs = t
+            .NumberOfMissedRuns()
+            .ok()
+            .and_then(|n| u32::try_from(n).ok());
+
+        let (exec_command, exec_arguments) =
+            if read_xml && !uri.to_ascii_lowercase().starts_with(r"\microsoft\") {
+                t.Xml()
+                    .ok()
+                    .map(|b| {
+                        let xml = b.to_string();
+                        (
+                            extract_xml_tag_value(&xml, "Command"),
+                            extract_xml_tag_value(&xml, "Arguments"),
+                        )
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+
+        Some(ScheduledTaskInfo {
+            uri,
+            name,
+            enabled,
+            highest_run_level,
+            state,
+            last_run_time,
+            next_run_time,
+            last_task_result,
+            missed_runs,
+            exec_command,
+            exec_arguments,
+        })
+    }
+}
+
 fn collect_folder_tasks(folder: &ITaskFolder, out: &mut Vec<ScheduledTaskInfo>, depth: usize) {
     if depth > 16 {
         return;
@@ -108,41 +230,8 @@ fn collect_folder_tasks(folder: &ITaskFolder, out: &mut Vec<ScheduledTaskInfo>, 
                 for i in 1..=cnt {
                     let idx = VARIANT::from(i);
                     if let Ok(t) = tasks.get_Item(&idx) {
-                        let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
-                        let uri = t
-                            .Path()
-                            .map(|b| b.to_string())
-                            .unwrap_or_else(|_| name.clone());
-                        let enabled = t.Enabled().is_ok_and(|b: VARIANT_BOOL| b == VARIANT_TRUE);
-                        let highest_run_level =
-                            t.Definition().and_then(|d| d.Principal()).is_ok_and(|p| {
-                                let mut rl = TASK_RUNLEVEL_TYPE::default();
-                                p.RunLevel(&mut rl).is_ok() && rl == TASK_RUNLEVEL_HIGHEST
-                            });
-                        if !uri.is_empty() {
-                            let (exec_command, exec_arguments) =
-                                if !uri.to_ascii_lowercase().starts_with(r"\microsoft\") {
-                                    t.Xml()
-                                        .ok()
-                                        .map(|b| {
-                                            let xml = b.to_string();
-                                            (
-                                                extract_xml_tag_value(&xml, "Command"),
-                                                extract_xml_tag_value(&xml, "Arguments"),
-                                            )
-                                        })
-                                        .unwrap_or((None, None))
-                                } else {
-                                    (None, None)
-                                };
-                            out.push(ScheduledTaskInfo {
-                                uri,
-                                name,
-                                enabled,
-                                highest_run_level,
-                                exec_command,
-                                exec_arguments,
-                            });
+                        if let Some(info) = extract_registered_task_info(&t, true) {
+                            out.push(info);
                         }
                     }
                 }
@@ -174,6 +263,19 @@ pub fn query_all_tasks() -> Result<Vec<ScheduledTaskInfo>> {
     let mut out = Vec::new();
     collect_folder_tasks(&root, &mut out, 0);
     Ok(out)
+}
+
+/// Query a single scheduled task (including live state/run-time telemetry) by COM task path.
+/// Returns `Ok(None)` when the folder or task is not registered (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).
+pub fn query_task(task_path: &str) -> Result<Option<ScheduledTaskInfo>> {
+    let (_guard, svc) = connect_task_service()?;
+    match resolve_task(&svc, task_path) {
+        Ok(task) => Ok(extract_registered_task_info(&task, true)),
+        Err(MaintError::Win32 { code, .. }) if code == 0x8007_0002 || code == 0x8007_0003 => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Trigger execution of a registered scheduled task via COM (`IRegisteredTask::Run`).
@@ -239,11 +341,22 @@ pub enum MaintTaskTrigger {
     },
     Daily {
         time_hms: String,
+        repetition_interval_iso: Option<String>,
+        repetition_duration_iso: Option<String>,
     },
     Weekly {
         time_hms: String,
         day_elem: &'static str,
     },
+    Interval {
+        start_time_hms: Option<String>,
+        interval_iso: String,
+        duration_iso: Option<String>,
+    },
+    Boot {
+        delay_iso: Option<String>,
+    },
+    Idle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +369,36 @@ pub struct MaintTaskSpec {
     pub highest_run_level: bool,
     pub hidden: bool,
     pub multiple_instances_ignore_new: bool,
+    pub execution_time_limit_iso: Option<String>,
+    pub restart_on_failure_count: u8,
+    pub restart_on_failure_interval_iso: Option<String>,
+    pub start_when_available: bool,
+    pub disallow_start_if_on_batteries: bool,
     pub trigger: MaintTaskTrigger,
+}
+
+impl Default for MaintTaskSpec {
+    fn default() -> Self {
+        Self {
+            task_path: String::new(),
+            description: String::new(),
+            command: String::new(),
+            arguments: String::new(),
+            working_dir: String::new(),
+            highest_run_level: false,
+            hidden: true,
+            multiple_instances_ignore_new: true,
+            execution_time_limit_iso: Some("PT0S".to_owned()),
+            restart_on_failure_count: 0,
+            restart_on_failure_interval_iso: None,
+            start_when_available: true,
+            disallow_start_if_on_batteries: false,
+            trigger: MaintTaskTrigger::Logon {
+                delay_iso: None,
+                include_network_profile_event: false,
+            },
+        }
+    }
 }
 
 fn xml_escape(raw: &str) -> String {
@@ -265,6 +407,21 @@ fn xml_escape(raw: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+fn build_repetition_xml(interval_iso: Option<&str>, duration_iso: Option<&str>) -> String {
+    let Some(iv) = interval_iso.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let dur = duration_iso
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!("<Duration>{}</Duration>", xml_escape(d)))
+        .unwrap_or_default();
+    format!(
+        "<Repetition><Interval>{}</Interval>{dur}<StopAtDurationEnd>false</StopAtDurationEnd></Repetition>",
+        xml_escape(iv)
+    )
 }
 
 /// Build Task Scheduler 1.4 XML cleanly for native COM registration (`ITaskFolder::RegisterTask`).
@@ -291,9 +448,17 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
                 );
             }
         }
-        MaintTaskTrigger::Daily { time_hms } => {
+        MaintTaskTrigger::Daily {
+            time_hms,
+            repetition_interval_iso,
+            repetition_duration_iso,
+        } => {
+            let rep = build_repetition_xml(
+                repetition_interval_iso.as_deref(),
+                repetition_duration_iso.as_deref(),
+            );
             trig_xml.push_str(&format!(
-                "<CalendarTrigger><StartBoundary>{}T{}</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                "<CalendarTrigger>{rep}<StartBoundary>{}T{}</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
                 crate::constants::DEFAULT_TASK_START_DATE,
                 xml_escape(time_hms)
             ));
@@ -305,6 +470,37 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
                 xml_escape(time_hms)
             ));
         }
+        MaintTaskTrigger::Interval {
+            start_time_hms,
+            interval_iso,
+            duration_iso,
+        } => {
+            let start_hms = start_time_hms
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("00:00:00");
+            let rep = build_repetition_xml(Some(interval_iso), duration_iso.as_deref());
+            trig_xml.push_str(&format!(
+                "<TimeTrigger>{rep}<StartBoundary>{}T{}</StartBoundary><Enabled>true</Enabled></TimeTrigger>",
+                crate::constants::DEFAULT_TASK_START_DATE,
+                xml_escape(start_hms)
+            ));
+        }
+        MaintTaskTrigger::Boot { delay_iso } => {
+            let delay = delay_iso
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!("<Delay>{}</Delay>", xml_escape(d)))
+                .unwrap_or_default();
+            trig_xml.push_str(&format!(
+                "<BootTrigger><Enabled>true</Enabled>{delay}</BootTrigger>"
+            ));
+        }
+        MaintTaskTrigger::Idle => {
+            trig_xml.push_str("<IdleTrigger><Enabled>true</Enabled></IdleTrigger>");
+        }
     }
 
     let run_level = if spec.highest_run_level {
@@ -313,10 +509,41 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
         "LeastPrivilege"
     };
     let hidden_str = if spec.hidden { "true" } else { "false" };
+    let start_avail_str = if spec.start_when_available {
+        "true"
+    } else {
+        "false"
+    };
+    let disallow_bat_str = if spec.disallow_start_if_on_batteries {
+        "true"
+    } else {
+        "false"
+    };
     let multi_policy = if spec.multiple_instances_ignore_new {
         "IgnoreNew"
     } else {
         "Parallel"
+    };
+    let time_limit = spec
+        .execution_time_limit_iso
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("PT0S");
+    let restart_tag = if spec.restart_on_failure_count > 0 {
+        let iv = spec
+            .restart_on_failure_interval_iso
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PT1M");
+        format!(
+            "\n    <RestartOnFailure><Interval>{}</Interval><Count>{}</Count></RestartOnFailure>",
+            xml_escape(iv),
+            spec.restart_on_failure_count
+        )
+    } else {
+        String::new()
     };
     let args_tag = if spec.arguments.trim().is_empty() {
         String::new()
@@ -352,16 +579,16 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
   </Principals>
   <Settings>
     <MultipleInstancesPolicy>{multi_policy}</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <DisallowStartIfOnBatteries>{disallow_bat_str}</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
+    <StartWhenAvailable>{start_avail_str}</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <Hidden>{hidden_str}</Hidden>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
+    <Priority>7</Priority>{restart_tag}
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -372,14 +599,52 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
   </Actions>
 </Task>"#,
         desc = xml_escape(&spec.description),
+        limit = xml_escape(time_limit),
         cmd = xml_escape(&spec.command),
     )
+}
+
+fn ensure_task_folder_and_leaf(
+    svc: &ITaskService,
+    task_path: &str,
+) -> Result<(ITaskFolder, String)> {
+    let (dir, leaf) = split_task_path(task_path);
+    if let Ok((folder, l)) = resolve_task_folder_and_leaf(svc, task_path) {
+        return Ok((folder, l));
+    }
+    let b_root = BSTR::from("\\");
+    // SAFETY: root folder always exists on Task Scheduler service.
+    let mut cur = unsafe { svc.GetFolder(&b_root) }.map_err(|e| MaintError::Win32 {
+        api: "ITaskService::GetFolder(\\)",
+        code: e.code().0 as u32,
+        detail: e.to_string(),
+    })?;
+    let empty = VARIANT::default();
+    for seg in dir
+        .trim_start_matches('\\')
+        .split('\\')
+        .filter(|s| !s.is_empty())
+    {
+        let b_seg = BSTR::from(seg);
+        // SAFETY: step-by-step subfolder resolution/creation under root `\`.
+        cur = match unsafe { cur.GetFolder(&b_seg) } {
+            Ok(f) => f,
+            Err(_) => {
+                unsafe { cur.CreateFolder(&b_seg, &empty) }.map_err(|e| MaintError::Win32 {
+                    api: "ITaskFolder::CreateFolder",
+                    code: e.code().0 as u32,
+                    detail: format!("{dir}: {e}"),
+                })?
+            }
+        };
+    }
+    Ok((cur, leaf.to_owned()))
 }
 
 /// Register or update a scheduled task natively from XML via COM (`ITaskFolder::RegisterTask`).
 pub fn register_task_xml(task_path: &str, xml: &str) -> Result<()> {
     let (_guard, svc) = connect_task_service()?;
-    let (folder, leaf) = resolve_task_folder_and_leaf(&svc, task_path)?;
+    let (folder, leaf) = ensure_task_folder_and_leaf(&svc, task_path)?;
     let b_leaf = BSTR::from(leaf.as_str());
     let b_xml = BSTR::from(xml);
     let empty = VARIANT::default();
@@ -403,6 +668,159 @@ pub fn register_task_xml(task_path: &str, xml: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the effective merged template list (`specs` + `custom_specs` merged by `task_path`).
+#[must_use]
+pub fn resolve_catalog_templates(
+    policy: &maint_core::config::Policy,
+) -> Vec<maint_core::config::ScheduledTaskTemplateSpec> {
+    let mut templates = if policy.tasks_catalog.specs.is_empty() {
+        maint_core::config::TasksCatalogCfg::default().specs
+    } else {
+        policy.tasks_catalog.specs.clone()
+    };
+    for custom in &policy.tasks_catalog.custom_specs {
+        let cpath = custom.task_path.trim();
+        if cpath.is_empty() {
+            continue;
+        }
+        if let Some(pos) = templates
+            .iter()
+            .position(|t| t.task_path.trim().eq_ignore_ascii_case(cpath))
+        {
+            templates[pos] = custom.clone();
+        } else {
+            templates.push(custom.clone());
+        }
+    }
+    for tpl in &mut templates {
+        if tpl.id == "runtime_governor" {
+            tpl.task_path = policy
+                .daemon_schedule
+                .resolved_user_daemon_task_name()
+                .to_owned();
+        } else if tpl.id == "proxy_supervisor" {
+            tpl.task_path = policy
+                .network_profile
+                .resolved_supervisor_task_name()
+                .to_owned();
+        }
+    }
+    templates
+}
+
+/// Convert a single `ScheduledTaskTemplateSpec` into a concrete Win32 `MaintTaskSpec`.
+#[must_use]
+pub fn template_to_task_spec(
+    main_dir: &std::path::Path,
+    tpl: &maint_core::config::ScheduledTaskTemplateSpec,
+) -> Option<MaintTaskSpec> {
+    use maint_core::config::catalog::{BIN_MAINTD_SYS_EXE, BIN_MAINTD_USER_EXE, BIN_MAINT_EXE};
+
+    let task_path = tpl.task_path.trim().to_owned();
+    if task_path.is_empty() {
+        return None;
+    }
+    let bin_dir = maint_core::HomePaths::new(main_dir).bin_dir();
+    let work_dir = main_dir.display().to_string();
+    let raw_bin = tpl.target_binary.trim();
+    let command = if raw_bin.is_empty() {
+        let def_exe = if tpl.highest_run_level {
+            BIN_MAINTD_SYS_EXE
+        } else {
+            BIN_MAINTD_USER_EXE
+        };
+        bin_dir.join(def_exe).display().to_string()
+    } else {
+        let expanded = maint_core::config::expand_env_vars(raw_bin);
+        if expanded.contains('\\') || expanded.contains('/') || expanded.contains(':') {
+            expanded
+        } else if expanded.eq_ignore_ascii_case(BIN_MAINT_EXE)
+            || expanded.eq_ignore_ascii_case(BIN_MAINTD_USER_EXE)
+            || expanded.eq_ignore_ascii_case(BIN_MAINTD_SYS_EXE)
+            || bin_dir.join(&expanded).is_file()
+        {
+            bin_dir.join(expanded).display().to_string()
+        } else {
+            expanded
+        }
+    };
+    let resolved_args = if tpl.arguments.trim().is_empty() {
+        String::new()
+    } else {
+        maint_core::config::expand_env_vars(tpl.arguments.trim())
+    };
+    let resolved_wd = if tpl.working_dir.trim().is_empty() {
+        work_dir
+    } else {
+        maint_core::config::expand_env_vars(tpl.working_dir.trim())
+    };
+    let trigger = match tpl.trigger_kind.trim().to_ascii_lowercase().as_str() {
+        "daily" => MaintTaskTrigger::Daily {
+            time_hms: if tpl.time_hms.trim().is_empty() {
+                "04:00:00".to_owned()
+            } else {
+                tpl.time_hms.clone()
+            },
+            repetition_interval_iso: tpl.repetition_interval_iso.clone(),
+            repetition_duration_iso: tpl.repetition_duration_iso.clone(),
+        },
+        "weekly" => MaintTaskTrigger::Weekly {
+            time_hms: if tpl.time_hms.trim().is_empty() {
+                "06:00:00".to_owned()
+            } else {
+                tpl.time_hms.clone()
+            },
+            day_elem: match tpl.day_of_week.trim().to_ascii_lowercase().as_str() {
+                "monday" => "Monday",
+                "tuesday" => "Tuesday",
+                "wednesday" => "Wednesday",
+                "thursday" => "Thursday",
+                "friday" => "Friday",
+                "saturday" => "Saturday",
+                _ => "Sunday",
+            },
+        },
+        "interval" => MaintTaskTrigger::Interval {
+            start_time_hms: (!tpl.time_hms.trim().is_empty()).then(|| tpl.time_hms.clone()),
+            interval_iso: tpl
+                .repetition_interval_iso
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("PT15M")
+                .to_owned(),
+            duration_iso: tpl.repetition_duration_iso.clone(),
+        },
+        "boot" => MaintTaskTrigger::Boot {
+            delay_iso: tpl.delay_iso.clone(),
+        },
+        "idle" => MaintTaskTrigger::Idle,
+        _ => MaintTaskTrigger::Logon {
+            delay_iso: tpl.delay_iso.clone(),
+            include_network_profile_event: tpl.include_network_profile_event,
+        },
+    };
+    Some(MaintTaskSpec {
+        task_path,
+        description: tpl.description.clone(),
+        command,
+        arguments: resolved_args,
+        working_dir: resolved_wd,
+        highest_run_level: tpl.highest_run_level,
+        hidden: true,
+        multiple_instances_ignore_new: true,
+        execution_time_limit_iso: tpl
+            .execution_time_limit_iso
+            .clone()
+            .or_else(|| Some("PT0S".to_owned())),
+        restart_on_failure_count: tpl.restart_on_failure_count,
+        restart_on_failure_interval_iso: tpl.restart_on_failure_interval_iso.clone(),
+        start_when_available: tpl.start_when_available.unwrap_or(true),
+        disallow_start_if_on_batteries: tpl.disallow_start_if_on_batteries.unwrap_or(false),
+        trigger,
+    })
+}
+
 /// Build standard windowless Scheduled Task catalog driven by `policy.tasks_catalog` with built-in SSOT defaults.
 #[must_use]
 pub fn build_default_task_specs(
@@ -410,89 +828,11 @@ pub fn build_default_task_specs(
     policy: &maint_core::config::Policy,
     include_elevated: bool,
 ) -> Vec<MaintTaskSpec> {
-    use maint_core::config::catalog::{BIN_MAINTD_SYS_EXE, BIN_MAINTD_USER_EXE};
-
-    let bin_dir = maint_core::HomePaths::new(main_dir).bin_dir();
-    let work_dir = main_dir.display().to_string();
-    let templates = if policy.tasks_catalog.specs.is_empty() {
-        maint_core::config::TasksCatalogCfg::default().specs
-    } else {
-        policy.tasks_catalog.specs.clone()
-    };
-
-    let mut specs = Vec::new();
-    for tpl in templates {
-        if !tpl.enabled || (tpl.highest_run_level && !include_elevated) {
-            continue;
-        }
-        let task_path = if tpl.id == "runtime_governor" {
-            policy
-                .daemon_schedule
-                .resolved_user_daemon_task_name()
-                .to_owned()
-        } else if tpl.id == "proxy_supervisor" {
-            policy
-                .network_profile
-                .resolved_supervisor_task_name()
-                .to_owned()
-        } else {
-            tpl.task_path.trim().to_owned()
-        };
-        if task_path.is_empty() {
-            continue;
-        }
-        let target_bin = if tpl.target_binary.trim().is_empty() {
-            if tpl.highest_run_level {
-                BIN_MAINTD_SYS_EXE
-            } else {
-                BIN_MAINTD_USER_EXE
-            }
-        } else {
-            tpl.target_binary.trim()
-        };
-        let command = bin_dir.join(target_bin).display().to_string();
-        let trigger = match tpl.trigger_kind.trim().to_ascii_lowercase().as_str() {
-            "daily" => MaintTaskTrigger::Daily {
-                time_hms: if tpl.time_hms.trim().is_empty() {
-                    "04:00:00".to_owned()
-                } else {
-                    tpl.time_hms.clone()
-                },
-            },
-            "weekly" => MaintTaskTrigger::Weekly {
-                time_hms: if tpl.time_hms.trim().is_empty() {
-                    "06:00:00".to_owned()
-                } else {
-                    tpl.time_hms.clone()
-                },
-                day_elem: match tpl.day_of_week.trim().to_ascii_lowercase().as_str() {
-                    "monday" => "Monday",
-                    "tuesday" => "Tuesday",
-                    "wednesday" => "Wednesday",
-                    "thursday" => "Thursday",
-                    "friday" => "Friday",
-                    "saturday" => "Saturday",
-                    _ => "Sunday",
-                },
-            },
-            _ => MaintTaskTrigger::Logon {
-                delay_iso: tpl.delay_iso.clone(),
-                include_network_profile_event: tpl.include_network_profile_event,
-            },
-        };
-        specs.push(MaintTaskSpec {
-            task_path,
-            description: tpl.description,
-            command,
-            arguments: tpl.arguments,
-            working_dir: work_dir.clone(),
-            highest_run_level: tpl.highest_run_level,
-            hidden: true,
-            multiple_instances_ignore_new: true,
-            trigger,
-        });
-    }
-    specs
+    resolve_catalog_templates(policy)
+        .into_iter()
+        .filter(|tpl| tpl.enabled && (!tpl.highest_run_level || include_elevated))
+        .filter_map(|tpl| template_to_task_spec(main_dir, &tpl))
+        .collect()
 }
 
 /// Build standard windowless Scheduled Task catalog, optionally appending `\Maint-WeeklyDigest`
@@ -524,14 +864,14 @@ pub fn build_task_specs_with_digest(
                 working_dir: work_dir,
                 description: "Maint weekly unified telemetry digest & push curve generator"
                     .to_owned(),
-                highest_run_level: false,
-                hidden: true,
-                multiple_instances_ignore_new: true,
-                trigger: MaintTaskTrigger::Weekly {
+                ..Default::default()
+            });
+            if let Some(last) = specs.last_mut() {
+                last.trigger = MaintTaskTrigger::Weekly {
                     time_hms: "20:00:00".to_owned(),
                     day_elem: "Sunday",
-                },
-            });
+                };
+            }
         }
     }
     specs
@@ -556,6 +896,7 @@ mod tests {
                 delay_iso: Some("PT3M".to_owned()),
                 include_network_profile_event: false,
             },
+            ..Default::default()
         };
         let xml = build_task_xml(&spec);
         assert!(xml.contains("Boot &amp; Probe &lt;v1&gt;"));
@@ -563,5 +904,90 @@ mod tests {
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml.contains("<Delay>PT3M</Delay>"));
         assert!(xml.contains("--bg-exec audit"));
+    }
+
+    #[test]
+    fn build_task_xml_supports_interval_boot_idle_and_restart_on_failure() {
+        let iv_xml = build_task_xml(&MaintTaskSpec {
+            task_path: r"\Maint-IntervalProbe".to_owned(),
+            description: "Interval probe".to_owned(),
+            command: "cmd.exe".to_owned(),
+            arguments: "/c exit 0".to_owned(),
+            execution_time_limit_iso: Some("PT10M".to_owned()),
+            restart_on_failure_count: 3,
+            restart_on_failure_interval_iso: Some("PT2M".to_owned()),
+            trigger: MaintTaskTrigger::Interval {
+                start_time_hms: Some("01:30:00".to_owned()),
+                interval_iso: "PT15M".to_owned(),
+                duration_iso: None,
+            },
+            ..Default::default()
+        });
+        assert!(iv_xml.contains("<TimeTrigger><Repetition><Interval>PT15M</Interval>"));
+        assert!(iv_xml.contains("T01:30:00</StartBoundary>"));
+        assert!(iv_xml.contains("<ExecutionTimeLimit>PT10M</ExecutionTimeLimit>"));
+        assert!(iv_xml.contains(
+            "<RestartOnFailure><Interval>PT2M</Interval><Count>3</Count></RestartOnFailure>"
+        ));
+
+        let boot_xml = build_task_xml(&MaintTaskSpec {
+            trigger: MaintTaskTrigger::Boot {
+                delay_iso: Some("PT45S".to_owned()),
+            },
+            ..Default::default()
+        });
+        assert!(boot_xml
+            .contains("<BootTrigger><Enabled>true</Enabled><Delay>PT45S</Delay></BootTrigger>"));
+
+        let idle_xml = build_task_xml(&MaintTaskSpec {
+            trigger: MaintTaskTrigger::Idle,
+            ..Default::default()
+        });
+        assert!(idle_xml.contains("<IdleTrigger><Enabled>true</Enabled></IdleTrigger>"));
+    }
+
+    #[test]
+    fn ole_date_to_rfc3339_filters_sentinels_and_formats_valid_dates() {
+        assert!(ole_date_to_rfc3339(0.0).is_none());
+        assert!(ole_date_to_rfc3339(2.0).is_none()); // 1900-01-01 sentinel
+        assert!(ole_date_to_rfc3339(36494.0).is_none()); // 1999-11-30 Task Scheduler never-ran sentinel
+        assert!(ole_date_to_rfc3339(f64::NAN).is_none());
+        let formatted = ole_date_to_rfc3339(46000.5);
+        assert!(formatted.is_some());
+        if let Some(s) = formatted {
+            assert!(chrono::DateTime::parse_from_rfc3339(&s).is_ok());
+        }
+    }
+
+    #[test]
+    fn custom_specs_preserve_defaults_and_support_external_working_dir() {
+        let mut pol = maint_core::config::Policy::default();
+        let base = build_default_task_specs(std::path::Path::new(r"C:\Maintenance"), &pol, true);
+        pol.tasks_catalog
+            .custom_specs
+            .push(maint_core::config::ScheduledTaskTemplateSpec {
+                id: "qq_agent_stack".to_owned(),
+                task_path: r"\Maint-QQAgentStack".to_owned(),
+                description: "Magpie-coupled QQ agent stack".to_owned(),
+                target_binary: r"R:\CODE\qq-agent-stack\scripts\dummy.exe".to_owned(),
+                arguments: "--wait-sec 90".to_owned(),
+                working_dir: r"R:\CODE\qq-agent-stack".to_owned(),
+                highest_run_level: false,
+                trigger_kind: "logon".to_owned(),
+                delay_iso: Some("PT8S".to_owned()),
+                ..Default::default()
+            });
+        let built = build_default_task_specs(std::path::Path::new(r"C:\Maintenance"), &pol, true);
+        assert_eq!(built.len(), base.len() + 1);
+        assert!(built
+            .iter()
+            .any(|s| s.task_path == r"\Maint-RuntimeGovernor"));
+        let qq = built.iter().find(|s| s.task_path == r"\Maint-QQAgentStack");
+        assert!(qq.is_some());
+        if let Some(spec) = qq {
+            assert_eq!(spec.command, r"R:\CODE\qq-agent-stack\scripts\dummy.exe");
+            assert_eq!(spec.working_dir, r"R:\CODE\qq-agent-stack");
+            assert_eq!(spec.arguments, "--wait-sec 90");
+        }
     }
 }

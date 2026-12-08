@@ -1,5 +1,7 @@
 use crate::discovery::build_live_normalized_port_map;
-use maint_core::config::{expand_env_vars, DnsHealthState, NormalizedPortSummary, Policy};
+use maint_core::config::{
+    expand_env_vars, DnsHealthState, NormalizedPortSummary, Policy, ScheduledTaskTemplateSpec,
+};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
@@ -16,7 +18,9 @@ use maint_win32::sys_info::query_defender_telemetry;
 use maint_win32::tz_lookup::{
     probe_toolchain_timezone, read_env_tz_baseline, ToolchainTzProbeReport,
 };
-use maint_win32::win_tasks::query_all_tasks;
+use maint_win32::win_tasks::{
+    query_all_tasks, resolve_catalog_templates, ScheduledTaskInfo, TaskRunState,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -494,6 +498,151 @@ pub fn parse_schtasks_xml_highest(xml: &str) -> Vec<String> {
     highest
 }
 
+/// Task Scheduler status codes representing normal/non-failure states (`Ready`, `Running`, `HasNotRun`).
+pub const SCHED_NON_FAILURE_CODES: &[i32] = &[0, 0x0004_1300, 0x0004_1301, 0x0004_1303];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedTaskHealthItem {
+    pub id: String,
+    pub task_path: String,
+    pub registered: bool,
+    pub enabled: Option<bool>,
+    pub state: Option<TaskRunState>,
+    pub last_run_time: Option<String>,
+    pub next_run_time: Option<String>,
+    pub last_task_result: Option<i32>,
+    pub missed_runs: Option<u32>,
+    pub health_monitored: bool,
+    pub healthy: bool,
+    pub issue: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCatalogHealthSummary {
+    pub total_enabled_templates: usize,
+    pub registered_count: usize,
+    pub monitored_count: usize,
+    pub unhealthy_count: usize,
+    pub failed_tasks: Vec<String>,
+    pub stuck_tasks: Vec<String>,
+    pub overdue_tasks: Vec<String>,
+    pub items: Vec<ManagedTaskHealthItem>,
+}
+
+/// Evaluate configured scheduled tasks against live COM task info without OS side effects.
+#[must_use]
+pub fn evaluate_catalog_tasks_health(
+    templates: &[ScheduledTaskTemplateSpec],
+    live_tasks: &[ScheduledTaskInfo],
+    now: chrono::DateTime<chrono::Utc>,
+) -> TaskCatalogHealthSummary {
+    use std::collections::HashMap;
+
+    let by_uri: HashMap<String, &ScheduledTaskInfo> = live_tasks
+        .iter()
+        .map(|t| (t.uri.to_ascii_lowercase(), t))
+        .collect();
+    let mut sum = TaskCatalogHealthSummary::default();
+
+    for tpl in templates {
+        if !tpl.enabled {
+            continue;
+        }
+        sum.total_enabled_templates += 1;
+        let hit = by_uri
+            .get(&tpl.task_path.trim().to_ascii_lowercase())
+            .copied();
+        if hit.is_some() {
+            sum.registered_count += 1;
+        }
+        let monitored = tpl.health_check.enabled;
+        if monitored {
+            sum.monitored_count += 1;
+        }
+
+        let mut issue: Option<String> = None;
+        if monitored {
+            match hit {
+                None => {
+                    issue = Some("not_registered".to_owned());
+                }
+                Some(live) => {
+                    if !live.enabled || live.state == TaskRunState::Disabled {
+                        issue = Some("disabled".to_owned());
+                    } else if live.state == TaskRunState::Running
+                        && tpl.health_check.max_running_sec > 0
+                    {
+                        if let Some(ref lr) = live.last_run_time {
+                            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
+                                let elapsed = now
+                                    .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                                    .num_seconds();
+                                if elapsed
+                                    > i64::try_from(tpl.health_check.max_running_sec)
+                                        .unwrap_or(i64::MAX)
+                                {
+                                    issue = Some(format!("stuck_running_{elapsed}s"));
+                                    sum.stuck_tasks.push(tpl.task_path.clone());
+                                }
+                            }
+                        }
+                    } else if let Some(rc) = live.last_task_result {
+                        let allowed = tpl.health_check.is_exit_code_allowed(rc)
+                            || SCHED_NON_FAILURE_CODES.contains(&rc);
+                        if !allowed {
+                            issue = Some(format!("last_task_result={rc} (0x{:08X})", rc as u32));
+                            sum.failed_tasks.push(tpl.task_path.clone());
+                        }
+                    }
+
+                    if issue.is_none() && tpl.health_check.expected_max_interval_sec > 0 {
+                        if let Some(ref lr) = live.last_run_time {
+                            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
+                                let age = now
+                                    .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                                    .num_seconds();
+                                if age
+                                    > i64::try_from(tpl.health_check.expected_max_interval_sec)
+                                        .unwrap_or(i64::MAX)
+                                {
+                                    issue = Some(format!("overdue_{age}s"));
+                                    sum.overdue_tasks.push(tpl.task_path.clone());
+                                }
+                            }
+                        }
+                    }
+                    if issue.is_none() && live.missed_runs.unwrap_or(0) > 0 {
+                        let mr = live.missed_runs.unwrap_or(0);
+                        issue = Some(format!("missed_runs={mr}"));
+                        sum.overdue_tasks.push(tpl.task_path.clone());
+                    }
+                }
+            }
+        }
+        let healthy = issue.is_none();
+        if monitored && !healthy {
+            sum.unhealthy_count += 1;
+        }
+        sum.items.push(ManagedTaskHealthItem {
+            id: tpl.id.clone(),
+            task_path: tpl.task_path.clone(),
+            registered: hit.is_some(),
+            enabled: hit.map(|h| h.enabled),
+            state: hit.map(|h| h.state),
+            last_run_time: hit.and_then(|h| h.last_run_time.clone()),
+            next_run_time: hit.and_then(|h| h.next_run_time.clone()),
+            last_task_result: hit.and_then(|h| h.last_task_result),
+            missed_runs: hit.and_then(|h| h.missed_runs),
+            health_monitored: monitored,
+            healthy,
+            issue,
+        });
+    }
+    sum
+}
+
 pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value {
     let (def, tasks_res, mut orphan_audit, reliability_events, path_collisions, temp_uac_leftovers) =
         std::thread::scope(|s| {
@@ -523,9 +672,17 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
             )
         });
 
-    if let Ok(ref tasks) = tasks_res {
+    let managed_tasks_health = if let Ok(ref tasks) = tasks_res {
         maint_win32::reg_helpers::scan_task_script_orphans(tasks, 12, &mut orphan_audit);
-    }
+        let tpl_list = resolve_catalog_templates(policy);
+        Some(evaluate_catalog_tasks_health(
+            &tpl_list,
+            tasks,
+            chrono::Utc::now(),
+        ))
+    } else {
+        None
+    };
 
     let reg_path = policy.resolve_cfg_path(
         &policy.elevation_registry_path,
@@ -656,6 +813,7 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         "exclusionPathsCount": def.exclusion_paths_count,
         "tempUacLeftovers": temp_uac_leftovers,
         "unregisteredHighestTasks": unreg_tasks,
+        "managedTasksHealth": managed_tasks_health,
         "adminScriptsCount": admin_scripts_total,
         "adminScriptsBad": admin_scripts_bad,
         "orphanAudit": orphan_audit,

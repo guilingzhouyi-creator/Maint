@@ -24,7 +24,8 @@ use crate::ops_migrate::run_migrate;
 #[cfg(feature = "dev-ops")]
 use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{
-    run_tasks_install_with_opts, run_tasks_status_with_opts, run_tasks_uninstall_with_opts,
+    run_task_control, run_task_register, run_task_unregister, run_tasks_install_with_opts,
+    run_tasks_status_filtered, run_tasks_uninstall_with_opts, TaskControlOp,
 };
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::protocol::{print_value, CliOutputFormat};
@@ -655,13 +656,15 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let pol = policy_opt.unwrap_or_default();
             let rep = match action {
                 TasksCmd::Status {
+                    target,
                     include_elevated,
                     include_digest_task,
-                } => run_tasks_status_with_opts(
+                } => run_tasks_status_filtered(
                     main_dir,
                     &pol,
                     include_elevated,
                     include_digest_task,
+                    target.as_deref(),
                 )?,
                 TasksCmd::Install {
                     include_elevated,
@@ -683,6 +686,49 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     include_digest_task,
                     g_dry,
                 )?,
+                TasksCmd::Register {
+                    spec_json,
+                    spec_file,
+                    register_elevation,
+                } => {
+                    let raw = if let Some(inline) = spec_json {
+                        inline
+                    } else if let Some(fp) = spec_file {
+                        std::fs::read_to_string(&fp)?
+                    } else {
+                        return Err(maint_core::error::MaintError::InvalidConfig(
+                            "tasks register requires --spec-json or --spec-file".to_owned(),
+                        )
+                        .into());
+                    };
+                    let spec: maint_core::config::ScheduledTaskTemplateSpec =
+                        serde_json::from_str(&raw)?;
+                    run_task_register(
+                        main_dir,
+                        &pol,
+                        spec,
+                        register_elevation,
+                        g_dry || !g_approve,
+                    )?
+                }
+                TasksCmd::Unregister {
+                    target,
+                    keep_config,
+                } => {
+                    run_task_unregister(main_dir, &pol, &target, !keep_config, g_dry || !g_approve)?
+                }
+                TasksCmd::Run { target } => {
+                    run_task_control(main_dir, &pol, &target, TaskControlOp::Run, g_dry)?
+                }
+                TasksCmd::Stop { target } => {
+                    run_task_control(main_dir, &pol, &target, TaskControlOp::Stop, g_dry)?
+                }
+                TasksCmd::Enable { target } => {
+                    run_task_control(main_dir, &pol, &target, TaskControlOp::Enable, g_dry)?
+                }
+                TasksCmd::Disable { target } => {
+                    run_task_control(main_dir, &pol, &target, TaskControlOp::Disable, g_dry)?
+                }
             };
             print_value(&rep, g_fmt, g_agent)?;
             Ok(if rep.ok { 0 } else { 1 })

@@ -4,7 +4,10 @@ use crate::ops_config::{
     config_get, config_inventory, config_patch_or_set, config_reset_overlay, config_schema_summary,
     ConfigTargetKind,
 };
-use crate::ops_tasks::run_tasks_status;
+use crate::ops_tasks::{
+    run_task_control, run_task_register, run_task_unregister, run_tasks_install_with_opts,
+    run_tasks_status_filtered, run_tasks_uninstall_with_opts, TaskControlOp,
+};
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::protocol::build_cli_schema;
 use maint_analytics::audit::docs::verify_docs_contract;
@@ -41,9 +44,9 @@ use maint_analytics::sessions_pipeline::{
 };
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::{
-    build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_digest_report,
-    build_telemetry_json_schema_2020_12, parse_digest_window_query, read_latest_push_seq,
-    render_openmetrics_1_0, DigestWindowQuery,
+    build_open_bus_discovery_payload, build_otlp_metrics_json, build_telemetry_asyncapi_3_0_with,
+    build_telemetry_digest_report, build_telemetry_json_schema_2020_12, filter_curves_by_domain,
+    parse_digest_window_query, read_latest_push_seq, render_openmetrics_1_0, DigestWindowQuery,
 };
 use maint_analytics::usage_ledger::{
     build_token_analytics, open_ledger, usage_ledger_db_path, IngestStats,
@@ -389,6 +392,12 @@ fn read_mcp_resource(
                 .map_err(|e| (-32603, format!("serialize extensions error: {e}")))?;
             Ok(("application/json".to_owned(), txt))
         }
+        "maint://runtime/daemons" => {
+            let payload = build_daemon_status_payload(main_dir, out_dir);
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize daemon status error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
         "maint://reports/audit-latest" => {
             let p = maint_core::OutPaths::new(out_dir).audit_latest_json();
             let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
@@ -399,6 +408,36 @@ fn read_mcp_resource(
             })?;
             Ok(("application/json".to_owned(), txt))
         }
+        other
+            if other == "maint://reports/audit-history"
+                || other.starts_with("maint://reports/audit-history?") =>
+        {
+            let mut limit = 50_usize;
+            if let Some((_, qs)) = other.split_once('?') {
+                for pair in qs.split('&').filter(|s| !s.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    if k.eq_ignore_ascii_case("limit") {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            limit = n.clamp(1, 500);
+                        }
+                    }
+                }
+            }
+            let hist_p = OutPaths::new(out_dir).history_metrics();
+            let rows = if hist_p.is_file() {
+                maint_core::RollingStore::<Value>::new(&hist_p, 0).read_tail(limit)
+            } else {
+                Vec::new()
+            };
+            let payload = json!({
+                "ok": true,
+                "count": rows.len(),
+                "rows": rows,
+            });
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize audit history error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
         "maint://reports/autogc-latest" => {
             let p = maint_core::OutPaths::new(out_dir).autogc_latest_json();
             let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
@@ -407,6 +446,45 @@ fn read_mcp_resource(
                     format!("autogc-latest missing ({}): {e}", p.display()),
                 )
             })?;
+            Ok(("application/json".to_owned(), txt))
+        }
+        other
+            if other == "maint://reports/memcache"
+                || other.starts_with("maint://reports/memcache?") =>
+        {
+            let mut hours = 24_i64;
+            if let Some((_, qs)) = other.split_once('?') {
+                for pair in qs.split('&').filter(|s| !s.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    if k.eq_ignore_ascii_case("hours") {
+                        if let Ok(h) = v.trim().parse::<i64>() {
+                            hours = h.clamp(1, 24 * 30);
+                        }
+                    }
+                }
+            }
+            let built = maint_analytics::memcache::build_maint_mem_cache_report(
+                out_dir, main_dir, hours, None,
+            )
+            .map_err(|e| (-32000, e.to_string()))?;
+            let payload = json!({
+                "ok": true,
+                "hours": hours,
+                "analytics": built.analytics,
+            });
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize memcache error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
+        "maint://reports/gc-trend" => {
+            let built = maint_analytics::gc::build_maint_gc_trend_report(out_dir, main_dir, false)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let payload = json!({
+                "ok": true,
+                "analytics": built.analytics,
+            });
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize gc trend error: {e}")))?;
             Ok(("application/json".to_owned(), txt))
         }
         other if other == "maint://reports/logs" || other.starts_with("maint://reports/logs?") => {
@@ -564,29 +642,57 @@ fn read_mcp_resource(
                     }
                 }
                 "maint://telemetry/curves" | "maint://telemetry/series" => {
-                    let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
+                    let mut domain_filter: Option<String> = None;
+                    let mut has_window_override = false;
+                    if let Some(qs) = query_opt {
+                        for pair in qs.split('&').filter(|s| !s.is_empty()) {
+                            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                            let v = v.trim();
+                            if v.is_empty() {
+                                continue;
+                            }
+                            if k.eq_ignore_ascii_case("domain") {
+                                domain_filter = Some(v.to_owned());
+                            } else if k.eq_ignore_ascii_case("window")
+                                || k.eq_ignore_ascii_case("bucket")
+                                || k.eq_ignore_ascii_case("days")
+                            {
+                                has_window_override = true;
+                            }
+                        }
+                    }
                     let digest: maint_analytics::telemetry_digest::MaintTelemetryDigestV1 =
-                        if p.is_file() {
-                            read_json_no_bom(&p).map_err(|e| (-32002, e.to_string()))?
+                        if has_window_override {
+                            let q = parse_digest_window_query(query_opt.unwrap_or(""));
+                            build_telemetry_digest_report(out_dir, main_dir, &q, None, false)
+                                .map_err(|e| (-32000, e.to_string()))?
+                                .digest
                         } else {
-                            build_telemetry_digest_report(
-                                out_dir,
-                                main_dir,
-                                &DigestWindowQuery::default(),
-                                None,
-                                true,
-                            )
-                            .map_err(|e| (-32000, e.to_string()))?
-                            .digest
+                            let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
+                            if p.is_file() {
+                                read_json_no_bom(&p).map_err(|e| (-32002, e.to_string()))?
+                            } else {
+                                build_telemetry_digest_report(
+                                    out_dir,
+                                    main_dir,
+                                    &DigestWindowQuery::default(),
+                                    None,
+                                    true,
+                                )
+                                .map_err(|e| (-32000, e.to_string()))?
+                                .digest
+                            }
                         };
+                    let curves = filter_curves_by_domain(&digest.curves, domain_filter.as_deref());
                     let payload = json!({
                         "ok": true,
                         "schemaVersion": digest.schema_version,
                         "generatedAtUtc": digest.generated_at_utc,
                         "window": digest.window,
+                        "domainFilter": domain_filter,
                         "kpis": digest.kpis,
-                        "series": digest.curves,
-                        "curves": digest.curves,
+                        "series": curves,
+                        "curves": curves,
                     });
                     let txt = serde_json::to_string_pretty(&payload)
                         .map_err(|e| (-32603, format!("serialize curves error: {e}")))?;
@@ -646,6 +752,20 @@ fn read_mcp_resource(
                         .map_err(|e| (-32603, format!("serialize schema error: {e}")))?;
                     Ok(("application/schema+json".to_owned(), txt))
                 }
+                "maint://telemetry/endpoints" => {
+                    let (live_ep, live_pipe) =
+                        crate::agent_ops::read_live_telemetry_binding(out_dir);
+                    let payload = build_open_bus_discovery_payload(
+                        main_dir,
+                        out_dir,
+                        &pol.telemetry_digest,
+                        live_ep.as_deref(),
+                        live_pipe.as_deref(),
+                    );
+                    let txt = serde_json::to_string_pretty(&payload)
+                        .map_err(|e| (-32603, format!("serialize endpoints error: {e}")))?;
+                    Ok(("application/json".to_owned(), txt))
+                }
                 "maint://telemetry/asyncapi" => {
                     if !pol.telemetry_digest.schema_discovery_enabled {
                         return Err((
@@ -653,9 +773,21 @@ fn read_mcp_resource(
                             "telemetry schema discovery is disabled in policy".to_owned(),
                         ));
                     }
+                    let (live_ep, live_pipe) =
+                        crate::agent_ops::read_live_telemetry_binding(out_dir);
+                    let eff_host = live_ep.unwrap_or_else(|| {
+                        format!(
+                            "{}:{}",
+                            pol.telemetry_digest.push.resolved_bind_addr(),
+                            pol.telemetry_digest.push.sse_port
+                        )
+                    });
+                    let eff_pipe = live_pipe
+                        .as_deref()
+                        .unwrap_or(maint_core::config::DEFAULT_DIGEST_PIPE_NAME);
                     Ok((
                         "application/yaml".to_owned(),
-                        build_telemetry_asyncapi_3_0(),
+                        build_telemetry_asyncapi_3_0_with(&eff_host, eff_pipe),
                     ))
                 }
                 "maint://telemetry/push-stream" => {
@@ -821,7 +953,25 @@ struct ContextArgs {
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct EmptyArgs {}
+struct TasksStatusArgs {
+    target: Option<String>,
+    include_elevated: Option<bool>,
+    include_digest_task: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct TasksManageArgs {
+    action: Option<String>,
+    target: Option<String>,
+    task: Option<Value>,
+    register_elevation: Option<bool>,
+    remove_config: Option<bool>,
+    include_elevated: Option<bool>,
+    include_digest_task: Option<bool>,
+    dry_run: Option<bool>,
+    approve: Option<bool>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1018,12 +1168,94 @@ fn exec_tz_probe(
 }
 
 fn exec_tasks_status(
-    _a: EmptyArgs,
+    a: TasksStatusArgs,
     main_dir: &Path,
     _out_dir: &Path,
 ) -> std::result::Result<Value, DispatchErr> {
     let pol = cached_policy_or_default(main_dir);
-    serialize_tool_result(run_tasks_status(main_dir, &pol, true)?)
+    serialize_tool_result(run_tasks_status_filtered(
+        main_dir,
+        &pol,
+        a.include_elevated.unwrap_or(true),
+        a.include_digest_task.unwrap_or(false),
+        a.target.as_deref(),
+    )?)
+}
+
+fn handle_maint_tasks(
+    args: &Value,
+    main_dir: &Path,
+    default_dry_run: bool,
+) -> std::result::Result<Value, DispatchErr> {
+    let a: TasksManageArgs = parse_typed_args(args)?;
+    let action = a.action.as_deref().unwrap_or("status");
+    let pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_else(|_| cached_policy_or_default(main_dir));
+    let dry_run = a.dry_run.unwrap_or(default_dry_run);
+    let approve = a.approve.unwrap_or(false);
+    let eff_dry = dry_run || !approve;
+    let inc_elev = a.include_elevated.unwrap_or(false);
+    let inc_digest = a.include_digest_task.unwrap_or(false);
+
+    match action {
+        "status" => serialize_tool_result(run_tasks_status_filtered(
+            main_dir,
+            &pol,
+            true,
+            inc_digest,
+            a.target.as_deref(),
+        )?),
+        "register" => {
+            let tv = a.task.as_ref().ok_or_else(|| {
+                DispatchErr::Protocol(-32602, "missing `task` object for register".to_owned())
+            })?;
+            let spec: maint_core::config::ScheduledTaskTemplateSpec =
+                serde_json::from_value(tv.clone()).map_err(MaintError::from)?;
+            serialize_tool_result(run_task_register(
+                main_dir,
+                &pol,
+                spec,
+                a.register_elevation.unwrap_or(false),
+                eff_dry,
+            )?)
+        }
+        "unregister" => {
+            let target = a.target.as_deref().ok_or_else(|| {
+                DispatchErr::Protocol(-32602, "missing `target` for unregister".to_owned())
+            })?;
+            serialize_tool_result(run_task_unregister(
+                main_dir,
+                &pol,
+                target,
+                a.remove_config.unwrap_or(true),
+                eff_dry,
+            )?)
+        }
+        "run" | "stop" | "enable" | "disable" => {
+            let target = a.target.as_deref().ok_or_else(|| {
+                DispatchErr::Protocol(-32602, format!("missing `target` for `{action}`"))
+            })?;
+            let op = match action {
+                "run" => TaskControlOp::Run,
+                "stop" => TaskControlOp::Stop,
+                "enable" => TaskControlOp::Enable,
+                _ => TaskControlOp::Disable,
+            };
+            serialize_tool_result(run_task_control(main_dir, &pol, target, op, eff_dry)?)
+        }
+        "install_all" => serialize_tool_result(run_tasks_install_with_opts(
+            main_dir, &pol, inc_elev, inc_digest, eff_dry,
+        )?),
+        "uninstall_all" => serialize_tool_result(run_tasks_uninstall_with_opts(
+            main_dir, &pol, inc_elev, inc_digest, eff_dry,
+        )?),
+        other => Err(DispatchErr::Protocol(
+            -32602,
+            format!("unknown maint_tasks action `{other}`"),
+        )),
+    }
 }
 
 fn exec_verify_prod(
@@ -1074,11 +1306,20 @@ fn is_known_resource_uri(uri: &str, ctx: &McpExposureContext) -> bool {
     if let Some(tid) = uri.strip_prefix("maint://config/target/") {
         return ConfigTargetKind::parse(tid).is_ok();
     }
-    if uri == "maint://reports/logs" || uri.starts_with("maint://reports/logs?") {
+    if uri == "maint://reports/logs"
+        || uri.starts_with("maint://reports/logs?")
+        || uri == "maint://reports/memcache"
+        || uri.starts_with("maint://reports/memcache?")
+        || uri == "maint://reports/audit-history"
+        || uri.starts_with("maint://reports/audit-history?")
+    {
         return true;
     }
     #[cfg(feature = "telemetry-digest")]
-    if uri.starts_with("maint://telemetry/digest?") {
+    if uri.starts_with("maint://telemetry/digest?")
+        || uri.starts_with("maint://telemetry/series?")
+        || uri.starts_with("maint://telemetry/curves?")
+    {
         return ctx.telemetry_enabled;
     }
     resource_defs(ctx).as_array().is_some_and(|arr| {
@@ -1093,7 +1334,7 @@ fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
         "maint_maintain" | "maint_zones" | "maint_apply_plan" | "maint_rollback_plan" => {
             ctx.expose_mutations
         }
-        "maint_net_config" | "maint_daemon_reload" => {
+        "maint_net_config" | "maint_daemon_reload" | "maint_tasks" => {
             ctx.profile != McpExposureProfile::Core && ctx.expose_mutations
         }
         "maint_inspect" | "maint_config" => ctx.profile != McpExposureProfile::Core,
@@ -1294,6 +1535,7 @@ fn dispatch_tool_call_inner(
                         | "show"
                         | "discover_optional"
                         | "probe_custom_markers"
+                        | "list_companions"
                         | "get_session_lifecycle"
                         | "list_session_presets"
                         | "preview_session_lifecycle"
@@ -1447,6 +1689,7 @@ fn dispatch_tool_call_inner(
         "maint_context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
         "maint_net_verify" => invoke_typed_ctx(args, main_dir, out_dir, exec_net_verify),
         "maint_tasks_status" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
+        "maint_tasks" => handle_maint_tasks(args, main_dir, ctx.default_dry_run),
         "maint_verify_prod" => invoke_typed_ctx(args, main_dir, out_dir, exec_verify_prod),
         "maint_releases" => {
             let a: ReleasesArgs = parse_typed_args(args)?;
@@ -1801,8 +2044,21 @@ fn collect_updated_resource_notifications(
             }
         }
         if tool_ok && name == "maint_audit" {
-            if subscribed_uris.contains("maint://reports/audit-latest") {
-                notify_uris.insert("maint://reports/audit-latest".to_owned());
+            for u in [
+                "maint://reports/audit-latest",
+                "maint://reports/audit-history",
+                "maint://reports/memcache",
+                "maint://reports/gc-trend",
+            ] {
+                if subscribed_uris.contains(u) {
+                    notify_uris.insert(u.to_owned());
+                }
+            }
+        } else if tool_ok && name == "maint_daemon_reload" {
+            for u in ["maint://runtime/daemons", "maint://telemetry/endpoints"] {
+                if subscribed_uris.contains(u) {
+                    notify_uris.insert(u.to_owned());
+                }
             }
         } else if mutating_completed
             && matches!(

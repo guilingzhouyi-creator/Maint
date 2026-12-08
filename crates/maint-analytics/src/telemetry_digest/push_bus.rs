@@ -1,15 +1,17 @@
 //! Loopback HTTP/1.1 + WHATWG SSE + Windows Named Pipe telemetry push bus runtime.
 
 use super::{
-    build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_digest_report,
-    build_telemetry_json_schema_2020_12, emit_telemetry_push_event, read_latest_push_seq,
-    read_push_stream_since, render_openmetrics_1_0, DigestWindowQuery,
+    build_otlp_metrics_json, build_telemetry_asyncapi_3_0_with, build_telemetry_digest_report,
+    build_telemetry_json_schema_2020_12, emit_lifecycle_cloud_event, emit_telemetry_push_event,
+    read_latest_push_seq, read_push_stream_since, render_openmetrics_1_0, DigestWindowQuery,
+    MaintTelemetryDigestV1, QuantitativeCurve,
 };
 use maint_core::config::TelemetryDigestCfg;
-use maint_core::sync::write_atomic_utf8;
-use maint_core::{now_iso_utc, OutPaths};
+use maint_core::store::RollingStore;
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::{now_iso_utc, HomePaths, OutPaths};
 use maint_win32::{fill_csprng_bytes, TelemetryPipeListener};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -201,6 +203,31 @@ impl PushBusRuntime {
         }
     }
 
+    pub fn emit_lifecycle_event(&self, event_type: &str, subject: &str, highlights: Vec<String>) {
+        let cfg = self
+            .shared
+            .cfg
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        if let Ok(outcome) = emit_lifecycle_cloud_event(
+            &self.shared.out_dir,
+            &self.shared.main_dir,
+            event_type,
+            subject,
+            highlights,
+            &cfg,
+        ) {
+            if outcome.emitted {
+                self.shared.latest_seq.store(outcome.seq, Ordering::Relaxed);
+                if let Ok(mut gen) = self.shared.push_wake.0.lock() {
+                    *gen = gen.wrapping_add(1);
+                    self.shared.push_wake.1.notify_all();
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn snapshot_meta(&self) -> (bool, u64, Option<String>, Option<String>) {
         let enabled = self.shared.cfg.read().is_ok_and(|c| c.enabled);
@@ -355,6 +382,136 @@ fn parse_query_param(target: &str, key: &str) -> Option<String> {
     None
 }
 
+fn parse_query_bool(target: &str, key: &str) -> Option<bool> {
+    parse_query_param(target, key).map(|v| {
+        let low = v.trim().to_ascii_lowercase();
+        !matches!(low.as_str(), "" | "0" | "false" | "no" | "off")
+    })
+}
+
+fn parse_sse_type_filters(target: &str) -> Vec<String> {
+    parse_query_param(target, "types")
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_ascii_lowercase())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Filter [`QuantitativeCurve`] items by domain identifier (`disk_gc`, `memory_cache`, `audit_health`, `ai_sessions`).
+#[must_use]
+pub fn filter_curves_by_domain(
+    curves: &[QuantitativeCurve],
+    domain: Option<&str>,
+) -> Vec<QuantitativeCurve> {
+    let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return curves.to_vec();
+    };
+    curves
+        .iter()
+        .filter(|c| c.domain.eq_ignore_ascii_case(dom))
+        .cloned()
+        .collect()
+}
+
+/// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
+#[must_use]
+pub fn build_open_bus_discovery_payload(
+    main_dir: &Path,
+    out_dir: &Path,
+    cfg: &TelemetryDigestCfg,
+    live_endpoint: Option<&str>,
+    live_pipe: Option<&str>,
+) -> Value {
+    let outp = OutPaths::new(out_dir);
+    let configured_ep = format!(
+        "http://{}:{}",
+        cfg.push.resolved_bind_addr(),
+        cfg.push.sse_port
+    );
+    let configured_pipe = cfg.push.resolved_pipe_name().to_owned();
+    let seq = read_latest_push_seq(out_dir);
+    let token_p = outp.telemetry_push_token_file();
+    let base_url = live_endpoint.unwrap_or(&configured_ep);
+    json!({
+        "ok": true,
+        "schemaVersion": "1.0",
+        "maintHome": main_dir.display().to_string(),
+        "outDir": out_dir.display().to_string(),
+        "enabled": cfg.enabled,
+        "sseEnabled": cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled,
+        "namedPipeEnabled": cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled,
+        "endpoint": live_endpoint,
+        "configuredEndpoint": configured_ep,
+        "pipeName": live_pipe,
+        "configuredPipeName": configured_pipe,
+        "latestSeq": seq,
+        "protocols": [
+            "cloudevents/1.0",
+            "openmetrics/1.0",
+            "otlp-http-json/1.0",
+            "json-schema/2020-12",
+            "asyncapi/3.0",
+            "mcp/2025-11-25"
+        ],
+        "auth": {
+            "bearerRequired": cfg.push.sse_require_bearer,
+            "tokenFile": token_p.display().to_string(),
+            "tokenFileExists": token_p.is_file(),
+            "loopbackCorsOnly": true,
+            "methods": ["GET", "OPTIONS"]
+        },
+        "routes": {
+            "health": format!("{base_url}/v1/telemetry/health"),
+            "discovery": format!("{base_url}/v1/telemetry/discovery"),
+            "snapshot": format!("{base_url}/v1/telemetry/snapshot"),
+            "digest": format!("{base_url}/v1/telemetry/digest{{?window,bucket,days,hours}}"),
+            "series": format!("{base_url}/v1/telemetry/series{{?window,bucket,domain}}"),
+            "streamSse": format!("{base_url}/v1/telemetry/stream{{?lastEventId,types,includeSnapshot}}"),
+            "schema": format!("{base_url}/v1/telemetry/schema"),
+            "asyncapi": format!("{base_url}/v1/telemetry/asyncapi"),
+            "openmetrics": format!("{base_url}/metrics"),
+            "otlpMetrics": format!("{base_url}/v1/otlp/metrics"),
+            "runtimeDaemons": format!("{base_url}/v1/runtime/daemons"),
+            "runtimeCapabilities": format!("{base_url}/v1/runtime/capabilities"),
+            "reportsAuditLatest": format!("{base_url}/v1/reports/audit-latest"),
+            "reportsMemcache": format!("{base_url}/v1/reports/memcache{{?hours}}"),
+            "reportsGcTrend": format!("{base_url}/v1/reports/gc-trend"),
+            "reportsAuditHistory": format!("{base_url}/v1/reports/audit-history{{?limit}}")
+        },
+        "mcpResources": [
+            "maint://runtime/daemons",
+            "maint://config/capabilities",
+            "maint://config/catalog",
+            "maint://reports/audit-latest",
+            "maint://reports/autogc-latest",
+            "maint://reports/memcache",
+            "maint://reports/gc-trend",
+            "maint://reports/audit-history",
+            "maint://telemetry/endpoints",
+            "maint://telemetry/snapshot",
+            "maint://telemetry/series",
+            "maint://telemetry/openmetrics",
+            "maint://telemetry/otlp-metrics",
+            "maint://telemetry/push-stream",
+            "maint://telemetry/schema",
+            "maint://telemetry/asyncapi"
+        ],
+        "cloudEventTypes": [
+            "dev.maint.telemetry.connected.v1",
+            "dev.maint.telemetry.digest.ready.v1",
+            "dev.maint.telemetry.audit.completed.v1",
+            "dev.maint.telemetry.gc.completed.v1",
+            "dev.maint.telemetry.config.reloaded.v1"
+        ],
+        "enableHint": "maint config patch --target policy --pointer /telemetry_digest/push/sse_enabled --json-value true --approve"
+    })
+}
+
 #[must_use]
 pub fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
     DigestWindowQuery {
@@ -499,6 +656,7 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
         "/v1/telemetry/health" => {
             let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
             let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+            let outp = OutPaths::new(&shared.out_dir);
             let body = serde_json::to_vec(&json!({
                 "ok": true,
                 "enabled": cfg_snap.enabled,
@@ -513,8 +671,31 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 "seq": shared.latest_seq.load(Ordering::Relaxed),
                 "endpoint": ep,
                 "pipeName": pipe,
+                "sseRequireBearer": cfg_snap.push.sse_require_bearer,
+                "tokenFile": outp.telemetry_push_token_file().display().to_string(),
+                "discoveryPath": "/v1/telemetry/discovery",
+                "runtimeStatusPath": "/v1/runtime/daemons",
             }))
             .unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/telemetry/discovery" => {
+            let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+            let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+            let payload = build_open_bus_discovery_payload(
+                &shared.main_dir,
+                &shared.out_dir,
+                &cfg_snap,
+                ep.as_deref(),
+                pipe.as_deref(),
+            );
+            let body = serde_json::to_vec(&payload).unwrap_or_default();
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -630,7 +811,19 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 );
                 return;
             }
-            let body = build_telemetry_asyncapi_3_0().into_bytes();
+            let live_ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+            let fallback_ep = format!(
+                "{}:{}",
+                cfg_snap.push.resolved_bind_addr(),
+                cfg_snap.push.sse_port
+            );
+            let live_pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+            let pipe = live_pipe
+                .as_deref()
+                .unwrap_or_else(|| cfg_snap.push.resolved_pipe_name());
+            let body =
+                build_telemetry_asyncapi_3_0_with(live_ep.as_deref().unwrap_or(&fallback_ep), pipe)
+                    .into_bytes();
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -644,18 +837,22 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
         | "/v1/telemetry/curves"
         | "/v1/telemetry/series" => {
             let q = parse_digest_window_query(target);
+            let domain_filter = parse_query_param(target, "domain");
             match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
             {
                 Ok(built) => {
                     let body = if matches!(path, "/v1/telemetry/curves" | "/v1/telemetry/series") {
+                        let filtered =
+                            filter_curves_by_domain(&built.digest.curves, domain_filter.as_deref());
                         serde_json::to_vec(&json!({
                             "ok": true,
                             "schemaVersion": built.digest.schema_version,
                             "generatedAtUtc": built.digest.generated_at_utc,
+                            "domainFilter": domain_filter,
                             "window": built.digest.window,
                             "kpis": built.digest.kpis,
-                            "series": built.digest.curves,
-                            "curves": built.digest.curves,
+                            "series": filtered,
+                            "curves": filtered,
                         }))
                         .unwrap_or_default()
                     } else {
@@ -682,8 +879,184 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 }
             }
         }
+        "/v1/runtime/daemons" => {
+            let payload =
+                maint_win32::build_daemon_status_payload(&shared.main_dir, &shared.out_dir);
+            let body = serde_json::to_vec(&payload).unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/runtime/capabilities" => {
+            let cap =
+                crate::discovery::probe_capabilities(Some(&shared.main_dir), Some(&shared.out_dir));
+            let hp = HomePaths::new(&shared.main_dir);
+            let payload = json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "maintHome": shared.main_dir.display().to_string(),
+                "outDir": shared.out_dir.display().to_string(),
+                "capabilities": cap,
+                "configsPresent": {
+                    "policy": hp.policy().is_file(),
+                    "policyLocal": hp.policy_local().is_file(),
+                    "loggingPolicy": hp.logging_policy().is_file(),
+                    "ports": hp.ports_config().is_file(),
+                    "agentCatalog": hp.agent_catalog().is_file(),
+                    "governanceMatrix": hp.governance_matrix().is_file(),
+                    "elevationRegistry": hp.elevation_registry().is_file(),
+                }
+            });
+            let body = serde_json::to_vec(&payload).unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/reports/audit-latest" => {
+            let audit_p = OutPaths::new(&shared.out_dir).audit_latest_json();
+            match read_json_no_bom::<Value>(&audit_p) {
+                Ok(v) => {
+                    let body = serde_json::to_vec(&v).unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+                Err(_) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json; charset=utf-8",
+                        br#"{"ok":false,"error":"audit_latest_not_found"}"#,
+                        cors_origin,
+                    );
+                }
+            }
+        }
+        "/v1/reports/memcache" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let include_live = parse_query_param(target, "includeLive")
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            let live_val = if include_live {
+                crate::memcache::sample_live_memcache_value(&shared.main_dir, "open_bus_live").ok()
+            } else {
+                None
+            };
+            match crate::memcache::build_maint_mem_cache_report(
+                &shared.out_dir,
+                &shared.main_dir,
+                hours,
+                live_val.as_ref(),
+            ) {
+                Ok(built) => {
+                    let body = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "hours": hours,
+                        "analytics": built.analytics,
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
+                        .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+            }
+        }
+        "/v1/reports/gc-trend" => {
+            match crate::gc::build_maint_gc_trend_report(&shared.out_dir, &shared.main_dir, false) {
+                Ok(built) => {
+                    let body = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "analytics": built.analytics,
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
+                        .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+            }
+        }
+        "/v1/reports/audit-history" => {
+            let limit = parse_query_param(target, "limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 500);
+            let hist_p = OutPaths::new(&shared.out_dir).history_metrics();
+            let rows = if hist_p.is_file() {
+                RollingStore::<Value>::new(&hist_p, 0).read_tail(limit)
+            } else {
+                Vec::new()
+            };
+            let body = serde_json::to_vec(&json!({
+                "ok": true,
+                "count": rows.len(),
+                "limit": limit,
+                "rows": rows,
+            }))
+            .unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
         "/v1/telemetry/stream" => {
-            serve_sse_stream(stream, shared, stop, last_event_id, cors_origin);
+            let type_filters = parse_sse_type_filters(target);
+            let include_snapshot = parse_query_bool(target, "includeSnapshot").unwrap_or(true);
+            serve_sse_stream(
+                stream,
+                shared,
+                stop,
+                last_event_id,
+                cors_origin,
+                &type_filters,
+                include_snapshot,
+            );
         }
         _ => {
             write_http_response(
@@ -697,12 +1070,24 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
     }
 }
 
+fn sse_type_matches(filters: &[String], ev_type: &str) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let low = ev_type.to_ascii_lowercase();
+    filters
+        .iter()
+        .any(|f| low == *f || low.contains(f.as_str()))
+}
+
 fn serve_sse_stream(
     mut stream: TcpStream,
     shared: Arc<PushRuntimeState>,
     stop: Arc<AtomicBool>,
     last_event_id: Option<u64>,
     cors_origin: Option<&str>,
+    type_filters: &[String],
+    include_snapshot: bool,
 ) {
     struct ClientGuard(Arc<PushRuntimeState>);
     impl Drop for ClientGuard {
@@ -734,6 +1119,30 @@ fn serve_sse_stream(
     if stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
+    if include_snapshot {
+        let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+        let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+        let cached_kpis = read_json_no_bom::<MaintTelemetryDigestV1>(
+            &OutPaths::new(&shared.out_dir).telemetry_digest_latest_json(),
+        )
+        .ok()
+        .map(|d| d.kpis);
+        let handshake = serde_json::to_string(&json!({
+            "specversion": "1.0",
+            "type": "dev.maint.telemetry.connected.v1",
+            "time": now_iso_utc(),
+            "seq": shared.latest_seq.load(Ordering::Relaxed),
+            "endpoint": ep,
+            "pipeName": pipe,
+            "typeFilters": type_filters,
+            "latestKpis": cached_kpis,
+        }))
+        .unwrap_or_default();
+        let frame = format!("event: dev.maint.telemetry.connected.v1\ndata: {handshake}\n\n");
+        if stream.write_all(frame.as_bytes()).is_err() {
+            return;
+        }
+    }
     let _ = stream.flush();
 
     let mut cursor = last_event_id.unwrap_or(0);
@@ -760,6 +1169,9 @@ fn serve_sse_stream(
                 let prev_cursor = cursor;
                 for ev in frames {
                     cursor = cursor.max(ev.maintseq);
+                    if !sse_type_matches(type_filters, &ev.event_type) {
+                        continue;
+                    }
                     let data = serde_json::to_string(&ev).unwrap_or_default();
                     let frame = format!(
                         "id: {}\nevent: {}\ndata: {}\n\n",
@@ -1043,6 +1455,105 @@ mod tests {
             }
             assert!(acc.contains("text/event-stream"));
             assert!(acc.contains("id: 1\n"));
+        }
+    }
+
+    #[test]
+    fn http_bus_exposes_discovery_runtime_and_reports_routes_and_sse_filters() {
+        let Ok(main_dir) = TempSandboxDir::create("bus_ext_main") else {
+            return;
+        };
+        let Ok(out_dir) = TempSandboxDir::create("bus_ext_out") else {
+            return;
+        };
+        let cfg_dir = main_dir.path().join("config");
+        let rep_dir = OutPaths::new(out_dir.path()).reports_dir();
+        assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+        assert!(std::fs::create_dir_all(&rep_dir).is_ok());
+        let mut pol = maint_core::config::Policy::default();
+        pol.telemetry_digest.enabled = true;
+        pol.telemetry_digest.push.enabled = true;
+        pol.telemetry_digest.push.sse_enabled = true;
+        pol.telemetry_digest.push.sse_port = 0;
+        pol.telemetry_digest.push.sse_require_bearer = false;
+        assert!(std::fs::write(
+            cfg_dir.join("policy.json"),
+            serde_json::to_string_pretty(&pol).unwrap_or_default()
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            OutPaths::new(out_dir.path()).history_metrics(),
+            "{\"ts\":\"2026-12-07T00:00:00Z\",\"verdict\":\"HEALTHY\",\"conPass\":22,\"conTot\":22}\n"
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            OutPaths::new(out_dir.path()).audit_latest_json(),
+            "{\"ok\":true,\"verdict\":\"HEALTHY\",\"exitCode\":0}\n"
+        )
+        .is_ok());
+
+        let rt = PushBusRuntime::start(
+            main_dir.path().to_path_buf(),
+            out_dir.path().to_path_buf(),
+            pol.telemetry_digest.clone(),
+        );
+        rt.emit_lifecycle_event(
+            "dev.maint.telemetry.audit.completed.v1",
+            "Quick",
+            vec!["verdict=HEALTHY".to_owned()],
+        );
+        rt.maybe_refresh_digest(true, "dev.maint.telemetry.digest.ready.v1");
+
+        let mut ep_opt = None;
+        for _ in 0..40 {
+            if let Some(ep) = rt.snapshot_meta().2 {
+                ep_opt = Some(ep);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let Some(ep) = ep_opt else { return };
+        let host_port = ep.trim_start_matches("http://");
+
+        for (route, needle) in [
+            ("/v1/telemetry/discovery", "cloudEventTypes"),
+            ("/v1/runtime/daemons", "sysDaemon"),
+            ("/v1/runtime/capabilities", "configsPresent"),
+            ("/v1/reports/audit-latest", "HEALTHY"),
+            ("/v1/reports/memcache?hours=12", "analytics"),
+            ("/v1/reports/gc-trend", "analytics"),
+            ("/v1/reports/audit-history?limit=5", "HEALTHY"),
+            ("/v1/telemetry/series?domain=disk_gc", "disk_gc"),
+            ("/v1/telemetry/asyncapi", "/v1/runtime/daemons"),
+        ] {
+            if let Ok(mut sock) = TcpStream::connect(host_port) {
+                let req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                let _ = sock.write_all(req.as_bytes());
+                let mut resp = String::new();
+                let _ = sock.read_to_string(&mut resp);
+                assert!(resp.contains("200 OK"), "route {route} failed: {resp}");
+                assert!(resp.contains(needle), "route {route} missing {needle}");
+            }
+        }
+
+        if let Ok(mut sse) = TcpStream::connect(host_port) {
+            let _ = sse.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = "GET /v1/telemetry/stream?lastEventId=0&types=audit&includeSnapshot=true HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            let _ = sse.write_all(req.as_bytes());
+            let mut acc = String::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sse.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if acc.contains("dev.maint.telemetry.audit.completed.v1") {
+                    break;
+                }
+            }
+            assert!(acc.contains("dev.maint.telemetry.connected.v1"));
+            assert!(acc.contains("dev.maint.telemetry.audit.completed.v1"));
+            assert!(!acc.contains("dev.maint.telemetry.digest.ready.v1"));
         }
     }
 }

@@ -241,7 +241,7 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
         pol.resolved_proxy_setup_dir()
     };
     let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
-    maint_core::invalidate_all_config_caches(main_dir, &setup_dir, &archive_dir);
+    maint_core::invalidate_aux_config_caches(main_dir, &setup_dir, &archive_dir);
 
     let outp = maint_core::OutPaths::new(out_dir);
     let sys_state_path = outp.daemon_sys_state();

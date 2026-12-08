@@ -561,34 +561,9 @@ pub(super) fn handle_maint_reports(
         "memcache" => {
             let include_live = parsed.include_live.unwrap_or(false);
             let live_val = if include_live {
-                let pol = cached_policy_or_default(main_dir);
-                let os_m = maint_win32::memory_pdh::query_os_memory_quick()?;
-                let d = maint_win32::memory_pdh::compute_mem_cache_delta(
-                    &Default::default(),
-                    &Default::default(),
-                    os_m.available_gb,
-                    os_m.commit_pct,
-                    &pol.runtime_monitoring,
-                );
-                Some(json!({
-                    "ts": maint_core::now_iso_utc(),
-                    "reason": "mcp_live",
-                    "usedGb": os_m.used_gb,
-                    "freeGb": os_m.available_gb,
-                    "freeZeroGb": d.free_zero_gb,
-                    "standbyGb": d.standby_gb,
-                    "standbySqueezed": d.standby_squeezed,
-                    "compMb": 0.0,
-                    "commitPct": os_m.commit_pct,
-                    "pagesInSec": d.pages_input_per_sec,
-                    "repurposedSec": d.repurposed_per_sec,
-                    "copyActive": d.copy_read_active,
-                    "copyHitPct": d.copy_read_hit_pct,
-                    "copyHitDeltaPct": d.copy_read_hit_delta_pct,
-                    "copyOpsSec": d.copy_read_ops_per_sec,
-                    "softHitPct": d.soft_fault_hit_pct,
-                    "regime": d.cache_regime,
-                }))
+                Some(maint_analytics::memcache::sample_live_memcache_value(
+                    main_dir, "mcp_live",
+                )?)
             } else {
                 None
             };

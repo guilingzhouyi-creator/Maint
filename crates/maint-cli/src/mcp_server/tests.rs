@@ -34,7 +34,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     );
     assert!(notif.is_none());
 
-    // Standard profile dynamically exposes 11-tool surface (including maint_net_config, maint_config, and maint_daemon_reload).
+    // Standard profile dynamically exposes 12-tool surface (including maint_net_config, maint_config, maint_daemon_reload, and maint_tasks).
     let list_std = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         &home,
@@ -44,7 +44,11 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .as_ref()
         .and_then(|v| v.pointer("/result/tools"))
         .and_then(Value::as_array);
-    assert_eq!(tools_std.map_or(0, Vec::len), 11);
+    assert_eq!(tools_std.map_or(0, Vec::len), 12);
+    assert!(tools_std.is_some_and(|arr| {
+        arr.iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_tasks"))
+    }));
     assert!(tools_std.is_some_and(|arr| {
         arr.iter()
             .all(|t| t.pointer("/annotations/readOnlyHint").is_some())
@@ -542,7 +546,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         Some(true)
     );
 
-    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (11 -> 12 tools).
+    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (12 -> 13 tools).
     let list_dyn = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":32,"method":"tools/list"}),
         &home,
@@ -552,7 +556,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .as_ref()
         .and_then(|v| v.pointer("/result/tools"))
         .and_then(Value::as_array);
-    assert_eq!(tools_dyn.map_or(0, Vec::len), 12);
+    assert_eq!(tools_dyn.map_or(0, Vec::len), 13);
     assert!(tools_dyn.is_some_and(|arr| {
         arr.iter()
             .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
@@ -1775,5 +1779,204 @@ fn mcp_session_lifecycle_customization_and_opt_in_roundtrip() {
             .and_then(|v| v.pointer("/result/structuredContent/subagentGcMode"))
             .and_then(Value::as_str),
         Some("trim_artifacts")
+    );
+}
+
+#[test]
+fn mcp_v2_ui_resources_templates_and_discovery_work() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let reg = build_capability_registry(ProbeSnapshot {
+        maint_home: home.clone(),
+        home_source: "test".to_owned(),
+        out_dir: out_dir.clone(),
+        system_drive: "C:".to_owned(),
+        ..Default::default()
+    });
+    assert!(init_maint_home(&home, &reg, true).is_ok());
+
+    let res_list = handle_jsonrpc_value(
+        &json!({ "jsonrpc": "2.0", "id": 201, "method": "resources/list" }),
+        &home,
+        &out_dir,
+    );
+    let uris: Vec<&str> = res_list
+        .as_ref()
+        .and_then(|v| v.pointer("/result/resources"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("uri").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    for required in [
+        "maint://runtime/daemons",
+        "maint://reports/memcache",
+        "maint://reports/gc-trend",
+        "maint://reports/audit-history",
+    ] {
+        assert!(uris.contains(&required), "missing resource {required}");
+    }
+    #[cfg(feature = "telemetry-digest")]
+    assert!(uris.contains(&"maint://telemetry/endpoints"));
+
+    let tmpl_list = handle_jsonrpc_value(
+        &json!({ "jsonrpc": "2.0", "id": 202, "method": "resources/templates/list" }),
+        &home,
+        &out_dir,
+    );
+    let tmpl_uris: Vec<&str> = tmpl_list
+        .as_ref()
+        .and_then(|v| v.pointer("/result/resourceTemplates"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("uriTemplate").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(tmpl_uris.contains(&"maint://reports/memcache{?hours}"));
+    #[cfg(feature = "telemetry-digest")]
+    assert!(tmpl_uris.contains(&"maint://telemetry/series{?window,bucket,domain}"));
+
+    for uri in [
+        "maint://runtime/daemons",
+        "maint://reports/audit-history",
+        "maint://reports/memcache?hours=24",
+        "maint://reports/gc-trend",
+    ] {
+        let r = handle_jsonrpc_value(
+            &json!({ "jsonrpc": "2.0", "id": 203, "method": "resources/read", "params": { "uri": uri } }),
+            &home,
+            &out_dir,
+        );
+        assert!(
+            r.as_ref()
+                .and_then(|v| v.pointer("/result/contents/0/text"))
+                .and_then(Value::as_str)
+                .is_some(),
+            "failed to read resource {uri}: {r:?}"
+        );
+    }
+
+    #[cfg(feature = "telemetry-digest")]
+    {
+        let token_path = OutPaths::new(&out_dir).telemetry_push_token_file();
+        if let Some(parent) = token_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = write_atomic_utf8(&token_path, "secret-token-must-not-leak\n");
+        let ep_res = handle_jsonrpc_value(
+            &json!({ "jsonrpc": "2.0", "id": 204, "method": "resources/read", "params": { "uri": "maint://telemetry/endpoints" } }),
+            &home,
+            &out_dir,
+        );
+        let ep_txt = ep_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/contents/0/text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(ep_txt.contains("\"auth\"") && ep_txt.contains("\"routes\""));
+        assert!(!ep_txt.contains("secret-token-must-not-leak"));
+
+        let series_res = handle_jsonrpc_value(
+            &json!({ "jsonrpc": "2.0", "id": 205, "method": "resources/read", "params": { "uri": "maint://telemetry/series?domain=disk_gc" } }),
+            &home,
+            &out_dir,
+        );
+        let series_json: Value = series_res
+            .as_ref()
+            .and_then(|v| v.pointer("/result/contents/0/text"))
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let curves = series_json
+            .get("curves")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(!curves.is_empty());
+        assert!(curves
+            .iter()
+            .all(|c| c.get("domain").and_then(Value::as_str) == Some("disk_gc")));
+    }
+
+    let cap = crate::agent_ops::build_capabilities_payload(&home, &out_dir);
+    assert!(cap.get("openBus").is_some());
+    let schema = crate::protocol::build_cli_schema(Some("config"));
+    assert!(schema.get("openBus").is_some());
+    assert_eq!(
+        crate::protocol::subcommand_tier("config", "split-local"),
+        "T2_USER_APPROVAL_GATED"
+    );
+    assert_eq!(
+        crate::protocol::subcommand_tier("tasks", "register"),
+        "T2_USER_APPROVAL_GATED"
+    );
+    assert_eq!(
+        crate::protocol::subcommand_tier("tasks", "run"),
+        "T1_USER_AUTO_SAFE"
+    );
+
+    let list_mut = handle_jsonrpc_value_with_profile(
+        &json!({ "jsonrpc": "2.0", "id": 301, "method": "tools/list" }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    let tool_names: Vec<&str> = list_mut
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(tool_names.contains(&"maint_tasks_status"));
+    assert!(tool_names.contains(&"maint_tasks"));
+
+    let dry_reg = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_tasks",
+                "arguments": {
+                    "action": "register",
+                    "dryRun": true,
+                    "task": {
+                        "id": "unit_probe",
+                        "task_path": "\\Maint-UnitProbe",
+                        "description": "Probe",
+                        "target_binary": "cmd.exe",
+                        "arguments": "/c exit 0",
+                        "trigger_kind": "interval",
+                        "repetition_interval_iso": "PT15M"
+                    }
+                }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        dry_reg
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/dryRun"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        dry_reg
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/tasks/0/id"))
+            .and_then(Value::as_str),
+        Some("unit_probe")
     );
 }

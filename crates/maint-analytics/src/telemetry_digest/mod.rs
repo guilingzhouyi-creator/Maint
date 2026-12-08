@@ -8,9 +8,13 @@ pub mod wire_standards;
 
 pub use aggregator::compute_telemetry_digest;
 pub use push::{
-    emit_telemetry_push_event, read_latest_push_seq, read_push_stream_since, PushDispatchOutcome,
+    emit_lifecycle_cloud_event, emit_telemetry_push_event, read_latest_push_seq,
+    read_push_stream_since, PushDispatchOutcome,
 };
-pub use push_bus::{parse_digest_window_query, PushBusRuntime, PushRuntimeState};
+pub use push_bus::{
+    build_open_bus_discovery_payload, filter_curves_by_domain, parse_digest_window_query,
+    PushBusRuntime, PushRuntimeState,
+};
 pub use report::{
     build_telemetry_digest_report, format_digest_agent_summary, render_digest_markdown,
 };
@@ -23,8 +27,8 @@ pub use types::{
 };
 pub use window::{bucket_key_for_dt, resolve_digest_window, ComputedWindowBounds};
 pub use wire_standards::{
-    build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_json_schema_2020_12,
-    render_openmetrics_1_0,
+    build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_asyncapi_3_0_with,
+    build_telemetry_json_schema_2020_12, render_openmetrics_1_0,
 };
 
 #[cfg(test)]
@@ -223,6 +227,118 @@ mod tests {
         if let Ok(d) = no_prev {
             assert_eq!(d.domains.disk_gc.reclaimed_prev_gb, 0.0);
             assert_eq!(d.kpis.disk_delta_pct, None);
+        }
+    }
+
+    #[test]
+    fn telemetry_json_schema_matches_serialized_digest_and_cloudevent_1_to_1() {
+        let schema = build_telemetry_json_schema_2020_12();
+        let snap_def = schema.pointer("/$defs/MaintTelemetrySnapshotV1");
+        let ce_def = schema.pointer("/$defs/TelemetryCloudEventV1");
+        assert!(snap_def.is_some() && ce_def.is_some());
+
+        let sample = MaintTelemetryDigestV1 {
+            schema_version: "1.0".to_owned(),
+            generated_at_utc: "2026-12-07T00:00:00Z".to_owned(),
+            window: ResolvedDigestWindow {
+                kind: "rolling_7d".to_owned(),
+                label: "last 7d".to_owned(),
+                from_utc: "2026-11-30T00:00:00Z".to_owned(),
+                to_utc: "2026-12-07T00:00:00Z".to_owned(),
+                prev_from_utc: "2026-11-23T00:00:00Z".to_owned(),
+                prev_to_utc: "2026-11-30T00:00:00Z".to_owned(),
+                duration_hours: 168.0,
+                bucket_kind: "day".to_owned(),
+                tz_offset_minutes: 0,
+                bucket_keys: vec!["2026-12-07".to_owned()],
+            },
+            kpis: DigestKpis::default(),
+            domains: DigestDomains {
+                disk_gc: Default::default(),
+                memory_cache: Default::default(),
+                audit_health: Default::default(),
+                ai_sessions: Default::default(),
+            },
+            curves: vec![QuantitativeCurve {
+                id: "disk_reclaimed_daily".to_owned(),
+                title: "Disk".to_owned(),
+                domain: "disk_gc".to_owned(),
+                metric_kind: "gauge".to_owned(),
+                aggregation: "sum".to_owned(),
+                unit: "GB".to_owned(),
+                secondary_unit: None,
+                thresholds: vec![CurveThreshold {
+                    label: "t".to_owned(),
+                    value: 1.0,
+                    severity: "green".to_owned(),
+                }],
+                points: vec![CurvePoint {
+                    bucket: "2026-12-07".to_owned(),
+                    label: "12-07".to_owned(),
+                    value: Some(1.5),
+                    prev_value: None,
+                    secondary: None,
+                    min: None,
+                    max: None,
+                }],
+                stats: CurveSummaryStats::default(),
+            }],
+            insights: vec![DigestInsightItem {
+                code: "DIGEST-OK".to_owned(),
+                severity: "S0_INFO".to_owned(),
+                message: "healthy".to_owned(),
+            }],
+            artifacts: DigestArtifactRefs {
+                json: "a.json".to_owned(),
+                markdown: "a.md".to_owned(),
+                openmetrics: "a.prom".to_owned(),
+                otlp_json: "a-otlp.json".to_owned(),
+                history_jsonl: "hist.jsonl".to_owned(),
+            },
+        };
+        let v = serde_json::to_value(&sample).unwrap_or(serde_json::Value::Null);
+        let check_required = |obj: &serde_json::Value, req_ptr: &str| {
+            let req = schema
+                .pointer(req_ptr)
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for r in req {
+                if let Some(k) = r.as_str() {
+                    assert!(
+                        obj.get(k).is_some(),
+                        "missing required key `{k}` for {req_ptr}"
+                    );
+                }
+            }
+        };
+        check_required(&v, "/$defs/MaintTelemetrySnapshotV1/required");
+        if let Some(win) = v.get("window") {
+            check_required(
+                win,
+                "/$defs/MaintTelemetrySnapshotV1/properties/window/required",
+            );
+        }
+        if let Some(ins0) = v.pointer("/insights/0") {
+            check_required(
+                ins0,
+                "/$defs/MaintTelemetrySnapshotV1/properties/insights/items/required",
+            );
+        }
+        if let Some(art) = v.get("artifacts") {
+            check_required(
+                art,
+                "/$defs/MaintTelemetrySnapshotV1/properties/artifacts/required",
+            );
+        }
+        if let Some(c0) = v.pointer("/curves/0") {
+            check_required(
+                c0,
+                "/$defs/MaintTelemetrySnapshotV1/properties/curves/items/required",
+            );
+        }
+        if let Some(p0) = v.pointer("/curves/0/points/0") {
+            check_required(p0, "/$defs/CurvePointV1/required");
         }
     }
 }

@@ -445,7 +445,18 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                     "generatedAtUtc": { "type": "string", "format": "date-time" },
                     "window": {
                         "type": "object",
-                        "required": ["kind", "label", "fromUtc", "toUtc", "bucket", "durationHours", "bucketKeys"],
+                        "required": [
+                            "kind",
+                            "label",
+                            "fromUtc",
+                            "toUtc",
+                            "prevFromUtc",
+                            "prevToUtc",
+                            "durationHours",
+                            "bucketKind",
+                            "tzOffsetMinutes",
+                            "bucketKeys"
+                        ],
                         "properties": {
                             "kind": { "type": "string" },
                             "label": { "type": "string" },
@@ -453,10 +464,9 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                             "toUtc": { "type": "string", "format": "date-time" },
                             "prevFromUtc": { "type": "string", "format": "date-time" },
                             "prevToUtc": { "type": "string", "format": "date-time" },
-                            "bucket": { "type": "string", "enum": ["hour", "day"] },
-                            "timezone": { "type": "string" },
-                            "tzOffsetMinutes": { "type": "integer" },
                             "durationHours": { "type": "number" },
+                            "bucketKind": { "type": "string", "enum": ["hour", "day"] },
+                            "tzOffsetMinutes": { "type": "integer" },
                             "bucketKeys": { "type": "array", "items": { "type": "string" } }
                         }
                     },
@@ -487,7 +497,7 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["id", "title", "domain", "metricKind", "aggregation", "unit", "points", "stats"],
+                            "required": ["id", "title", "domain", "metricKind", "aggregation", "unit", "thresholds", "points", "stats"],
                             "properties": {
                                 "id": { "type": "string" },
                                 "title": { "type": "string" },
@@ -508,8 +518,11 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                                         }
                                     }
                                 },
-                                "points": { "type": "array" },
-                                "stats": { "type": "object" }
+                                "points": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/$defs/CurvePointV1" }
+                                },
+                                "stats": { "$ref": "#/$defs/CurveStatsV1" }
                             }
                         }
                     },
@@ -517,19 +530,71 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["severity", "domain", "code", "message"]
+                            "required": ["code", "severity", "message"],
+                            "properties": {
+                                "code": { "type": "string" },
+                                "severity": { "type": "string" },
+                                "message": { "type": "string" }
+                            }
                         }
                     },
                     "artifacts": {
                         "type": "object",
+                        "required": ["json", "markdown", "openmetrics", "otlpJson", "historyJsonl"],
                         "properties": {
-                            "snapshotJson": { "type": "string" },
-                            "markdownPath": { "type": "string" },
-                            "openmetricsPath": { "type": "string" },
-                            "otlpJsonPath": { "type": "string" },
-                            "pushStreamPath": { "type": "string" }
+                            "json": { "type": "string" },
+                            "markdown": { "type": "string" },
+                            "openmetrics": { "type": "string" },
+                            "otlpJson": { "type": "string" },
+                            "historyJsonl": { "type": "string" }
                         }
                     }
+                }
+            },
+            "CurvePointV1": {
+                "type": "object",
+                "required": ["bucket", "label", "value"],
+                "properties": {
+                    "bucket": { "type": "string" },
+                    "label": { "type": "string" },
+                    "value": { "type": ["number", "null"] },
+                    "prevValue": { "type": ["number", "null"] },
+                    "secondary": { "type": ["number", "null"] },
+                    "min": { "type": ["number", "null"] },
+                    "max": { "type": ["number", "null"] }
+                }
+            },
+            "CurveStatsV1": {
+                "type": "object",
+                "properties": {
+                    "min": { "type": ["number", "null"] },
+                    "max": { "type": ["number", "null"] },
+                    "mean": { "type": ["number", "null"] },
+                    "latest": { "type": ["number", "null"] },
+                    "total": { "type": ["number", "null"] },
+                    "prevTotal": { "type": ["number", "null"] },
+                    "prevMean": { "type": ["number", "null"] },
+                    "deltaPctVsPrev": { "type": ["number", "null"] }
+                }
+            },
+            "OpenBusDiscoveryV1": {
+                "type": "object",
+                "required": ["ok", "schemaVersion", "enabled", "protocols", "auth", "routes", "mcpResources"],
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "schemaVersion": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "sseEnabled": { "type": "boolean" },
+                    "namedPipeEnabled": { "type": "boolean" },
+                    "endpoint": { "type": ["string", "null"] },
+                    "configuredEndpoint": { "type": "string" },
+                    "pipeName": { "type": ["string", "null"] },
+                    "configuredPipeName": { "type": "string" },
+                    "latestSeq": { "type": "integer", "minimum": 0 },
+                    "protocols": { "type": "array", "items": { "type": "string" } },
+                    "auth": { "type": "object" },
+                    "routes": { "type": "object" },
+                    "mcpResources": { "type": "array", "items": { "type": "string" } }
                 }
             },
             "TelemetryCloudEventDataV1": {
@@ -574,29 +639,49 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
     })
 }
 
-/// Emit an AsyncAPI 3.0 contract describing all push/streaming/pull channels exposed by Maint kernel.
+/// Emit an AsyncAPI 3.0 contract describing all push/streaming/pull channels exposed by Maint kernel with explicit host/pipe bindings.
 #[must_use]
-pub fn build_telemetry_asyncapi_3_0() -> String {
+pub fn build_telemetry_asyncapi_3_0_with(http_host: &str, pipe_name: &str) -> String {
+    let clean_host = http_host
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let eff_host = if clean_host.is_empty() {
+        "127.0.0.1:34020"
+    } else {
+        clean_host
+    };
+    let clean_pipe = pipe_name.trim();
+    let eff_pipe = if clean_pipe.is_empty() {
+        r"\\.\pipe\MaintTelemetryV1"
+    } else {
+        clean_pipe
+    };
     format!(
         "asyncapi: '3.0.0'\n\
 info:\n\
   title: Maint Headless Telemetry Open Bus\n\
   version: '{}'\n\
-  description: Zero-rendering Windows host telemetry kernel exposing CloudEvents v1.0, OpenMetrics 1.0, and OTLP/HTTP JSON.\n\
+  description: Zero-rendering Windows host telemetry kernel exposing CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, runtime status, and historical curve routes.\n\
 servers:\n\
   loopbackHttp:\n\
-    host: 127.0.0.1:34020\n\
+    host: {eff_host}\n\
     protocol: http\n\
     security:\n\
       - $ref: '#/components/securitySchemes/bearerAuth'\n\
   namedPipe:\n\
-    host: '\\\\.\\pipe\\MaintTelemetryV1'\n\
+    host: '{eff_pipe}'\n\
     protocol: windows-named-pipe\n\
 channels:\n\
   telemetryHealth:\n\
     address: /v1/telemetry/health\n\
     messages:\n\
       health:\n\
+        contentType: application/json\n\
+  telemetryDiscovery:\n\
+    address: /v1/telemetry/discovery\n\
+    messages:\n\
+      discovery:\n\
         contentType: application/json\n\
   telemetrySnapshot:\n\
     address: /v1/telemetry/snapshot\n\
@@ -618,6 +703,36 @@ channels:\n\
     messages:\n\
       curves:\n\
         contentType: application/json\n\
+  runtimeDaemons:\n\
+    address: /v1/runtime/daemons\n\
+    messages:\n\
+      daemons:\n\
+        contentType: application/json\n\
+  runtimeCapabilities:\n\
+    address: /v1/runtime/capabilities\n\
+    messages:\n\
+      capabilities:\n\
+        contentType: application/json\n\
+  reportsAuditLatest:\n\
+    address: /v1/reports/audit-latest\n\
+    messages:\n\
+      auditLatest:\n\
+        contentType: application/json\n\
+  reportsMemcache:\n\
+    address: /v1/reports/memcache\n\
+    messages:\n\
+      memcache:\n\
+        contentType: application/json\n\
+  reportsGcTrend:\n\
+    address: /v1/reports/gc-trend\n\
+    messages:\n\
+      gcTrend:\n\
+        contentType: application/json\n\
+  reportsAuditHistory:\n\
+    address: /v1/reports/audit-history\n\
+    messages:\n\
+      auditHistory:\n\
+        contentType: application/json\n\
   telemetrySchema:\n\
     address: /v1/telemetry/schema\n\
     messages:\n\
@@ -634,7 +749,7 @@ channels:\n\
       cloudEventSse:\n\
         $ref: '#/components/messages/TelemetryCloudEventSseV1'\n\
   namedPipeStream:\n\
-    address: '\\\\.\\pipe\\MaintTelemetryV1'\n\
+    address: '{eff_pipe}'\n\
     servers:\n\
       - $ref: '#/servers/namedPipe'\n\
     messages:\n\
@@ -663,6 +778,10 @@ operations:\n\
     action: receive\n\
     channel:\n\
       $ref: '#/channels/telemetrySnapshot'\n\
+  queryRuntimeDaemons:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/runtimeDaemons'\n\
   scrapeOpenMetrics:\n\
     action: receive\n\
     channel:\n\
@@ -691,5 +810,14 @@ components:\n\
       payload:\n\
         $ref: '/v1/telemetry/schema#/$defs/TelemetryCloudEventV1'\n",
         env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Emit an AsyncAPI 3.0 contract describing all push/streaming/pull channels exposed by Maint kernel.
+#[must_use]
+pub fn build_telemetry_asyncapi_3_0() -> String {
+    build_telemetry_asyncapi_3_0_with(
+        "127.0.0.1:34020",
+        maint_core::config::DEFAULT_DIGEST_PIPE_NAME,
     )
 }

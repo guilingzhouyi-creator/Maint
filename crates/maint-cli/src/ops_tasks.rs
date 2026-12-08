@@ -1,14 +1,44 @@
-use maint_core::config::Policy;
+use maint_analytics::audit::{evaluate_catalog_tasks_health, SCHED_NON_FAILURE_CODES};
+use maint_core::config::{
+    catalog, ElevationRegistry, ElevationTaskEntry, Policy, ScheduledTaskTemplateSpec,
+    TasksCatalogCfg,
+};
+use maint_core::error::MaintError;
 use maint_win32::os_env::is_current_process_admin;
+use maint_win32::sync::NamedEvent;
 use maint_win32::win_tasks::{
-    build_task_xml, delete_scheduled_task, query_all_tasks, register_task_xml, MaintTaskTrigger,
+    build_task_xml, delete_scheduled_task, query_all_tasks, query_task, register_task_xml,
+    resolve_catalog_templates, run_scheduled_task, set_scheduled_task_enabled, stop_scheduled_task,
+    template_to_task_spec, MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
 };
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskControlOp {
+    Run,
+    Stop,
+    Enable,
+    Disable,
+}
+
+impl TaskControlOp {
+    #[must_use]
+    pub fn as_action(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Stop => "stop",
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct MaintTaskStatusRow {
+    pub id: String,
     #[serde(rename = "taskPath")]
     pub task_path: String,
     pub tier: String,
@@ -18,6 +48,20 @@ pub(crate) struct MaintTaskStatusRow {
     pub enabled: Option<bool>,
     #[serde(rename = "highestRunLevel")]
     pub highest_run_level: Option<bool>,
+    pub state: Option<TaskRunState>,
+    #[serde(rename = "lastRunTime", skip_serializing_if = "Option::is_none")]
+    pub last_run_time: Option<String>,
+    #[serde(rename = "nextRunTime", skip_serializing_if = "Option::is_none")]
+    pub next_run_time: Option<String>,
+    #[serde(rename = "lastTaskResult", skip_serializing_if = "Option::is_none")]
+    pub last_task_result: Option<i32>,
+    #[serde(rename = "missedRuns", skip_serializing_if = "Option::is_none")]
+    pub missed_runs: Option<u32>,
+    #[serde(rename = "healthMonitored")]
+    pub health_monitored: bool,
+    pub healthy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
     #[serde(rename = "adminRequired")]
     pub admin_required: bool,
     #[serde(rename = "canModify")]
@@ -30,6 +74,12 @@ pub(crate) struct MaintTasksReport {
     pub action: String,
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persisted: Option<bool>,
+    #[serde(rename = "policyLocalPath", skip_serializing_if = "Option::is_none")]
+    pub policy_local_path: Option<String>,
+    #[serde(rename = "hotReloadSignaled", skip_serializing_if = "Option::is_none")]
+    pub hot_reload_signaled: Option<Value>,
     pub tasks: Vec<MaintTaskStatusRow>,
     pub registered: Vec<String>,
     pub skipped: Vec<String>,
@@ -38,75 +88,226 @@ pub(crate) struct MaintTasksReport {
 
 pub(crate) use maint_win32::{build_default_task_specs, build_task_specs_with_digest};
 
-fn describe_trigger(t: &MaintTaskTrigger) -> &'static str {
+fn describe_trigger(t: &MaintTaskTrigger) -> String {
     match t {
         MaintTaskTrigger::Logon {
             delay_iso: None,
             include_network_profile_event: false,
-        } => "Logon",
+        } => "Logon".to_owned(),
         MaintTaskTrigger::Logon {
-            delay_iso: Some(_), ..
-        } => "Logon+Delay",
+            delay_iso: Some(d),
+            include_network_profile_event: false,
+        } => format!("Logon+{d}"),
         MaintTaskTrigger::Logon {
+            delay_iso: None,
             include_network_profile_event: true,
+        } => "Logon+NetEvent".to_owned(),
+        MaintTaskTrigger::Logon {
+            delay_iso: Some(d),
+            include_network_profile_event: true,
+        } => format!("Logon+{d}+NetEvent"),
+        MaintTaskTrigger::Daily {
+            time_hms,
+            repetition_interval_iso: None,
             ..
-        } => "Logon+NetEvent",
-        MaintTaskTrigger::Daily { .. } => "Daily 04:00",
-        MaintTaskTrigger::Weekly { .. } => "Weekly Sun 06:00",
+        } => format!("Daily {time_hms}"),
+        MaintTaskTrigger::Daily {
+            time_hms,
+            repetition_interval_iso: Some(iv),
+            ..
+        } => format!("Daily {time_hms} (every {iv})"),
+        MaintTaskTrigger::Weekly { time_hms, day_elem } => {
+            format!("Weekly {day_elem} {time_hms}")
+        }
+        MaintTaskTrigger::Interval {
+            start_time_hms: Some(st),
+            interval_iso,
+            ..
+        } => format!("Interval {interval_iso} @ {st}"),
+        MaintTaskTrigger::Interval {
+            start_time_hms: None,
+            interval_iso,
+            ..
+        } => format!("Interval {interval_iso}"),
+        MaintTaskTrigger::Boot { delay_iso: Some(d) } => format!("Boot+{d}"),
+        MaintTaskTrigger::Boot { delay_iso: None } => "Boot".to_owned(),
+        MaintTaskTrigger::Idle => "Idle".to_owned(),
     }
 }
 
-pub(crate) fn run_tasks_status(
-    main_dir: &Path,
-    policy: &Policy,
-    include_elevated: bool,
-) -> anyhow::Result<MaintTasksReport> {
-    run_tasks_status_with_opts(main_dir, policy, include_elevated, false)
+fn normalize_task_path(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        String::new()
+    } else if t.starts_with('\\') {
+        t.to_owned()
+    } else {
+        format!(r"\{t}")
+    }
 }
 
-pub(crate) fn run_tasks_status_with_opts(
+fn target_matches_template(tpl: &ScheduledTaskTemplateSpec, target: &str) -> bool {
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let norm_t = normalize_task_path(t);
+    tpl.id.trim().eq_ignore_ascii_case(t)
+        || tpl.task_path.trim().eq_ignore_ascii_case(t)
+        || tpl.task_path.trim().eq_ignore_ascii_case(&norm_t)
+}
+
+struct TaskRowCtx<'a> {
+    tpl: Option<&'a ScheduledTaskTemplateSpec>,
+    task_path: &'a str,
+    trigger: String,
+    command: String,
+    highest_run_level_cfg: bool,
+    hit: Option<&'a ScheduledTaskInfo>,
+    health_issue: Option<String>,
+    is_admin: bool,
+}
+
+fn row_from_live_and_template(ctx: TaskRowCtx<'_>) -> MaintTaskStatusRow {
+    let eff_highest = ctx
+        .hit
+        .map(|h| h.highest_run_level)
+        .unwrap_or(ctx.highest_run_level_cfg);
+    MaintTaskStatusRow {
+        id: ctx.tpl.map(|t| t.id.clone()).unwrap_or_default(),
+        task_path: ctx.task_path.to_owned(),
+        tier: if eff_highest {
+            "Highest".to_owned()
+        } else {
+            "Limited".to_owned()
+        },
+        trigger: ctx.trigger,
+        command: ctx.command,
+        registered: ctx.hit.is_some(),
+        enabled: ctx.hit.map(|h| h.enabled),
+        highest_run_level: ctx.hit.map(|h| h.highest_run_level),
+        state: ctx.hit.map(|h| h.state),
+        last_run_time: ctx.hit.and_then(|h| h.last_run_time.clone()),
+        next_run_time: ctx.hit.and_then(|h| h.next_run_time.clone()),
+        last_task_result: ctx.hit.and_then(|h| h.last_task_result),
+        missed_runs: ctx.hit.and_then(|h| h.missed_runs),
+        health_monitored: ctx.tpl.is_some_and(|t| t.health_check.enabled),
+        healthy: ctx.health_issue.is_none(),
+        issue: ctx.health_issue,
+        admin_required: eff_highest,
+        can_modify: !eff_highest || ctx.is_admin,
+    }
+}
+
+fn signal_task_hot_reload(main_dir: &Path, policy: &Policy) -> Value {
+    let user_ok = NamedEvent::signal_existing(policy.hot_reload.resolved_user_reload_event());
+    let sys_ok = NamedEvent::signal_existing(policy.hot_reload.resolved_sys_reload_event());
+    let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+    json!({ "user": user_ok, "sys": sys_ok })
+}
+
+pub(crate) fn run_tasks_status_filtered(
     main_dir: &Path,
     policy: &Policy,
     _include_elevated: bool,
     include_digest_task: bool,
+    target_filter: Option<&str>,
 ) -> anyhow::Result<MaintTasksReport> {
+    let templates = resolve_catalog_templates(policy);
     let specs = build_task_specs_with_digest(main_dir, policy, true, include_digest_task);
     let is_admin = is_current_process_admin();
-    let live = query_all_tasks()?;
-    let by_uri: HashMap<String, _> = live
+    let filter_opt = target_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    let live: Vec<ScheduledTaskInfo> = if let Some(target) = filter_opt {
+        let resolved_path = templates
+            .iter()
+            .find(|t| target_matches_template(t, target))
+            .map(|t| t.task_path.clone())
+            .unwrap_or_else(|| normalize_task_path(target));
+        query_task(&resolved_path)?.into_iter().collect()
+    } else {
+        query_all_tasks()?
+    };
+
+    let health = evaluate_catalog_tasks_health(&templates, &live, chrono::Utc::now());
+    let issue_by_uri: HashMap<String, String> = health
+        .items
+        .into_iter()
+        .filter_map(|it| it.issue.map(|iss| (it.task_path.to_ascii_lowercase(), iss)))
+        .collect();
+    let by_uri: HashMap<String, ScheduledTaskInfo> = live
         .into_iter()
         .map(|t| (t.uri.to_ascii_lowercase(), t))
         .collect();
-    let rows = specs
-        .into_iter()
-        .map(|s| {
-            let key = s.task_path.to_ascii_lowercase();
-            let hit = by_uri.get(&key);
-            MaintTaskStatusRow {
-                task_path: s.task_path,
-                tier: if s.highest_run_level {
-                    "Highest".to_owned()
-                } else {
-                    "Limited".to_owned()
-                },
-                trigger: describe_trigger(&s.trigger).to_owned(),
-                command: if s.arguments.is_empty() {
-                    s.command
-                } else {
-                    format!("{} {}", s.command, s.arguments)
-                },
-                registered: hit.is_some(),
-                enabled: hit.map(|h| h.enabled),
-                highest_run_level: hit.map(|h| h.highest_run_level),
-                admin_required: s.highest_run_level,
-                can_modify: !s.highest_run_level || is_admin,
+
+    let mut rows: Vec<MaintTaskStatusRow> = Vec::new();
+    for s in specs {
+        let tpl_opt = templates
+            .iter()
+            .find(|t| t.task_path.trim().eq_ignore_ascii_case(&s.task_path));
+        if let Some(filter) = filter_opt {
+            let norm_f = normalize_task_path(filter);
+            let matched = tpl_opt.is_some_and(|t| target_matches_template(t, filter))
+                || s.task_path.eq_ignore_ascii_case(filter)
+                || s.task_path.eq_ignore_ascii_case(&norm_f);
+            if !matched {
+                continue;
             }
-        })
-        .collect();
+        }
+        let key = s.task_path.to_ascii_lowercase();
+        let hit = by_uri.get(&key);
+        let cmd = if s.arguments.is_empty() {
+            s.command
+        } else {
+            format!("{} {}", s.command, s.arguments)
+        };
+        let issue = issue_by_uri.get(&key).cloned();
+        rows.push(row_from_live_and_template(TaskRowCtx {
+            tpl: tpl_opt,
+            task_path: &s.task_path,
+            trigger: describe_trigger(&s.trigger),
+            command: cmd,
+            highest_run_level_cfg: s.highest_run_level,
+            hit,
+            health_issue: issue,
+            is_admin,
+        }));
+    }
+
+    if let Some(filter) = filter_opt {
+        if rows.is_empty() {
+            let norm_p = normalize_task_path(filter);
+            if let Some(hit) = by_uri.get(&norm_p.to_ascii_lowercase()) {
+                let cmd = match (hit.exec_command.as_deref(), hit.exec_arguments.as_deref()) {
+                    (Some(c), Some(a)) if !a.trim().is_empty() => format!("{c} {a}"),
+                    (Some(c), _) => c.to_owned(),
+                    _ => String::new(),
+                };
+                let issue = hit
+                    .last_task_result
+                    .filter(|rc| !SCHED_NON_FAILURE_CODES.contains(rc))
+                    .map(|rc| format!("last_task_result={rc} (0x{:08X})", rc as u32));
+                rows.push(row_from_live_and_template(TaskRowCtx {
+                    tpl: None,
+                    task_path: &hit.uri,
+                    trigger: "External".to_owned(),
+                    command: cmd,
+                    highest_run_level_cfg: hit.highest_run_level,
+                    hit: Some(hit),
+                    health_issue: issue,
+                    is_admin,
+                }));
+            }
+        }
+    }
+
     Ok(MaintTasksReport {
         ok: true,
         action: "status".to_owned(),
         dry_run: false,
+        persisted: None,
+        policy_local_path: None,
+        hot_reload_signaled: None,
         tasks: rows,
         registered: Vec::new(),
         skipped: Vec::new(),
@@ -121,6 +322,7 @@ pub(crate) fn run_tasks_install_with_opts(
     include_digest_task: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
+    let templates = resolve_catalog_templates(policy);
     let specs =
         build_task_specs_with_digest(main_dir, policy, include_elevated, include_digest_task);
     let is_admin = is_current_process_admin();
@@ -146,18 +348,31 @@ pub(crate) fn run_tasks_install_with_opts(
                 Err(e) => errors.push(format!("{}: {e}", spec.task_path)),
             }
         }
+        let tpl_opt = templates
+            .iter()
+            .find(|t| t.task_path.trim().eq_ignore_ascii_case(&spec.task_path));
+        let ok_reg = !dry_run && errors.iter().all(|e| !e.starts_with(&spec.task_path));
         rows.push(MaintTaskStatusRow {
+            id: tpl_opt.map(|t| t.id.clone()).unwrap_or_default(),
             task_path: spec.task_path.clone(),
             tier: if spec.highest_run_level {
                 "Highest".to_owned()
             } else {
                 "Limited".to_owned()
             },
-            trigger: describe_trigger(&spec.trigger).to_owned(),
+            trigger: describe_trigger(&spec.trigger),
             command: cmd_str,
-            registered: !dry_run && errors.iter().all(|e| !e.starts_with(&spec.task_path)),
-            enabled: (!dry_run).then_some(true),
-            highest_run_level: (!dry_run).then_some(spec.highest_run_level),
+            registered: ok_reg,
+            enabled: ok_reg.then_some(true),
+            highest_run_level: ok_reg.then_some(spec.highest_run_level),
+            state: ok_reg.then_some(TaskRunState::Ready),
+            last_run_time: None,
+            next_run_time: None,
+            last_task_result: None,
+            missed_runs: None,
+            health_monitored: tpl_opt.is_some_and(|t| t.health_check.enabled),
+            healthy: true,
+            issue: None,
             admin_required: spec.highest_run_level,
             can_modify: !spec.highest_run_level || is_admin,
         });
@@ -167,6 +382,9 @@ pub(crate) fn run_tasks_install_with_opts(
         ok: errors.is_empty(),
         action: "install".to_owned(),
         dry_run,
+        persisted: Some(!dry_run && errors.is_empty() && !registered.is_empty()),
+        policy_local_path: None,
+        hot_reload_signaled: None,
         tasks: rows,
         registered,
         skipped,
@@ -209,10 +427,379 @@ pub(crate) fn run_tasks_uninstall_with_opts(
         ok: errors.is_empty(),
         action: "uninstall".to_owned(),
         dry_run,
+        persisted: None,
+        policy_local_path: None,
+        hot_reload_signaled: None,
         tasks: Vec::new(),
         registered,
         skipped,
         errors,
+    })
+}
+
+/// Register a single validated scheduled task template in Task Scheduler COM and `policy.local.json`.
+pub(crate) fn run_task_register(
+    main_dir: &Path,
+    policy: &Policy,
+    mut spec: ScheduledTaskTemplateSpec,
+    register_elevation: bool,
+    dry_run: bool,
+) -> anyhow::Result<MaintTasksReport> {
+    spec.task_path = normalize_task_path(&spec.task_path);
+    spec.validate(false)?;
+
+    let mut next_custom = policy.tasks_catalog.custom_specs.clone();
+    next_custom.retain(|c| {
+        !c.id.trim().eq_ignore_ascii_case(spec.id.trim())
+            && !c
+                .task_path
+                .trim()
+                .eq_ignore_ascii_case(spec.task_path.trim())
+    });
+    next_custom.push(spec.clone());
+    TasksCatalogCfg {
+        specs: policy.tasks_catalog.specs.clone(),
+        custom_specs: next_custom.clone(),
+    }
+    .validate()?;
+
+    let is_admin = is_current_process_admin();
+    if spec.highest_run_level && !is_admin && !dry_run {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing to register highest-privilege task `{}` from non-admin session; re-run elevated or pass --dry-run",
+            spec.task_path
+        ))
+        .into());
+    }
+
+    let win_spec = template_to_task_spec(main_dir, &spec).ok_or_else(|| {
+        MaintError::InvalidConfig(format!(
+            "failed to resolve binary/paths for scheduled task `{}`",
+            spec.task_path
+        ))
+    })?;
+    let cmd_str = if win_spec.arguments.is_empty() {
+        win_spec.command.clone()
+    } else {
+        format!("{} {}", win_spec.command, win_spec.arguments)
+    };
+
+    if dry_run {
+        let mut skipped = Vec::new();
+        if spec.highest_run_level && !is_admin {
+            skipped.push(format!("{}(requires-admin)", win_spec.task_path));
+        }
+        return Ok(MaintTasksReport {
+            ok: true,
+            action: "register".to_owned(),
+            dry_run: true,
+            persisted: Some(false),
+            policy_local_path: None,
+            hot_reload_signaled: Some(json!({ "user": false, "sys": false })),
+            tasks: vec![row_from_live_and_template(TaskRowCtx {
+                tpl: Some(&spec),
+                task_path: &win_spec.task_path,
+                trigger: describe_trigger(&win_spec.trigger),
+                command: cmd_str,
+                highest_run_level_cfg: win_spec.highest_run_level,
+                hit: None,
+                health_issue: None,
+                is_admin,
+            })],
+            registered: vec![format!("DRYRUN:{}", win_spec.task_path)],
+            skipped,
+            errors: Vec::new(),
+        });
+    }
+
+    let xml = build_task_xml(&win_spec);
+    register_task_xml(&win_spec.task_path, &xml)?;
+    if !spec.enabled {
+        let _ = set_scheduled_task_enabled(&win_spec.task_path, false);
+    }
+
+    let custom_val = serde_json::to_value(&next_custom)?;
+    let local_p = maint_core::pool::update_policy_local_overlay(
+        main_dir,
+        &[("/tasks_catalog/custom_specs", custom_val)],
+    )?;
+
+    if register_elevation && spec.highest_run_level {
+        let reg_base = policy.resolve_cfg_path(
+            &policy.elevation_registry_path,
+            main_dir,
+            catalog::REL_ELEVATION_REGISTRY_JSON,
+        );
+        let mut reg = ElevationRegistry::load(&reg_base).unwrap_or_default();
+        let norm_name = win_spec.task_path.trim_start_matches('\\').to_owned();
+        reg.tiers.tier1_scheduled_highest.retain(|e| {
+            !e.task_name
+                .trim_start_matches('\\')
+                .eq_ignore_ascii_case(&norm_name)
+        });
+        reg.tiers.tier1_scheduled_highest.push(ElevationTaskEntry {
+            order: Some(50),
+            task_name: norm_name,
+            trigger: describe_trigger(&win_spec.trigger),
+            binary: cmd_str.clone(),
+            script: String::new(),
+            purpose: spec.description.clone(),
+        });
+        let val = serde_json::to_value(&reg.tiers.tier1_scheduled_highest)?;
+        let _ = maint_core::pool::update_config_local_overlay(
+            &reg_base,
+            &[("/tiers/tier1_scheduled_highest", val)],
+            false,
+        );
+    }
+
+    let hot_reload = signal_task_hot_reload(main_dir, policy);
+    let live = query_task(&win_spec.task_path).ok().flatten();
+
+    Ok(MaintTasksReport {
+        ok: true,
+        action: "register".to_owned(),
+        dry_run: false,
+        persisted: Some(true),
+        policy_local_path: Some(local_p.display().to_string()),
+        hot_reload_signaled: Some(hot_reload),
+        tasks: vec![row_from_live_and_template(TaskRowCtx {
+            tpl: Some(&spec),
+            task_path: &win_spec.task_path,
+            trigger: describe_trigger(&win_spec.trigger),
+            command: cmd_str,
+            highest_run_level_cfg: win_spec.highest_run_level,
+            hit: live.as_ref(),
+            health_issue: None,
+            is_admin,
+        })],
+        registered: vec![win_spec.task_path],
+        skipped: Vec::new(),
+        errors: Vec::new(),
+    })
+}
+
+/// Unregister a single scheduled task via COM and optionally prune it from `custom_specs`.
+pub(crate) fn run_task_unregister(
+    main_dir: &Path,
+    policy: &Policy,
+    target: &str,
+    remove_config: bool,
+    dry_run: bool,
+) -> anyhow::Result<MaintTasksReport> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Err(MaintError::InvalidConfig("missing task `target`".to_owned()).into());
+    }
+    let templates = resolve_catalog_templates(policy);
+    let matched_tpl = templates.iter().find(|tpl| target_matches_template(tpl, t));
+    let task_path = matched_tpl
+        .map(|tpl| tpl.task_path.clone())
+        .unwrap_or_else(|| normalize_task_path(t));
+    if task_path.to_ascii_lowercase().starts_with(r"\microsoft\") {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing to delete protected system task `{task_path}`"
+        ))
+        .into());
+    }
+
+    let is_admin = is_current_process_admin();
+    let live = query_task(&task_path).ok().flatten();
+    let requires_admin = live
+        .as_ref()
+        .map(|l| l.highest_run_level)
+        .unwrap_or_else(|| matched_tpl.is_some_and(|tpl| tpl.highest_run_level));
+    if requires_admin && !is_admin && !dry_run {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing to unregister highest-privilege task `{task_path}` from non-admin session"
+        ))
+        .into());
+    }
+
+    if dry_run {
+        return Ok(MaintTasksReport {
+            ok: true,
+            action: "unregister".to_owned(),
+            dry_run: true,
+            persisted: Some(false),
+            policy_local_path: None,
+            hot_reload_signaled: Some(json!({ "user": false, "sys": false })),
+            tasks: Vec::new(),
+            registered: vec![format!("DRYRUN_DELETE:{task_path}")],
+            skipped: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    let mut registered = Vec::new();
+    let mut skipped = Vec::new();
+    match delete_scheduled_task(&task_path) {
+        Ok(()) => registered.push(format!("deleted:{task_path}")),
+        Err(e) => {
+            let s = e.to_string();
+            if s.contains("0x80070002") || s.contains("cannot find") {
+                skipped.push(format!("absent:{task_path}"));
+            } else {
+                return Err(e.into());
+            }
+        }
+    }
+
+    let mut persisted = false;
+    let mut policy_local_path = None;
+    let mut hot_reload = None;
+    if remove_config {
+        let mut next_custom = policy.tasks_catalog.custom_specs.clone();
+        let before = next_custom.len();
+        next_custom.retain(|c| {
+            !target_matches_template(c, t) && !c.task_path.trim().eq_ignore_ascii_case(&task_path)
+        });
+        if next_custom.len() != before {
+            let local_p = maint_core::pool::update_policy_local_overlay(
+                main_dir,
+                &[(
+                    "/tasks_catalog/custom_specs",
+                    serde_json::to_value(&next_custom)?,
+                )],
+            )?;
+            persisted = true;
+            policy_local_path = Some(local_p.display().to_string());
+            hot_reload = Some(signal_task_hot_reload(main_dir, policy));
+        }
+    }
+
+    Ok(MaintTasksReport {
+        ok: true,
+        action: "unregister".to_owned(),
+        dry_run: false,
+        persisted: Some(persisted),
+        policy_local_path,
+        hot_reload_signaled: hot_reload,
+        tasks: Vec::new(),
+        registered,
+        skipped,
+        errors: Vec::new(),
+    })
+}
+
+/// Control a single scheduled task via COM (`Run`, `Stop`, `Enable`, `Disable`).
+pub(crate) fn run_task_control(
+    main_dir: &Path,
+    policy: &Policy,
+    target: &str,
+    op: TaskControlOp,
+    dry_run: bool,
+) -> anyhow::Result<MaintTasksReport> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Err(MaintError::InvalidConfig("missing task `target`".to_owned()).into());
+    }
+    let templates = resolve_catalog_templates(policy);
+    let matched_tpl = templates.iter().find(|tpl| target_matches_template(tpl, t));
+    let task_path = matched_tpl
+        .map(|tpl| tpl.task_path.clone())
+        .unwrap_or_else(|| normalize_task_path(t));
+    if task_path.to_ascii_lowercase().starts_with(r"\microsoft\") {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing to control protected system task `{task_path}`"
+        ))
+        .into());
+    }
+
+    let is_admin = is_current_process_admin();
+    let live_before = query_task(&task_path)?.ok_or_else(|| {
+        MaintError::InvalidConfig(format!("scheduled task `{task_path}` is not registered"))
+    })?;
+    let requires_admin =
+        live_before.highest_run_level || matched_tpl.is_some_and(|tpl| tpl.highest_run_level);
+    if requires_admin && !is_admin && !dry_run {
+        return Err(MaintError::InvalidConfig(format!(
+            "refusing `{}` on highest-privilege task `{task_path}` from non-admin session",
+            op.as_action()
+        ))
+        .into());
+    }
+
+    let win_spec_opt = matched_tpl.and_then(|tpl| template_to_task_spec(main_dir, tpl));
+    let trigger_str = win_spec_opt
+        .as_ref()
+        .map(|s| describe_trigger(&s.trigger))
+        .unwrap_or_else(|| "Registered".to_owned());
+    let cmd_str = win_spec_opt
+        .as_ref()
+        .map(|s| {
+            if s.arguments.is_empty() {
+                s.command.clone()
+            } else {
+                format!("{} {}", s.command, s.arguments)
+            }
+        })
+        .unwrap_or_else(|| {
+            match (
+                live_before.exec_command.as_deref(),
+                live_before.exec_arguments.as_deref(),
+            ) {
+                (Some(c), Some(a)) if !a.trim().is_empty() => format!("{c} {a}"),
+                (Some(c), _) => c.to_owned(),
+                _ => String::new(),
+            }
+        });
+
+    if dry_run {
+        return Ok(MaintTasksReport {
+            ok: true,
+            action: op.as_action().to_owned(),
+            dry_run: true,
+            persisted: None,
+            policy_local_path: None,
+            hot_reload_signaled: None,
+            tasks: vec![row_from_live_and_template(TaskRowCtx {
+                tpl: matched_tpl,
+                task_path: &task_path,
+                trigger: trigger_str,
+                command: cmd_str,
+                highest_run_level_cfg: requires_admin,
+                hit: Some(&live_before),
+                health_issue: None,
+                is_admin,
+            })],
+            registered: vec![format!(
+                "DRYRUN_{}:{task_path}",
+                op.as_action().to_ascii_uppercase()
+            )],
+            skipped: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    match op {
+        TaskControlOp::Run => run_scheduled_task(&task_path)?,
+        TaskControlOp::Stop => stop_scheduled_task(&task_path)?,
+        TaskControlOp::Enable => set_scheduled_task_enabled(&task_path, true)?,
+        TaskControlOp::Disable => set_scheduled_task_enabled(&task_path, false)?,
+    }
+    let live_after = query_task(&task_path).ok().flatten();
+
+    Ok(MaintTasksReport {
+        ok: true,
+        action: op.as_action().to_owned(),
+        dry_run: false,
+        persisted: None,
+        policy_local_path: None,
+        hot_reload_signaled: None,
+        tasks: vec![row_from_live_and_template(TaskRowCtx {
+            tpl: matched_tpl,
+            task_path: &task_path,
+            trigger: trigger_str,
+            command: cmd_str,
+            highest_run_level_cfg: requires_admin,
+            hit: live_after.as_ref().or(Some(&live_before)),
+            health_issue: None,
+            is_admin,
+        })],
+        registered: vec![format!("{}:{task_path}", op.as_action())],
+        skipped: Vec::new(),
+        errors: Vec::new(),
     })
 }
 
@@ -244,5 +831,68 @@ mod tests {
                 s.command
             );
         }
+    }
+
+    #[test]
+    fn describe_trigger_formats_actual_schedule_fields() {
+        assert_eq!(
+            describe_trigger(&MaintTaskTrigger::Daily {
+                time_hms: "02:15:30".to_owned(),
+                repetition_interval_iso: Some("PT30M".to_owned()),
+                repetition_duration_iso: None,
+            }),
+            "Daily 02:15:30 (every PT30M)"
+        );
+        assert_eq!(
+            describe_trigger(&MaintTaskTrigger::Weekly {
+                time_hms: "18:00:00".to_owned(),
+                day_elem: "Wednesday",
+            }),
+            "Weekly Wednesday 18:00:00"
+        );
+        assert_eq!(
+            describe_trigger(&MaintTaskTrigger::Interval {
+                start_time_hms: Some("00:05:00".to_owned()),
+                interval_iso: "PT10M".to_owned(),
+                duration_iso: None,
+            }),
+            "Interval PT10M @ 00:05:00"
+        );
+        assert_eq!(
+            describe_trigger(&MaintTaskTrigger::Boot {
+                delay_iso: Some("PT20S".to_owned())
+            }),
+            "Boot+PT20S"
+        );
+        assert_eq!(describe_trigger(&MaintTaskTrigger::Idle), "Idle");
+    }
+
+    #[test]
+    fn run_task_register_dry_run_validates_and_rejects_bad_spec() {
+        let pol = Policy::default();
+        let spec = ScheduledTaskTemplateSpec {
+            id: "probe_custom".to_owned(),
+            task_path: r"\Maint-CustomProbe".to_owned(),
+            description: "Probe".to_owned(),
+            target_binary: "cmd.exe".to_owned(),
+            arguments: "/c exit 0".to_owned(),
+            trigger_kind: "interval".to_owned(),
+            repetition_interval_iso: Some("PT15M".to_owned()),
+            ..Default::default()
+        };
+        let rep_res = run_task_register(Path::new(r"C:\MaintHome"), &pol, spec, false, true);
+        assert!(rep_res.is_ok());
+        if let Ok(rep) = rep_res {
+            assert!(rep.ok);
+            assert!(rep.dry_run);
+            assert_eq!(rep.tasks.len(), 1);
+            assert_eq!(rep.tasks[0].trigger, "Interval PT15M @ 04:00:00");
+        }
+
+        let bad = ScheduledTaskTemplateSpec {
+            id: "bad id".to_owned(),
+            ..Default::default()
+        };
+        assert!(run_task_register(Path::new(r"C:\MaintHome"), &pol, bad, false, true).is_err());
     }
 }

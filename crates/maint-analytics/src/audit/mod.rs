@@ -10,7 +10,10 @@ pub mod triage;
 
 pub use docs::{verify_docs_contract, DocCheckItem, DocsVerifyReport};
 pub use evaluator::classify_constraints;
-pub use net_sec::{parse_schtasks_xml_highest, parse_wsl_audit_output, WslAuditSnapshot};
+pub use net_sec::{
+    evaluate_catalog_tasks_health, parse_schtasks_xml_highest, parse_wsl_audit_output,
+    ManagedTaskHealthItem, TaskCatalogHealthSummary, WslAuditSnapshot, SCHED_NON_FAILURE_CODES,
+};
 pub use rules::{ConstraintRegistry, ConstraintSpec, CONSTRAINT_SPECS};
 pub use runner::{run_audit, AuditConstraintRow, AuditOpts, AuditRunResult, AuditScope};
 
@@ -51,6 +54,95 @@ mod tests {
             detail: "crit".to_owned(),
         }];
         assert_eq!(classify_constraints(&crit), ("BLOCKED", 10));
+    }
+
+    #[test]
+    fn evaluate_catalog_tasks_health_flags_failed_stuck_and_overdue_tasks() {
+        use maint_core::config::{ScheduledTaskTemplateSpec, TaskHealthPolicyCfg};
+        use maint_win32::win_tasks::{ScheduledTaskInfo, TaskRunState};
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T12:00:00Z")
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let templates = vec![
+            ScheduledTaskTemplateSpec {
+                id: "ok_task".to_owned(),
+                task_path: r"\T-Ok".to_owned(),
+                health_check: TaskHealthPolicyCfg {
+                    enabled: true,
+                    expected_max_interval_sec: 3600,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ScheduledTaskTemplateSpec {
+                id: "fail_task".to_owned(),
+                task_path: r"\T-Fail".to_owned(),
+                health_check: TaskHealthPolicyCfg {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ScheduledTaskTemplateSpec {
+                id: "stuck_task".to_owned(),
+                task_path: r"\T-Stuck".to_owned(),
+                health_check: TaskHealthPolicyCfg {
+                    enabled: true,
+                    max_running_sec: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let live = vec![
+            ScheduledTaskInfo {
+                uri: r"\T-Ok".to_owned(),
+                name: "T-Ok".to_owned(),
+                enabled: true,
+                highest_run_level: false,
+                state: TaskRunState::Ready,
+                last_run_time: Some("2026-12-08T11:30:00Z".to_owned()),
+                next_run_time: None,
+                last_task_result: Some(0),
+                missed_runs: Some(0),
+                exec_command: None,
+                exec_arguments: None,
+            },
+            ScheduledTaskInfo {
+                uri: r"\T-Fail".to_owned(),
+                name: "T-Fail".to_owned(),
+                enabled: true,
+                highest_run_level: false,
+                state: TaskRunState::Ready,
+                last_run_time: Some("2026-12-08T11:45:00Z".to_owned()),
+                next_run_time: None,
+                last_task_result: Some(42),
+                missed_runs: Some(0),
+                exec_command: None,
+                exec_arguments: None,
+            },
+            ScheduledTaskInfo {
+                uri: r"\T-Stuck".to_owned(),
+                name: "T-Stuck".to_owned(),
+                enabled: true,
+                highest_run_level: false,
+                state: TaskRunState::Running,
+                last_run_time: Some("2026-12-08T11:00:00Z".to_owned()),
+                next_run_time: None,
+                last_task_result: Some(0x0004_1301),
+                missed_runs: Some(0),
+                exec_command: None,
+                exec_arguments: None,
+            },
+        ];
+
+        let summary = super::evaluate_catalog_tasks_health(&templates, &live, now);
+        assert_eq!(summary.total_enabled_templates, 3);
+        assert_eq!(summary.registered_count, 3);
+        assert_eq!(summary.monitored_count, 3);
+        assert_eq!(summary.unhealthy_count, 2);
+        assert_eq!(summary.failed_tasks, vec![r"\T-Fail".to_owned()]);
+        assert_eq!(summary.stuck_tasks, vec![r"\T-Stuck".to_owned()]);
     }
 
     #[test]

@@ -879,9 +879,8 @@ pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) ->
     ])
 }
 
-/// Invalidate all 7 cached configuration snapshot pools after an atomic config mutation or hot-reload signal.
-pub fn invalidate_all_config_caches(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) {
-    global_policy_pool().invalidate(main_dir);
+/// Invalidate the 6 auxiliary cached configuration snapshot pools without resetting `global_policy_pool()` generation.
+pub fn invalidate_aux_config_caches(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) {
     global_logging_policy_cache().invalidate(main_dir);
     global_agent_catalog_cache().invalidate(main_dir);
     global_governance_cache()
@@ -897,6 +896,12 @@ pub fn invalidate_all_config_caches(main_dir: &Path, setup_dir: &Path, archive_d
             .join(crate::config::catalog::DIR_CONFIG)
             .join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON),
     );
+}
+
+/// Invalidate all 7 cached configuration snapshot pools after an atomic config mutation or hot-reload signal.
+pub fn invalidate_all_config_caches(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) {
+    global_policy_pool().invalidate(main_dir);
+    invalidate_aux_config_caches(main_dir, setup_dir, archive_dir);
 }
 
 fn decode_pointer_tokens(pointer: &str) -> Result<Vec<String>> {
@@ -1362,5 +1367,21 @@ mod tests {
         if let Ok(pc) = reloaded {
             assert_eq!(pc.block, cfg.block);
         }
+    }
+
+    #[test]
+    fn invalidate_aux_config_caches_preserves_policy_generation() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let cfg_dir = td.path().join("config");
+        assert!(fs::create_dir_all(&cfg_dir).is_ok());
+        assert!(fs::write(cfg_dir.join("policy.json"), r#"{"version":"2.0"}"#).is_ok());
+        let s1 = global_policy_pool().snapshot_for(td.path());
+        assert_eq!(s1.as_ref().map_or(0, |s| s.generation), 1);
+        let s2 = global_policy_pool().force_reload(td.path());
+        assert_eq!(s2.as_ref().map_or(0, |s| s.generation), 2);
+        invalidate_aux_config_caches(td.path(), &cfg_dir, &cfg_dir);
+        let s3 = global_policy_pool().snapshot_for(td.path());
+        assert_eq!(s3.as_ref().map_or(0, |s| s.generation), 2);
+        global_policy_pool().invalidate(td.path());
     }
 }

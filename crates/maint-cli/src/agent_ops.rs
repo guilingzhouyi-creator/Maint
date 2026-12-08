@@ -12,6 +12,24 @@ use maint_win32::sync::NamedEvent;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Read live Open Bus `(telemetryPushEndpoint, telemetryPipeName)` from `daemon-user-state.json`.
+pub(crate) fn read_live_telemetry_binding(out_dir: &Path) -> (Option<String>, Option<String>) {
+    let state_val: Option<Value> =
+        maint_core::sync::read_json_no_bom(&maint_core::OutPaths::new(out_dir).daemon_user_state())
+            .ok();
+    let live_ep = state_val
+        .as_ref()
+        .and_then(|v| v.get("telemetryPushEndpoint"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let live_pipe = state_val
+        .as_ref()
+        .and_then(|v| v.get("telemetryPipeName"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    (live_ep, live_pipe)
+}
+
 pub(crate) fn build_capabilities_payload_for_home(
     home_res: &MaintHomeResolution,
     out_dir: &Path,
@@ -50,6 +68,23 @@ pub(crate) fn build_capabilities_payload_for_home(
                 .display()
                 .to_string()
         });
+    #[cfg(feature = "telemetry-digest")]
+    let open_bus = {
+        let default_pol = Policy::default();
+        let td_cfg = policy_opt
+            .as_deref()
+            .map_or(&default_pol.telemetry_digest, |p| &p.telemetry_digest);
+        let (live_ep, live_pipe) = read_live_telemetry_binding(out_dir);
+        maint_analytics::telemetry_digest::build_open_bus_discovery_payload(
+            main_dir,
+            out_dir,
+            td_cfg,
+            live_ep.as_deref(),
+            live_pipe.as_deref(),
+        )
+    };
+    #[cfg(not(feature = "telemetry-digest"))]
+    let open_bus = Value::Null;
     json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -75,6 +110,7 @@ pub(crate) fn build_capabilities_payload_for_home(
             "mcpPromptsSupported": true,
             "planRollbackSupported": true,
         },
+        "openBus": open_bus,
         "mcpSnippet": {
             "command": exe_str,
             "args": ["--home", main_dir.display().to_string(), "mcp-serve"]

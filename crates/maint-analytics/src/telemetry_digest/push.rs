@@ -1,4 +1,6 @@
-use super::types::{MaintTelemetryDigestV1, TelemetryCloudEventDataV1, TelemetryCloudEventV1};
+use super::types::{
+    DigestKpis, MaintTelemetryDigestV1, TelemetryCloudEventDataV1, TelemetryCloudEventV1,
+};
 use super::wire_standards::build_otlp_metrics_json;
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::discovery::resolve_out_dir_from_home;
@@ -36,16 +38,15 @@ pub struct PushCursorMeta {
 }
 
 fn next_push_seq(out_dir: &Path) -> u64 {
+    let disk_seq = read_latest_push_seq(out_dir);
     let key = maint_core::config::normalize_win_path(out_dir).to_ascii_lowercase();
     let map = PROCESS_PUSH_SEQS.get_or_init(|| Mutex::new(FastHashMap::default()));
     if let Ok(mut guard) = map.lock() {
-        let entry = guard
-            .entry(key)
-            .or_insert_with(|| read_latest_push_seq(out_dir));
-        *entry = entry.saturating_add(1);
+        let entry = guard.entry(key).or_insert(disk_seq);
+        *entry = (*entry).max(disk_seq).saturating_add(1);
         return *entry;
     }
-    read_latest_push_seq(out_dir).saturating_add(1)
+    disk_seq.saturating_add(1)
 }
 
 /// Read the latest monotonic sequence number recorded in `push-stream.jsonl`.
@@ -94,12 +95,13 @@ fn webhook_event_matches(configured: &str, raw_event: &str, ce_type: &str) -> bo
     c == "*" || c.eq_ignore_ascii_case(raw_event) || c.eq_ignore_ascii_case(ce_type)
 }
 
-/// Build a standardized CNCF CloudEvents v1.0 [`TelemetryCloudEventV1`] and dispatch configured sinks (NDJSON, Webhooks, OTLP/HTTP JSON).
-pub fn emit_telemetry_push_event(
+fn dispatch_cloud_event_and_sinks(
     out_dir: &Path,
     main_dir: &Path,
     event_type: &str,
-    digest: &MaintTelemetryDigestV1,
+    subject: &str,
+    data: TelemetryCloudEventDataV1,
+    otlp_digest: Option<&MaintTelemetryDigestV1>,
     cfg: &TelemetryDigestCfg,
 ) -> Result<PushDispatchOutcome> {
     let paths = OutPaths::new(out_dir);
@@ -117,42 +119,18 @@ pub fn emit_telemetry_push_event(
     }
 
     let seq = next_push_seq(out_dir);
-    let mut delta_highlights = Vec::new();
-    if let Some(d) = digest.kpis.disk_delta_pct {
-        delta_highlights.push(format!(
-            "DiskGC {:.2}GB ({d:+.1}%)",
-            digest.kpis.disk_reclaimed_gb
-        ));
-    } else {
-        delta_highlights.push(format!("DiskGC {:.2}GB", digest.kpis.disk_reclaimed_gb));
-    }
-    if let Some(c_hit) = digest.kpis.avg_copy_hit_pct {
-        delta_highlights.push(format!("CopyHit {c_hit:.1}%"));
-    }
-    if digest.kpis.ai_requests > 0 {
-        delta_highlights.push(format!(
-            "AI Hit {:.1}% (${:.2})",
-            digest.kpis.ai_cache_hit_pct, digest.kpis.ai_cost_usd
-        ));
-    }
     let ce_type = normalize_ce_type(event_type);
     let env = TelemetryCloudEventV1 {
         specversion: "1.0".to_owned(),
         id: maint_core::new_op_id("ce"),
         source: "urn:maint:host-kernel".to_owned(),
         event_type: ce_type.clone(),
-        subject: digest.window.kind.clone(),
+        subject: subject.to_owned(),
         time: now_iso_utc(),
         datacontenttype: "application/json".to_owned(),
         dataschema: "/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1".to_owned(),
         maintseq: seq,
-        data: TelemetryCloudEventDataV1 {
-            window_kind: digest.window.kind.clone(),
-            window_label: digest.window.label.clone(),
-            kpis: digest.kpis.clone(),
-            series_ids: digest.curves.iter().map(|c| c.id.clone()).collect(),
-            delta_highlights,
-        },
+        data,
     };
 
     if cfg.push.jsonl_stream_enabled {
@@ -166,7 +144,8 @@ pub fn emit_telemetry_push_event(
     let mut otlp_att = 0usize;
     let mut otlp_ok = 0usize;
     let has_wh = cfg.push.webhooks.iter().any(|w| w.enabled);
-    let has_otlp = cfg.push.otlp_export_endpoints.iter().any(|e| e.enabled);
+    let has_otlp =
+        otlp_digest.is_some() && cfg.push.otlp_export_endpoints.iter().any(|e| e.enabled);
     if has_wh || has_otlp {
         let pol_opt = maint_core::global_policy_pool()
             .snapshot_for(main_dir)
@@ -206,7 +185,7 @@ pub fn emit_telemetry_push_event(
                 }
             }
         }
-        if has_otlp {
+        if let Some(digest) = otlp_digest.filter(|_| has_otlp) {
             let otlp_body =
                 serde_json::to_string(&build_otlp_metrics_json(digest)).unwrap_or_default();
             for ep in &cfg.push.otlp_export_endpoints {
@@ -250,6 +229,100 @@ pub fn emit_telemetry_push_event(
         otlp_attempted: otlp_att,
         otlp_succeeded: otlp_ok,
     })
+}
+
+/// Build a standardized CNCF CloudEvents v1.0 [`TelemetryCloudEventV1`] and dispatch configured sinks (NDJSON, Webhooks, OTLP/HTTP JSON).
+pub fn emit_telemetry_push_event(
+    out_dir: &Path,
+    main_dir: &Path,
+    event_type: &str,
+    digest: &MaintTelemetryDigestV1,
+    cfg: &TelemetryDigestCfg,
+) -> Result<PushDispatchOutcome> {
+    let mut delta_highlights = Vec::new();
+    if let Some(d) = digest.kpis.disk_delta_pct {
+        delta_highlights.push(format!(
+            "DiskGC {:.2}GB ({d:+.1}%)",
+            digest.kpis.disk_reclaimed_gb
+        ));
+    } else {
+        delta_highlights.push(format!("DiskGC {:.2}GB", digest.kpis.disk_reclaimed_gb));
+    }
+    if let Some(c_hit) = digest.kpis.avg_copy_hit_pct {
+        delta_highlights.push(format!("CopyHit {c_hit:.1}%"));
+    }
+    if digest.kpis.ai_requests > 0 {
+        delta_highlights.push(format!(
+            "AI Hit {:.1}% (${:.2})",
+            digest.kpis.ai_cache_hit_pct, digest.kpis.ai_cost_usd
+        ));
+    }
+    dispatch_cloud_event_and_sinks(
+        out_dir,
+        main_dir,
+        event_type,
+        &digest.window.kind,
+        TelemetryCloudEventDataV1 {
+            window_kind: digest.window.kind.clone(),
+            window_label: digest.window.label.clone(),
+            kpis: digest.kpis.clone(),
+            series_ids: digest.curves.iter().map(|c| c.id.clone()).collect(),
+            delta_highlights,
+        },
+        Some(digest),
+        cfg,
+    )
+}
+
+/// Emit a lightweight CloudEvents v1.0 lifecycle frame (e.g. audit, GC, config hot-reload) using latest cached digest KPIs without expensive SQLite recomputation.
+pub fn emit_lifecycle_cloud_event(
+    out_dir: &Path,
+    main_dir: &Path,
+    event_type: &str,
+    subject: &str,
+    highlights: Vec<String>,
+    cfg: &TelemetryDigestCfg,
+) -> Result<PushDispatchOutcome> {
+    let cached_digest = maint_core::sync::read_json_no_bom::<MaintTelemetryDigestV1>(
+        &OutPaths::new(out_dir).telemetry_digest_latest_json(),
+    )
+    .ok();
+    let (window_kind, window_label, kpis, series_ids) = match cached_digest {
+        Some(d) => (
+            d.window.kind,
+            d.window.label,
+            d.kpis,
+            d.curves.into_iter().map(|c| c.id).collect(),
+        ),
+        None => {
+            let w = cfg.default_window.trim();
+            (
+                if w.is_empty() {
+                    "rolling_7d".to_owned()
+                } else {
+                    w.to_ascii_lowercase()
+                },
+                "lifecycle".to_owned(),
+                DigestKpis::default(),
+                Vec::new(),
+            )
+        }
+    };
+    dispatch_cloud_event_and_sinks(
+        out_dir,
+        main_dir,
+        event_type,
+        subject,
+        TelemetryCloudEventDataV1 {
+            window_kind,
+            window_label,
+            kpis,
+            series_ids,
+            delta_highlights: highlights,
+        },
+        None,
+        cfg,
+    )
 }
 
 #[cfg(test)]

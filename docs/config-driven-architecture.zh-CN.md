@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-05（`v0.20.0`）
+> 最后验证：2026-12-08（`v0.26.0`）
 
 `Maint`（仓库历史标识 `pc-maintenance-rs`）能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 
@@ -114,3 +114,8 @@ flowchart LR
 - **可选 Win32 内核 Git 仓体检与精细化休眠感知（`autogc.git_gc`、`autogc.dormant_*`）**：
   - `autogc.git_gc.enabled`（默认 `false`）开启基于单趟 `NtQueryDirectoryFileEx` 的 `.git` 零进程只读探测（`maint-win32::git_probe`），精准感知松散对象、碎片 Pack、过期 `tmp_pack_*`/`.git/lfs/tmp`、死链 Worktree 与只读 `.git/lfs/objects` 占比，遇 `.git/index.lock`/`MERGE_HEAD`/`REBASE_HEAD` 或运行中 `git.exe` 自动 Fail-Closed 锁定。
   - 三项变更子开关（`safe_auto_clean_tmp_objects`、`safe_auto_prune_dead_worktrees`、`safe_auto_repack_loose`，严禁 `--prune=now` 且永不自动删 LFS objects）、`dormant_subcache_independent_age`、`dormant_include_nested_artifacts` 及受保护目录只读上报 `report_protected_dev_artifacts`（保持 `protected_prefixes` 不可削弱、仅产出 `T0_READONLY`）默认全 `false`，按需 Opt-In 启用。
+- **可配置调度任务全生命周期监管（`tasks_catalog.custom_specs` + `TaskHealthPolicyCfg`）**：
+  - `ScheduledTaskTemplateSpec` 在 `Policy::validate()` 中强校验触发器类型（`logon|daily|weekly|interval|boot|idle`）、ISO-8601 周期与超时、失败重试策略、受保护 `\Microsoft\` 命名空间隔离以及 `id`/`task_path` 唯一性。
+  - `maint tasks <register|unregister|run|stop|enable|disable|status>` 与 MCP `maint_tasks` 实现单任务 COM 操纵与运行态遥测；`maintd-user` 对启用健康巡检的任务持续捕获失败退出码、运行超时、漏跑超期并执行带熔断退避的自愈重启。
+- **伴生服务协同与可配置进程/账本映射（`companion_supervisors`、`policy.local.json`）**：
+  - `CompanionSupervisorSpec`（CLI `maint companion`、MCP `maint_extensions` 与 `maintd-user`）支持按依赖端口/进程联动启停伴生服务；`mcp_worker_cmd_tokens_extra` 与 `custom_ledger_category_rules` 允许无需重编译地扩展受保护后台进程与账本分类。

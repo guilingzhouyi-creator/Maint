@@ -1854,6 +1854,20 @@ fn run_auto_gc_inner(
             },
         );
         let _ = build_maint_gc_trend_report(out_dir, opts.main_dir, false);
+        #[cfg(feature = "telemetry-digest")]
+        if policy.telemetry_digest.enabled && policy.telemetry_digest.push.enabled {
+            let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
+                out_dir,
+                opts.main_dir,
+                "dev.maint.telemetry.gc.completed.v1",
+                mode_str,
+                vec![
+                    format!("reclaimedMb={total_reclaimed_mb:.1}"),
+                    format!("watermark={watermark_after}"),
+                ],
+                &policy.telemetry_digest,
+            );
+        }
     }
 
     append_gc_log(

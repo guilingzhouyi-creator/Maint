@@ -192,6 +192,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
         Cmd::Zones { action } => {
             crate::agent_ops::cmd_zones(action, main_dir, g_dry, g_approve, g_fmt, g_agent)
         }
+        Cmd::Companion { action } => {
+            crate::ops_companion::cmd_companion(action, main_dir, g_dry, g_fmt, g_agent, g_quiet)
+        }
         Cmd::McpServe { profile } => run_mcp_serve(
             main_dir,
             &out_dir,

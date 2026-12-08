@@ -829,7 +829,7 @@ fn main() {
                     usn_tracker
                         .set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
                     if cur_aux_sig != aux_sig || explicit_reload {
-                        maint_core::invalidate_all_config_caches(
+                        maint_core::invalidate_aux_config_caches(
                             &main_dir,
                             &setup_dir,
                             &archive_dir,

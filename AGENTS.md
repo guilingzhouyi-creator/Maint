@@ -1,6 +1,6 @@
 # AI Agent Repository Guide — `Maint` (`AGENTS.md`)
 
-[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-06 (`v0.24.0`)
+[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-08 (`v0.26.0`)
 
 `Maint` is a Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, network/timezone orchestration, and local governance suite with an AI-agent CLI and cold-start stdio MCP 2.0 server (`policy.json` defaults neutral; host overrides belong in `<MAINT_HOME>\config\policy.local.json` and `ports.json` via `maint init --discover`).
 
@@ -8,7 +8,7 @@
 
 | Artifact | Feature Profile | Role | Deployed? |
 | :--- | :--- | :--- | :--- |
-| `maint.exe` | Default (`sqlite-sessions`) | CLI, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`, `tasks` | **Yes** (`<MAINT_HOME>\bin\maint.exe`) |
+| `maint.exe` | Default (`sqlite-sessions`) | CLI, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`, `tasks`, `companion` | **Yes** (`<MAINT_HOME>\bin\maint.exe`) |
 | `maintd-user.exe` | Minimal (`default-features = false` on `maint-analytics`) | Windowless Medium-IL daemon + `--bg-exec` | **Yes** |
 | `maintd-sys.exe` | Minimal Win32/Core only | Windowless High-IL supervisor + `--bg-doh-nudge` | **Yes** |
 | `maint-dev.exe` / Tests | `--features dev-ops` / `"testing,dev-ops"` | Dev tooling (`release`, `bench`, `changelog`, `git`) / `self-test` & mocks | **No** (`verify-prod` rejects test routes) |

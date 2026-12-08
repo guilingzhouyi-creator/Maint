@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-05 (`v0.20.0`)
+> Last Verified: 2026-12-08 (`v0.26.0`)
 >
 > `Maint` (repository `pc-maintenance-rs`) runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -115,3 +115,8 @@ Users and coding agents can extend zones, audit rules, AutoGC paths, agent adapt
 - **Opt-In Win32 Git Repository Probe & Dormant Precision (`autogc.git_gc`, `autogc.dormant_*`)**:
   - `autogc.git_gc.enabled` (default `false`) enables single-pass `NtQueryDirectoryFileEx` `.git` inspection (`maint-win32::git_probe`) without spawning `git.exe`, surfacing loose objects, fragmented packs, stale `tmp_pack_*`/`.git/lfs/tmp`, dead linked worktrees, and advisory `.git/lfs/objects` footprint while failing closed on `.git/index.lock`/`MERGE_HEAD`/`REBASE_HEAD` and `git.exe` activity.
   - Mutation gates (`safe_auto_clean_tmp_objects`, `safe_auto_prune_dead_worktrees`, `safe_auto_repack_loose` — never using `--prune=now` or deleting LFS objects), `dormant_subcache_independent_age`, `dormant_include_nested_artifacts`, and read-only `report_protected_dev_artifacts` (`T0_READONLY` without relaxing `protected_prefixes`) default to `false` for opt-in enablement.
+- **Scheduled Task Full-Lifecycle Governance (`tasks_catalog.custom_specs` + `TaskHealthPolicyCfg`)**:
+  - `ScheduledTaskTemplateSpec` validates trigger types (`logon|daily|weekly|interval|boot|idle`), ISO-8601 intervals/timeouts, `<RestartOnFailure>`, protected `\Microsoft\` namespace isolation, and unique IDs/paths in `Policy::validate()`.
+  - `maint tasks <register|unregister|run|stop|enable|disable|status>` and MCP `maint_tasks` manage individual COM tasks with live telemetry (`State`, `LastRunTime`, `NextRunTime`, `LastTaskResult`, `NumberOfMissedRuns`), while `maintd-user` watches health-enabled tasks for failures, timeouts, overdue intervals, and bounded circuit-broken restarts.
+- **Companion Supervisors & Extensible Process/Ledger Rules (`companion_supervisors`, `policy.local.json`)**:
+  - `CompanionSupervisorSpec` (`maint companion`, `maint_extensions`, `maintd-user`) coordinates dependency-coupled background services with startup/down grace, pause flags, and graceful exit stops; `mcp_worker_cmd_tokens_extra` and `custom_ledger_category_rules` extend worker/ledger classification without Rust edits.

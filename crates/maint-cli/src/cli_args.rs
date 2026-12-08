@@ -576,6 +576,11 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: ZonesCmd,
     },
+    /// Probe, synchronize, or stop dependency-coupled companion services (e.g. Magpie -> stack)
+    Companion {
+        #[command(subcommand)]
+        action: CompanionCmd,
+    },
     /// Idempotently migrate legacy host data directories, SQLite/JSON caches, configs, and tasks into Maint
     Migrate {
         /// Skip upgrading Windows Task Scheduler registrations
@@ -590,6 +595,29 @@ pub(crate) enum Cmd {
     },
     #[cfg(feature = "testing")]
     SelfTest,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CompanionCmd {
+    /// Inspect dependency ports, companion listeners, and pause state
+    Status {
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Probe dependency (optionally waiting up to `--wait-sec`) and sync companion start/stop
+    Sync {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        wait_sec: u64,
+        #[arg(long)]
+        stop_if_dep_down: bool,
+    },
+    /// Stop companion services windowlessly via configured stop command
+    Stop {
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -695,6 +723,8 @@ pub(crate) enum TasksCmd {
     /// Inspect status of Maint scheduled tasks
     Status {
         #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
         include_elevated: bool,
         #[arg(long)]
         include_digest_task: bool,
@@ -713,6 +743,34 @@ pub(crate) enum TasksCmd {
         #[arg(long)]
         include_digest_task: bool,
     },
+    /// Register a single scheduled task via COM and persist to `tasks_catalog.custom_specs` (use `--approve` to apply)
+    Register {
+        /// Inline JSON payload conforming to `ScheduledTaskTemplateSpec`
+        #[arg(long)]
+        spec_json: Option<String>,
+        /// Path to a JSON file conforming to `ScheduledTaskTemplateSpec`
+        #[arg(long)]
+        spec_file: Option<PathBuf>,
+        /// Also record highest-privilege task into `elevation-registry.local.json`
+        #[arg(long)]
+        register_elevation: bool,
+    },
+    /// Unregister a single scheduled task via COM (use `--approve` to apply)
+    Unregister {
+        /// Catalog `id` or Task Scheduler path (e.g. `\MyTask`)
+        target: String,
+        /// Keep entry in `tasks_catalog.custom_specs` instead of removing it
+        #[arg(long)]
+        keep_config: bool,
+    },
+    /// Trigger execution of a single scheduled task via COM (`IRegisteredTask::Run`)
+    Run { target: String },
+    /// Stop running instances of a single scheduled task via COM (`IRegisteredTask::Stop`)
+    Stop { target: String },
+    /// Enable a single scheduled task via COM (`IRegisteredTask::SetEnabled(true)`)
+    Enable { target: String },
+    /// Disable a single scheduled task via COM (`IRegisteredTask::SetEnabled(false)`)
+    Disable { target: String },
 }
 
 #[derive(Debug, Subcommand)]

@@ -130,7 +130,7 @@ fn command_tier(name: &str) -> &'static str {
     }
 }
 
-fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
+pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
     match (parent, sub) {
         ("daemon", "status")
         | ("tasks", "status")
@@ -141,9 +141,13 @@ fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
         | ("releases", _)
         | ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
         | ("git", "preflight") => "T0_READONLY",
+        ("config", "split-local") | ("tasks", "register" | "unregister") => {
+            "T2_USER_APPROVAL_GATED"
+        }
         ("daemon", "reload")
         | ("config", "patch" | "reset-overlay")
         | ("zones", "register-autogc" | "unregister-autogc")
+        | ("tasks", "run" | "stop" | "enable" | "disable")
         | ("manual", _)
         | ("changelog", "sync")
         | ("git", "install-hooks" | "push") => "T1_USER_AUTO_SAFE",
@@ -267,6 +271,35 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "hint": "string"
     });
 
+    let open_bus = json!({
+        "schema": "maint.telemetry.open_bus.v1",
+        "httpRoutes": [
+            "/v1/telemetry/discovery",
+            "/v1/telemetry/health",
+            "/v1/telemetry/digest",
+            "/v1/telemetry/series",
+            "/v1/telemetry/curves",
+            "/v1/telemetry/openmetrics",
+            "/v1/telemetry/otlp-metrics",
+            "/v1/telemetry/schema",
+            "/v1/telemetry/asyncapi",
+            "/v1/telemetry/stream",
+            "/v1/runtime/daemons",
+            "/v1/runtime/capabilities",
+            "/v1/reports/audit-latest",
+            "/v1/reports/memcache",
+            "/v1/reports/gc-trend",
+            "/v1/reports/audit-history"
+        ],
+        "namedPipe": maint_core::config::DEFAULT_DIGEST_PIPE_NAME,
+        "cloudEventTypes": [
+            "dev.maint.telemetry.connected.v1",
+            "dev.maint.telemetry.digest.v1",
+            "dev.maint.telemetry.audit.completed.v1",
+            "dev.maint.telemetry.gc.completed.v1",
+            "dev.maint.telemetry.config.reloaded.v1"
+        ]
+    });
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();
         let matched: Vec<Value> = all_commands
@@ -283,6 +316,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
             "exitCodes": exit_codes,
             "globalFlags": global_flags,
             "errorEnvelopeSchema": error_envelope_schema,
+            "openBus": open_bus,
             "commands": matched,
         });
     }
@@ -292,6 +326,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "exitCodes": exit_codes,
         "globalFlags": global_flags,
         "errorEnvelopeSchema": error_envelope_schema,
+        "openBus": open_bus,
         "commands": all_commands,
     })
 }

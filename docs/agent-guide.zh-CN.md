@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [文档中心](README.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-06（`v0.24.0`）
+> 最后验证：2026-12-08（`v0.26.0`）
 
 本手册旨在让任意 AI Coding Agent 与 MCP 客户端在首次接触 **`Maint`**（仓库历史标识 `pc-maintenance-rs`）时，能够在几秒内准确理解：**这个仓库解决什么问题、各个二进制和 Crate 的职责边界、通用中立架构如何运作、以及哪些操作安全只读 vs 必须走审批可逆流**。
 
@@ -25,7 +25,7 @@
 
 | 二进制产物 | 适用场景 | 核心命令与边界 |
 | :--- | :--- | :--- |
-| **`maint.exe`** | 生产主 CLI 与 Agent/MCP 入口 | `init`、`capabilities`、`schema`、`audit`、`config`、`digest`、`plan`、`apply`、`rollback`、`autogc`、`clean`、`dedup`、`distill`、`zones`、`daemon`、`tasks`、`report`、`migrate`、`mcp-serve`、`deploy`、`verify-prod`、`releases` |
+| **`maint.exe`** | 生产主 CLI、计划任务/伴生服务生命周期与 MCP 入口 | `init`、`capabilities`、`schema`、`audit`、`config`、`digest`、`plan`、`apply`、`rollback`、`autogc`、`clean`、`dedup`、`distill`、`zones`、`daemon`、`tasks`、`companion`、`report`、`migrate`、`mcp-serve`、`deploy`、`verify-prod`、`releases` |
 | **`maint-dev.exe`** | 仓库开发、兼容性门禁、基准回归与 SemVer 打包（需 `--features dev-ops`） | `compat`、`bench`、`release [--reuse-prebuilt-bins]`、`changelog <preview\|sync\|lint\|lint-commit\|notes\|report>`、`git <install-hooks\|preflight\|push\|status\|sync-labels\|triage>` |
 | **`maintd-user.exe`** | Windows 计划任务托管（`windows` 无窗口子系统） | Medium-IL 守护巡检、`RuntimeGovernor`（`EcoQoS`）、ReFS `RefsDirWatcher`、开放遥测总线（`CloudEvents`/`OpenMetrics`/`OTLP`/`SSE`）、`--bg-exec` 跳板 |
 | **`maintd-sys.exe`** | High-IL 系统级服务/任务托管（`windows` 无窗口子系统） | 可选代理监管、`NotifyIpInterfaceChange` 事件驱动 DoH 守卫、`--bg-doh-nudge` |

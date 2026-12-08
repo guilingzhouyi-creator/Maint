@@ -9,6 +9,41 @@ fn fmt_opt(v: Option<f64>, suffix: &str) -> String {
     v.map_or_else(|| "-".to_owned(), |x| format!("{x}{suffix}"))
 }
 
+/// Sample live OS memory & cache PDH counters into the standard `runtime-trend.jsonl` point schema.
+pub fn sample_live_memcache_value(main_dir: &Path, reason: &str) -> Result<Value> {
+    let pol = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_default();
+    let os_m = maint_win32::memory_pdh::query_os_memory_quick()?;
+    let d = maint_win32::memory_pdh::compute_mem_cache_delta(
+        &Default::default(),
+        &Default::default(),
+        os_m.available_gb,
+        os_m.commit_pct,
+        &pol.runtime_monitoring,
+    );
+    Ok(json!({
+        "ts": maint_core::now_iso_utc(),
+        "reason": reason,
+        "usedGb": os_m.used_gb,
+        "freeGb": os_m.available_gb,
+        "freeZeroGb": d.free_zero_gb,
+        "standbyGb": d.standby_gb,
+        "standbySqueezed": d.standby_squeezed,
+        "compMb": 0.0,
+        "commitPct": os_m.commit_pct,
+        "pagesInSec": d.pages_input_per_sec,
+        "repurposedSec": d.repurposed_per_sec,
+        "copyActive": d.copy_read_active,
+        "copyHitPct": d.copy_read_hit_pct,
+        "copyHitDeltaPct": d.copy_read_hit_delta_pct,
+        "copyOpsSec": d.copy_read_ops_per_sec,
+        "softHitPct": d.soft_fault_hit_pct,
+        "regime": d.cache_regime,
+    }))
+}
+
 /// Write `reports\mem-cache-trend-latest.{json,md}` (`Build-MaintMemCacheReport`).
 pub fn build_maint_mem_cache_report(
     out_dir: &Path,

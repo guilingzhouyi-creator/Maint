@@ -28,6 +28,7 @@ pub struct DaemonScheduleCfg {
     pub engine_error_chunk_bytes: usize,
     pub doh_guard_wait_ms: u32,
     pub user_daemon_task_name: String,
+    pub task_watch_interval_sec: u64,
 }
 
 impl Default for DaemonScheduleCfg {
@@ -57,6 +58,7 @@ impl Default for DaemonScheduleCfg {
             engine_error_chunk_bytes: 4096,
             doh_guard_wait_ms: 600_000,
             user_daemon_task_name: crate::config::catalog::TASK_PATH_RUNTIME_GOVERNOR.to_owned(),
+            task_watch_interval_sec: 60,
         }
     }
 }
@@ -171,6 +173,11 @@ impl DaemonScheduleCfg {
     #[must_use]
     pub fn resolved_user_daemon_task_name(&self) -> &str {
         non_empty_trimmed(&self.user_daemon_task_name, r"\Maint-RuntimeGovernor")
+    }
+
+    #[must_use]
+    pub fn resolved_task_watch_interval_sec(&self) -> u64 {
+        or_pos_u64(self.task_watch_interval_sec, 60).clamp(15, 3600)
     }
 }
 
@@ -587,7 +594,165 @@ impl HotReloadCfg {
     }
 }
 
-/// Declarative template for a windowless Windows Scheduled Task managed by `maint tasks install`.
+/// Config-driven GC/Clean ledger title/path category mapping rule (`policy.custom_ledger_category_rules`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LedgerCategoryRuleSpec {
+    pub pattern: String,
+    pub category: String,
+    pub enabled: bool,
+}
+
+impl Default for LedgerCategoryRuleSpec {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            category: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Optional lifecycle health-monitoring and auto-recovery policy for a scheduled task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TaskHealthPolicyCfg {
+    pub enabled: bool,
+    /// Maximum allowed silence since last run before flagging overdue (0 disables check).
+    pub expected_max_interval_sec: u64,
+    /// Maximum allowed duration in Running state before flagging stuck timeout (0 disables check).
+    pub max_running_sec: u64,
+    /// Exit codes besides `0` treated as healthy completion.
+    pub allowed_exit_codes: Vec<i32>,
+    /// Automatically re-trigger task via COM when an unexpected failure exit code is observed.
+    pub restart_on_failure: bool,
+    /// Circuit-breaker cap for consecutive auto-restarts.
+    pub max_consecutive_failures: u32,
+    /// Minimum cooldown seconds between auto-restart attempts.
+    pub restart_cooldown_sec: u64,
+}
+
+impl Default for TaskHealthPolicyCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            expected_max_interval_sec: 0,
+            max_running_sec: 0,
+            allowed_exit_codes: Vec::new(),
+            restart_on_failure: false,
+            max_consecutive_failures: 3,
+            restart_cooldown_sec: 120,
+        }
+    }
+}
+
+impl TaskHealthPolicyCfg {
+    #[must_use]
+    pub fn is_exit_code_allowed(&self, code: i32) -> bool {
+        code == 0 || self.allowed_exit_codes.contains(&code)
+    }
+
+    pub fn validate(&self, label: &str) -> Result<()> {
+        if self.restart_on_failure && self.restart_cooldown_sec < 30 {
+            return Err(MaintError::InvalidConfig(format!(
+                "{label}.health_check.restart_cooldown_sec must be >= 30 when restart_on_failure=true (got {})",
+                self.restart_cooldown_sec
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_hms(raw: &str) -> bool {
+    let t = raw.trim();
+    let mut parts = t.split(':');
+    let (Some(h), Some(m), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if h.len() != 2 || m.len() != 2 || s.len() != 2 {
+        return false;
+    }
+    let (Ok(hh), Ok(mm), Ok(ss)) = (h.parse::<u8>(), m.parse::<u8>(), s.parse::<u8>()) else {
+        return false;
+    };
+    hh < 24 && mm < 60 && ss < 60
+}
+
+fn is_valid_day_of_week(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday"
+    )
+}
+
+/// Validate Task Scheduler ISO-8601 duration strings (`P[nD][T[nH][nM][nS]]`, e.g. `PT0S`, `PT15M`, `P1D`).
+#[must_use]
+pub fn is_valid_iso8601_duration(raw: &str, allow_zero: bool) -> bool {
+    let t = raw.trim();
+    let Some(rest) = t.strip_prefix('P') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let (date_part, time_part) = match rest.split_once('T') {
+        Some((d, tm)) => (d, Some(tm)),
+        None => (rest, None),
+    };
+    let mut saw_unit = false;
+    let mut nonzero = false;
+    let parse_segments = |seg: &str, allowed_units: &[u8]| -> Option<(bool, bool)> {
+        let mut idx = 0usize;
+        let mut last_unit_rank = 0usize;
+        let mut any_unit = false;
+        let mut any_nz = false;
+        let b = seg.as_bytes();
+        while idx < b.len() {
+            let num_start = idx;
+            while idx < b.len() && b[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == num_start || idx >= b.len() {
+                return None;
+            }
+            let num_val = seg[num_start..idx].parse::<u64>().ok()?;
+            let unit = b[idx];
+            idx += 1;
+            let rank = allowed_units.iter().position(|&u| u == unit)?;
+            if any_unit && rank <= last_unit_rank {
+                return None;
+            }
+            last_unit_rank = rank;
+            any_unit = true;
+            if num_val > 0 {
+                any_nz = true;
+            }
+        }
+        Some((any_unit, any_nz))
+    };
+    if !date_part.is_empty() {
+        let Some((u, nz)) = parse_segments(date_part, b"D") else {
+            return false;
+        };
+        saw_unit |= u;
+        nonzero |= nz;
+    }
+    if let Some(tm) = time_part {
+        if tm.is_empty() {
+            return false;
+        }
+        let Some((u, nz)) = parse_segments(tm, b"HMS") else {
+            return false;
+        };
+        saw_unit |= u;
+        nonzero |= nz;
+    }
+    saw_unit && (allow_zero || nonzero)
+}
+
+/// Declarative template for a windowless Windows Scheduled Task managed by `maint tasks`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScheduledTaskTemplateSpec {
@@ -596,13 +761,22 @@ pub struct ScheduledTaskTemplateSpec {
     pub description: String,
     pub target_binary: String,
     pub arguments: String,
+    pub working_dir: String,
     pub highest_run_level: bool,
     pub trigger_kind: String,
     pub time_hms: String,
     pub day_of_week: String,
     pub delay_iso: Option<String>,
+    pub repetition_interval_iso: Option<String>,
+    pub repetition_duration_iso: Option<String>,
+    pub execution_time_limit_iso: Option<String>,
+    pub restart_on_failure_count: u8,
+    pub restart_on_failure_interval_iso: Option<String>,
+    pub start_when_available: Option<bool>,
+    pub disallow_start_if_on_batteries: Option<bool>,
     pub include_network_profile_event: bool,
     pub enabled: bool,
+    pub health_check: TaskHealthPolicyCfg,
 }
 
 impl Default for ScheduledTaskTemplateSpec {
@@ -613,14 +787,141 @@ impl Default for ScheduledTaskTemplateSpec {
             description: String::new(),
             target_binary: crate::config::catalog::BIN_MAINTD_USER_EXE.to_owned(),
             arguments: String::new(),
+            working_dir: String::new(),
             highest_run_level: false,
             trigger_kind: "logon".to_owned(),
             time_hms: "04:00:00".to_owned(),
             day_of_week: "Sunday".to_owned(),
             delay_iso: None,
+            repetition_interval_iso: None,
+            repetition_duration_iso: None,
+            execution_time_limit_iso: None,
+            restart_on_failure_count: 0,
+            restart_on_failure_interval_iso: None,
+            start_when_available: None,
+            disallow_start_if_on_batteries: None,
             include_network_profile_event: false,
             enabled: true,
+            health_check: TaskHealthPolicyCfg::default(),
         }
+    }
+}
+
+impl ScheduledTaskTemplateSpec {
+    /// Validate task template schema, trigger values, safe task path, and health policy bounds.
+    pub fn validate(&self, allow_microsoft_prefix: bool) -> Result<()> {
+        if !crate::rules::is_valid_registry_id(&self.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid tasks_catalog task id `{}` (allowed: [A-Za-z0-9_-])",
+                self.id
+            )));
+        }
+        let tp = self.task_path.trim();
+        if tp.is_empty() || !tp.starts_with('\\') || tp.ends_with('\\') {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].task_path must start with '\\' and have a non-empty task name (got '{}')",
+                self.id, self.task_path
+            )));
+        }
+        if tp.contains("..")
+            || tp.contains('/')
+            || tp
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '*' | '?' | '|') || c.is_control())
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].task_path contains invalid path characters: '{}'",
+                self.id, self.task_path
+            )));
+        }
+        if !allow_microsoft_prefix && tp.to_ascii_lowercase().starts_with(r"\microsoft\") {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].task_path cannot target protected \\Microsoft\\ namespace",
+                self.id
+            )));
+        }
+        if self.target_binary.contains(['\r', '\n', '\0'])
+            || self.arguments.contains(['\r', '\n', '\0'])
+            || self.working_dir.contains(['\r', '\n', '\0'])
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`] command/arguments/working_dir contains control characters",
+                self.id
+            )));
+        }
+        let kind = self.trigger_kind.trim().to_ascii_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "logon" | "daily" | "weekly" | "interval" | "boot" | "idle"
+        ) {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].trigger_kind must be logon|daily|weekly|interval|boot|idle (got '{}')",
+                self.id, self.trigger_kind
+            )));
+        }
+        if (matches!(kind.as_str(), "daily" | "weekly")
+            || (!self.time_hms.trim().is_empty() && kind == "interval"))
+            && !is_valid_hms(&self.time_hms)
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].time_hms must be HH:MM:SS (got '{}')",
+                self.id, self.time_hms
+            )));
+        }
+        if kind == "weekly" && !is_valid_day_of_week(&self.day_of_week) {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].day_of_week invalid: '{}'",
+                self.id, self.day_of_week
+            )));
+        }
+        if kind == "interval" {
+            let iv = self
+                .repetition_interval_iso
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if iv.is_empty() || !is_valid_iso8601_duration(iv, false) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "tasks_catalog[`{}`] with trigger_kind='interval' requires non-zero ISO-8601 repetition_interval_iso (e.g. 'PT15M')",
+                    self.id
+                )));
+            }
+        }
+        for (fname, val, allow_zero) in [
+            ("delay_iso", self.delay_iso.as_deref(), true),
+            (
+                "repetition_interval_iso",
+                self.repetition_interval_iso.as_deref(),
+                false,
+            ),
+            (
+                "repetition_duration_iso",
+                self.repetition_duration_iso.as_deref(),
+                false,
+            ),
+            (
+                "execution_time_limit_iso",
+                self.execution_time_limit_iso.as_deref(),
+                true,
+            ),
+            (
+                "restart_on_failure_interval_iso",
+                self.restart_on_failure_interval_iso.as_deref(),
+                false,
+            ),
+        ] {
+            if let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                if !is_valid_iso8601_duration(raw, allow_zero) {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "tasks_catalog[`{}`].{fname} invalid ISO-8601 duration: '{raw}'",
+                        self.id
+                    )));
+                }
+            }
+        }
+        self.health_check
+            .validate(&format!("tasks_catalog[`{}`]", self.id))?;
+        Ok(())
     }
 }
 
@@ -628,6 +929,35 @@ impl Default for ScheduledTaskTemplateSpec {
 #[serde(default)]
 pub struct TasksCatalogCfg {
     pub specs: Vec<ScheduledTaskTemplateSpec>,
+    /// Site-local task additions/overrides merged on top of built-in `specs` by `task_path`.
+    pub custom_specs: Vec<ScheduledTaskTemplateSpec>,
+}
+
+impl TasksCatalogCfg {
+    /// Validate built-in `specs` and site-local `custom_specs` (unique `id` and `task_path` in `custom_specs`).
+    pub fn validate(&self) -> Result<()> {
+        for spec in &self.specs {
+            spec.validate(false)?;
+        }
+        let mut seen_custom_ids = std::collections::BTreeSet::new();
+        let mut seen_custom_paths = std::collections::BTreeSet::new();
+        for spec in &self.custom_specs {
+            spec.validate(false)?;
+            if !seen_custom_ids.insert(spec.id.trim().to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate tasks_catalog.custom_specs[].id `{}`",
+                    spec.id
+                )));
+            }
+            if !seen_custom_paths.insert(spec.task_path.trim().to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate tasks_catalog.custom_specs[].task_path `{}`",
+                    spec.task_path
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for TasksCatalogCfg {
@@ -710,7 +1040,101 @@ impl Default for TasksCatalogCfg {
                     ..Default::default()
                 },
             ],
+            custom_specs: Vec::new(),
         }
+    }
+}
+
+/// Declarative dependency-coupled companion service supervisor managed by `maintd-user` and `maint companion`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CompanionSupervisorSpec {
+    pub id: String,
+    pub enabled: bool,
+    pub dep_host: String,
+    pub dep_port: u16,
+    pub dep_process_name: String,
+    pub dep_probe_timeout_ms: u64,
+    pub startup_grace_sec: u64,
+    pub down_grace_sec: u64,
+    pub restart_cooldown_sec: u64,
+    pub readiness_ports: Vec<u16>,
+    pub start_command: String,
+    pub start_arguments: String,
+    pub stop_command: String,
+    pub stop_arguments: String,
+    pub working_dir: String,
+    pub pause_flag_files: Vec<String>,
+    pub keep_alive: bool,
+    pub stop_on_dependency_down: bool,
+    pub stop_on_daemon_exit: bool,
+}
+
+impl Default for CompanionSupervisorSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            dep_host: "127.0.0.1".to_owned(),
+            dep_port: 0,
+            dep_process_name: String::new(),
+            dep_probe_timeout_ms: 400,
+            startup_grace_sec: 2,
+            down_grace_sec: 15,
+            restart_cooldown_sec: 60,
+            readiness_ports: Vec::new(),
+            start_command: String::new(),
+            start_arguments: String::new(),
+            stop_command: String::new(),
+            stop_arguments: String::new(),
+            working_dir: String::new(),
+            pause_flag_files: Vec::new(),
+            keep_alive: true,
+            stop_on_dependency_down: true,
+            stop_on_daemon_exit: false,
+        }
+    }
+}
+
+impl CompanionSupervisorSpec {
+    #[must_use]
+    pub fn resolved_dep_host(&self) -> &str {
+        non_empty_trimmed(&self.dep_host, "127.0.0.1")
+    }
+
+    #[must_use]
+    pub fn resolved_probe_timeout_ms(&self) -> u64 {
+        self.dep_probe_timeout_ms.clamp(100, 5000)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !crate::rules::is_valid_registry_id(&self.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid companion_supervisors[].id `{}` (allowed: [A-Za-z0-9_-])",
+                self.id
+            )));
+        }
+        if self.dep_port == 0 && self.dep_process_name.trim().is_empty() {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{}`] requires dep_port > 0 or non-empty dep_process_name",
+                self.id
+            )));
+        }
+        if self.start_command.trim().is_empty() {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{}`].start_command cannot be empty",
+                self.id
+            )));
+        }
+        for flag in &self.pause_flag_files {
+            if flag.contains("..") {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{}`].pause_flag_files cannot contain '..': {flag}",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -809,5 +1233,47 @@ impl HardwareGuardCfg {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasks_catalog_validation_accepts_interval_boot_idle_and_rejects_bad_inputs() {
+        let mut cat = TasksCatalogCfg::default();
+        assert!(cat.validate().is_ok());
+
+        cat.custom_specs.push(ScheduledTaskTemplateSpec {
+            id: "probe_interval".to_owned(),
+            task_path: r"\Maint-ProbeInterval".to_owned(),
+            target_binary: "cmd.exe".to_owned(),
+            arguments: "/c exit 0".to_owned(),
+            trigger_kind: "interval".to_owned(),
+            repetition_interval_iso: Some("PT15M".to_owned()),
+            execution_time_limit_iso: Some("PT5M".to_owned()),
+            health_check: TaskHealthPolicyCfg {
+                enabled: true,
+                restart_on_failure: true,
+                restart_cooldown_sec: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(cat.validate().is_ok());
+
+        let mut bad = cat.clone();
+        bad.custom_specs[0].task_path = r"\Microsoft\Windows\Evil".to_owned();
+        assert!(bad.validate().is_err());
+
+        let mut bad_iv = cat.clone();
+        bad_iv.custom_specs[0].repetition_interval_iso = Some("PT0S".to_owned());
+        assert!(bad_iv.validate().is_err());
+
+        let mut dup = cat;
+        let second = dup.custom_specs[0].clone();
+        dup.custom_specs.push(second);
+        assert!(dup.validate().is_err());
     }
 }

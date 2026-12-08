@@ -52,8 +52,24 @@ pub fn gc_drive_key(path: &str, hint: &str) -> String {
 }
 
 /// Category inference matching `Get-MaintGcCategoryFromTitle`.
+/// Resolve GC category label from human-readable title, checking user `custom_ledger_category_rules` first.
 #[must_use]
-pub fn gc_category_from_title(title: &str, fallback: &str) -> String {
+pub fn gc_category_from_title_with_rules(
+    title: &str,
+    fallback: &str,
+    extra_rules: &[maint_core::config::LedgerCategoryRuleSpec],
+) -> String {
+    let title_low = title.to_ascii_lowercase();
+    for rule in extra_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let pat = rule.pattern.trim();
+        let cat = rule.category.trim();
+        if !pat.is_empty() && !cat.is_empty() && title_low.contains(&pat.to_ascii_lowercase()) {
+            return cat.to_owned();
+        }
+    }
     let contains_any = |needles: &[&str]| needles.iter().any(|n| title.contains(n));
     if title.contains("Cargo构建裁枝") {
         return "CargoSweep".to_owned();
@@ -122,10 +138,29 @@ pub fn gc_category_from_title(title: &str, fallback: &str) -> String {
     fallback.to_owned()
 }
 
-/// Category mapping for Invoke-Clean log backfill (`Get-MaintGcCleanCategoryName`).
 #[must_use]
-pub fn gc_clean_category_name(cat_code: &str, path: &str) -> String {
+pub fn gc_category_from_title(title: &str, fallback: &str) -> String {
+    gc_category_from_title_with_rules(title, fallback, &[])
+}
+
+/// Category mapping for Invoke-Clean log backfill with configurable pattern overrides.
+#[must_use]
+pub fn gc_clean_category_name_with_rules(
+    cat_code: &str,
+    path: &str,
+    extra_rules: &[maint_core::config::LedgerCategoryRuleSpec],
+) -> String {
     let low = path.to_ascii_lowercase();
+    for rule in extra_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let pat = rule.pattern.trim();
+        let cat = rule.category.trim();
+        if !pat.is_empty() && !cat.is_empty() && low.contains(&pat.to_ascii_lowercase()) {
+            return cat.to_owned();
+        }
+    }
     if low.contains("proc-macro-srv") {
         return "ProcMacroSrv".to_owned();
     }
@@ -157,6 +192,12 @@ pub fn gc_clean_category_name(cat_code: &str, path: &str) -> String {
             }
         }
     }
+}
+
+/// Category mapping for Invoke-Clean log backfill (`Get-MaintGcCleanCategoryName`).
+#[must_use]
+pub fn gc_clean_category_name(cat_code: &str, path: &str) -> String {
+    gc_clean_category_name_with_rules(cat_code, path, &[])
 }
 
 pub(super) fn parse_gc_num(s: &str) -> f64 {

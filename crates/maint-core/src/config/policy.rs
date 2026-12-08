@@ -543,6 +543,7 @@ pub struct RuntimeMonCfg {
     pub worker_eco_qos: bool,
     pub enable_idle_eco_qos: bool,
     pub eco_qos_target_names: Vec<String>,
+    pub mcp_worker_cmd_tokens_extra: Vec<String>,
 }
 
 impl Default for RuntimeMonCfg {
@@ -594,6 +595,7 @@ impl Default for RuntimeMonCfg {
             worker_eco_qos: true,
             enable_idle_eco_qos: false,
             eco_qos_target_names: Vec::new(),
+            mcp_worker_cmd_tokens_extra: Vec::new(),
         }
     }
 }
@@ -712,6 +714,7 @@ pub struct Policy {
     pub deploy_pipeline: DeployPipelineCfg,
     pub hot_reload: HotReloadCfg,
     pub tasks_catalog: TasksCatalogCfg,
+    pub companion_supervisors: Vec<CompanionSupervisorSpec>,
     pub runtime_pools: RuntimePoolsCfg,
     pub hardware_guard: HardwareGuardCfg,
     pub memory_bridge: MemoryBridgeCfg,
@@ -719,6 +722,7 @@ pub struct Policy {
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub custom_measures: Vec<CustomCommandMeasureSpec>,
     pub custom_project_markers: Vec<CustomProjectMarkerSpec>,
+    pub custom_ledger_category_rules: Vec<LedgerCategoryRuleSpec>,
     pub blindspot_vendor_safelist_extra: Vec<String>,
     pub dev_drive_skip_dirs_extra: Vec<String>,
     pub registered_zones: Vec<RecognitionZoneSpec>,
@@ -999,6 +1003,25 @@ impl Policy {
                     "duplicate context_governance.monitored_plugins[].id `{}`",
                     pl.id
                 )));
+            }
+        }
+        let mut seen_companions = BTreeSet::new();
+        for comp in &self.companion_supervisors {
+            comp.validate()?;
+            if !seen_companions.insert(comp.id.to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate companion_supervisors[].id `{}`",
+                    comp.id
+                )));
+            }
+        }
+        self.tasks_catalog.validate()?;
+        for rule in &self.custom_ledger_category_rules {
+            if rule.pattern.trim().is_empty() || rule.category.trim().is_empty() {
+                return Err(MaintError::InvalidConfig(
+                    "custom_ledger_category_rules[] requires non-empty pattern and category"
+                        .to_owned(),
+                ));
             }
         }
         let ext_exp = self.mcp.extensions_exposure.trim().to_ascii_lowercase();

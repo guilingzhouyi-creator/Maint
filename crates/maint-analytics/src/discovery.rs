@@ -542,39 +542,54 @@ pub fn discover_suggested_extensions(
     let gemini_cfg = home.join(r".gemini\config");
     if gemini_cfg.is_dir() {
         rep.context_config_dir = Some(r"%USERPROFILE%\.gemini\config".to_owned());
-        let af_dir = gemini_cfg.join(r"plugins\agy-fast");
-        if af_dir.is_dir() {
-            rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
-                id: "agy-fast".to_owned(),
-                kind: "mcp_plugin".to_owned(),
-                dir: r"%USERPROFILE%\.gemini\config\plugins\agy-fast".to_owned(),
-                mcp_config_rel: "mcp_config.json".to_owned(),
-                server_key: "fast".to_owned(),
-                rules_rel: r"rules\AGENTS.md".to_owned(),
-                max_rule_bytes: 6500,
-                forbidden_eager_tools: Vec::new(),
-                enabled: true,
-            });
-            rep.expected_mcp_servers.push("agy-fast_fast".to_owned());
+        struct BuiltinPluginProbe {
+            id: &'static str,
+            rel_dir: &'static str,
+            dir_env: &'static str,
+            server_key: &'static str,
+            max_rule_bytes: u64,
+            forbidden_eager_tools: &'static [&'static str],
+            expected_server: &'static str,
         }
-        let dm_dir = gemini_cfg.join(r"plugins\dev-memory");
-        if dm_dir.is_dir() {
-            rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
-                id: "dev-memory".to_owned(),
-                kind: "mcp_plugin".to_owned(),
-                dir: r"%USERPROFILE%\.gemini\config\plugins\dev-memory".to_owned(),
-                mcp_config_rel: "mcp_config.json".to_owned(),
-                server_key: "devmem".to_owned(),
-                rules_rel: r"rules\AGENTS.md".to_owned(),
+        const BUILTIN_PLUGINS: &[BuiltinPluginProbe] = &[
+            BuiltinPluginProbe {
+                id: "agy-fast",
+                rel_dir: r"plugins\agy-fast",
+                dir_env: r"%USERPROFILE%\.gemini\config\plugins\agy-fast",
+                server_key: "fast",
+                max_rule_bytes: 6500,
+                forbidden_eager_tools: &[],
+                expected_server: "agy-fast_fast",
+            },
+            BuiltinPluginProbe {
+                id: "dev-memory",
+                rel_dir: r"plugins\dev-memory",
+                dir_env: r"%USERPROFILE%\.gemini\config\plugins\dev-memory",
+                server_key: "devmem",
                 max_rule_bytes: 1600,
-                forbidden_eager_tools: vec![
-                    "devmem_supersede".to_owned(),
-                    "devmem_stats".to_owned(),
-                ],
-                enabled: true,
-            });
-            rep.expected_mcp_servers
-                .push("dev-memory_devmem".to_owned());
+                forbidden_eager_tools: &["devmem_supersede", "devmem_stats"],
+                expected_server: "dev-memory_devmem",
+            },
+        ];
+        for p in BUILTIN_PLUGINS {
+            if gemini_cfg.join(p.rel_dir).is_dir() {
+                rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
+                    id: p.id.to_owned(),
+                    kind: "mcp_plugin".to_owned(),
+                    dir: p.dir_env.to_owned(),
+                    mcp_config_rel: "mcp_config.json".to_owned(),
+                    server_key: p.server_key.to_owned(),
+                    rules_rel: r"rules\AGENTS.md".to_owned(),
+                    max_rule_bytes: p.max_rule_bytes,
+                    forbidden_eager_tools: p
+                        .forbidden_eager_tools
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    enabled: true,
+                });
+                rep.expected_mcp_servers.push(p.expected_server.to_owned());
+            }
         }
     }
     let magpie_cfg = home.join(r".config\magpie");

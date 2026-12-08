@@ -1,3 +1,4 @@
+pub mod companion;
 pub mod constants;
 pub mod daemon_rt;
 pub mod doh;
@@ -26,6 +27,10 @@ pub mod win_tasks;
 pub mod wmi_storage;
 pub mod wof;
 
+pub use companion::{
+    evaluate_companion_transition, exec_companion_command, probe_companion_health, split_cli_args,
+    CompanionAction, CompanionEvalInput, CompanionEvalState, CompanionLiveProbe,
+};
 pub use daemon_rt::{
     build_daemon_status_payload, canonical_daemon_bin_name, create_named_event_or_exit,
     discover_resident_daemons, read_prev_daemon_meta, trigger_daemon_reload_and_verify,
@@ -161,8 +166,9 @@ pub use usn_journal::{
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
 pub use win_tasks::{
     build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
-    query_all_tasks, register_task_xml, run_scheduled_task, set_scheduled_task_enabled,
-    stop_scheduled_task, MaintTaskSpec, MaintTaskTrigger, ScheduledTaskInfo,
+    ole_date_to_rfc3339, query_all_tasks, query_task, register_task_xml, resolve_catalog_templates,
+    run_scheduled_task, set_scheduled_task_enabled, stop_scheduled_task, template_to_task_spec,
+    MaintTaskSpec, MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
 };
 pub use wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,

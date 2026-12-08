@@ -500,6 +500,42 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                 "required": ["target"]
             }
         }));
+        if ctx.profile != McpExposureProfile::Core && ctx.expose_mutations {
+            tools.push(json!({
+                "name": "maint_tasks",
+                "title": "Manage Scheduled Task Lifecycle",
+                "description": "Register/unregister single custom tasks into Task Scheduler COM + policy.local.json, run/stop/enable/disable individual tasks, or batch install/uninstall catalog tasks (dryRun=true default, approve=true required for mutations).",
+                "annotations": annotations_mut(false, true),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "status",
+                                "register",
+                                "unregister",
+                                "run",
+                                "stop",
+                                "enable",
+                                "disable",
+                                "install_all",
+                                "uninstall_all"
+                            ],
+                            "default": "status"
+                        },
+                        "target": { "type": "string" },
+                        "task": { "type": "object" },
+                        "registerElevation": { "type": "boolean", "default": false },
+                        "removeConfig": { "type": "boolean", "default": true },
+                        "includeElevated": { "type": "boolean", "default": false },
+                        "includeDigestTask": { "type": "boolean", "default": false },
+                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
+                        "approve": { "type": "boolean", "default": false }
+                    }
+                }
+            }));
+        }
         if ctx.should_expose_extensions() {
             let ext_actions = if ctx.expose_mutations {
                 json!([
@@ -516,6 +552,11 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "probe_custom_markers",
                     "upsert_custom_marker",
                     "remove_custom_marker",
+                    "list_companions",
+                    "upsert_companion",
+                    "remove_companion",
+                    "sync_companion",
+                    "stop_companion",
                     "set_component_policy",
                     "get_session_lifecycle",
                     "set_session_lifecycle",
@@ -534,6 +575,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "show",
                     "discover_optional",
                     "probe_custom_markers",
+                    "list_companions",
                     "get_session_lifecycle",
                     "list_session_presets",
                     "preview_session_lifecycle",
@@ -566,6 +608,9 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "adapter": { "type": "object" },
                         "measure": { "type": "object" },
                         "customMarker": { "type": "object" },
+                        "companion": { "type": "object" },
+                        "waitSec": { "type": "integer", "minimum": 0 },
+                        "stopIfDepDown": { "type": "boolean", "default": false },
                         "component": {
                             "type": "string",
                             "enum": [
@@ -694,9 +739,17 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             json!({
                 "name": "maint_tasks_status",
                 "title": "Inspect Scheduled Task Catalog",
-                "description": "Inspect windowless Scheduled Task catalog (T0 read-only).",
+                "description": "Inspect windowless Scheduled Task catalog and live COM state/lastRunTime/lastTaskResult telemetry (T0 read-only).",
                 "annotations": annotations_ro(),
-                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "includeElevated": { "type": "boolean" },
+                        "includeDigestTask": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                },
                 "outputSchema": {
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
                     "type": "object",
@@ -851,8 +904,12 @@ pub(super) fn resource_defs(ctx: &McpExposureContext) -> Value {
         json!({ "uri": "maint://config/rules", "name": "cleanup_rules", "title": "Effective Probe & Cleanup Rules Registry", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/extensions", "name": "extensions_registry", "title": "Agent Adapters, Optional Components & Custom Measures", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/schema", "name": "cli_mcp_schema", "title": "CLI & MCP Schema Contract", "mimeType": "application/json" }),
+        json!({ "uri": "maint://runtime/daemons", "name": "runtime_daemons", "title": "Dual-IL Daemon Live Status & Queue", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/audit-latest", "name": "audit_latest", "title": "Latest Host Audit Report", "mimeType": "application/json" }),
+        json!({ "uri": "maint://reports/audit-history", "name": "audit_history", "title": "Audit History Metrics Time-Series", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/autogc-latest", "name": "autogc_latest", "title": "Latest Auto-GC Report", "mimeType": "application/json" }),
+        json!({ "uri": "maint://reports/memcache", "name": "memcache_report", "title": "Memory Cache & Runtime Trend Report", "mimeType": "application/json" }),
+        json!({ "uri": "maint://reports/gc-trend", "name": "gc_trend_report", "title": "Auto-GC & Disk Clean Reclaim Trend", "mimeType": "application/json" }),
         json!({ "uri": "maint://analytics/sessions", "name": "sessions_report", "title": "AI Assistant Sessions & Token Analytics", "mimeType": "text/markdown" }),
         json!({ "uri": "maint://analytics/session-lifecycle", "name": "session_lifecycle", "title": "AI Session Opt-In Lifecycle Policy & State", "mimeType": "application/json" }),
         json!({ "uri": "maint://analytics/sessions-ir", "name": "sessions_ir", "title": "Normalized AI Session IR Stream (JSONL)", "mimeType": "application/x-ndjson" }),
@@ -867,6 +924,7 @@ pub(super) fn resource_defs(ctx: &McpExposureContext) -> Value {
             json!({ "uri": "maint://telemetry/curves", "name": "telemetry_curves", "title": "Normalized Quantitative Series V1 (Alias)", "mimeType": "application/json" }),
             json!({ "uri": "maint://telemetry/openmetrics", "name": "telemetry_openmetrics", "title": "CNCF OpenMetrics 1.0 Exposition Text", "mimeType": "application/openmetrics-text; version=1.0.0; charset=utf-8" }),
             json!({ "uri": "maint://telemetry/otlp-metrics", "name": "telemetry_otlp", "title": "OpenTelemetry OTLP/HTTP JSON Metrics V1", "mimeType": "application/json" }),
+            json!({ "uri": "maint://telemetry/endpoints", "name": "telemetry_endpoints", "title": "Open Bus HTTP/SSE & Named Pipe Endpoints", "mimeType": "application/json" }),
             json!({ "uri": "maint://telemetry/push-stream", "name": "telemetry_push_stream", "title": "CNCF CloudEvents v1.0 Push Stream (NDJSON)", "mimeType": "application/x-ndjson" }),
         ]);
         if ctx.schema_discovery_enabled {
@@ -912,6 +970,13 @@ pub(super) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
             "description": "Query compact Maint log triage analytics filtered by time window, domain, and log level.",
             "mimeType": "application/json"
         }),
+        json!({
+            "uriTemplate": "maint://reports/memcache{?hours}",
+            "name": "windowed_memcache_report",
+            "title": "Windowed Memory Cache Trend Report",
+            "description": "Query headless Maint memory cache hit-rate and runtime trend analytics for the requested trailing hours.",
+            "mimeType": "application/json"
+        }),
     ];
     #[cfg(feature = "telemetry-digest")]
     if ctx.telemetry_enabled {
@@ -920,6 +985,13 @@ pub(super) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
             "name": "windowed_telemetry_digest",
             "title": "Windowed Telemetry Digest Snapshot",
             "description": "Query headless Maint telemetry digest over a preset or custom window and bucket granularity.",
+            "mimeType": "application/json"
+        }));
+        templates.push(json!({
+            "uriTemplate": "maint://telemetry/series{?window,bucket,domain}",
+            "name": "filtered_telemetry_series",
+            "title": "Domain-Filtered Telemetry Quantitative Series",
+            "description": "Query normalized quantitative KPI curves optionally filtered by window, bucket granularity, and domain.",
             "mimeType": "application/json"
         }));
     }

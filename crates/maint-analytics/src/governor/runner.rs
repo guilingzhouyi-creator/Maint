@@ -45,8 +45,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
 
-    let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_RUNTIME_GOVERNOR);
-    with_named_mutex(&mtx, 15_000, || {
+    let run_inner = || -> Result<GovernorTickReport> {
         let op_id = new_op_id("gov");
         let state_path = outp.runtime_governor_state();
         let mut state = load_state(&state_path);
@@ -1095,7 +1094,13 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             user_idle_sec: pwr_idle.user_idle_sec,
             cpu_util_pct: delta.cpu_util_pct,
         })
-    })
+    };
+    if opts.dry_run {
+        run_inner()
+    } else {
+        let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_RUNTIME_GOVERNOR);
+        with_named_mutex(&mtx, 15_000, run_inner)
+    }
 }
 
 /// Return `true` when OS uptime is within the configured boot spike capture window (`0..=boot_spike_window_min`).
