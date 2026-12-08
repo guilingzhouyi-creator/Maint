@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_u32, LoggingPolicy, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
-use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick, WinProcessInfo};
+use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::nvml::NvidiaTelemetry;
 use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus};
 use serde_json::Value;
@@ -70,7 +70,7 @@ pub(super) struct AuditEvalInput<'a> {
     pub uncomp_cold_mb: f64,
     pub safe_recl_mb: f64,
     pub sess_v: Option<&'a Value>,
-    pub procs: &'a [WinProcessInfo],
+    pub procs: &'a ProcessTableSoA,
     pub inf_health: Option<&'a Value>,
     pub cache_db_mb: f64,
     pub mcp_cnt: usize,
@@ -539,13 +539,13 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         );
 
         let ag_disk_lim = policy
-            .gemini_governance
+            .agent_storage_governance
             .resolved_healthy_all_agents_disk_gb();
         let ag_uncomp_lim = policy
-            .gemini_governance
+            .agent_storage_governance
             .resolved_healthy_uncompressed_cold_mb();
         let ag_recl_lim = policy
-            .gemini_governance
+            .agent_storage_governance
             .resolved_healthy_reclaimable_safe_mb();
         let ag_ok = agent_phys_gb.unwrap_or(0.0) <= ag_disk_lim
             && uncomp_cold_mb <= ag_uncomp_lim
@@ -600,7 +600,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .filter(|pf| pf.is_file())
             .and_then(|pf| fs::read_to_string(pf).ok())
             .and_then(|s| s.trim().parse::<u32>().ok())
-            .is_some_and(|pid| !procs.iter().any(|p| p.pid == pid) && inf_health.is_none());
+            .is_some_and(|pid| !procs.contains_pid(pid) && inf_health.is_none());
         let unload_ttl = policy.inference_governance.resolved_max_idle_unload_sec();
         let inf_stalled = inf_health.as_ref().is_some_and(|hv| {
             let active = hv

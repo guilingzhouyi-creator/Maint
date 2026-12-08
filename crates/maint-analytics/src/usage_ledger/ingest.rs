@@ -103,50 +103,23 @@ pub fn checkpoint_sqlite_wal_file(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Losslessly merge all rows from a legacy flat `usage-ledger.sqlite` into the canonical ledger (`maint migrate`).
-pub fn merge_usage_ledger_sqlite(src_db: &Path, dst_db: &Path) -> Result<usize> {
-    if !src_db.is_file() {
-        return Ok(0);
+/// Flush non-empty WAL frames for canonical SQLite stores (`sessions-catalog.sqlite` & `usage-ledger.sqlite`).
+#[must_use]
+pub fn checkpoint_canonical_wal_stores(out_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let out_paths = maint_core::OutPaths::new(out_dir);
+    for db_p in [
+        out_paths.sessions_catalog_sqlite(),
+        out_paths.usage_ledger_sqlite(),
+    ] {
+        let wal_p = PathBuf::from(format!("{}-wal", db_p.display()));
+        if db_p.is_file() && wal_p.is_file() && wal_p.metadata().map_or(0, |m| m.len()) > 0 {
+            if let Err(e) = checkpoint_sqlite_wal_file(&db_p) {
+                warnings.push(format!("WAL checkpoint skipped on {}: {e}", db_p.display()));
+            }
+        }
     }
-    let _ = checkpoint_sqlite_wal_file(src_db);
-    let dst_con = open_ledger(dst_db)?;
-    let meta_len = src_db.metadata().map(|m| m.len()).unwrap_or(0);
-    if meta_len < 100 {
-        return Ok(0);
-    }
-    let src_str = src_db.to_string_lossy().replace('\'', "''");
-    dst_con.execute_batch(&format!("ATTACH DATABASE '{src_str}' AS legacy_src;"))?;
-
-    let mut merged = 0usize;
-    let has_table = |tbl: &str| -> bool {
-        dst_con
-            .query_row(
-                "SELECT 1 FROM legacy_src.sqlite_master WHERE type='table' AND name=?1",
-                [tbl],
-                |_| Ok(()),
-            )
-            .is_ok()
-    };
-    if has_table("api_calls") {
-        merged += dst_con.execute(
-            "INSERT OR IGNORE INTO main.api_calls SELECT * FROM legacy_src.api_calls",
-            [],
-        )?;
-    }
-    if has_table("session_rollups") {
-        merged += dst_con.execute(
-            "INSERT OR IGNORE INTO main.session_rollups SELECT * FROM legacy_src.session_rollups",
-            [],
-        )?;
-    }
-    if has_table("ledger_meta") {
-        let _ = dst_con.execute(
-            "INSERT OR IGNORE INTO main.ledger_meta SELECT * FROM legacy_src.ledger_meta",
-            [],
-        )?;
-    }
-    dst_con.execute_batch("DETACH DATABASE legacy_src; PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(merged)
+    warnings
 }
 
 /// Open (or create/migrate) persistent WAL SQLite `usage-ledger.sqlite`.
@@ -815,32 +788,6 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn merge_usage_ledger_sqlite_losslessly_combines_rows_idempotently() {
-        let td = tempfile::tempdir().ok();
-        assert!(td.is_some());
-        if let Some(dir) = td {
-            let src_db = dir.path().join("legacy-usage-ledger.sqlite");
-            let dst_db = usage_ledger_db_path(dir.path());
-            let Ok(src_con) = open_ledger(&src_db) else {
-                return;
-            };
-            assert!(src_con
-                .execute(
-                    "INSERT INTO api_calls(call_key,ts,epoch,day,month,source,agent,model,provider,session,input_tokens,output_tokens) VALUES ('k1','2026-01-01T00:00:00Z',1767225600,'2026-01-01','2026-01','magpie','codex','gpt','openai','s1',10,20)",
-                    [],
-                )
-                .is_ok());
-            drop(src_con);
-
-            let merged = merge_usage_ledger_sqlite(&src_db, &dst_db);
-            assert_eq!(merged.ok(), Some(1));
-            let merged_again = merge_usage_ledger_sqlite(&src_db, &dst_db);
-            assert_eq!(merged_again.ok(), Some(0));
-            assert!(dst_db.is_file());
-        }
-    }
 
     #[test]
     fn ingest_magpie_csv_preserves_call_key_and_parses_fast_and_offset_ts() {

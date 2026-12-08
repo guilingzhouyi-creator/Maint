@@ -19,7 +19,7 @@ use maint_core::math::round_n;
 use maint_core::store::RollingStore;
 use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, VolumeSpaceInfo};
-use maint_win32::memory_pdh::{query_power_and_idle_status, WinProcessInfo};
+use maint_win32::memory_pdh::{query_power_and_idle_status, ProcessTableSoA};
 use maint_win32::sync::with_named_mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -154,7 +154,7 @@ pub(super) fn load_or_refresh_sessions(
             mode: "audit-only",
             home,
             out_dir,
-            policy_cfg: &policy.gemini_governance,
+            policy_cfg: &policy.agent_storage_governance,
             main_dir: Some(opts.main_dir),
             policy: Some(policy),
             skip_magpie: false,
@@ -177,7 +177,7 @@ pub(super) struct ResolveFindingsInput<'a> {
     pub r_free: f64,
     pub dev_drv_prefix: Option<&'a str>,
     pub volumes: &'a [VolumeSpaceInfo],
-    pub procs: &'a [WinProcessInfo],
+    pub procs: &'a ProcessTableSoA,
     pub is_focused_domain: bool,
 }
 

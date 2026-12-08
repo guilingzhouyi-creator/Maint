@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-08
+
+### 安全与协议加固（Security）
+- **Win32 路由表指针 Provenance 与供应链安全策略加固（`maint-win32`、仓库根策略）**：
+  - 使用 `MaybeUninit` 输出槽位、`NonNull` RAII 释放守卫（`MibIpForwardTableGuard` -> `FreeMibTable`）及 `std::mem::offset_of!` 逐项偏移读取重写 `crates/maint-win32/src/network_win/adapters_routes.rs` 中的 `query_default_routes()`，根除 CodeQL `rust/access-invalid-pointer` 与 `[MIB_IPFORWARD_ROW2; 1]` 切片越界 UB，并补充多行合成测试。
+  - 新增根目录 `osv-scanner.toml` 对齐 `.cargo/audit.toml` 与 `deny.toml` 对 `RUSTSEC-2026-0543`（`chrono` unmaintained 信息提示）的处理策略，并在 `SECURITY.md` / `SECURITY.zh-CN.md` 补全 GitHub Security Advisories 链接与 72 小时/90 天披露 SLA。
+
+### 新增能力（Added）
+- **外部 UI 标准开放总线与面向 Agent 的结构化日志（`maint-core`、`maint-analytics`、`maint-cli`、`maintd-user`）**：
+  - 标准化只读开放总线端点（回环 HTTP `GET`/`OPTIONS` `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,asyncapi,stream}`、`/v1/runtime/{daemons,capabilities}`、`/v1/logs/health`、`/v1/reports/*`、`/metrics` OpenMetrics 1.0、`/v1/otlp/{metrics,logs}` OTLP/HTTP JSON 与当前用户 SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`），完善 CloudEvents v1.0 SSE 流过滤（`?types=`、`?includeSnapshot=true`、`Last-Event-ID` 断点续传）。
+  - 升级 `LoggingPolicy` v4，支持按组件路由（`minLevel`/`componentLevels`）、`stormDedupSecs` 突刺折叠、锁外 `.pending -> .gz` 无阻塞轮转、`traceId`/`parentOpId`/`sigId`/`hintCmd` 诊断字段，以及 `gc/sync.rs` 的 `schema = 2` 增量字节偏移游标（`live_offsets`）。
+
+### 性能优化（Performance）
+- **零分配 `ProcessTableSoA` 与 64 字节对齐有序 `MDED05` 去重索引（`maint-win32`、`maint-analytics`）**：
+  - 全工作区下线旧 AoS `WinProcessInfo`/`WinProcessName` 与冗余快照接口，统一切换至纯列式 `ProcessTableSoA`（`CompactName` 22B 内联栈字符串），`snapshot_processes_soa` 延迟降至 `2.47–4.46 ms`，剥离产物 `maint.exe` 体积缩小 `-6.5%`、`maintd-sys.exe` 缩小 `-6.6%`。
+  - 退役 `MDED04` / `FastHashMap<String, _>` / JSON 边缓存，落地 64B 缓存行对齐有序 `EdgeCacheRecord`（`MDED05`）纯 BLAKE3 索引与 $O(\log N)$ 二分查找（`mded05_edge_cache_lookup`），并以单文件轮转 `logs\clean.log` 替代碎片化日志抓取。
+
+### 架构与变更（Changed）
+- **`v0.28.0` 架构纯化清理与协议面收敛（`maint-core`、`maint-win32`、`maint-analytics`、`maint-cli`）**：
+  - 物理移除 `ops_migrate.rs`（`maint migrate`）、`--algo sha256`、`DoH`/`Clash` 兼容包装层、11 组 `GcLedger` 正则刮擦器、`merge_usage_ledger_sqlite`、`telemetry/{digest,curves}` 冗余路由别名及 `Full` Profile 14 个重复 MCP 工具（统一收敛至动态 `maint_inspect`）。
+  - 统一中立契约键名（`agent_storage_governance`、`reclaimStalePlainLogsAfterDays`、`candidates.antigravity`），并将 `CURRENT_COMPAT_BUDGET`（`v0.28.0-architecture-pure`）全量棘轮阈值清零。
+
 ## [0.27.0] - 2026-12-08
 
 ### 新增能力（Added）

@@ -13,7 +13,7 @@ use crate::sessions_core::{
 use crate::shared::{val_f64, val_str};
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
-use maint_core::config::GeminiGovCfg;
+use maint_core::config::AgentStorageGovCfg;
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
 use rayon::prelude::*;
@@ -27,7 +27,7 @@ pub struct AntigravityCollectCtx<'a> {
     pub bin_dir: Option<&'a Path>,
     pub mode: &'a str,
     pub hot_days: i64,
-    pub policy_cfg: &'a GeminiGovCfg,
+    pub policy_cfg: &'a AgentStorageGovCfg,
     pub noise_keywords: &'a [String],
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,

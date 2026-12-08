@@ -203,7 +203,7 @@ pub fn query_best_ipv4_interface_index() -> Option<u32> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultRouteRow {
     pub family: &'static str,
     pub if_index: u32,
@@ -211,43 +211,158 @@ pub struct DefaultRouteRow {
     pub metric: u32,
 }
 
-#[must_use]
-pub fn query_default_routes() -> Vec<DefaultRouteRow> {
-    let mut tbl_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-    // SAFETY: stack pointer receives allocated MIB table freed immediately via `FreeMibTable`.
-    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut tbl_ptr) };
-    if rc != 0 || tbl_ptr.is_null() {
+struct MibIpForwardTableGuard(std::ptr::NonNull<MIB_IPFORWARD_TABLE2>);
+
+impl Drop for MibIpForwardTableGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `GetIpForwardTable2` and has not yet been freed.
+        unsafe { FreeMibTable(self.0.as_ptr().cast()) };
+    }
+}
+
+fn parse_default_route_row(row: &MIB_IPFORWARD_ROW2) -> Option<DefaultRouteRow> {
+    if row.DestinationPrefix.PrefixLength != 0 {
+        return None;
+    }
+    // SAFETY: reading the `si_family` tag of the `SOCKADDR_INET` union is valid for any initialized route row.
+    let fam = unsafe { row.DestinationPrefix.Prefix.si_family };
+    if fam == AF_INET {
+        // SAFETY: `fam == AF_INET` guarantees `NextHop.Ipv4` is valid; route table rows are aligned.
+        let ip = Ipv4Addr::from(unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+        return Some(DefaultRouteRow {
+            family: "IPv4",
+            if_index: row.InterfaceIndex,
+            next_hop: ip.to_string(),
+            metric: row.Metric,
+        });
+    }
+    if fam == AF_INET6 {
+        // SAFETY: `fam == AF_INET6` guarantees `NextHop.Ipv6` is valid.
+        let ip = Ipv6Addr::from(unsafe { row.NextHop.Ipv6.sin6_addr.u.Byte });
+        return Some(DefaultRouteRow {
+            family: "IPv6",
+            if_index: row.InterfaceIndex,
+            next_hop: ip.to_string(),
+            metric: row.Metric,
+        });
+    }
+    None
+}
+
+/// Extract default routes from an OS-allocated `MIB_IPFORWARD_TABLE2` using offset-based reads so
+/// provenance stays valid beyond the 1-element C flexible array declaration `Table: [MIB_IPFORWARD_ROW2; 1]`.
+///
+/// # Safety
+/// `table` must point to a valid `MIB_IPFORWARD_TABLE2` header followed by `NumEntries` initialized
+/// `MIB_IPFORWARD_ROW2` elements.
+unsafe fn extract_default_routes_from_table(
+    table: std::ptr::NonNull<MIB_IPFORWARD_TABLE2>,
+) -> Vec<DefaultRouteRow> {
+    let base = table.as_ptr().cast_const().cast::<u8>();
+    // SAFETY: caller guarantees `table` points to an initialized `MIB_IPFORWARD_TABLE2`.
+    let num_entries = unsafe {
+        std::ptr::read(
+            base.add(std::mem::offset_of!(MIB_IPFORWARD_TABLE2, NumEntries))
+                .cast::<u32>(),
+        )
+    } as usize;
+    if num_entries == 0 {
         return Vec::new();
     }
+    // SAFETY: `Table` offset holds `num_entries` contiguous `MIB_IPFORWARD_ROW2` entries.
+    let table_base = unsafe { base.add(std::mem::offset_of!(MIB_IPFORWARD_TABLE2, Table)) }
+        .cast::<MIB_IPFORWARD_ROW2>();
     let mut out = Vec::new();
-    // SAFETY: `tbl_ptr` allocated by `GetIpForwardTable2`, valid for `NumEntries` rows, freed before return.
-    unsafe {
-        let num = (*tbl_ptr).NumEntries as usize;
-        let rows = std::slice::from_raw_parts((*tbl_ptr).Table.as_ptr(), num);
-        for row in rows {
-            if row.DestinationPrefix.PrefixLength == 0 {
-                let fam = row.DestinationPrefix.Prefix.si_family;
-                if fam == AF_INET {
-                    let ip = Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
-                    out.push(DefaultRouteRow {
-                        family: "IPv4",
-                        if_index: row.InterfaceIndex,
-                        next_hop: ip.to_string(),
-                        metric: row.Metric,
-                    });
-                } else if fam == AF_INET6 {
-                    let ip = Ipv6Addr::from(row.NextHop.Ipv6.sin6_addr.u.Byte);
-                    out.push(DefaultRouteRow {
-                        family: "IPv6",
-                        if_index: row.InterfaceIndex,
-                        next_hop: ip.to_string(),
-                        metric: row.Metric,
-                    });
-                }
-            }
+    for idx in 0..num_entries {
+        // SAFETY: `idx < num_entries` stays within the `GetIpForwardTable2` allocation.
+        let row = unsafe { std::ptr::read(table_base.add(idx)) };
+        if let Some(parsed) = parse_default_route_row(&row) {
+            out.push(parsed);
         }
-        FreeMibTable(tbl_ptr.cast());
     }
-    let _ = std::mem::size_of::<MIB_IPFORWARD_ROW2>();
     out
+}
+
+#[must_use]
+pub fn query_default_routes() -> Vec<DefaultRouteRow> {
+    let mut tbl_slot = std::mem::MaybeUninit::<*mut MIB_IPFORWARD_TABLE2>::uninit();
+    // SAFETY: `tbl_slot` is a valid stack out-pointer populated by `GetIpForwardTable2` when `rc == 0`.
+    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, tbl_slot.as_mut_ptr()) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    // SAFETY: `GetIpForwardTable2` returned `NO_ERROR` (`0`), initializing `tbl_slot`.
+    let tbl_ptr = unsafe { tbl_slot.assume_init() };
+    let Some(tbl_nn) = std::ptr::NonNull::new(tbl_ptr) else {
+        return Vec::new();
+    };
+    let guard = MibIpForwardTableGuard(tbl_nn);
+    // SAFETY: `guard.0` points to a valid OS-allocated `MIB_IPFORWARD_TABLE2` freed on drop.
+    unsafe { extract_default_routes_from_table(guard.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct SyntheticRouteTable2 {
+        num_entries: u32,
+        table: [MIB_IPFORWARD_ROW2; 3],
+    }
+
+    #[test]
+    fn extract_default_routes_reads_multiple_rows_without_slice_ub() {
+        // SAFETY: zeroed C ABI structs are valid default states for test synthesis.
+        let mut table: SyntheticRouteTable2 = unsafe { std::mem::zeroed() };
+        table.num_entries = 3;
+
+        // Row 0: IPv4 default route (prefix_len = 0)
+        table.table[0].InterfaceIndex = 11;
+        table.table[0].Metric = 25;
+        table.table[0].DestinationPrefix.PrefixLength = 0;
+        table.table[0].DestinationPrefix.Prefix.si_family = AF_INET;
+        table.table[0].NextHop.Ipv4.sin_family = AF_INET;
+        table.table[0].NextHop.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 1, 1]);
+
+        // Row 1: non-default IPv4 route (prefix_len = 24 -> skipped)
+        table.table[1].InterfaceIndex = 12;
+        table.table[1].Metric = 10;
+        table.table[1].DestinationPrefix.PrefixLength = 24;
+        table.table[1].DestinationPrefix.Prefix.si_family = AF_INET;
+
+        // Row 2: IPv6 default route beyond 1-element C array bound (index 2)
+        table.table[2].InterfaceIndex = 13;
+        table.table[2].Metric = 30;
+        table.table[2].DestinationPrefix.PrefixLength = 0;
+        table.table[2].DestinationPrefix.Prefix.si_family = AF_INET6;
+        table.table[2].NextHop.Ipv6.sin6_family = AF_INET6;
+        table.table[2].NextHop.Ipv6.sin6_addr.u.Byte =
+            [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+        assert_eq!(
+            std::mem::offset_of!(SyntheticRouteTable2, table),
+            std::mem::offset_of!(MIB_IPFORWARD_TABLE2, Table)
+        );
+        let nn = std::ptr::NonNull::from(&table).cast::<MIB_IPFORWARD_TABLE2>();
+        // SAFETY: `SyntheticRouteTable2` matches `MIB_IPFORWARD_TABLE2` header layout with 3 initialized rows.
+        let rows = unsafe { extract_default_routes_from_table(nn) };
+        assert_eq!(
+            rows,
+            vec![
+                DefaultRouteRow {
+                    family: "IPv4",
+                    if_index: 11,
+                    next_hop: "192.168.1.1".to_owned(),
+                    metric: 25,
+                },
+                DefaultRouteRow {
+                    family: "IPv6",
+                    if_index: 13,
+                    next_hop: "fe80::1".to_owned(),
+                    metric: 30,
+                },
+            ]
+        );
+    }
 }

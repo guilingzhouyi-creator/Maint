@@ -27,8 +27,8 @@ pub use types::{
 };
 pub use window::{bucket_key_for_dt, resolve_digest_window, ComputedWindowBounds};
 pub use wire_standards::{
-    build_otlp_metrics_json, build_telemetry_asyncapi_3_0, build_telemetry_asyncapi_3_0_with,
-    build_telemetry_json_schema_2020_12, render_openmetrics_1_0,
+    build_otlp_logs_json, build_otlp_metrics_json, build_telemetry_asyncapi_3_0,
+    build_telemetry_asyncapi_3_0_with, build_telemetry_json_schema_2020_12, render_openmetrics_1_0,
 };
 
 #[cfg(test)]
@@ -177,8 +177,8 @@ mod tests {
         assert!(asyncapi.contains("asyncapi: '3.0.0'"));
         assert!(asyncapi.contains("host: '\\\\.\\pipe\\MaintTelemetryV1'"));
         assert!(asyncapi.contains("/v1/telemetry/health"));
-        assert!(asyncapi.contains("/v1/telemetry/digest"));
-        assert!(asyncapi.contains("/v1/telemetry/curves"));
+        assert!(asyncapi.contains("/v1/telemetry/snapshot"));
+        assert!(asyncapi.contains("/v1/telemetry/series"));
         assert!(asyncapi.contains("text/event-stream"));
 
         let pushed = emit_telemetry_push_event(
@@ -227,6 +227,58 @@ mod tests {
         if let Ok(d) = no_prev {
             assert_eq!(d.domains.disk_gc.reclaimed_prev_gb, 0.0);
             assert_eq!(d.kpis.disk_delta_pct, None);
+        }
+    }
+
+    #[test]
+    fn otlp_logs_and_openmetrics_log_counters_work() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let out_dir = td.path().join("out");
+        let main_dir = td.path().join("main");
+        let logs_dir = OutPaths::new(&out_dir).logs_dir();
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let _ = std::fs::create_dir_all(&main_dir);
+        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let line = json!({
+            "ts": ts,
+            "level": "WARN",
+            "sev": 13,
+            "component": "maintd-user",
+            "event": "tz_flap",
+            "opId": "op-1",
+            "traceId": "0123456789abcdef0123456789abcdef",
+            "domain": "NET",
+            "sigId": "NET-11223344",
+            "outcome": "failure",
+            "message": "Bearer secret_tok_99 failure",
+        });
+        let _ = std::fs::write(logs_dir.join("maintenance.jsonl"), format!("{line}\n"));
+
+        let otlp = build_otlp_logs_json(&out_dir, &main_dir, 24, 50);
+        let recs = otlp
+            .pointer("/resourceLogs/0/scopeLogs/0/logRecords")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["severityNumber"], 13);
+        assert_eq!(recs[0]["traceId"], "0123456789abcdef0123456789abcdef");
+        let body = recs[0]["body"]["stringValue"].as_str().unwrap_or("");
+        assert!(!body.contains("secret_tok_99"));
+        assert!(body.contains("Bearer ***"));
+
+        let built = build_telemetry_digest_report(
+            &out_dir,
+            &main_dir,
+            &DigestWindowQuery::default(),
+            None,
+            false,
+        );
+        assert!(built.is_ok());
+        if let Ok(b) = built {
+            let om = render_openmetrics_1_0(&b.digest);
+            assert!(om.contains("maint_log_events_total"));
+            assert!(om.contains("maint_log_suppressed_total"));
         }
     }
 

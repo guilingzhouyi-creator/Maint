@@ -26,10 +26,10 @@ use maint_win32::network_win::query_service_state;
 #[cfg(feature = "testing")]
 use maint_win32::network_win::resolve_bridge_exe;
 use maint_win32::network_win::{
-    append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
-    optimize_tcp_stack_once, resolve_bridge_profile, set_winhttp_session_pool_max_entries,
-    spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, tcp_connect_probe,
-    test_socks5_upstream, verify_bridge_integrity,
+    append_svc_log, append_svc_log_for_home, detect_huorong_active, ensure_packet_driver_running,
+    forward_engine_errors_for_home, optimize_tcp_stack_once, resolve_bridge_profile,
+    set_winhttp_session_pool_max_entries, spawn_doh_guard_thread, spawn_proxybridge,
+    stop_all_bridges, tcp_connect_probe, test_socks5_upstream, verify_bridge_integrity,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -803,7 +803,9 @@ fn main() {
                 hot_reload_lkg = snap.loaded_from_lkg;
                 if let Some(ref err_s) = snap.last_error {
                     if last_reload_err.as_deref() != Some(err_s.as_str()) {
-                        append_svc_log(
+                        append_svc_log_for_home(
+                            &main_dir,
+                            Some(&out_dir),
                             &svc_log,
                             "WARN",
                             &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
@@ -1113,7 +1115,9 @@ fn main() {
             }
         }
 
-        forward_engine_errors(
+        forward_engine_errors_for_home(
+            Some(&main_dir),
+            Some(&out_dir),
             &bridge_err,
             &mut err_offset,
             &svc_log,

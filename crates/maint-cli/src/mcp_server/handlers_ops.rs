@@ -32,7 +32,6 @@ struct MaintainArgs {
     red_pct: Option<f64>,
     path: Option<String>,
     min_kb: Option<u64>,
-    algo: Option<String>,
     mode: Option<String>,
     scan_backend: Option<String>,
     max_groups_reported: Option<u64>,
@@ -76,6 +75,7 @@ struct ReportsArgs {
     level: Option<String>,
     component: Option<String>,
     op_id: Option<String>,
+    trace_id: Option<String>,
     include_external: Option<bool>,
     include_live: Option<bool>,
     sync_history: Option<bool>,
@@ -187,7 +187,6 @@ pub(super) fn handle_maint_maintain(
                     )
                 })?;
             let min_kb = parsed.min_kb.unwrap_or(64);
-            let algo = DedupAlgo::from_str_opt(parsed.algo.as_deref());
             let requested_mode =
                 DedupExecutionMode::from_str_opt(parsed.mode.as_deref().or(Some("auto_by_volume")));
             let scan_backend = match parsed.scan_backend.as_deref().unwrap_or("auto") {
@@ -217,7 +216,6 @@ pub(super) fn handle_maint_maintain(
                     dry_run: !allow_mut,
                     ignore_hw_guard: parsed.ignore_hw_guard.unwrap_or(false),
                     cache_dir: Some(OutPaths::new(out_dir).state_dir()),
-                    algo,
                     scan_backend,
                     max_groups_reported: max_groups,
                 },
@@ -361,7 +359,7 @@ pub(super) fn handle_maint_maintain(
                 mode: eff_mode,
                 home: &home,
                 out_dir,
-                policy_cfg: &policy.gemini_governance,
+                policy_cfg: &policy.agent_storage_governance,
                 main_dir: Some(main_dir),
                 policy: Some(&policy),
                 skip_magpie: parsed.skip_magpie.unwrap_or(false),
@@ -419,6 +417,7 @@ pub(super) fn handle_maint_reports(
             | "search"
             | "archives"
             | "gateway"
+            | "health"
     ) {
         return Err(DispatchErr::Protocol(
             -32602,
@@ -454,6 +453,20 @@ pub(super) fn handle_maint_reports(
                 .map(str::trim)
                 .unwrap_or("")
                 .to_owned();
+            let trace_id = parsed
+                .trace_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            if section == "health" {
+                let health =
+                    maint_analytics::logs::build_log_health_snapshot(Some(out_dir), main_dir);
+                return Ok(json!({
+                    "ok": true,
+                    "logHealth": health,
+                }));
+            }
             let include_external = parsed.include_external.unwrap_or(false);
             let an = get_maint_log_analytics(
                 Some(out_dir),
@@ -464,6 +477,7 @@ pub(super) fn handle_maint_reports(
                     components: component.into_iter().collect(),
                     domains: domain.into_iter().collect(),
                     op_id: op_id.clone(),
+                    trace_id,
                     include_external,
                 },
             )?;

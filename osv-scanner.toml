@@ -1,0 +1,6 @@
+# OSV-Scanner configuration for OpenSSF Scorecard supply-chain checks.
+# Kept aligned with `.cargo/audit.toml` and `deny.toml`.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Informational unmaintained notice for chrono 0.4 (no known security vulnerability CVE); ignored in cargo-audit/cargo-deny while full workspace migration to time/jiff is tracked."

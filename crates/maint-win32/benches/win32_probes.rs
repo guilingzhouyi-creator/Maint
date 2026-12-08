@@ -9,7 +9,7 @@ use maint_win32::filesystem_ntfs::{
 };
 use maint_win32::memory_pdh::{
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
-    read_kuser_interrupt_time_ms, snapshot_processes, PdhSampler, ProcessTableSoA,
+    read_kuser_interrupt_time_ms, PdhSampler, ProcessTableSoA,
 };
 
 fn main() {
@@ -24,10 +24,6 @@ fn main() {
     runner.run_batched("query_power_and_idle_status", 5, 30, 20, || {
         let p = query_power_and_idle_status();
         (p.on_ac_power, p.user_idle_sec, p.foreground_fullscreen)
-    });
-
-    runner.run("snapshot_processes_nt", 3, 20, || {
-        snapshot_processes(false).len()
     });
 
     let mut soa_reuse = ProcessTableSoA::with_capacity(384);

@@ -1289,7 +1289,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
                     .all(|t| t.get("title").and_then(Value::as_str).is_some())
         }));
 
-    // CLI-parity tools: maint_daemon_reload (dryRun), maint_token_ledger, maint_inspect(extensions, show)
+    // CLI-parity tools: maint_daemon_reload (dryRun), maint_inspect(token_ledger), maint_inspect(extensions, show)
     let reload_dry = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"maint_daemon_reload","arguments":{}}}),
         &home,
@@ -1303,7 +1303,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         Some(true)
     );
     let ledger_res = handle_jsonrpc_value_with_profile(
-        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"maint_token_ledger","arguments":{}}}),
+        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"maint_inspect","arguments":{"target":"token_ledger"}}}),
         &home,
         &out_dir,
         Some(McpExposureProfile::Full),
@@ -1892,13 +1892,13 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
             .and_then(Value::as_str)
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
-        let curves = series_json
-            .get("curves")
+        let series = series_json
+            .get("series")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        assert!(!curves.is_empty());
-        assert!(curves
+        assert!(!series.is_empty());
+        assert!(series
             .iter()
             .all(|c| c.get("domain").and_then(Value::as_str) == Some("disk_gc")));
     }
@@ -1936,7 +1936,8 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
                 .collect()
         })
         .unwrap_or_default();
-    assert!(tool_names.contains(&"maint_tasks_status"));
+    assert!(!tool_names.contains(&"maint_tasks_status"));
+    assert!(tool_names.contains(&"maint_inspect"));
     assert!(tool_names.contains(&"maint_tasks"));
 
     let dry_reg = handle_jsonrpc_value_with_profile(
@@ -1979,4 +1980,60 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
             .and_then(Value::as_str),
         Some("unit_probe")
     );
+
+    let log_dir = OutPaths::new(&out_dir).logs_dir();
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = std::fs::write(
+        log_dir.join("maintenance.jsonl"),
+        format!(
+            "{{\"ts\":\"{log_ts}\",\"level\":\"ERROR\",\"sev\":17,\"component\":\"maintd-sys\",\"event\":\"bridge_err\",\"opId\":\"op-l1\",\"traceId\":\"tr-mcp-1\",\"domain\":\"NET\",\"sigId\":\"NET-12345678\",\"suppressedCount\":2,\"message\":\"err\"}}\n"
+        ),
+    );
+    let lh = handle_jsonrpc_value(
+        &json!({ "jsonrpc": "2.0", "id": 310, "method": "resources/read", "params": { "uri": "maint://logs/health" } }),
+        &home,
+        &out_dir,
+    );
+    assert!(lh
+        .as_ref()
+        .and_then(|v| v.pointer("/result/contents/0/text"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains("\"logHealth\"")));
+
+    let l_trace = handle_jsonrpc_value(
+        &json!({ "jsonrpc": "2.0", "id": 311, "method": "resources/read", "params": { "uri": "maint://reports/logs?traceId=tr-mcp-1" } }),
+        &home,
+        &out_dir,
+    );
+    assert!(l_trace
+        .as_ref()
+        .and_then(|v| v.pointer("/result/contents/0/text"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains("ERROR_ACTIVE") && s.contains("opTrace")));
+
+    let l_health_tool = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 312,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_reports",
+                "arguments": { "kind": "logs", "section": "health" }
+            }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        l_health_tool
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(l_health_tool
+        .as_ref()
+        .and_then(|v| v.pointer("/result/structuredContent/logHealth"))
+        .is_some());
 }

@@ -2,7 +2,7 @@
 
 [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
 
-> 最后验证：2026-12-05
+> 最后验证：2026-12-08
 
 兼容层天然呈“只增不减”的熵增趋势：旧路径、SQLite 双读壳与 `#[serde(alias)]` 一旦堆积，就会拖慢演进。
 **Maint** 通过 `crates/maint-core/src/compat.rs` 与 `maint-dev compat gate` 实施 **可计量、带 TTL、单调收紧** 的清理门禁。
@@ -40,20 +40,17 @@
 
 一旦兼容条目达到阈值上限或抵达 `sunset_ver`，必须按序完成以下四步迁移与清理流程方可合入或发布：
 
-1. **幂等数据层无损迁移（`maint migrate`）**：
-   - 停守护并执行 SQLite `PRAGMA wal_checkpoint(TRUNCATE)`，确保 WAL 安全落盘；
-   - 按 SHA-256 校验将 `%LOCALAPPDATA%\PC-Maintenance` 无损迁入 `%LOCALAPPDATA%\Maint`；
-   - 合并遗留扁平账本与解析缓存，规范重写旧配置（保留 `.pre-migrate.bak`）并切换 `\Maint-*` 任务。
+1. **零运行期兼容壳**：运行期 Crate 严禁保留 JSON/SQLite/进程快照双读降级分支，直接更新结构化契约、`.local.json` 覆盖层与 `Maint` 命名空间。
 2. **新架构全量平替适配**：
    将全部内核结构体、CLI/MCP 接口契约、计划任务模板、IPC 互斥锁前缀及发行版包名（`maint-v{ver}-win64.zip`）统一切换到 `Maint` 通用契约。
-3. **双端等价与幂等性验证**：
-   运行沙箱端到端迁移测试（含 WAL 合库完整性、重复运行 100% 幂等、回滚备份验证）、`ssot_drift`、`cargo nextest`、`bench --sandbox-only` 与 `docs-verify`。
+3. **双端等价性验证**：
+   运行 `ssot_drift`、`cargo test`、`bench --sandbox-only` 与 `docs-verify` 验证跨层一致性。
 4. **物理删除与棘轮收紧**：
-   彻底移除热路径旧兼容分支与冗余别名，向下收紧 `CURRENT_COMPAT_BUDGET` 上限，并确认 `maint-dev compat gate` 通过（`ok: true`）。
+   彻底移除遗留兼容分支与冗余别名，向下收紧 `CURRENT_COMPAT_BUDGET` 上限，并确认 `maint-dev compat gate` 通过（`ok: true`）。
 
 ---
 
-## 4. 常用治理与迁移命令
+## 4. 常用治理命令
 
 ```powershell
 # 查看 COMPAT_REGISTRY 台账及当前各文件实际命中数
@@ -61,8 +58,4 @@
 
 # 运行 Fail-Closed 兼容性最大阈值清理门禁检查
 .\target\release-dev\maint-dev.exe compat gate --format json
-
-# 预览或执行本机旧目录/数据库/配置/计划任务一站式无损迁移
-.\target\release\maint.exe migrate --dry-run --format json
-.\target\release\maint.exe migrate --approve --format json
 ```

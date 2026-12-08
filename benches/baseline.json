@@ -30,6 +30,10 @@
       "baselineUs": 6633.5,
       "maxUs": 35000.0
     },
+    "mded05_edge_cache_lookup": {
+      "baselineUs": 1012.89,
+      "maxUs": 8000.0
+    },
     "memcache_3072_report_build": {
       "baselineUs": 8462.3,
       "maxUs": 90000.0
@@ -66,8 +70,8 @@
       "baselineUs": 13.04,
       "maxUs": 250.0
     },
-    "snapshot_processes_nt": {
-      "baselineUs": 4975.05,
+    "snapshot_processes_soa": {
+      "baselineUs": 2466.85,
       "maxUs": 50000.0
     },
     "usage_ledger_idempotent_reingest_1k": {

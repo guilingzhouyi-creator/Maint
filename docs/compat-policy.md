@@ -2,7 +2,7 @@
 
 [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md)
 
-> Last Verified: 2026-12-05
+> Last Verified: 2026-12-08
 
 Compatibility layers accrue asymmetric entropy when old paths and aliases accumulate unchecked.
 
@@ -24,9 +24,9 @@ Compatibility layers accrue asymmetric entropy when old paths and aliases accumu
 | Dimension | Enforced Metric | Clean-Baseline Ceiling | Triggered Action on Breach |
 | :--- | :--- | :---: | :--- |
 | **T1 · Config Aliases** | Non-comment `#[serde(..., alias = ...)]` count in `crates/` | **`0`** | Fail `ssot_drift`, `git push`, and CI |
-| **T2 · Brand / Task Leakage** | Retired `PC-Maintenance` / `PCMaint` refs outside `ops_migrate.rs` | **`0`** | Fail gate; migrate callers to `Maint` |
-| **T3 · Drive & Proxy Coupling** | `cFreeGb` / `rFreeGb` / `rDriveBreakdownGb` / `cUsn*` / `clashOnline` outside `ops_migrate.rs` | **`0`** | Fail gate; use `systemDrive` / `devDrive` / `volumes` / `proxyOnline` |
-| **T4 · Storage Shims & TTL** | Runtime dual-read shims outside `ops_migrate.rs` or `current_ver >= sunset_ver` | **`0`** | Block release; run mandatory 4-step sunset |
+| **T2 · Brand / Task Leakage** | Retired `PC-Maintenance` / `PCMaint` refs across `crates/` | **`0`** | Fail gate; use canonical `Maint` namespace |
+| **T3 · Drive & Proxy Coupling** | `cFreeGb` / `rFreeGb` / `rDriveBreakdownGb` / `cUsn*` / `clashOnline` across `crates/` | **`0`** | Fail gate; use `systemDrive` / `devDrive` / `volumes` / `proxyOnline` |
+| **T4 · Storage Shims & TTL** | Runtime dual-read shims or `current_ver >= sunset_ver` active hits | **`0`** | Block release; enforce physical removal |
 
 ---
 
@@ -34,9 +34,9 @@ Compatibility layers accrue asymmetric entropy when old paths and aliases accumu
 
 Whenever a compatibility threshold is hit or an entry reaches `sunset_ver`, engineering changes must complete all four steps in order before merging or tagging:
 
-1. **Idempotent Data Migration (`maint migrate`)**: Stop daemons, run `PRAGMA wal_checkpoint(TRUNCATE)`, move `%LOCALAPPDATA%\PC-Maintenance` ➔ `%LOCALAPPDATA%\Maint` (SHA-256 verified), merge DBs/caches, rewrite configs (`.pre-migrate.bak`), and switch `\Maint-*` tasks.
-2. **Full Target Adaptation**: Switch structs, CLI/MCP schemas, task templates, IPC prefixes, and release packages (`maint-v{ver}-win64.zip`) to unified `Maint` contracts.
-3. **Cross-Layer Parity**: Pass sandbox migration roundtrips (with idempotency), `ssot_drift`, `cargo nextest`, `bench --sandbox-only`, and `docs-verify`.
+1. **Zero Runtime Shims**: Avoid dual-read JSON/SQLite/process fallbacks in runtime crates; update schema keys directly alongside `policy.local.json` and `Maint` contracts.
+2. **Full Target Adaptation**: Switch structs, CLI/MCP schemas, task templates, IPC prefixes, and release packages (`maint-v{ver}-win64.zip`) directly to canonical `Maint` contracts.
+3. **Cross-Layer Parity**: Pass sandbox `ssot_drift`, `cargo test`, `bench --sandbox-only`, and `docs-verify`.
 4. **Physical Removal & Ratchet**: Delete obsolete paths, tighten `CURRENT_COMPAT_BUDGET`, and verify `maint-dev compat gate` returns `ok: true`.
 
 ---
@@ -49,8 +49,4 @@ Whenever a compatibility threshold is hit or an entry reaches `sunset_ver`, engi
 
 # Run fail-closed threshold & expiration audit across crates and workflows
 .\target\release-dev\maint-dev.exe compat gate --format json
-
-# Preview or execute idempotent host data/config/task migration
-.\target\release\maint.exe migrate --dry-run --format json
-.\target\release\maint.exe migrate --approve --format json
 ```

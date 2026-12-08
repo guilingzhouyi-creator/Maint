@@ -2,7 +2,7 @@
 
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::clean::{run_clean, CleanOpts};
-use crate::dedup::{run_dedup, DedupAlgo, DedupExecutionMode, DedupOpts};
+use crate::dedup::{run_dedup, DedupExecutionMode, DedupOpts};
 use crate::sessions_archive::{restore_cold_session, seal_cold_session, SealedArchiveReceipt};
 use crate::sessions_catalog::{
     export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog_readonly,
@@ -180,7 +180,6 @@ pub struct PlanBuildOpts<'a> {
     pub reclaim_categories: &'a [String],
     pub dedup_root: Option<&'a Path>,
     pub dedup_min_kb: Option<u64>,
-    pub dedup_algo: Option<&'a str>,
     pub dedup_mode: Option<&'a str>,
 }
 
@@ -202,7 +201,6 @@ pub fn build_plan_from_scan(
         reclaim_categories: &[],
         dedup_root: None,
         dedup_min_kb: None,
-        dedup_algo: None,
         dedup_mode: None,
     })
 }
@@ -317,7 +315,6 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
             });
         if let Some(scan_root) = scan_root_opt.filter(|p| p.is_dir()) {
             let min_kb = opts.dedup_min_kb.unwrap_or(256).max(1);
-            let algo = DedupAlgo::from_str_opt(opts.dedup_algo);
             let want_mode = DedupExecutionMode::from_str_opt(opts.dedup_mode);
             if let Ok(drep) = run_dedup(
                 &policy,
@@ -329,7 +326,6 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
                     dry_run: true,
                     ignore_hw_guard: false,
                     cache_dir: Some(OutPaths::new(out_dir).state_dir()),
-                    algo,
                     ..Default::default()
                 },
             ) {
@@ -912,7 +908,7 @@ fn append_session_plan_steps(
         mode: "audit",
         home: &home,
         out_dir,
-        policy_cfg: &policy.gemini_governance,
+        policy_cfg: &policy.agent_storage_governance,
         main_dir: Some(main_dir),
         policy: Some(policy),
         skip_magpie: true,

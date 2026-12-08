@@ -616,6 +616,28 @@ pub fn invoke_maint_log_distill(
         Ok(())
     })?;
 
+    #[cfg(feature = "telemetry-digest")]
+    if created > 0 {
+        if let Some(od) = out_dir {
+            if let Ok(snap) = maint_core::pool::global_policy_pool().snapshot_for(main_dir) {
+                if snap.policy.telemetry_digest.enabled && snap.policy.telemetry_digest.push.enabled
+                {
+                    let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
+                        od,
+                        main_dir,
+                        "dev.maint.telemetry.log.alert.v1",
+                        "distill_incident",
+                        vec![
+                            format!("bundlesCreated={created}"),
+                            format!("anomaliesSeen={seen}"),
+                        ],
+                        &snap.policy.telemetry_digest,
+                    );
+                }
+            }
+        }
+    }
+
     Ok(DistillSummary {
         bundles_created: created,
         anomalies_seen: seen,

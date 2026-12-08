@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root README](../README.md) · [Changelog](../CHANGELOG.md)
 >
-> Last Verified: 2026-12-08 (`v0.27.0`)
+> Last Verified: 2026-12-08 (`v0.28.0`)
 >
 > Unified documentation map for **Maint** — formerly `pc-maintenance-rs`, the Pure-Rust Windows 10/11 host maintenance kernel, Dual-IL background governor, vendor-agnostic proxy/timezone orchestrator, and AI-native MCP 2.0 control plane.
 
@@ -47,7 +47,7 @@ Maint/
     ├── config-driven-architecture.{md,zh-CN.md} # Neutral defaults, auto_proxy/presets, ProbeIR & pools
     ├── evolution-and-architecture.{md,zh-CN.md} # Architectural chronicle (v0.1.0 .. v0.20.0)
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD internals
-    ├── compat-policy.{md,zh-CN.md}          # Compatibility Sunset Gate, T1-T4 ratchet ceilings & maint migrate
+    ├── compat-policy.{md,zh-CN.md}          # Compatibility Sunset Gate & T1-T4 zero-tolerance ratchet ceilings
     ├── benchmarking.{md,zh-CN.md}         # 3-layer zero-regression SLA suite
     └── releases/                          # Immutable SemVer release manifests & dossiers
 ```

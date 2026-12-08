@@ -7,6 +7,28 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-08
+
+### Security
+- **Win32 Route Table Provenance & Supply-Chain Policy Hardening (`maint-win32`, Root Policy)**:
+  - Rewrote `query_default_routes()` in `crates/maint-win32/src/network_win/adapters_routes.rs` with `MaybeUninit` out-pointer capture, `NonNull` RAII `FreeMibTable` cleanup guard (`MibIpForwardTableGuard`), and `std::mem::offset_of!` element-by-element reads, eliminating CodeQL `rust/access-invalid-pointer` (`null_mut()` flow) and `[MIB_IPFORWARD_ROW2; 1]` Strict Provenance bounds UB.
+  - Added root `osv-scanner.toml` aligned with `.cargo/audit.toml` and `deny.toml` (`RUSTSEC-2026-0543` informational `chrono` notice) and linked GitHub Security Advisories + response timelines in `SECURITY.md` / `SECURITY.zh-CN.md`.
+
+### Added
+- **External UI Open Bus & Agent-Native Structured Logging (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`)**:
+  - Standardized read-only Open Bus endpoints (`GET`/`OPTIONS` loopback HTTP `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,asyncapi,stream}`, `/v1/runtime/{daemons,capabilities}`, `/v1/logs/health`, `/v1/reports/{audit-latest,memcache,gc-trend,audit-history,logs}`, `/metrics` OpenMetrics 1.0, `/v1/otlp/{metrics,logs}` OTLP/HTTP JSON, and Current-User SDDL Named Pipe `\\.\pipe\MaintTelemetryV1`) plus CloudEvents v1.0 SSE streaming (`?types=`, `?includeSnapshot=true`, `Last-Event-ID`).
+  - Upgraded `LoggingPolicy` v4 with per-component level routing (`minLevel`, `componentLevels`), `stormDedupSecs` burst collapsing, lock-out `.pending -> .gz` rotation, `traceId`/`parentOpId`/`sigId`/`hintCmd` agent diagnostics, and `live_offsets` schema-v2 incremental log cursors in `gc/sync.rs`.
+
+### Performance
+- **Zero-Allocation `ProcessTableSoA` & Sorted 64B `MDED05` Dedup Index (`maint-win32`, `maint-analytics`)**:
+  - Replaced legacy AoS `WinProcessInfo`/`WinProcessName` snapshots and duplicate helpers with pure columnar `ProcessTableSoA` (`CompactName` 22B inline strings), reducing `snapshot_processes_soa` median latency from `4.98 ms` to `2.47–4.46 ms` and trimming stripped binary footprints (`maint.exe` `-6.5%`, `maintd-sys.exe` `-6.6%`).
+  - Replaced `MDED04`/`HashMap<String, _>`/JSON edge caches with cache-line-aligned 64-byte `EdgeCacheRecord` (`MDED05`) sorted BLAKE3-only indices using $O(\log N)$ `binary_search_by_key` lookup (`mded05_edge_cache_lookup`) and rotating single-stream `logs\clean.log`.
+
+### Changed
+- **Architecture-Pure `v0.28.0` Decommission & Contract Consolidation (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`)**:
+  - Retired `ops_migrate.rs` (`maint migrate`), `--algo sha256`, `DoH`/`Clash` compatibility wrappers, `GcLedger` 11-regex text scrapers, `merge_usage_ledger_sqlite`, duplicate `/v1/telemetry/{digest,curves}` and `maint://telemetry/{digest,curves}` aliases, and 14 redundant `Full` MCP tools in favor of dynamic `maint_inspect`.
+  - Standardized neutral schema keys (`agent_storage_governance`, `reclaimStalePlainLogsAfterDays`, `candidates.antigravity`) and tightened `CURRENT_COMPAT_BUDGET` (`v0.28.0-architecture-pure`) to `0` across all T1–T4 ratchet ceilings.
+
 ## [0.27.0] - 2026-12-08
 
 ### Added

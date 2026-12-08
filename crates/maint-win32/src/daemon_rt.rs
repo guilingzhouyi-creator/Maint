@@ -1,4 +1,4 @@
-use crate::memory_pdh::{query_pid_exe_path, query_process_command_line, snapshot_process_names};
+use crate::memory_pdh::{query_pid_exe_path, query_process_command_line, snapshot_processes_soa};
 use crate::sync::{NamedEvent, NamedMutex};
 use maint_core::config::catalog;
 use maint_core::config::Policy;
@@ -114,11 +114,11 @@ pub fn discover_resident_daemons(target_home: &Path, pol: &Policy) -> ResidentDa
         user_mutex_alive: NamedMutex::is_existing(user_mutex),
         ..Default::default()
     };
-    for p in snapshot_process_names() {
+    for p in snapshot_processes_soa().iter() {
         let is_maint_cli = p.name_lower == "maint"
             || p.name_lower == catalog::BIN_MAINT_EXE
             || p.name_lower.starts_with("maint.exe.");
-        let canon = canonical_daemon_bin_name(&p.name_lower);
+        let canon = canonical_daemon_bin_name(p.name_lower);
         if canon.is_none() && !is_maint_cli {
             continue;
         }
@@ -134,7 +134,7 @@ pub fn discover_resident_daemons(target_home: &Path, pol: &Policy) -> ResidentDa
             }
             _ => {
                 let fallback = canon.is_some_and(|c| target_bin_dir.join(c).is_file());
-                (fallback, false, p.name_lower.clone())
+                (fallback, false, p.name_lower.to_owned())
             }
         };
         if !in_target_home {

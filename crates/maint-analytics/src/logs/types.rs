@@ -99,6 +99,7 @@ pub(super) struct ClusterAccum {
     pub(super) component: String,
     pub(super) event: String,
     pub(super) count: usize,
+    pub(super) suppressed_total: u64,
     pub(super) first_ts: String,
     pub(super) last_ts: String,
     pub(super) latest_op_id: String,
@@ -114,6 +115,7 @@ pub struct LogFilterOpts {
     pub components: Vec<String>,
     pub domains: Vec<String>,
     pub op_id: String,
+    pub trace_id: String,
     pub include_external: bool,
 }
 
@@ -133,6 +135,8 @@ pub struct LogCluster {
     pub component: String,
     pub event: String,
     pub count: usize,
+    #[serde(rename = "suppressedTotal")]
+    pub suppressed_total: u64,
     #[serde(rename = "firstTs")]
     pub first_ts: String,
     #[serde(rename = "lastTs")]
@@ -156,6 +160,8 @@ pub struct RecentWarnErr {
     pub event: String,
     #[serde(rename = "opId")]
     pub op_id: String,
+    #[serde(rename = "suppressedCount", skip_serializing_if = "Option::is_none")]
+    pub suppressed_count: Option<u64>,
     pub message: String,
 }
 
@@ -200,7 +206,35 @@ pub struct OpTraceEntry {
     pub domain: String,
     pub component: String,
     pub event: String,
+    #[serde(rename = "opId", skip_serializing_if = "String::is_empty")]
+    pub op_id: String,
+    #[serde(rename = "traceId", skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(rename = "parentOpId", skip_serializing_if = "Option::is_none")]
+    pub parent_op_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(rename = "suppressedCount", skip_serializing_if = "Option::is_none")]
+    pub suppressed_count: Option<u64>,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LogHealthSnapshot {
+    #[serde(rename = "totalStorageMb")]
+    pub total_storage_mb: f64,
+    #[serde(rename = "budgetMb")]
+    pub budget_mb: f64,
+    #[serde(rename = "budgetUsedPct")]
+    pub budget_used_pct: f64,
+    #[serde(rename = "centralJsonlBytes")]
+    pub central_jsonl_bytes: u64,
+    #[serde(rename = "pendingCompressFiles")]
+    pub pending_compress_files: usize,
+    #[serde(rename = "runtimeMetrics")]
+    pub runtime_metrics: maint_core::logging::LogRuntimeSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,6 +284,8 @@ pub struct LogAnalyticsReport {
     pub last_by_component: BTreeMap<String, LastByComponentEntry>,
     #[serde(rename = "recentIncidents")]
     pub recent_incidents: Vec<IncidentMeta>,
+    #[serde(rename = "logHealth")]
+    pub log_health: LogHealthSnapshot,
     #[serde(rename = "topNextCmd")]
     pub top_next_cmd: String,
 }

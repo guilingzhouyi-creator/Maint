@@ -1,14 +1,15 @@
 # `Maint`
 
-> **极速、可回滚、零 Panic 的纯 Rust Windows 10/11 系统维护内核、静默后台调速守护进程、跨代理时区联动引擎与 Agent 原生 MCP 2.0 控制面。**
+> **极速、可回滚、零 Panic 的纯 Rust Windows 10/11 系统维护内核、静默双权限调速守护进程、跨代理时区联动引擎与 Agent 原生 MCP 2.0 + 开放遥测总线控制面。**
 >
 > **`Maint` 含义：** 既是系统维护（**Maintenance**）的工程简写，也代表 **M**achine-agnostic、**A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(前身仓库标识 `pc-maintenance-rs`)*。
 >
-> 最后验证：2026-12-08（`v0.27.0`）
+> 最后验证：2026-12-08（`v0.28.0`）· **最新发布：** [`v0.28.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v0.28.0) · **[下载 `maint-v0.28.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-win64.zip)** · **[SHA256 校验文件](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/SHA256SUMS-v0.28.0.txt)** · **[CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-sbom.cdx.json)**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [文档中心](docs/README.zh-CN.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Agent 导读](docs/agent-guide.zh-CN.md) · [演进历程与架构](docs/evolution-and-architecture.zh-CN.md) · [配置驱动与泛化架构](docs/config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](docs/win32-kernel-internals.zh-CN.md) · [遥测与 MCP 协议契约](docs/agent-telemetry-contract.zh-CN.md) · [基准测评指南](docs/benchmarking.zh-CN.md)
 
 [![CI](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/codeql.yml)
 [![Security](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/guilingzhouyi-creator/Maint/badge)](https://scorecard.dev/viewer/?uri=github.com/guilingzhouyi-creator/Maint)
 [![Release](https://img.shields.io/github/v/release/guilingzhouyi-creator/Maint?style=flat-square)](https://github.com/guilingzhouyi-creator/Maint/releases)
@@ -53,7 +54,7 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
 
 ---
 
-## 核心工程能力（`v0.20.0`）
+## 核心工程能力（`v0.28.0`）
 
 - **双完整性级别（Dual-IL）守护与共享运行时（`daemon_rt`）**：
   - `maintd-user.exe`（Medium IL）：`windows` 无窗口子系统、双速退避（活跃 `3s` / 闲置 `9s`）守护、固定锚点 `RuntimeGovernor`（开机窗口 `60s–180s`、高压 `120s`、常态 `300s`、电池/全屏闲置 `600s`）、`0..15m` 开机峰值包络、`WM_QUERYENDSESSION`/`PBT_APMSUSPEND` 关机落盘与 `ProcessEcoQosGuard`。
@@ -74,9 +75,10 @@ Windows 开发机与 AI 工作站的日常维护往往依赖散落的 PowerShell
   - AI 会话金库与低 Token 遥测：四级无损 AI 会话存储生命周期（SQLite FTS5 + `.maintpack`）与关键跃迁单发 `MaintEvent`，结合 `NET` 域动态出口 IP/冷却聚类将高频告警高密度压缩直供 MCP `maint_reports`。
 - **静默生态感知 AutoGC、双文件系统去重与寿命预测（`v0.20.0`）**：
   - 低干扰常驻 AutoGC 结合 ReFS `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）、NTFS USN 脏父目录采样、多生态 `GcRootsIndex` 根锚定、`FileId` CAS 硬链接物理体积精准记账、实测有效回缩率 WOF（`compress_file_wof_measured`）、`immutable_dedup_roots` NTFS 硬链接去重与 ReFS CoW 克隆，以及多卷指数移动平均 `RunwayForecast`。
-- **无头开放遥测内核与 7 配置统一控制面（`v0.20.0`）**：
-  - 严守内核零 SVG/UI 渲染原则（可选 `telemetry_digest` / `--with-statistics` 仅输出通用 `byVolumeGb` 统计、趋势曲线与 `maint digest --export-spec`）；`maintd-user` 通过回环 HTTP / WHATWG SSE（每启动轮换 Bearer Token）、SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`、Webhook 与 OTLP Collector 推送 **CNCF CloudEvents v1.0 / OpenMetrics 1.0 / OTLP/HTTP JSON / JSON Schema 2020-12 / AsyncAPI 3.0** 标准流。
-  - 新增 `maint config` 与 MCP `maint_config`（搭配 MCP `outputSchema`、`structuredContent` 与 `resources/subscribe`），以 RFC 6901 JSON Pointer 原子管理全部 7 类核心配置的 `.local.json` 覆盖层并锁定不可削弱安全边界；配合 `CompatGate` 与 `maint migrate` 完成 `%LOCALAPPDATA%\Maint` 与 `\Maint-*` 无损收敛。
+- **无头开放遥测总线、`LoggingPolicy` v4 与纯净化零兼容基线（`v0.28.0`）**：
+  - 严守内核零 SVG/UI 渲染原则，为外部独立 UI 与采集器暴露标准只读开放总线（`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,asyncapi,stream}`、`/v1/runtime/{daemons,capabilities}`、`/v1/logs/health`、`/v1/reports/*`、`/metrics` OpenMetrics 1.0、`/v1/otlp/{metrics,logs}` OTLP/HTTP JSON），支持 CloudEvents v1.0 WHATWG SSE（`?types=`、`?includeSnapshot=true`、`Last-Event-ID` 与每启动轮换 Bearer Token）、SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1` 与 Webhook/OTLP Collector。
+  - `LoggingPolicy` v4 面向 Agent 提供按组件路由（`minLevel`/`componentLevels`）、`stormDedupSecs` 突刺折叠、锁外 `.pending -> .gz` 轮转、`traceId`/`parentOpId`/`sigId`/`hintCmd` 诊断字段及 `schema = 2` `live_offsets` 日志游标；配合 64B 缓存行对齐有序 `MDED05` 纯 BLAKE3 去重索引（$O(\log N)$ 二分查找）与纯列式 `ProcessTableSoA`（`CompactName`）。
+  - 统一 `maint config` 与动态聚合 `maint_inspect`、`maint_config`（搭配 `outputSchema`、`structuredContent` 与 `resources/subscribe`），在零历史兼容壳下通过 `CompatGate`（`v0.28.0-architecture-pure`，`T1–T4 = 0`）守护全部 7 大核心配置与双权限安全边界。
 
 ---
 
@@ -170,18 +172,19 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 
 | 层级 | 制品 / 基准指标 | 基线记录值 | 硬性 SLA 上限 | 保护路径说明 |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.56 / 4.53 / 2.72 MiB** | 11 / 9 / 4 MB | 单 CGU + `opt-level="s"` 剥离产物体积 |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **8.94 / 4.55 / 2.54 MiB** | 11 / 9 / 4 MB | 单 CGU + `opt-level="s"` 隔离剥离产物体积 |
 | Micro | `query_power_and_idle_status` | **0.68 us** | 250 us | 电源/全屏与 `KUSER_SHARED_DATA` 时钟 |
 | Micro | `scan_zone_select_interleaved` | **1.82 us** | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 掩码 |
 | Micro | `query_os_memory_quick` | **25.50 us** | 500 us | 系统句柄、线程、提交峰值与缓存统计 |
-| Micro | `snapshot_processes_nt` | **4.98 ms** | 50 ms | 池化单遍 `NtQuerySystemInformation` `ProcessTableSoA` |
+| Micro | `mded05_edge_cache_lookup` | **1.01 ms** | 8 ms | 64B 缓存行对齐有序 BLAKE3 边缓存 $O(\log N)$ 二分查找 |
+| Micro | `snapshot_processes_soa` | **2.47 ms** | 50 ms | 池化单遍 `NtQuerySystemInformation` 纯列式 `ProcessTableSoA` |
 | Micro | `memcache_3072_report_build` | **8.46 ms** | 90 ms | `memchr` 预过滤 SoA OLS + `RunningStats` |
 | Micro | `usage_ledger_query_analytics_1k` | **1.34 ms** | 15 ms | WAL SQLite 索引多窗口分析查询 |
 | CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **29.18 / 29.63 / 30.36 ms** | 200 / 200 / 300 ms | 同步冷启动 CLI 与 JSON-RPC 2.0 握手 |
 | Sandbox / Live | `audit --scope Context` / `Network` / `Security` | **41.01 / 175.09 / 427.12 ms** | 700 / 600 / 1,200 ms | 并行 WMI / COM / Win32 窄域健康巡检 |
 | Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **415.12 / 873.89 / 924.14 ms** | 2,000 / 2,600 / 2,500 ms | 原生 UTF-16 `NtQueryDirectoryFileEx` 与 500 ms PDH 并发 |
 
-> 完整 32 项基准矩阵与统计抗抖动阈值请参阅 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
+> 完整 33 项基准矩阵与统计抗抖动阈值请参阅 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
 
 ---
 
@@ -202,6 +205,6 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 | [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **配置驱动、7 大覆盖层、泛化中立默认与泛型内核原语**（[English](docs/config-driven-architecture.md)） |
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、ReFS 监听、WOF 熵、命名管道与 SIMD（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、无头开放总线、MCP 2.0、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |
-| [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) | **干净基线 `CompatGate`（`T1–T4` 棘轮门禁）与 `maint migrate`**（[English](docs/compat-policy.md)） |
+| [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) | **纯净化 `CompatGate`（`T1–T4 = 0` 棘轮门禁）**（[English](docs/compat-policy.md)） |
 | [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | **三层防退化基准门禁指南**（[English](docs/benchmarking.md)） |
 | [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) · [`SUPPORT.zh-CN.md`](SUPPORT.zh-CN.md) · [`CODE_OF_CONDUCT.zh-CN.md`](CODE_OF_CONDUCT.zh-CN.md) | 贡献规范、双完整性安全边界、社区支持与行为准则（[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support](SUPPORT.md)） |

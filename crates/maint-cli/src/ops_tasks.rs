@@ -86,7 +86,9 @@ pub(crate) struct MaintTasksReport {
     pub errors: Vec<String>,
 }
 
-pub(crate) use maint_win32::{build_default_task_specs, build_task_specs_with_digest};
+#[cfg(test)]
+use maint_win32::build_default_task_specs;
+pub(crate) use maint_win32::build_task_specs_with_digest;
 
 fn describe_trigger(t: &MaintTaskTrigger) -> String {
     match t {

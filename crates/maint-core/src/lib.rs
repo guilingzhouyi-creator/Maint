@@ -89,10 +89,13 @@ pub use discovery::{
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use logging::{
-    append_raw, append_rotating_component_log, compress_file_to_gz, for_each_line_memchr,
-    for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc, new_op_id,
-    parse_utc_datetime, read_any_log_lines, rotate_log_file, utc_compact_iso_stamp,
-    write_maint_event_with, LogLevel, MaintEvent, UTC_COMPACT_ISO_FMT,
+    append_raw, append_rotating_component_lines_with, append_rotating_component_log,
+    compress_file_to_gz, current_trace_context, flush_pending_rotated_archives,
+    for_each_line_memchr, for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc,
+    log_metrics_snapshot, new_op_id, new_trace_id, parse_utc_datetime, read_any_log_lines,
+    rotate_log_file, utc_compact_iso_stamp, write_maint_event_meta_with, write_maint_event_with,
+    AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext,
+    TraceScope, UTC_COMPACT_ISO_FMT,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -128,7 +131,8 @@ pub use probe_ir::{
     ProbeEvaluation, ProbeProjection, RuleEvalOpts, RuleEvaluatorPort,
 };
 pub use redaction::{
-    anomaly_domain, anomaly_signature, domain_hint_cmd, redact_json_value, redact_text, sha1_hex8,
+    anomaly_domain, anomaly_signature, domain_hint_cmd, event_sig_id, event_signature,
+    redact_json_value, redact_text, redact_user_paths_cow, sha1_hex8,
 };
 pub use release_report::{
     append_deployment_ledger_jsonl, parse_deployment_ledger, render_deployments_index_markdown,

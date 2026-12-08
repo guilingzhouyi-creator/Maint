@@ -76,10 +76,6 @@ pub(super) fn noise_context_rx() -> &'static Regex {
     )
 }
 
-pub(super) fn junk_legacy_rx() -> &'static Regex {
-    maint_core::static_regex!(r"^(junk-latest\.json|manual-log-fragment\.txt|scan\.log)$")
-}
-
 pub(super) fn resolve_log_dirs(
     out_dir: Option<&Path>,
     cfg: &LoggingPolicy,

@@ -9,7 +9,8 @@ use crate::sync::NamedEvent;
 use crate::sys_info::stop_requested;
 use maint_core::config::{expand_env_vars, NetworkProfileCfg, SupervisorPolicyCfg};
 use maint_core::logging::{
-    append_rotating_component_lines, append_rotating_component_log, rotate_log_file,
+    append_rotating_component_lines, append_rotating_component_lines_with,
+    append_rotating_component_log, rotate_log_file, AppendComponentLogOpts,
 };
 use maint_core::pool::global_policy_pool;
 use maint_core::sha256_hex_file;
@@ -25,6 +26,28 @@ use winreg::RegKey;
 
 pub fn append_svc_log(log_path: &Path, level: &str, msg: &str) {
     append_rotating_component_log(log_path, "maintd-sys", level, msg, 2 * 1024 * 1024, 6);
+}
+
+/// Write guarded, redacted, `LoggingPolicy`-bound `maintd-sys` log entry with optional `WARN+` central mirroring.
+pub fn append_svc_log_for_home(
+    main_dir: &Path,
+    out_dir: Option<&Path>,
+    log_path: &Path,
+    level: &str,
+    msg: &str,
+) {
+    append_rotating_component_lines_with(
+        AppendComponentLogOpts {
+            main_dir,
+            out_dir,
+            log_path,
+            component: "maintd-sys",
+            level,
+            msgs: std::iter::once(msg),
+            elevated: crate::os_env::is_current_process_admin(),
+        },
+        &crate::sync::Win32LockPort,
+    );
 }
 
 fn expand_supervisor_candidate(raw: &str, root: &Path, setup_dir: &Path) -> Option<PathBuf> {
@@ -265,6 +288,18 @@ pub fn forward_engine_errors(
     svc_log: &Path,
     chunk_bytes: usize,
 ) {
+    forward_engine_errors_for_home(None, None, bridge_err, offset, svc_log, chunk_bytes);
+}
+
+/// Forward engine error deltas via `LoggingPolicy`-governed, redacted, mutex-guarded writer when `main_dir` is provided.
+pub fn forward_engine_errors_for_home(
+    main_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    bridge_err: &Path,
+    offset: &mut u64,
+    svc_log: &Path,
+    chunk_bytes: usize,
+) {
     let Ok(meta) = fs::metadata(bridge_err) else {
         return;
     };
@@ -295,14 +330,29 @@ pub fn forward_engine_errors(
             .collect();
         if !batch.is_empty() {
             let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
-            append_rotating_component_lines(
-                svc_log,
-                "maintd-sys",
-                "WARN",
-                refs,
-                2 * 1024 * 1024,
-                6,
-            );
+            if let Some(md) = main_dir {
+                append_rotating_component_lines_with(
+                    AppendComponentLogOpts {
+                        main_dir: md,
+                        out_dir,
+                        log_path: svc_log,
+                        component: "maintd-sys",
+                        level: "WARN",
+                        msgs: refs,
+                        elevated: crate::os_env::is_current_process_admin(),
+                    },
+                    &crate::sync::Win32LockPort,
+                );
+            } else {
+                append_rotating_component_lines(
+                    svc_log,
+                    "maintd-sys",
+                    "WARN",
+                    refs,
+                    2 * 1024 * 1024,
+                    6,
+                );
+            }
         }
     }
 }

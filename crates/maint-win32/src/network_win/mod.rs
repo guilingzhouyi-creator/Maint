@@ -17,11 +17,12 @@ pub use adapters_routes::{
     NetworkAdapterInfo,
 };
 pub use cascade::{
-    append_user_log, append_user_log_cfg, apply_exit_timezone_and_toolchain,
-    apply_user_proxy_state, emit_user_transition_event, plan_curlrc_write, probe_exit_geoip,
-    reconcile_inactive_cascade_state, reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz,
-    sync_wsl_timezone, teardown_stale_upstream_port, ExitTzApplyCtx, InactiveCascadeCtx,
-    ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
+    append_user_log, append_user_log_cfg, append_user_log_for_home,
+    apply_exit_timezone_and_toolchain, apply_user_proxy_state, emit_user_transition_event,
+    plan_curlrc_write, probe_exit_geoip, reconcile_inactive_cascade_state,
+    reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz, sync_wsl_timezone,
+    teardown_stale_upstream_port, ExitTzApplyCtx, InactiveCascadeCtx, ProxyStateCtx,
+    RestoreEnvTzCtx, TzConflictReconcileCtx,
 };
 pub use dns_config::{
     adapter_dns_by_family, flush_dns_resolver_cache, parse_guid, set_interface_dns_servers,
@@ -30,7 +31,7 @@ pub use dns_config::{
 pub use firewall::{delete_firewall_rule, set_firewall_rule_remote_addresses};
 pub use https_probe::{HttpsProbeRuntime, HttpsProbeTargetState, HttpsProbeTransition};
 pub use probe_tables::{
-    base64url_no_pad, build_dns_a_query, is_clash_gui_proc, is_http_proxy_connect_response,
+    base64url_no_pad, build_dns_a_query, is_http_proxy_connect_response,
     is_loopback_http_reachable, is_loopback_ip, parse_loopback_http_port, probe_dns_udp_server,
     probe_proxy_port_protocol, query_listening_port_set, query_tcp_table, query_udp_v4_table,
     socks5_http_get, tcp_connect_probe, test_http_proxy_connect, test_socks5_upstream, TcpRow,
@@ -51,9 +52,10 @@ pub use services::{
     WinServiceState,
 };
 pub use supervisor_ops::{
-    append_svc_log, detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
-    optimize_tcp_stack_once, resolve_bridge_exe, resolve_bridge_profile, spawn_doh_guard_thread,
-    spawn_proxybridge, stop_all_bridges, verify_bridge_integrity,
+    append_svc_log, append_svc_log_for_home, detect_huorong_active, ensure_packet_driver_running,
+    forward_engine_errors, forward_engine_errors_for_home, optimize_tcp_stack_once,
+    resolve_bridge_exe, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
+    stop_all_bridges, verify_bridge_integrity,
 };
 pub use winhttp::{
     broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,

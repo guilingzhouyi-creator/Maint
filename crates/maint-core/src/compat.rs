@@ -4,7 +4,7 @@
 //! machine/vendor-coupled schema keys, and retired brand identifiers by enforcing:
 //! 1. Explicit SSOT registration (`COMPAT_REGISTRY`) with bounded hit counts and hard `sunset_ver` TTLs.
 //! 2. Monotonic budget ceilings (`CURRENT_COMPAT_BUDGET`) that fail-closed when exceeded.
-//! 3. Zero tolerance for unregistered drift outside authorized migration boundaries (`ops_migrate.rs`).
+//! 3. Zero tolerance for unregistered drift across all workspace crates (migrator retired).
 
 use crate::error::{MaintError, Result};
 use crate::version::SemVer3;
@@ -63,11 +63,10 @@ impl CompatBudgetCeiling {
     }
 }
 
-/// Ratchet ceiling after Stage B clean-cut unification:
-/// zero runtime aliases, zero unregistered brand/drive/storage shims, and strictly bounded
-/// migration-only rules confined to `ops_migrate.rs`.
+/// Ratchet ceiling after architecture purification:
+/// zero runtime aliases, zero unregistered brand/drive/storage shims, and zero migration bridges.
 pub const CURRENT_COMPAT_BUDGET: CompatBudgetCeiling = CompatBudgetCeiling {
-    milestone: "v0.22.0-sunset-complete",
+    milestone: "v0.28.0-architecture-pure",
     max_serde_aliases: 0,
     max_unregistered_brand_refs: 0,
     max_unregistered_drive_proxy_keys: 0,
@@ -182,7 +181,6 @@ const UNREGISTERED_BRAND_PATTERNS: &[&str] = &[
 const ALLOWED_PROXYPAIR_PRESET_FILES: &[&str] = &[
     "crates/maint-core/src/config/catalog.rs",
     "crates/maint-core/src/config/policy/network_profile_cfg.rs",
-    "crates/maint-cli/src/ops_migrate.rs",
 ];
 
 const EXTRA_SCAN_EXTENSIONS: &[&str] = &["rs", "yml", "yaml"];
@@ -338,7 +336,7 @@ fn evaluate_compat_workspace_with_spec(
                     line: line_no,
                     pattern: "serde(alias = ...)".to_owned(),
                     message: "Unregistered #[serde(alias = ...)] violates clean-baseline zero-alias threshold.".to_owned(),
-                    remediation: "Normalize field names directly or perform one-time schema rewrite inside `ops_migrate.rs`.".to_owned(),
+                    remediation: "Normalize field names directly in canonical schema without serde aliases.".to_owned(),
                 });
             }
 
@@ -409,8 +407,8 @@ fn evaluate_compat_workspace_with_spec(
                             file: rel.clone(),
                             line: line_no,
                             pattern: (*pat).to_owned(),
-                            message: format!("Retired runtime dual-read storage helper `{pat}` found outside `ops_migrate.rs`."),
-                            remediation: "Delegate legacy storage upgrade strictly to `maint migrate`.".to_owned(),
+                            message: format!("Retired runtime dual-read storage helper `{pat}` found in workspace."),
+                            remediation: "Remove retired storage helper and use canonical v2 schema directly.".to_owned(),
                         });
                         break;
                     }

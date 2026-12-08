@@ -1,14 +1,17 @@
 use super::helpers::{compile_opt_regex, load_spike_rows, read_tail_lines, resolve_log_dirs};
 use super::types::{
     ClusterAccum, CorrelatedSpikeSummary, DomainCount, ExtAnomaly, IncidentsIndex,
-    LastByComponentEntry, LogAnalyticsReport, LogCluster, LogFilterOpts, OpTraceEntry,
-    RecentWarnErr,
+    LastByComponentEntry, LogAnalyticsReport, LogCluster, LogFilterOpts, LogHealthSnapshot,
+    OpTraceEntry, RecentWarnErr,
 };
 use crate::shared::{val_f64, val_str_arr};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
-use maint_core::logging::{get_line_utc, parse_utc_datetime as parse_utc_flex, read_any_log_lines};
+use maint_core::logging::{
+    get_line_utc, log_metrics_snapshot, parse_utc_datetime as parse_utc_flex, read_any_log_lines,
+};
+use maint_core::math::round_n;
 use maint_core::redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text_cow, sha1_hex8,
 };
@@ -23,10 +26,72 @@ struct MaintLogRow<'a> {
     ts: Option<&'a str>,
     #[serde(rename = "opId")]
     op_id: Option<&'a str>,
+    #[serde(rename = "traceId")]
+    trace_id: Option<&'a str>,
+    #[serde(rename = "parentOpId")]
+    parent_op_id: Option<&'a str>,
     level: Option<&'a str>,
     component: Option<&'a str>,
     event: Option<&'a str>,
+    domain: Option<&'a str>,
+    outcome: Option<&'a str>,
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<u64>,
+    #[serde(rename = "sigId")]
+    sig_id: Option<&'a str>,
+    #[serde(rename = "hintCmd")]
+    hint_cmd: Option<&'a str>,
+    #[serde(rename = "suppressedCount")]
+    suppressed_count: Option<u64>,
     message: Option<&'a str>,
+}
+
+/// Compute disk usage, budget ratio, pending compression shards, and live runtime counters for `logs/`.
+#[must_use]
+pub fn build_log_health_snapshot(out_dir: Option<&Path>, main_dir: &Path) -> LogHealthSnapshot {
+    let cfg = maint_core::cached_logging_policy(main_dir);
+    let (log_dir, _rep_dir, _inc_dir) = resolve_log_dirs(out_dir, &cfg);
+    let mut total_bytes = 0u64;
+    let mut pending_files = 0usize;
+    let mut central_jsonl_bytes = 0u64;
+    let jsonl_p = log_dir.join(&cfg.central_jsonl);
+    if let Ok(meta) = std::fs::metadata(&jsonl_p) {
+        central_jsonl_bytes = meta.len();
+    }
+    for dir in [
+        log_dir.clone(),
+        log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
+    ] {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                if let Ok(md) = ent.metadata() {
+                    total_bytes = total_bytes.saturating_add(md.len());
+                }
+                if p.extension().is_some_and(|e| e == "pending") {
+                    pending_files += 1;
+                }
+            }
+        }
+    }
+    let total_mb = round_n(total_bytes as f64 / (1024.0 * 1024.0), 2);
+    let budget_mb = cfg.lifecycle.max_total_storage_mb;
+    let budget_pct = if budget_mb > 0.0 {
+        round_n((total_mb / budget_mb) * 100.0, 1)
+    } else {
+        0.0
+    };
+    LogHealthSnapshot {
+        total_storage_mb: total_mb,
+        budget_mb,
+        budget_used_pct: budget_pct,
+        central_jsonl_bytes,
+        pending_compress_files: pending_files,
+        runtime_metrics: log_metrics_snapshot(),
+    }
 }
 
 /// Structured log clustering, external anomaly scanner & spike correlation (`Get-MaintLogAnalytics` v4).
@@ -98,12 +163,16 @@ pub fn get_maint_log_analytics(
                     .and_then(|m| m.modified().ok())
                     .map(DateTime::<Utc>::from)
                     .unwrap_or_else(Utc::now);
-                if !opts.op_id.is_empty() || mt >= cutoff_utc {
+                if !opts.op_id.is_empty() || !opts.trace_id.is_empty() || mt >= cutoff_utc {
                     arch_hits.push((mt, p));
                 }
             }
         }
-        let max_arch = if opts.op_id.is_empty() { 6 } else { 16 };
+        let max_arch = if opts.op_id.is_empty() && opts.trace_id.is_empty() {
+            6
+        } else {
+            16
+        };
         let mut arch =
             maint_core::select_top_k_unstable_by(arch_hits, max_arch, |a, b| b.0.cmp(&a.0));
         arch.sort_by_key(|a| a.0);
@@ -139,14 +208,20 @@ pub fn get_maint_log_analytics(
                 continue;
             };
             let oid = row.op_id.unwrap_or("");
+            let tid = row.trace_id.unwrap_or("");
             if !opts.op_id.is_empty() && oid != opts.op_id {
+                continue;
+            }
+            if !opts.trace_id.is_empty() && tid != opts.trace_id {
                 continue;
             }
             let lu = row
                 .ts
                 .and_then(parse_utc_flex)
                 .unwrap_or_else(|| get_line_utc(&ln, Utc::now()));
-            if lu < cutoff_utc && (opts.op_id.is_empty() || oid != opts.op_id) {
+            let explicit_corr = (!opts.op_id.is_empty() && oid == opts.op_id)
+                || (!opts.trace_id.is_empty() && tid == opts.trace_id);
+            if lu < cutoff_utc && !explicit_corr {
                 continue;
             }
             let lv = row.level.unwrap_or("");
@@ -154,7 +229,11 @@ pub fn get_maint_log_analytics(
             let ev = row.event.unwrap_or("");
             let msg_raw = row.message.unwrap_or("");
             let red_msg_cow = redact_text_cow(msg_raw);
-            let dom = anomaly_domain(cp, red_msg_cow.as_ref()).to_owned();
+            let dom = row
+                .domain
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| anomaly_domain(cp, red_msg_cow.as_ref()))
+                .to_owned();
 
             if !lv_filters.is_empty() && !lv_filters.contains(&lv.to_ascii_uppercase()) {
                 continue;
@@ -193,7 +272,7 @@ pub fn get_maint_log_analytics(
                 },
             );
 
-            if !opts.op_id.is_empty() {
+            if !opts.op_id.is_empty() || !opts.trace_id.is_empty() {
                 op_trace_list.push(OpTraceEntry {
                     ts: lu_iso.clone(),
                     source: src_name.clone(),
@@ -201,11 +280,21 @@ pub fn get_maint_log_analytics(
                     domain: dom.clone(),
                     component: cp_own.clone(),
                     event: ev_own.clone(),
+                    op_id: oid_own.clone(),
+                    trace_id: (!tid.is_empty()).then(|| tid.to_owned()),
+                    parent_op_id: row
+                        .parent_op_id
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    outcome: row.outcome.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+                    duration_ms: row.duration_ms,
+                    suppressed_count: row.suppressed_count,
                     message: red_msg.clone(),
                 });
             }
 
-            if matches!(lv, "WARN" | "ERROR") {
+            if matches!(lv, "WARN" | "ERROR" | "FATAL") {
+                let extra_sup = row.suppressed_count.unwrap_or(0);
                 dc.warn_error += 1;
                 warn_err.push(RecentWarnErr {
                     ts: lu_iso.clone(),
@@ -214,29 +303,41 @@ pub fn get_maint_log_analytics(
                     component: cp_own.clone(),
                     event: ev_own.clone(),
                     op_id: oid_own.clone(),
+                    suppressed_count: row.suppressed_count,
                     message: red_msg.clone(),
                 });
-                let sig = anomaly_signature(&ln);
-                let cl = cluster_map.entry(sig.clone()).or_insert_with(|| {
-                    let h = sha1_hex8(&sig);
+                let pre_sig_id = row.sig_id.filter(|s| !s.is_empty());
+                let cluster_key = pre_sig_id
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| anomaly_signature(&ln));
+                let cl = cluster_map.entry(cluster_key.clone()).or_insert_with(|| {
+                    let computed_id = pre_sig_id
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("{dom}-{}", sha1_hex8(&cluster_key)));
                     ClusterAccum {
-                        sig_id: format!("{dom}-{h}"),
+                        sig_id: computed_id,
                         domain: dom.clone(),
                         level: lv_own.clone(),
                         component: cp_own,
                         event: ev_own,
                         count: 0,
+                        suppressed_total: 0,
                         first_ts: lu_iso.clone(),
                         last_ts: lu_iso.clone(),
                         latest_op_id: oid_own.clone(),
                         op_ids: std::collections::HashSet::new(),
                         sample_msg: red_msg.clone(),
-                        hint_cmd: domain_hint_cmd(&dom).to_owned(),
+                        hint_cmd: row
+                            .hint_cmd
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| domain_hint_cmd(&dom)),
                     }
                 });
                 cl.count += 1;
-                if lv == "ERROR" {
-                    cl.level = "ERROR".to_owned();
+                cl.suppressed_total = cl.suppressed_total.saturating_add(extra_sup);
+                if matches!(lv, "ERROR" | "FATAL") {
+                    cl.level = lv.to_owned();
                 }
                 if lu_iso < cl.first_ts {
                     cl.first_ts = lu_iso.clone();
@@ -259,9 +360,14 @@ pub fn get_maint_log_analytics(
     let uniq_clusters_count = cluster_map.len();
     let cluster_top =
         maint_core::select_top_k_unstable_by(cluster_map.into_values(), 15, |a, b| {
-            let ra = if a.level == "ERROR" { 2u8 } else { 1u8 };
-            let rb = if b.level == "ERROR" { 2u8 } else { 1u8 };
-            rb.cmp(&ra).then_with(|| b.last_ts.cmp(&a.last_ts))
+            let rank = |lvl: &str| match lvl {
+                "FATAL" => 3u8,
+                "ERROR" => 2u8,
+                _ => 1u8,
+            };
+            rank(&b.level)
+                .cmp(&rank(&a.level))
+                .then_with(|| b.last_ts.cmp(&a.last_ts))
         });
     let clusters: Vec<LogCluster> = cluster_top
         .into_iter()
@@ -272,6 +378,7 @@ pub fn get_maint_log_analytics(
             component: c.component,
             event: c.event,
             count: c.count,
+            suppressed_total: c.suppressed_total,
             first_ts: c.first_ts,
             last_ts: c.last_ts,
             latest_op_id: c.latest_op_id,
@@ -416,8 +523,10 @@ pub fn get_maint_log_analytics(
         recent_incidents = io.incidents.into_iter().take(8).collect();
     }
 
-    let err_cnt = *by_level.get("ERROR").unwrap_or(&0);
+    let err_cnt =
+        by_level.get("ERROR").copied().unwrap_or(0) + by_level.get("FATAL").copied().unwrap_or(0);
     let wrn_cnt = *by_level.get("WARN").unwrap_or(&0);
+    let log_health = build_log_health_snapshot(out_dir, main_dir);
     let verdict = if err_cnt > 0 {
         "ERROR_ACTIVE"
     } else if wrn_cnt > 0 || !ext_anoms.is_empty() {
@@ -437,10 +546,10 @@ pub fn get_maint_log_analytics(
         });
 
     Ok(LogAnalyticsReport {
-        schema: 2,
+        schema: 3,
         schema_version: "4.0".to_owned(),
         contract:
-            "tz=UTC-ISO8601; units=GB/MB/ms/%/C; warnErrorClusters=signature-deduped; correlations=opId+15mWindow"
+            "tz=UTC-ISO8601; units=GB/MB/ms/%/C; warnErrorClusters=signature-deduped; correlations=traceId+opId+15mWindow"
                 .to_owned(),
         window_hours: hours,
         triage_verdict: verdict,
@@ -457,6 +566,7 @@ pub fn get_maint_log_analytics(
         op_trace: op_trace_list,
         last_by_component: last_by_comp,
         recent_incidents,
+        log_health,
         top_next_cmd: top_next,
     })
 }
@@ -490,6 +600,40 @@ mod tests {
                 r.op_trace[0].source,
                 "maintenance-20261206T010203Z.jsonl.gz"
             );
+        }
+    }
+
+    #[test]
+    fn trace_id_and_precomputed_fields_and_log_health_work() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let log_dir = td.path().join("logs");
+        let main_dir = td.path().join("main");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::fs::create_dir_all(&main_dir);
+        let row1 = r#"{"ts":"2026-12-08T01:02:03Z","opId":"op-a","traceId":"tr-xyz","level":"WARN","sev":13,"component":"maintd-user","event":"proxy_retry","domain":"NET","sigId":"NET-deadbeef","suppressedCount":4,"message":"proxy warning"}"#;
+        let row2 = r#"{"ts":"2026-12-08T01:02:05Z","opId":"op-b","traceId":"tr-xyz","parentOpId":"op-a","level":"ERROR","sev":17,"component":"uac","event":"uac_step","domain":"UAC","sigId":"UAC-cafebabe","outcome":"failure","durationMs":42,"message":"step fail"}"#;
+        let _ = std::fs::write(
+            log_dir.join("maintenance.jsonl"),
+            format!("{row1}\n{row2}\n"),
+        );
+
+        let rep = get_maint_log_analytics(
+            Some(td.path()),
+            &main_dir,
+            &LogFilterOpts {
+                trace_id: "tr-xyz".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert!(rep.is_ok());
+        if let Ok(r) = rep {
+            assert_eq!(r.triage_verdict, "ERROR_ACTIVE");
+            assert_eq!(r.op_trace.len(), 2);
+            assert_eq!(r.op_trace[1].parent_op_id.as_deref(), Some("op-a"));
+            assert_eq!(r.op_trace[1].duration_ms, Some(42));
+            assert_eq!(r.warn_error_clusters[0].sig_id, "UAC-cafebabe");
+            assert_eq!(r.warn_error_clusters[1].suppressed_total, 4);
+            assert!(r.log_health.central_jsonl_bytes > 0);
         }
     }
 }

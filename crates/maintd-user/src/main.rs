@@ -28,12 +28,13 @@ use maint_win32::is_pid_alive_fast;
 #[cfg(feature = "testing")]
 use maint_win32::network_win::test_socks5_upstream;
 use maint_win32::network_win::{
-    append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state,
-    discover_active_proxy_runtime, emit_user_transition_event, invalidate_winhttp_sessions,
-    probe_exit_geoip, reconcile_inactive_cascade_state, reconcile_toolchain_tz_conflicts,
-    restore_cascade_env_and_tz, set_winhttp_session_pool_max_entries, tcp_connect_probe,
-    teardown_stale_upstream_port, ExitTzApplyCtx, HttpsProbeRuntime, HttpsProbeTargetState,
-    InactiveCascadeCtx, IpInterfaceWatcher, ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
+    append_user_log_cfg, append_user_log_for_home, apply_exit_timezone_and_toolchain,
+    apply_user_proxy_state, discover_active_proxy_runtime, emit_user_transition_event,
+    invalidate_winhttp_sessions, probe_exit_geoip, reconcile_inactive_cascade_state,
+    reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz,
+    set_winhttp_session_pool_max_entries, tcp_connect_probe, teardown_stale_upstream_port,
+    ExitTzApplyCtx, HttpsProbeRuntime, HttpsProbeTargetState, InactiveCascadeCtx,
+    IpInterfaceWatcher, ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
 };
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -700,12 +701,12 @@ fn main() {
                 hot_reload_lkg = snap.loaded_from_lkg;
                 if let Some(ref err_s) = snap.last_error {
                     if last_reload_err.as_deref() != Some(err_s.as_str()) {
-                        append_user_log_cfg(
+                        append_user_log_for_home(
+                            &main_dir,
+                            Some(&out_dir),
                             &tz_log,
                             "WARN",
                             &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
-                            policy.network_profile.resolved_user_log_rotate_bytes(),
-                            policy.network_profile.resolved_user_log_keep_files(),
                         );
                         last_reload_err = Some(err_s.clone());
                     }
@@ -888,15 +889,28 @@ fn main() {
                             format!("hotReloadLkg={hot_reload_lkg}"),
                         ],
                     );
-                    append_user_log_cfg(
+                    append_user_log_for_home(
+                        &main_dir,
+                        Some(&out_dir),
                         &tz_log,
                         "INFO",
                         &format!(
                             "[HOT_RELOAD] gen={cfg_generation} proxy_active={proxy_active} env={env_cascade_enabled} tz={tz_cascade_enabled} upstream={upstream_port} bridge={bridge_port}"
                         ),
-                        policy.network_profile.resolved_user_log_rotate_bytes(),
-                        policy.network_profile.resolved_user_log_keep_files(),
                     );
+                    let reload_op = new_op_id("usrrld");
+                    let _ = write_maint_event(MaintEvent {
+                        out_dir: Some(&out_dir),
+                        main_dir: &main_dir,
+                        component: "maintd-user",
+                        event: "config_reloaded",
+                        message: &format!(
+                            "gen={cfg_generation} auxGen={aux_generation} portsGen={ports_generation} lkg={hot_reload_lkg}"
+                        ),
+                        level: LogLevel::Info,
+                        op_id: &reload_op,
+                        data: None,
+                    });
                 }
             }
         }

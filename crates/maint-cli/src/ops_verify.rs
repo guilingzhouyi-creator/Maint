@@ -16,7 +16,6 @@ pub(crate) struct VerifyProdOpts {
     pub out_dir_override: Option<PathBuf>,
     pub expect_daemons: bool,
     pub expect_network_proxy: bool,
-    pub allow_legacy_shims: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -142,7 +141,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         ),
     );
 
-    if !opts.allow_legacy_shims {
+    {
         let shim = "Invoke-Audit.ps1";
         check(
             !home.join(shim).exists(),
@@ -218,7 +217,7 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     }
 
     // 3. SSOT configs, machine-agnostic core purity & legacy script absence
-    if !opts.allow_legacy_shims {
+    {
         let mut ps_files = Vec::new();
         if let Ok(rd) = fs::read_dir(home) {
             for ent in rd.flatten() {
@@ -800,7 +799,6 @@ mod tests {
             out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
-            allow_legacy_shims: false,
         });
         assert!(rep.is_ok());
         if let Ok(r) = rep {
@@ -833,7 +831,6 @@ mod tests {
             out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
-            allow_legacy_shims: false,
         });
         assert!(rep.is_ok());
         if let Ok(r) = rep {

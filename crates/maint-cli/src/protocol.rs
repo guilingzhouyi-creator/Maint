@@ -276,9 +276,8 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "httpRoutes": [
             "/v1/telemetry/discovery",
             "/v1/telemetry/health",
-            "/v1/telemetry/digest",
+            "/v1/telemetry/snapshot",
             "/v1/telemetry/series",
-            "/v1/telemetry/curves",
             "/v1/telemetry/openmetrics",
             "/v1/telemetry/otlp-metrics",
             "/v1/telemetry/schema",
@@ -289,15 +288,19 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
             "/v1/reports/audit-latest",
             "/v1/reports/memcache",
             "/v1/reports/gc-trend",
-            "/v1/reports/audit-history"
+            "/v1/reports/audit-history",
+            "/v1/reports/logs",
+            "/v1/logs/health",
+            "/v1/otlp/logs"
         ],
         "namedPipe": maint_core::config::DEFAULT_DIGEST_PIPE_NAME,
         "cloudEventTypes": [
             "dev.maint.telemetry.connected.v1",
-            "dev.maint.telemetry.digest.v1",
+            "dev.maint.telemetry.digest.ready.v1",
             "dev.maint.telemetry.audit.completed.v1",
             "dev.maint.telemetry.gc.completed.v1",
-            "dev.maint.telemetry.config.reloaded.v1"
+            "dev.maint.telemetry.config.reloaded.v1",
+            "dev.maint.telemetry.log.alert.v1"
         ]
     });
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {

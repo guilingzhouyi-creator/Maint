@@ -14,7 +14,7 @@ use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel, is_file_locked,
     list_top_level_entries_win32, KernelDirScanOpts,
 };
-use maint_win32::memory_pdh::WinProcessInfo;
+use maint_win32::memory_pdh::ProcessTableSoA;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -597,7 +597,7 @@ fn evaluate_registered_rule_precise(
 /// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` plus dynamic registered zones.
 pub fn scan_audit_findings(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     full_scan: bool,
 ) -> FindingsSummary {
     scan_audit_findings_dynamic(policy, procs, full_scan, None).0
@@ -606,7 +606,7 @@ pub fn scan_audit_findings(
 /// Dynamic string-zoned findings scanner backing both built-in [`ScanZone`]s and custom registered zones.
 pub fn scan_audit_findings_dynamic(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     full_scan: bool,
     active_zone_ids: Option<&HashSet<String>>,
 ) -> (FindingsSummary, BTreeMap<String, Vec<AuditFinding>>) {
@@ -640,7 +640,7 @@ pub fn scan_audit_findings_dynamic(
         true
     });
 
-    let running: FastHashSet<&str> = procs.iter().map(|p| p.name_lower.as_str()).collect();
+    let running = procs.collect_running_names_lower();
     let mut by_zone: BTreeMap<String, Vec<AuditFinding>> = BTreeMap::new();
     let mut items: Vec<AuditFinding> = Vec::new();
 

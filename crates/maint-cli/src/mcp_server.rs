@@ -18,14 +18,15 @@ use maint_analytics::clean_catalog::{
     build_host_path_env, effective_recognition_zones, effective_registered_rules,
 };
 use maint_analytics::context_telemetry::invoke_context_audit;
-use maint_analytics::dedup::{run_dedup, DedupAlgo, DedupExecutionMode, DedupOpts};
+use maint_analytics::dedup::{run_dedup, DedupExecutionMode, DedupOpts};
 use maint_analytics::discovery::{
     apply_discovered_extensions_to_local_overlay, discover_suggested_extensions, probe_capabilities,
 };
 use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{
-    format_logs_agent_summary_value, get_maint_log_analytics, LogFilterOpts,
+    build_log_health_snapshot, format_logs_agent_summary_value, get_maint_log_analytics,
+    LogFilterOpts,
 };
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::plan_engine::{
@@ -163,6 +164,19 @@ impl McpExposureContext {
                         && self.extensions_configured)
             }
         }
+    }
+}
+
+static MCP_SESSION_LOG_RANK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+fn mcp_log_level_rank(raw: &str) -> u8 {
+    match raw {
+        "debug" => maint_core::logging::LogLevel::Debug.rank(),
+        "info" | "notice" => maint_core::logging::LogLevel::Info.rank(),
+        "warning" => maint_core::logging::LogLevel::Warn.rank(),
+        "error" => maint_core::logging::LogLevel::Error.rank(),
+        "critical" | "alert" | "emergency" => maint_core::logging::LogLevel::Fatal.rank(),
+        _ => maint_core::logging::LogLevel::Info.rank(),
     }
 }
 
@@ -502,10 +516,24 @@ fn read_mcp_resource(
                 .map_err(|e| (-32603, format!("serialize gc trend error: {e}")))?;
             Ok(("application/json".to_owned(), txt))
         }
+        "maint://logs/health" => {
+            let health = build_log_health_snapshot(Some(out_dir), main_dir);
+            let payload = json!({
+                "ok": true,
+                "schemaVersion": "1.0",
+                "minSessionLogRank": MCP_SESSION_LOG_RANK.load(std::sync::atomic::Ordering::Relaxed),
+                "logHealth": health,
+            });
+            let txt = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("serialize log health error: {e}")))?;
+            Ok(("application/json".to_owned(), txt))
+        }
         other if other == "maint://reports/logs" || other.starts_with("maint://reports/logs?") => {
             let mut hours = 24_i64;
             let mut domain: Option<String> = None;
             let mut level: Option<String> = None;
+            let mut op_id = String::new();
+            let mut trace_id = String::new();
             if let Some((_, qs)) = other.split_once('?') {
                 for pair in qs.split('&').filter(|s| !s.is_empty()) {
                     let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -521,6 +549,8 @@ fn read_mcp_resource(
                         }
                         "domain" => domain = Some(v.to_owned()),
                         "level" => level = Some(v.to_owned()),
+                        "opId" => op_id = v.to_owned(),
+                        "traceId" => trace_id = v.to_owned(),
                         _ => {}
                     }
                 }
@@ -533,12 +563,13 @@ fn read_mcp_resource(
                     levels: level.into_iter().collect(),
                     components: Vec::new(),
                     domains: domain.into_iter().collect(),
-                    op_id: String::new(),
+                    op_id: op_id.clone(),
+                    trace_id,
                     include_external: false,
                 },
             )
             .map_err(|e| (-32000, e.to_string()))?;
-            let summary = format_logs_agent_summary_value(&an, "");
+            let summary = format_logs_agent_summary_value(&an, &op_id);
             let txt = serde_json::to_string_pretty(&summary)
                 .map_err(|e| (-32603, format!("serialize logs report error: {e}")))?;
             Ok(("application/json".to_owned(), txt))
@@ -561,7 +592,7 @@ fn read_mcp_resource(
                 "lifecycleStatus": due,
                 "sessionGovernance": pol.session_governance,
                 "subagentGc": pol.session_governance.subagent_gc,
-                "geminiGovernance": pol.gemini_governance,
+                "agentStorageGovernance": pol.agent_storage_governance,
                 "devMemorySync": pol.dev_memory_sync,
                 "memoryBridge": pol.memory_bridge,
             });
@@ -627,7 +658,7 @@ fn read_mcp_resource(
                 None => (other, None),
             };
             match base_uri {
-                "maint://telemetry/digest" | "maint://telemetry/snapshot" => {
+                "maint://telemetry/snapshot" => {
                     if let Some(qs) = query_opt {
                         let q = parse_digest_window_query(qs);
                         let built =
@@ -656,7 +687,7 @@ fn read_mcp_resource(
                         Ok(("application/json".to_owned(), txt))
                     }
                 }
-                "maint://telemetry/curves" | "maint://telemetry/series" => {
+                "maint://telemetry/series" => {
                     let mut domain_filter: Option<String> = None;
                     let mut has_window_override = false;
                     if let Some(qs) = query_opt {
@@ -707,7 +738,6 @@ fn read_mcp_resource(
                         "domainFilter": domain_filter,
                         "kpis": digest.kpis,
                         "series": curves,
-                        "curves": curves,
                     });
                     let txt = serde_json::to_string_pretty(&payload)
                         .map_err(|e| (-32603, format!("serialize curves error: {e}")))?;
@@ -936,7 +966,6 @@ struct EventLogArgs {
 struct DedupArgs {
     path: Option<String>,
     min_kb: Option<u64>,
-    algo: Option<String>,
     limit: Option<usize>,
 }
 
@@ -1006,7 +1035,6 @@ struct PlanArgs {
     include_cold_seal: Option<bool>,
     dedup_root: Option<String>,
     dedup_min_kb: Option<u64>,
-    dedup_algo: Option<String>,
     dedup_mode: Option<String>,
     summary_only: Option<bool>,
     max_steps: Option<u64>,
@@ -1094,7 +1122,6 @@ fn exec_dedup(
             dry_run: true,
             ignore_hw_guard: false,
             cache_dir: Some(out_dir.join("state")),
-            algo: maint_analytics::dedup::DedupAlgo::from_str_opt(a.algo.as_deref()),
             ..Default::default()
         },
     )?)?;
@@ -1283,7 +1310,6 @@ fn exec_verify_prod(
         out_dir_override: Some(out_dir.to_path_buf()),
         expect_daemons: a.expect_daemons.unwrap_or(false),
         expect_network_proxy: a.expect_network_proxy.unwrap_or(false),
-        allow_legacy_shims: false,
     })?)
 }
 
@@ -1331,9 +1357,8 @@ fn is_known_resource_uri(uri: &str, ctx: &McpExposureContext) -> bool {
         return true;
     }
     #[cfg(feature = "telemetry-digest")]
-    if uri.starts_with("maint://telemetry/digest?")
+    if uri.starts_with("maint://telemetry/snapshot?")
         || uri.starts_with("maint://telemetry/series?")
-        || uri.starts_with("maint://telemetry/curves?")
     {
         return ctx.telemetry_enabled;
     }
@@ -1362,23 +1387,6 @@ fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
             }
             ctx.expose_mutations || ctx.should_expose_extensions()
         }
-        "maint_capabilities"
-        | "maint_daemon_status"
-        | "maint_dedup"
-        | "maint_context"
-        | "maint_tasks_status"
-        | "maint_path_collisions"
-        | "maint_eventlog"
-        | "maint_docs_verify"
-        | "maint_token_ledger" => ctx.profile == McpExposureProfile::Full,
-        "maint_net_verify" | "maint_doh_status" => {
-            ctx.profile == McpExposureProfile::Full && ctx.proxy_configured
-        }
-        "maint_verify_prod" | "maint_releases" => {
-            ctx.profile == McpExposureProfile::Full && ctx.prod_initialized
-        }
-        #[cfg(feature = "dev-ops")]
-        "maint_changelog_preview" => ctx.profile == McpExposureProfile::Full && ctx.repo_present,
         _ => false,
     }
 }
@@ -1407,8 +1415,6 @@ fn dispatch_tool_call_inner(
     ctx: &McpExposureContext,
 ) -> std::result::Result<Value, DispatchErr> {
     match name {
-        "maint_capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
-        "maint_daemon_status" => Ok(build_daemon_status_payload(main_dir, out_dir)),
         "maint_audit" => {
             let a: AuditArgs = parse_typed_args(args)?;
             let scope_raw = a.scope.as_deref().unwrap_or("Quick");
@@ -1474,7 +1480,6 @@ fn dispatch_tool_call_inner(
                 reclaim_categories: &reclaim_cats,
                 dedup_root: dedup_root_buf.as_deref(),
                 dedup_min_kb: a.dedup_min_kb,
-                dedup_algo: a.dedup_algo.as_deref(),
                 dedup_mode: a.dedup_mode.as_deref(),
             })?;
             let saved = OutPaths::new(out_dir)
@@ -1604,33 +1609,31 @@ fn dispatch_tool_call_inner(
                 };
                 return handle_maint_extensions(&json!({ "action": act }), main_dir, out_dir, true);
             }
-            let mapped = match target {
-                "capabilities" => "maint_capabilities",
-                "daemons" => "maint_daemon_status",
-                "tasks" => "maint_tasks_status",
-                "context" => "maint_context",
-                "dedup" => "maint_dedup",
-                "path_collisions" => "maint_path_collisions",
-                "eventlog" => "maint_eventlog",
-                "docs_verify" => "maint_docs_verify",
-                "token_ledger" => "maint_token_ledger",
-                "net" => "maint_net_verify",
-                "doh_status" => "maint_doh_status",
-                "tz_probe" => return invoke_typed_ctx(args, main_dir, out_dir, exec_tz_probe),
-                "verify_prod" => "maint_verify_prod",
-                "releases" => "maint_releases",
-                #[cfg(feature = "dev-ops")]
-                "changelog" => "maint_changelog_preview",
-                _ => {
-                    return Err(DispatchErr::Protocol(
-                        -32602,
-                        format!("unknown maint_inspect target `{target}`"),
-                    ))
-                }
-            };
-            dispatch_tool_call_inner(mapped, args, main_dir, out_dir, ctx)
+            dispatch_inspect_target(target, args, main_dir, out_dir)
         }
-        "maint_docs_verify" => {
+        "maint_tasks" => handle_maint_tasks(args, main_dir, ctx.default_dry_run),
+        _ => Err(DispatchErr::Protocol(
+            -32601,
+            format!("unknown tool `{name}`"),
+        )),
+    }
+}
+
+fn dispatch_inspect_target(
+    target: &str,
+    args: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> std::result::Result<Value, DispatchErr> {
+    match target {
+        "capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
+        "daemons" => Ok(build_daemon_status_payload(main_dir, out_dir)),
+        "tasks" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
+        "context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
+        "dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
+        "path_collisions" => invoke_typed(args, exec_path_collisions),
+        "eventlog" => invoke_typed(args, exec_eventlog),
+        "docs_verify" => {
             let a: SetupDirArgs = parse_typed_args(args)?;
             let setup_dir = a.setup_dir.map(PathBuf::from);
             let pol = cached_policy_or_default(main_dir);
@@ -1644,7 +1647,7 @@ fn dispatch_tool_call_inner(
             }
             Ok(val)
         }
-        "maint_token_ledger" => {
+        "token_ledger" => {
             let db_p = usage_ledger_db_path(out_dir);
             if !db_p.is_file() {
                 return Ok(json!({
@@ -1671,7 +1674,8 @@ fn dispatch_tool_call_inner(
                 "report": built.report,
             }))
         }
-        "maint_doh_status" => {
+        "net" => invoke_typed_ctx(args, main_dir, out_dir, exec_net_verify),
+        "doh_status" => {
             let a: SetupDirArgs = parse_typed_args(args)?;
             let setup_dir = a.setup_dir.map(PathBuf::from);
             let pol = cached_policy_or_default(main_dir);
@@ -1687,26 +1691,9 @@ fn dispatch_tool_call_inner(
                 "dnsHealth": st,
             }))
         }
-        "maint_path_collisions" => invoke_typed(args, exec_path_collisions),
-        "maint_eventlog" => invoke_typed(args, exec_eventlog),
-        "maint_dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
-        #[cfg(feature = "dev-ops")]
-        "maint_changelog_preview" => {
-            let a: ChangelogPreviewArgs = parse_typed_args(args)?;
-            let root = crate::ops_deploy::resolve_repo_root()?;
-            let to = a.to.as_deref().unwrap_or("HEAD");
-            serialize_tool_result(crate::ops_changelog::run_changelog_preview(
-                &root,
-                a.since.as_deref(),
-                to,
-            )?)
-        }
-        "maint_context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
-        "maint_net_verify" => invoke_typed_ctx(args, main_dir, out_dir, exec_net_verify),
-        "maint_tasks_status" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
-        "maint_tasks" => handle_maint_tasks(args, main_dir, ctx.default_dry_run),
-        "maint_verify_prod" => invoke_typed_ctx(args, main_dir, out_dir, exec_verify_prod),
-        "maint_releases" => {
+        "tz_probe" => invoke_typed_ctx(args, main_dir, out_dir, exec_tz_probe),
+        "verify_prod" => invoke_typed_ctx(args, main_dir, out_dir, exec_verify_prod),
+        "releases" => {
             let a: ReleasesArgs = parse_typed_args(args)?;
             let act = a.action.as_deref().unwrap_or("list");
             match act {
@@ -1721,9 +1708,20 @@ fn dispatch_tool_call_inner(
                 )),
             }
         }
+        #[cfg(feature = "dev-ops")]
+        "changelog" => {
+            let a: ChangelogPreviewArgs = parse_typed_args(args)?;
+            let root = crate::ops_deploy::resolve_repo_root()?;
+            let to = a.to.as_deref().unwrap_or("HEAD");
+            serialize_tool_result(crate::ops_changelog::run_changelog_preview(
+                &root,
+                a.since.as_deref(),
+                to,
+            )?)
+        }
         _ => Err(DispatchErr::Protocol(
-            -32601,
-            format!("unknown tool `{name}`"),
+            -32602,
+            format!("unknown maint_inspect target `{target}`"),
         )),
     }
 }
@@ -1847,6 +1845,10 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                     &format!("unsupported logging level `{level}`"),
                 ));
             }
+            MCP_SESSION_LOG_RANK.store(
+                mcp_log_level_rank(level),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             rpc_ok(id, json!({}))
         }
         "tools/list" => rpc_ok(id, json!({ "tools": cached_defs(true) })),
@@ -2100,9 +2102,7 @@ fn collect_updated_resource_notifications(
             {
                 for u in [
                     "maint://telemetry/snapshot",
-                    "maint://telemetry/digest",
                     "maint://telemetry/series",
-                    "maint://telemetry/curves",
                     "maint://telemetry/openmetrics",
                     "maint://telemetry/otlp-metrics",
                 ] {

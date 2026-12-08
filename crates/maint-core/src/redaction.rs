@@ -30,6 +30,10 @@ struct RedactPatterns {
     num_unit_long: Regex,
     num_unit_short: Regex,
     ipv4_non_loopback: Regex,
+    jwt_token: Regex,
+    auth_header: Regex,
+    pem_private_key: Regex,
+    user_profile_path: Regex,
 }
 
 fn patterns() -> &'static RedactPatterns {
@@ -78,6 +82,22 @@ fn patterns() -> &'static RedactPatterns {
                 r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
             )
             .expect("static regex"),
+            jwt_token: Regex::new(
+                r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+            )
+            .expect("static regex"),
+            auth_header: Regex::new(
+                r"(?i)((?:authorization|proxy-authorization|set-cookie|cookie|x-api-key)\s*[:=]\s*)\S+",
+            )
+            .expect("static regex"),
+            pem_private_key: Regex::new(
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            )
+            .expect("static regex"),
+            user_profile_path: Regex::new(
+                r#"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\r\n"' ,;]+)"#,
+            )
+            .expect("static regex"),
         }
     })
 }
@@ -92,7 +112,14 @@ const REDACT_CUES: &[&str] = &[
     "sk-",      // 6: sk_key
     "aiza",     // 7: aiza_key
     "ghp_",     // 8..12: gh_token
-    "gho_", "ghu_", "ghs_", "ghr_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "eyj",           // 13: jwt_token
+    "authorization", // 14: auth_header
+    "cookie",        // 15: auth_header
+    "private key",   // 16: pem_private_key
 ];
 
 const SIG_CUES: &[&str] = &[
@@ -160,10 +187,13 @@ pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
             2..=5 => 1 << 2,
             6 => 1 << 3,
             7 => 1 << 4,
-            _ => 1 << 5,
+            8..=12 => 1 << 5,
+            13 => 1 << 6,
+            14..=15 => 1 << 7,
+            _ => 1 << 8,
         };
         mask |= bit;
-        if mask == 0b11_1111 {
+        if mask == 0b1_1111_1111 {
             break;
         }
     }
@@ -172,6 +202,14 @@ pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
     }
     let p = patterns();
     let mut cur: Cow<'_, str> = Cow::Borrowed(input);
+    if (mask & (1 << 8)) != 0 {
+        if let Cow::Owned(next) = p
+            .pem_private_key
+            .replace_all(&cur, "[REDACTED_PRIVATE_KEY]")
+        {
+            cur = Cow::Owned(next);
+        }
+    }
     if (mask & (1 << 0)) != 0 && memchr::memchr(b'@', cur.as_bytes()).is_some() {
         if let Cow::Owned(next) = p.url_creds.replace_all(&cur, "://***@") {
             cur = Cow::Owned(next);
@@ -179,6 +217,11 @@ pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
     }
     if (mask & (1 << 1)) != 0 {
         if let Cow::Owned(next) = p.bearer.replace_all(&cur, "${1}***") {
+            cur = Cow::Owned(next);
+        }
+    }
+    if (mask & ((1 << 2) | (1 << 7))) != 0 {
+        if let Cow::Owned(next) = p.auth_header.replace_all(&cur, "${1}***") {
             cur = Cow::Owned(next);
         }
     }
@@ -202,7 +245,21 @@ pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
             cur = Cow::Owned(next);
         }
     }
+    if (mask & (1 << 6)) != 0 {
+        if let Cow::Owned(next) = p.jwt_token.replace_all(&cur, "eyJ***") {
+            cur = Cow::Owned(next);
+        }
+    }
     cur
+}
+
+/// Mask Windows local user profile segments (`C:\Users\<name>\` -> `C:\Users\***\`) when exporting diagnostics.
+#[must_use]
+pub fn redact_user_paths_cow(input: &str) -> Cow<'_, str> {
+    if input.len() < 10 || !(input.contains("Users") || input.contains("users")) {
+        return Cow::Borrowed(input);
+    }
+    patterns().user_profile_path.replace_all(input, "${1}***")
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
@@ -219,6 +276,10 @@ fn is_sensitive_json_key(key: &str) -> bool {
             "authorization",
             "cookie",
             "credential",
+            "private_key",
+            "privatekey",
+            "jwt",
+            "x-api-key",
         ],
     ) && !k.ends_with("tokens")
         && !k.ends_with("_tokens")
@@ -394,8 +455,31 @@ pub fn anomaly_signature(line: &str) -> String {
     } else {
         line.to_owned()
     };
+    normalize_signature_core(&core)
+}
 
-    let red = redact_text(&core);
+/// Compute normalized signature directly from structured event fields (`component`, `event`, `msg`).
+#[must_use]
+pub fn event_signature(component: &str, event: &str, msg: &str) -> String {
+    let cp = if component.is_empty() {
+        "log"
+    } else {
+        component
+    };
+    let ev = if event.is_empty() { "evt" } else { event };
+    normalize_signature_core(&format!("{cp}|{ev}|{msg}"))
+}
+
+/// Deterministic `<DOMAIN>-<8hex>` signature ID shared by write-time pre-tagging and read-time clustering.
+#[must_use]
+pub fn event_sig_id(component: &str, event: &str, domain: &str, msg: &str) -> String {
+    let sig = event_signature(component, event, msg);
+    format!("{domain}-{}", sha1_hex8(&sig))
+}
+
+fn normalize_signature_core(core: &str) -> String {
+    let p = patterns();
+    let red = redact_text(core);
     let mut cur: Cow<'_, str> = Cow::Borrowed(&red);
     let sb = cur.as_bytes();
     let has_digit = has_ascii_digit(sb);
@@ -621,5 +705,27 @@ mod tests {
         assert_eq!(sig_sp1, anomaly_signature(sp2));
         assert!(sig_sp1.contains("Antigravity"));
         assert_ne!(sig_sp1, anomaly_signature(sp_other));
+    }
+
+    #[test]
+    fn expanded_redaction_covers_jwt_headers_pem_and_user_paths() {
+        let jwt = "Authorization: Bearer tok_1 token=abc eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let red_jwt = redact_text(jwt);
+        assert!(!red_jwt.contains("eyJhbGci"));
+        assert!(red_jwt.contains("eyJ***"));
+        assert!(red_jwt.contains("Authorization: ***"));
+
+        let cookie = "cookie=session_secret_value; x-api-key: raw_key_xyz";
+        let red_hdr = redact_text(cookie);
+        assert!(!red_hdr.contains("session_secret_value"));
+        assert!(!red_hdr.contains("raw_key_xyz"));
+
+        let pem =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+        let red_pem = redact_text(pem);
+        assert_eq!(red_pem, "[REDACTED_PRIVATE_KEY]");
+
+        let up = redact_user_paths_cow(r"C:\Users\alice\AppData\Local\Maint\logs");
+        assert_eq!(up.as_ref(), r"C:\Users\***\AppData\Local\Maint\logs");
     }
 }

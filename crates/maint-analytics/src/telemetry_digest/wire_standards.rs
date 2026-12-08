@@ -1,6 +1,9 @@
 use super::types::{MaintTelemetryDigestV1, QuantitativeCurve};
+use maint_core::logging::{log_metrics_snapshot, parse_utc_datetime, read_any_log_lines, LogLevel};
+use maint_core::redaction::{anomaly_domain, redact_text_cow};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
+use std::path::Path;
 
 fn escape_label_value(raw: &str) -> String {
     raw.replace('\\', "\\\\")
@@ -197,6 +200,39 @@ pub fn render_openmetrics_1_0(d: &MaintTelemetryDigestV1) -> String {
         }
     }
 
+    let lm = log_metrics_snapshot();
+    let _ = writeln!(out, "# TYPE maint_log_events counter");
+    let _ = writeln!(
+        out,
+        "# HELP maint_log_events Structured central JSONL log events written in current process."
+    );
+    let _ = writeln!(out, "maint_log_events_total {}", lm.written);
+
+    let _ = writeln!(out, "# TYPE maint_log_component_writes counter");
+    let _ = writeln!(
+        out,
+        "# HELP maint_log_component_writes Redacted component log writes in current process."
+    );
+    let _ = writeln!(
+        out,
+        "maint_log_component_writes_total {}",
+        lm.component_writes
+    );
+
+    let _ = writeln!(out, "# TYPE maint_log_suppressed counter");
+    let _ = writeln!(
+        out,
+        "# HELP maint_log_suppressed Duplicate burst log events collapsed by storm guard."
+    );
+    let _ = writeln!(out, "maint_log_suppressed_total {}", lm.suppressed_storm);
+
+    let _ = writeln!(out, "# TYPE maint_log_dropped counter");
+    let _ = writeln!(
+        out,
+        "# HELP maint_log_dropped Log writes dropped due to cross-process lock timeout."
+    );
+    let _ = writeln!(out, "maint_log_dropped_total {}", lm.dropped_lock_timeout);
+
     let _ = writeln!(out, "# EOF");
     out
 }
@@ -388,6 +424,122 @@ pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
                     "version": d.schema_version,
                 },
                 "metrics": metrics,
+            }]
+        }]
+    })
+}
+
+fn collect_otlp_log_records(
+    out_dir: &Path,
+    main_dir: &Path,
+    hours: i64,
+    limit: usize,
+) -> Vec<Value> {
+    let cfg = maint_core::cached_logging_policy(main_dir);
+    let jsonl_p = maint_core::OutPaths::new(out_dir)
+        .logs_dir()
+        .join(&cfg.central_jsonl);
+    let Ok(lines) = read_any_log_lines(&jsonl_p) else {
+        return Vec::new();
+    };
+    let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours.clamp(1, 24 * 30));
+    let mut records = Vec::new();
+    let max_rows = limit.clamp(1, 500);
+    for raw in lines.into_iter().rev() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let ts_str = row.get("ts").and_then(Value::as_str).unwrap_or("");
+        let Some(dt) = parse_utc_datetime(ts_str) else {
+            continue;
+        };
+        if dt < cutoff {
+            continue;
+        }
+        let lvl_raw = row.get("level").and_then(Value::as_str).unwrap_or("INFO");
+        let parsed_lvl = LogLevel::parse_lossy(lvl_raw);
+        let sev_num = row
+            .get("sev")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| u64::from(parsed_lvl.otel_severity_number()));
+        let comp = row.get("component").and_then(Value::as_str).unwrap_or("");
+        let event = row.get("event").and_then(Value::as_str).unwrap_or("");
+        let op_id = row.get("opId").and_then(Value::as_str).unwrap_or("");
+        let msg_raw = row.get("message").and_then(Value::as_str).unwrap_or("");
+        let clean_msg = redact_text_cow(msg_raw);
+        let dom = row
+            .get("domain")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| anomaly_domain(comp, clean_msg.as_ref()));
+
+        let mut attrs = vec![
+            otlp_attr("maint.component", comp),
+            otlp_attr("maint.event", event),
+            otlp_attr("maint.op_id", op_id),
+            otlp_attr("maint.domain", dom),
+        ];
+        if let Some(sig) = row.get("sigId").and_then(Value::as_str) {
+            attrs.push(otlp_attr("maint.sig_id", sig));
+        }
+        if let Some(outc) = row.get("outcome").and_then(Value::as_str) {
+            attrs.push(otlp_attr("maint.outcome", outc));
+        }
+        if let Some(pid) = row.get("parentOpId").and_then(Value::as_str) {
+            attrs.push(otlp_attr("maint.parent_op_id", pid));
+        }
+
+        let time_nano = dt.timestamp_nanos_opt().unwrap_or(0).to_string();
+        let mut rec = serde_json::Map::new();
+        rec.insert("timeUnixNano".to_owned(), json!(time_nano));
+        rec.insert("severityNumber".to_owned(), json!(sev_num));
+        rec.insert("severityText".to_owned(), json!(parsed_lvl.as_str()));
+        if let Some(tid) = row
+            .get("traceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            rec.insert("traceId".to_owned(), json!(tid));
+        }
+        rec.insert(
+            "body".to_owned(),
+            json!({ "stringValue": clean_msg.as_ref() }),
+        );
+        rec.insert("attributes".to_owned(), Value::Array(attrs));
+        records.push(Value::Object(rec));
+        if records.len() >= max_rows {
+            break;
+        }
+    }
+    records.reverse();
+    records
+}
+
+/// Build an OpenTelemetry OTLP/HTTP JSON (`v1` `ExportLogsServiceRequest`) payload from central JSONL records.
+#[must_use]
+pub fn build_otlp_logs_json(out_dir: &Path, main_dir: &Path, hours: i64, limit: usize) -> Value {
+    build_otlp_logs_json_inner(out_dir, main_dir, hours, limit)
+}
+
+fn build_otlp_logs_json_inner(out_dir: &Path, main_dir: &Path, hours: i64, limit: usize) -> Value {
+    json!({
+        "resourceLogs": [{
+            "resource": {
+                "attributes": [
+                    otlp_attr("service.name", "maint"),
+                    otlp_attr("service.version", env!("CARGO_PKG_VERSION")),
+                    otlp_attr("telemetry.sdk.language", "rust"),
+                ]
+            },
+            "scopeLogs": [{
+                "scope": {
+                    "name": "maint_core::logging",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "logRecords": collect_otlp_log_records(out_dir, main_dir, hours, limit),
             }]
         }]
     })
@@ -634,6 +786,25 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                     "maintseq": { "type": "integer", "minimum": 1 },
                     "data": { "$ref": "#/$defs/TelemetryCloudEventDataV1" }
                 }
+            },
+            "LogHealthV1": {
+                "type": "object",
+                "required": [
+                    "totalStorageMb",
+                    "budgetMb",
+                    "budgetUsedPct",
+                    "centralJsonlBytes",
+                    "pendingCompressFiles",
+                    "runtimeMetrics"
+                ],
+                "properties": {
+                    "totalStorageMb": { "type": "number" },
+                    "budgetMb": { "type": "number" },
+                    "budgetUsedPct": { "type": "number" },
+                    "centralJsonlBytes": { "type": "integer" },
+                    "pendingCompressFiles": { "type": "integer" },
+                    "runtimeMetrics": { "type": "object" }
+                }
             }
         }
     })
@@ -688,20 +859,10 @@ channels:\n\
     messages:\n\
       snapshot:\n\
         $ref: '#/components/messages/MaintTelemetrySnapshotV1'\n\
-  telemetryDigest:\n\
-    address: /v1/telemetry/digest\n\
-    messages:\n\
-      snapshot:\n\
-        $ref: '#/components/messages/MaintTelemetrySnapshotV1'\n\
   telemetrySeries:\n\
     address: /v1/telemetry/series\n\
     messages:\n\
       series:\n\
-        contentType: application/json\n\
-  telemetryCurves:\n\
-    address: /v1/telemetry/curves\n\
-    messages:\n\
-      curves:\n\
         contentType: application/json\n\
   runtimeDaemons:\n\
     address: /v1/runtime/daemons\n\
@@ -732,6 +893,21 @@ channels:\n\
     address: /v1/reports/audit-history\n\
     messages:\n\
       auditHistory:\n\
+        contentType: application/json\n\
+  reportsLogs:\n\
+    address: /v1/reports/logs\n\
+    messages:\n\
+      logReport:\n\
+        contentType: application/json\n\
+  logsHealth:\n\
+    address: /v1/logs/health\n\
+    messages:\n\
+      logHealth:\n\
+        contentType: application/json\n\
+  otlpLogs:\n\
+    address: /v1/otlp/logs\n\
+    messages:\n\
+      otlpLogsJson:\n\
         contentType: application/json\n\
   telemetrySchema:\n\
     address: /v1/telemetry/schema\n\

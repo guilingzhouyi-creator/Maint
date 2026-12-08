@@ -12,7 +12,7 @@ use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_core::FastHashMap;
 use maint_win32::dxgi_gpu::query_video_adapters_fast;
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
-use maint_win32::memory_pdh::{any_process_matches_ci, snapshot_processes_soa, WinProcessInfo};
+use maint_win32::memory_pdh::{any_process_matches_ci, snapshot_processes_soa, ProcessTableSoA};
 use maint_win32::network_win::query_tcp_table;
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
@@ -622,17 +622,24 @@ fn collect_observed_listeners_pairs<'a>(
 /// Collect unique `(port, process_name, exposure_policy)` listeners from live process + TCP snapshots.
 #[must_use]
 pub fn collect_observed_listeners(
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     tcp_rows: &[maint_win32::network_win::TcpRow],
 ) -> Vec<(u16, String, String)> {
-    collect_observed_listeners_pairs(procs.iter().map(|p| (p.pid, p.name.as_str())), tcp_rows)
+    collect_observed_listeners_pairs(
+        procs
+            .pids
+            .iter()
+            .copied()
+            .zip(procs.names.iter().map(|n| n.as_str())),
+        tcp_rows,
+    )
 }
 
 /// Build an internal O(1) [`maint_core::NormalizedPortMap`] from optional `ports.json` + live listeners.
 #[must_use]
 pub fn build_live_normalized_port_map(
     ports_cfg: Option<&maint_core::PortsConfig>,
-    procs: Option<&[WinProcessInfo]>,
+    procs: Option<&ProcessTableSoA>,
     tcp_rows: Option<&[maint_win32::network_win::TcpRow]>,
 ) -> maint_core::NormalizedPortMap {
     let owned_tcp;
@@ -643,20 +650,15 @@ pub fn build_live_normalized_port_map(
             &owned_tcp
         }
     };
-    let observed = match procs {
-        Some(p) => collect_observed_listeners(p, tcp_ref),
+    let owned_soa;
+    let soa_ref = match procs {
+        Some(p) => p,
         None => {
-            let procs_soa = snapshot_processes_soa();
-            collect_observed_listeners_pairs(
-                procs_soa
-                    .pids
-                    .iter()
-                    .copied()
-                    .zip(procs_soa.names.iter().map(|n| n.as_str())),
-                tcp_ref,
-            )
+            owned_soa = snapshot_processes_soa();
+            &owned_soa
         }
     };
+    let observed = collect_observed_listeners(soa_ref, tcp_ref);
     maint_core::NormalizedPortMap::from_ports_and_observed(ports_cfg, &observed)
 }
 

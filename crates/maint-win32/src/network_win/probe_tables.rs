@@ -58,15 +58,6 @@ pub fn is_loopback_http_reachable(url: &str) -> bool {
     }
 }
 
-/// Shared matcher identifying Clash GUI/core binaries across daemons.
-/// Retained for legacy compatibility; prefer [`crate::network_win::is_known_proxy_process_lower`].
-#[inline]
-#[must_use]
-pub fn is_clash_gui_proc(name_lower: &str) -> bool {
-    let stem = name_lower.strip_suffix(".exe").unwrap_or(name_lower);
-    maint_core::config::catalog::known_clash_gui_names().contains(&stem)
-}
-
 #[inline]
 fn parse_host_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
     let clean = host.trim().trim_start_matches('[').trim_end_matches(']');

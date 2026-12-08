@@ -19,7 +19,7 @@ use maint_core::config::catalog::{
     RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD, RULE_SESSION_SYSGEN_SHARDS,
     RULE_SESSION_TRANSCRIPT_FULL, SESSION_ROLE_SUBAGENT,
 };
-use maint_core::config::{ActionTier, AgentAdapterSpec, GeminiGovCfg, Policy};
+use maint_core::config::{ActionTier, AgentAdapterSpec, AgentStorageGovCfg, Policy};
 use maint_core::math::{round_n, SECS_PER_DAY_F64};
 use maint_core::{glob_match_relpath_ci, FastHashMap, FastHashSet};
 use maint_win32::filesystem_ntfs::{
@@ -310,7 +310,7 @@ pub(super) struct AdapterCollectArgs<'a> {
     pub mode: &'a str,
     pub hot_days: i64,
     pub comp_days: i64,
-    pub policy_cfg: &'a GeminiGovCfg,
+    pub policy_cfg: &'a AgentStorageGovCfg,
     pub noise_keywords: &'a [String],
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
@@ -1032,7 +1032,7 @@ mod tests {
             mode: "audit",
             hot_days: 3,
             comp_days: 3,
-            policy_cfg: &pol.gemini_governance,
+            policy_cfg: &pol.agent_storage_governance,
             noise_keywords: &pol.dev_memory_sync.noise_keywords,
             gob_stems: &gob_stems,
             mp_distill_ids: &mp_ids,

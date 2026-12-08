@@ -17,7 +17,6 @@ mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;
 mod ops_manual;
-mod ops_migrate;
 #[cfg(feature = "dev-ops")]
 mod ops_release;
 mod ops_tasks;

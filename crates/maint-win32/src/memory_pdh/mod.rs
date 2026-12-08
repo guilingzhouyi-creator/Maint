@@ -15,10 +15,9 @@ pub use pdh_sampler::{
     RawCounterSample,
 };
 pub use processes::{
-    any_process_matches_ci, compute_proc_perf_deltas, compute_proc_perf_deltas_soa,
-    compute_top_io_rates, find_matching_process_pids_ci, is_pid_alive_fast,
-    match_process_names_dual_ci, query_pid_exe_path, query_process_command_line,
+    any_process_matches_ci, compute_proc_perf_deltas_soa, find_matching_process_pids_ci,
+    is_pid_alive_fast, match_process_names_dual_ci, query_pid_exe_path, query_process_command_line,
     query_visible_window_pids, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
-    snapshot_process_names, snapshot_processes, snapshot_processes_soa, terminate_process_pid,
-    ProcActivity, ProcPerfBaseline, ProcPerfRates, ProcessTableSoA, WinProcessInfo, WinProcessName,
+    snapshot_processes_soa, terminate_process_pid, ProcActivity, ProcPerfBaseline, ProcPerfRates,
+    ProcessRowRef, ProcessTableSoA,
 };

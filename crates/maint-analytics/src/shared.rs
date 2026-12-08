@@ -5,7 +5,7 @@ use maint_core::FastHashMap;
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc, get_dir_stats_kernel_simple, remove_tree_safe,
 };
-use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA, WinProcessInfo};
+use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use maint_win32::os_env::run_command_capture_in_cwd_bounded;
 use serde::Serialize;
@@ -120,21 +120,16 @@ pub fn is_proc_macro_temp_dir(name: &str, is_dir: bool) -> bool {
 
 /// Shared live compiler detection (`cargo` / `rustc`).
 #[must_use]
-pub fn is_cargo_or_rustc_running(procs: &[WinProcessInfo]) -> bool {
-    procs.iter().any(|p| {
-        matches!(
-            p.name_lower.as_str(),
-            "cargo" | "cargo.exe" | "rustc" | "rustc.exe"
-        )
-    })
+pub fn is_cargo_or_rustc_running(procs: &ProcessTableSoA) -> bool {
+    procs.any_name_lower(|nl| matches!(nl, "cargo" | "cargo.exe" | "rustc" | "rustc.exe"))
 }
 
 /// Shared live language-server detection (`rust-analyzer` / `proc-macro-srv`).
 #[must_use]
-pub fn is_rust_analyzer_running(procs: &[WinProcessInfo]) -> bool {
-    procs.iter().any(|p| {
+pub fn is_rust_analyzer_running(procs: &ProcessTableSoA) -> bool {
+    procs.any_name_lower(|nl| {
         matches!(
-            p.name_lower.as_str(),
+            nl,
             "rust-analyzer"
                 | "rust-analyzer.exe"
                 | "rust-analyzer-proc-macro-srv"

@@ -8,7 +8,7 @@ use crate::uac_worker::{
 };
 use maint_analytics::discovery::probe_capabilities;
 use maint_core::capabilities::{build_upgrade_ssot_files, init_maint_home};
-use maint_core::config::{catalog, expand_env_vars};
+use maint_core::config::catalog;
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::{
     extract_zip_archive_safe, read_json_no_bom, read_utf8_no_bom, write_atomic_utf8,
@@ -39,7 +39,6 @@ pub(crate) struct DeployOpts {
     pub git_commit_msg: Option<String>,
     pub include_devmem_bridge: bool,
     pub optimize_dev_drive_defender: bool,
-    pub cleanup_legacy_shims: bool,
     pub install_tasks: bool,
     pub include_elevated_tasks: bool,
     pub with_statistics: bool,
@@ -220,7 +219,6 @@ fn run_verify_prod_out_of_process(
     out_dir_override: Option<&Path>,
     expect_daemons: bool,
     expect_network_proxy: bool,
-    allow_legacy_shims: bool,
 ) -> anyhow::Result<VerifyProdReport> {
     if deployed_maint.is_file() {
         let mut cmd = hidden_command(deployed_maint);
@@ -235,9 +233,6 @@ fn run_verify_prod_out_of_process(
         if expect_network_proxy {
             cmd.arg("--expect-network-proxy");
         }
-        if allow_legacy_shims {
-            cmd.arg("--allow-legacy-shims");
-        }
         cmd.args(["--format", "json"]);
         if let Ok(out) = cmd.output() {
             if let Ok(rep) = serde_json::from_slice::<VerifyProdReport>(&out.stdout) {
@@ -250,7 +245,6 @@ fn run_verify_prod_out_of_process(
                 out_dir_override: out_dir_override.map(Path::to_path_buf),
                 expect_daemons,
                 expect_network_proxy,
-                allow_legacy_shims,
             })?;
             if fallback.ok && !out.status.success() {
                 fallback.ok = false;
@@ -267,7 +261,6 @@ fn run_verify_prod_out_of_process(
         out_dir_override: out_dir_override.map(Path::to_path_buf),
         expect_daemons,
         expect_network_proxy,
-        allow_legacy_shims,
     })
 }
 
@@ -549,7 +542,6 @@ pub(crate) fn run_deploy_rollback(
         out_dir_override,
         has_resident_daemons,
         has_resident_daemons && pol_after.network_profile.enabled,
-        !pol_after.deploy_pipeline.cleanup_legacy_shims_default,
     )?;
 
     let restored_ver = read_json_no_bom::<Value>(&target_home.join(catalog::REL_BUILD_MANIFEST))
@@ -829,9 +821,6 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         ))
         .into());
     }
-
-    let cleanup_legacy =
-        opts.cleanup_legacy_shims || pol_cfg.deploy_pipeline.cleanup_legacy_shims_default;
 
     let bins = catalog::CORE_BINARIES;
     maint_win32::check_no_pdbs_in(&source_bin_dir, true)?;
@@ -1264,16 +1253,6 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             }
         }
     }
-    if cleanup_legacy {
-        let shim = "Invoke-Audit.ps1";
-        if opts.target_home.join(shim).is_file() {
-            remove_files.push(shim.to_owned());
-        }
-        let dir = "actions";
-        if opts.target_home.join(dir).is_dir() {
-            remove_dirs.push(dir.to_owned());
-        }
-    }
 
     let has_resident_daemons = detect_resident_daemons(&opts.target_home, &pol_cfg);
     let binaries_changed = binaries_differ_from_target(&artifact_sha256s, &opts.target_home);
@@ -1400,9 +1379,8 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let eff_out_dir =
         resolve_out_dir_from_home(&opts.target_home, opts.out_dir_override.as_deref());
     if binaries_changed {
-        deploy_warnings.extend(crate::ops_migrate::checkpoint_canonical_wal_stores(
-            &eff_out_dir,
-        ));
+        deploy_warnings
+            .extend(maint_analytics::usage_ledger::checkpoint_canonical_wal_stores(&eff_out_dir));
     }
 
     let plan_path = std::env::temp_dir().join(format!("maint_uac_deploy_{stamp}.json"));
@@ -1483,17 +1461,6 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     };
 
-    if cleanup_legacy {
-        let shim_dir = opts
-            .out_dir_override
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(expand_env_vars(maint_core::config::DEFAULT_OUT_DIR)));
-        let local_shim = shim_dir.join("Invoke-AutoGc.ps1");
-        if local_shim.is_file() {
-            let _ = fs::remove_file(&local_shim);
-        }
-    }
-
     let deployed_maint = opts
         .target_home
         .join(catalog::REL_BIN_DIR)
@@ -1545,7 +1512,6 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         opts.out_dir_override.as_deref(),
         has_resident_daemons,
         has_resident_daemons && pol_after.network_profile.enabled,
-        !cleanup_legacy,
     )?;
 
     let mut rolled_back = false;

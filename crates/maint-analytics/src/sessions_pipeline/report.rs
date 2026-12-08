@@ -360,7 +360,7 @@ pub(super) fn build_unified_reports_and_summary(
         "lzxPendingPaths": lzx_pending_paths,
         "agents": agents_json,
         "candidates": {
-            "gemini": {
+            "antigravity": {
                 "oldBin": {"count": gm_c.old_bin_files.len(), "reclaimableMb": mb_f(gm_c.old_bin_bytes), "files": gm_c.old_bin_files},
                 "scratchTargets": {"count": gm_c.scratch_dirs.len(), "reclaimableMb": mb_f(gm_c.scratch_bytes), "dirs": gm_c.scratch_dirs},
                 "brainScratch": {"count": gm_c.brain_scratch_dirs.len(), "reclaimableMb": mb_f(gm_c.brain_scratch_bytes)},

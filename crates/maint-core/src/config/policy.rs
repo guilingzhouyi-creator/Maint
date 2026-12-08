@@ -299,7 +299,7 @@ impl ThresholdsCfg {
     }
 }
 
-impl GeminiGovCfg {
+impl AgentStorageGovCfg {
     #[must_use]
     pub fn resolved_healthy_all_agents_disk_gb(&self) -> f64 {
         or_pos_f64(
@@ -327,7 +327,7 @@ impl GeminiGovCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct GeminiGovCfg {
+pub struct AgentStorageGovCfg {
     pub hot_window_days: u32,
     pub transcript_full_prune_days: u32,
     pub logs_chunks_prune_days: u32,
@@ -688,7 +688,7 @@ pub struct Policy {
     pub system_drive: String,
     pub dev_drive_root: String,
     pub thresholds: ThresholdsCfg,
-    pub gemini_governance: GeminiGovCfg,
+    pub agent_storage_governance: AgentStorageGovCfg,
     pub session_governance: super::session_cfg::SessionGovernanceCfg,
     pub context_governance: ContextGovCfg,
     pub dev_memory_sync: DevMemorySyncCfg,

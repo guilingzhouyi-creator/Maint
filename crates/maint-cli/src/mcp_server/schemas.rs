@@ -52,7 +52,6 @@ fn maint_maintain_properties(ctx: &McpExposureContext) -> Value {
         "maxTempDays": { "type": "integer", "default": 7 },
         "path": { "type": "string" },
         "minKb": { "type": "integer", "default": 64 },
-        "algo": { "type": "string", "enum": ["blake3", "sha256"], "default": "blake3" },
         "scanBackend": { "type": "string", "enum": ["auto", "mft", "worksteal"], "default": "auto" },
         "maxGroupsReported": { "type": "integer", "default": 50 }
     });
@@ -197,7 +196,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                             "subagents",
                             "search",
                             "archives",
-                            "gateway"
+                            "gateway",
+                            "health"
                         ],
                         "default": "summary"
                     },
@@ -205,6 +205,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "level": { "type": "string" },
                     "component": { "type": "string" },
                     "opId": { "type": "string" },
+                    "traceId": { "type": "string" },
                     "compact": { "type": "boolean", "default": true },
                     "includeExternal": { "type": "boolean", "default": false },
                     "includeLive": { "type": "boolean", "default": false },
@@ -253,7 +254,6 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "includeColdSeal": { "type": "boolean" },
                     "dedupRoot": { "type": "string" },
                     "dedupMinKb": { "type": "integer", "default": 256 },
-                    "dedupAlgo": { "type": "string", "enum": ["blake3", "sha256"] },
                     "dedupMode": { "type": "string", "enum": ["auto", "refs_clone", "ntfs_immutable_hardlink", "dry_run"] },
                     "summaryOnly": { "type": "boolean", "default": ctx.summary_only_plans },
                     "maxSteps": { "type": "integer", "default": 25 }
@@ -483,7 +483,6 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "target": { "type": "string", "enum": targets },
                     "path": { "type": "string" },
                     "minKb": { "type": "integer", "default": 64 },
-                    "algo": { "type": "string", "enum": ["blake3", "sha256"], "default": "blake3" },
                     "limit": { "type": "integer", "default": 100 },
                     "maxGroups": { "type": "integer", "default": 20 },
                     "hours": { "type": "integer", "default": 168 },
@@ -591,7 +590,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             tools.push(json!({
                 "name": "maint_extensions",
                 "title": "Manage Agent Adapters & Optional Extensions",
-                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, subagent_gc, gemini_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
                 "annotations": ext_annotations,
                 "inputSchema": {
                     "type": "object",
@@ -621,7 +620,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                                 "session_governance",
                                 "session_auto_lifecycle",
                                 "subagent_gc",
-                                "gemini_governance",
+                                "agent_storage_governance",
                                 "telemetry_digest",
                                 "extras"
                             ]
@@ -658,234 +657,6 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
         }
     }
 
-    if ctx.profile == McpExposureProfile::Full {
-        tools.extend([
-            json!({
-                "name": "maint_capabilities",
-                "title": "Probe Host Capabilities",
-                "description": "Probe host hardware, volumes, WSL distros, GPU/NVML, toolchain caches, and rule catalogs (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-                "outputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "registry": { "type": "object" }
-                    }
-                }
-            }),
-            json!({
-                "name": "maint_daemon_status",
-                "title": "Inspect Resident Daemon Status",
-                "description": "Inspect High/Medium resident daemon state snapshots and mutex liveness (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-                "outputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "userDaemon": { "type": "object" },
-                        "sysDaemon": { "type": "object" }
-                    }
-                }
-            }),
-            json!({
-                "name": "maint_dedup",
-                "title": "Find Duplicate Files (Dry-Run)",
-                "description": "Read-only 3-stage duplicate file finder respecting protected paths (T0 dry-run).",
-                "annotations": annotations_ro(),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "minKb": { "type": "integer", "default": 64 },
-                        "algo": { "type": "string", "enum": ["blake3", "sha256"], "default": "blake3" },
-                        "limit": { "type": "integer", "default": 100 }
-                    },
-                    "required": ["path"]
-                }
-            }),
-            json!({
-                "name": "maint_path_collisions",
-                "title": "Detect PATH Executable Collisions",
-                "description": "Detect duplicate executable names shadowing each other along PATH (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "maxGroups": { "type": "integer", "default": 20 } }
-                }
-            }),
-            json!({
-                "name": "maint_eventlog",
-                "title": "Query Windows Event Log Anomalies",
-                "description": "Query recent Windows System/Application Warning/Error Event Log entries (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "hours": { "type": "integer", "default": 168 } }
-                }
-            }),
-            json!({
-                "name": "maint_context",
-                "title": "Collect AI Assistant Context Telemetry",
-                "description": "Collect multi-assistant context health, transcript/ledger metrics, and handoff telemetry (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": { "type": "object", "properties": { "forceRefresh": { "type": "boolean" } } }
-            }),
-            json!({
-                "name": "maint_tasks_status",
-                "title": "Inspect Scheduled Task Catalog",
-                "description": "Inspect windowless Scheduled Task catalog and live COM state/lastRunTime/lastTaskResult telemetry (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string" },
-                        "includeElevated": { "type": "boolean" },
-                        "includeDigestTask": { "type": "boolean" }
-                    },
-                    "additionalProperties": false
-                },
-                "outputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "tasks": { "type": "array" }
-                    }
-                }
-            }),
-            json!({
-                "name": "maint_docs_verify",
-                "title": "Verify Contract & Manual Parity",
-                "description": "Verify governance matrix, port contract, and host documentation parity (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "setupDir": { "type": "string" } }
-                },
-                "outputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "required": ["ok"],
-                    "additionalProperties": true,
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "failedCount": { "type": "integer" }
-                    }
-                }
-            }),
-            json!({
-                "name": "maint_token_ledger",
-                "title": "Inspect AI Token Usage Ledger",
-                "description": "Inspect AI assistant token usage and cost analytics from the local SQLite usage ledger (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                },
-                "outputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "required": ["ok"],
-                    "additionalProperties": true,
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "exists": { "type": "boolean" },
-                        "report": { "type": "object" }
-                    }
-                }
-            }),
-        ]);
-        if ctx.proxy_configured {
-            tools.extend([
-                json!({
-                    "name": "maint_net_verify",
-                    "title": "Verify Network & Port Contract",
-                    "description": "Validate port-band allocation, WinNAT excluded ranges, PortProxy, and DoH DNS configuration (T0 read-only).",
-                    "annotations": annotations_ro(),
-                    "inputSchema": { "type": "object", "properties": { "setupDir": { "type": "string" } } }
-                }),
-                json!({
-                    "name": "maint_doh_status",
-                    "title": "Inspect DoH Guard & Supervisor Health",
-                    "description": "Inspect DNS-over-HTTPS supervisor liveness and last recorded DNS health snapshot (T0 read-only).",
-                    "annotations": annotations_ro(),
-                    "inputSchema": { "type": "object", "properties": { "setupDir": { "type": "string" } } },
-                    "outputSchema": {
-                        "$schema": "https://json-schema.org/draft/2020-12/schema",
-                        "type": "object",
-                        "required": ["ok", "supervisorAlive"],
-                        "additionalProperties": true,
-                        "properties": {
-                            "ok": { "type": "boolean" },
-                            "supervisorAlive": { "type": "boolean" },
-                            "dnsHealth": { "type": "object" }
-                        }
-                    }
-                }),
-            ]);
-        }
-        if ctx.prod_initialized {
-            tools.extend([
-                json!({
-                    "name": "maint_verify_prod",
-                    "title": "Verify Production Installation",
-                    "description": "Verify production home PE32+ zero-debug headers, VersionInfo, manifest/CHANGELOG parity, and daemon health (T0 read-only).",
-                    "annotations": annotations_ro(),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "expectDaemons": { "type": "boolean" }, "expectNetworkProxy": { "type": "boolean" } }
-                    },
-                    "outputSchema": {
-                        "$schema": "https://json-schema.org/draft/2020-12/schema",
-                        "type": "object",
-                        "additionalProperties": true,
-                        "properties": {
-                            "ok": { "type": "boolean" },
-                            "checks": { "type": "array" }
-                        }
-                    }
-                }),
-                json!({
-                    "name": "maint_releases",
-                    "title": "Inspect Release Rollout Ledger",
-                    "description": "Inspect deployed rollout history ledger or read a specific version's optimization dossier (T0 read-only).",
-                    "annotations": annotations_ro(),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "action": { "type": "string", "enum": ["list", "show"] }, "version": { "type": "string" } }
-                    },
-                    "outputSchema": {
-                        "$schema": "https://json-schema.org/draft/2020-12/schema",
-                        "type": "object",
-                        "additionalProperties": true,
-                        "properties": {
-                            "ok": { "type": "boolean" },
-                            "deployments": { "type": "array" }
-                        }
-                    }
-                }),
-            ]);
-        }
-        #[cfg(feature = "dev-ops")]
-        if ctx.repo_present {
-            tools.push(json!({
-                "name": "maint_changelog_preview",
-                "title": "Preview Conventional Commit Changelog",
-                "description": "Inspect Conventional Commits since previous tag, recommended SemVer bump, and CHANGELOG preview (T0 read-only).",
-                "annotations": annotations_ro(),
-                "inputSchema": { "type": "object", "properties": { "since": { "type": "string" }, "to": { "type": "string" } } }
-            }));
-        }
-    }
-
     Value::Array(tools)
 }
 
@@ -907,6 +678,7 @@ pub(super) fn resource_defs(ctx: &McpExposureContext) -> Value {
         json!({ "uri": "maint://runtime/daemons", "name": "runtime_daemons", "title": "Dual-IL Daemon Live Status & Queue", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/audit-latest", "name": "audit_latest", "title": "Latest Host Audit Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/audit-history", "name": "audit_history", "title": "Audit History Metrics Time-Series", "mimeType": "application/json" }),
+        json!({ "uri": "maint://logs/health", "name": "logs_health", "title": "Logging Storage Budget, Rotation & Self-Telemetry Health", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/autogc-latest", "name": "autogc_latest", "title": "Latest Auto-GC Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/memcache", "name": "memcache_report", "title": "Memory Cache & Runtime Trend Report", "mimeType": "application/json" }),
         json!({ "uri": "maint://reports/gc-trend", "name": "gc_trend_report", "title": "Auto-GC & Disk Clean Reclaim Trend", "mimeType": "application/json" }),
@@ -919,9 +691,7 @@ pub(super) fn resource_defs(ctx: &McpExposureContext) -> Value {
     if ctx.telemetry_enabled {
         res.extend([
             json!({ "uri": "maint://telemetry/snapshot", "name": "telemetry_snapshot", "title": "Headless Telemetry Snapshot V1 (JSON)", "mimeType": "application/json" }),
-            json!({ "uri": "maint://telemetry/digest", "name": "telemetry_digest", "title": "Headless Telemetry Snapshot V1 (Alias)", "mimeType": "application/json" }),
             json!({ "uri": "maint://telemetry/series", "name": "telemetry_series", "title": "Normalized Quantitative Series V1 (JSON)", "mimeType": "application/json" }),
-            json!({ "uri": "maint://telemetry/curves", "name": "telemetry_curves", "title": "Normalized Quantitative Series V1 (Alias)", "mimeType": "application/json" }),
             json!({ "uri": "maint://telemetry/openmetrics", "name": "telemetry_openmetrics", "title": "CNCF OpenMetrics 1.0 Exposition Text", "mimeType": "application/openmetrics-text; version=1.0.0; charset=utf-8" }),
             json!({ "uri": "maint://telemetry/otlp-metrics", "name": "telemetry_otlp", "title": "OpenTelemetry OTLP/HTTP JSON Metrics V1", "mimeType": "application/json" }),
             json!({ "uri": "maint://telemetry/endpoints", "name": "telemetry_endpoints", "title": "Open Bus HTTP/SSE & Named Pipe Endpoints", "mimeType": "application/json" }),
@@ -964,10 +734,10 @@ pub(super) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
             "mimeType": "application/json"
         }),
         json!({
-            "uriTemplate": "maint://reports/logs{?hours,domain,level}",
+            "uriTemplate": "maint://reports/logs{?hours,domain,level,opId,traceId}",
             "name": "filtered_logs_report",
             "title": "Filtered Maint Log Analytics",
-            "description": "Query compact Maint log triage analytics filtered by time window, domain, and log level.",
+            "description": "Query compact Maint log triage analytics filtered by time window, domain, level, opId, or causal traceId.",
             "mimeType": "application/json"
         }),
         json!({
@@ -981,10 +751,10 @@ pub(super) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
     #[cfg(feature = "telemetry-digest")]
     if ctx.telemetry_enabled {
         templates.push(json!({
-            "uriTemplate": "maint://telemetry/digest{?window,bucket}",
-            "name": "windowed_telemetry_digest",
-            "title": "Windowed Telemetry Digest Snapshot",
-            "description": "Query headless Maint telemetry digest over a preset or custom window and bucket granularity.",
+            "uriTemplate": "maint://telemetry/snapshot{?window,bucket}",
+            "name": "windowed_telemetry_snapshot",
+            "title": "Windowed Telemetry Snapshot",
+            "description": "Query headless Maint telemetry snapshot over a preset or custom window and bucket granularity.",
             "mimeType": "application/json"
         }));
         templates.push(json!({

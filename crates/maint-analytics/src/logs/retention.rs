@@ -1,5 +1,5 @@
 use super::distill::invoke_maint_log_distill;
-use super::helpers::{junk_legacy_rx, resolve_log_dirs};
+use super::helpers::resolve_log_dirs;
 use super::types::{BootSnapshotSaveResult, RetentionSummary};
 use crate::shared::val_f64;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -306,10 +306,13 @@ pub fn invoke_maint_log_retention(
 
     let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_RETENTION);
     with_named_mutex(&mtx_name, 2000, || {
+        compressed = compressed.saturating_add(
+            maint_core::logging::flush_pending_rotated_archives(&log_dir),
+        );
         let lc = &cfg.lifecycle;
         let comp_secs = lc.compress_after_days * 86_400;
         let rec_gz_secs = lc.reclaim_compressed_after_days * 86_400;
-        let rec_leg_secs = lc.reclaim_legacy_uncompressed_after_days * 86_400;
+        let rec_plain_secs = lc.reclaim_stale_plain_logs_after_days * 86_400;
         let large_bytes = lc.compress_large_closed_logs_bytes.max(1024);
         let large_secs = lc.compress_large_closed_logs_after_hours * 3600;
         let now_utc = Utc::now();
@@ -345,7 +348,6 @@ pub fn invoke_maint_log_retention(
             }
         }
 
-        let junk_rx = junk_legacy_rx();
         let rb_keep_secs = cfg.rollback_backup_keep_days * 86_400;
         let hot_gz_secs = 86_400i64;
         let mut loose_root_gzs: Vec<(PathBuf, String, u64, DateTime<Utc>)> = Vec::new();
@@ -400,7 +402,7 @@ pub fn invoke_maint_log_retention(
                 if !matches!(ext, "log" | "md" | "txt" | "json" | "jsonl") {
                     continue;
                 }
-                if name == "junk-latest.md" || (age_secs > rec_leg_secs && junk_rx.is_match(name)) {
+                if rec_plain_secs > 0 && age_secs > rec_plain_secs && ext == "txt" {
                     if std::fs::remove_file(&p).is_ok() {
                         reclaimed += 1;
                         saved_bytes += f_len;
@@ -429,37 +431,6 @@ pub fn invoke_maint_log_retention(
             ) {
                 if bs_res.changed {
                     reclaimed += 1;
-                }
-            }
-        }
-
-        // Prune retired legacy gemini analytics once unified sessions analytics is active
-        if let Some(root_base) = log_dir.parent() {
-            let uni_json = root_base
-                .join("analytics")
-                .join("sessions")
-                .join("sessions-analytics-latest.json");
-            let gem_legacy_dir = root_base.join("analytics").join("gemini");
-            if uni_json.is_file() && gem_legacy_dir.is_dir() {
-                for leg in [
-                    "db-metrics-cache.json",
-                    "gemini-analytics-latest.md",
-                    "gemini-analytics-latest.json",
-                    "sessions-index.jsonl",
-                ] {
-                    let lp = gem_legacy_dir.join(leg);
-                    if let Ok(len) = std::fs::metadata(&lp).map(|m| m.len()) {
-                        if std::fs::remove_file(&lp).is_ok() {
-                            reclaimed += 1;
-                            saved_bytes += len;
-                        }
-                    }
-                }
-                if std::fs::read_dir(&gem_legacy_dir)
-                    .ok()
-                    .is_some_and(|mut it| it.next().is_none())
-                {
-                    let _ = std::fs::remove_dir(&gem_legacy_dir);
                 }
             }
         }
@@ -553,49 +524,23 @@ pub fn invoke_maint_log_retention(
             }
         }
 
-        // Bounded state/dedup-edge-cache lifecycle: evict legacy JSON when BLAKE3 bin exists (>7d) and cap stale bins (>30d or >32MiB).
+        // Bounded state/dedup-edge-cache-blake3.bin lifecycle: cap stale index (>30d or >32MiB).
         if let Some(base_out) = log_dir.parent() {
             let state_dir = maint_core::OutPaths::new(base_out).state_dir();
-            let legacy_dedup_json =
-                state_dir.join(maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON);
-            let blake3_dedup_bin =
-                state_dir.join(maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN);
-            if legacy_dedup_json.is_file() && blake3_dedup_bin.is_file() {
-                let age_ok = legacy_dedup_json
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .map(|t| (now_utc - DateTime::<Utc>::from(t)).num_seconds() > 7 * 86_400)
-                    .unwrap_or(false);
-                if age_ok {
-                    let sz = legacy_dedup_json.metadata().map(|m| m.len()).unwrap_or(0);
-                    if std::fs::remove_file(&legacy_dedup_json).is_ok() {
+            const MAX_DEDUP_CACHE_BIN_BYTES: u64 = 32 * 1024 * 1024;
+            let bp = state_dir.join(maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN);
+            if let Ok(meta) = bp.metadata() {
+                if meta.is_file() {
+                    let sz = meta.len();
+                    let expired = meta
+                        .modified()
+                        .map(|t| (now_utc - DateTime::<Utc>::from(t)).num_seconds() > 30 * 86_400)
+                        .unwrap_or(false);
+                    if (expired || sz > MAX_DEDUP_CACHE_BIN_BYTES)
+                        && std::fs::remove_file(&bp).is_ok()
+                    {
                         reclaimed += 1;
                         saved_bytes += sz;
-                    }
-                }
-            }
-            const MAX_DEDUP_CACHE_BIN_BYTES: u64 = 32 * 1024 * 1024;
-            for bin_name in [
-                maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN,
-                maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_SHA256_BIN,
-                maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN,
-            ] {
-                let bp = state_dir.join(bin_name);
-                if let Ok(meta) = bp.metadata() {
-                    if meta.is_file() {
-                        let sz = meta.len();
-                        let expired = meta
-                            .modified()
-                            .map(|t| {
-                                (now_utc - DateTime::<Utc>::from(t)).num_seconds() > 30 * 86_400
-                            })
-                            .unwrap_or(false);
-                        if (expired || sz > MAX_DEDUP_CACHE_BIN_BYTES)
-                            && std::fs::remove_file(&bp).is_ok()
-                        {
-                            reclaimed += 1;
-                            saved_bytes += sz;
-                        }
                     }
                 }
             }

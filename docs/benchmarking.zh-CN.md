@@ -28,8 +28,8 @@
 
 以下为静默环境下 `5` 轮采样确认、零失败零警告的当前基线中位数记录：
 
-- **生产剥离产物体积**：`maint.exe` = `10,020,864 B`（上限 `11 MB`）、`maintd-sys.exe` = `2,852,352 B`（上限 `4 MB`）、`maintd-user.exe` = `4,753,920 B`（上限 `9 MB`）。
-- **核心 Layer 1 微基准**：`query_power_and_idle_status` = `0.68 us`、`scan_zone_select_interleaved` = `1.82 us`、`redact_text_mixed_4_lines` = `3.51 us`、`query_os_memory_quick` = `25.50 us`、`snapshot_processes_nt` = `4.98 ms`、`memcache_3072_report_build` = `8.46 ms`、`usage_ledger_query_analytics_1k` = `1,335.90 us`。
+- **生产剥离产物体积**：`maint.exe` = `9,373,184 B`（上限 `11 MB`）、`maintd-sys.exe` = `2,664,448 B`（上限 `4 MB`）、`maintd-user.exe` = `4,770,304 B`（上限 `9 MB`）。
+- **核心 Layer 1 微基准**：`query_power_and_idle_status` = `0.68 us`、`scan_zone_select_interleaved` = `1.82 us`、`redact_text_mixed_4_lines` = `3.51 us`、`query_os_memory_quick` = `25.50 us`、`mded05_edge_cache_lookup` = `1,012.89 us`、`snapshot_processes_soa` = `2.47 ms`、`memcache_3072_report_build` = `8.46 ms`、`usage_ledger_query_analytics_1k` = `1,335.90 us`。
 - **核心 CLI 与 LiveHost SLA**：`cli_help` = `29.18 ms`、`mcp_serve_init_list` = `30.36 ms`、`sandbox_plan_clean` = `415.12 ms`（`<= 2000 ms`）、`sandbox_audit_quick` = `924.14 ms`（`<= 2500 ms`）、`live_audit_security` = `427.12 ms`（`<= 1200 ms`）、`live_governor_dry` = `873.89 ms`（`<= 2600 ms`）、`live_audit_quick_interleaved` = `1,216.31 ms`（`<= 2500 ms`）、`live_autogc_interleaved_dry` = `1,654.92 ms`（`<= 6000 ms`）。
 
 ---

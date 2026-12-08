@@ -1,6 +1,6 @@
 # AI Agent Repository Guide — `Maint` (`AGENTS.md`)
 
-[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-08 (`v0.27.0`)
+[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-08 (`v0.28.0`)
 
 `Maint` is a Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, network/timezone orchestration, and local governance suite with an AI-agent CLI and cold-start stdio MCP 2.0 server (`policy.json` defaults neutral; host overrides belong in `<MAINT_HOME>\config\policy.local.json` and `ports.json` via `maint init --discover`).
 
@@ -22,7 +22,7 @@
 - `crates/maint-analytics`: Scoped 4-zone audit, AutoGC, Governor, `blake3`/ReFS dedup, redacted sessions FTS5 (`usage-ledger.sqlite`), compact logs, headless CloudEvents/OpenMetrics/OTLP/SSE telemetry.
 - `crates/maint-cli`: `maint.exe` + `maint-dev.exe`.
 - `crates/maintd-user` & `crates/maintd-sys`: Windowless Dual-IL background daemons.
-- `benches/baseline.json` (32-metric 3-layer baseline) · `docs/` ([evolution](docs/evolution-and-architecture.md), [config](docs/config-driven-architecture.md), [win32](docs/win32-kernel-internals.md), [benchmarking](docs/benchmarking.md), `releases/`) · `.github/workflows/`.
+- `benches/baseline.json` (33-metric 3-layer baseline) · `docs/` ([evolution](docs/evolution-and-architecture.md), [config](docs/config-driven-architecture.md), [win32](docs/win32-kernel-internals.md), [benchmarking](docs/benchmarking.md), `releases/`) · `.github/workflows/`.
 
 ## 3. Non-Negotiable Engineering Invariants
 

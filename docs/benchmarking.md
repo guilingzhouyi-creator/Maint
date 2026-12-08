@@ -28,8 +28,8 @@
 
 Recorded 5-iteration medians cleanly verified under strict SLA gates (`failCount=0`, `warnCount=0`):
 
-- **Production Stripped Binaries**: `maint.exe` = `10,020,864 B` (max `11 MB`), `maintd-sys.exe` = `2,852,352 B` (max `4 MB`), `maintd-user.exe` = `4,753,920 B` (max `9 MB`).
-- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `0.68 us`, `scan_zone_select_interleaved` = `1.82 us`, `redact_text_mixed_4_lines` = `3.51 us`, `query_os_memory_quick` = `25.50 us`, `snapshot_processes_nt` = `4.98 ms`, `memcache_3072_report_build` = `8.46 ms`, `usage_ledger_query_analytics_1k` = `1,335.90 us`.
+- **Production Stripped Binaries**: `maint.exe` = `9,373,184 B` (max `11 MB`), `maintd-sys.exe` = `2,664,448 B` (max `4 MB`), `maintd-user.exe` = `4,770,304 B` (max `9 MB`).
+- **Key Layer 1 Microbenchmarks**: `query_power_and_idle_status` = `0.68 us`, `scan_zone_select_interleaved` = `1.82 us`, `redact_text_mixed_4_lines` = `3.51 us`, `query_os_memory_quick` = `25.50 us`, `mded05_edge_cache_lookup` = `1,012.89 us`, `snapshot_processes_soa` = `2.47 ms`, `memcache_3072_report_build` = `8.46 ms`, `usage_ledger_query_analytics_1k` = `1,335.90 us`.
 - **Key CLI & LiveHost SLAs**: `cli_help` = `29.18 ms`, `mcp_serve_init_list` = `30.36 ms`, `sandbox_plan_clean` = `415.12 ms` (`<= 2000 ms`), `sandbox_audit_quick` = `924.14 ms` (`<= 2500 ms`), `live_audit_security` = `427.12 ms` (`<= 1200 ms`), `live_governor_dry` = `873.89 ms` (`<= 2600 ms`), `live_audit_quick_interleaved` = `1,216.31 ms` (`<= 2500 ms`), `live_autogc_interleaved_dry` = `1,654.92 ms` (`<= 6000 ms`).
 
 ---

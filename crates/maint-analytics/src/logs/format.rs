@@ -29,6 +29,9 @@ pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> 
             m.insert("dom".to_owned(), json!(c.domain));
             m.insert("lvl".to_owned(), json!(c.level));
             m.insert("cnt".to_owned(), json!(c.count));
+            if c.suppressed_total > 0 {
+                m.insert("sup".to_owned(), json!(c.suppressed_total));
+            }
             m.insert("span".to_owned(), json!(span));
             if !c.latest_op_id.is_empty() {
                 m.insert("op".to_owned(), json!(c.latest_op_id));
@@ -109,20 +112,38 @@ pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> 
         if !inc.is_empty() {
             root.insert("incidents".to_owned(), Value::Array(inc.to_vec()));
         }
+        if an.log_health.budget_used_pct >= 80.0 || an.log_health.pending_compress_files > 0 {
+            root.insert(
+                "logHealth".to_owned(),
+                json!({
+                    "mb": an.log_health.total_storage_mb,
+                    "pct": an.log_health.budget_used_pct,
+                    "pending": an.log_health.pending_compress_files,
+                }),
+            );
+        }
         root.insert("nextCmd".to_owned(), json!(an.top_next_cmd));
-        if !op_id.is_empty() {
-            root.insert("opId".to_owned(), json!(op_id));
+        if !op_id.is_empty() || !an.op_trace.is_empty() {
+            if !op_id.is_empty() {
+                root.insert("opId".to_owned(), json!(op_id));
+            }
             let tr: Vec<String> = an
                 .op_trace
                 .iter()
                 .take(25)
                 .map(|t| {
                     let hms = t.ts.get(11..19).unwrap_or(&t.ts);
+                    let dur_part = t.duration_ms.map(|d| format!(" {d}ms")).unwrap_or_default();
+                    let sup_part = t
+                        .suppressed_count
+                        .filter(|&s| s > 0)
+                        .map(|s| format!(" sup={s}"))
+                        .unwrap_or_default();
                     format!(
-                        "{hms} [{}|{}] {}",
+                        "{hms} [{}|{}]{dur_part}{sup_part} {}",
                         t.level,
                         t.component,
-                        trim_char_limit(&t.message, 160)
+                        trim_char_limit(&t.message, 150)
                     )
                 })
                 .collect();
@@ -297,6 +318,7 @@ mod tests {
                 component: "maintd-user".to_owned(),
                 event: "tz_flap_circuit_open".to_owned(),
                 count: 2,
+                suppressed_total: 0,
                 first_ts: "2026-12-05T10:00:01.000Z".to_owned(),
                 last_ts: "2026-12-05T10:00:01.500Z".to_owned(),
                 latest_op_id: "usr-1".to_owned(),
@@ -310,6 +332,7 @@ mod tests {
             op_trace: Vec::new(),
             last_by_component: BTreeMap::new(),
             recent_incidents: Vec::new(),
+            log_health: Default::default(),
             top_next_cmd: "maint audit --scope Network".to_owned(),
         };
         let v = format_logs_agent_summary_value(&rep, "");

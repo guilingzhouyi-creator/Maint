@@ -1,32 +1,16 @@
 use super::types::GcLedgerEvent;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use maint_core::error::Result;
 use maint_core::logging::{parse_utc_datetime as parse_utc_flex, read_any_log_lines};
 use maint_core::math::round_n;
 use maint_core::sync::named_mutex_key;
 use maint_win32::sync::with_named_mutex;
-use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 #[must_use]
 pub fn gc_ledger_path(out_dir: &Path) -> PathBuf {
     maint_core::OutPaths::new(out_dir).gc_ledger()
-}
-
-pub(super) fn single_run_log_ref(log_name: &str) -> bool {
-    log_name.starts_with("clean-")
-        || log_name.starts_with("auto-gc-")
-        || log_name.starts_with("uac-")
-}
-
-pub(super) fn log_base_name(log_ref: &str) -> String {
-    let fname = Path::new(log_ref)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    fname.strip_suffix(".gz").unwrap_or(fname).to_owned()
 }
 
 /// Derive normalized uppercase ASCII drive letter from a path or explicit `X:\` / `[X:]` hint.
@@ -194,14 +178,10 @@ pub fn gc_clean_category_name_with_rules(
     }
 }
 
-/// Category mapping for Invoke-Clean log backfill (`Get-MaintGcCleanCategoryName`).
+/// Category mapping for structured Clean events.
 #[must_use]
 pub fn gc_clean_category_name(cat_code: &str, path: &str) -> String {
     gc_clean_category_name_with_rules(cat_code, path, &[])
-}
-
-pub(super) fn parse_gc_num(s: &str) -> f64 {
-    s.trim().replace(',', "").parse::<f64>().unwrap_or(0.0)
 }
 
 pub(super) fn normalize_double_map(src: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
@@ -245,7 +225,6 @@ pub fn write_maint_gc_event(
     let max_rows = maint_core::cached_logging_policy(main_dir)
         .gc_ledger_max_rows
         .max(100);
-    let log_base = log_base_name(&ev.log_ref);
     let mtx = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_GC_LEDGER);
 
     let slack = if max_rows >= 8 {
@@ -253,8 +232,8 @@ pub fn write_maint_gc_event(
     } else {
         0
     };
-    let store =
-        maint_core::RollingStore::<GcLedgerEvent>::new(&lp, max_rows).with_compaction_slack(slack);
+    let store = maint_core::RollingStore::<super::types::GcLedgerEvent>::new(&lp, max_rows)
+        .with_compaction_slack(slack);
     with_named_mutex(&mtx, 1500, || {
         let ev_key = ev.event_id.to_ascii_lowercase();
         let op_key = if ev.op_id.is_empty() {
@@ -262,42 +241,29 @@ pub fn write_maint_gc_event(
         } else {
             format!("{}|{}|{}", ev.source, ev.mode, ev.op_id).to_ascii_lowercase()
         };
-        let log_key = if single_run_log_ref(&log_base) {
-            log_base.to_ascii_lowercase()
-        } else {
-            String::new()
-        };
 
-        let mut duplicate = false;
+        let mut seen_evt: HashSet<String> = HashSet::new();
+        let mut seen_op: HashSet<String> = HashSet::new();
         if let Ok(lines) = read_any_log_lines(&lp) {
             for ln in lines {
                 if ln.trim().is_empty() {
                     continue;
                 }
-                if let Ok(o) = serde_json::from_str::<GcLedgerEvent>(&ln) {
-                    if !o.event_id.is_empty() && o.event_id.eq_ignore_ascii_case(&ev_key) {
-                        duplicate = true;
-                        break;
+                if let Ok(o) = serde_json::from_str::<super::types::GcLedgerEvent>(&ln) {
+                    if !o.event_id.is_empty() {
+                        seen_evt.insert(o.event_id.to_ascii_lowercase());
                     }
-                    if !op_key.is_empty()
-                        && !o.op_id.is_empty()
-                        && format!("{}|{}|{}", o.source, o.mode, o.op_id)
-                            .eq_ignore_ascii_case(&op_key)
-                    {
-                        duplicate = true;
-                        break;
-                    }
-                    if !log_key.is_empty() && !o.log_ref.is_empty() {
-                        let lb = log_base_name(&o.log_ref);
-                        if single_run_log_ref(&lb) && lb.eq_ignore_ascii_case(&log_key) {
-                            duplicate = true;
-                            break;
-                        }
+                    if !o.op_id.is_empty() {
+                        seen_op.insert(
+                            format!("{}|{}|{}", o.source, o.mode, o.op_id).to_ascii_lowercase(),
+                        );
                     }
                 }
             }
         }
-        if duplicate {
+        if (!ev_key.is_empty() && seen_evt.contains(&ev_key))
+            || (!op_key.is_empty() && seen_op.contains(&op_key))
+        {
             return Ok(false);
         }
 
@@ -306,66 +272,17 @@ pub fn write_maint_gc_event(
     })
 }
 
-pub fn read_maint_gc_ledger(out_dir: &Path) -> Vec<GcLedgerEvent> {
+pub fn read_maint_gc_ledger(out_dir: &Path) -> Vec<super::types::GcLedgerEvent> {
     let lp = gc_ledger_path(out_dir);
     let Ok(lines) = read_any_log_lines(&lp) else {
         return Vec::new();
     };
-    let mut rows: Vec<GcLedgerEvent> = lines
+    let mut rows: Vec<super::types::GcLedgerEvent> = lines
         .into_iter()
         .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<GcLedgerEvent>(&l).ok())
+        .filter_map(|l| serde_json::from_str::<super::types::GcLedgerEvent>(&l).ok())
         .filter(|e| !e.ts.is_empty())
         .collect();
     rows.sort_by(|a, b| a.ts.cmp(&b.ts));
     rows
-}
-
-pub(super) struct BackfillRegexes {
-    pub(super) clean_hdr_m1: Regex,
-    pub(super) clean_cat: Regex,
-    pub(super) clean_res: Regex,
-    pub(super) clean_done: Regex,
-    pub(super) ag_start: Regex,
-    pub(super) ag_exec: Regex,
-    pub(super) ag_done: Regex,
-    pub(super) uac_start: Regex,
-    pub(super) uac_item: Regex,
-    pub(super) uac_post_m1: Regex,
-    pub(super) uac_done: Regex,
-}
-
-pub(super) fn backfill_rxs() -> &'static BackfillRegexes {
-    static RX: OnceLock<BackfillRegexes> = OnceLock::new();
-    #[allow(clippy::expect_used)]
-    RX.get_or_init(|| BackfillRegexes {
-        clean_hdr_m1: Regex::new(r"M1_before=([\d.]+)\s*GB").expect("static regex"),
-        clean_cat: Regex::new(r"---\s*Category\s+([A-Za-z0-9_]+)\s*---").expect("static regex"),
-        clean_res: Regex::new(r"RESULT\s+([\d,.]+)\s+->\s+([\d,.]+)\s+MB\s+\(skipped=\d+\)\s+(.+)$")
-            .expect("static regex"),
-        clean_done: Regex::new(r"^\[([^\]]+)\].*DONE\s+M1_after=([\d.]+)\s*GB").expect("static regex"),
-        ag_start: Regex::new(r"Auto-GC START.*C_Free=([\d.]+)\s*GB,\s*R_Free=([\d.]+)\s*GB")
-            .expect("static regex"),
-        ag_exec: Regex::new(
-            r"EXECUTED\s+\[([^\]]+)\]\s+([^|]+)\|\s*([\d,.]+)\s*->\s*([\d,.]+)\s*MB\s*\(reclaimed=([\d,.]+)\s*MB\)",
-        )
-        .expect("static regex"),
-        ag_done: Regex::new(r"^\[([^\]]+)\].*Auto-GC DONE\s*\(Mode=([^,)]+)").expect("static regex"),
-        uac_start: Regex::new(r"^UAC_START\s+\S+(?:\s+opId=(\S+))?").expect("static regex"),
-        uac_item: Regex::new(r"^(SysTemp|WinUpdate|NV\s+\S+):\s*([\d,.]+)->([\d,.]+)MB")
-            .expect("static regex"),
-        uac_post_m1: Regex::new(r"^M1_POST_UAC=([\d.]+)\s*GB").expect("static regex"),
-        uac_done: Regex::new(r"^UAC_DONE\s+(\S+)").expect("static regex"),
-    })
-}
-
-pub(super) fn resolve_log_ts(line_ts: &str, path: &Path) -> DateTime<Utc> {
-    if let Some(dt) = parse_utc_flex(line_ts) {
-        return dt;
-    }
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(Utc::now)
 }

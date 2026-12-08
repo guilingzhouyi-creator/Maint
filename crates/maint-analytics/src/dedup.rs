@@ -1,8 +1,8 @@
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::{
-    group_sorted_collisions, partition_duplicates_by, sha256_bytes_raw, sha256_reader_raw,
-    FastHashMap, FastHashSet, GuardedTarget, PathNodeId, PathTrieArena, SymId,
+    group_sorted_collisions, partition_duplicates_by, FastHashMap, FastHashSet, GuardedTarget,
+    PathNodeId, PathTrieArena, SymId,
 };
 use maint_win32::filesystem_ntfs::{
     files_share_same_extents, is_file_locked, is_refs_volume_path, is_rotational_disk,
@@ -22,39 +22,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DedupAlgo {
-    #[default]
-    Blake3,
-    Sha256,
-}
-
-impl DedupAlgo {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Blake3 => "blake3",
-            Self::Sha256 => "sha256",
-        }
-    }
-
-    #[must_use]
-    pub fn from_str_opt(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("blake3").trim().to_ascii_lowercase().as_str() {
-            "sha256" | "sha-256" => Self::Sha256,
-            _ => Self::Blake3,
-        }
-    }
-
-    fn tag(self) -> u8 {
-        match self {
-            Self::Blake3 => 1,
-            Self::Sha256 => 2,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -102,7 +69,6 @@ pub struct DedupOpts {
     pub dry_run: bool,
     pub ignore_hw_guard: bool,
     pub cache_dir: Option<PathBuf>,
-    pub algo: DedupAlgo,
     pub scan_backend: VolumeScanBackend,
     pub max_groups_reported: usize,
 }
@@ -180,18 +146,11 @@ pub struct DedupReport {
 const EDGE_WINDOW: usize = 4096;
 const TRIPLE_EDGE_LIMIT: u64 = (EDGE_WINDOW * 3) as u64;
 const EDGE_CACHE_FILE_BLAKE3: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN;
-const EDGE_CACHE_FILE_SHA256: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_SHA256_BIN;
-const LEGACY_EDGE_CACHE_BIN: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN;
-const LEGACY_EDGE_CACHE_JSON: &str = maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON;
-const EDGE_CACHE_MAGIC: &[u8; 6] = b"MDED04";
+const EDGE_CACHE_MAGIC_V5: &[u8; 6] = b"MDED05";
+const EDGE_CACHE_VERSION_V5: u16 = 5;
+const EDGE_CACHE_HEADER_LEN: usize = 64;
+const EDGE_CACHE_RECORD_LEN: usize = 64;
 const EDGE_CACHE_MAX_ENTRIES: usize = 250_000;
-
-fn edge_cache_file_name(algo: DedupAlgo) -> &'static str {
-    match algo {
-        DedupAlgo::Blake3 => EDGE_CACHE_FILE_BLAKE3,
-        DedupAlgo::Sha256 => EDGE_CACHE_FILE_SHA256,
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 struct FileCandidate {
@@ -202,28 +161,30 @@ struct FileCandidate {
     node: PathNodeId,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EdgeCacheEntry {
+/// Cache-line-aligned (64-byte) fixed-stride POD record for zero-String-allocation `MDED05` lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EdgeCacheRecord {
+    path_hash128: [u8; 16],
     len: u64,
-    mtime_ns: i64,
-    hash_hex: String,
+    mtime_ft: i64,
+    edge_blake3: [u8; 32],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct EdgeCacheStore {
-    schema: u32,
-    entries: FastHashMap<String, EdgeCacheEntry>,
-}
-
-fn hex_to_hash32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
+fn hash_path_lower128(path: &Path) -> [u8; 16] {
+    let raw = path.to_string_lossy();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mded05.path\0");
+    let mut stack = [0u8; 256];
+    for chunk in raw.as_bytes().chunks(stack.len()) {
+        for (dst, &src) in stack[..chunk.len()].iter_mut().zip(chunk.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        hasher.update(&stack[..chunk.len()]);
     }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
 }
 
 fn hash32_to_hex(h: &[u8; 32]) -> String {
@@ -236,178 +197,201 @@ fn hash32_to_hex(h: &[u8; 32]) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-type EdgeCacheMap = FastHashMap<String, (u64, i64, [u8; 32])>;
+/// Sorted fixed-stride `MDED05` index supporting $O(\log N)$ binary search with zero heap `String` keys.
+#[derive(Debug, Default)]
+struct EdgeCacheIndex {
+    records: Vec<EdgeCacheRecord>,
+}
 
-fn load_edge_cache(dir: Option<&Path>, algo: DedupAlgo) -> EdgeCacheMap {
+impl EdgeCacheIndex {
+    #[inline]
+    fn lookup(&self, key: [u8; 16]) -> Option<(u64, i64, [u8; 32])> {
+        self.records
+            .binary_search_by_key(&key, |r| r.path_hash128)
+            .ok()
+            .map(|idx| {
+                let r = &self.records[idx];
+                (r.len, r.mtime_ft, r.edge_blake3)
+            })
+    }
+}
+
+fn load_edge_cache(dir: Option<&Path>) -> EdgeCacheIndex {
     let Some(d) = dir else {
-        return FastHashMap::default();
+        return EdgeCacheIndex::default();
     };
-    for fname in [edge_cache_file_name(algo), LEGACY_EDGE_CACHE_BIN] {
-        let bin_p = d.join(fname);
-        if let Ok(raw) = std::fs::read(&bin_p) {
-            if raw.len() >= 11 && &raw[..6] == EDGE_CACHE_MAGIC && raw[6] == algo.tag() {
-                let count = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]) as usize;
-                let mut map = FastHashMap::with_capacity_and_hasher(
-                    count.min(EDGE_CACHE_MAX_ENTRIES),
-                    Default::default(),
-                );
-                let mut off = 11usize;
-                while off + 52 <= raw.len() && map.len() < EDGE_CACHE_MAX_ENTRIES {
-                    let len = u64::from_le_bytes([
-                        raw[off],
-                        raw[off + 1],
-                        raw[off + 2],
-                        raw[off + 3],
-                        raw[off + 4],
-                        raw[off + 5],
-                        raw[off + 6],
-                        raw[off + 7],
-                    ]);
-                    let mtime_ft = i64::from_le_bytes([
-                        raw[off + 8],
-                        raw[off + 9],
-                        raw[off + 10],
-                        raw[off + 11],
-                        raw[off + 12],
-                        raw[off + 13],
-                        raw[off + 14],
-                        raw[off + 15],
-                    ]);
-                    let mut digest = [0u8; 32];
-                    digest.copy_from_slice(&raw[off + 16..off + 48]);
-                    let plen = u32::from_le_bytes([
-                        raw[off + 48],
-                        raw[off + 49],
-                        raw[off + 50],
-                        raw[off + 51],
-                    ]) as usize;
-                    off += 52;
-                    if off + plen > raw.len() {
-                        break;
-                    }
-                    if let Ok(path_s) = std::str::from_utf8(&raw[off..off + plen]) {
-                        map.insert(path_s.to_owned(), (len, mtime_ft, digest));
-                    }
-                    off += plen;
-                }
-                return map;
-            }
-        }
+    let bin_p = d.join(EDGE_CACHE_FILE_BLAKE3);
+    let Ok(raw) = std::fs::read(&bin_p) else {
+        return EdgeCacheIndex::default();
+    };
+    if raw.len() < EDGE_CACHE_HEADER_LEN || &raw[..6] != EDGE_CACHE_MAGIC_V5 {
+        return EdgeCacheIndex::default();
     }
-
-    if algo == DedupAlgo::Sha256 {
-        let json_p = d.join(LEGACY_EDGE_CACHE_JSON);
-        if let Ok(raw) = std::fs::read_to_string(&json_p) {
-            if let Ok(store) = serde_json::from_str::<EdgeCacheStore>(&raw) {
-                let mut map =
-                    FastHashMap::with_capacity_and_hasher(store.entries.len(), Default::default());
-                for (k, v) in store.entries {
-                    if let Some(digest) = hex_to_hash32(&v.hash_hex) {
-                        map.insert(k, (v.len, v.mtime_ns, digest));
-                    }
-                }
-                return map;
-            }
-        }
+    let ver = u16::from_le_bytes([raw[6], raw[7]]);
+    if ver != EDGE_CACHE_VERSION_V5 {
+        return EdgeCacheIndex::default();
     }
-    FastHashMap::default()
+    let count = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]) as usize;
+    let max_in_buf = (raw.len() - EDGE_CACHE_HEADER_LEN) / EDGE_CACHE_RECORD_LEN;
+    let take_cnt = count.min(max_in_buf).min(EDGE_CACHE_MAX_ENTRIES);
+    let mut records = Vec::with_capacity(take_cnt);
+    let mut sorted = true;
+    let mut prev_key = [0u8; 16];
+    let mut off = EDGE_CACHE_HEADER_LEN;
+    for idx in 0..take_cnt {
+        let rec_slice = &raw[off..off + EDGE_CACHE_RECORD_LEN];
+        let mut path_hash128 = [0u8; 16];
+        path_hash128.copy_from_slice(&rec_slice[..16]);
+        if idx > 0 && path_hash128 <= prev_key {
+            sorted = false;
+        }
+        prev_key = path_hash128;
+        let len = u64::from_le_bytes([
+            rec_slice[16],
+            rec_slice[17],
+            rec_slice[18],
+            rec_slice[19],
+            rec_slice[20],
+            rec_slice[21],
+            rec_slice[22],
+            rec_slice[23],
+        ]);
+        let mtime_ft = i64::from_le_bytes([
+            rec_slice[24],
+            rec_slice[25],
+            rec_slice[26],
+            rec_slice[27],
+            rec_slice[28],
+            rec_slice[29],
+            rec_slice[30],
+            rec_slice[31],
+        ]);
+        let mut edge_blake3 = [0u8; 32];
+        edge_blake3.copy_from_slice(&rec_slice[32..64]);
+        records.push(EdgeCacheRecord {
+            path_hash128,
+            len,
+            mtime_ft,
+            edge_blake3,
+        });
+        off += EDGE_CACHE_RECORD_LEN;
+    }
+    if !sorted {
+        records.sort_unstable_by_key(|r| r.path_hash128);
+        records.dedup_by_key(|r| r.path_hash128);
+    }
+    EdgeCacheIndex { records }
 }
 
 fn save_edge_cache(
     dir: Option<&Path>,
-    algo: DedupAlgo,
-    map: &FastHashMap<String, (u64, i64, [u8; 32])>,
-    live_keys: &FastHashSet<String>,
+    mut existing: Vec<EdgeCacheRecord>,
+    updates: Vec<EdgeCacheRecord>,
+    live_keys: &FastHashSet<[u8; 16]>,
 ) {
     let Some(d) = dir else {
         return;
     };
-    let prioritize_live = map.len() > EDGE_CACHE_MAX_ENTRIES;
-    let take_cnt = map.len().min(EDGE_CACHE_MAX_ENTRIES);
-    let mut raw = Vec::with_capacity(11 + take_cnt * 120);
-    raw.extend_from_slice(EDGE_CACHE_MAGIC);
-    raw.push(algo.tag());
-    let mut written = 0u32;
-    let cnt_pos = raw.len();
-    raw.extend_from_slice(&0u32.to_le_bytes());
-    let push_entry = |raw: &mut Vec<u8>,
-                      written: &mut u32,
-                      k: &str,
-                      len: u64,
-                      mtime_ft: i64,
-                      digest: &[u8; 32]| {
-        let kb = k.as_bytes();
-        let Ok(plen) = u32::try_from(kb.len()) else {
-            return;
-        };
-        raw.extend_from_slice(&len.to_le_bytes());
-        raw.extend_from_slice(&mtime_ft.to_le_bytes());
-        raw.extend_from_slice(digest);
-        raw.extend_from_slice(&plen.to_le_bytes());
-        raw.extend_from_slice(kb);
-        *written += 1;
+    // Merge updates over existing: reverse existing order is avoided by tagging `existing` with rank 0 and `updates` with rank 1.
+    let mut tagged: Vec<(EdgeCacheRecord, u8)> =
+        Vec::with_capacity(existing.len().saturating_add(updates.len()));
+    for rec in existing.drain(..) {
+        tagged.push((rec, 0));
+    }
+    for rec in updates {
+        tagged.push((rec, 1));
+    }
+    tagged.sort_unstable_by(|a, b| a.0.path_hash128.cmp(&b.0.path_hash128).then(b.1.cmp(&a.1)));
+    tagged.dedup_by(|a, b| a.0.path_hash128 == b.0.path_hash128);
+
+    let mut merged: Vec<EdgeCacheRecord> = if tagged.len() > EDGE_CACHE_MAX_ENTRIES {
+        let mut live = Vec::with_capacity(EDGE_CACHE_MAX_ENTRIES);
+        let mut stale = Vec::new();
+        for (rec, _) in tagged {
+            if live_keys.contains(&rec.path_hash128) {
+                if live.len() < EDGE_CACHE_MAX_ENTRIES {
+                    live.push(rec);
+                }
+            } else {
+                stale.push(rec);
+            }
+        }
+        let rem = EDGE_CACHE_MAX_ENTRIES.saturating_sub(live.len());
+        live.extend(stale.into_iter().take(rem));
+        live.sort_unstable_by_key(|r| r.path_hash128);
+        live
+    } else {
+        tagged.into_iter().map(|(r, _)| r).collect()
     };
-    for (k, &(len, mtime_ft, ref digest)) in map {
-        if written as usize >= EDGE_CACHE_MAX_ENTRIES {
-            break;
-        }
-        if !prioritize_live || live_keys.contains(k) {
-            push_entry(&mut raw, &mut written, k, len, mtime_ft, digest);
-        }
+
+    if merged.len() > EDGE_CACHE_MAX_ENTRIES {
+        merged.truncate(EDGE_CACHE_MAX_ENTRIES);
     }
-    if prioritize_live && (written as usize) < EDGE_CACHE_MAX_ENTRIES {
-        for (k, &(len, mtime_ft, ref digest)) in map {
-            if written as usize >= EDGE_CACHE_MAX_ENTRIES {
-                break;
-            }
-            if !live_keys.contains(k) {
-                push_entry(&mut raw, &mut written, k, len, mtime_ft, digest);
-            }
-        }
+    let mut raw = Vec::with_capacity(EDGE_CACHE_HEADER_LEN + merged.len() * EDGE_CACHE_RECORD_LEN);
+    raw.extend_from_slice(EDGE_CACHE_MAGIC_V5);
+    raw.extend_from_slice(&EDGE_CACHE_VERSION_V5.to_le_bytes());
+    raw.extend_from_slice(&(merged.len() as u64).to_le_bytes());
+    raw.resize(EDGE_CACHE_HEADER_LEN, 0);
+    for r in &merged {
+        raw.extend_from_slice(&r.path_hash128);
+        raw.extend_from_slice(&r.len.to_le_bytes());
+        raw.extend_from_slice(&r.mtime_ft.to_le_bytes());
+        raw.extend_from_slice(&r.edge_blake3);
     }
-    raw[cnt_pos..cnt_pos + 4].copy_from_slice(&written.to_le_bytes());
-    let target = d.join(edge_cache_file_name(algo));
+    let target = d.join(EDGE_CACHE_FILE_BLAKE3);
     let _ = maint_core::sync::write_atomic_bytes(&target, &raw);
 }
 
-fn hash_slice_with(bytes: &[u8], algo: DedupAlgo) -> [u8; 32] {
-    match algo {
-        DedupAlgo::Blake3 => *blake3::hash(bytes).as_bytes(),
-        DedupAlgo::Sha256 => sha256_bytes_raw(bytes),
+#[doc(hidden)]
+#[must_use]
+pub fn bench_mded05_lookup(entry_count: usize, queries: usize) -> usize {
+    let mut records = Vec::with_capacity(entry_count);
+    for i in 0..entry_count {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        records.push(EdgeCacheRecord {
+            path_hash128: key,
+            len: 4096 + i as u64,
+            mtime_ft: 100,
+            edge_blake3: [0xABu8; 32],
+        });
     }
+    let idx = EdgeCacheIndex { records };
+    let mut hits = 0usize;
+    let span = entry_count.max(1);
+    for q in 0..queries {
+        let mut needle = [0u8; 16];
+        needle[..8].copy_from_slice(&(((q * 7919) % span) as u64).to_be_bytes());
+        if idx.lookup(needle).is_some() {
+            hits += 1;
+        }
+    }
+    hits
 }
 
-fn hash_file_stream_with(
-    path: &Path,
-    len: u64,
-    attributes: u32,
-    algo: DedupAlgo,
-) -> std::io::Result<[u8; 32]> {
+fn hash_file_stream_blake3(path: &Path, len: u64, attributes: u32) -> std::io::Result<[u8; 32]> {
     let f = open_file_sequential_read(path)?;
     if (attributes & maint_win32::constants::FILE_ATTR_SPARSE_U32) != 0 && len > 0 {
         if let Some(ranges) = query_file_allocated_ranges(path, len) {
-            return hash_reader_with(SparseAllocatedReader::new(f, len, ranges), algo);
+            return hash_reader_blake3(SparseAllocatedReader::new(f, len, ranges));
         }
     }
-    hash_reader_with(f, algo)
+    hash_reader_blake3(f)
 }
 
-fn hash_reader_with<R: Read>(mut reader: R, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
-    match algo {
-        DedupAlgo::Sha256 => sha256_reader_raw(reader).map(|(d, _)| d),
-        DedupAlgo::Blake3 => {
-            let mut hasher = blake3::Hasher::new();
-            let mut buf = maint_core::global_io_buffer_pool().acquire();
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            Ok(*hasher.finalize().as_bytes())
+fn hash_reader_blake3<R: Read>(mut reader: R) -> std::io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = maint_core::global_io_buffer_pool().acquire();
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&buf[..n]);
     }
+    Ok(*hasher.finalize().as_bytes())
 }
 
 struct SparseAllocatedReader<R> {
@@ -486,13 +470,13 @@ fn read_chunk_full<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<u
     Ok(filled)
 }
 
-fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<[u8; 32]> {
+fn partial_hash_blake3(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
     let mut f = open_file_sequential_read(path)?;
     if len <= TRIPLE_EDGE_LIMIT {
         let mut buf = [0u8; EDGE_WINDOW * 3];
         let want = (len as usize).min(buf.len());
         let read = read_chunk_full(&mut f, &mut buf[..want])?;
-        return Ok(hash_slice_with(&buf[..read], algo));
+        return Ok(*blake3::hash(&buf[..read]).as_bytes());
     }
     let mut buf = [0u8; 8 + EDGE_WINDOW * 3];
     buf[..8].copy_from_slice(&len.to_le_bytes());
@@ -506,7 +490,7 @@ fn partial_hash_file(path: &Path, len: u64, algo: DedupAlgo) -> std::io::Result<
         &mut f,
         &mut buf[8 + n_head + n_mid..8 + n_head + n_mid + EDGE_WINDOW],
     )?;
-    Ok(hash_slice_with(&buf[..8 + n_head + n_mid + n_tail], algo))
+    Ok(*blake3::hash(&buf[..8 + n_head + n_mid + n_tail]).as_bytes())
 }
 
 fn is_excluded_dedup_dir(name: &str) -> bool {
@@ -515,9 +499,9 @@ fn is_excluded_dedup_dir(name: &str) -> bool {
         || name.eq_ignore_ascii_case("system volume information")
 }
 
-/// 3-stage duplicate detection (`Size -> 4 KiB Head+Tail Partial Hash -> Full BLAKE3/SHA-256`)
+/// 3-stage duplicate detection (`Size -> 4 KiB Head+Mid+Tail Partial Hash -> Full BLAKE3`)
 /// backed by work-stealing `FileIdBothDirectoryInfo` traversal, `PathTrieArena` prefix compression,
-/// flat collision partitioning, optional HDD LBA ordering, and typestate ReFS block cloning.
+/// sorted fixed-stride `MDED05` binary search index, optional HDD LBA ordering, and typestate ReFS/NTFS linking.
 pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let hw = crate::compute_guard::evaluate_hardware_guard(
         &policy.hardware_guard,
@@ -769,7 +753,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     // Stage 1: Flat-sort duplicate size buckets (`partition_duplicates_by`).
     let size_groups = partition_duplicates_by(candidates, |c| Some(c.len));
     let size_buckets = size_groups.len();
-    let mut size_candidates: Vec<(FileCandidate, PathBuf, String)> = Vec::new();
+    let mut size_candidates: Vec<(FileCandidate, PathBuf, [u8; 16])> = Vec::new();
     let mut path_scratch = String::with_capacity(128);
     let mut sym_scratch: Vec<SymId> = Vec::with_capacity(16);
     for (_, grp) in size_groups {
@@ -785,8 +769,8 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                         .min(cand.len);
                 }
             }
-            let key_low = path_scratch.to_ascii_lowercase();
-            size_candidates.push((cand, pb, key_low));
+            let key_hash = hash_path_lower128(&pb);
+            size_candidates.push((cand, pb, key_hash));
         }
     }
 
@@ -808,7 +792,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         attributes: u32,
         path: PathBuf,
         mtime_ft: i64,
-        key_low: String,
+        key_hash: [u8; 16],
         lcn: u64,
     }
     struct Stage2Hashed {
@@ -819,7 +803,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         ph: [u8; 32],
         path: PathBuf,
         mtime_ft: i64,
-        key_low: String,
+        key_hash: [u8; 16],
         lcn: u64,
     }
     struct PartialCandidate {
@@ -831,20 +815,20 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         attributes: u32,
         known_full: Option<[u8; 32]>,
     }
-    // Stage 2: Parallel 4 KiB head+mid+tail partial hash + per-algo compact binary edge cache.
-    let mut edge_cache = load_edge_cache(opts.cache_dir.as_deref(), opts.algo);
+    // Stage 2: Parallel 4 KiB head+mid+tail partial hash + sorted fixed-stride `MDED05` binary search index.
+    let edge_cache = load_edge_cache(opts.cache_dir.as_deref());
     let mut cached_hits: Vec<Stage2Entry> = Vec::with_capacity(size_candidates.len());
     let mut to_hash: Vec<Stage2Job> = Vec::new();
-    let mut live_keys: FastHashSet<String> = FastHashSet::with_capacity_and_hasher(
+    let mut live_keys: FastHashSet<[u8; 16]> = FastHashSet::with_capacity_and_hasher(
         size_candidates.len().min(65_536),
         Default::default(),
     );
-    for (cand, pb, key_low) in size_candidates {
+    for (cand, pb, key_hash) in size_candidates {
         if opts.cache_dir.is_some() {
-            live_keys.insert(key_low.clone());
+            live_keys.insert(key_hash);
         }
         let mtime_ft = cand.write_ft.min(i64::MAX as u64) as i64;
-        if let Some(&(c_len, c_mt, c_hash)) = edge_cache.get(&key_low) {
+        if let Some((c_len, c_mt, c_hash)) = edge_cache.lookup(key_hash) {
             if c_len == cand.len && c_mt == mtime_ft {
                 cached_hits.push(Stage2Entry {
                     len: cand.len,
@@ -870,15 +854,15 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             attributes: cand.attributes,
             path: pb,
             mtime_ft,
-            key_low,
+            key_hash,
             lcn,
         });
     }
     if is_hdd && to_hash.len() > 1 {
-        to_hash.sort_unstable_by(|a, b| a.lcn.cmp(&b.lcn).then_with(|| a.key_low.cmp(&b.key_low)));
+        to_hash.sort_unstable_by(|a, b| a.lcn.cmp(&b.lcn).then_with(|| a.path.cmp(&b.path)));
     } else if to_hash.len() > 1 {
-        // Group SSD I/O by physical volume/prefix order for page-cache locality.
-        to_hash.sort_unstable_by(|a, b| a.key_low.cmp(&b.key_low));
+        // Group SSD I/O by physical path/prefix order for page-cache locality.
+        to_hash.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
 
     let io_threads = if is_hdd {
@@ -886,13 +870,12 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     } else {
         hw.effective_threads
     };
-    let algo = opts.algo;
     let fresh_hits: Vec<Stage2Hashed> =
         crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             to_hash
                 .into_par_iter()
                 .filter_map(|job| {
-                    let ph = partial_hash_file(&job.path, job.len, algo).ok()?;
+                    let ph = partial_hash_blake3(&job.path, job.len).ok()?;
                     Some(Stage2Hashed {
                         len: job.len,
                         alloc_bytes: job.alloc_bytes,
@@ -901,16 +884,22 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                         ph,
                         path: job.path,
                         mtime_ft: job.mtime_ft,
-                        key_low: job.key_low,
+                        key_hash: job.key_hash,
                         lcn: job.lcn,
                     })
                 })
                 .collect()
         });
     let cache_dirty = !fresh_hits.is_empty() && opts.cache_dir.is_some();
+    let mut cache_updates = Vec::with_capacity(fresh_hits.len());
     for h in fresh_hits {
         if opts.cache_dir.is_some() {
-            edge_cache.insert(h.key_low, (h.len, h.mtime_ft, h.ph));
+            cache_updates.push(EdgeCacheRecord {
+                path_hash128: h.key_hash,
+                len: h.len,
+                mtime_ft: h.mtime_ft,
+                edge_blake3: h.ph,
+            });
         }
         cached_hits.push(Stage2Entry {
             len: h.len,
@@ -923,7 +912,12 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         });
     }
     if cache_dirty {
-        save_edge_cache(opts.cache_dir.as_deref(), algo, &edge_cache, &live_keys);
+        save_edge_cache(
+            opts.cache_dir.as_deref(),
+            edge_cache.records,
+            cache_updates,
+            &live_keys,
+        );
     }
 
     type PartialVal = (PathBuf, u64, u64, u64, u32);
@@ -979,7 +973,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 .filter_map(|c| {
                     let digest = match c.known_full {
                         Some(d) => d,
-                        None => hash_file_stream_with(&c.path, c.len, c.attributes, algo).ok()?,
+                        None => hash_file_stream_blake3(&c.path, c.len, c.attributes).ok()?,
                     };
                     Some(((c.len, digest), (c.path, c.alloc_bytes, c.write_ft)))
                 })
@@ -1133,7 +1127,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         let hex_buf = hash32_to_hex(&digest_raw);
         groups.push(DedupGroup {
             digest: hex_buf,
-            digest_algo: algo.as_str().to_owned(),
+            digest_algo: "blake3".to_owned(),
             file_bytes,
             reclaimable_bytes: grp_recl,
             paths: group_paths,
@@ -1153,7 +1147,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     Ok(DedupReport {
         ok: true,
         root: opts.root.display().to_string(),
-        digest_algo: algo.as_str().to_owned(),
+        digest_algo: "blake3".to_owned(),
         scan_backend_used: scan_backend_used.to_owned(),
         lba_ordered: is_hdd,
         is_refs_volume: is_refs,
@@ -1254,7 +1248,6 @@ mod tests {
                 refs_clone: false,
                 dry_run: true,
                 cache_dir: Some(cache_dir.clone()),
-                algo: DedupAlgo::Blake3,
                 ..Default::default()
             },
         );
@@ -1263,28 +1256,16 @@ mod tests {
             assert_eq!(r2.duplicate_files, 1);
             assert_eq!(r2.digest_algo, "blake3");
         }
-
-        let rep_sha = run_dedup(
-            &pol,
-            &DedupOpts {
-                root: root.to_path_buf(),
-                min_kb: 64,
-                refs_clone: false,
-                dry_run: true,
-                cache_dir: Some(cache_dir.clone()),
-                algo: DedupAlgo::Sha256,
-                ..Default::default()
-            },
-        );
-        assert!(rep_sha.is_ok());
-        if let Ok(rs) = rep_sha {
-            assert_eq!(rs.duplicate_files, 1);
-            assert_eq!(rs.digest_algo, "sha256");
-            assert_eq!(rs.groups[0].digest_algo, "sha256");
-            assert_eq!(rs.groups[0].digest.len(), 64);
-        }
         assert!(cache_dir.join(EDGE_CACHE_FILE_BLAKE3).is_file());
-        assert!(cache_dir.join(EDGE_CACHE_FILE_SHA256).is_file());
+
+        // Verify MDED05 header magic & sorted 64B records directly on disk.
+        let raw_cache = fs::read(cache_dir.join(EDGE_CACHE_FILE_BLAKE3)).unwrap_or_default();
+        assert!(raw_cache.len() >= EDGE_CACHE_HEADER_LEN + EDGE_CACHE_RECORD_LEN);
+        assert_eq!(&raw_cache[..6], b"MDED05");
+        assert_eq!(
+            (raw_cache.len() - EDGE_CACHE_HEADER_LEN) % EDGE_CACHE_RECORD_LEN,
+            0
+        );
 
         if !maint_win32::is_refs_volume_path(root) {
             let link_rep = run_dedup(
@@ -1322,8 +1303,8 @@ mod tests {
         assert!(fs::write(&p_b, &b).is_ok());
         assert!(fs::write(&p_small, vec![0x33u8; 10 * 1024]).is_ok());
 
-        let h_a = partial_hash_file(&p_a, len as u64, DedupAlgo::Blake3);
-        let h_b = partial_hash_file(&p_b, len as u64, DedupAlgo::Blake3);
+        let h_a = partial_hash_blake3(&p_a, len as u64);
+        let h_b = partial_hash_blake3(&p_b, len as u64);
         assert!(h_a.is_ok() && h_b.is_ok());
         assert_ne!(
             h_a.ok(),
@@ -1331,12 +1312,52 @@ mod tests {
             "3-point edge sample must differentiate mid block"
         );
 
-        let ph_small = partial_hash_file(&p_small, 10 * 1024, DedupAlgo::Blake3);
-        let full_small = hash_file_stream_with(&p_small, 10 * 1024, 0, DedupAlgo::Blake3);
+        let ph_small = partial_hash_blake3(&p_small, 10 * 1024);
+        let full_small = hash_file_stream_blake3(&p_small, 10 * 1024, 0);
         assert_eq!(
             ph_small.ok(),
             full_small.ok(),
             "<=12KiB must match full stream hash"
         );
+    }
+
+    #[test]
+    fn mded05_binary_search_roundtrip_overwrites_and_bounds_entries() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let k1 = hash_path_lower128(Path::new(r"C:\Alpha\One.bin"));
+        let k2 = hash_path_lower128(Path::new(r"c:\alpha\one.bin"));
+        assert_eq!(k1, k2, "path key hash must normalize ASCII case");
+        let k3 = hash_path_lower128(Path::new(r"C:\Alpha\Two.bin"));
+        let mut live = FastHashSet::default();
+        live.insert(k1);
+        save_edge_cache(
+            Some(td.path()),
+            vec![EdgeCacheRecord {
+                path_hash128: k1,
+                len: 100,
+                mtime_ft: 10,
+                edge_blake3: [1u8; 32],
+            }],
+            vec![
+                EdgeCacheRecord {
+                    path_hash128: k1,
+                    len: 200,
+                    mtime_ft: 20,
+                    edge_blake3: [2u8; 32],
+                },
+                EdgeCacheRecord {
+                    path_hash128: k3,
+                    len: 300,
+                    mtime_ft: 30,
+                    edge_blake3: [3u8; 32],
+                },
+            ],
+            &live,
+        );
+        let idx = load_edge_cache(Some(td.path()));
+        assert_eq!(idx.lookup(k1), Some((200, 20, [2u8; 32])));
+        assert_eq!(idx.lookup(k3), Some((300, 30, [3u8; 32])));
     }
 }

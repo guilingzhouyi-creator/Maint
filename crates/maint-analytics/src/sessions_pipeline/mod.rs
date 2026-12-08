@@ -41,7 +41,7 @@ use maint_core::config::catalog::{
     RULE_SESSION_LOGS_CHUNKS, RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD,
     RULE_SESSION_SYSGEN_SHARDS, RULE_SESSION_TRANSCRIPT_FULL,
 };
-use maint_core::config::{GeminiGovCfg, OutPaths, Policy, SubAgentGcCfg};
+use maint_core::config::{AgentStorageGovCfg, OutPaths, Policy, SubAgentGcCfg};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
@@ -68,7 +68,7 @@ pub struct UnifiedPipelineOpts<'a> {
     pub mode: &'a str,
     pub home: &'a Path,
     pub out_dir: &'a Path,
-    pub policy_cfg: &'a GeminiGovCfg,
+    pub policy_cfg: &'a AgentStorageGovCfg,
     pub main_dir: Option<&'a Path>,
     pub policy: Option<&'a Policy>,
     pub skip_magpie: bool,
@@ -1319,7 +1319,7 @@ pub fn run_session_lifecycle_tick(
                 mode: pipeline_mode,
                 home: opts.home,
                 out_dir: opts.out_dir,
-                policy_cfg: &opts.policy.gemini_governance,
+                policy_cfg: &opts.policy.agent_storage_governance,
                 main_dir: Some(opts.main_dir),
                 policy: Some(opts.policy),
                 skip_magpie: opts.skip_magpie,

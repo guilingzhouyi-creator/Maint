@@ -8,7 +8,7 @@ use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
     query_system_memory_lists, snapshot_processes_soa, CpuHwInfo, MemCacheDelta, OsMemoryQuick,
-    PdhSampler, PerfSnapshot, ProcessTableSoA, SystemMemoryListStats, WinProcessInfo,
+    PdhSampler, PerfSnapshot, ProcessTableSoA, SystemMemoryListStats,
 };
 use maint_win32::nvml::{query_nvidia_nvml, NvidiaTelemetry};
 use maint_win32::query_video_adapters_fast;
@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 /// Raw + sampled hardware and PDH counter snapshot collected concurrently.
 pub(super) struct HardwareSample {
     pub procs_soa: ProcessTableSoA,
-    pub procs: Vec<WinProcessInfo>,
     pub cpu_hw: CpuHwInfo,
     pub adapters_v: Vec<VideoAdapterStatus>,
     pub phys_disks: Vec<PhysicalDiskHealth>,
@@ -191,10 +190,8 @@ pub(super) fn collect_hardware_telemetry(
     };
     let metrics = compute_cpu_disk_metrics(probe.t0.as_ref(), probe.t1.as_ref(), &probe.cpu_hw);
 
-    let procs = probe.procs_soa.to_win_process_infos();
     Ok(HardwareSample {
         procs_soa: probe.procs_soa,
-        procs,
         cpu_hw: probe.cpu_hw,
         adapters_v: probe.adapters_v,
         phys_disks: probe.phys_disks,

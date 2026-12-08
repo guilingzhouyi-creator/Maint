@@ -27,10 +27,13 @@
 
 请**勿**在公开 GitHub Issue 中披露尚未修复的安全漏洞细节。
 
-如发现提权越界、路径穿越或 `PathPrefixTrie` 绕过、`UacPlan` 白名单缺陷、敏感信息泄露或 Win32 FFI 内存安全隐患，请通过 **GitHub Security Advisories** 私密提交（或先建空 Issue 请求私密沟通渠道）。报告时建议提供：
+如发现提权越界、路径穿越或 `PathPrefixTrie` 绕过、`UacPlan` 白名单缺陷、敏感信息泄露或 Win32 FFI 内存安全隐患，请通过 [GitHub Security Advisories](https://github.com/guilingzhouyi-creator/Maint/security/advisories/new) 私密提交（已发布公告见 [Maint 安全公告](https://github.com/guilingzhouyi-creator/Maint/security/advisories)）。报告时建议提供：
 
 - 受影响的 crate/子命令、commit 哈希或 `vX.Y.Z` 版本号
 - Windows 系统版本及复现进程完整性级别（`Medium` / `High`）
 - 最小可复现命令与预期/实测退出码或行为偏差
 
-涉及权限边界与破坏性操作防护的确认缺陷将获得最高优先级响应。
+### 响应时效与协调披露原则
+
+- **初步响应**：收到私密报告后 **72 小时内** 在 Advisory 线程确认受理。
+- **修复与披露周期**：涉及 Dual-IL 权限边界或 `PathPrefixTrie` / `UacPlan` 防线的确认缺陷将优先修复，并在发布补丁或 **90 天** 协调披露期内同步公布。

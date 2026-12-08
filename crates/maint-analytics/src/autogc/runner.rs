@@ -23,14 +23,14 @@ use maint_core::config::catalog::{
 };
 use maint_core::config::{or_pos_f64, or_pos_usize, AutoGcCfg, Policy};
 use maint_core::error::Result;
-use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
+use maint_core::logging::{new_op_id, LogLevel, MaintEvent, MaintEventMeta};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, query_drive_free_gb, query_fixed_volumes,
 };
-use maint_win32::memory_pdh::{query_power_and_idle_status, round_n, snapshot_process_names};
-use maint_win32::os_env::write_maint_event;
+use maint_win32::memory_pdh::{query_power_and_idle_status, round_n, snapshot_processes_soa};
+use maint_win32::os_env::{write_maint_event, write_maint_event_meta};
 use maint_win32::sync::NamedMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -438,11 +438,7 @@ fn run_auto_gc_inner(
     mode_str: &str,
     lock_wait_ms: u64,
 ) -> Result<AutoGcReport> {
-    let log_file = log_dir.join(format!(
-        "auto-gc-{}.log",
-        maint_core::utc_compact_iso_stamp()
-    ));
-    let _ = write_atomic_utf8(&log_file, "");
+    let log_file = log_dir.join(maint_core::config::catalog::FILE_AUTOGC_ROTATING_LOG);
 
     let home_str = std::env::var("USERPROFILE").unwrap_or_default();
     let home = PathBuf::from(&home_str);
@@ -452,14 +448,14 @@ fn run_auto_gc_inner(
     let dev_drv_opt = policy.resolved_dev_drive_prefix();
     let dev_tag = dev_drv_opt.as_deref().unwrap_or("DevDrive");
 
-    let procs = snapshot_process_names();
-    let cargo_busy = procs.iter().any(|p| {
+    let procs = snapshot_processes_soa();
+    let cargo_busy = procs.any_name_lower(|nl| {
         matches!(
-            p.name_lower.trim_end_matches(".exe"),
+            nl.trim_end_matches(".exe"),
             "cargo" | "rustc" | "cargo-clippy" | "clippy-driver"
         )
     });
-    let ra_busy = procs.iter().any(|p| p.name_lower.contains("rust-analyzer"));
+    let ra_busy = procs.any_name_lower(|nl| nl.contains("rust-analyzer"));
 
     let vols = query_fixed_volumes();
     let c_free = dev_vol_free_from_list(&vols, &sys_drv)
@@ -1167,7 +1163,7 @@ fn run_auto_gc_inner(
         use maint_core::{ProbeProjection, RuleEvaluatorPort};
         let host_env = crate::clean_catalog::build_host_path_env(policy);
         let evaluator = HostRuleEvaluator::default();
-        let live_procs: FastHashSet<String> = procs.iter().map(|p| p.name_lower.clone()).collect();
+        let live_procs = procs.collect_running_names_lower();
         for ar in &policy.registered_autogc_paths {
             if !ar.enabled || ar.id.trim().is_empty() {
                 continue;
@@ -1189,7 +1185,7 @@ fn run_auto_gc_inner(
             let locked = ar
                 .lock_procs
                 .iter()
-                .any(|lp| live_procs.contains(&lp.to_ascii_lowercase()));
+                .any(|lp| live_procs.contains(lp.to_ascii_lowercase().as_str()));
             if let Ok(eval) =
                 evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &host_env, &|p| {
                     policy.is_protected_path(p)
@@ -1891,16 +1887,26 @@ fn run_auto_gc_inner(
         "mode={mode_str} watermarkAfter={watermark_after} watermarkBefore={watermark} reclaimedMb={:.1} pendingGb={}",
         total_reclaimed_mb, report.total_reclaimable_gb
     );
-    let _ = write_maint_event(MaintEvent {
-        out_dir: Some(out_dir),
-        main_dir: opts.main_dir,
-        component: "autogc",
-        event: "autogc_done",
-        message: &msg,
-        level: LogLevel::Info,
-        op_id,
-        data: None,
-    });
+    let outcome_str = if opts.dry_run { "dry_run" } else { "success" };
+    let dur_ms = sw.elapsed().as_millis() as u64;
+    let _ = write_maint_event_meta(
+        MaintEvent {
+            out_dir: Some(out_dir),
+            main_dir: opts.main_dir,
+            component: "autogc",
+            event: "autogc_done",
+            message: &msg,
+            level: LogLevel::Info,
+            op_id,
+            data: None,
+        },
+        MaintEventMeta {
+            domain: Some("disk_gc"),
+            outcome: Some(outcome_str),
+            duration_ms: Some(dur_ms),
+            ..Default::default()
+        },
+    );
 
     Ok(report)
 }

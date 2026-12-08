@@ -6,7 +6,7 @@ use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
 use maint_win32::filesystem_ntfs::get_physical_file_size;
-use maint_win32::memory_pdh::WinProcessInfo;
+use maint_win32::memory_pdh::ProcessTableSoA;
 use maint_win32::network_win::{
     discover_active_proxy_runtime, probe_proxy_hygiene, query_active_adapters, query_service_state,
     query_tcp_table, read_cascade_proxy_state, ActiveProxyRuntime, ProxyHygieneReport,
@@ -306,7 +306,7 @@ pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Va
 
 pub(super) fn build_network_section(
     policy: &Policy,
-    procs: &[WinProcessInfo],
+    procs: &ProcessTableSoA,
     out_dir: &Path,
 ) -> Result<Value> {
     let proxy_dir = policy.resolved_proxy_setup_dir();
@@ -396,20 +396,20 @@ pub(super) fn build_network_section(
         let run = matches!(st, WinServiceState::Running);
         (st, run)
     };
-    let pb_proc = procs.iter().any(|p| {
+    let pb_proc = procs.any_name_lower(|name_lower| {
         policy.network_profile.bridge_process_names.iter().any(|b| {
             let cl = b.trim().to_ascii_lowercase();
-            !cl.is_empty() && p.name_lower.contains(&cl)
+            !cl.is_empty() && name_lower.contains(&cl)
         })
     });
-    let clash_proc = procs.iter().any(|p| {
+    let clash_proc = procs.any_name_lower(|name_lower| {
         policy
             .network_profile
             .upstream_process_names
             .iter()
             .any(|u| {
                 let cl = u.trim().to_ascii_lowercase();
-                !cl.is_empty() && p.name_lower.contains(&cl)
+                !cl.is_empty() && name_lower.contains(&cl)
             })
     });
 

@@ -473,6 +473,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 component,
                 domain,
                 op_id,
+                trace_id,
                 no_external,
                 json_only,
             } => {
@@ -485,6 +486,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                         components: component,
                         domains: domain,
                         op_id: op_id.clone().unwrap_or_default(),
+                        trace_id: trace_id.unwrap_or_default(),
                         include_external: !no_external,
                     },
                 )?;
@@ -655,7 +657,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     mode: run_mode,
                     home: &home,
                     out_dir: &out_dir,
-                    policy_cfg: &policy.gemini_governance,
+                    policy_cfg: &policy.agent_storage_governance,
                     main_dir: Some(main_dir),
                     policy: Some(&policy),
                     skip_magpie,

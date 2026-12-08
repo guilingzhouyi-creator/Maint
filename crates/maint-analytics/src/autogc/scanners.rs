@@ -11,8 +11,8 @@ use maint_win32::filesystem_ntfs::{
 use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Evaluate Dev Drive watermark level against configured `gb` or volume-`pct` thresholds.
@@ -95,9 +95,9 @@ pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64
 }
 
 pub(super) fn append_gc_log(log_path: &Path, line: &str) {
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(f, "{} {line}", maint_core::now_iso_utc());
-    }
+    maint_core::logging::append_rotating_component_log(
+        log_path, "autogc", "INFO", line, 1_048_576, 5,
+    );
 }
 
 pub(super) fn scan_r_drive_breakdown_skip(

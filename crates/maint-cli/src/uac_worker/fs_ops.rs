@@ -3,7 +3,7 @@ use maint_analytics::gc::GcLedgerItem;
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
 use maint_core::error::{MaintError, Result};
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, remove_tree_safe};
-use maint_win32::memory_pdh::{round_n, snapshot_process_names, terminate_process_pid};
+use maint_win32::memory_pdh::{round_n, snapshot_processes_soa, terminate_process_pid};
 use maint_win32::network_win::ScopedServicePauseGuard;
 use maint_win32::win_tasks::{run_scheduled_task, stop_scheduled_task};
 use std::collections::BTreeMap;
@@ -211,7 +211,7 @@ fn autogc_lock_is_alive(out_dir: &Path) -> bool {
         .get("pid")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0) as u32;
-    pid > 4 && snapshot_process_names().iter().any(|pr| pr.pid == pid)
+    pid > 4 && snapshot_processes_soa().contains_pid(pid)
 }
 
 /// Gracefully signal stop events, respect active AutoGC lock within budget, stop tasks, and sweep leftovers.
@@ -277,10 +277,10 @@ pub(super) fn wait_stop_resident_daemons(
     let mut task_stopped_once = false;
     let mut terminated_once = false;
     for attempt in 0..max_attempts {
-        let procs = snapshot_process_names();
+        let procs = snapshot_processes_soa();
         let alive: Vec<u32> = procs
             .iter()
-            .filter(|p| maint_win32::canonical_daemon_bin_name(&p.name_lower).is_some())
+            .filter(|p| maint_win32::canonical_daemon_bin_name(p.name_lower).is_some())
             .filter(|p| {
                 let cmd = maint_win32::query_process_command_line(p.pid)
                     .unwrap_or_default()
@@ -350,9 +350,7 @@ pub(super) fn ensure_start_resident_daemons(
             }
             for _ in 0..probe_attempts {
                 std::thread::sleep(std::time::Duration::from_millis(probe_ms));
-                if snapshot_process_names()
-                    .iter()
-                    .any(|p| p.name_lower.trim_end_matches(".exe") == stem)
+                if snapshot_processes_soa().any_name_lower(|nl| nl.trim_end_matches(".exe") == stem)
                 {
                     alive = true;
                     break;

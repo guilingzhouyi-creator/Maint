@@ -20,7 +20,6 @@ use crate::ops_deploy::{run_deploy, run_releases_list, run_releases_show, Deploy
 #[cfg(feature = "dev-ops")]
 use crate::ops_git::{run_git_install_hooks, run_git_preflight, run_git_push, GitPushOpts};
 use crate::ops_manual::{run_manual_archive, run_manual_log, run_manual_snapshot};
-use crate::ops_migrate::run_migrate;
 #[cfg(feature = "dev-ops")]
 use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{
@@ -452,14 +451,12 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::VerifyProd {
             expect_daemons,
             expect_network_proxy,
-            allow_legacy_shims,
         } => {
             let rep = run_verify_prod(&VerifyProdOpts {
                 main_dir: main_dir.to_owned(),
                 out_dir_override,
                 expect_daemons,
                 expect_network_proxy,
-                allow_legacy_shims,
             })?;
             if g_fmt.is_some() || g_agent {
                 print_value(&rep, g_fmt, g_agent)?;
@@ -490,7 +487,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             git_commit_msg,
             include_devmem_bridge,
             optimize_dev_drive_defender,
-            cleanup_legacy_shims,
             install_tasks,
             include_elevated_tasks,
             with_statistics,
@@ -512,7 +508,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 git_commit_msg,
                 include_devmem_bridge,
                 optimize_dev_drive_defender,
-                cleanup_legacy_shims,
                 install_tasks,
                 include_elevated_tasks,
                 with_statistics,
@@ -789,10 +784,8 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     rep
                 }
                 ConfigCmd::Schema { target } => config_schema_summary(main_dir, target.as_deref())?,
-                ConfigCmd::SplitLocal {
-                    clean_legacy_backups,
-                } => {
-                    let rep = config_split_local(main_dir, clean_legacy_backups, g_dry, g_approve)?;
+                ConfigCmd::SplitLocal {} => {
+                    let rep = config_split_local(main_dir, g_dry, g_approve)?;
                     if rep
                         .get("persisted")
                         .and_then(Value::as_bool)
@@ -817,7 +810,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             ntfs_hardlink,
             mode,
             ignore_hw_guard,
-            algo,
             scan_backend,
         } => {
             let pol = policy_opt.unwrap_or_default();
@@ -864,7 +856,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     dry_run: eff_dry,
                     ignore_hw_guard,
                     cache_dir: Some(out_dir.join("state")),
-                    algo: maint_analytics::dedup::DedupAlgo::from_str_opt(Some(&algo)),
                     scan_backend: backend,
                     max_groups_reported: 50,
                 },
@@ -1041,21 +1032,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
         },
-        Cmd::Migrate { skip_tasks } => {
-            let rep = run_migrate(
-                home_res,
-                policy_opt.as_deref(),
-                out_dir_override.as_deref(),
-                None,
-                skip_tasks,
-                g_dry,
-                g_approve,
-            )?;
-            if !g_quiet {
-                print_value(&rep, g_fmt, g_agent)?;
-            }
-            Ok(if rep.ok { 0 } else { 1 })
-        }
         #[cfg(feature = "dev-ops")]
         Cmd::Compat { action } => {
             let fail_closed = matches!(action, CompatCmd::Gate);

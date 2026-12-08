@@ -23,6 +23,7 @@ pub mod sys_store_audit;
 pub mod tz_lookup;
 pub mod usn_journal;
 pub mod vhd_compact;
+pub mod win_event_log;
 pub mod win_tasks;
 pub mod wmi_storage;
 pub mod wof;
@@ -38,7 +39,7 @@ pub use daemon_rt::{
 };
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
-    ensure_doh_tick, ensure_doh_tick_with, remove_wsl_portproxy, remove_wsl_portproxy_with,
+    ensure_doh_tick_with, remove_wsl_portproxy, remove_wsl_portproxy_with,
     resolve_wsl_portproxy_listen_port, restore_dns_baseline, restore_dns_baseline_with,
     set_doh_resolver, set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohGuardReport,
     DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
@@ -71,31 +72,30 @@ pub use hw_guard::{
 };
 pub use lock_probe::{query_locking_processes, LockingProcessInfo};
 pub use memory_pdh::{
-    any_process_matches_ci, compute_mem_cache_delta, compute_proc_perf_deltas,
-    compute_proc_perf_deltas_soa, compute_top_io_rates, evaluate_low_priority_standby_rescue,
-    find_matching_process_pids_ci, is_pid_alive_fast, match_process_names_dual_ci,
-    purge_low_priority_standby_list, query_cpu_hardware_info, query_os_memory_quick,
-    query_pid_exe_path, query_power_and_idle_status, query_process_command_line,
-    query_system_memory_lists, query_visible_window_pids, read_kuser_interrupt_time_ms, round_n,
-    snapshot_proc_perf_baseline, snapshot_process_io_bytes, snapshot_process_names,
-    snapshot_processes, snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
+    any_process_matches_ci, compute_mem_cache_delta, compute_proc_perf_deltas_soa,
+    evaluate_low_priority_standby_rescue, find_matching_process_pids_ci, is_pid_alive_fast,
+    match_process_names_dual_ci, purge_low_priority_standby_list, query_cpu_hardware_info,
+    query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
+    query_process_command_line, query_system_memory_lists, query_visible_window_pids,
+    read_kuser_interrupt_time_ms, round_n, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
+    snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
     trim_process_working_set_measured, CpuHwInfo, DiskRawSample, MemCacheDelta, OsMemoryQuick,
     PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline, ProcPerfRates,
-    ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason, SystemMemoryListStats,
-    WinProcessInfo, WinProcessName,
+    ProcessRowRef, ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason,
+    SystemMemoryListStats,
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
     classify_tun_adapter_name, cleanup_cascade_proxy_artifacts, cleanup_dead_wininet_entries,
     discover_active_proxy_runtime, evaluate_proxy_hygiene, flush_dns_resolver_cache,
-    invalidate_winhttp_sessions, is_clash_gui_proc, is_http_proxy_connect_response,
-    is_known_proxy_process_lower, is_loopback_http_reachable, notify_wininet_proxy_changed,
-    parse_curlrc_loopback_proxy, parse_loopback_http_port, parse_loopback_proxy_port,
-    probe_dns_udp_server, probe_proxy_hygiene, probe_proxy_port_protocol, query_active_adapters,
-    query_best_ipv4_interface_index, query_default_routes, query_listening_port_set,
-    query_service_state, query_tcp_table, query_udp_v4_table, read_cascade_proxy_state,
-    set_interface_dns_servers, set_service_demand_start, set_winhttp_session_pool_max_entries,
-    socks5_http_get, start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
+    invalidate_winhttp_sessions, is_http_proxy_connect_response, is_known_proxy_process_lower,
+    is_loopback_http_reachable, notify_wininet_proxy_changed, parse_curlrc_loopback_proxy,
+    parse_loopback_http_port, parse_loopback_proxy_port, probe_dns_udp_server, probe_proxy_hygiene,
+    probe_proxy_port_protocol, query_active_adapters, query_best_ipv4_interface_index,
+    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
+    query_udp_v4_table, read_cascade_proxy_state, set_interface_dns_servers,
+    set_service_demand_start, set_winhttp_session_pool_max_entries, socks5_http_get,
+    start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
     test_doh_template_endpoint_for, test_http_proxy_connect, test_socks5_upstream,
     winhttp_download_to_file, winhttp_post_json, winhttp_request, winhttp_session_pool_stats,
     write_cascade_proxy_state, ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState,
@@ -113,7 +113,7 @@ pub use os_env::{
     fill_csprng_bytes, hidden_command, is_current_process_admin, metadata_is_reparse_or_symlink,
     resolve_known_folder_path, run_command_bounded, run_command_capture_bounded,
     run_command_in_bounded, run_hidden_capture, set_dir_modified, to_wide_nul, write_maint_event,
-    Win32PrivilegePort, WinKnownFolder, CREATE_NO_WINDOW_FLAG,
+    write_maint_event_meta, Win32PrivilegePort, WinKnownFolder, CREATE_NO_WINDOW_FLAG,
 };
 pub use pe_audit::{
     inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,
@@ -246,11 +246,9 @@ mod tests {
 
     #[test]
     fn process_snapshot_sees_current_pid_and_windows_paths() {
-        let procs = snapshot_processes(false);
+        let procs = snapshot_processes_soa();
         let me = std::process::id();
-        assert!(procs.iter().any(|p| p.pid == me));
-        let names = snapshot_process_names();
-        assert!(names.iter().any(|p| p.pid == me));
+        assert!(procs.contains_pid(me));
         let vols = query_fixed_volumes();
         assert!(vols.iter().any(|v| v.drive.eq_ignore_ascii_case("C:")));
     }
@@ -307,29 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_top_io_rates_ranks_delta_mb_per_sec() {
-        let mut pre = maint_core::FastHashMap::default();
-        pre.insert(10, 10 * 1_048_576);
-        pre.insert(20, 500 * 1_048_576);
-        let procs = vec![
-            WinProcessInfo {
-                pid: 10,
-                name: "rustc".to_owned(),
-                io_read_bytes: 35 * 1_048_576,
-                io_write_bytes: 0,
-                ..Default::default()
-            },
-            WinProcessInfo {
-                pid: 20,
-                name: "idle_huge_total".to_owned(),
-                io_read_bytes: 500 * 1_048_576,
-                io_write_bytes: 0,
-                ..Default::default()
-            },
-        ];
-        let rates = compute_top_io_rates(&pre, &procs, 0.5);
-        assert_eq!(rates, vec!["rustc#10:50MBs".to_owned()]);
-
+    fn compute_proc_perf_deltas_soa_ranks_delta_rates() {
         let mut pbase = maint_core::FastHashMap::default();
         pbase.insert(
             10u32,
@@ -339,21 +315,27 @@ mod tests {
                 io_bytes: 0,
             },
         );
-        let mut cur = vec![WinProcessInfo {
-            pid: 10,
-            name: "alpha.exe".to_owned(),
-            cpu_total_ms: 500.0,
-            page_faults: 1500,
-            io_read_bytes: 1_048_576,
-            gdi_objects: 350,
-            user_objects: 50,
-            ..Default::default()
-        }];
-        cur[0].io_write_bytes = 0;
-        let deltas = compute_proc_perf_deltas(&pbase, &cur, 1.0, 2);
+        let mut cur = ProcessTableSoA::with_capacity(2);
+        cur.pids.push(10);
+        cur.ppids.push(1);
+        cur.names
+            .push(maint_core::CompactName::from_str_slice("alpha"));
+        cur.names_lower
+            .push(maint_core::CompactName::from_str_slice("alpha.exe"));
+        cur.private_kb.push(1024);
+        cur.working_set_kb.push(1024);
+        cur.peak_ws_kb.push(1024);
+        cur.handle_counts.push(10);
+        cur.threads.push(1);
+        cur.page_faults.push(1500);
+        cur.create_filetime_100ns.push(0);
+        cur.cpu_total_ms.push(500.0);
+        cur.io_read_bytes.push(1_048_576);
+        cur.io_write_bytes.push(0);
+        let empty_io = maint_core::FastHashMap::default();
+        let deltas = compute_proc_perf_deltas_soa(&pbase, &cur, &empty_io, 1.0, 2);
         assert_eq!(deltas.top_io3, vec!["alpha#10:1MBs"]);
         assert_eq!(deltas.top_cpu3, vec!["alpha#10:20%"]);
         assert_eq!(deltas.top_faults3, vec!["alpha#10:1000/s"]);
-        assert_eq!(deltas.top_gui3, vec!["alpha#10:G350+U50"]);
     }
 }

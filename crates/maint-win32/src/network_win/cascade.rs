@@ -17,7 +17,10 @@ use crate::tz_lookup::{
 };
 use maint_core::config::catalog::{FILE_CURRENT_TZ_IANA, REL_ENV_TZ_BASELINE, REL_TZ_SYNC_REQUEST};
 use maint_core::config::{LocaleTriplet, ProxyTransportKind};
-use maint_core::logging::{append_rotating_component_log, new_op_id, LogLevel, MaintEvent};
+use maint_core::logging::{
+    append_rotating_component_lines_with, append_rotating_component_log, new_op_id,
+    AppendComponentLogOpts, LogLevel, MaintEvent,
+};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{dedup_semicolon_list, now_iso_utc, parse_geoip_json, ExitInfo};
 use serde_json::{json, Value};
@@ -44,6 +47,28 @@ pub fn append_user_log_cfg(
         msg,
         rotate_bytes,
         keep_files,
+    );
+}
+
+/// Write guarded, redacted, `LoggingPolicy`-bound `maintd-user` log entry with optional `WARN+` central mirroring.
+pub fn append_user_log_for_home(
+    main_dir: &Path,
+    out_dir: Option<&Path>,
+    log_path: &Path,
+    level: &str,
+    msg: &str,
+) {
+    append_rotating_component_lines_with(
+        AppendComponentLogOpts {
+            main_dir,
+            out_dir,
+            log_path,
+            component: "maintd-user",
+            level,
+            msgs: std::iter::once(msg),
+            elevated: false,
+        },
+        &crate::sync::Win32LockPort,
     );
 }
 

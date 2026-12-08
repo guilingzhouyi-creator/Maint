@@ -3,8 +3,11 @@ use crate::constants::{
     REG_NLS_CODEPAGE_SUBKEY,
 };
 use crate::sync::Win32LockPort;
+use maint_core::config::catalog;
 use maint_core::error::Result;
-use maint_core::logging::{write_maint_event_with, MaintEvent};
+use maint_core::logging::{
+    current_trace_context, write_maint_event_meta_with, MaintEvent, MaintEventMeta,
+};
 use maint_core::pal::PrivilegePort;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -186,11 +189,18 @@ pub fn with_wide_nul<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
     f(stack.as_ptr())
 }
 
-/// Construct a `std::process::Command` pre-configured with `CREATE_NO_WINDOW` (`0x0800_0000`).
+/// Construct a `std::process::Command` pre-configured with `CREATE_NO_WINDOW` (`0x0800_0000`) and causal trace propagation.
 #[must_use]
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    let trace_ctx = current_trace_context();
+    if let Some(ref tid) = trace_ctx.trace_id {
+        cmd.env(catalog::ENV_MAINT_TRACE_ID, tid);
+    }
+    if let Some(ref pid) = trace_ctx.parent_op_id {
+        cmd.env(catalog::ENV_MAINT_PARENT_OP_ID, pid);
+    }
     cmd
 }
 
@@ -545,7 +555,24 @@ impl PrivilegePort for Win32PrivilegePort {
 
 /// Append a redacted JSONL + aligned text event guarded by Win32 `CentralLog` named mutex.
 pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
-    write_maint_event_with(ev, &Win32LockPort, is_current_process_admin())
+    write_maint_event_meta(ev, MaintEventMeta::default())
+}
+
+/// Append a causal-enriched structured JSONL + aligned text event and opt-in Win32 Event Log mirror.
+pub fn write_maint_event_meta(ev: MaintEvent<'_>, meta: MaintEventMeta<'_>) -> Result<()> {
+    let cfg = maint_core::cached_logging_policy(ev.main_dir);
+    write_maint_event_meta_with(ev, meta, &Win32LockPort, is_current_process_admin())?;
+    if cfg.win_event_log.enabled {
+        crate::win_event_log::maybe_emit_win_event(
+            &cfg.win_event_log,
+            ev.component,
+            ev.event,
+            ev.level,
+            ev.op_id,
+            ev.message,
+        );
+    }
+    Ok(())
 }
 
 /// Fill `out` with cryptographically strong random bytes via Win32 `BCryptGenRandom`.

@@ -9,7 +9,7 @@ pub use common::{
     ensure_wsl_portproxy_with, remove_wsl_portproxy, remove_wsl_portproxy_with,
     resolve_wsl_portproxy_listen_port, DnsAppliedState, DnsBaseline, DohGuardReport, RegPolicyVal,
 };
-pub use guard::{ensure_doh_tick, ensure_doh_tick_with};
+pub use guard::ensure_doh_tick_with;
 pub use resolver::{
     restore_dns_baseline, restore_dns_baseline_with, set_doh_resolver, set_doh_resolver_with,
     DohApplyOpts, DohRestoreOpts,

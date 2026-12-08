@@ -696,7 +696,7 @@ pub(super) fn handle_maint_extensions(
                 "sessionGovernance": current_pol.session_governance,
                 "sessionAutoLifecycle": current_pol.session_governance.auto_lifecycle,
                 "subagentGc": current_pol.session_governance.subagent_gc,
-                "geminiGovernance": current_pol.gemini_governance,
+                "agentStorageGovernance": current_pol.agent_storage_governance,
                 "telemetryDigest": current_pol.telemetry_digest,
             },
             "detectedPreset": current_pol.session_governance.detected_lifecycle_preset(),
@@ -720,7 +720,7 @@ pub(super) fn handle_maint_extensions(
                 "subagentGc": current_pol.session_governance.subagent_gc,
                 "adapterOverrides": current_pol.session_governance.adapter_overrides,
                 "effectiveAdapters": effective_adapters,
-                "geminiGovernance": current_pol.gemini_governance,
+                "agentStorageGovernance": current_pol.agent_storage_governance,
                 "devMemorySync": current_pol.dev_memory_sync,
                 "memoryBridge": current_pol.memory_bridge,
             }))
@@ -1300,16 +1300,17 @@ pub(super) fn handle_maint_extensions(
                                     .map_err(MaintError::from)?,
                             ));
                         }
-                        "gemini_governance" => {
-                            let next: maint_core::config::GeminiGovCfg = merge_typed_component(
-                                &simulated.gemini_governance,
-                                cfg_val,
-                                merge_objects,
-                            )?;
-                            simulated.gemini_governance = next;
+                        "agent_storage_governance" => {
+                            let next: maint_core::config::AgentStorageGovCfg =
+                                merge_typed_component(
+                                    &simulated.agent_storage_governance,
+                                    cfg_val,
+                                    merge_objects,
+                                )?;
+                            simulated.agent_storage_governance = next;
                             overlay_patches.push((
-                                "gemini_governance",
-                                serde_json::to_value(&simulated.gemini_governance)
+                                "agent_storage_governance",
+                                serde_json::to_value(&simulated.agent_storage_governance)
                                     .map_err(MaintError::from)?,
                             ));
                         }

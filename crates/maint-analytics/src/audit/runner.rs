@@ -198,7 +198,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         r_free,
         dev_drv_prefix: dev_drv_prefix.as_deref(),
         volumes: &volumes,
-        procs: &hw.procs,
+        procs: &hw.procs_soa,
         is_focused_domain,
     });
     let cleanable_gb = val_f64(&findings_sum.totals, "cleanableGb").unwrap_or(0.0);
@@ -234,7 +234,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         )
     };
     let net_val = if matches!(opts.scope, AuditScope::Full | AuditScope::Network) {
-        Some(build_network_section(&policy, &hw.procs, &out_dir)?)
+        Some(build_network_section(&policy, &hw.procs_soa, &out_dir)?)
     } else if opts.scope == AuditScope::Quick {
         Some(build_quick_network_section(&policy, &out_dir))
     } else {
@@ -295,7 +295,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
             uncomp_cold_mb,
             safe_recl_mb,
             sess_v: sess_v.as_ref(),
-            procs: &hw.procs,
+            procs: &hw.procs_soa,
             inf_health: inf_health.as_ref(),
             cache_db_mb,
             mcp_cnt: pt.mcp_cnt,

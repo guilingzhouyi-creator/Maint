@@ -499,8 +499,7 @@ pub fn build_open_bus_discovery_payload(
         "routes": {
             "health": format!("{base_url}/v1/telemetry/health"),
             "discovery": format!("{base_url}/v1/telemetry/discovery"),
-            "snapshot": format!("{base_url}/v1/telemetry/snapshot"),
-            "digest": format!("{base_url}/v1/telemetry/digest{{?window,bucket,days,hours}}"),
+            "snapshot": format!("{base_url}/v1/telemetry/snapshot{{?window,bucket,days,hours}}"),
             "series": format!("{base_url}/v1/telemetry/series{{?window,bucket,domain}}"),
             "streamSse": format!("{base_url}/v1/telemetry/stream{{?lastEventId,types,includeSnapshot}}"),
             "schema": format!("{base_url}/v1/telemetry/schema"),
@@ -512,7 +511,10 @@ pub fn build_open_bus_discovery_payload(
             "reportsAuditLatest": format!("{base_url}/v1/reports/audit-latest"),
             "reportsMemcache": format!("{base_url}/v1/reports/memcache{{?hours}}"),
             "reportsGcTrend": format!("{base_url}/v1/reports/gc-trend"),
-            "reportsAuditHistory": format!("{base_url}/v1/reports/audit-history{{?limit}}")
+            "reportsAuditHistory": format!("{base_url}/v1/reports/audit-history{{?limit}}"),
+            "reportsLogs": format!("{base_url}/v1/reports/logs{{?hours,domain,level,component,opId,traceId,compact}}"),
+            "logsHealth": format!("{base_url}/v1/logs/health"),
+            "otlpLogs": format!("{base_url}/v1/otlp/logs{{?hours,limit}}")
         },
         "mcpResources": [
             "maint://runtime/daemons",
@@ -523,6 +525,8 @@ pub fn build_open_bus_discovery_payload(
             "maint://reports/memcache",
             "maint://reports/gc-trend",
             "maint://reports/audit-history",
+            "maint://reports/logs",
+            "maint://logs/health",
             "maint://telemetry/endpoints",
             "maint://telemetry/snapshot",
             "maint://telemetry/series",
@@ -537,7 +541,8 @@ pub fn build_open_bus_discovery_payload(
             "dev.maint.telemetry.digest.ready.v1",
             "dev.maint.telemetry.audit.completed.v1",
             "dev.maint.telemetry.gc.completed.v1",
-            "dev.maint.telemetry.config.reloaded.v1"
+            "dev.maint.telemetry.config.reloaded.v1",
+            "dev.maint.telemetry.log.alert.v1"
         ],
         "enableHint": "maint config patch --target policy --pointer /telemetry_digest/push/sse_enabled --json-value true --approve"
     })
@@ -863,16 +868,13 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 cors_origin,
             );
         }
-        "/v1/telemetry/digest"
-        | "/v1/telemetry/snapshot"
-        | "/v1/telemetry/curves"
-        | "/v1/telemetry/series" => {
+        "/v1/telemetry/snapshot" | "/v1/telemetry/series" => {
             let q = parse_digest_window_query(target);
             let domain_filter = parse_query_param(target, "domain");
             match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
             {
                 Ok(built) => {
-                    let body = if matches!(path, "/v1/telemetry/curves" | "/v1/telemetry/series") {
+                    let body = if path == "/v1/telemetry/series" {
                         let filtered =
                             filter_curves_by_domain(&built.digest.curves, domain_filter.as_deref());
                         serde_json::to_vec(&json!({
@@ -883,7 +885,6 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                             "window": built.digest.window,
                             "kpis": built.digest.kpis,
                             "series": filtered,
-                            "curves": filtered,
                         }))
                         .unwrap_or_default()
                     } else {
@@ -1068,6 +1069,104 @@ fn handle_http_conn(mut stream: TcpStream, shared: Arc<PushRuntimeState>, stop: 
                 "rows": rows,
             }))
             .unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/reports/logs" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let compact = parse_query_bool(target, "compact").unwrap_or(true);
+            let op_id = parse_query_param(target, "opId").unwrap_or_default();
+            let trace_id = parse_query_param(target, "traceId").unwrap_or_default();
+            let opts = crate::logs::LogFilterOpts {
+                hours,
+                levels: parse_query_param(target, "level").into_iter().collect(),
+                components: parse_query_param(target, "component").into_iter().collect(),
+                domains: parse_query_param(target, "domain").into_iter().collect(),
+                op_id: op_id.clone(),
+                trace_id,
+                include_external: parse_query_bool(target, "includeExternal").unwrap_or(false),
+            };
+            match crate::logs::get_maint_log_analytics(
+                Some(&shared.out_dir),
+                &shared.main_dir,
+                &opts,
+            ) {
+                Ok(an) => {
+                    let payload = if compact {
+                        let mut v = crate::logs::format_logs_agent_summary_value(&an, &op_id);
+                        if let Some(m) = v.as_object_mut() {
+                            m.insert("ok".to_owned(), json!(true));
+                        }
+                        v
+                    } else {
+                        json!({
+                            "ok": true,
+                            "analytics": an,
+                        })
+                    };
+                    let body = serde_json::to_vec(&payload).unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
+                        .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        &body,
+                        cors_origin,
+                    );
+                }
+            }
+        }
+        "/v1/logs/health" => {
+            let health =
+                crate::logs::build_log_health_snapshot(Some(&shared.out_dir), &shared.main_dir);
+            let body = serde_json::to_vec(&json!({
+                "ok": true,
+                "schemaVersion": "1.0",
+                "logHealth": health,
+            }))
+            .unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                cors_origin,
+            );
+        }
+        "/v1/otlp/logs" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let limit = parse_query_param(target, "limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 500);
+            let payload = super::wire_standards::build_otlp_logs_json(
+                &shared.out_dir,
+                &shared.main_dir,
+                hours,
+                limit,
+            );
+            let body = serde_json::to_vec(&payload).unwrap_or_default();
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -1271,7 +1370,7 @@ mod tests {
     #[test]
     fn parse_digest_window_query_extracts_bucket_tz_and_week_start() {
         let q = parse_digest_window_query(
-            "/v1/telemetry/digest?window=rolling_14d&bucket=day&tzOffsetMinutes=540&weekStartDay=Mon",
+            "/v1/telemetry/snapshot?window=rolling_14d&bucket=day&tzOffsetMinutes=540&weekStartDay=Mon",
         );
         assert_eq!(q.preset.as_deref(), Some("rolling_14d"));
         assert_eq!(q.bucket.as_deref(), Some("day"));
@@ -1437,7 +1536,7 @@ mod tests {
         let tok = tok.trim();
         if let Ok(mut s2) = TcpStream::connect(host_port) {
             let req = format!(
-                "GET /v1/telemetry/digest?window=rolling_7d HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"
+                "GET /v1/telemetry/snapshot?window=rolling_7d HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"
             );
             let _ = s2.write_all(req.as_bytes());
             let mut r2 = String::new();
@@ -1554,6 +1653,9 @@ mod tests {
             ("/v1/reports/memcache?hours=12", "analytics"),
             ("/v1/reports/gc-trend", "analytics"),
             ("/v1/reports/audit-history?limit=5", "HEALTHY"),
+            ("/v1/reports/logs?hours=24", "verdict"),
+            ("/v1/logs/health", "logHealth"),
+            ("/v1/otlp/logs?hours=24&limit=10", "resourceLogs"),
             ("/v1/telemetry/series?domain=disk_gc", "disk_gc"),
             ("/v1/telemetry/asyncapi", "/v1/runtime/daemons"),
         ] {

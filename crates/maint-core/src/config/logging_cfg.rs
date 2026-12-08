@@ -67,8 +67,8 @@ pub struct LifecycleCfg {
     pub compress_large_closed_logs_after_hours: i64,
     #[serde(rename = "reclaimCompressedAfterDays")]
     pub reclaim_compressed_after_days: i64,
-    #[serde(rename = "reclaimLegacyUncompressedAfterDays")]
-    pub reclaim_legacy_uncompressed_after_days: i64,
+    #[serde(rename = "reclaimStalePlainLogsAfterDays")]
+    pub reclaim_stale_plain_logs_after_days: i64,
     #[serde(rename = "uncompressedLogWarnDays")]
     pub uncompressed_log_warn_days: i64,
     #[serde(rename = "maxTotalStorageMb")]
@@ -87,7 +87,7 @@ impl Default for LifecycleCfg {
             compress_large_closed_logs_bytes: 65_536,
             compress_large_closed_logs_after_hours: 12,
             reclaim_compressed_after_days: 7,
-            reclaim_legacy_uncompressed_after_days: 7,
+            reclaim_stale_plain_logs_after_days: 7,
             uncompressed_log_warn_days: super::catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS,
             max_total_storage_mb: 50.0,
             never_delete: vec![
@@ -126,6 +126,50 @@ impl Default for LifecycleCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ComponentRotationCfg {
+    #[serde(rename = "maxFileBytes")]
+    pub max_file_bytes: u64,
+    #[serde(rename = "keepArchives")]
+    pub keep_archives: usize,
+    #[serde(rename = "mirrorWarnErrorToCentral")]
+    pub mirror_warn_error_to_central: bool,
+    #[serde(rename = "redactLines")]
+    pub redact_lines: bool,
+}
+
+impl Default for ComponentRotationCfg {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 1_048_576,
+            keep_archives: 5,
+            mirror_warn_error_to_central: true,
+            redact_lines: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WinEventLogCfg {
+    pub enabled: bool,
+    #[serde(rename = "sourceName")]
+    pub source_name: String,
+    #[serde(rename = "minLevel")]
+    pub min_level: String,
+}
+
+impl Default for WinEventLogCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source_name: "Maint".to_owned(),
+            min_level: "ERROR".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoggingPolicy {
     pub schema: u32,
     pub updated: String,
@@ -143,6 +187,20 @@ pub struct LoggingPolicy {
     pub max_file_bytes: u64,
     #[serde(rename = "keepArchives")]
     pub keep_archives: usize,
+    #[serde(rename = "minLevel")]
+    pub min_level: String,
+    #[serde(rename = "componentLevels")]
+    pub component_levels: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "stormDedupSecs")]
+    pub storm_dedup_secs: u64,
+    #[serde(rename = "stormBurstCacheSize")]
+    pub storm_burst_cache_size: usize,
+    #[serde(rename = "redactUserPaths")]
+    pub redact_user_paths: bool,
+    #[serde(rename = "componentRotation")]
+    pub component_rotation: ComponentRotationCfg,
+    #[serde(rename = "winEventLog")]
+    pub win_event_log: WinEventLogCfg,
     #[serde(rename = "historyMetricsMaxRows")]
     pub history_metrics_max_rows: usize,
     #[serde(rename = "bootSnapshotsMaxRows")]
@@ -164,7 +222,7 @@ pub struct LoggingPolicy {
 impl Default for LoggingPolicy {
     fn default() -> Self {
         Self {
-            schema: 3,
+            schema: 4,
             updated: String::new(),
             log_dir: r"%LOCALAPPDATA%\Maint\logs".to_owned(),
             report_dir: r"%LOCALAPPDATA%\Maint\reports".to_owned(),
@@ -173,6 +231,13 @@ impl Default for LoggingPolicy {
             central_text: "maintenance.log".to_owned(),
             max_file_bytes: 2_097_152,
             keep_archives: 6,
+            min_level: "INFO".to_owned(),
+            component_levels: std::collections::BTreeMap::new(),
+            storm_dedup_secs: 10,
+            storm_burst_cache_size: 64,
+            redact_user_paths: false,
+            component_rotation: ComponentRotationCfg::default(),
+            win_event_log: WinEventLogCfg::default(),
             history_metrics_max_rows: 90,
             boot_snapshots_max_rows: 30,
             resource_spikes_max_rows: 40,
@@ -277,6 +342,53 @@ impl LoggingPolicy {
                 "lifecycle.maxTotalStorageMb must be non-negative".to_owned(),
             ));
         }
+        if crate::logging::LogLevel::parse_strict(&self.min_level).is_none() {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid LoggingPolicy.minLevel `{}` (expected TRACE|DEBUG|INFO|WARN|ERROR|FATAL)",
+                self.min_level
+            )));
+        }
+        for (comp, lv) in &self.component_levels {
+            if crate::logging::LogLevel::parse_strict(lv).is_none() {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid LoggingPolicy.componentLevels.{comp} `{lv}`"
+                )));
+            }
+        }
+        if crate::logging::LogLevel::parse_strict(&self.win_event_log.min_level).is_none() {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid LoggingPolicy.winEventLog.minLevel `{}`",
+                self.win_event_log.min_level
+            )));
+        }
+        if self.component_rotation.max_file_bytes < 4096 {
+            return Err(MaintError::InvalidConfig(
+                "componentRotation.maxFileBytes must be >= 4096".to_owned(),
+            ));
+        }
+        if self.component_rotation.keep_archives < 1 {
+            return Err(MaintError::InvalidConfig(
+                "componentRotation.keepArchives must be >= 1".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Resolve effective minimum [`crate::logging::LogLevel`] for `component`.
+    #[must_use]
+    pub fn resolved_min_level(&self, component: &str) -> crate::logging::LogLevel {
+        if !component.is_empty() {
+            if let Some((_, lv)) = self
+                .component_levels
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(component))
+            {
+                if let Some(parsed) = crate::logging::LogLevel::parse_strict(lv) {
+                    return parsed;
+                }
+            }
+        }
+        crate::logging::LogLevel::parse_strict(&self.min_level)
+            .unwrap_or(crate::logging::LogLevel::Info)
     }
 }

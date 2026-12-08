@@ -27,10 +27,13 @@
 
 Please **do not** disclose security vulnerabilities in public GitHub issues.
 
-Report privilege-escalation paths, path-traversal / `PathPrefixTrie` bypasses, `UacPlan` allowlist flaws, secret-redaction gaps, or unsafe Win32 memory handling privately via **GitHub Security Advisories** (or request a private contact channel in an issue without posting exploit details). Please include:
+Report privilege-escalation paths, path-traversal / `PathPrefixTrie` bypasses, `UacPlan` allowlist flaws, secret-redaction gaps, or unsafe Win32 memory handling privately via [GitHub Security Advisories](https://github.com/guilingzhouyi-creator/Maint/security/advisories/new) (see published advisories at [Maint Security Advisories](https://github.com/guilingzhouyi-creator/Maint/security/advisories)). Please include:
 
 - Affected crate/command and commit hash or `vX.Y.Z` tag
 - Windows version and integrity level (`Medium` vs `High`)
 - Minimal reproduction steps plus expected vs. observed exit code or behavior
 
-Confirmed issues impacting trust boundaries or destructive-action guards are prioritized immediately.
+### Disclosure Policy & Response Timeline
+
+- **Initial acknowledgment**: within **72 hours** via the private advisory thread.
+- **Triage & fix target**: confirmed issues impacting Dual-IL trust boundaries or `PathPrefixTrie` / `UacPlan` guards are prioritized immediately, with coordinated disclosure targeted within **90 days** (or sooner upon patch release).

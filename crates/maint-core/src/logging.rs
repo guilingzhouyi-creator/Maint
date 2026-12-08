@@ -1,7 +1,11 @@
-use crate::config::expand_env_vars;
+use crate::arena::FastHashMap;
+use crate::config::{catalog, expand_env_vars};
 use crate::error::{MaintError, Result};
 use crate::pal::LockPort;
-use crate::redaction::{redact_json_value, redact_text};
+use crate::redaction::{
+    anomaly_domain, domain_hint_cmd, event_sig_id, event_signature, redact_json_value,
+    redact_text_cow, redact_user_paths_cow, sha1_hex8,
+};
 use crate::sync::named_mutex_key;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use flate2::read::GzDecoder;
@@ -9,12 +13,64 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Canonical filename-safe UTC ISO-8601 basic timestamp (`YYYYMMDDTHHMMSSZ`), immune to local timezone/DST shifts.
 pub const UTC_COMPACT_ISO_FMT: &str = "%Y%m%dT%H%M%SZ";
+
+static LOG_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static LOG_COMPONENT_WRITES: AtomicU64 = AtomicU64::new(0);
+static LOG_SUPPRESSED_STORM: AtomicU64 = AtomicU64::new(0);
+static LOG_DROPPED_LOCK_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+static LOG_ROTATIONS: AtomicU64 = AtomicU64::new(0);
+static LOG_COMPRESSION_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LOG_REDACTED_HITS: AtomicU64 = AtomicU64::new(0);
+static LOG_WIN_EVENT_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-local runtime telemetry snapshot for logging self-observability.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct LogRuntimeSnapshot {
+    pub written: u64,
+    #[serde(rename = "componentWrites")]
+    pub component_writes: u64,
+    #[serde(rename = "suppressedStorm")]
+    pub suppressed_storm: u64,
+    #[serde(rename = "droppedLockTimeout")]
+    pub dropped_lock_timeout: u64,
+    pub rotations: u64,
+    #[serde(rename = "compressionErrors")]
+    pub compression_errors: u64,
+    #[serde(rename = "redactedHits")]
+    pub redacted_hits: u64,
+    #[serde(rename = "winEventWrites")]
+    pub win_event_writes: u64,
+}
+
+#[must_use]
+pub fn log_metrics_snapshot() -> LogRuntimeSnapshot {
+    LogRuntimeSnapshot {
+        written: LOG_WRITTEN.load(Ordering::Relaxed),
+        component_writes: LOG_COMPONENT_WRITES.load(Ordering::Relaxed),
+        suppressed_storm: LOG_SUPPRESSED_STORM.load(Ordering::Relaxed),
+        dropped_lock_timeout: LOG_DROPPED_LOCK_TIMEOUT.load(Ordering::Relaxed),
+        rotations: LOG_ROTATIONS.load(Ordering::Relaxed),
+        compression_errors: LOG_COMPRESSION_ERRORS.load(Ordering::Relaxed),
+        redacted_hits: LOG_REDACTED_HITS.load(Ordering::Relaxed),
+        win_event_writes: LOG_WIN_EVENT_WRITES.load(Ordering::Relaxed),
+    }
+}
+
+/// Record a Windows Event Log forward counter from `maint-win32`.
+pub fn record_win_event_write() {
+    LOG_WIN_EVENT_WRITES.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Format an explicit UTC `DateTime` in canonical compact ISO-8601 filename form (`YYYYMMDDTHHMMSSZ`).
 #[must_use]
@@ -38,22 +94,152 @@ pub fn new_op_id(prefix: &str) -> String {
     format!("{prefix}-{}-{mix:04x}", format_utc_compact_iso(now))
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+/// Generate a W3C Trace-Context compatible 16-byte lowercase hex trace identifier (32 hex chars).
+#[must_use]
+pub fn new_trace_id() -> String {
+    let now = Utc::now();
+    let secs = u64::try_from(now.timestamp()).unwrap_or(0);
+    let nanos = u64::from(now.timestamp_subsec_nanos());
+    let pid = u64::from(std::process::id());
+    let seq = LOG_WRITTEN.fetch_add(0, Ordering::Relaxed);
+    let hi = (secs << 24) ^ (nanos & 0x00FF_FFFF);
+    let lo = (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ seq.wrapping_add(1);
+    format!("{hi:016x}{lo:016x}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TraceContext {
+    pub trace_id: Option<String>,
+    pub parent_op_id: Option<String>,
+}
+
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static TRACE_STACK: RefCell<Vec<TraceContext>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Read the active causal trace context from the thread-local stack or process `MAINT_TRACE_ID` env fallback.
+#[must_use]
+pub fn current_trace_context() -> TraceContext {
+    let tl = TRACE_STACK.with(|st| st.borrow().last().cloned());
+    let mut ctx = tl.unwrap_or_default();
+    if ctx.trace_id.is_none() {
+        if let Ok(v) = std::env::var(catalog::ENV_MAINT_TRACE_ID) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                ctx.trace_id = Some(trimmed.to_owned());
+            }
+        }
+    }
+    if ctx.parent_op_id.is_none() {
+        if let Ok(v) = std::env::var(catalog::ENV_MAINT_PARENT_OP_ID) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                ctx.parent_op_id = Some(trimmed.to_owned());
+            }
+        }
+    }
+    ctx
+}
+
+/// RAII scope pushing causal `traceId` / `parentOpId` onto the current thread's logging context.
+pub struct TraceScope {
+    active: bool,
+}
+
+impl TraceScope {
+    #[must_use]
+    pub fn enter(trace_id: impl Into<String>, parent_op_id: Option<&str>) -> Self {
+        let tid = trace_id.into();
+        let pid = parent_op_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        TRACE_STACK.with(|st| {
+            st.borrow_mut().push(TraceContext {
+                trace_id: (!tid.trim().is_empty()).then_some(tid),
+                parent_op_id: pid,
+            });
+        });
+        Self { active: true }
+    }
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        if self.active {
+            TRACE_STACK.with(|st| {
+                let _ = st.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum LogLevel {
+    Trace,
+    Debug,
     Info,
     Warn,
     Error,
+    Fatal,
 }
 
 impl LogLevel {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
             Self::Info => "INFO",
             Self::Warn => "WARN",
             Self::Error => "ERROR",
+            Self::Fatal => "FATAL",
         }
+    }
+
+    #[must_use]
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Trace => 1,
+            Self::Debug => 2,
+            Self::Info => 3,
+            Self::Warn => 4,
+            Self::Error => 5,
+            Self::Fatal => 6,
+        }
+    }
+
+    /// Map to canonical OpenTelemetry `SeverityNumber`.
+    #[must_use]
+    pub fn otel_severity_number(self) -> u8 {
+        match self {
+            Self::Trace => 1,
+            Self::Debug => 5,
+            Self::Info => 9,
+            Self::Warn => 13,
+            Self::Error => 17,
+            Self::Fatal => 21,
+        }
+    }
+
+    #[must_use]
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "TRACE" => Some(Self::Trace),
+            "DEBUG" => Some(Self::Debug),
+            "INFO" => Some(Self::Info),
+            "WARN" | "WARNING" => Some(Self::Warn),
+            "ERROR" | "ERR" => Some(Self::Error),
+            "FATAL" | "CRITICAL" => Some(Self::Fatal),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn parse_lossy(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or(Self::Info)
     }
 }
 
@@ -61,10 +247,27 @@ impl LogLevel {
 struct MaintEventRecord<'a> {
     ts: &'a str,
     level: &'static str,
+    sev: u8,
     component: &'a str,
     event: &'a str,
     #[serde(rename = "opId")]
     op_id: &'a str,
+    #[serde(rename = "traceId", skip_serializing_if = "Option::is_none")]
+    trace_id: Option<&'a str>,
+    #[serde(rename = "parentOpId", skip_serializing_if = "Option::is_none")]
+    parent_op_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<&'a str>,
+    #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(rename = "sigId", skip_serializing_if = "Option::is_none")]
+    sig_id: Option<&'a str>,
+    #[serde(rename = "hintCmd", skip_serializing_if = "Option::is_none")]
+    hint_cmd: Option<&'a str>,
+    #[serde(rename = "suppressedCount", skip_serializing_if = "Option::is_none")]
+    suppressed_count: Option<u64>,
     pid: u32,
     elevated: bool,
     message: &'a str,
@@ -85,15 +288,108 @@ pub struct MaintEvent<'a> {
     pub data: Option<&'a Value>,
 }
 
+/// Optional causal/semantic enrichment for [`write_maint_event_meta_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MaintEventMeta<'a> {
+    pub trace_id: Option<&'a str>,
+    pub parent_op_id: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub outcome: Option<&'a str>,
+    pub duration_ms: Option<u64>,
+    pub bypass_storm_dedup: bool,
+}
+
+struct StormSlot {
+    window_start: Instant,
+    suppressed: u64,
+}
+
+#[derive(Default)]
+struct LogStormGuard {
+    slots: FastHashMap<String, StormSlot>,
+}
+
+impl LogStormGuard {
+    fn check(&mut self, key: String, window_secs: u64, max_slots: usize) -> (bool, Option<u64>) {
+        if window_secs == 0 {
+            return (true, None);
+        }
+        let now = Instant::now();
+        let window = Duration::from_secs(window_secs);
+        if let Some(slot) = self.slots.get_mut(&key) {
+            if now.duration_since(slot.window_start) < window {
+                slot.suppressed = slot.suppressed.saturating_add(1);
+                return (false, None);
+            }
+            let prev = slot.suppressed;
+            slot.window_start = now;
+            slot.suppressed = 0;
+            return (true, (prev > 0).then_some(prev));
+        }
+        let cap = max_slots.clamp(8, 1024);
+        if self.slots.len() >= cap {
+            self.slots
+                .retain(|_, v| now.duration_since(v.window_start) < window);
+            if self.slots.len() >= cap {
+                self.slots.clear();
+            }
+        }
+        self.slots.insert(
+            key,
+            StormSlot {
+                window_start: now,
+                suppressed: 0,
+            },
+        );
+        (true, None)
+    }
+}
+
+fn storm_guard() -> &'static Mutex<LogStormGuard> {
+    static GUARD: OnceLock<Mutex<LogStormGuard>> = OnceLock::new();
+    GUARD.get_or_init(|| Mutex::new(LogStormGuard::default()))
+}
+
+fn clean_log_message<'a>(raw: &'a str, redact_user_paths: bool) -> Cow<'a, str> {
+    let red = redact_text_cow(raw);
+    if matches!(&red, Cow::Owned(_)) {
+        LOG_REDACTED_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    if !redact_user_paths {
+        return red;
+    }
+    match redact_user_paths_cow(red.as_ref()) {
+        Cow::Borrowed(_) => red,
+        Cow::Owned(next) => {
+            LOG_REDACTED_HITS.fetch_add(1, Ordering::Relaxed);
+            Cow::Owned(next)
+        }
+    }
+}
+
 /// Append a structured JSONL + aligned text event into `logs\{maintenance.jsonl,maintenance.log}` under injected [`LockPort`].
 pub fn write_maint_event_with(
     ev: MaintEvent<'_>,
     lock: &dyn LockPort,
     elevated: bool,
 ) -> Result<()> {
+    write_maint_event_meta_with(ev, MaintEventMeta::default(), lock, elevated)
+}
+
+/// Append an Agent-first enriched structured JSONL + aligned text event with non-blocking rotation compression.
+pub fn write_maint_event_meta_with(
+    ev: MaintEvent<'_>,
+    meta: MaintEventMeta<'_>,
+    lock: &dyn LockPort,
+    elevated: bool,
+) -> Result<()> {
     let cfg = crate::cached_logging_policy(ev.main_dir);
+    if ev.level.rank() < cfg.resolved_min_level(ev.component).rank() {
+        return Ok(());
+    }
+
     let log_dir = match ev.out_dir {
-        Some(d) => d.join(crate::config::catalog::DIR_LOGS),
+        Some(d) => d.join(catalog::DIR_LOGS),
         None => PathBuf::from(expand_env_vars(&cfg.log_dir)),
     };
     if !log_dir.exists() {
@@ -103,46 +399,250 @@ pub fn write_maint_event_with(
         })?;
     }
 
-    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let clean_msg = redact_text(ev.message);
+    let clean_msg = clean_log_message(ev.message, cfg.redact_user_paths);
     let clean_data = ev.data.cloned().map(|mut val| {
         redact_json_value(&mut val);
         val
     });
+
+    let active_ctx = current_trace_context();
+    let eff_trace_id = meta
+        .trace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(active_ctx.trace_id);
+    let eff_parent_op_id = meta
+        .parent_op_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(active_ctx.parent_op_id)
+        .filter(|p| p != ev.op_id);
+
+    let dom = meta
+        .domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| anomaly_domain(ev.component, clean_msg.as_ref()));
+    let is_warn_plus = ev.level.rank() >= LogLevel::Warn.rank();
+    let sig_id_opt = if is_warn_plus {
+        Some(event_sig_id(
+            ev.component,
+            ev.event,
+            dom,
+            clean_msg.as_ref(),
+        ))
+    } else {
+        None
+    };
+    let hint_cmd_opt = if is_warn_plus {
+        Some(domain_hint_cmd(dom))
+    } else {
+        None
+    };
+
+    let suppressed_count = if cfg.storm_dedup_secs > 0 && !meta.bypass_storm_dedup {
+        let sig_hash = sha1_hex8(&event_signature(ev.component, ev.event, clean_msg.as_ref()));
+        let storm_key = format!(
+            "{}|{}|{}|{}|{}",
+            log_dir.to_string_lossy(),
+            ev.level.as_str(),
+            ev.component,
+            ev.event,
+            sig_hash
+        );
+        let (allow, prev_sup) = {
+            let mut guard = storm_guard().lock().unwrap_or_else(|e| e.into_inner());
+            guard.check(storm_key, cfg.storm_dedup_secs, cfg.storm_burst_cache_size)
+        };
+        if !allow {
+            LOG_SUPPRESSED_STORM.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        prev_sup
+    } else {
+        None
+    };
+
+    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let rec = MaintEventRecord {
         ts: &now_iso,
         level: ev.level.as_str(),
+        sev: ev.level.otel_severity_number(),
         component: ev.component,
         event: ev.event,
         op_id: ev.op_id,
+        trace_id: eff_trace_id.as_deref(),
+        parent_op_id: eff_parent_op_id.as_deref(),
+        domain: Some(dom),
+        outcome: meta.outcome.map(str::trim).filter(|s| !s.is_empty()),
+        duration_ms: meta.duration_ms,
+        sig_id: sig_id_opt.as_deref(),
+        hint_cmd: hint_cmd_opt.as_deref(),
+        suppressed_count,
         pid: std::process::id(),
         elevated,
-        message: &clean_msg,
+        message: clean_msg.as_ref(),
         data: clean_data.as_ref(),
     };
     let mut json_line = serde_json::to_string(&rec)?;
     json_line.push('\n');
-    let text_line = format!(
-        "{now_iso} [{:<5}] [{}] [{}] {clean_msg}\n",
-        ev.level.as_str(),
-        ev.component,
-        ev.op_id
-    );
+    let text_line = if let Some(sup) = suppressed_count {
+        format!(
+            "{now_iso} [{:<5}] [{}] [{}] [suppressed={sup}] {clean_msg}\n",
+            ev.level.as_str(),
+            ev.component,
+            ev.op_id
+        )
+    } else {
+        format!(
+            "{now_iso} [{:<5}] [{}] [{}] {clean_msg}\n",
+            ev.level.as_str(),
+            ev.component,
+            ev.op_id
+        )
+    };
 
     let jsonl_path = log_dir.join(&cfg.central_jsonl);
     let text_path = log_dir.join(&cfg.central_text);
-    let mtx_name = named_mutex_key(crate::config::catalog::IPC_MUTEX_CENTRAL_LOG);
+    let mtx_name = named_mutex_key(catalog::IPC_MUTEX_CENTRAL_LOG);
 
-    lock.with_lock(&mtx_name, 1500, &mut || {
-        let _ = rotate_log_file(&jsonl_path, cfg.max_file_bytes, cfg.keep_archives, false);
-        let _ = rotate_log_file(&text_path, cfg.max_file_bytes, cfg.keep_archives, false);
+    let mut pending_jsonl: Option<PathBuf> = None;
+    let mut pending_text: Option<PathBuf> = None;
+    let lock_res = lock.with_lock(&mtx_name, 1500, &mut || {
+        pending_jsonl =
+            rotate_log_file_defer_compress(&jsonl_path, cfg.max_file_bytes, cfg.keep_archives)
+                .ok()
+                .flatten();
+        pending_text =
+            rotate_log_file_defer_compress(&text_path, cfg.max_file_bytes, cfg.keep_archives)
+                .ok()
+                .flatten();
         append_raw(&jsonl_path, json_line.as_bytes())?;
         append_raw(&text_path, text_line.as_bytes())?;
         Ok(())
-    })
+    });
+    if let Err(err) = lock_res {
+        LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        return Err(err);
+    }
+    LOG_WRITTEN.fetch_add(1, Ordering::Relaxed);
+
+    if let Some(p) = pending_jsonl {
+        let _ = compress_pending_shard_best_effort(&p);
+    }
+    if let Some(p) = pending_text {
+        let _ = compress_pending_shard_best_effort(&p);
+    }
+    Ok(())
 }
 
-/// Append a batch of formatted component daemon log lines in a single rotation check + file append.
+/// Options for guarded component text log writes (`append_rotating_component_lines_with`).
+pub struct AppendComponentLogOpts<'a, I> {
+    pub main_dir: &'a Path,
+    pub out_dir: Option<&'a Path>,
+    pub log_path: &'a Path,
+    pub component: &'a str,
+    pub level: &'a str,
+    pub msgs: I,
+    pub elevated: bool,
+}
+
+/// Write redacted, level-gated, mutex-protected component log lines with non-blocking rotation and optional `WARN+` central mirroring.
+pub fn append_rotating_component_lines_with<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    lock: &dyn LockPort,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    use std::fmt::Write;
+    let cfg = crate::cached_logging_policy(opts.main_dir);
+    let parsed_lvl = LogLevel::parse_lossy(opts.level);
+    if parsed_lvl.rank() < cfg.resolved_min_level(opts.component).rank() {
+        return;
+    }
+
+    let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
+    let pid = std::process::id();
+    let mut buf = String::new();
+    let mut cleaned_msgs: Vec<String> = Vec::new();
+    let do_redact = cfg.component_rotation.redact_lines;
+    for raw in opts.msgs {
+        let cleaned = if do_redact {
+            clean_log_message(raw, cfg.redact_user_paths).into_owned()
+        } else {
+            raw.to_owned()
+        };
+        let _ = writeln!(
+            buf,
+            "{ts} [{:<5}] [{}] [{pid}] {cleaned}",
+            parsed_lvl.as_str(),
+            opts.component
+        );
+        if cfg.component_rotation.mirror_warn_error_to_central
+            && parsed_lvl.rank() >= LogLevel::Warn.rank()
+        {
+            cleaned_msgs.push(cleaned);
+        }
+    }
+    if buf.is_empty() {
+        return;
+    }
+
+    let leaf = opts
+        .log_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("component");
+    let mtx_name = named_mutex_key(&format!(
+        "{}_{}",
+        catalog::IPC_MUTEX_COMPONENT_LOG,
+        sha1_hex8(leaf)
+    ));
+    let max_bytes = cfg.component_rotation.max_file_bytes.max(4096);
+    let keep = cfg.component_rotation.keep_archives.max(1);
+    let mut pending: Option<PathBuf> = None;
+    let lock_res = lock.with_lock(&mtx_name, 1000, &mut || {
+        pending = rotate_log_file_defer_compress(opts.log_path, max_bytes, keep)
+            .ok()
+            .flatten();
+        append_raw(opts.log_path, buf.as_bytes())
+    });
+    if lock_res.is_err() {
+        LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
+    if let Some(p) = pending {
+        let _ = compress_pending_shard_best_effort(&p);
+    }
+
+    if !cleaned_msgs.is_empty() {
+        let op_id = new_op_id("comp");
+        let joined = if cleaned_msgs.len() == 1 {
+            cleaned_msgs.remove(0)
+        } else {
+            cleaned_msgs.join(" | ")
+        };
+        let _ = write_maint_event_with(
+            MaintEvent {
+                out_dir: opts.out_dir,
+                main_dir: opts.main_dir,
+                component: opts.component,
+                event: "component_alert",
+                message: &joined,
+                level: parsed_lvl,
+                op_id: &op_id,
+                data: None,
+            },
+            lock,
+            opts.elevated,
+        );
+    }
+}
+
+/// Append a batch of formatted redacted component daemon log lines in a single rotation check + file append.
 pub fn append_rotating_component_lines<'a, I>(
     log_path: &Path,
     component: &str,
@@ -157,17 +657,24 @@ pub fn append_rotating_component_lines<'a, I>(
     let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
     let pid = std::process::id();
     let mut buf = String::new();
-    for msg in msgs {
-        let _ = writeln!(buf, "{ts} [{level:<5}] [{component}] [{pid}] {msg}");
+    for raw in msgs {
+        let cleaned = clean_log_message(raw, false);
+        let _ = writeln!(buf, "{ts} [{level:<5}] [{component}] [{pid}] {cleaned}");
     }
     if buf.is_empty() {
         return;
     }
-    let _ = rotate_log_file(log_path, rotate_bytes.max(4096), keep_files.max(1), true);
-    let _ = append_raw(log_path, buf.as_bytes());
+    if let Ok(Some(pending)) =
+        rotate_log_file_defer_compress(log_path, rotate_bytes.max(4096), keep_files.max(1))
+    {
+        let _ = compress_pending_shard_best_effort(&pending);
+    }
+    if append_raw(log_path, buf.as_bytes()).is_ok() {
+        LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// Append a formatted component daemon log line with bounded size rotation (`rotate_log_file`).
+/// Append a formatted redacted component daemon log line with bounded size rotation (`rotate_log_file`).
 pub fn append_rotating_component_log(
     log_path: &Path,
     component: &str,
@@ -212,6 +719,14 @@ pub fn append_raw(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Compress a file to `.gz` via staging `.tmp` rename and return saved byte count.
 pub fn compress_file_to_gz(path: &Path, delete_source: bool) -> Result<Option<(PathBuf, u64)>> {
+    compress_file_to_gz_dest(path, None, delete_source)
+}
+
+fn compress_file_to_gz_dest(
+    path: &Path,
+    explicit_stem_path: Option<&Path>,
+    delete_source: bool,
+) -> Result<Option<(PathBuf, u64)>> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Ok(None);
     };
@@ -220,11 +735,12 @@ pub fn compress_file_to_gz(path: &Path, delete_source: bool) -> Result<Option<(P
     }
     let orig_len = meta.len();
     let mtime = meta.modified().ok();
-    let mut gz_path = PathBuf::from(format!("{}.gz", path.display()));
+    let base_for_name = explicit_stem_path.unwrap_or(path);
+    let mut gz_path = PathBuf::from(format!("{}.gz", base_for_name.display()));
     if gz_path.exists() {
         let stamp =
             format_utc_compact_iso(mtime.map(DateTime::<Utc>::from).unwrap_or_else(Utc::now));
-        gz_path = PathBuf::from(format!("{}.{stamp}.gz", path.display()));
+        gz_path = PathBuf::from(format!("{}.{stamp}.gz", base_for_name.display()));
     }
     let tmp_path = PathBuf::from(format!("{}.tmp", gz_path.display()));
     {
@@ -261,21 +777,53 @@ pub fn compress_file_to_gz(path: &Path, delete_source: bool) -> Result<Option<(P
     Ok(Some((gz_path, orig_len.saturating_sub(tmp_len))))
 }
 
-/// Rotate file if length exceeds `max_bytes`; gzip-compress rotated shard and prune beyond `keep_archives`.
-pub fn rotate_log_file(
+fn compress_pending_shard_best_effort(pending: &Path) -> Result<Option<(PathBuf, u64)>> {
+    let target_stem = pending
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_suffix(".pending"))
+        .and_then(|s| pending.parent().map(|p| p.join(s)));
+    match compress_file_to_gz_dest(pending, target_stem.as_deref(), true) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            LOG_COMPRESSION_ERRORS.fetch_add(1, Ordering::Relaxed);
+            Err(err)
+        }
+    }
+}
+
+/// Sweep and gzip-compress any `.pending` rotated shards left behind in `dir` after lock release or crash.
+pub fn flush_pending_rotated_archives(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut done = 0usize;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file()
+            && p.extension().is_some_and(|e| e == "pending")
+            && compress_pending_shard_best_effort(&p).is_ok_and(|o| o.is_some())
+        {
+            done += 1;
+        }
+    }
+    done
+}
+
+/// Perform an O(1) atomic rename rotation to `<stem>.<stamp><ext>.pending` inside lock without compressing inline.
+pub fn rotate_log_file_defer_compress(
     path: &Path,
     max_bytes: u64,
     keep_archives: usize,
-    use_proxy_stamp_fmt: bool,
-) -> Result<bool> {
+) -> Result<Option<PathBuf>> {
     let Ok(meta) = std::fs::metadata(path) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !meta.is_file() || meta.len() <= max_bytes {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(dir) = path.parent() else {
-        return Ok(false);
+        return Ok(None);
     };
     let stem = path
         .file_stem()
@@ -286,22 +834,26 @@ pub fn rotate_log_file(
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
 
-    let _ = use_proxy_stamp_fmt;
     let stamp = utc_compact_iso_stamp();
 
-    let mut dest = dir.join(format!("{stem}.{stamp}{ext}"));
+    let mut dest = dir.join(format!("{stem}.{stamp}{ext}.pending"));
     let mut suffix = 1usize;
-    while dest.exists() || PathBuf::from(format!("{}.gz", dest.display())).exists() {
-        dest = dir.join(format!("{stem}.{stamp}-{suffix}{ext}"));
+    while dest.exists()
+        || dir
+            .join(format!("{stem}.{stamp}-{suffix}{ext}.gz"))
+            .exists()
+        || (suffix == 1 && dir.join(format!("{stem}.{stamp}{ext}.gz")).exists())
+    {
+        dest = dir.join(format!("{stem}.{stamp}-{suffix}{ext}.pending"));
         suffix += 1;
     }
     if std::fs::rename(path, &dest).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
-    let _ = compress_file_to_gz(&dest, true);
+    LOG_ROTATIONS.fetch_add(1, Ordering::Relaxed);
 
     let arch_rx_str = format!(
-        r"^{}\.\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?{}(?:\.gz)?$",
+        r"^{}\.\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?{}(?:\.gz|\.pending)?$",
         regex::escape(&stem),
         regex::escape(&ext)
     );
@@ -330,7 +882,24 @@ pub fn rotate_log_file(
             }
         }
     }
-    Ok(true)
+    Ok(Some(dest))
+}
+
+/// Rotate file if length exceeds `max_bytes`; gzip-compress rotated shard and prune beyond `keep_archives`.
+pub fn rotate_log_file(
+    path: &Path,
+    max_bytes: u64,
+    keep_archives: usize,
+    use_proxy_stamp_fmt: bool,
+) -> Result<bool> {
+    let _ = use_proxy_stamp_fmt;
+    match rotate_log_file_defer_compress(path, max_bytes, keep_archives)? {
+        Some(pending) => {
+            let _ = compress_pending_shard_best_effort(&pending);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Stream lines using `memchr::memchr` over a reusable scratch buffer with zero per-line `String` allocation.
@@ -547,5 +1116,122 @@ mod tests {
         assert!(oid.starts_with("audit-"));
         assert!(oid.contains("T"));
         assert!(oid.contains("Z-"));
+    }
+
+    #[test]
+    fn logging_policy_v3_backcompat_and_level_validation() {
+        use crate::config::LoggingPolicy;
+        let v3_json = r#"{"schema":3,"centralJsonl":"maintenance.jsonl","maxFileBytes":1048576}"#;
+        let parsed: std::result::Result<LoggingPolicy, _> = serde_json::from_str(v3_json);
+        assert!(parsed.is_ok());
+        if let Ok(pol) = parsed {
+            assert_eq!(pol.resolved_min_level("audit"), LogLevel::Info);
+            assert!(pol.validate().is_ok());
+        }
+        let bad = LoggingPolicy {
+            min_level: "LOUD".to_owned(),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn agent_fields_trace_scope_storm_dedup_and_deferred_rotation_work() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        let Some(dir) = td else { return };
+        let cfg_dir = dir.path().join("config");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let pol_json = serde_json::json!({
+            "schema": 4,
+            "maxFileBytes": 240,
+            "keepArchives": 3,
+            "stormDedupSecs": 60,
+            "minLevel": "INFO",
+            "componentLevels": { "verbose_mod": "DEBUG" }
+        });
+        let _ = std::fs::write(cfg_dir.join("logging-policy.json"), pol_json.to_string());
+        crate::pool::global_logging_policy_cache().invalidate(dir.path());
+
+        let _scope = TraceScope::enter("0123456789abcdef0123456789abcdef", Some("parent-op-1"));
+        // Debug filtered out for normal component under INFO policy:
+        assert!(write_maint_event_with(
+            MaintEvent {
+                out_dir: Some(dir.path()),
+                main_dir: dir.path(),
+                component: "audit",
+                event: "trace_skip",
+                message: "should drop debug",
+                level: LogLevel::Debug,
+                op_id: "op-dbg",
+                data: None,
+            },
+            &NoopLockPort,
+            false
+        )
+        .is_ok());
+
+        // Identical WARN bursts collapse after 1st occurrence within stormDedupSecs:
+        for idx in 0..3 {
+            let oid = format!("op-net-{idx}");
+            assert!(write_maint_event_with(
+                MaintEvent {
+                    out_dir: Some(dir.path()),
+                    main_dir: dir.path(),
+                    component: "maintd-user",
+                    event: "tz_flap",
+                    message: "CON-PORT warning exit=1",
+                    level: LogLevel::Warn,
+                    op_id: &oid,
+                    data: None,
+                },
+                &NoopLockPort,
+                false
+            )
+            .is_ok());
+        }
+        let jsonl = std::fs::read_to_string(dir.path().join("logs").join("maintenance.jsonl"))
+            .unwrap_or_default();
+        let rows: Vec<Value> = jsonl
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sev"], 13);
+        assert_eq!(rows[0]["traceId"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(rows[0]["parentOpId"], "parent-op-1");
+        assert_eq!(rows[0]["domain"], "NET");
+        assert!(rows[0]["sigId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("NET-")));
+        assert!(rows[0]["hintCmd"].as_str().is_some());
+
+        // Trigger O(1) pending rename & out-of-lock flush -> .gz:
+        let comp_log = dir.path().join("logs").join("maintd-sys.log");
+        append_rotating_component_lines_with(
+            AppendComponentLogOpts {
+                main_dir: dir.path(),
+                out_dir: Some(dir.path()),
+                log_path: &comp_log,
+                component: "maintd-sys",
+                level: "ERROR",
+                msgs: ["Bearer tok_comp_leak failure"].into_iter(),
+                elevated: true,
+            },
+            &NoopLockPort,
+        );
+        let comp_txt = std::fs::read_to_string(&comp_log).unwrap_or_default();
+        assert!(!comp_txt.contains("tok_comp_leak"));
+        assert!(comp_txt.contains("Bearer ***"));
+
+        let logs_dir = dir.path().join("logs");
+        let seed_pending = logs_dir.join("maintenance.20261208T010203Z.jsonl.pending");
+        let _ = std::fs::write(&seed_pending, "{\"ts\":\"2026-12-08T01:02:03Z\"}\n");
+        let flushed = flush_pending_rotated_archives(&logs_dir);
+        assert!(flushed >= 1);
+        assert!(!seed_pending.exists());
+        assert!(logs_dir
+            .join("maintenance.20261208T010203Z.jsonl.gz")
+            .is_file());
     }
 }

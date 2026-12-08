@@ -4,7 +4,7 @@
 use maint_core::config::HardwareGuardCfg;
 use maint_win32::{
     query_max_nvme_temp_c_cached, query_power_and_idle_status, set_global_simd_mode,
-    snapshot_process_names, update_win32_scan_hints, BackgroundThreadPriorityGuard,
+    snapshot_processes_soa, update_win32_scan_hints, BackgroundThreadPriorityGuard,
     PowerAndIdleStatus,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -179,8 +179,8 @@ pub fn evaluate_hardware_guard_with_mode(
         && cfg.defer_autogc_on_active_build
         && mode == HardwareGuardMode::FullThermal
     {
-        let procs = snapshot_process_names();
-        is_active_build_workload(&procs)
+        let procs = snapshot_processes_soa();
+        is_active_build_workload_soa(&procs)
     } else {
         false
     };
@@ -217,12 +217,6 @@ fn is_build_tool_name(name_lower: &str) -> bool {
             | "tsc"
             | "webpack"
     )
-}
-
-/// Return `true` when active compiler, linker, or bundler workloads are running in the foreground/background.
-#[must_use]
-pub fn is_active_build_workload(procs: &[maint_win32::WinProcessName]) -> bool {
-    procs.iter().any(|p| is_build_tool_name(&p.name_lower))
 }
 
 /// Return `true` when active compiler, linker, or bundler workloads are present in [`maint_win32::ProcessTableSoA`].

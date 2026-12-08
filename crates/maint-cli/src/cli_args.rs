@@ -370,8 +370,6 @@ pub(crate) enum Cmd {
         expect_daemons: bool,
         #[arg(long)]
         expect_network_proxy: bool,
-        #[arg(long)]
-        allow_legacy_shims: bool,
     },
     /// Stage, validate, atomically deploy via single-UAC batch, and verify a production home
     Deploy {
@@ -391,8 +389,6 @@ pub(crate) enum Cmd {
         include_devmem_bridge: bool,
         #[arg(long)]
         optimize_dev_drive_defender: bool,
-        #[arg(long)]
-        cleanup_legacy_shims: bool,
         #[arg(long)]
         install_tasks: bool,
         #[arg(long)]
@@ -506,9 +502,6 @@ pub(crate) enum Cmd {
         /// Bypass battery, fullscreen, and soft NVMe thermal throttling for this foreground run
         #[arg(long)]
         ignore_hw_guard: bool,
-        /// Digest algorithm (`blake3` default SIMD fast hash, or `sha256`)
-        #[arg(long, default_value = "blake3")]
-        algo: String,
         /// Volume traversal backend (`auto`, `mft`, or `worksteal`)
         #[arg(long, default_value = "auto")]
         scan_backend: String,
@@ -580,12 +573,6 @@ pub(crate) enum Cmd {
     Companion {
         #[command(subcommand)]
         action: CompanionCmd,
-    },
-    /// Idempotently migrate legacy host data directories, SQLite/JSON caches, configs, and tasks into Maint
-    Migrate {
-        /// Skip upgrading Windows Task Scheduler registrations
-        #[arg(long)]
-        skip_tasks: bool,
     },
     #[cfg(feature = "dev-ops")]
     /// Enforce Compatibility Sunset Gate ceilings, TTL expirations, and unregistered drift audit
@@ -839,6 +826,8 @@ pub(crate) enum ReportCmd {
         #[arg(long)]
         op_id: Option<String>,
         #[arg(long)]
+        trace_id: Option<String>,
+        #[arg(long)]
         no_external: bool,
         #[arg(long)]
         json_only: bool,
@@ -961,8 +950,5 @@ pub(crate) enum ConfigCmd {
         target: Option<String>,
     },
     /// Split host-bound keys out of `config\policy.json` into `config\policy.local.json` (requires `--approve` to persist)
-    SplitLocal {
-        #[arg(long)]
-        clean_legacy_backups: bool,
-    },
+    SplitLocal {},
 }

@@ -1,14 +1,15 @@
 # `Maint`
 
-> **Fast, Reversible, Zero-Panic Windows 10/11 Maintenance Kernel, Silent Background Governor, Vendor-Agnostic Network Orchestrator & Native AI Agent (MCP 2.0) Control Plane.**
+> **Fast, Reversible, Zero-Panic Windows 10/11 Maintenance Kernel, Silent Dual-IL Governor, Vendor-Agnostic Network Orchestrator & Native AI Agent (MCP 2.0 + Open Bus) Control Plane.**
 >
 > **What `Maint` means:** POSIX shorthand for **Maintenance** (`maint.exe` CLI / `maintd-*` daemons) and **M**achine-agnostic, **A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(formerly `pc-maintenance-rs`)*.
 >
-> Last Verified: 2026-12-08 (`v0.27.0`)
+> Last Verified: 2026-12-08 (`v0.28.0`) · **Latest Release:** [`v0.28.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v0.28.0) · **[Download `maint-v0.28.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-win64.zip)** · **[SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/SHA256SUMS-v0.28.0.txt)** · **[CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v0.28.0/maint-v0.28.0-sbom.cdx.json)**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 
 [![CI](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/codeql.yml)
 [![Security](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml/badge.svg?branch=main)](https://github.com/guilingzhouyi-creator/Maint/actions/workflows/security-audit.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/guilingzhouyi-creator/Maint/badge)](https://scorecard.dev/viewer/?uri=github.com/guilingzhouyi-creator/Maint)
 [![Release](https://img.shields.io/github/v/release/guilingzhouyi-creator/Maint?style=flat-square)](https://github.com/guilingzhouyi-creator/Maint/releases)
@@ -53,7 +54,7 @@ Keeping a Windows developer workstation healthy usually falls back on brittle Po
 
 ---
 
-## Key Engineering Highlights (`v0.20.0`)
+## Key Engineering Highlights (`v0.28.0`)
 
 - **Dual-Integrity Level (Dual-IL) Daemons & Shared Runtime (`daemon_rt`)**:
   - `maintd-user.exe` (Medium IL): windowless (`#![windows_subsystem = "windows"]`) dual-speed (`3s` active / `9s` idle) guardian, fixed-anchor `RuntimeGovernor` (`60s–180s` boot window, `120s` pressure, `300s` normal, `600s` battery/fullscreen idle), `0..15m` boot spike envelope, `WM_QUERYENDSESSION`/`PBT_APMSUSPEND` shutdown persistence, and `ProcessEcoQosGuard`.
@@ -74,9 +75,10 @@ Keeping a Windows developer workstation healthy usually falls back on brittle Po
   - Token-compact AI observability: 4-tier lossless AI session vault (SQLite FTS5 + FastCDC/Zstd `.maintpack`) and transition-only structured `MaintEvent`s with `NET` IP/cooldown signature clustering (`maint_reports(kind="logs", section="agent"|"trace")`).
 - **Silent Eco-Aware AutoGC, Dual-FS Dedup & Runway Forecasting (`v0.20.0`)**:
   - Low-interference daemon AutoGC paired with ReFS `RefsDirWatcher` (`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`), NTFS USN dirty-parent sampling, multi-ecosystem `GcRootsIndex`, `FileId` CAS hardlink physical accounting, measured WOF (`compress_file_wof_measured`), `immutable_dedup_roots` NTFS hardlink deduplication alongside ReFS CoW cloning, and multi-volume EMA `RunwayForecast`.
-- **Headless Open Telemetry Kernel & Universal 7-Config Control Plane (`v0.20.0`)**:
-  - Strict zero-UI telemetry kernel (`telemetry_digest` / `--with-statistics`, `maint digest --export-spec`, `byVolumeGb` attribution) pushing CNCF CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, JSON Schema 2020-12, and AsyncAPI 3.0 contracts over loopback HTTP/WHATWG SSE (per-boot Bearer auth), Windows SDDL Named Pipe (`\\.\pipe\MaintTelemetryV1`), and opt-in Webhook/OTLP collectors.
-  - Unified `maint config` CLI & MCP `maint_config` tool (plus `outputSchema`, `structuredContent`, and `resources/subscribe`) managing all 7 core configs via RFC 6901 JSON Pointer overlays with non-weakening safety bounds, backed by fail-closed `CompatGate` (`maint migrate` ➔ `%LOCALAPPDATA%\Maint`).
+- **Headless Open Telemetry Bus, `LoggingPolicy` v4 & Architecture-Pure Baseline (`v0.28.0`)**:
+  - Strict zero-UI telemetry kernel (`telemetry_digest` / `--with-statistics`, `maint digest --export-spec`, `byVolumeGb` attribution) exposing standardized Open Bus endpoints (`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,asyncapi,stream}`, `/v1/runtime/{daemons,capabilities}`, `/v1/logs/health`, `/v1/reports/*`, `/metrics`, `/v1/otlp/{metrics,logs}`), CloudEvents v1.0 WHATWG SSE (`?types=`, `?includeSnapshot=true`, `Last-Event-ID`, per-boot Bearer auth), Windows SDDL Named Pipe (`\\.\pipe\MaintTelemetryV1`), and opt-in Webhook/OTLP collectors.
+  - `LoggingPolicy` v4 delivers per-component routing (`minLevel`/`componentLevels`), `stormDedupSecs` collapse, lock-out `.pending -> .gz` rotation, `traceId`/`parentOpId`/`sigId`/`hintCmd`, and `schema = 2` `live_offsets` log cursors alongside 64B `MDED05` BLAKE3-only edge dedup (`binary_search_by_key`) and pure columnar `ProcessTableSoA` (`CompactName`).
+  - Unified `maint config` CLI & MCP `maint_config` tool (plus dynamic `maint_inspect`, `outputSchema`, `structuredContent`, and `resources/subscribe`) managing all 7 core configs via RFC 6901 JSON Pointer overlays with zero-compat-shim `CURRENT_COMPAT_BUDGET` (`v0.28.0-architecture-pure`, `T1–T4 = 0`).
 
 ---
 
@@ -170,18 +172,19 @@ Evaluated on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, stripped
 
 | Layer | Component / Benchmark | Recorded Baseline | Hard SLA Ceiling | Protected Critical Path |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.56 / 4.53 / 2.72 MiB** | 11 / 9 / 4 MB | Isolated stripped PE32+ release footprints (`opt-level="s"`, `codegen-units=1`) |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **8.94 / 4.55 / 2.54 MiB** | 11 / 9 / 4 MB | Isolated stripped PE32+ release footprints (`opt-level="s"`, `codegen-units=1`) |
 | Micro | `query_power_and_idle_status` | **0.68 us** | 250 us | AC/battery, fullscreen & `KUSER_SHARED_DATA` clock |
 | Micro | `scan_zone_select_interleaved` | **1.82 us** | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
 | Micro | `query_os_memory_quick` | **25.50 us** | 500 us | Handles, threads, commit peak & system cache |
-| Micro | `snapshot_processes_nt` | **4.98 ms** | 50 ms | Pooled single-pass `NtQuerySystemInformation` SoA |
+| Micro | `mded05_edge_cache_lookup` | **1.01 ms** | 8 ms | Sorted 64B cache-line BLAKE3 `EdgeCacheIndex` $O(\log N)$ lookup |
+| Micro | `snapshot_processes_soa` | **2.47 ms** | 50 ms | Pooled single-pass `NtQuerySystemInformation` pure `ProcessTableSoA` |
 | Micro | `memcache_3072_report_build` | **8.46 ms** | 90 ms | `memchr` prefiltered SoA OLS + `RunningStats` |
 | Micro | `usage_ledger_query_analytics_1k` | **1.34 ms** | 15 ms | Indexed SQLite WAL multi-window analytics |
 | CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **29.18 / 29.63 / 30.36 ms** | 200 / 200 / 300 ms | Synchronous cold-start CLI & JSON-RPC 2.0 handshake |
 | Sandbox / Live | `audit --scope Context` / `Network` / `Security` | **41.01 / 175.09 / 427.12 ms** | 700 / 600 / 1,200 ms | Parallel WMI / COM / Win32 telemetry scopes |
 | Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **415.12 / 873.89 / 924.14 ms** | 2,000 / 2,600 / 2,500 ms | Native UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH overlap |
 
-> See [`docs/benchmarking.md`](docs/benchmarking.md) for the complete 32-metric baseline table and statistical anti-flake tolerances.
+> See [`docs/benchmarking.md`](docs/benchmarking.md) for the complete 33-metric baseline table and statistical anti-flake tolerances.
 
 ---
 
@@ -202,6 +205,6 @@ Evaluated on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, stripped
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | Neutral Default, 7-Config Overlays, First-Install Disclosure & Generic Pools ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, ReFS Watcher, WOF Entropy, Named Pipe & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Headless Wire Bus, MCP 2.0 & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
-| [`docs/compat-policy.md`](docs/compat-policy.md) | Clean-Baseline `CompatGate` (`T1–T4` Ratchet) & `maint migrate` ([中文版](docs/compat-policy.zh-CN.md)) |
+| [`docs/compat-policy.md`](docs/compat-policy.md) | Architecture-Pure `CompatGate` (`T1–T4 = 0` Ratchet) ([中文版](docs/compat-policy.zh-CN.md)) |
 | [`docs/benchmarking.md`](docs/benchmarking.md) | 3-Layer Regression Architecture & Statistical SLA Rules ([中文版](docs/benchmarking.zh-CN.md)) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`SUPPORT.md`](SUPPORT.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Contributor Gates, Security Model, Support & Community Standards ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md) · [支持与交流](SUPPORT.zh-CN.md)) |

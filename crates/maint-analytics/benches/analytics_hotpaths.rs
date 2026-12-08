@@ -220,24 +220,14 @@ fn main() {
             data[35_000] = (i % 40) as u8;
             let _ = std::fs::write(&p, data);
         }
-        let opts_sha = maint_analytics::dedup::DedupOpts {
+        let opts_blake3 = maint_analytics::dedup::DedupOpts {
             root: td.path().to_path_buf(),
             min_kb: 64,
             refs_clone: false,
             dry_run: true,
             ignore_hw_guard: false,
             cache_dir: None,
-            algo: maint_analytics::dedup::DedupAlgo::Sha256,
             ..Default::default()
-        };
-        runner.run("dedup_120_files_binary_sha", 2, 10, || {
-            maint_analytics::dedup::run_dedup(&pol, &opts_sha)
-                .map(|r| r.duplicate_files)
-                .unwrap_or(0)
-        });
-        let opts_blake3 = maint_analytics::dedup::DedupOpts {
-            algo: maint_analytics::dedup::DedupAlgo::Blake3,
-            ..opts_sha.clone()
         };
         runner.run("dedup_120_files_blake3", 2, 10, || {
             maint_analytics::dedup::run_dedup(&pol, &opts_blake3)
@@ -259,6 +249,10 @@ fn main() {
     let dirty_pol = maint_core::config::Policy::default();
     runner.run_batched("usn_dirty_zone_mask_ac_100", 10, 40, 200, || {
         build_usn_dirty_zone_mask(&sample_dirty, &dirty_pol)
+    });
+
+    runner.run_batched("mded05_edge_cache_lookup", 10, 40, 200, || {
+        maint_analytics::dedup::bench_mded05_lookup(40_000, 128)
     });
 
     if let Ok(td) = tempfile::tempdir() {

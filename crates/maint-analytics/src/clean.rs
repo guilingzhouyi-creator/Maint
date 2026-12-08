@@ -7,6 +7,7 @@ use crate::gc::{
 };
 use crate::logs::invoke_maint_log_retention;
 use chrono::{Duration, Utc};
+use maint_core::config::catalog::FILE_CLEAN_ROTATING_LOG;
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, rotate_log_file, LogLevel, MaintEvent};
@@ -15,7 +16,6 @@ use maint_core::pal::StdFileSystemPort;
 use maint_core::rules::{
     eval_versioned_subdirs, resolve_origin_path, HostPathEnv, RegisteredRuleSpec, RuleMatcherSpec,
 };
-use maint_core::sync::write_atomic_utf8;
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     empty_recycle_bin_safe, get_dir_stats_kernel, is_file_locked, query_drive_free_gb,
@@ -1206,10 +1206,8 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     fs::create_dir_all(&log_dir)?;
 
     let op_id = new_op_id("clean");
-    let stamp = maint_core::utc_compact_iso_stamp();
-    let log_file = log_dir.join(format!("clean-{stamp}.log"));
+    let log_file = log_dir.join(FILE_CLEAN_ROTATING_LOG);
     let _ = rotate_log_file(&log_file, 2 * 1024 * 1024, 10, false);
-    let _ = write_atomic_utf8(&log_file, "");
 
     let dry_run = !opts.approve;
     if !dry_run {

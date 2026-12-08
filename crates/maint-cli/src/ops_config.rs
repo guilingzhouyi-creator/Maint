@@ -306,15 +306,9 @@ const HOST_LOCAL_POLICY_KEYS: &[&str] = &[
     "network_ssot_path",
 ];
 
-/// Split host-bound keys out of `config\policy.json` into `config\policy.local.json` and optionally prune legacy `.bak` backups.
-pub fn config_split_local(
-    main_dir: &Path,
-    clean_legacy_backups: bool,
-    dry_run: bool,
-    approve: bool,
-) -> Result<Value> {
+/// Split host-bound keys out of `config\policy.json` into `config\policy.local.json`.
+pub fn config_split_local(main_dir: &Path, dry_run: bool, approve: bool) -> Result<Value> {
     let hp = HomePaths::new(main_dir);
-    let cfg_dir = hp.config_dir();
     let base_p = hp.policy();
     let local_p = local_overlay_path(&base_p).unwrap_or_else(|| hp.policy_local());
 
@@ -368,28 +362,9 @@ pub fn config_split_local(
     let validated_pol: Policy = serde_json::from_value(merged)?;
     validated_pol.validate()?;
 
-    let mut legacy_backups_found: Vec<PathBuf> = Vec::new();
-    if cfg_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&cfg_dir) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.is_file() {
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        let low = name.to_ascii_lowercase();
-                        if low.ends_with(".pre-migrate.bak") || low.ends_with(".bak") {
-                            legacy_backups_found.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    legacy_backups_found.sort();
-
     let will_persist = !dry_run && approve;
     let base_changed = !moved_keys.is_empty();
     let local_changed = !moved_keys.is_empty() && next_local_val != local_val;
-    let mut legacy_backups_removed: Vec<String> = Vec::new();
     let mut used_uac = false;
 
     if will_persist {
@@ -422,32 +397,6 @@ pub fn config_split_local(
                         need_uac = true;
                     }
                     Err(e) => return Err(e),
-                }
-            }
-        }
-
-        let mut uac_remove_baks: Vec<PathBuf> = Vec::new();
-        if clean_legacy_backups {
-            for bak in &legacy_backups_found {
-                if need_uac {
-                    uac_remove_baks.push(bak.clone());
-                    continue;
-                }
-                match std::fs::remove_file(bak) {
-                    Ok(()) => legacy_backups_removed.push(bak.display().to_string()),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::PermissionDenied
-                            && !maint_win32::is_current_process_admin() =>
-                    {
-                        need_uac = true;
-                        uac_remove_baks.push(bak.clone());
-                    }
-                    Err(e) => {
-                        return Err(MaintError::IoPath {
-                            path: bak.clone(),
-                            source: e,
-                        });
-                    }
                 }
             }
         }
@@ -486,10 +435,6 @@ pub fn config_split_local(
                 op_id,
                 main_dir: main_dir.display().to_string(),
                 sync_pairs,
-                remove_files: uac_remove_baks
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect(),
                 notify_hot_reload: base_changed,
                 ..Default::default()
             };
@@ -505,11 +450,6 @@ pub fn config_split_local(
                 });
             }
             used_uac = true;
-            for bak in &uac_remove_baks {
-                if !bak.exists() {
-                    legacy_backups_removed.push(bak.display().to_string());
-                }
-            }
         }
 
         if base_changed {
@@ -520,18 +460,15 @@ pub fn config_split_local(
     Ok(json!({
         "ok": true,
         "dryRun": !will_persist,
-        "persisted": will_persist && (base_changed || !legacy_backups_removed.is_empty()),
+        "persisted": will_persist && base_changed,
         "usedUac": used_uac,
-        "requiresApprove": !will_persist && (base_changed || (clean_legacy_backups && !legacy_backups_found.is_empty())),
+        "requiresApprove": !will_persist && base_changed,
         "basePath": base_p.display().to_string(),
         "localPath": local_p.display().to_string(),
         "movedKeys": moved_keys,
         "preservedLocalKeys": skipped_already_overridden,
         "baseChanged": base_changed,
         "localChanged": local_changed,
-        "cleanLegacyBackups": clean_legacy_backups,
-        "legacyBackupsFound": legacy_backups_found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "legacyBackupsRemoved": legacy_backups_removed,
     }))
 }
 
@@ -955,10 +892,7 @@ mod tests {
             serde_json::to_string_pretty(&polluted).unwrap_or_default()
         )
         .is_ok());
-        let bak_file = cfg_dir.join("policy.json.pre-migrate.bak");
-        assert!(std::fs::write(&bak_file, "{}").is_ok());
-
-        let dry_split = config_split_local(home, true, true, false);
+        let dry_split = config_split_local(home, true, false);
         assert!(dry_split.is_ok());
         assert_eq!(
             dry_split
@@ -968,9 +902,8 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false)
         );
-        assert!(bak_file.is_file());
 
-        let app_split = config_split_local(home, true, false, true);
+        let app_split = config_split_local(home, false, true);
         assert!(app_split.is_ok());
         assert_eq!(
             app_split
@@ -980,7 +913,6 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        assert!(!bak_file.is_file());
 
         let base_after = read_json_no_bom(&cfg_dir.join("policy.json")).unwrap_or(Value::Null);
         assert_eq!(

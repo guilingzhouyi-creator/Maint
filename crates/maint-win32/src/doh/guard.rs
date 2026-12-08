@@ -394,19 +394,3 @@ pub fn ensure_doh_tick_with(
         logs,
     })
 }
-
-/// Neutral compatibility wrapper calling [`ensure_doh_tick_with`] under default policy.
-pub fn ensure_doh_tick(
-    setup_dir: &Path,
-    archive_dir: &Path,
-    quiet: bool,
-    enforce_policies: bool,
-) -> Result<DohGuardReport> {
-    ensure_doh_tick_with(
-        setup_dir,
-        archive_dir,
-        &NetworkProfileCfg::default(),
-        quiet,
-        enforce_policies,
-    )
-}
