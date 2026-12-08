@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-08 (`v0.26.0`)
+> Last Verified: 2026-12-08 (`v0.27.0`)
 >
 > Equip autonomous coding agents and MCP clients with an exact mental model of **`Maint`** (repository `pc-maintenance-rs`): crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
 

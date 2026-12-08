@@ -217,18 +217,27 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
     (tot, old_cnt, old_b)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn is_orphan_app_candidate(
     policy: &Policy,
     dir: &Path,
     leaf_lower: &str,
     installed_lower: &[String],
 ) -> bool {
-    is_orphan_app_candidate_with_ft(policy, dir, leaf_lower, installed_lower, 0, 0)
+    is_orphan_app_candidate_with_ft(
+        policy,
+        &policy.agent_adapters,
+        dir,
+        leaf_lower,
+        installed_lower,
+        0,
+        0,
+    )
 }
 
 fn is_orphan_app_candidate_with_ft(
     policy: &Policy,
+    effective_adapters: &[maint_core::config::AgentAdapterSpec],
     dir: &Path,
     leaf_lower: &str,
     installed_lower: &[String],
@@ -285,8 +294,7 @@ fn is_orphan_app_candidate_with_ft(
         .blindspot_vendor_safelist_extra
         .iter()
         .chain(
-            policy
-                .agent_adapters
+            effective_adapters
                 .iter()
                 .filter(|a| a.enabled)
                 .flat_map(|a| a.vendor_safelist_names.iter()),
@@ -377,6 +385,13 @@ fn scan_blind_spot_dirs(
                 })
         })
         .unwrap_or(0);
+    let roam_app = if !appdata.is_empty() {
+        PathBuf::from(appdata)
+    } else {
+        home.join("AppData").join("Roaming")
+    };
+    let effective_adapters =
+        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
     let list_all: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
         crate::compute_guard::evaluate_hardware_guard_with_mode(
             &policy.hardware_guard,
@@ -398,6 +413,7 @@ fn scan_blind_spot_dirs(
                     let orphan = is_appdata_scope
                         && is_orphan_app_candidate_with_ft(
                             policy,
+                            &effective_adapters,
                             &p,
                             &low,
                             get_installed(),
@@ -753,7 +769,16 @@ pub fn scan_audit_findings_dynamic(
     }
 
     if want_zone(ZONE_AI_AGENTS) {
-        for ad in &policy.agent_adapters {
+        let roam_app = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| env.home.join("AppData").join("Roaming"));
+        let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+            Some(policy),
+            &env.home,
+            &roam_app,
+            None,
+        );
+        for ad in &effective_adapters {
             if !ad.enabled || ad.db_rel.trim().is_empty() {
                 continue;
             }

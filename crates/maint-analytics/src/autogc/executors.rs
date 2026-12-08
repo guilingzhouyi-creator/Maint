@@ -170,20 +170,17 @@ impl<'a> LzxPolicyMatcher<'a> {
 
         let mut adapter_paths = Vec::new();
         let mut adapter_raw_paths = Vec::new();
-        #[cfg(feature = "sqlite-sessions")]
         let effective_adapters = {
             let roam_dir = std::env::var("APPDATA")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
-            crate::sessions_pipeline::resolve_effective_adapters_for_home(
+            crate::discovery::resolve_effective_adapters_for_home(
                 Some(policy),
                 home,
                 &roam_dir,
                 None,
             )
         };
-        #[cfg(not(feature = "sqlite-sessions"))]
-        let effective_adapters = policy.agent_adapters.clone();
         for ad in &effective_adapters {
             if !ad.enabled {
                 continue;
@@ -985,139 +982,177 @@ pub(super) fn execute_candidates_and_lzx(
     let mut lzx_exec_ms = 0u64;
     #[cfg(feature = "sqlite-sessions")]
     if run_ai_sessions {
-        let pipe_res = if use_auto_lc {
-            run_unified_pipeline_filtered(
-                &UnifiedPipelineOpts {
-                    mode: pipe_mode,
-                    home,
-                    out_dir,
-                    policy_cfg: &policy.gemini_governance,
-                    main_dir: Some(opts.main_dir),
-                    policy: Some(policy),
-                    skip_magpie: false,
-                    magpie_csv_file: None,
-                    full_ledger_sync: false,
-                },
-                &lc.target_agents,
-                &lc.include_reclaim_rules,
-                &lc.exclude_reclaim_rules,
-            )
-        } else {
-            run_unified_pipeline_filtered(
-                &UnifiedPipelineOpts {
-                    mode: pipe_mode,
-                    home,
-                    out_dir,
-                    policy_cfg: &policy.gemini_governance,
-                    main_dir: Some(opts.main_dir),
-                    policy: Some(policy),
-                    skip_magpie: false,
-                    magpie_csv_file: None,
-                    full_ledger_sync: false,
-                },
-                &[],
-                &[],
-                &[],
-            )
-        };
-        if let Ok(pr) = pipe_res {
-            let mut exec_items = pr.reclaim_executed_items.clone();
-            if allow_session_exec && !opts.compact_only {
-                let already_paths: FastHashSet<String> =
-                    exec_items.iter().map(|e| e.path.clone()).collect();
-                let remaining_cands: Vec<_> = pr
-                    .reclaim_candidates
-                    .iter()
-                    .filter(|c| !already_paths.contains(&c.path))
-                    .cloned()
-                    .collect();
-                let (_sub_cnt, _sub_mb, sub_items, _sub_warn) =
-                    crate::sessions_pipeline::run_subagent_gc_for_autogc(
-                        out_dir,
-                        Some(opts.main_dir),
-                        policy,
-                        &remaining_cands,
-                    );
-                exec_items.extend(sub_items);
-            }
-            if !exec_items.is_empty() {
-                let sys_drv = policy.resolved_system_drive();
-                let mut cat_mb: BTreeMap<String, (f64, String, usize)> = BTreeMap::new();
-                for it in &exec_items {
-                    if it.mb <= 0.0 {
-                        continue;
-                    }
-                    let cn = session_reclaim_category_for(&it.rule_id, &it.action_kind);
-                    let entry = cat_mb
-                        .entry(cn)
-                        .or_insert_with(|| (0.0, it.path.clone(), 0));
-                    entry.0 += it.mb;
-                    entry.2 += 1;
-                }
-                for (cn, (mb, sample_path, cnt)) in cat_mb {
-                    let mb_r = round_n(mb, 2);
-                    if mb_r <= 0.0 {
-                        continue;
-                    }
-                    let cid = alloc_id();
-                    let drv = gc_drive_key(&sample_path, &sys_drv);
-                    total_reclaimed_mb += mb_r;
-                    *by_drive.entry(drv.clone()).or_insert(0.0) += mb_r;
-                    *by_cat.entry(cn.clone()).or_insert(0.0) += mb_r;
-                    ledger_items.push(GcLedgerItem {
-                        id: cid.clone(),
-                        cat: cn.clone(),
-                        drive: drv,
-                        mb: mb_r,
-                        target: sample_path.clone(),
-                    });
-                    executed.push(AutoGcExecutedEntry {
-                        id: cid.clone(),
-                        status: "EXECUTED".to_owned(),
-                        reclaimed_mb: mb_r,
-                    });
-                    append_gc_log(
-                        log_file,
-                        &format!("EXECUTED [{cid}] 会话冗余可逆隔离 {cn} ({cnt} 项) | reclaimed={mb_r:.1} MB"),
-                    );
-                    candidates.push(AutoGcCandidate {
-                        id: cid,
-                        category: cn,
-                        title: format!("多助手会话冗余隔离 ({cnt} 项)"),
-                        path: sample_path,
-                        total_bytes: Some((mb_r * BYTES_PER_MIB) as u64),
-                        total_gb: round_n(mb_r / 1024.0, 2),
-                        total_mb: mb_r,
-                        reclaimable_bytes: 0,
-                        reclaimable_gb: 0.0,
-                        reclaimable_mb: 0.0,
-                        safe_auto: true,
-                        locked: false,
-                        soft_locked: false,
-                        reason: "已完成 L3 蒸馏核验与可逆 QuarantineClean 隔离".to_owned(),
-                        action_kind: maint_core::config::catalog::ACTION_KIND_REMOVE_PATHS_SIDECAR
-                            .to_owned(),
-                        action_meta: json!({ "itemCount": cnt }),
-                        executed: true,
-                    });
-                }
-            }
-            let mut paths = pr.lzx_pending_paths.clone();
-            if paths.is_empty() {
-                let sess_json = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
-                if let Ok(sv) = read_json_no_bom::<Value>(&sess_json) {
-                    if let Some(arr) = sv.get("lzxPendingPaths").and_then(|v| v.as_array()) {
-                        paths = arr
-                            .iter()
+        let sess_json_cache = out_dir.join(r"analytics\sessions\sessions-analytics-latest.json");
+        let cached_dry_report: Option<(Vec<String>, f64)> = if !allow_session_exec
+            && opts.dry_run
+            && sess_json_cache
+                .metadata()
+                .and_then(|m| m.modified())
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                .is_ok_and(|age| age.as_secs() < 600)
+        {
+            read_json_no_bom::<Value>(&sess_json_cache).ok().map(|sv| {
+                let c_paths: Vec<String> = sv
+                    .get("lzxPendingPaths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
                             .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                            .collect();
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let est = sv
+                    .get("totals")
+                    .and_then(|t| t.get("lzxEstSavedMb"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                (c_paths, est)
+            })
+        } else {
+            None
+        };
+
+        let mut cached_or_fresh: Option<(Vec<String>, f64)> = None;
+        if let Some((c_paths, est)) = cached_dry_report {
+            cached_or_fresh = Some((c_paths, est));
+        } else {
+            let pipe_res = if use_auto_lc {
+                run_unified_pipeline_filtered(
+                    &UnifiedPipelineOpts {
+                        mode: pipe_mode,
+                        home,
+                        out_dir,
+                        policy_cfg: &policy.gemini_governance,
+                        main_dir: Some(opts.main_dir),
+                        policy: Some(policy),
+                        skip_magpie: false,
+                        magpie_csv_file: None,
+                        full_ledger_sync: false,
+                    },
+                    &lc.target_agents,
+                    &lc.include_reclaim_rules,
+                    &lc.exclude_reclaim_rules,
+                )
+            } else {
+                run_unified_pipeline_filtered(
+                    &UnifiedPipelineOpts {
+                        mode: pipe_mode,
+                        home,
+                        out_dir,
+                        policy_cfg: &policy.gemini_governance,
+                        main_dir: Some(opts.main_dir),
+                        policy: Some(policy),
+                        skip_magpie: false,
+                        magpie_csv_file: None,
+                        full_ledger_sync: false,
+                    },
+                    &[],
+                    &[],
+                    &[],
+                )
+            };
+            if let Ok(pr) = pipe_res {
+                let mut exec_items = pr.reclaim_executed_items.clone();
+                if allow_session_exec && !opts.compact_only {
+                    let already_paths: FastHashSet<String> =
+                        exec_items.iter().map(|e| e.path.clone()).collect();
+                    let remaining_cands: Vec<_> = pr
+                        .reclaim_candidates
+                        .iter()
+                        .filter(|c| !already_paths.contains(&c.path))
+                        .cloned()
+                        .collect();
+                    let (_sub_cnt, _sub_mb, sub_items, _sub_warn) =
+                        crate::sessions_pipeline::run_subagent_gc_for_autogc(
+                            out_dir,
+                            Some(opts.main_dir),
+                            policy,
+                            &remaining_cands,
+                        );
+                    exec_items.extend(sub_items);
+                }
+                let mut paths = pr.lzx_pending_paths.clone();
+                if paths.is_empty() {
+                    if let Ok(sv) = read_json_no_bom::<Value>(&sess_json_cache) {
+                        if let Some(arr) = sv.get("lzxPendingPaths").and_then(|v| v.as_array()) {
+                            paths = arr
+                                .iter()
+                                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                                .collect();
+                        }
+                    }
+                }
+                let est_mb = round_n(pr.lzx_est_saved_mb.max(pr.other_compact_est_save_mb), 1);
+                cached_or_fresh = Some((paths, est_mb));
+                if !exec_items.is_empty() {
+                    let sys_drv = policy.resolved_system_drive();
+                    let mut cat_mb: BTreeMap<String, (f64, String, usize)> = BTreeMap::new();
+                    for it in &exec_items {
+                        if it.mb <= 0.0 {
+                            continue;
+                        }
+                        let cn = session_reclaim_category_for(&it.rule_id, &it.action_kind);
+                        let entry = cat_mb
+                            .entry(cn)
+                            .or_insert_with(|| (0.0, it.path.clone(), 0));
+                        entry.0 += it.mb;
+                        entry.2 += 1;
+                    }
+                    for (cn, (mb, sample_path, cnt)) in cat_mb {
+                        let mb_r = round_n(mb, 2);
+                        if mb_r <= 0.0 {
+                            continue;
+                        }
+                        let cid = alloc_id();
+                        let drv = gc_drive_key(&sample_path, &sys_drv);
+                        total_reclaimed_mb += mb_r;
+                        *by_drive.entry(drv.clone()).or_insert(0.0) += mb_r;
+                        *by_cat.entry(cn.clone()).or_insert(0.0) += mb_r;
+                        ledger_items.push(GcLedgerItem {
+                            id: cid.clone(),
+                            cat: cn.clone(),
+                            drive: drv,
+                            mb: mb_r,
+                            target: sample_path.clone(),
+                        });
+                        executed.push(AutoGcExecutedEntry {
+                            id: cid.clone(),
+                            status: "EXECUTED".to_owned(),
+                            reclaimed_mb: mb_r,
+                        });
+                        append_gc_log(
+                            log_file,
+                            &format!("EXECUTED [{cid}] 会话冗余可逆隔离 {cn} ({cnt} 项) | reclaimed={mb_r:.1} MB"),
+                        );
+                        candidates.push(AutoGcCandidate {
+                            id: cid,
+                            category: cn,
+                            title: format!("多助手会话冗余隔离 ({cnt} 项)"),
+                            path: sample_path,
+                            total_bytes: Some((mb_r * BYTES_PER_MIB) as u64),
+                            total_gb: round_n(mb_r / 1024.0, 2),
+                            total_mb: mb_r,
+                            reclaimable_bytes: 0,
+                            reclaimable_gb: 0.0,
+                            reclaimable_mb: 0.0,
+                            safe_auto: true,
+                            locked: false,
+                            soft_locked: false,
+                            reason: "已完成 L3 蒸馏核验与可逆 QuarantineClean 隔离".to_owned(),
+                            action_kind:
+                                maint_core::config::catalog::ACTION_KIND_REMOVE_PATHS_SIDECAR
+                                    .to_owned(),
+                            action_meta: json!({ "itemCount": cnt }),
+                            executed: true,
+                        });
                     }
                 }
             }
+        }
+        if let Some((paths, est_mb)) = cached_or_fresh {
             let allow_l1_exec = allow_session_exec
                 && (!use_auto_lc || lc.auto_l1_wof_compact || opts.auto_compact_cold);
             if !paths.is_empty() {
-                let est_mb = round_n(pr.lzx_est_saved_mb.max(pr.other_compact_est_save_mb), 1);
                 let id = alloc_id();
                 sidecar.insert(id.clone(), paths.clone());
                 let mut ex = false;

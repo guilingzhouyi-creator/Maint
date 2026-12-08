@@ -553,6 +553,54 @@ pub fn invoke_maint_log_retention(
             }
         }
 
+        // Bounded state/dedup-edge-cache lifecycle: evict legacy JSON when BLAKE3 bin exists (>7d) and cap stale bins (>30d or >32MiB).
+        if let Some(base_out) = log_dir.parent() {
+            let state_dir = maint_core::OutPaths::new(base_out).state_dir();
+            let legacy_dedup_json =
+                state_dir.join(maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_JSON);
+            let blake3_dedup_bin =
+                state_dir.join(maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN);
+            if legacy_dedup_json.is_file() && blake3_dedup_bin.is_file() {
+                let age_ok = legacy_dedup_json
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| (now_utc - DateTime::<Utc>::from(t)).num_seconds() > 7 * 86_400)
+                    .unwrap_or(false);
+                if age_ok {
+                    let sz = legacy_dedup_json.metadata().map(|m| m.len()).unwrap_or(0);
+                    if std::fs::remove_file(&legacy_dedup_json).is_ok() {
+                        reclaimed += 1;
+                        saved_bytes += sz;
+                    }
+                }
+            }
+            const MAX_DEDUP_CACHE_BIN_BYTES: u64 = 32 * 1024 * 1024;
+            for bin_name in [
+                maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BLAKE3_BIN,
+                maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_SHA256_BIN,
+                maint_core::config::catalog::FILE_DEDUP_EDGE_CACHE_BIN,
+            ] {
+                let bp = state_dir.join(bin_name);
+                if let Ok(meta) = bp.metadata() {
+                    if meta.is_file() {
+                        let sz = meta.len();
+                        let expired = meta
+                            .modified()
+                            .map(|t| {
+                                (now_utc - DateTime::<Utc>::from(t)).num_seconds() > 30 * 86_400
+                            })
+                            .unwrap_or(false);
+                        if (expired || sz > MAX_DEDUP_CACHE_BIN_BYTES)
+                            && std::fs::remove_file(&bp).is_ok()
+                        {
+                            reclaimed += 1;
+                            saved_bytes += sz;
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(())
     })?;
 

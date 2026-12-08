@@ -372,9 +372,24 @@ fn read_mcp_resource(
             Ok(("application/json".to_owned(), txt))
         }
         "maint://config/extensions" => {
+            let home_dir = std::env::var("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let roam_dir = std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home_dir.join("AppData").join("Roaming"));
+            let effective_adapters =
+                maint_analytics::discovery::resolve_effective_adapters_for_home(
+                    Some(&pol),
+                    &home_dir,
+                    &roam_dir,
+                    Some(main_dir),
+                );
             let payload = json!({
                 "ok": true,
                 "agentAdapters": pol.agent_adapters,
+                "effectiveAdaptersCount": effective_adapters.len(),
+                "effectiveAdapterIds": effective_adapters.iter().map(|a| &a.id).collect::<Vec<_>>(),
                 "customMeasures": pol.custom_measures,
                 "customProjectMarkers": pol.custom_project_markers,
                 "blindspotVendorSafelistExtra": pol.blindspot_vendor_safelist_extra,

@@ -4,7 +4,7 @@
 >
 > **What `Maint` means:** POSIX shorthand for **Maintenance** (`maint.exe` CLI / `maintd-*` daemons) and **M**achine-agnostic, **A**I-native **I**nfrastructure & **N**etwork **T**elemetry *(formerly `pc-maintenance-rs`)*.
 >
-> Last Verified: 2026-12-08 (`v0.26.0`)
+> Last Verified: 2026-12-08 (`v0.27.0`)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Docs Hub](docs/README.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [For AI Agents](AGENTS.md) · [Evolution Chronicle](docs/evolution-and-architecture.md) · [Config-Driven Design](docs/config-driven-architecture.md) · [Win32 Kernel Internals](docs/win32-kernel-internals.md) · [Agent & MCP Contract](docs/agent-telemetry-contract.md) · [Benchmarking](docs/benchmarking.md)
 

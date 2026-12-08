@@ -32,11 +32,17 @@ pub fn build_token_analytics(
     let mut by_agent = Vec::new();
     {
         let mut st = con.prepare(
-            "SELECT agent, COUNT(*), COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END),0), \
-             COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
-             COALESCE(SUM(cost_usd),0.0), COUNT(DISTINCT CASE WHEN session != '' THEN session END) \
-             FROM api_calls GROUP BY agent ORDER BY COUNT(*) DESC, SUM(cost_usd) DESC",
+            "SELECT agent, SUM(reqs), SUM(errs), SUM(in_t), SUM(out_t), SUM(cr_t), SUM(r_t), SUM(cost), \
+             MAX(COUNT(DISTINCT CASE WHEN sess != '' THEN sess END), \
+                 (SELECT COUNT(DISTINCT sr.session) FROM session_rollups sr WHERE sr.agent = agg.agent)) \
+             FROM ( \
+               SELECT agent, session AS sess, 1 AS reqs, CASE WHEN is_error=1 THEN 1 ELSE 0 END AS errs, \
+                      input_tokens AS in_t, output_tokens AS out_t, cache_read_tokens AS cr_t, \
+                      reasoning_tokens AS r_t, cost_usd AS cost FROM api_calls \
+               UNION ALL \
+               SELECT agent, '' AS sess, requests, error_requests, input_tokens, output_tokens, \
+                      cache_read_tokens, reasoning_tokens, cost_usd FROM api_calls_rollups \
+             ) agg GROUP BY agent ORDER BY SUM(reqs) DESC, SUM(cost) DESC",
         )?;
         let iter = st.query_map([], |r| {
             let i_v: i64 = r.get(3)?;
@@ -63,9 +69,13 @@ pub fn build_token_analytics(
     let mut by_model = Vec::new();
     {
         let mut st = con.prepare(
-            "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cost_usd),0.0) \
-             FROM api_calls GROUP BY model ORDER BY SUM(cost_usd) DESC, COUNT(*) DESC LIMIT 18",
+            "SELECT model, SUM(reqs), SUM(in_t), SUM(out_t), SUM(cr_t), SUM(cost) FROM ( \
+               SELECT model, 1 AS reqs, input_tokens AS in_t, output_tokens AS out_t, \
+                      cache_read_tokens AS cr_t, cost_usd AS cost FROM api_calls \
+               UNION ALL \
+               SELECT model, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd \
+               FROM api_calls_rollups \
+             ) GROUP BY model ORDER BY SUM(cost) DESC, SUM(reqs) DESC LIMIT 18",
         )?;
         let iter = st.query_map([], |r| {
             let i_v: i64 = r.get(2)?;
@@ -114,9 +124,13 @@ pub fn build_token_analytics(
     let mut monthly = Vec::new();
     {
         let mut st = con.prepare(
-            "SELECT month, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cost_usd),0.0) \
-             FROM api_calls WHERE month != '1970-01' GROUP BY month ORDER BY month DESC LIMIT 12",
+            "SELECT month, SUM(reqs), SUM(in_t), SUM(out_t), SUM(cr_t), SUM(cost) FROM ( \
+               SELECT month, 1 AS reqs, input_tokens AS in_t, output_tokens AS out_t, \
+                      cache_read_tokens AS cr_t, cost_usd AS cost FROM api_calls WHERE month != '1970-01' \
+               UNION ALL \
+               SELECT month, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd \
+               FROM api_calls_rollups WHERE month != '1970-01' \
+             ) GROUP BY month ORDER BY month DESC LIMIT 12",
         )?;
         let iter = st.query_map([], |r| {
             let i_v: i64 = r.get(2)?;

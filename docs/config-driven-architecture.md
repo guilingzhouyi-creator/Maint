@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-08 (`v0.26.0`)
+> Last Verified: 2026-12-08 (`v0.27.0`)
 >
 > `Maint` (repository `pc-maintenance-rs`) runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
 
@@ -118,5 +118,6 @@ Users and coding agents can extend zones, audit rules, AutoGC paths, agent adapt
 - **Scheduled Task Full-Lifecycle Governance (`tasks_catalog.custom_specs` + `TaskHealthPolicyCfg`)**:
   - `ScheduledTaskTemplateSpec` validates trigger types (`logon|daily|weekly|interval|boot|idle`), ISO-8601 intervals/timeouts, `<RestartOnFailure>`, protected `\Microsoft\` namespace isolation, and unique IDs/paths in `Policy::validate()`.
   - `maint tasks <register|unregister|run|stop|enable|disable|status>` and MCP `maint_tasks` manage individual COM tasks with live telemetry (`State`, `LastRunTime`, `NextRunTime`, `LastTaskResult`, `NumberOfMissedRuns`), while `maintd-user` watches health-enabled tasks for failures, timeouts, overdue intervals, and bounded circuit-broken restarts.
-- **Companion Supervisors & Extensible Process/Ledger Rules (`companion_supervisors`, `policy.local.json`)**:
-  - `CompanionSupervisorSpec` (`maint companion`, `maint_extensions`, `maintd-user`) coordinates dependency-coupled background services with startup/down grace, pause flags, and graceful exit stops; `mcp_worker_cmd_tokens_extra` and `custom_ledger_category_rules` extend worker/ledger classification without Rust edits.
+- **Companion Supervisors, Adapter SSOT & Lossless Ledger Compaction (`companion_supervisors`, `agent-catalog`, `session_governance`)**:
+  - `CompanionSupervisorSpec` (`maint companion`, `maint_extensions`, `maintd-user`) coordinates dependency-coupled background services with startup/down grace, `probe_mode` (`"auto" | "listen_socket" | "tcp_connect"`), `unhealthy_threshold` anti-flap streaks, `probe_interval_sec`, pause flags, and graceful exit stops; `mcp_worker_cmd_tokens_extra` and `custom_ledger_category_rules` extend worker/ledger classification without Rust edits.
+  - All analytics, AutoGC, and context-telemetry consumers merge `agent-catalog.json` + `policy.agent_adapters` via `resolve_effective_adapters_for_home`, while `session_governance.ledger_retain_days` rolls older `api_calls` rows losslessly into `api_calls_rollups`.

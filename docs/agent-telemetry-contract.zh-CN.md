@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 **`Maint`**（`v0.26.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 **`Maint`**（`v0.27.0`，仓库历史标识 `pc-maintenance-rs`）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-08（`v0.26.0`）
+> 最后验证：2026-12-08（`v0.27.0`）
 
 ---
 
@@ -110,4 +110,4 @@
 | **安全与提权卫生（`2`）** | `CON-ELEV-01` (`T3_ELEVATED_BATCH`)、`CON-ELEV-02` (`T1_USER_AUTO_SAFE`) |
 | **日志、助手、推理、WSL 与上下文（`7`）** | `CON-LOG-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-01` (`T1_USER_AUTO_SAFE`)、`CON-AGENT-02` (`T0_READONLY`)、`CON-INF-01` (`T1_USER_AUTO_SAFE`)、`CON-WSL-01` (`T1_USER_AUTO_SAFE`)、`CON-CTX-01` (`T0_READONLY`)、`CON-CTX-02` (`T0_READONLY`) |
 
-- **运行态唯一根目录（`%LOCALAPPDATA%\Maint\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`analytics\telemetry-digest-history.jsonl`、`analytics\push-stream.jsonl` CloudEvents v1.0、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`、`analytics\sessions\sessions-index.jsonl`、`analytics\sessions\sessions-ir.jsonl`）、`reports\{telemetry-digest-latest.json,telemetry-digest-latest.md,telemetry.prom,otlp-metrics-latest.json}`、`logs\incidents`、`state\scan-zones-cache.json`、`state\session-lifecycle-state.json`、`state\telemetry-push-token`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json`、`analytics\sessions\archives\*.maintpack`（L4 FastCDC + 训练 Zstd 字典冷存档库）、`analytics\sessions\sessions-catalog.sqlite`（LRU 解析缓存 + FTS5 `unicode61` 检索 + `v_normalized_sessions` 视图 + `cold_archives`）与 `analytics\sessions\usage-ledger.sqlite`（WAL 模式 + 覆盖索引 + 无锁 `wal_checkpoint(TRUNCATE)` / `VACUUM`）；部署审计日志同步经 `RollingStore` 写入 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。
+- **运行态唯一根目录（`%LOCALAPPDATA%\Maint\`）**：原子有界 JSONL `RollingStore<T>`（`reports\history-metrics.jsonl`、`reports\runtime-trend.jsonl`、`analytics\telemetry-digest-history.jsonl`、`analytics\push-stream.jsonl` CloudEvents v1.0、`logs\boot-snapshots.jsonl`、`logs\gc-ledger.jsonl`、`analytics\sessions\sessions-index.jsonl`、`analytics\sessions\sessions-ir.jsonl`）、轻量审计摘要（`reports\audit-latest.json` 仅保留 `agentSessions` 分类汇总与指向明细的 `detailReportPath`）、`reports\{telemetry-digest-latest.json,telemetry-digest-latest.md,telemetry.prom,otlp-metrics-latest.json}`、有界淘汰 `state\dedup-edge-cache*.{bin,json}`、`logs\incidents`、`state\scan-zones-cache.json`、`state\session-lifecycle-state.json`、`state\telemetry-push-token`、`state\daemon-{sys,user}-state.json`、`quarantine\<planId>\rollback.json`、`analytics\sessions\archives\*.maintpack`（L4 FastCDC + 训练 Zstd 字典冷存档库）、`analytics\sessions\sessions-catalog.sqlite`（增量差分 LRU 解析缓存 + FTS5 `unicode61` 检索 + `v_normalized_sessions` 视图 + `cold_archives`）与 `analytics\sessions\usage-ledger.sqlite`（WAL 模式 + `session_governance.ledger_retain_days` 驱动的无损 `api_calls_rollups` 压缩 + 无锁 `wal_checkpoint(TRUNCATE)` / `VACUUM`）；部署审计日志同步经 `RollingStore` 写入 `<MAINT_HOME>\logs\deploy-audit.jsonl` 与 `<MAINT_HOME>\releases\deployments.jsonl`。

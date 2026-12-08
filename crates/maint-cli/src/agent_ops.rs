@@ -3,8 +3,7 @@ use maint_analytics::audit::CONSTRAINT_SPECS;
 use maint_analytics::autogc::AUTOGC_RULES;
 use maint_analytics::clean::CLEANUP_RULES;
 use maint_analytics::clean_catalog::{effective_recognition_zones, effective_registered_rules};
-use maint_analytics::discovery::probe_capabilities;
-use maint_analytics::sessions_pipeline::default_agent_adapters;
+use maint_analytics::discovery::{probe_capabilities, resolve_effective_adapters_for_home};
 use maint_core::config::{catalog, Policy};
 use maint_core::discovery::MaintHomeResolution;
 use maint_win32::os_env::is_current_process_admin;
@@ -41,16 +40,19 @@ pub(crate) fn build_capabilities_payload_for_home(
         .snapshot_for(main_dir)
         .ok()
         .map(|s| s.policy);
-    let adapter_count = policy_opt
-        .as_deref()
-        .map(|p| {
-            if p.agent_adapters.is_empty() {
-                default_agent_adapters().len()
-            } else {
-                p.agent_adapters.iter().filter(|a| a.enabled).count()
-            }
-        })
-        .unwrap_or_else(|| default_agent_adapters().len());
+    let home_dir = std::env::var("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let roam_dir = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| home_dir.join("AppData").join("Roaming"));
+    let adapter_count = resolve_effective_adapters_for_home(
+        policy_opt.as_deref(),
+        &home_dir,
+        &roam_dir,
+        Some(main_dir),
+    )
+    .len();
     let effective_zones = policy_opt
         .as_deref()
         .map(effective_recognition_zones)

@@ -126,10 +126,15 @@ pub fn build_context_analytics(
             .find(|p| p.is_dir())
             .unwrap_or_default()
     };
+    let roam_app = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+    let effective_adapters =
+        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
     let glob_ctx = audit_global_context_with_cfg(home, cg);
     let ws_ctx = audit_workspace_context(&ws_root);
     let rtk_ctx = audit_rtk_leaks_with_cfg(rolling_days, cg);
-    let magpie_ctx = audit_magpie_and_mcp_with_cfg(home, cg, &policy.agent_adapters);
+    let magpie_ctx = audit_magpie_and_mcp_with_cfg(home, cg, &effective_adapters);
     let sys_ctx = audit_system_and_gc_state(out_dir);
 
     let op = maint_core::OutPaths::new(out_dir);

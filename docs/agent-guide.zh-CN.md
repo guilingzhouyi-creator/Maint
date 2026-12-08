@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [文档中心](README.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-08（`v0.26.0`）
+> 最后验证：2026-12-08（`v0.27.0`）
 
 本手册旨在让任意 AI Coding Agent 与 MCP 客户端在首次接触 **`Maint`**（仓库历史标识 `pc-maintenance-rs`）时，能够在几秒内准确理解：**这个仓库解决什么问题、各个二进制和 Crate 的职责边界、通用中立架构如何运作、以及哪些操作安全只读 vs 必须走审批可逆流**。
 

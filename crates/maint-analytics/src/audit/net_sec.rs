@@ -758,7 +758,16 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
             cred_candidates.push(p);
         }
     }
-    for spec in &policy.agent_adapters {
+    let roam_app = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home_dir.join("AppData").join("Roaming"));
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(policy),
+        &home_dir,
+        &roam_app,
+        None,
+    );
+    for spec in &effective_adapters {
         if !spec.enabled {
             continue;
         }

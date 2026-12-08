@@ -1,5 +1,5 @@
 use crate::memory_pdh::find_matching_process_pids_ci;
-use crate::network_win::tcp_connect_probe;
+use crate::network_win::{query_listening_port_set, tcp_connect_probe};
 use crate::os_env::hidden_command;
 use maint_core::config::{expand_env_vars, CompanionSupervisorSpec};
 use maint_core::sync::read_json_no_bom;
@@ -39,6 +39,7 @@ pub struct CompanionEvalState {
     pub managed_running: bool,
     pub in_flight: bool,
     pub consecutive_failures: u32,
+    pub unhealthy_streak: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +55,7 @@ pub struct CompanionEvalInput {
     pub startup_grace_sec: u64,
     pub down_grace_sec: u64,
     pub restart_cooldown_sec: u64,
+    pub unhealthy_threshold: u32,
     pub now: Instant,
 }
 
@@ -66,6 +68,7 @@ pub fn evaluate_companion_transition(
     if !inp.enabled {
         st.dep_up_since = None;
         st.dep_down_since = None;
+        st.unhealthy_streak = 0;
         return CompanionAction::None;
     }
 
@@ -76,15 +79,22 @@ pub fn evaluate_companion_transition(
         if inp.all_companions_up {
             st.managed_running = true;
             st.consecutive_failures = 0;
+            st.unhealthy_streak = 0;
             return CompanionAction::None;
         }
         if !inp.any_companion_up {
             st.managed_running = false;
         }
         if st.in_flight || inp.paused || !inp.keep_alive {
+            st.unhealthy_streak = 0;
             return CompanionAction::None;
         }
+        st.unhealthy_streak = st.unhealthy_streak.saturating_add(1);
         if up_elapsed < Duration::from_secs(inp.startup_grace_sec) {
+            return CompanionAction::None;
+        }
+        let req_unhealthy = inp.unhealthy_threshold.max(1);
+        if st.unhealthy_streak < req_unhealthy {
             return CompanionAction::None;
         }
         let eff_cooldown = inp.restart_cooldown_sec.saturating_mul(
@@ -97,11 +107,13 @@ pub fn evaluate_companion_transition(
             }
         }
         st.last_action_at = Some(inp.now);
+        st.unhealthy_streak = 0;
         return CompanionAction::Start;
     }
 
     // Dependency is currently absent.
     st.dep_up_since = None;
+    st.unhealthy_streak = 0;
     let down_since = *st.dep_down_since.get_or_insert(inp.now);
     let down_elapsed = inp.now.saturating_duration_since(down_since);
     if !inp.any_companion_up {
@@ -140,13 +152,35 @@ fn check_pause_flag_active(path: &Path) -> bool {
     true
 }
 
+#[inline]
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost")
+}
+
 /// Probe dependency reachability, companion readiness ports, and pause flags cleanly without spawning children.
 #[must_use]
 pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLiveProbe {
     let host = spec.resolved_dep_host();
     let timeout_ms = spec.resolved_probe_timeout_ms();
+    let probe_mode = spec.resolved_probe_mode();
+    let use_listen_table = probe_mode != "tcp_connect";
+    let listen_ports = if use_listen_table {
+        Some(query_listening_port_set())
+    } else {
+        None
+    };
+
     let dep_port_ok = if spec.dep_port > 0 {
-        tcp_connect_probe(host, spec.dep_port, timeout_ms).0
+        if let Some(ref set) = listen_ports {
+            if probe_mode == "listen_socket" || is_loopback_host(host) {
+                set.contains(&spec.dep_port)
+            } else {
+                tcp_connect_probe(host, spec.dep_port, timeout_ms).0
+            }
+        } else {
+            tcp_connect_probe(host, spec.dep_port, timeout_ms).0
+        }
     } else {
         true
     };
@@ -161,7 +195,14 @@ pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLivePr
 
     let mut listening_ports = Vec::new();
     for &p in &spec.readiness_ports {
-        if p > 0 && tcp_connect_probe("127.0.0.1", p, 250).0 {
+        if p == 0 {
+            continue;
+        }
+        let open = match &listen_ports {
+            Some(set) => set.contains(&p),
+            None => tcp_connect_probe("127.0.0.1", p, 250).0,
+        };
+        if open {
             listening_ports.push(p);
         }
     }
@@ -301,6 +342,7 @@ mod tests {
             startup_grace_sec: 2,
             down_grace_sec: 15,
             restart_cooldown_sec: 60,
+            unhealthy_threshold: 1,
             now: t0,
         };
 
@@ -331,6 +373,38 @@ mod tests {
                     paused: false,
                     now: t0 + Duration::from_secs(4),
                     ..base
+                }
+            ),
+            CompanionAction::Start
+        );
+
+        // Anti-flap: threshold=3 requires 3 consecutive unhealthy polls after healthy/cooldown.
+        let mut st_flap = CompanionEvalState::default();
+        let flap_in = CompanionEvalInput {
+            unhealthy_threshold: 3,
+            now: t0 + Duration::from_secs(5),
+            ..base
+        };
+        assert_eq!(
+            evaluate_companion_transition(&mut st_flap, flap_in),
+            CompanionAction::None
+        );
+        assert_eq!(
+            evaluate_companion_transition(
+                &mut st_flap,
+                CompanionEvalInput {
+                    now: t0 + Duration::from_secs(20),
+                    ..flap_in
+                }
+            ),
+            CompanionAction::None
+        );
+        assert_eq!(
+            evaluate_companion_transition(
+                &mut st_flap,
+                CompanionEvalInput {
+                    now: t0 + Duration::from_secs(35),
+                    ..flap_in
                 }
             ),
             CompanionAction::Start

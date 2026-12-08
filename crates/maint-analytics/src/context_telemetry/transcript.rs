@@ -1,4 +1,4 @@
-use super::probes::{ctx_rxs, expand_home_path};
+use super::probes::ctx_rxs;
 use crate::shared::{val_i64, val_str};
 use crate::usage_ledger::now_unix_secs;
 use maint_core::config::Policy;
@@ -139,9 +139,9 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
                 "read_file" | "view_file" => {
                     let raw_p = val_str(args, "Path")
                         .or_else(|| val_str(args, "AbsolutePath"))
-                        .unwrap_or_default()
-                        .replace(r"\\", r"\");
-                    if let Some(c) = rx.ws_skill.captures(&raw_p) {
+                        .unwrap_or_default();
+                    let cleaned_p = raw_p.trim().trim_matches('"').replace(r"\\", r"\");
+                    if let Some(c) = rx.ws_skill.captures(&cleaned_p) {
                         *rec.skill_reads.entry(c[1].to_owned()).or_insert(0) += 1;
                     }
                 }
@@ -222,13 +222,18 @@ pub(super) fn collect_transcript_telemetry(
     rolling_days: i64,
     recent_days: i64,
 ) -> (TranscriptAgg, usize) {
+    let roam_app = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+    let adapters =
+        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
     let mut brain_dirs: Vec<std::path::PathBuf> = Vec::new();
-    for ad in &policy.agent_adapters {
+    for ad in &adapters {
         if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
             continue;
         }
         for raw_sp in &ad.store_paths {
-            let b = expand_home_path(raw_sp.trim(), home).join("brain");
+            let b = crate::discovery::expand_adapter_path(raw_sp, home, &roam_app).join("brain");
             if b.is_dir() && !brain_dirs.contains(&b) {
                 brain_dirs.push(b);
             }

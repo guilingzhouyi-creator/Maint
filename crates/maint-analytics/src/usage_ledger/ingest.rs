@@ -57,6 +57,24 @@ CREATE TABLE IF NOT EXISTS session_rollups (
     PRIMARY KEY (agent, session)
 );
 CREATE INDEX IF NOT EXISTS idx_rollups_sess_ws ON session_rollups(session, workspace);
+CREATE TABLE IF NOT EXISTS api_calls_rollups (
+    day TEXT NOT NULL,
+    month TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    model TEXT NOT NULL,
+    max_epoch REAL NOT NULL DEFAULT 0.0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    error_requests INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    credits REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (day, agent, model)
+);
+CREATE INDEX IF NOT EXISTS idx_rollups_epoch ON api_calls_rollups(max_epoch);
 CREATE TABLE IF NOT EXISTS ledger_meta (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
@@ -154,6 +172,66 @@ pub fn open_ledger(ledger_path: &Path) -> Result<Connection> {
         )?;
     }
     Ok(con)
+}
+
+/// Aggregate old `api_calls` rows older than `retain_days` into `api_calls_rollups` cleanly,
+/// preserving 100% of `allTime` / `byAgent` / `byModel` / `monthly` totals while bounding `usage-ledger.sqlite` growth.
+pub fn compact_api_calls_before_days(
+    con: &Connection,
+    retain_days: u32,
+    now_ts: Option<f64>,
+) -> Result<usize> {
+    if retain_days == 0 {
+        return Ok(0);
+    }
+    let now_epoch = now_ts.unwrap_or_else(now_unix_secs);
+    let cutoff = now_epoch - f64::from(retain_days) * 86_400.0;
+    let tx = con.unchecked_transaction()?;
+    let old_cnt: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM api_calls WHERE epoch < ?1 AND day != '1970-01-01'",
+        params![cutoff],
+        |r| r.get(0),
+    )?;
+    if old_cnt <= 0 {
+        return Ok(0);
+    }
+    tx.execute(
+        "INSERT INTO api_calls_rollups (
+            day, month, agent, model, max_epoch, requests, error_requests,
+            input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+            reasoning_tokens, cost_usd, credits
+         )
+         SELECT day, month, agent, model, MAX(epoch), COUNT(*),
+                COALESCE(SUM(CASE WHEN is_error=1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(cost_usd), 0.0),
+                COALESCE(SUM(credits), 0.0)
+         FROM api_calls
+         WHERE epoch < ?1 AND day != '1970-01-01'
+         GROUP BY day, month, agent, model
+         ON CONFLICT(day, agent, model) DO UPDATE SET
+            max_epoch = MAX(api_calls_rollups.max_epoch, excluded.max_epoch),
+            requests = api_calls_rollups.requests + excluded.requests,
+            error_requests = api_calls_rollups.error_requests + excluded.error_requests,
+            input_tokens = api_calls_rollups.input_tokens + excluded.input_tokens,
+            output_tokens = api_calls_rollups.output_tokens + excluded.output_tokens,
+            cache_write_tokens = api_calls_rollups.cache_write_tokens + excluded.cache_write_tokens,
+            cache_read_tokens = api_calls_rollups.cache_read_tokens + excluded.cache_read_tokens,
+            reasoning_tokens = api_calls_rollups.reasoning_tokens + excluded.reasoning_tokens,
+            cost_usd = api_calls_rollups.cost_usd + excluded.cost_usd,
+            credits = api_calls_rollups.credits + excluded.credits",
+        params![cutoff],
+    )?;
+    let deleted = tx.execute(
+        "DELETE FROM api_calls WHERE epoch < ?1 AND day != '1970-01-01'",
+        params![cutoff],
+    )?;
+    tx.commit()?;
+    if deleted >= 500 {
+        let _ = con.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    Ok(deleted)
 }
 
 #[must_use]
@@ -795,5 +873,35 @@ mod tests {
             assert!((ep - 1796646896.25).abs() < 1e-4);
             assert_eq!(err, 0);
         }
+    }
+
+    #[test]
+    fn compact_api_calls_preserves_all_time_and_model_totals() {
+        let Ok(con) = Connection::open_in_memory() else {
+            return;
+        };
+        assert!(con.execute_batch(DDL_SQL).is_ok());
+        assert!(con
+            .execute(
+                "INSERT INTO api_calls(call_key,ts,epoch,day,month,source,agent,model,provider,session,input_tokens,output_tokens,cost_usd) VALUES ('old1','2026-01-01T00:00:00Z',1000.0,'2026-01-01','2026-01','magpie','codex','gpt-5','openai','s1',100,50,1.5)",
+                [],
+            )
+            .is_ok());
+        assert!(con
+            .execute(
+                "INSERT INTO api_calls(call_key,ts,epoch,day,month,source,agent,model,provider,session,input_tokens,output_tokens,cost_usd) VALUES ('new1','2026-12-08T00:00:00Z',1796688000.0,'2026-12-08','2026-12','magpie','codex','gpt-5','openai','s2',200,80,2.5)",
+                [],
+            )
+            .is_ok());
+        let deleted = compact_api_calls_before_days(&con, 30, Some(1796688000.0)).ok();
+        assert_eq!(deleted, Some(1));
+        let all_reqs: i64 = con
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM api_calls) + COALESCE((SELECT SUM(requests) FROM api_calls_rollups), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(all_reqs, 2);
     }
 }

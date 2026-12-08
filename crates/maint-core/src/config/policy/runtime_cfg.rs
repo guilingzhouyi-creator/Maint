@@ -1055,6 +1055,12 @@ pub struct CompanionSupervisorSpec {
     pub dep_port: u16,
     pub dep_process_name: String,
     pub dep_probe_timeout_ms: u64,
+    /// `"auto"` (use kernel TCP listener table for loopback readiness ports), `"listen_socket"`, or `"tcp_connect"`.
+    pub probe_mode: String,
+    /// Consecutive unhealthy probes required before spawning `start_command` (0 => default 3).
+    pub unhealthy_threshold: u32,
+    /// Probe cadence in seconds for `maintd-user` companion watch (0 => default 15s, clamped 3..=300).
+    pub probe_interval_sec: u64,
     pub startup_grace_sec: u64,
     pub down_grace_sec: u64,
     pub restart_cooldown_sec: u64,
@@ -1079,6 +1085,9 @@ impl Default for CompanionSupervisorSpec {
             dep_port: 0,
             dep_process_name: String::new(),
             dep_probe_timeout_ms: 400,
+            probe_mode: "auto".to_owned(),
+            unhealthy_threshold: 3,
+            probe_interval_sec: 15,
             startup_grace_sec: 2,
             down_grace_sec: 15,
             restart_cooldown_sec: 60,
@@ -1107,6 +1116,36 @@ impl CompanionSupervisorSpec {
         self.dep_probe_timeout_ms.clamp(100, 5000)
     }
 
+    #[must_use]
+    pub fn resolved_probe_mode(&self) -> &str {
+        let mode = self.probe_mode.trim();
+        if mode.eq_ignore_ascii_case("listen_socket") {
+            "listen_socket"
+        } else if mode.eq_ignore_ascii_case("tcp_connect") {
+            "tcp_connect"
+        } else {
+            "auto"
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_unhealthy_threshold(&self) -> u32 {
+        if self.unhealthy_threshold == 0 {
+            3
+        } else {
+            self.unhealthy_threshold.clamp(1, 20)
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_probe_interval_sec(&self) -> u64 {
+        if self.probe_interval_sec == 0 {
+            15
+        } else {
+            self.probe_interval_sec.clamp(3, 300)
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !crate::rules::is_valid_registry_id(&self.id) {
             return Err(MaintError::InvalidConfig(format!(
@@ -1118,6 +1157,18 @@ impl CompanionSupervisorSpec {
             return Err(MaintError::InvalidConfig(format!(
                 "companion_supervisors[`{}`] requires dep_port > 0 or non-empty dep_process_name",
                 self.id
+            )));
+        }
+        let pm = self.probe_mode.trim();
+        if !pm.is_empty()
+            && !matches!(
+                pm.to_ascii_lowercase().as_str(),
+                "auto" | "listen_socket" | "tcp_connect"
+            )
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{}`].probe_mode `{}` invalid (expected auto|listen_socket|tcp_connect)",
+                self.id, self.probe_mode
             )));
         }
         if self.start_command.trim().is_empty() {

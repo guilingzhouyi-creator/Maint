@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **Adapter 配置统一 SSOT 收拢与无损台账压缩（`maint-core`、`maint-analytics`）**：
+  - 将 `expand_adapter_path`、`apply_adapter_overrides`、`resolve_effective_adapters` 与 `resolve_effective_adapters_for_home` 收拢至 `maint_analytics::discovery`，并将审计、AutoGC、清理、上下文遥测（`context_telemetry`）、CLI 与 MCP 读取路径统一接入 `agent-catalog.json` + `policy.agent_adapters` 合并 SSOT，解决未覆写本地 Adapter 时 Context 遥测归零问题。
+  - 新增 `SessionGovernanceCfg.ledger_retain_days`（默认 `0`，按需开启无损滚动聚合）及 `usage_ledger` `api_calls_rollups` 月聚合压缩表（`compact_api_calls_before_days`）与 `UNION ALL` 查询视图，在有界控制 `usage-ledger.sqlite` 体积的同时精确保留全量历史/模型/Agent 统计。
+- **伴生服务防抖动状态机与零入侵端口探测（`maint-core`、`maint-win32`、`maintd-user`）**：
+  - 为 `CompanionSupervisorSpec` 新增 `probe_mode`（`"auto" | "listen_socket" | "tcp_connect"`）、`unhealthy_threshold`（默认连续失败 `3` 次触发重启）与 `probe_interval_sec`（默认 `15s`）并纳入 `Policy::validate()` 校验。
+  - 在 `probe_companion_health` 新增基于内核回环监听表的 `query_listening_port_set()` 非入侵式探测，配合 `evaluate_companion_transition` 连续失败迟滞计数，彻底消除面向 WebSocket 等伴生服务的无效 TCP 握手报错与频繁抖动重启。
+
+### 性能优化（Performance）
+- **审计报告瘦身、AutoGC 热缓存复用与锁/IO 热路径优化（`maint-win32`、`maint-analytics`、`logs`）**：
+  - 新增 `summarize_agent_sessions_for_audit` 裁剪 `audit-latest.json` 中冗余的 `reclaimCandidates`、`candidates` 与 `lzxPendingPaths` 明细数组（保留汇总指标并附加 `detailReportPath` 指向明细报告，报告体积下降约 98%）。
+  - 在只读 AutoGC 扫盘路径复用 `<600s` 内的 `sessions-analytics-latest.json` 快照，新增增量差分持久化 `save_parse_cache_diff_lru`（跳过未变更 `session_parse_cache` 行的全量重写）、`state/dedup-edge-cache*.{json,bin}` 有界老化淘汰、`push_bus` 阻塞 Accept 线程 + `Condvar` 等待替代 `80ms` 轮询，并消除 `query_power_and_idle_status()` 中的堆字符串分配。
+
+### 架构与变更（Changed）
+- **守护进程与 Win32 NTFS 内核模块拆解（`maint-win32`、`maintd-user`）**：
+  - 将超长单文件 `crates/maint-win32/src/filesystem_ntfs.rs` 拆分为职责清晰的 `filesystem_ntfs/{mod,nt_walk,wof_sparse,ops,tests}.rs` 模块树，并将 `maintd-user` 计划任务巡检与伴生监管循环拆分为 `task_watch.rs` / `companion_loop.rs`，对外公共导出与零 Panic 门禁保持 100% 兼容。
+
 ## [0.26.0] - 2026-12-08
 
 ### 新增能力（Added）

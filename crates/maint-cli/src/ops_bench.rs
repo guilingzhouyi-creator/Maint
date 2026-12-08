@@ -359,7 +359,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
         let pol_path = opts.live_home.join(r"config\policy.json");
         if !pol_path.is_file() {
             anyhow::bail!(
-                "missing live home policy for LiveHost benchmark: {}",
+                "missing live home policy for LiveHost benchmark: {} (pass `--home <MAINT_HOME>` or set `MAINT_HOME`)",
                 pol_path.display()
             );
         }

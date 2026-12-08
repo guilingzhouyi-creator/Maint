@@ -541,7 +541,13 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
     ] {
         clean_single_chromium_ide_store(ctx, app_dir, ext_dir, locks, ctx.procs, false);
     }
-    for ad in &ctx.policy.agent_adapters {
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(ctx.policy),
+        Path::new(ctx.home),
+        Path::new(ctx.appdata),
+        None,
+    );
+    for ad in &effective_adapters {
         if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
             continue;
         }
@@ -616,7 +622,13 @@ fn expand_clean_adapter_path(raw: &str, home: &str) -> PathBuf {
 }
 
 fn clean_a5_agent_sqlite_events(ctx: &mut CleanRunCtx<'_>) {
-    for ad in &ctx.policy.agent_adapters {
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(ctx.policy),
+        Path::new(ctx.home),
+        Path::new(ctx.appdata),
+        None,
+    );
+    for ad in &effective_adapters {
         if !ad.enabled || ad.db_rel.trim().is_empty() {
             continue;
         }
@@ -959,7 +971,13 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
         Path::new(ctx.appdata).join(r"Cursor\Crashpad\reports"),
         Path::new(ctx.appdata).join(r"Windsurf\Crashpad\reports"),
     ];
-    for ad in &ctx.policy.agent_adapters {
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(ctx.policy),
+        Path::new(ctx.home),
+        Path::new(ctx.appdata),
+        None,
+    );
+    for ad in &effective_adapters {
         if !ad.enabled {
             continue;
         }
@@ -1024,7 +1042,13 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
         }
     }
     let cut30 = Utc::now() - Duration::minutes(30);
-    for ad in &ctx.policy.agent_adapters {
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(ctx.policy),
+        Path::new(ctx.home),
+        Path::new(ctx.appdata),
+        None,
+    );
+    for ad in &effective_adapters {
         if !ad.enabled {
             continue;
         }

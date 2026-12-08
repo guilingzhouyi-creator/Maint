@@ -606,6 +606,8 @@ pub struct SessionGovernanceCfg {
     pub capsule_max_chars: usize,
     pub parse_cache_max_entries: usize,
     pub reclaim_quarantine_ttl_days: u32,
+    /// Optional raw `api_calls` detail retention window in days (`0` => retain all rows indefinitely).
+    pub ledger_retain_days: u32,
     pub noise_keywords: Vec<String>,
     pub boilerplate_patterns: Vec<String>,
     pub artifact_prefixes: Vec<String>,
@@ -626,6 +628,7 @@ impl Default for SessionGovernanceCfg {
             capsule_max_chars: 24_000,
             parse_cache_max_entries: 16_384,
             reclaim_quarantine_ttl_days: 14,
+            ledger_retain_days: 0,
             noise_keywords: cat.default_noise_keywords.clone(),
             boilerplate_patterns: cat.default_boilerplate_markers.clone(),
             artifact_prefixes: cat.default_artifact_prefixes.clone(),

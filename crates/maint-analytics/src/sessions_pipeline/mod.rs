@@ -26,14 +26,15 @@ use crate::sessions_archive::seal_cold_session;
 use crate::sessions_catalog::{
     backfill_missing_fts_from_distilled, export_normalized_ir_jsonl, fts_coverage_stats,
     list_cold_archives, load_parse_cache_lru, mark_sessions_reclaimed, open_sessions_catalog,
-    save_parse_cache_lru, upsert_digests_fts_batch, upsert_session_catalog_rows,
+    save_parse_cache_diff_lru, upsert_digests_fts_batch, upsert_session_catalog_rows,
 };
 use crate::sessions_core::{
     read_distilled_gz, write_distilled_gz, ChildSubagentRollupItem, WorkspaceNormCfg,
 };
 use crate::usage_ledger::{
-    build_token_analytics, get_session_token_map, ingest_magpie_csv, now_unix_secs, open_ledger,
-    upsert_session_rollups, usage_ledger_db_path, IngestStats, SessionRollupInput,
+    build_token_analytics, compact_api_calls_before_days, get_session_token_map, ingest_magpie_csv,
+    now_unix_secs, open_ledger, upsert_session_rollups, usage_ledger_db_path, IngestStats,
+    SessionRollupInput,
 };
 use maint_core::config::catalog::{
     ACTION_KIND_QUARANTINE_CLEAN, ACTION_KIND_SEAL_COLD_ARCHIVE, RULE_SESSION_BRAIN_SCRATCH,
@@ -556,6 +557,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         .map_or(16_384, |p| p.session_governance.parse_cache_max_entries);
     let mut db_cache: HashMap<String, Value> =
         load_parse_cache_lru(&cat_con, parse_cache_cap).unwrap_or_default();
+    let db_cache_baseline = db_cache.clone();
 
     let ws_norm = if let (Some(pol), Some(md)) = (opts.policy, opts.main_dir) {
         WorkspaceNormCfg::from_policy(pol, md, opts.out_dir)
@@ -592,7 +594,12 @@ pub(crate) fn run_unified_pipeline_with_backfill(
     };
     let (all_rows, agent_stats) = collect_by_adapter_specs(&adapters, &mut collect_args);
 
-    let _ = save_parse_cache_lru(&mut cat_con, &db_cache, parse_cache_cap);
+    let _ = save_parse_cache_diff_lru(
+        &mut cat_con,
+        Some(&db_cache_baseline),
+        &db_cache,
+        parse_cache_cap,
+    );
     let idx_path = OutPaths::new(opts.out_dir).sessions_index();
     let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
 
@@ -694,6 +701,12 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         })
         .collect();
     upsert_session_rollups(&ledger_con, &rollup_inputs)?;
+    let retain_days = opts
+        .policy
+        .map_or(0, |p| p.session_governance.ledger_retain_days);
+    if opts.mode != "audit-only" && retain_days > 0 {
+        let _ = compact_api_calls_before_days(&ledger_con, retain_days, Some(now_ts));
+    }
     let tok_res = build_token_analytics(&ledger_con, opts.out_dir, ingest_stats, Some(now_ts))?;
     let reclaim_candidates = collect_reclaim_candidates(
         &adapters,

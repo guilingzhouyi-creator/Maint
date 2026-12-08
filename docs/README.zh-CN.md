@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [项目主页 README](../README.zh-CN.md) · [更新日志](../CHANGELOG.zh-CN.md)
 >
-> 最后验证：2026-12-08（`v0.26.0`）
+> 最后验证：2026-12-08（`v0.27.0`）
 >
 > **Maint**（前身项目标识 `pc-maintenance-rs`）技术文档总览：涵盖设计初衷、双权限安全模型、泛化中立架构、Win32/NT 内核原语、Agent MCP 协议与全部历史版本档案。
 

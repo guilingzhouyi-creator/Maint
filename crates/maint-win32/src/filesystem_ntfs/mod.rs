@@ -1,0 +1,486 @@
+use crate::constants::{
+    is_link_or_cloud_dehydrated, ERROR_SHARING_VIOLATION_U32, EXT_PATH_WIDE_CAP,
+    FILE_ATTR_CLOUD_PLACEHOLDER_MASK, FILE_ATTR_SPARSE_U32, IO_REPARSE_TAG_WOF_U32,
+    KERNEL_DIR_INFO_SLAB_U64, MAX_HARDLINK_TRACK_IDS, NT_EXTENDED_PREFIX, NT_EXTENDED_UNC_PREFIX,
+    NT_STATUS_BUFFER_OVERFLOW, NT_STATUS_NO_MORE_FILES, NT_STATUS_SUCCESS, WOF_PROBE_MIN_BYTES,
+};
+use crate::os_env::{to_wide_nul, OwnedWinHandle};
+use maint_core::config::Policy;
+use maint_core::error::{MaintError, Result};
+use std::path::{Path, PathBuf};
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileIdExtdDirectoryInformation, FileIdFullDirectoryInformation, NtQueryDirectoryFileEx,
+    FILE_ID_EXTD_DIR_INFORMATION, FILE_ID_FULL_DIR_INFORMATION,
+};
+use windows_sys::Wdk::System::SystemServices::SL_RESTART_SCAN;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_MORE_DATA, FILETIME, GENERIC_READ, INVALID_HANDLE_VALUE,
+    MAX_PATH,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
+    GetFileAttributesW, GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumePathNameW,
+    MoveFileExW, ReadFile, SetFileAttributesW, SetFilePointerEx, FILE_ATTRIBUTE_COMPRESSED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::System::Ioctl::{
+    FILE_ALLOCATED_RANGE_BUFFER, FILE_LEVEL_TRIM_OUTPUT, FILE_LEVEL_TRIM_RANGE,
+    FILE_ZERO_DATA_INFORMATION, FSCTL_FILE_LEVEL_TRIM, FSCTL_GET_REPARSE_POINT,
+    FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
+    FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
+};
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
+
+const DRIVE_FIXED_U32: u32 = 3;
+
+fn stat_root_file(
+    root: &Path,
+    meta: &std::fs::Metadata,
+    compute_physical: bool,
+    probe_wof_physical: bool,
+    is_refs: bool,
+) -> (DirStats, Option<WalkFileMeta>) {
+    use std::os::windows::fs::MetadataExt;
+    let mut stats = DirStats::default();
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+        stats.file_count = 1;
+        return (stats, None);
+    }
+    let len = meta.len();
+    stats.logical_bytes = len;
+    stats.physical_bytes = if compute_physical {
+        let need_wof = (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
+            || (probe_wof_physical && !is_refs && len >= WOF_PROBE_MIN_BYTES);
+        if need_wof {
+            get_physical_file_size(root).unwrap_or(len)
+        } else {
+            len
+        }
+    } else {
+        len
+    };
+    stats.file_count = 1;
+    let wf = WalkFileMeta {
+        path: root.to_path_buf(),
+        len,
+        write_ft: meta.last_write_time(),
+        file_id: 0,
+        attributes: attrs,
+    };
+    (stats, Some(wf))
+}
+
+#[inline]
+fn to_win32_search_pattern(dir: &Path) -> Vec<u16> {
+    let mut wide = Vec::with_capacity(EXT_PATH_WIDE_CAP);
+    to_win32_search_pattern_into(dir, &mut wide);
+    wide
+}
+
+#[inline]
+fn finalize_search_wildcard(out: &mut Vec<u16>) {
+    // Remove NUL terminator, trim trailing backslashes (preserve `X:\` or `\\?\X:\`), append `\*` + NUL.
+    if out.last() == Some(&0) {
+        out.pop();
+    }
+    let min_keep = if out.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+        7 // `\\?\X:\`
+    } else if out.len() >= 3 && out[1] == b':' as u16 {
+        3 // `X:\`
+    } else {
+        1
+    };
+    while out.len() > min_keep && out.last() == Some(&(b'\\' as u16)) {
+        out.pop();
+    }
+    if out.last() != Some(&(b'\\' as u16)) {
+        out.push(b'\\' as u16);
+    }
+    out.push(b'*' as u16);
+    out.push(0);
+}
+
+/// Write NUL-terminated Win32 `FindFirstFileExW` wildcard (`\\?\<dir>\*`) into caller scratch buffer.
+#[inline]
+pub fn to_win32_search_pattern_into(dir: &Path, out: &mut Vec<u16>) {
+    to_extended_wide_into(dir, out);
+    finalize_search_wildcard(out);
+}
+
+#[inline]
+fn append_search_wildcard_from_wide(dir_wide_nul: &[u16], out: &mut Vec<u16>) {
+    out.clear();
+    out.extend_from_slice(dir_wide_nul);
+    finalize_search_wildcard(out);
+}
+
+#[inline]
+fn append_child_extended_wide(dir_wide: &[u16], child_u16: &[u16], out: &mut Vec<u16>) {
+    let prefix_len = if dir_wide.last() == Some(&0) {
+        dir_wide.len().saturating_sub(1)
+    } else {
+        dir_wide.len()
+    };
+    out.clear();
+    out.extend_from_slice(&dir_wide[..prefix_len]);
+    if prefix_len > 0 && !out.ends_with(&[b'\\' as u16]) {
+        out.push(b'\\' as u16);
+    }
+    out.extend_from_slice(child_u16);
+    out.push(0);
+}
+
+#[inline]
+pub fn to_extended_wide_into(p: &Path, out: &mut Vec<u16>) {
+    out.clear();
+    let s = p.to_string_lossy();
+    let normalized;
+    let s_ref: &str = if s.contains('/') {
+        normalized = s.replace('/', "\\");
+        &normalized
+    } else {
+        &s
+    };
+    if let Some(unc_tail) = s_ref.strip_prefix(r"\\") {
+        if s_ref.starts_with(NT_EXTENDED_PREFIX) {
+            out.extend(s_ref.encode_utf16());
+        } else {
+            out.extend(NT_EXTENDED_UNC_PREFIX.encode_utf16());
+            out.extend(unc_tail.encode_utf16());
+        }
+    } else {
+        let needs_prefix = !s_ref.starts_with(NT_EXTENDED_PREFIX)
+            && s_ref.len() >= 2
+            && s_ref.as_bytes()[1] == b':';
+        if needs_prefix {
+            out.extend(NT_EXTENDED_PREFIX.encode_utf16());
+        }
+        out.extend(s_ref.encode_utf16());
+    }
+    out.push(0);
+}
+
+#[inline]
+pub fn to_extended_wide(p: &Path) -> Vec<u16> {
+    let mut v = Vec::with_capacity(p.as_os_str().len() + 8);
+    to_extended_wide_into(p, &mut v);
+    v
+}
+
+#[inline]
+fn ft_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirStats {
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub max_write_ft: u64,
+    pub file_count: u64,
+    pub hardlink_dedup_skipped: usize,
+    pub hardlink_saved_bytes: u64,
+}
+
+/// Fine-grained options for kernel-level directory statistics & hardlink deduplication.
+#[derive(Debug, Clone, Copy)]
+pub struct KernelDirScanOpts {
+    pub compute_physical: bool,
+    pub probe_wof_physical: bool,
+    pub dedup_hardlinks: bool,
+    pub max_tracked_file_ids: usize,
+    pub max_depth: Option<usize>,
+}
+
+impl Default for KernelDirScanOpts {
+    fn default() -> Self {
+        Self {
+            compute_physical: false,
+            probe_wof_physical: false,
+            dedup_hardlinks: true,
+            max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
+            max_depth: None,
+        }
+    }
+}
+
+/// Public summary of physical/logical size, compression status, and UNIX mtime for a single file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhysicalFileStat {
+    pub logical: u64,
+    pub physical: u64,
+    pub is_compressed: bool,
+    pub mtime_secs: f64,
+}
+
+/// Convert a Win32 `FILETIME` (100ns ticks since 1601-01-01) to `chrono::DateTime<Utc>`.
+#[inline]
+#[must_use]
+pub fn filetime_to_datetime_utc(ft: u64) -> chrono::DateTime<chrono::Utc> {
+    const TICKS_PER_SEC: i64 = 10_000_000;
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    if ft == 0 {
+        return chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    }
+    let total_ticks = i64::try_from(ft).unwrap_or(i64::MAX);
+    let secs = total_ticks / TICKS_PER_SEC - EPOCH_DIFF_SECS;
+    let nanos = ((total_ticks % TICKS_PER_SEC) * 100) as u32;
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+}
+
+/// Canonical uppercase drive prefix (`"C:"`) for local paths without duplicating drive parsing across modules.
+#[must_use]
+pub fn normalized_drive_prefix_upper(path: &Path) -> Option<String> {
+    if let Some(s) = path.as_os_str().to_str() {
+        let clean = s.strip_prefix(NT_EXTENDED_PREFIX).unwrap_or(s);
+        let b = clean.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return Some(format!("{}:", (b[0] as char).to_ascii_uppercase()));
+        }
+    }
+    let abs = std::path::absolute(path).ok()?;
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(NT_EXTENDED_PREFIX).unwrap_or(&s);
+    let b = clean.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(format!("{}:", (b[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Canonical uppercase drive root (`"C:\\"`) for local paths.
+#[must_use]
+pub fn normalized_drive_root_upper(path: &Path) -> Option<String> {
+    normalized_drive_prefix_upper(path).map(|mut p| {
+        p.push('\\');
+        p
+    })
+}
+
+/// Query NTFS/ReFS `dwVolumeSerialNumber` for the volume hosting `path` (`0` if unavailable).
+#[must_use]
+pub fn query_volume_serial(path: &Path) -> u32 {
+    let Some(drv_root) = normalized_drive_root_upper(path) else {
+        return 0;
+    };
+    let wide = to_wide_nul(&drv_root);
+    let mut serial = 0u32;
+    // SAFETY: NUL-terminated UTF-16 drive root and initialized `serial`.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+    };
+    if ok {
+        serial
+    } else {
+        0
+    }
+}
+
+fn query_reparse_tag_win32(path: &Path) -> u32 {
+    let wide = to_extended_wide(path);
+    // SAFETY: NUL-terminated UTF-16 path; opens reparse point itself with zero data rights.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return 0;
+    }
+    let _guard = OwnedWinHandle(h);
+    let mut raw = [0u64; 64]; // ReparseTag sits at bytes [0..4]
+    let mut ret = 0u32;
+    // SAFETY: `h` valid reparse point handle; output buffer 8-byte aligned.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            raw.as_mut_ptr().cast(),
+            std::mem::size_of_val(&raw) as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    if (ok || unsafe { GetLastError() } == ERROR_MORE_DATA) && ret >= 4 {
+        (raw[0] & 0xFFFF_FFFF) as u32
+    } else {
+        0
+    }
+}
+
+fn is_root_reparse_blocked(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return false;
+    }
+    let tag = query_reparse_tag_win32(path);
+    is_link_or_cloud_dehydrated(attrs, tag)
+}
+
+/// Minimum on-disk savings delta (bytes) treated as NTFS/WOF-compressed when file attributes omit `FILE_ATTRIBUTE_COMPRESSED`.
+const WOF_SIGNIFICANT_SAVINGS_DELTA_BYTES: u64 = 4096;
+
+/// Direct child metadata returned from a single Win32 `FindFirstFileExW(FindExInfoBasic | LARGE_FETCH)` pass.
+#[derive(Debug, Clone)]
+pub struct Win32TopLevelEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub logical_bytes: u64,
+    pub write_ft: u64,
+}
+
+/// Enumerate direct non-reparse children of `dir` without issuing per-file `stat` syscalls.
+#[inline]
+fn to_wide_nul_into(s: &str, out: &mut Vec<u16>) {
+    out.clear();
+    out.extend(s.encode_utf16());
+    out.push(0);
+}
+
+/// File metadata entry emitted by [`walk_files_worksteal`].
+#[derive(Debug, Clone)]
+pub struct WalkFileMeta {
+    pub path: PathBuf,
+    pub len: u64,
+    pub write_ft: u64,
+    pub file_id: u64,
+    pub attributes: u32,
+}
+
+impl WalkFileMeta {
+    /// True when Cloud Files / NTFS attributes mark this entry as an offline / non-resident placeholder.
+    #[must_use]
+    #[inline]
+    pub const fn is_cloud_placeholder(&self) -> bool {
+        (self.attributes & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0
+    }
+}
+
+/// Directory filter predicate invoked during work-stealing traversal (`(dir_name, dir_path) -> descend`).
+pub type DirFilterPredicate<'a> = &'a (dyn Fn(&str, &Path) -> bool + Sync);
+
+/// Borrowed kernel directory entry emitted without intermediate heap allocations during traversal.
+pub struct KernelEntryRef<'a> {
+    pub parent_dir: &'a Path,
+    pub parent_wide: &'a [u16],
+    pub name_u16: &'a [u16],
+    pub is_dir: bool,
+    pub attributes: u32,
+    pub reparse_tag: u32,
+    pub logical_eof: u64,
+    pub allocation_size: u64,
+    pub physical_bytes: u64,
+    pub last_write_ft: u64,
+    pub file_id_128: u128,
+    pub volume_serial: u32,
+}
+
+/// Zero-cost monomorphizable visitor sink for [`walk_kernel_tree_with`].
+pub trait DirVisitSink: Sync {
+    type Local: Default + Send;
+
+    fn should_enter_dir(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) -> bool {
+        true
+    }
+
+    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>);
+
+    fn merge(&self, locals: Vec<Self::Local>);
+}
+
+#[inline]
+fn query_win32_attrs(path: &Path) -> Option<u32> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut wide = maint_core::global_u16_scratch_pool().acquire();
+    to_extended_wide_into(path, &mut wide);
+    // SAFETY: `wide` is NUL-terminated UTF-16 path.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
+}
+
+/// Read-only `maint_core::pal::FileSystemPort` backed directly by `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation`),
+/// providing single-pass `physical_bytes`, `file_attributes`, `file_id_128`, and `modified_utc` without secondary stats.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32KernelFsPort;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileExtentSlice {
+    pub vcn: i64,
+    pub lcn: i64,
+    pub cluster_count: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeSpaceInfo {
+    pub drive: String,
+    pub fs: String,
+    pub size_gb: f64,
+    pub free_gb: f64,
+    pub free_pct: f64,
+    pub used_pct: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CasLinkSample {
+    pub sampled_files: usize,
+    pub external_hardlinked_files: usize,
+    pub sampled_logical_bytes: u64,
+    pub external_hardlinked_bytes: u64,
+    pub has_pnpm_store_layout: bool,
+}
+
+impl CasLinkSample {
+    /// True when the majority of sampled bytes are externally hardlinked (e.g., pnpm/uv global CAS).
+    #[must_use]
+    pub fn is_predominantly_hardlinked(&self) -> bool {
+        (self.sampled_files >= 4
+            && self.external_hardlinked_bytes.saturating_mul(2)
+                >= self.sampled_logical_bytes.max(1))
+            || (self.has_pnpm_store_layout && self.external_hardlinked_files > 0)
+    }
+}
+
+mod nt_walk;
+mod ops;
+#[cfg(test)]
+mod tests;
+mod wof_sparse;
+
+#[cfg(test)]
+use nt_walk::resolve_kernel_entry_sizes;
+pub use nt_walk::*;
+pub use ops::*;
+use wof_sparse::get_physical_file_size_wide;
+pub use wof_sparse::*;

@@ -76,8 +76,13 @@ pub(super) fn measure_agent_sqlite_db_mb(
     if is_focused_domain {
         return 0.0;
     }
+    let roam_app = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+    let adapters =
+        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
     let mut total_bytes = 0u64;
-    for ad in &policy.agent_adapters {
+    for ad in &adapters {
         if !ad.enabled || ad.db_rel.trim().is_empty() {
             continue;
         }

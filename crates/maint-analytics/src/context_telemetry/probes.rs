@@ -23,7 +23,7 @@ pub(super) struct CtxRegexes {
 pub(super) fn ctx_rxs() -> CtxRegexes {
     CtxRegexes {
         ws_skill: maint_core::static_regex!(
-            r"(?i)\.agents[/\\]+skills[/\\]+([a-z0-9-]+)[/\\]+SKILL\.md"
+            r"(?i)\.agents[/\\]+skills[/\\]+([a-z0-9_-]+)[/\\]+SKILL\.md"
         ),
         frontmatter: maint_core::static_regex!(r"(?s)^---\r?\n(.*?)\r?\n---"),
         yaml_key: maint_core::static_regex!(r"^[A-Za-z_][\w-]*:"),

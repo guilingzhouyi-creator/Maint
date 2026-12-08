@@ -462,7 +462,12 @@ pub(super) fn discover_dev_projects_kondo_with_opts(
         .iter()
         .map(|r| PathBuf::from(expand_env_vars(r)))
         .collect();
-    for ad in &policy.agent_adapters {
+    let roam_app = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+    let adapters =
+        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
+    for ad in &adapters {
         if !ad.enabled {
             continue;
         }
@@ -1050,7 +1055,7 @@ pub(super) fn resolve_bucket_workspace_hint_with_crates(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn resolve_bucket_workspace_hint(
     bucket: &Path,
     projects: &[LiveCargoProject],
@@ -1484,7 +1489,19 @@ pub(crate) fn scan_dormant_tools(
             skip_appdata.insert(low);
         }
     }
-    for ad in &policy.agent_adapters {
+    let home_dir = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let roam_app = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home_dir.join("AppData").join("Roaming"));
+    let adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(policy),
+        &home_dir,
+        &roam_app,
+        None,
+    );
+    for ad in &adapters {
         if !ad.enabled {
             continue;
         }

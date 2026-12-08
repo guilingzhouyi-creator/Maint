@@ -1222,7 +1222,16 @@ fn run_auto_gc_inner(
 
     let ai_split_idx = candidates.len();
     if want_zone(maint_core::rules::ZONE_AI_AGENTS) {
-        for ad in &policy.agent_adapters {
+        let roam_app = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
+        let adapters = crate::discovery::resolve_effective_adapters_for_home(
+            Some(policy),
+            &home,
+            &roam_app,
+            Some(opts.main_dir),
+        );
+        for ad in &adapters {
             if !ad.enabled || ad.log_dirs.is_empty() {
                 continue;
             }

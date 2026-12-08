@@ -101,22 +101,28 @@ pub fn load_parse_cache_lru(
     Ok(map)
 }
 
-/// Persist only changed parse cache entries atomically in SQLite, preserving real access epochs for LRU eviction.
-pub fn save_parse_cache_lru(
+/// Persist only keys modified since `baseline` (if supplied), avoiding full-table re-reads/serialization.
+pub fn save_parse_cache_diff_lru(
     con: &mut Connection,
+    baseline: Option<&HashMap<String, Value>>,
     cache: &HashMap<String, Value>,
     max_entries: usize,
 ) -> Result<usize> {
     let now = now_unix_secs();
-    let mut existing: HashMap<String, String> = HashMap::with_capacity(cache.len());
-    {
+    let existing: Option<HashMap<String, String>> = if baseline.is_none() {
+        let mut ex = HashMap::with_capacity(cache.len());
         let mut q = con.prepare("SELECT cache_key, payload_json FROM session_parse_cache")?;
         let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows.flatten() {
-            existing.insert(row.0, row.1);
+            ex.insert(row.0, row.1);
         }
-    }
+        Some(ex)
+    } else {
+        None
+    };
+
     let tx = con.transaction()?;
+    let mut written = 0usize;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO session_parse_cache(cache_key, payload_json, last_access_epoch)
@@ -126,27 +132,50 @@ pub fn save_parse_cache_lru(
                  last_access_epoch=excluded.last_access_epoch",
         )?;
         for (k, v) in cache {
-            if let Ok(raw) = serde_json::to_string(v) {
-                if existing.get(k).is_some_and(|old| old == &raw) {
+            if let Some(prev) = baseline {
+                if prev.get(k) == Some(v) {
                     continue;
                 }
-                let _ = stmt.execute(params![k, raw, now]);
+            }
+            if let Ok(raw) = serde_json::to_string(v) {
+                if existing
+                    .as_ref()
+                    .and_then(|ex| ex.get(k))
+                    .is_some_and(|old| old == &raw)
+                {
+                    continue;
+                }
+                if stmt.execute(params![k, raw, now]).is_ok() {
+                    written += 1;
+                }
             }
         }
     }
     let cap = max_entries.clamp(512, 100_000) as i64;
-    let total: i64 = tx.query_row("SELECT COUNT(*) FROM session_parse_cache", [], |r| r.get(0))?;
-    if total > cap {
-        let excess = total - cap;
-        tx.execute(
-            "DELETE FROM session_parse_cache WHERE cache_key IN (
-                SELECT cache_key FROM session_parse_cache ORDER BY last_access_epoch ASC LIMIT ?1
-            )",
-            [excess],
-        )?;
+    if written > 0 {
+        let total: i64 =
+            tx.query_row("SELECT COUNT(*) FROM session_parse_cache", [], |r| r.get(0))?;
+        if total > cap {
+            let excess = total - cap;
+            tx.execute(
+                "DELETE FROM session_parse_cache WHERE cache_key IN (
+                    SELECT cache_key FROM session_parse_cache ORDER BY last_access_epoch ASC LIMIT ?1
+                )",
+                [excess],
+            )?;
+        }
     }
     tx.commit()?;
     Ok(cache.len().min(cap as usize))
+}
+
+/// Persist only changed parse cache entries atomically in SQLite, preserving real access epochs for LRU eviction.
+pub fn save_parse_cache_lru(
+    con: &mut Connection,
+    cache: &HashMap<String, Value>,
+    max_entries: usize,
+) -> Result<usize> {
+    save_parse_cache_diff_lru(con, None, cache, max_entries)
 }
 
 /// Record a path skipped by WOF (`NOT_BENEFICIAL`, active lock, etc.) so unmodified files are not re-queued endlessly.

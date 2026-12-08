@@ -7,6 +7,23 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Unified Adapter SSOT & Lossless Usage Rollup Compaction (`maint-core`, `maint-analytics`)**:
+  - Moved `expand_adapter_path`, `apply_adapter_overrides`, `resolve_effective_adapters`, and `resolve_effective_adapters_for_home` into `maint_analytics::discovery`, and routed all audit, AutoGC, cleanup, context-telemetry, CLI, and MCP readers through the merged `agent-catalog.json` + `policy.agent_adapters` SSOT so zero-config global hosts report live Context transcripts cleanly.
+  - Added `SessionGovernanceCfg.ledger_retain_days` (`default = 0`, lossless opt-in rollup) plus `api_calls_rollups` compaction (`compact_api_calls_before_days`) and unified `UNION ALL` queries in `usage_ledger` so raw API event rows age out boundedly while preserving exact all-time/model/agent totals.
+- **Anti-Flap Companion Hysteresis & Kernel Port Probing (`maint-core`, `maint-win32`, `maintd-user`)**:
+  - Added `CompanionSupervisorSpec` fields `probe_mode` (`"auto" | "listen_socket" | "tcp_connect"`), `unhealthy_threshold` (default `3` consecutive failures before restart), and `probe_interval_sec` (default `15s`) with validation in `Policy::validate()`.
+  - Added `query_listening_port_set()` non-invasive loopback socket inspection in `probe_companion_health`, eliminating bogus TCP handshake warnings in WebSocket/HTTP companion servers and restarting flaps cleanly in `evaluate_companion_transition`.
+
+### Performance
+- **Audit Payload Reduction, Warm Session Reuse & Lock-Free Hot-Path Improvements (`maint-win32`, `maint-analytics`, `logs`)**:
+  - Compacted `audit-latest.json` via `summarize_agent_sessions_for_audit` (replacing multi-MB raw `reclaimCandidates`/`candidates`/`lzxPendingPaths` arrays with category summaries + `detailReportPath`, cutting report payloads by ~98%).
+  - Reused `<600s` `sessions-analytics-latest.json` snapshots in dry-run AutoGC scans, added differential `save_parse_cache_diff_lru` writes to avoid re-serializing unchanged `session_parse_cache` rows, added bounded eviction for legacy `state/dedup-edge-cache*.{json,bin}`, replaced `80ms` busy-polling in `push_bus` with a blocking accept thread + `Condvar`, and removed heap allocation from `query_power_and_idle_status()`.
+
+### Changed
+- **Daemon & Win32 NTFS Kernel Modularization (`maint-win32`, `maintd-user`)**:
+  - Decomposed `crates/maint-win32/src/filesystem_ntfs.rs` into focused submodules (`filesystem_ntfs/{mod,nt_walk,wof_sparse,ops,tests}.rs`) and extracted `maintd-user/src/{task_watch,companion_loop}.rs` while preserving public API exports and zero-panic invariants.
+
 ## [0.26.0] - 2026-12-08
 
 ### Added

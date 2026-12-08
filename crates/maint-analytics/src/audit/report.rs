@@ -270,6 +270,44 @@ pub(super) struct AuditReportInput<'a> {
     pub constraints: &'a [AuditConstraintRow],
 }
 
+/// Build a compact `agentSessions` summary for `audit-latest.json`, omitting multi-MB per-file candidate arrays
+/// (those full arrays remain canonical in `analytics/sessions/sessions-analytics-latest.json`).
+fn summarize_agent_sessions_for_audit(sess_opt: Option<&Value>) -> Option<Value> {
+    let raw = sess_opt?;
+    let Some(obj) = raw.as_object() else {
+        return Some(raw.clone());
+    };
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "schemaVersion",
+        "generatedAt",
+        "mode",
+        "totals",
+        "tiers",
+        "agents",
+        "tokenStats",
+        "devMemory",
+        "magpieMemory",
+        "subagentSummary",
+        "topWorkspaces",
+    ] {
+        if let Some(val) = obj.get(key) {
+            compact.insert(key.to_owned(), val.clone());
+        }
+    }
+    if let Some(arr) = obj.get("reclaimCandidates").and_then(Value::as_array) {
+        compact.insert("reclaimCandidatesCount".to_owned(), json!(arr.len()));
+    }
+    if let Some(arr) = obj.get("lzxPendingPaths").and_then(Value::as_array) {
+        compact.insert("lzxPendingCount".to_owned(), json!(arr.len()));
+    }
+    compact.insert(
+        "detailReportPath".to_owned(),
+        json!("analytics/sessions/sessions-analytics-latest.json"),
+    );
+    Some(Value::Object(compact))
+}
+
 pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Result<AuditRunResult> {
     let AuditReportInput {
         opts,
@@ -409,6 +447,7 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             dev_used_gb: r_used,
         },
     };
+    let compact_agent_sessions = summarize_agent_sessions_for_audit(sess_v);
     let report_val = json!({
         "schemaVersion": "3.3",
         "generatedAt": now_iso,
@@ -419,7 +458,7 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         "baseline": baseline_val,
         "totals": findings_sum.totals,
         "findings": findings_sum.findings,
-        "agentSessions": sess_v,
+        "agentSessions": compact_agent_sessions,
         "inferenceGov": {
             "healthReachable": inf_health.is_some(),
             "cacheDbMb": cache_db_mb,
@@ -633,6 +672,36 @@ pub(super) fn audit_done_log_level(verdict: &str, exit_code: i32) -> LogLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_agent_sessions_strips_bloated_arrays_and_keeps_rollups() {
+        let full = json!({
+            "schemaVersion": 3,
+            "generatedAt": "2026-12-08T00:00:00Z",
+            "mode": "audit-only",
+            "totals": { "physicalGb": 5.2, "safeReclaimMb": 120.0 },
+            "devMemory": { "activeTotal": 100 },
+            "tokenStats": { "allTime": { "requests": 500 } },
+            "reclaimCandidates": [{ "path": "a" }, { "path": "b" }],
+            "lzxPendingPaths": ["p1", "p2", "p3"],
+            "candidates": { "gemini": { "heavy": [1, 2, 3] } }
+        });
+        let compact = summarize_agent_sessions_for_audit(Some(&full));
+        assert!(compact.is_some());
+        if let Some(c) = compact {
+            assert!(c.get("totals").is_some());
+            assert!(c.get("devMemory").is_some());
+            assert!(c.get("tokenStats").is_some());
+            assert_eq!(
+                c.get("reclaimCandidatesCount").and_then(|v| v.as_u64()),
+                Some(2)
+            );
+            assert_eq!(c.get("lzxPendingCount").and_then(|v| v.as_u64()), Some(3));
+            assert!(c.get("reclaimCandidates").is_none());
+            assert!(c.get("lzxPendingPaths").is_none());
+            assert!(c.get("candidates").is_none());
+        }
+    }
 
     #[test]
     fn audit_done_log_level_treats_healthy_exit_10_as_info() {

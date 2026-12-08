@@ -259,6 +259,19 @@ impl PushBusRuntime {
             *gen = gen.wrapping_add(1);
             self.shared.push_wake.1.notify_all();
         }
+        if let Some(ep) = self
+            .shared
+            .live_endpoint
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            if let Some(addr_str) = ep.strip_prefix("http://") {
+                if let Ok(sa) = addr_str.parse::<std::net::SocketAddr>() {
+                    let _ = TcpStream::connect_timeout(&sa, Duration::from_millis(80));
+                }
+            }
+        }
         if let Some(jh) = self.worker.take() {
             let _ = jh.join();
         }
@@ -279,26 +292,57 @@ impl Drop for PushBusRuntime {
 
 fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
     let cfg = shared.cfg.read().map(|c| c.clone()).unwrap_or_default();
-    let listener = if cfg.push.sse_enabled {
+    let mut accept_thread: Option<std::thread::JoinHandle<()>> = None;
+    if cfg.push.sse_enabled {
         let bind_addr = format!("{}:{}", cfg.push.resolved_bind_addr(), cfg.push.sse_port);
         match TcpListener::bind(&bind_addr) {
             Ok(l) => {
-                let _ = l.set_nonblocking(true);
                 if let Ok(addr) = l.local_addr() {
                     if let Ok(mut ep) = shared.live_endpoint.write() {
                         *ep = Some(format!("http://{}", addr));
                     }
                 }
-                Some(l)
+                let sh_acc = Arc::clone(&shared);
+                let st_acc = Arc::clone(&stop);
+                accept_thread = std::thread::Builder::new()
+                    .name("maint-sse-accept".to_owned())
+                    .spawn(move || {
+                        while !st_acc.load(Ordering::Acquire) {
+                            match l.accept() {
+                                Ok((stream, _)) => {
+                                    if st_acc.load(Ordering::Acquire) {
+                                        drop(stream);
+                                        break;
+                                    }
+                                    if !try_acquire_slot(&sh_acc.active_http_conns, MAX_HTTP_CONNS)
+                                    {
+                                        drop(stream);
+                                        continue;
+                                    }
+                                    let sh = Arc::clone(&sh_acc);
+                                    let st = Arc::clone(&st_acc);
+                                    if std::thread::Builder::new()
+                                        .name("maint-sse-conn".to_owned())
+                                        .spawn(move || handle_http_conn(stream, sh, st))
+                                        .is_err()
+                                    {
+                                        sh_acc.active_http_conns.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                    .ok();
             }
             Err(e) => {
                 eprintln!("[telemetry_push] SSE TcpListener bind {bind_addr} failed: {e}");
-                None
             }
         }
-    } else {
-        None
-    };
+    }
 
     let mut pipe_srv = if cfg.push.named_pipe_enabled {
         let pn = cfg.push.resolved_pipe_name();
@@ -320,53 +364,40 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
 
     let mut pipe_last_seq = read_latest_push_seq(&shared.out_dir);
     let mut last_stream_sig = read_stream_file_sig(&shared.out_dir);
-    let mut last_seq_poll = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        if let Some(ref l) = listener {
-            while let Ok((stream, _)) = l.accept() {
-                if !try_acquire_slot(&shared.active_http_conns, MAX_HTTP_CONNS) {
-                    drop(stream);
-                    continue;
-                }
-                let sh = Arc::clone(&shared);
-                let st = Arc::clone(&stop);
-                if std::thread::Builder::new()
-                    .name("maint-sse-conn".to_owned())
-                    .spawn(move || handle_http_conn(stream, sh, st))
-                    .is_err()
-                {
-                    shared.active_http_conns.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-        }
-        if last_seq_poll.elapsed() >= Duration::from_millis(800) {
-            let cur_sig = read_stream_file_sig(&shared.out_dir);
-            if cur_sig != last_stream_sig {
-                last_stream_sig = cur_sig;
-                let cur_seq = read_latest_push_seq(&shared.out_dir);
-                shared.latest_seq.store(cur_seq, Ordering::Relaxed);
-                if let Some(ref mut ps) = pipe_srv {
-                    let _ = ps.poll_connected();
-                    if cur_seq > pipe_last_seq {
-                        let missed = read_push_stream_since(&shared.out_dir, pipe_last_seq, 64);
-                        for ev in missed {
-                            if let Ok(line) = serde_json::to_string(&ev) {
-                                let _ = ps.try_push_line(&line);
-                            }
-                            pipe_last_seq = pipe_last_seq.max(ev.maintseq);
+        let cur_sig = read_stream_file_sig(&shared.out_dir);
+        if cur_sig != last_stream_sig {
+            last_stream_sig = cur_sig;
+            let cur_seq = read_latest_push_seq(&shared.out_dir);
+            shared.latest_seq.store(cur_seq, Ordering::Relaxed);
+            if let Some(ref mut ps) = pipe_srv {
+                let _ = ps.poll_connected();
+                if cur_seq > pipe_last_seq {
+                    let missed = read_push_stream_since(&shared.out_dir, pipe_last_seq, 64);
+                    for ev in missed {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            let _ = ps.try_push_line(&line);
                         }
+                        pipe_last_seq = pipe_last_seq.max(ev.maintseq);
                     }
                 }
-                if let Ok(mut gen) = shared.push_wake.0.lock() {
-                    *gen = gen.wrapping_add(1);
-                    shared.push_wake.1.notify_all();
-                }
-            } else if let Some(ref mut ps) = pipe_srv {
-                let _ = ps.poll_connected();
             }
-            last_seq_poll = Instant::now();
+            if let Ok(mut gen) = shared.push_wake.0.lock() {
+                *gen = gen.wrapping_add(1);
+                shared.push_wake.1.notify_all();
+            }
+        } else if let Some(ref mut ps) = pipe_srv {
+            let _ = ps.poll_connected();
         }
-        std::thread::sleep(Duration::from_millis(80));
+        let wait_dur = Duration::from_millis(if pipe_srv.is_some() { 250 } else { 1500 });
+        if let Ok(guard) = shared.push_wake.0.lock() {
+            let _ = shared.push_wake.1.wait_timeout(guard, wait_dur);
+        } else {
+            std::thread::sleep(wait_dur);
+        }
+    }
+    if let Some(ah) = accept_thread {
+        let _ = ah.join();
     }
 }
 

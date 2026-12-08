@@ -160,6 +160,15 @@ pub struct PowerAndIdleStatus {
     pub foreground_pid: Option<u32>,
 }
 
+#[inline]
+fn eq_utf16_ascii(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&w, b)| w == u16::from(b))
+}
+
 /// Query AC/battery state, user keyboard/mouse idle seconds, and non-desktop fullscreen foreground activity.
 #[must_use]
 pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
@@ -201,15 +210,16 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
         let mut cls = [0u16; 64];
         // SAFETY: `cls` buffer holds 64 UTF-16 code units.
         let clen = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
-        let cname = if clen > 0 {
-            String::from_utf16_lossy(&cls[..clen as usize])
+        let cls_slice = if clen > 0 {
+            &cls[..(clen as usize).min(cls.len())]
         } else {
-            String::new()
+            &[]
         };
-        if !matches!(
-            cname.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
+        let is_shell_surface = eq_utf16_ascii(cls_slice, "Progman")
+            || eq_utf16_ascii(cls_slice, "WorkerW")
+            || eq_utf16_ascii(cls_slice, "Shell_TrayWnd")
+            || eq_utf16_ascii(cls_slice, "Shell_SecondaryTrayWnd");
+        if !is_shell_surface {
             if fg_pid > 4 {
                 foreground_pid = Some(fg_pid);
             }

@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-08（`v0.26.0`）
+> 最后验证：2026-12-08（`v0.27.0`）
 
 `Maint`（仓库历史标识 `pc-maintenance-rs`）能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 
@@ -117,5 +117,6 @@ flowchart LR
 - **可配置调度任务全生命周期监管（`tasks_catalog.custom_specs` + `TaskHealthPolicyCfg`）**：
   - `ScheduledTaskTemplateSpec` 在 `Policy::validate()` 中强校验触发器类型（`logon|daily|weekly|interval|boot|idle`）、ISO-8601 周期与超时、失败重试策略、受保护 `\Microsoft\` 命名空间隔离以及 `id`/`task_path` 唯一性。
   - `maint tasks <register|unregister|run|stop|enable|disable|status>` 与 MCP `maint_tasks` 实现单任务 COM 操纵与运行态遥测；`maintd-user` 对启用健康巡检的任务持续捕获失败退出码、运行超时、漏跑超期并执行带熔断退避的自愈重启。
-- **伴生服务协同与可配置进程/账本映射（`companion_supervisors`、`policy.local.json`）**：
-  - `CompanionSupervisorSpec`（CLI `maint companion`、MCP `maint_extensions` 与 `maintd-user`）支持按依赖端口/进程联动启停伴生服务；`mcp_worker_cmd_tokens_extra` 与 `custom_ledger_category_rules` 允许无需重编译地扩展受保护后台进程与账本分类。
+- **伴生服务协同、Adapter 统一配置与无损账本聚合（`companion_supervisors`、`agent-catalog`、`session_governance`）**：
+  - `CompanionSupervisorSpec`（CLI `maint companion`、MCP `maint_extensions` 与 `maintd-user`）支持按依赖端口/进程联动启停伴生服务，并内置 `probe_mode`（`"auto" | "listen_socket" | "tcp_connect"`）零入侵内核端口探测、`unhealthy_threshold` 防抖动滞后与 `probe_interval_sec` 采样周期；`mcp_worker_cmd_tokens_extra` 与 `custom_ledger_category_rules` 支持无需重编译的规则扩展。
+  - 所有审计、AutoGC 与上下文遥测消费者统一通过 `resolve_effective_adapters_for_home` 合并 `agent-catalog.json` 与 `policy.agent_adapters`，同时 `session_governance.ledger_retain_days` 可按需将超期 `api_calls` 细粒度事件无损聚合至 `api_calls_rollups`。
