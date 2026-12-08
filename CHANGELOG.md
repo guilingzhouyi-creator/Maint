@@ -7,6 +7,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-08
+
 ### Added
 - **Universal Scheduled Task Full-Lifecycle Registration & Daemon Monitoring (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`, `maintd-user`)**:
   - Extended `maint_win32::win_tasks` (`ScheduledTaskInfo`, `TaskRunState`, `query_task`, `ensure_task_folder_and_leaf`) to capture live COM Task Scheduler 2.0 telemetry (`State`, `LastRunTime`, `NextRunTime`, `LastTaskResult`, `NumberOfMissedRuns`) and expanded `MaintTaskTrigger` + `build_task_xml` to support `Interval` (repetitive), `Boot`, and `Idle` triggers plus `<RestartOnFailure>` and configurable timeouts.
@@ -14,6 +16,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Exposed single-task lifecycle commands (`maint tasks status --target`, `register [--spec-json|--spec-file] [--register-elevation]`, `unregister [--keep-config]`, `run`, `stop`, `enable`, `disable`), guarded MCP tool `maint_tasks`, enriched read-only `maint_tasks_status`, and background `maintd-user` health watching (`MonitoredTaskSlot` with failure/timeout/overdue tracking and circuit-broken auto-restart).
 - **Companion Service Supervisor (`maint-core`, `maint-win32`, `maint-cli`, `maintd-user`)**: Added `CompanionSupervisorSpec` + `maint companion <status|sync|stop>` + MCP `maint_extensions` companion actions (`list_companions`, `upsert_companion`, `remove_companion`, `sync_companion`, `stop_companion`) + `maintd-user` `tick_companions` dependency-coupled startup/shutdown supervision and shutdown hooks.
 - **Open Telemetry Bus & Config-Driven Classification Extensions (`maint-core`, `maint-analytics`, `maint-cli`)**: Enhanced `telemetry_digest` SSE (`?types=`, `?includeSnapshot=true`, `?domain=` curve filtering, `openBus` discovery metadata in `capabilities`/`schema`, and `/v1/runtime/*` + `/v1/reports/*` routes), and added `RuntimeMonCfg.mcp_worker_cmd_tokens_extra` + `Policy.custom_ledger_category_rules` for zero-recompile rule extensions.
+
+- **tasks**: support generic scheduled task lifecycle, companion supervision, OpenBus filters, and v0.26.0 docs (`109ced4`)
 
 ### Fixed
 - **Task Scheduler Telemetry & Trigger Display (`maint-win32`, `maint-cli`)**: Filtered COM `1999-11-30` "never ran" sentinel dates in `ole_date_to_rfc3339`, fixed `template_to_task_spec` resolving bare Windows `PATH` binaries (`cmd.exe`, `pwsh.exe`, etc.) instead of forcing `<MAINT_HOME>\bin\`, and fixed hardcoded `describe_trigger` output in `ops_tasks.rs`.

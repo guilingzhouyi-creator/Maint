@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-08
+
 ### 新增能力（Added）
 - **通用计划任务全生命周期注册与守护监控引擎（`maint-core`、`maint-win32`、`maint-analytics`、`maint-cli`、`maintd-user`）**：
   - 升级 `maint_win32::win_tasks`（`ScheduledTaskInfo`、`TaskRunState`、`query_task`、`ensure_task_folder_and_leaf`），通过 COM Task Scheduler 2.0 原生读取任务运行状态、上次/下次运行时间、上次退出码与漏跑次数，并扩展 `MaintTaskTrigger` / `build_task_xml` 支持 `Interval` 重复触发、`Boot`、`Idle` 与 `<RestartOnFailure>` 失败重启策略。
@@ -13,6 +15,8 @@
   - 补齐单任务 CLI 控制面（`maint tasks status --target`、`register [--spec-json|--spec-file] [--register-elevation]`、`unregister [--keep-config]`、`run`、`stop`、`enable`、`disable`）、受安全门控的 MCP 工具 `maint_tasks` 与 `maintd-user` 常驻巡检状态机（异常捕获、超时卡死/超期告警与熔断冷却自愈重跑）。
 - **伴生服务协同监管（`maint-core`、`maint-win32`、`maint-cli`、`maintd-user`）**：新增 `CompanionSupervisorSpec`、CLI `maint companion <status|sync|stop>`、MCP `maint_extensions` 伴生管理路由（`list_companions`、`upsert_companion`、`remove_companion`、`sync_companion`、`stop_companion`）以及 `maintd-user` 依赖门控启停与退出联动关闭。
 - **开放遥测总线增强与规则可配置泛化（`maint-core`、`maint-analytics`、`maint-cli`）**：增强 `telemetry_digest` SSE（`?types=`、`?includeSnapshot=true`、`?domain=` 曲线过滤、`maint capabilities`/`schema` `openBus` 元数据及 `/v1/runtime/*`、`/v1/reports/*` 只读端点），并新增 `mcp_worker_cmd_tokens_extra` 与 `custom_ledger_category_rules`。
+
+- **tasks**: support generic scheduled task lifecycle, companion supervision, OpenBus filters, and v0.26.0 docs (`109ced4`)
 
 ### 问题修复（Fixed）
 - **计划任务哨兵日期、系统 PATH 命令与触发器文案修复（`maint-win32`、`maint-cli`）**：过滤 COM `1999-11-30`“从未运行”哨兵日期，修复 `template_to_task_spec` 将 `cmd.exe`/`pwsh.exe` 等系统 `PATH` 命令错误拼接到 `<MAINT_HOME>\bin\` 的问题，并修复 `describe_trigger` 硬编码日程文案。
