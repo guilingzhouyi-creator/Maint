@@ -199,7 +199,7 @@ jobs:
           $sbx = Join-Path $env:TEMP ('ci_maint_' + $id)
           $sbxOut = Join-Path $env:TEMP ('ci_maint_out_' + $id)
           try {
-            Invoke-ContractCmd 'sandbox-deploy' $maint @('--out-dir', $sbxOut, 'deploy', '--source-bin-dir', $rel, '--target', $sbx, '--cleanup-legacy-shims', '--approve')
+            Invoke-ContractCmd 'sandbox-deploy' $maint @('--out-dir', $sbxOut, 'deploy', '--source-bin-dir', $rel, '--target', $sbx, '--approve')
           } finally {
             Remove-Item -LiteralPath $sbx -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $sbxOut -Recurse -Force -ErrorAction SilentlyContinue
