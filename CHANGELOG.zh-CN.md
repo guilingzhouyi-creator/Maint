@@ -28,7 +28,7 @@
 ### 架构与变更（Changed）
 - **100% OS FFI 边界收拢与超大单文件模块化治理（全工作区）**：
   - 将 `maint-cli/src/uac_worker/sys_ops.rs` 剩余 HKLM 注册表提权操作迁移至 `maint_win32::reg_helpers`（`prune_dead_hklm_uninstall_subkey`、`apply_memory_mgmt_and_hiberboot_tuning`、`enable_win32_long_paths`），彻底移除 `maint-cli`、`maintd-user`、`maintd-sys` 的直接 `winreg` 依赖。
-  - 将 9 组超长源文件（`catalog.rs`、`clean_catalog.rs`、`push_bus.rs`、`autogc/runner.rs`、`sessions_pipeline/mod.rs`、`mcp_server.rs`、`handlers_config.rs`、`ops_deploy.rs`、`maintd-user/src/main.rs`）拆解为清晰子模块树，消除配置覆盖层/HTTP 响应/生命周期占位逻辑重复，并将开发态 `maint_core::compat` 限定于 `#[cfg(any(feature = "dev-ops", test))]`。
+  - 将 9 组超长源文件（`catalog.rs`、`clean_catalog.rs`、`push_bus.rs`、`autogc/runner.rs`、`sessions_pipeline/mod.rs`、`mcp_server.rs`、`handlers_config.rs`、`ops_deploy.rs`、`maintd-user/src/main.rs`）拆解为清晰子模块树，消除配置覆盖层/HTTP 响应/生命周期跳步报告构造重复，并将开发态 `maint_core::compat` 限定于 `#[cfg(any(feature = "dev-ops", test))]`。
 
 ### 文档完善（Documentation）
 - synchronize full documentation library to v0.28.0 and expand domain label taxonomy (`0a4cd75`)
