@@ -2,7 +2,7 @@
 
 [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 
-> 最后验证：2026-12-08（`v0.27.0`）
+> 最后验证：2026-12-08（`v0.28.0`）
 
 `Maint`（仓库历史标识 `pc-maintenance-rs`）能够在开发者个人笔记本、干净的 GitHub CI Runner、单盘虚拟机与配备 ReFS Dev Drive / NVIDIA GPU / 本地网络代理的工作站之间无缝迁移，**无需针对单机修改或重编译代码**。本文系统拆解支撑这一可移植性的配置分层、中立默认边界、首次安装公示机制以及泛型内核原语。
 
@@ -106,7 +106,7 @@ flowchart LR
   - `maint_zones` 提供 `validate`、`probe_candidate`、`discover_autogc_paths`、`register_zone`、`register_rule`、`register_autogc_path` 与 `set_wsl_policy` / `set_autogc_policy`。
   - `maint_extensions` 在已启用扩展、`mcp.extensions_exposure="always"` 或 `Full` 模式下动态露出（且默认提供只读 `maint_inspect(target="extensions")`），支持 `discover_optional`、`apply_discovered`、`upsert_adapter`/`toggle_adapter`、`upsert_custom_measure`（严格拒绝 `cmd`/`powershell`/`pwsh` 与 Shell 元字符）及 `set_component_policy`（含 `session_governance`）——全部默认 `dryRun: true`，受只读 SQL `SELECT` 校验（`validate_readonly_select_sql`）、`Policy::validate()` 与 `PathPrefixTrie` 三重保护。
 - **`maint_config` 与 `maint config` 7 配置统一控制面**：通过 RFC 6901 JSON Pointer（`list`/`get`/`schema`/`set`/`patch`/`reset_overlay`）统一管理全部 7 类核心配置（`policy`、`logging_policy`、`ports`、`dns_doh`、`agent_catalog`、`governance_matrix`、`elevation_registry`），仅向 `.local.json` 覆盖层原子落盘并留存备份，严锁核心防误删前缀与不可削弱阈值边界，同步触发守护热更新与 MCP `notifications/resources/updated`。
-- **无头可选 `telemetry_digest` 与开放遥测总线（`maint digest` / `telemetry_push`）**：可通过 `--with-statistics` 或 `maint_extensions` 按需开启，纯数据化产出多卷周期统计曲线（`byVolumeGb`）而不包含任何内核态 SVG/UI 渲染，配合 CNCF CloudEvents v1.0、OpenMetrics 1.0、OTLP/HTTP JSON、JSON Schema 2020-12 与 AsyncAPI 3.0 对接外部消费端。
+- **无头可选 `telemetry_digest`、`LoggingPolicy` v4 与开放遥测总线（`maint digest` / `telemetry_push`）**：可通过 `--with-statistics` 或 `maint_extensions` 按需开启，纯数据化产出多卷周期统计曲线（`byVolumeGb`）而不包含任何内核态 SVG/UI 渲染，配合 CNCF CloudEvents v1.0、OpenMetrics 1.0、OTLP/HTTP JSON、JSON Schema 2020-12 与 AsyncAPI 3.0（`/v1/telemetry/{snapshot,series,stream}`、`/v1/logs/health`、`/v1/reports/*`）对接外部消费端。`LoggingPolicy` v4 支持按组件级别路由（`minLevel`/`componentLevels`）、`stormDedupSecs` 突刺折叠、锁外 `.pending -> .gz` 轮转（`reclaimStalePlainLogsAfterDays`）与 `traceId`/`parentOpId`/`sigId`/`hintCmd` 诊断字段，并与 `AgentStorageGovCfg`（`agent_storage_governance`）及 `schema = 2` `live_offsets` 游标协同。
 - **四级无损优先 AI 会话全生命周期治理（`agent_catalog.default.json` + `session_governance`）**：
   - 源码核心彻底剥离固定 Agent 名称、私人课程噪点词与第三方网关硬编码：当 `adapter_discovery_mode = "auto_present_readonly"` 时自动以只读模式接管本机存在的多助手目录，驱动 L1（面向 SQLite 的 WAL 检查+`XPRESS4K` 与顺序文件 `LZX` 无损透明压缩）、L2（可回滚 `QuarantineClean` 派生冗余清理）、L3（`sessions-catalog.sqlite` FTS5 全文检索 + `sessions-ir.jsonl` 开放规范化 IR 导出）及 L4（`FastCDC` + 训练 Zstd 字典 `.maintpack` 超冷封存与 SHA-256 一键无损还原）。
 - **可选内存与 WSL 分级回收覆盖配置（`policy.local.json`）**：

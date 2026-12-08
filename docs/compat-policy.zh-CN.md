@@ -2,7 +2,7 @@
 
 [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
 
-> 最后验证：2026-12-08
+> 最后验证：2026-12-08（`v0.28.0`）
 
 兼容层天然呈“只增不减”的熵增趋势：旧路径、SQLite 双读壳与 `#[serde(alias)]` 一旦堆积，就会拖慢演进。
 **Maint** 通过 `crates/maint-core/src/compat.rs` 与 `maint-dev compat gate` 实施 **可计量、带 TTL、单调收紧** 的清理门禁。

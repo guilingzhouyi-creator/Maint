@@ -201,7 +201,7 @@ Evaluated on Windows 11 x64 (`stable-x86_64-pc-windows-gnu`, `LTO=fat`, stripped
 | [`docs/README.md`](docs/README.md) · [`docs/README.zh-CN.md`](docs/README.zh-CN.md) | **Unified Bilingual Documentation Hub & Reading Map** |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **User-Readable Bilingual Release Notes & History** |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.md`](docs/agent-guide.md) | **AI Agent Repository Orientation** ([中文版](docs/agent-guide.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Architecture Evolution Chronicle (`v0.1.0 – v0.20.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Complete **Architecture Evolution Chronicle (`v0.1.0 – v0.28.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | Neutral Default, 7-Config Overlays, First-Install Disclosure & Generic Pools ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | Dual-IL, NT/MFT FRN, ReFS Watcher, WOF Entropy, Named Pipe & SIMD ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Exit Codes, CLI (`maint` / `maint-dev`), Headless Wire Bus, MCP 2.0 & `22` `CON-*` Rules ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |

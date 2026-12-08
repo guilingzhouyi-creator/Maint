@@ -89,6 +89,12 @@ jobs:
             if (/\b(maint-cli|maint-dev|mcp_server|ops_release|ops_git|ops_changelog|uac-batch)\b/.test(lowText)) toAdd.add('area: cli');
             if (/\b(maintd-sys|maintd-user|schtasks|scheduled task)\b/.test(lowText)) toAdd.add('area: daemons');
             if (/\b(zizmor|scorecard|workflow|release\.yml|ci\.yml|dependabot|actions\/)\b/.test(lowText)) toAdd.add('area: ci');
+            if (/\b(open-bus|push_bus|cloudevents|openmetrics|otlp|asyncapi|sse|named pipe)\b/.test(lowText)) toAdd.add('domain: open-bus');
+            if (/\b(loggingpolicy|live_offsets|stormdedup|eventlog|win_event_log|logging\.rs)\b/.test(lowText)) toAdd.add('domain: logging');
+            if (/\b(mcp-serve|maint_inspect|maint_reports|maint_config|mcp 2\.0|json-rpc)\b/.test(lowText)) toAdd.add('domain: mcp');
+            if (/\b(autogc|mded05|dedup|refs|wof|usn|vhdx|kondo)\b/.test(lowText)) toAdd.add('domain: storage-gc');
+            if (/\b(doh|tz-probe|icu\.dll|normalizedportmap|socks5|adapters_routes)\b/.test(lowText)) toAdd.add('domain: network-tz');
+            if (/\b(compatgate|ssot_drift|osv-scanner|codeql|scorecard|con-)\b/.test(lowText)) toAdd.add('domain: governance');
 
             const sevRaw = extractSection('Severity').toLowerCase();
             const hasPriority = Array.from(currentLabels).some(l => l.startsWith('priority:'));

@@ -68,6 +68,31 @@
   color: "bfd4f2"
   description: "GitHub Actions workflows, hooks, supply-chain gates, and templates"
 
+# --- Functional Domain Scope ---
+- name: "domain: open-bus"
+  color: "0052cc"
+  description: "Headless CloudEvents, OpenMetrics, OTLP, SSE, and Named Pipe telemetry bus"
+
+- name: "domain: logging"
+  color: "0e8a16"
+  description: "Agent-native LoggingPolicy v4, rotation, storm dedup, and live_offsets"
+
+- name: "domain: mcp"
+  color: "6e40c9"
+  description: "Dynamic MCP 2.0 stdio server, tools, resources, and schema contracts"
+
+- name: "domain: storage-gc"
+  color: "1d76db"
+  description: "4-Zone AutoGC, MDED05 dedup, ReFS CoW, WOF compression, and USN journals"
+
+- name: "domain: network-tz"
+  color: "006b75"
+  description: "NormalizedPortMap, DoH guard, proxy discovery, and icu.dll TZ sync"
+
+- name: "domain: governance"
+  color: "5319e7"
+  description: "CompatGate, 22 CON-* SSOT rules, docs-verify, and supply-chain policy"
+
 # --- Triage & Resolution Status ---
 - name: "status: needs-triage"
   color: "ededed"

@@ -1,10 +1,10 @@
-# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v0.20.0`)
+# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v0.28.0`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-05 (`v0.20.0`)
+> Last Verified: 2026-12-08 (`v0.28.0`)
 >
-> How `Maint` (formerly `pc-maintenance-rs`) evolved across eight architectural milestones from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel, silent AutoGC engine, and headless open telemetry bus.
+> How `Maint` (formerly `pc-maintenance-rs`) evolved across nine architectural milestones from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel, silent AutoGC engine, headless Open Telemetry Bus, and pure `v0.28.0` baseline.
 
 ---
 
@@ -19,9 +19,10 @@ flowchart TB
     P26["5 · Native NT Primitives (v0.13.0 – v0.15.0)<br/>WOF Entropy Skip + Restart Manager + Native VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + Slack RollingStore + Reserved7 I/O + Hardened MCP 2.0"]
     P36["6 · Concurrency & SSOT (v0.16.0)<br/>SPSC LockFreeRing + <4GiB ReFS + Fail-Closed Plans & Daemons<br/>Sticky Multi-Vol USN + Pure-Win32 DevDrive + >64-Core CPU + Unified ActionTier"]
     P40["7 · Sessions & Proxy/TZ (v0.17.0 – v0.19.0)<br/>4-Tier Lossless AI Session Vault + SQLite FTS5 + FastCDC .maintpack<br/>O(1) NormalizedPortMap + Vendor-Agnostic Proxy/ICU TZ Cascade + Compact NET Logs"]
-    P43["8 · Open Telemetry & Eco-GC (v0.20.0)<br/>Clean-Baseline CompatGate + maint migrate + Silent ReFS/NTFS AutoGC & Runway<br/>Headless CloudEvents/OpenMetrics/OTLP/SSE/Named Pipe + 7-Config maint_config"]
+    P43["8 · Open Telemetry & Eco-GC (v0.20.0)<br/>Clean-Baseline CompatGate + Silent ReFS/NTFS AutoGC & Runway<br/>Headless CloudEvents/OpenMetrics/OTLP/SSE/Named Pipe + 7-Config maint_config"]
+    P48["9 · Pure Architecture & Open Bus (v0.21.0 – v0.28.0)<br/>COM Tasks + Anti-Flap Companions + LoggingPolicy v4 + Open Bus HTTP/SSE<br/>ProcessTableSoA (-50% latency) + MDED05 + Zero Compat Shims (T1–T4 = 0)"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48
 ```
 
 ### 6-Crate Workspace Boundary
@@ -152,6 +153,15 @@ flowchart TB
 
 ---
 
+### 9 · Generic Operations, Open Telemetry Bus & Pure Baseline (`v0.21.0 – v0.28.0`)
+
+1. **Generic Tasks, Anti-Flap Companions & Open Telemetry Bus (`v0.21.0–v0.28.0`)**:
+   - Unified `agent-catalog` + `agent_adapters` SSOT, `api_calls_rollups`, COM `Interval`/`Boot`/`Idle` task lifecycle, `query_listening_port_set()` companion hysteresis, 98% `audit-latest` compaction, and standardized Open Bus HTTP/SSE (`/v1/telemetry/{snapshot,series,stream}`, `/v1/logs/health`, `/v1/reports/*`, `/metrics`, `/v1/otlp/*`) + `LoggingPolicy` v4 (`stormDedupSecs`, lock-out `.pending -> .gz`, `live_offsets`).
+2. **Architecture-Pure Decommission & Win32 Provenance Hardening (`v0.28.0`)**:
+   - Retired `ops_migrate.rs`, `--algo sha256`, AoS `WinProcessInfo`, `MDED04`/JSON caches, 11-regex GC scrapers, `telemetry/{digest,curves}`, and 14 duplicate `Full` MCP tools into `ProcessTableSoA` (`CompactName`), 64B `MDED05` sorted BLAKE3 indices, `maint_inspect`, `CURRENT_COMPAT_BUDGET = 0` (`T1–T4`), `MaybeUninit`+`NonNull`+`offset_of!` route table guard, and `osv-scanner.toml`.
+
+---
+
 ## Milestone Summary Table
 
 | Milestone | Version | Key Architectural Leap | Measured Impact |
@@ -163,7 +173,8 @@ flowchart TB
 | 5 · Native NT | `v0.13.0–0.15.0` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, `Reserved7` I/O, hardened MCP 2.0, O(1) LRU & SQLite indexes | `os_temp` `18.9x`; zero per-tick I/O thread spawns; `sandbox_plan_clean` `-56.6%` |
 | 6 · Concurrency & SSOT | `v0.16.0` | SPSC `LockFreeRing`, `<4GiB` ReFS clone, sticky multi-vol USN, pure-Win32 DevDrive, >64-core CPU, SSOT `ActionTier` & `static_regex!` | Zero unbounded WMI/CLI hangs; single-pass audit crawls; `190` workspace tests passing |
 | 7 · Sessions & Proxy/TZ | `v0.17.0–v0.19.0` | 4-tier FTS5 + FastCDC session vault, O(1) `NormalizedPortMap`, `auto_proxy` + `icu.dll` TZ cascade + `TzSwitchStabilizer`, `NET` log clustering | Zero Clash/ProxyBridge lock-in; sub-ms port classification; `216+` tests + `Maint` unification |
-| 8 · Open Telemetry & Eco-GC | `v0.20.0` | `CompatGate` (`T1–T4`), `maint migrate`, `RefsDirWatcher` + `GcRootsIndex`, `telemetry_digest`, CloudEvents/OpenMetrics/OTLP/SSE/Pipe, 7-config `maint_config` | Clean-baseline migrations; zero UI lock-in; `233+` workspace nextest checks |
+| 8 · Open Telemetry & Eco-GC | `v0.20.0` | `CompatGate` (`T1–T4`), `maint migrate` transition, `RefsDirWatcher` + `GcRootsIndex`, `telemetry_digest`, CloudEvents/OpenMetrics/OTLP/SSE/Pipe, 7-config `maint_config` | Clean-baseline migrations; zero UI lock-in; `233+` workspace nextest checks |
+| 9 · Pure Arch & Open Bus | `v0.21.0–v0.28.0` | Generic COM tasks, anti-flap companions, `api_calls_rollups`, Open Bus HTTP/SSE, `LoggingPolicy` v4, `ProcessTableSoA`, `MDED05`, consolidated `maint_inspect`, zero compat shims (`T1–T4=0`), Win32 `offset_of!` route guard | `snapshot_processes_soa` `-50.4%` (`2.47 ms`); `maint.exe` `-6.5%`; `323+` workspace tests + SLSA release |
 
 ## Core Design Invariants (Do Not Regress)
 

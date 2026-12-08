@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-05（`v0.20.0`）
+> 最后验证：2026-12-08（`v0.28.0`）
 >
 > **`Maint`**（仓库历史标识 `pc-maintenance-rs`）全部平台相关系统调用均严格隔离于 `crates/maint-win32`。相较于频繁拉起 `powershell.exe` 或 `wmic` 外部进程，`maint-win32` 通过零脚本 FFI 直接对接 Windows 内核、NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk、`icu.dll`、IP Helper 与 x86_64 SIMD 指令集。
 
@@ -80,7 +80,7 @@
 
 | 模块 | 核心 Win32 / NT / IOCTL 接口 | 核心用途 | 安全与性能保障 |
 | :--- | :--- | :--- | :--- |
-| `memory_pdh.rs` | `NtQuerySystemInformation`、`PdhAddEnglishCounterW` | 进程 SoA 快照与内核内存遥测 | 单遍对齐缓冲（`~4.7–5.9 ms`） |
+| `memory_pdh.rs` | `NtQuerySystemInformation`、`PdhAddEnglishCounterW` | 纯列式 `ProcessTableSoA`（`CompactName` 栈内联）与内核内存遥测 | 单遍对齐缓冲（`~2.47–4.46 ms`） |
 | `dxgi_gpu.rs` | `CreateDXGIFactory1`、`EnumAdapters1`、`DriverVersion` | 无 WMI 快速 GPU 显存与驱动探测 | `< 2 ms`，精确 64-bit 独立显存 |
 | `hw_guard.rs` | `IOCTL_STORAGE_QUERY_PROPERTY` (`id = 49`)、`ProcessPowerThrottling` | NVMe 温度直读与 EcoQoS 节能 | 亚毫秒 IOCTL 优先于 WMI 回退 |
 | `filesystem_ntfs.rs` | `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`、`SHGetKnownFolderPath` | 零分配遍历、云盘离线存根防线、KnownFolder 解析 | `FILE_FLAG_SEQUENTIAL_SCAN` + 硬链接去重 |
@@ -93,5 +93,6 @@
 | `reg_helpers.rs` | `RegOpenKeyExW`（`Uninstall`、`App Paths`、`Services`） | 多源已安装应用足迹核验 | 避免误杀有效桌面应用的本地缓存 |
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) 内联指令 | 高速 ASCII 校验与 UTF-16 大小写折算 | 封顶 `AVX2`，规避 AVX-512 全核降频 |
 | `tz_lookup.rs` | `icu.dll`（`ucal_getWindowsTimeZoneID`）、`SetDynamicTimeZoneInformation` | 动态 IANA↔Windows 时区映射与 OS 同步 | 原生覆盖 400+ 时区；经 `Global\MaintSysTzSync` 触发 High-IL 同步 |
-| `network_win/` | `GetExtendedTcpTable`、`NotifyIpInterfaceChange` | 无厂商绑定代理/TUN 发现与路由即时唤醒 | 即时感知网卡/TUN 切换并附纯 Rust RFC 1928 SOCKS5 探测 |
+| `network_win/` | `GetExtendedTcpTable`、`GetIpForwardTable2`、`NotifyIpInterfaceChange` | 无厂商绑定代理/TUN 发现、默认路由提取与唤醒 | `MaybeUninit` + `NonNull` `FreeMibTable` RAII + `offset_of!`（零 Strict Provenance UB）；即时路由唤醒 + RFC 1928 SOCKS5 |
+| `win_event_log.rs` | `RegisterEventSourceW`、`ReportEventW`、`DeregisterEventSource` | `LoggingPolicy` v4 可选 High/Medium 错误日志同步至 Win32 Event Log | 默认关闭；异常退避零阻塞 |
 | `telemetry_bus.rs` | `CreateNamedPipeW`、当前用户 SDDL ACL、`ReadDirectoryChangesW` | `\\.\pipe\MaintTelemetryV1` 推送与 `RefsDirWatcher` | SDDL 进程隔离与 `CancelIoEx` 安全取消重叠 I/O |

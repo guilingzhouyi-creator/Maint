@@ -47,6 +47,57 @@
           - ".githooks/**"
           - ".config/**"
           - "deny.toml"
+          - "osv-scanner.toml"
+
+"domain: open-bus":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-analytics/src/telemetry_digest/**"
+          - "crates/maint-win32/src/telemetry_bus.rs"
+
+"domain: logging":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-analytics/src/logs/**"
+          - "crates/maint-core/src/logging.rs"
+          - "crates/maint-core/src/config/logging_cfg.rs"
+          - "crates/maint-win32/src/win_event_log.rs"
+
+"domain: mcp":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-cli/src/mcp_server.rs"
+          - "crates/maint-cli/src/mcp_server/**"
+          - "crates/maint-cli/src/protocol.rs"
+
+"domain: storage-gc":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-analytics/src/autogc/**"
+          - "crates/maint-analytics/src/gc/**"
+          - "crates/maint-analytics/src/dedup.rs"
+          - "crates/maint-analytics/src/clean.rs"
+          - "crates/maint-win32/src/filesystem_ntfs/**"
+          - "crates/maint-win32/src/usn_journal.rs"
+          - "crates/maint-win32/src/wof.rs"
+          - "crates/maint-win32/src/refs_clone.rs"
+
+"domain: network-tz":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-win32/src/network_win/**"
+          - "crates/maint-win32/src/doh/**"
+          - "crates/maint-win32/src/tz_lookup.rs"
+
+"domain: governance":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/maint-core/src/compat.rs"
+          - "crates/maint-analytics/src/audit/rules.rs"
+          - "crates/maint-analytics/tests/ssot_drift.rs"
+          - "osv-scanner.toml"
+          - "deny.toml"
+          - "SECURITY*.md"
 
 "dependencies":
   - changed-files:

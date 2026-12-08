@@ -2,7 +2,7 @@
 
 [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 
-> Last Verified: 2026-12-05 (`v0.20.0`)
+> Last Verified: 2026-12-08 (`v0.28.0`)
 >
 > All OS-specific Windows code in **`Maint`** (repository `pc-maintenance-rs`) lives strictly inside `crates/maint-win32`, binding directly to Windows Kernel, NT APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, `icu.dll`, IP Helper, and x86_64 SIMD intrinsics.
 
@@ -77,7 +77,7 @@
 
 | Module | Primary Win32 / NT / IOCTL APIs | Purpose | Safety / Performance Guarantee |
 | :--- | :--- | :--- | :--- |
-| `memory_pdh.rs` | `NtQuerySystemInformation`, `PdhAddEnglishCounterW` | Process SoA & kernel memory telemetry | Single-pass aligned buffer (`~4.7–5.9 ms`) |
+| `memory_pdh.rs` | `NtQuerySystemInformation`, `PdhAddEnglishCounterW` | Pure columnar `ProcessTableSoA` (`CompactName` inline strings) & kernel memory telemetry | Single-pass aligned buffer (`~2.47–4.46 ms`) |
 | `dxgi_gpu.rs` | `CreateDXGIFactory1`, `EnumAdapters1`, Registry `DriverVersion` | Fast GPU enumeration without WMI | `< 2 ms`, accurate 64-bit dedicated VRAM |
 | `hw_guard.rs` | `IOCTL_STORAGE_QUERY_PROPERTY` (`id = 49`), `ProcessPowerThrottling` | NVMe thermal read & EcoQoS | Sub-ms SMART read before WMI fallback |
 | `filesystem_ntfs.rs` | `NtQueryDirectoryFileEx(FileIdFullDirectoryInformation)`, `SHGetKnownFolderPath` | Zero-alloc NT scan, cloud placeholder guard, hardlink dedup | `FILE_FLAG_SEQUENTIAL_SCAN` + non-hydration mask |
@@ -90,5 +90,6 @@
 | `reg_helpers.rs` | `RegOpenKeyExW` (`Uninstall`, `App Paths`, `Services`) | Multi-source installed app footprinting | Prevents false-positive AppData orphan flags |
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) intrinsics | Fast ASCII check & UTF-16 case-fold | Capped at `AVX2` (avoids AVX-512 throttling) |
 | `tz_lookup.rs` | `icu.dll` (`ucal_getWindowsTimeZoneID`), `SetDynamicTimeZoneInformation` | Dynamic IANA↔Windows TZ resolution & OS sync | Covers ~400+ zones natively; High-IL `Global\MaintSysTzSync` bridge |
-| `network_win/` | `GetExtendedTcpTable`, `NotifyIpInterfaceChange` | Vendor-agnostic proxy/TUN discovery & route wakeups | Instant TUN/proxy switch wakeup + pure-Rust RFC 1928 SOCKS5 |
+| `network_win/` | `GetExtendedTcpTable`, `GetIpForwardTable2`, `NotifyIpInterfaceChange` | Vendor-agnostic proxy/TUN discovery, route lookup & route wakeups | `MaybeUninit` + `NonNull` `FreeMibTable` RAII + `offset_of!` reads (zero Strict Provenance UB); instant TUN wakeup + RFC 1928 SOCKS5 |
+| `win_event_log.rs` | `RegisterEventSourceW`, `ReportEventW`, `DeregisterEventSource` | Opt-in High/Medium error & alert mirroring for `LoggingPolicy` v4 | Bounded non-blocking fallback (`disabled` by default; zero hot-path overhead) |
 | `telemetry_bus.rs` | `CreateNamedPipeW`, SDDL ACL (`O:SY` / current-user SID), `ReadDirectoryChangesW` | `\\.\pipe\MaintTelemetryV1` push + `RefsDirWatcher` | Current-user SDDL isolation + bounded `CancelIoEx` overlap |

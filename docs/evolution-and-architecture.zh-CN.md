@@ -1,10 +1,10 @@
-# 架构与工程演进编年史（`v0.1.0 → v0.20.0`）
+# 架构与工程演进编年史（`v0.1.0 → v0.28.0`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-05（`v0.20.0`）
+> 最后验证：2026-12-08（`v0.28.0`）
 >
-> 讲述 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，经由八个核心架构里程碑，一步步重构为零外部 Shim、Dual-IL 双权限隔离、无厂商绑定代理与出口时区连续性编排、静默生态感知 AutoGC 与无头开放遥测总线驱动的纯 Rust 系统内核。
+> 讲述 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，经由九个核心架构里程碑，一步步重构为零兼容壳、Dual-IL 双权限隔离、无厂商绑定代理与出口时区连续性编排、静默 AutoGC、无头开放遥测总线驱动的纯净化系统内核。
 
 ---
 
@@ -19,9 +19,10 @@ flowchart TB
     P26["5 · 原生 NT 原语与加固 MCP (v0.13.0 – v0.15.0)<br/>WOF 香农熵预跳 + Restart Manager + 原生 VHDX + MFT FRN + EcoQoS<br/>NtQueryDirectoryFileEx + Standby 0..7 + 惰性 RollingStore + Reserved7 I/O"]
     P36["6 · 并发安全与 SSOT 收口 (v0.16.0)<br/>SPSC 无锁环 + <4GiB ReFS + Fail-Closed 计划与桥接<br/>多卷粘性 USN + 纯 Win32 DevDrive + >64 核拓扑 + ActionTier 收口"]
     P40["7 · 会话金库与跨代理时区 (v0.17.0 – v0.19.0)<br/>四级无损 AI 会话 Vault + FTS5 + FastCDC .maintpack<br/>O(1) 端口规范化表 + 无厂商代理/ICU 时区联动 + Agent 紧凑 NET 日志"]
-    P43["8 · 开放遥测内核与静默 AutoGC (v0.20.0)<br/>CompatGate 清理门禁 + maint migrate + ReFS/NTFS 静默 AutoGC 与寿命预测<br/>无头 CloudEvents/OpenMetrics/OTLP/SSE/命名管道 + 7 配置统一控制面"]
+    P43["8 · 开放遥测内核与静默 AutoGC (v0.20.0)<br/>CompatGate 清理门禁 + ReFS/NTFS 静默 AutoGC 与寿命预测<br/>无头 CloudEvents/OpenMetrics/OTLP/SSE/命名管道 + 7 配置统一控制面"]
+    P48["9 · 纯净化架构与开放总线 (v0.21.0 – v0.28.0)<br/>COM 任务生命周期 + 伴生防抖 + LoggingPolicy v4 + Open Bus SSE<br/>ProcessTableSoA (-50% 延迟) + MDED05 + 零兼容壳 (T1–T4 = 0)"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48
 ```
 
 ### 六大 Workspace Crate 边界分层
@@ -152,6 +153,15 @@ flowchart TB
 
 ---
 
+### 9 · 通用运维、开放遥测总线与纯净化基线（`v0.21.0 – v0.28.0`）
+
+1. **通用 COM 任务、伴生防抖与开放总线（`v0.21.0–v0.28.0`）**：
+   - 收敛 `agent-catalog` SSOT、`api_calls_rollups` 无损压缩、`Interval`/`Boot`/`Idle` 任务生命周期、`query_listening_port_set()` 防抖及 98% `audit-latest` 瘦身，并落地 `/v1/telemetry/{snapshot,series,stream}`、`/v1/logs/health`、`/v1/reports/*`、OpenMetrics/OTLP 开放总线与 `LoggingPolicy` v4（`stormDedupSecs`、锁外 `.pending -> .gz`、`live_offsets`）。
+2. **兼容壳彻底退役与 Win32 Provenance 加固（`v0.28.0`）**：
+   - 退役 `ops_migrate.rs`、`--algo sha256`、`WinProcessInfo`、`MDED04`、11 组正则刮擦器、`telemetry/{digest,curves}` 与 14 个重复 MCP 工具，切换至 `ProcessTableSoA`（`CompactName`）、64B `MDED05` BLAKE3 有序索引、`maint_inspect`、`CURRENT_COMPAT_BUDGET` 清零、`MaybeUninit`+`NonNull`+`offset_of!` 路由守卫与 `osv-scanner.toml`。
+
+---
+
 ## 演进里程碑总览表
 
 | 演进里程碑 | 版本区间 | 核心架构跨越 | 实测收益与变化 |
@@ -163,7 +173,8 @@ flowchart TB
 | 5 · 原生 NT 与 MCP 加固 | `v0.13.0–0.15.0` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、`Reserved7` I/O、MCP 加固、O(1) LRU 与 SQLite 索引 | `os_temp` `18.9x`；零额外 I/O 采集线程；`sandbox_plan_clean` 降 `56.6%` |
 | 6 · 并发安全与 SSOT 收口 | `v0.16.0` | SPSC 无锁环、分块 ReFS、粘性多卷 USN、纯 Win32 DevDrive、>64 核拓扑、`ActionTier` 与 SSOT 收口 | 全 WMI/子进程零无限阻塞；单遍审计去重；190 项工作区测试通过 |
 | 7 · 会话金库与跨代理时区 | `v0.17.0–v0.19.0` | 四级 FTS5 + FastCDC 会话归档、O(1) `NormalizedPortMap`、`auto_proxy` + `icu.dll` 时区联动 + `TzSwitchStabilizer`、`NET` 日志聚类 | 零 Clash/ProxyBridge 绑定；亚毫秒端口分类；216+ 项测试与 `Maint` 统一命名 |
-| 8 · 开放遥测与静默 AutoGC | `v0.20.0` | `CompatGate`（`T1–T4`）、`maint migrate`、`RefsDirWatcher` + `GcRootsIndex`、`telemetry_digest`、CloudEvents/OpenMetrics/OTLP/SSE/命名管道、7 配置 `maint_config` | 基线洁净迁移；无 UI 锁定；233+ 项工作区 nextest 全绿 |
+| 8 · 开放遥测与静默 AutoGC | `v0.20.0` | `CompatGate`（`T1–T4`）、`maint migrate` 过渡、`RefsDirWatcher` + `GcRootsIndex`、`telemetry_digest`、CloudEvents/OpenMetrics/OTLP/SSE/命名管道、7 配置 `maint_config` | 基线洁净迁移；无 UI 锁定；233+ 项工作区 nextest 全绿 |
+| 9 · 纯净化与开放总线 | `v0.21.0–v0.28.0` | COM 任务生命周期、伴生防抖、`api_calls_rollups`、Open Bus HTTP/SSE、`LoggingPolicy` v4、`ProcessTableSoA`、`MDED05`、聚合 `maint_inspect`、零兼容壳（`T1–T4=0`）、Win32 `offset_of!` 守卫 | `snapshot_processes_soa` `-50.4%`（`2.47 ms`）；`maint.exe` `-6.5%`；323+ 工作区测试 + SLSA 发版 |
 
 ## 不可退化的五大核心架构不变式
 

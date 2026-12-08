@@ -201,7 +201,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 | [`docs/README.zh-CN.md`](docs/README.zh-CN.md) · [`docs/README.md`](docs/README.md) | **中英双语文档中心总索引与阅读地图** |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **面向用户可读的中英双语更新日志与版本亮点** |
 | [`AGENTS.md`](AGENTS.md) · [`docs/agent-guide.zh-CN.md`](docs/agent-guide.zh-CN.md) | **AI Agent 专读指南**：用途速览、命令选择、只读/写边界与架构地图（[English](docs/agent-guide.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整演进编年史（`v0.1.0 – v0.20.0`）**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整演进编年史（`v0.1.0 – v0.28.0`）**与架构设计动机（[English](docs/evolution-and-architecture.md)） |
 | [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **配置驱动、7 大覆盖层、泛化中立默认与泛型内核原语**（[English](docs/config-driven-architecture.md)） |
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Win32/NT 内核原语深度详解**：MFT/USN、ReFS 监听、WOF 熵、命名管道与 SIMD（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **协议与遥测契约**：CLI、无头开放总线、MCP 2.0、退出码与 22 条 `CON-*` 规则（[English](docs/agent-telemetry-contract.md)） |

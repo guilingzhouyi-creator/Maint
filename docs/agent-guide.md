@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 
-> Last Verified: 2026-12-08 (`v0.27.0`)
+> Last Verified: 2026-12-08 (`v0.28.0`)
 >
 > Equip autonomous coding agents and MCP clients with an exact mental model of **`Maint`** (repository `pc-maintenance-rs`): crate/binary roles, host generalization, and read-only vs. guarded remediation boundaries.
 
@@ -25,7 +25,7 @@
 
 | Binary | When an Agent Uses It | Key Commands |
 | :--- | :--- | :--- |
-| **`maint.exe`** | Everyday host discovery, inspection, config overlays, safe cleanup, task/companion lifecycle, MCP server | `init`, `capabilities`, `schema`, `audit`, `config`, `digest`, `plan`, `apply`, `rollback`, `autogc`, `clean`, `dedup`, `distill`, `zones`, `daemon`, `tasks`, `companion`, `report`, `migrate`, `mcp-serve`, `deploy`, `verify-prod`, `releases` |
+| **`maint.exe`** | Everyday host discovery, inspection, config overlays, safe cleanup, task/companion lifecycle, MCP server | `init`, `capabilities`, `schema`, `audit`, `config`, `digest`, `plan`, `apply`, `rollback`, `autogc`, `clean`, `dedup`, `distill`, `zones`, `daemon`, `tasks`, `companion`, `report`, `mcp-serve`, `deploy`, `verify-prod`, `releases` |
 | **`maint-dev.exe`** | Repo maintenance, compat sunset gates, benchmarking, changelog lint, git hooks/push gates, and cutting releases (`--features dev-ops`) | `compat`, `bench`, `release [--reuse-prebuilt-bins]`, `changelog <preview\|sync\|lint\|lint-commit\|notes\|report>`, `git <install-hooks\|preflight\|push\|status\|sync-labels\|triage>` |
 | **`maintd-user.exe`** | Spawned invisibly by Task Scheduler (`windows` subsystem) | Guardian loop, `RuntimeGovernor` (`EcoQoS`), ReFS `RefsDirWatcher`, headless telemetry bus (`CloudEvents`/`OpenMetrics`/`OTLP`/`SSE`), `--bg-exec` trampoline |
 | **`maintd-sys.exe`** | Spawned invisibly at High IL (`windows` subsystem) | Opt-in network supervisor, `NotifyIpInterfaceChange` DoH guard, `--bg-doh-nudge` |
@@ -84,7 +84,7 @@ maint-core  <───  maint-win32  <───  maint-analytics  <───  ma
 
 | Question You Have | Read Next |
 | :--- | :--- |
-| How did the codebase evolve from legacy scripts to `v0.20.0`? | [`evolution-and-architecture.md`](evolution-and-architecture.md) |
+| How did the codebase evolve from legacy scripts to `v0.28.0`? | [`evolution-and-architecture.md`](evolution-and-architecture.md) |
 | How do neutral defaults, overlays, pools, and `ProbeIR` work? | [`config-driven-architecture.md`](config-driven-architecture.md) |
 | How are NTFS MFT FRN, USN, WOF entropy, VHDX, RM, and SIMD implemented? | [`win32-kernel-internals.md`](win32-kernel-internals.md) |
 | What are exact CLI flags, exit codes, MCP schemas, and `CON-*` IDs? | [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |

@@ -2,7 +2,7 @@
 
 [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md)
 
-> Last Verified: 2026-12-08
+> Last Verified: 2026-12-08 (`v0.28.0`)
 
 Compatibility layers accrue asymmetric entropy when old paths and aliases accumulate unchecked.
 

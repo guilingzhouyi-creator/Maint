@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md)
 
-Canonical protocol specification for **`Maint`** (`v0.27.0`, repository `pc-maintenance-rs`).
+Canonical protocol specification for **`Maint`** (`v0.28.0`, repository `Maint` *(formerly `pc-maintenance-rs`)*).
 
-> Last Verified: 2026-12-08 (`v0.27.0`)
+> Last Verified: 2026-12-08 (`v0.28.0`)
 
 ---
 
