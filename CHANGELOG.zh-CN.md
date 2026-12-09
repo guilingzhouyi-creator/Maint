@@ -6,6 +6,30 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
+### 新增能力（Added）
+- **全面对齐 MCP `2025-11-25` 与 Open Bus Streamable HTTP `/mcp`（`maint-analytics`、`maint-cli`）**：
+  - 为 stdio MCP 全部 **13/13** 个工具补齐 Draft 2020-12 `outputSchema`（`schemas_output.rs`），按规范在审计/报告结果附带轻量 `ResourceLink`（含 `annotations.priority` 与 `lastModified`），在 `maint_reports` 上线严格的 `kind × section` 二维契约校验，新增陈旧二进制热升级检测（`serverInfo._meta.binaryStale` 与 `maint_inspect(daemons)`），并将资源模板描述对齐到全部 9 项配置目标。
+  - 在环回 Open Telemetry 总线新增 T0 只读 **Streamable HTTP `/mcp`**（支持 `POST` / `DELETE`、`Mcp-Session-Id`、`Mcp-Protocol-Version: 2025-11-25` 及非环回 `Origin` 严格 `403 Forbidden` 拦截），并补全 `/v1/runtime/capabilities` `configsPresent` 至全部 9 配置目标 + `thirdPartyExtensions`。
+- **遥测 Wire Contract 全双向 Schema 同步（`maint-analytics`）**：
+  - 补全 `telemetry-v1.schema.json` 中 `domains.{diskGc,memoryCache,auditHealth,aiSessions}`、`OpenBusDiscoveryV1` 与 `LogHealthV1` 的全部 `properties` 与 `required` 字段约束，并升级为全结构递归契约单测校验。
+- **高严苛仓库工具链门禁与 14 维兼容/架构隔离引擎（`maint-core`、`maint-cli`、CI）**：
+  - 在工作区 `[workspace.lints.clippy]` 开启 `dbg_macro`、`missing_safety_doc` 与 `undocumented_unsafe_blocks = deny` 编译器强制检查，补齐 `clippy.toml`、`rustfmt.toml`、`.editorconfig`、`cliff.toml`、`justfile`，并将 `deny.toml` 许可证置信度提升至 `0.9` 且封禁 `openssl-sys` / `native-tls`。
+  - 将兼容门禁升级拆分为 `crates/maint-core/src/compat/` 14 维全零清理引擎（纳入环境变量别名、`#[deprecated]`、`// ALLOW_REASON:` 抑制依据、`OnceLock` / `static_regex!` 正则收敛与双权限 Crate 依赖隔离校验），并新增 `maint-dev compat diff --sarif`、严格 `RUSTDOCFLAGS=-D warnings` 文档编译与 PR SARIF 行内批注流水线。
+
+### 问题修复（Fixed）
+- **内核遥测与 SQLite Token 账本数据流打通（`maint-sessions`、`maint-analytics`）**：
+  - 修复 `aggregate_ai_from_sqlite`（`telemetry_digest/aggregator.rs`）误传目录句柄 `out_dir` 给 `open_ledger` 导致 `digest` 始终退化为 `0` 的缺陷，并新增零 DDL 的 `open_ledger_readonly`（`usage_ledger/ingest.rs`）消除只读遥测与 `token_ledger` 查询的 Schema 写锁开销。
+  - 为无 SQLite 依赖的 `maintd-user.exe`（`sqlite-sessions` 隔离）接入 `token-analytics-latest.json` 只读缓存（`cached_token_analytics`），彻底根除后台刷新覆盖清零 AI 请求数与费用的问题。
+  - 统一 `autogc` 中心日志域标识为 `DISK`，修复 `audit/report.rs` 中外部记忆体 24 小时告警簇统计漏计，为 `push-stream.jsonl` 新增跨进程互斥锁 `IPC_MUTEX_PUSH_STREAM` 保护 `maintseq` 单调性，并将日志蒸馏锁与会话蒸馏锁解耦（`IPC_MUTEX_LOG_DISTILL`）。
+
+### 性能与日志架构（Performance & Architecture）
+- **有界异步环形日志引擎与双权限旁路归口（`maint-core`、`maint-win32`、`maint-analytics`、`maintd-user`、`maintd-sys`）**：
+  - 将 `maint-core::logging` 拆分为 `logging/{mod.rs, async_sink.rs, storm_guard.rs}`，在双守护进程启用 512 槽位 `AsyncLogRingSink` 后台合批落盘（消除高频热路径阻塞、多次策略 `stat` 及调用线程同步 9 级 gzip `sync_all` 卡顿），并细分 `droppedLockTimeout` / `ioErrors` / `asyncRingDropped` 计数器、LRU 风暴守卫驱逐与 `OnceLock` Trace 环境变量缓存。
+  - 为 `Local\Maint_*` `NamedMutex` 统一挂载跨 IL SDDL（`DEFAULT_DUAL_IL_MUTEX_SDDL`），将 `audit.log`、`autogc` 与 `dns-guard.log` 纳入互斥脱敏轮转管理。
+  - 实现 `RollingStore` O(1) 行数缓存追加与 16 KiB 尾块原地替换（`maint-core/src/store.rs`）、10 秒 stat 签名 `DIGEST_REPORT_CACHE`、O(1) 尾读 `collect_otlp_log_records`、`DistillFileCursor` 增量文件游标、`write_maint_gc_event` 零反序列化预过滤、`maintd-user` 异步后台 Digest 刷新与 `maint-geoip-bg` 探测线程以及命名管道空闲自适应退避。
+
 ## [1.1.0] - 2026-12-09
 
 ### 新增能力（Added）

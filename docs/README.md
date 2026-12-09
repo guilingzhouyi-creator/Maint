@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root](../README.md) · [Changelog](../CHANGELOG.md)
 >
-> Last Verified: 2026-12-09 (`v1.1.0`)
+> Last Verified: 2026-12-09 (`v1.2.0`)
 >
 > Unified map for **Maint** *(formerly `pc-maintenance-rs`)*: a Pure-Rust Windows 10/11 workstation kernel, silent Dual-IL daemon suite, hosted companion & network stack orchestrator, and AI-native MCP 2.0 control plane.
 
@@ -35,8 +35,10 @@
 Maint/
 ├── README.{md,zh-CN.md}                     # Product overview, quick start, comparison & v1.0.0 benchmarks
 ├── AGENTS.md                                # Root agent guide, binary split & non-negotiable invariants
-├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release notes (v0.1.0 .. v1.1.0)
-├── CONTRIBUTING.{md,zh-CN.md}               # Zero-panic gates, PR checks & SemVer release workflow
+├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release notes (v0.1.0 .. v1.2.0)
+├── CONTRIBUTING.{md,zh-CN.md}               # Zero-panic, Rustdoc, isolation & SemVer workflows
+├── justfile · clippy.toml · rustfmt.toml    # Unified task runner & Magpie+ strict toolchain gates
+├── deny.toml · cliff.toml · .editorconfig   # Supply-chain confidence, changelog & LF hygiene
 ├── SECURITY.{md,zh-CN.md}                   # Dual-IL trust wall, PathPrefixTrie & vulnerability policy
 ├── SUPPORT.{md,zh-CN.md}                    # Issue routing & read-only self-diagnosis commands
 ├── CODE_OF_CONDUCT.{md,zh-CN.md}            # Contributor Covenant v2.1 standards
@@ -47,7 +49,7 @@ Maint/
     ├── config-driven-architecture.{md,zh-CN.md} # Neutral defaults, *.local.json, network_stacks & pools
     ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v1.1.0)
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD internals
-    ├── compat-policy.{md,zh-CN.md}          # v1.0.0-clean-contract CompatGate ratchet policy
+    ├── compat-policy.{md,zh-CN.md}          # v1.2.0-strict-governance 14-dimension Compat & Isolation Gate
     ├── benchmarking.{md,zh-CN.md}           # 3-layer zero-regression SLA suite
     └── releases/                            # Immutable SemVer release manifests & dossiers
 ```

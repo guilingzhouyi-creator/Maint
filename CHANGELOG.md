@@ -7,6 +7,30 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
+### Added
+- **Full MCP `2025-11-25` Alignment & Open Bus Streamable HTTP `/mcp` (`maint-analytics`, `maint-cli`)**:
+  - Declared Draft 2020-12 `outputSchema` across all **13/13** tools in stdio MCP (`schemas_output.rs`), added MCP `ResourceLink` content references (`annotations.priority` & `lastModified`) on report/inspect payloads, implemented strict `kind × section` matrix validation in `maint_reports`, added stale-binary detection (`serverInfo._meta.binaryStale` & `maint_inspect(daemons)`), and updated `maint://config/target/{target}` template documentation to cover all 9 targets.
+  - Added T0 read-only **Streamable HTTP `/mcp`** (`POST` / `DELETE` + `Mcp-Session-Id` + `Mcp-Protocol-Version: 2025-11-25` + strict non-loopback `Origin` `403 Forbidden` enforcement) onto loopback Open Telemetry Bus (`http_router.rs`, `mcp_http.rs`), while upgrading `/v1/runtime/capabilities` `configsPresent` to track all 9 unified targets + `thirdPartyExtensions`.
+- **Full Telemetry Wire Schema Parity (`maint-analytics`)**:
+  - Completed `telemetry-v1.schema.json` properties & `required` contracts for `domains.{diskGc,memoryCache,auditHealth,aiSessions}`, `OpenBusDiscoveryV1`, and `LogHealthV1`, enforced by deep recursive serialization parity tests.
+- **Strict Repository Governance & 14-Dim Compat/Isolation Engine (`maint-core`, `maint-cli`, CI)**:
+  - Enforced `[workspace.lints.clippy]` (`dbg_macro`, `missing_safety_doc`, `undocumented_unsafe_blocks = deny`), added `clippy.toml` (`msrv = "1.89"`, banning `std::env::set_var` / `remove_var`), `rustfmt.toml`, `.editorconfig`, `cliff.toml`, `justfile`, and stricter `deny.toml` (`confidence-threshold = 0.9`, blocking `openssl-sys` / `native-tls`).
+  - Expanded `crates/maint-core/src/compat/` into a 14-dimension zero-tolerance gate covering env/deprecated aliases, `// ALLOW_REASON:` suppression justification, `OnceLock`/`static_regex!` enforcement, crate feature/dependency isolation boundaries, TTL `<= 3` metadata integrity, and added `maint-dev compat diff --sarif`, strict `RUSTDOCFLAGS=-D warnings` doc checks, and SARIF PR inline review jobs.
+
+### Fixed
+- **Kernel Telemetry ↔ SQLite Token Ledger Dataflow (`maint-sessions`, `maint-analytics`)**:
+  - Fixed `aggregate_ai_from_sqlite` (`telemetry_digest/aggregator.rs`) passing `out_dir` instead of `&db_p` to `open_ledger`, and added zero-DDL `open_ledger_readonly` (`usage_ledger/ingest.rs`) so `maint` telemetry digest & `maint_inspect(token_ledger)` read live SQLite metrics without schema lock overhead.
+  - Wired `token-analytics-latest.json` read-only fallback (`cached_token_analytics`) for `maintd-user.exe` (`sqlite-sessions` disabled), stopping periodic background digest refreshes from zeroing out `aiRequests` / `aiCostUsd` / `aiCacheHitPct`.
+  - Unified `autogc` `maint_event` domain (`DISK`), fixed 24-hour external bridge warning/error cluster accounting in `audit/report.rs`, added cross-process `IPC_MUTEX_PUSH_STREAM` serialization on `push-stream.jsonl` (`maintseq`), and split `IPC_MUTEX_LOG_DISTILL` from `IPC_MUTEX_DISTILL`.
+
+### Performance & Logging Architecture
+- **Bounded Non-Blocking Async Ring Logger & Dual-IL Unification (`maint-core`, `maint-win32`, `maint-analytics`, `maintd-user`, `maintd-sys`)**:
+  - Split `maint-core::logging` into `logging/{mod.rs, async_sink.rs, storm_guard.rs}` with a bounded 512-slot `AsyncLogRingSink` + batched background writer thread in both daemons (`enable_daemon_async_logging` / `shutdown_daemon_async_logging`), `Compression::fast()` out-of-lock shard compression, cached env trace lookup, LRU `LogStormGuard` eviction, and separate `droppedLockTimeout` / `ioErrors` / `asyncRingDropped` counters.
+  - Added Dual-IL `DEFAULT_DUAL_IL_MUTEX_SDDL` on `Local\Maint_*` `NamedMutex` handles (`maint-win32/src/sync.rs`) and unified `audit.log`, `autogc`, and `dns-guard.log` through mutex-protected redacted component loggers.
+  - Added `RollingStore` O(1) stat+mtime row-count fast path and 16 KiB tail-only `append_or_replace_last_capped` (`maint-core/src/store.rs`), 10s stat-keyed `DIGEST_REPORT_CACHE`, O(1) tail-seek `collect_otlp_log_records`, incremental `DistillFileCursor` (`distill.rs`), ASCII pre-filtered `write_maint_gc_event` dedup (`ledger_io.rs`), non-blocking `maybe_refresh_digest_async` + background `maint-geoip-bg` probe in `maintd-user`, and adaptive idle Named Pipe polling.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added
