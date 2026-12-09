@@ -611,7 +611,7 @@ mod tests {
         let rt = PushBusRuntime::start(
             main_dir.path().to_path_buf(),
             out_dir.path().to_path_buf(),
-            pol.telemetry_digest.clone(),
+            pol.telemetry_digest,
         );
         rt.maybe_refresh_digest(true, "unit_test");
 
@@ -732,7 +732,7 @@ mod tests {
         let rt = PushBusRuntime::start(
             main_dir.path().to_path_buf(),
             out_dir.path().to_path_buf(),
-            pol.telemetry_digest.clone(),
+            pol.telemetry_digest,
         );
         rt.emit_lifecycle_event(
             "dev.maint.telemetry.audit.completed.v1",

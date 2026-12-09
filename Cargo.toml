@@ -26,6 +26,7 @@ categories = ["command-line-utilities", "os::windows-apis"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unused_import_braces = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
@@ -37,6 +38,15 @@ unimplemented = "deny"
 dbg_macro = "deny"
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+inefficient_to_string = "deny"
+large_types_passed_by_value = "deny"
+manual_let_else = "deny"
+match_same_arms = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+zero_sized_map_values = "deny"
 
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }

@@ -18,8 +18,9 @@ const ROOT_CONFIG_FILES: &[&str] = &[
     "Cargo.toml",
     "deny.toml",
     "cliff.toml",
-    "rustfmt.toml",
     "clippy.toml",
+    "rustfmt.toml",
+    "typos.toml",
     "justfile",
     ".editorconfig",
     "README.md",
@@ -724,8 +725,85 @@ pub(super) fn scan_file_contents(
     }
 }
 
-/// Enforce Cargo.toml architectural isolation rules across `maint-core`, `maintd-user`, and `maintd-sys`.
+/// Enforce Cargo.toml architectural isolation, workspace inheritance, and default-feature hygiene across workspace crates.
 fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum<'_>) {
+    let is_member_manifest = rel.starts_with("crates/") && rel.ends_with("/Cargo.toml");
+    let has_package_section = lines.iter().any(|l| l.trim() == "[package]");
+
+    if is_member_manifest && has_package_section {
+        let mut cur_section = "";
+        let mut has_version_ws = false;
+        let mut has_edition_ws = false;
+        let mut has_msrv_ws = false;
+        let mut has_lints_ws = false;
+
+        for (idx, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if t.starts_with('[') {
+                cur_section = t;
+                continue;
+            }
+            match cur_section {
+                "[package]" => {
+                    if t.starts_with("version.workspace") && t.contains("true") {
+                        has_version_ws = true;
+                    } else if t.starts_with("edition.workspace") && t.contains("true") {
+                        has_edition_ws = true;
+                    } else if t.starts_with("rust-version.workspace") && t.contains("true") {
+                        has_msrv_ws = true;
+                    }
+                }
+                "[lints]" if t.starts_with("workspace") && t.contains("true") => {
+                    has_lints_ws = true;
+                }
+                "[features]"
+                    if t.starts_with("default")
+                        && (t.contains("\"testing\"") || t.contains("\"dev-ops\"")) =>
+                {
+                    acc.metrics.architecture_isolation_violations += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "DEFAULT_FEATURE_LEAK",
+                        dimension: "ArchitectureIsolation",
+                        file: rel.to_owned(),
+                        line: idx + 1,
+                        pattern: "default = [...]".to_owned(),
+                        message: "Member crate `default` features must never auto-enable `testing` or `dev-ops`.".to_owned(),
+                        remediation: "Keep `testing` and `dev-ops` strictly opt-in.".to_owned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if !has_lints_ws {
+            acc.metrics.architecture_isolation_violations += 1;
+            acc.violations.push(CompatViolation {
+                code: "MISSING_WORKSPACE_LINTS_INHERITANCE",
+                dimension: "ArchitectureIsolation",
+                file: rel.to_owned(),
+                line: 1,
+                pattern: "[lints] workspace = true".to_owned(),
+                message: "Workspace member Cargo.toml lacks `[lints] workspace = true` (zero-panic/safety lints bypassed).".to_owned(),
+                remediation: "Add `[lints]\\nworkspace = true` to enforce shared workspace deny rules.".to_owned(),
+            });
+        }
+        if !(has_version_ws && has_edition_ws && has_msrv_ws) {
+            acc.metrics.architecture_isolation_violations += 1;
+            acc.violations.push(CompatViolation {
+                code: "MISSING_WORKSPACE_PKG_INHERITANCE",
+                dimension: "ArchitectureIsolation",
+                file: rel.to_owned(),
+                line: 1,
+                pattern: "version/edition/rust-version.workspace = true".to_owned(),
+                message: "Workspace member Cargo.toml must inherit `version`, `edition`, and `rust-version` from `[workspace.package]`.".to_owned(),
+                remediation: "Use `version.workspace = true`, `edition.workspace = true`, `rust-version.workspace = true`.".to_owned(),
+            });
+        }
+    }
+
     let forbidden: &[(&str, &str, &str)] = match rel {
         "crates/maint-core/Cargo.toml" => &[
             ("windows =", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows crate)."),

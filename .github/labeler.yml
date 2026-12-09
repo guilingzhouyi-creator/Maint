@@ -51,6 +51,7 @@
           - "cliff.toml"
           - "clippy.toml"
           - "rustfmt.toml"
+          - "typos.toml"
           - "justfile"
           - "deny.toml"
           - "osv-scanner.toml"

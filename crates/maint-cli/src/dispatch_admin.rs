@@ -204,7 +204,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         }
         Cmd::Doh { action } => match action {
             DohCmd::Check { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
                     || {
@@ -230,7 +230,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(0)
             }
             DohCmd::Ensure { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
                     || {
@@ -263,7 +263,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 template,
                 setup_dir,
             } => {
-                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
                     || {
@@ -324,7 +324,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(if rc == 0 { 0 } else { 1 })
             }
             DohCmd::Restore { full, setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                 let arch = sdir.join("archive");
                 let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
                     || {

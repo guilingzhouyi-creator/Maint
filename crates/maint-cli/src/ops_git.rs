@@ -592,6 +592,15 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         });
     }
 
+    if tool_is_available("cargo-machete", &["--version"]) {
+        checks.push(run_step_cmd(
+            &root,
+            "cargo-machete",
+            "cargo",
+            &["machete", "--skip-target-dir"],
+        )?);
+    }
+
     if tool_is_available("zizmor", &["--version"]) && root.join(".github/workflows").is_dir() {
         checks.push(run_step_cmd(
             &root,

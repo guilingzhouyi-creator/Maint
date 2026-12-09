@@ -1,0 +1,79 @@
+# Spellcheck policy for `typos` across source, docs, and automation workflows.
+[files]
+extend-exclude = [
+    ".git/",
+    "target/",
+    "dist/",
+    "Cargo.lock",
+    "benches/baseline.json",
+    "docs/releases/",
+    "crates/maint-win32/src/tz_lookup.rs",
+]
+
+[default]
+extend-ignore-re = [
+    "(?Rm)^.*# typos:ignore.*$",
+    "(?Rm)^.*// typos:ignore.*$",
+    "\\b[0-9a-f]{7,40}\\b",
+]
+
+[default.extend-identifiers]
+autogc = "autogc"
+AutoGC = "AutoGC"
+bstrVal = "bstrVal"
+con = "con"
+CON = "CON"
+dedup = "dedup"
+doh = "doh"
+DoH = "DoH"
+dxgi = "dxgi"
+DXGI = "DXGI"
+etw = "etw"
+ETW = "ETW"
+hklm = "hklm"
+HKLM = "HKLM"
+maint = "maint"
+Maint = "Maint"
+maintd = "maintd"
+maintseq = "maintseq"
+memcache = "memcache"
+mft = "mft"
+MFT = "MFT"
+nd = "nd"
+nvml = "nvml"
+NVML = "NVML"
+otlp = "otlp"
+OTLP = "OTLP"
+pdh = "pdh"
+PDH = "PDH"
+pw = "pw"
+refs = "refs"
+ReFS = "ReFS"
+sarif = "sarif"
+SARIF = "SARIF"
+sddl = "sddl"
+SDDL = "SDDL"
+ser = "ser"
+subagent = "subagent"
+subagents = "subagents"
+usn = "usn"
+USN = "USN"
+vhdx = "vhdx"
+VHDX = "VHDX"
+winres = "winres"
+wof = "wof"
+WOF = "WOF"
+zizmor = "zizmor"
+
+[default.extend-words]
+ba = "ba"
+fo = "fo"
+nd = "nd"
+ontop = "ontop"
+purgatory = "purgatory"
+reclaimable = "reclaimable"
+safelist = "safelist"
+ser = "ser"
+subagent = "subagent"
+subagents = "subagents"
+wont = "wont"

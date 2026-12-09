@@ -357,9 +357,8 @@ pub(crate) fn tick_monitored_tasks(
     for tpl in &monitored {
         let key = tpl.task_path.trim().to_ascii_lowercase();
         let slot = slots.entry(key).or_default();
-        let live_opt = match query_task(&tpl.task_path) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(live_opt) = query_task(&tpl.task_path) else {
+            continue;
         };
         let dec = evaluate_monitored_task_slot(slot, tpl, live_opt.as_ref(), now_utc, now_inst);
         if let Some((ev_name, lvl, msg)) = dec.event {

@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(full.detected_lifecycle_preset(), "full_lifecycle_vault");
         assert!(full.validate().is_ok());
 
-        let mut bad = full.clone();
+        let mut bad = full;
         bad.auto_lifecycle.seal_min_age_days = 3;
         assert!(bad.validate().is_err());
 

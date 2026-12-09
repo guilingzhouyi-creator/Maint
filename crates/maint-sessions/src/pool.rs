@@ -50,7 +50,7 @@ pub fn run_in_bounded_pool<R: Send>(
         if bg_priority {
             builder = builder.start_handler(|_| {
                 // Keep dedicated background pool worker threads in `THREAD_MODE_BACKGROUND_BEGIN` across their lifetime.
-                std::mem::forget(BackgroundThreadPriorityGuard::enter(true));
+                let _ = std::mem::ManuallyDrop::new(BackgroundThreadPriorityGuard::enter(true));
             });
         }
         builder.build().ok().map(|built| {

@@ -250,7 +250,7 @@ fn run_wsl_safe_clean_single(
     let timeout = Duration::from_secs(45);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) | Err(_) => break,
             Ok(None) if started.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -263,7 +263,6 @@ fn run_wsl_safe_clean_single(
                 });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(60)),
-            Err(_) => break,
         }
     }
     let out = child.wait_with_output();

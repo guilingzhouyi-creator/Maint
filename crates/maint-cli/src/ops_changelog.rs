@@ -364,7 +364,7 @@ pub(crate) fn run_changelog_report(
     );
     let source_range = match since_tag.as_deref() {
         Some(s) => format!("{s}..{to_ref}"),
-        None => to_ref.clone(),
+        None => to_ref,
     };
 
     let dist_root = repo_root.join("dist");

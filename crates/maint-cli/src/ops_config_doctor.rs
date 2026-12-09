@@ -151,9 +151,8 @@ fn check_and_fix_dead_logging_fields(
         if !path.is_file() {
             continue;
         }
-        let mut val = match read_json_no_bom::<Value>(&path) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(mut val) = read_json_no_bom::<Value>(&path) else {
+            continue;
         };
         let Some(obj) = val.as_object_mut() else {
             continue;

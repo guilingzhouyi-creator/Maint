@@ -251,7 +251,7 @@ mod tests {
         let bat = PowerAndIdleStatus {
             on_ac_power: false,
             battery_pct: Some(62),
-            ..ac_ok.clone()
+            ..ac_ok
         };
         let eval_bat = decide_guard_from_inputs(&cfg, &bat, Some(45), 32, false, false, false);
         assert_eq!(eval_bat.effective_threads, 2);

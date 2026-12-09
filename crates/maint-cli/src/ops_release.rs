@@ -740,8 +740,8 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             "Cargo.toml".to_owned(),
             "Cargo.lock".to_owned(),
             "CHANGELOG.md".to_owned(),
-            md_rel.clone(),
-            js_rel.clone(),
+            md_rel,
+            js_rel,
         ];
         if changelog_zh.is_file() {
             git_add_args.push("CHANGELOG.zh-CN.md".to_owned());

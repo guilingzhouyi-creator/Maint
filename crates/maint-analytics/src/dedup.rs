@@ -1045,10 +1045,8 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
 
         if !opts.dry_run && effective_mode != DedupExecutionMode::DryRun {
             let use_refs_action = match effective_mode {
-                DedupExecutionMode::RefsClone => is_refs,
-                DedupExecutionMode::NtfsImmutableHardlink => false,
-                DedupExecutionMode::AutoByVolume => is_refs,
-                DedupExecutionMode::DryRun => false,
+                DedupExecutionMode::RefsClone | DedupExecutionMode::AutoByVolume => is_refs,
+                DedupExecutionMode::NtfsImmutableHardlink | DedupExecutionMode::DryRun => false,
             };
             if effective_mode == DedupExecutionMode::RefsClone && !is_refs {
                 *skipped_reasons

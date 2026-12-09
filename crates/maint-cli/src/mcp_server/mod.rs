@@ -226,10 +226,10 @@ static MCP_SESSION_LOG_RANK: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 fn mcp_log_level_rank(raw: &str) -> u8 {
     match raw {
         "debug" => maint_core::logging::LogLevel::Debug.rank(),
-        "info" | "notice" => maint_core::logging::LogLevel::Info.rank(),
         "warning" => maint_core::logging::LogLevel::Warn.rank(),
         "error" => maint_core::logging::LogLevel::Error.rank(),
         "critical" | "alert" | "emergency" => maint_core::logging::LogLevel::Fatal.rank(),
+        // Matches "info", "notice", and any unrecognized syslog severity.
         _ => maint_core::logging::LogLevel::Info.rank(),
     }
 }

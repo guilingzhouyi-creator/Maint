@@ -704,8 +704,7 @@ pub fn list_active_cold_candidates(
             rusqlite::types::ValueRef::Real(v) => format!("{v:.0}"),
             rusqlite::types::ValueRef::Integer(v) => v.to_string(),
             rusqlite::types::ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            rusqlite::types::ValueRef::Null => "0".to_owned(),
-            rusqlite::types::ValueRef::Blob(_) => "0".to_owned(),
+            rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => "0".to_owned(),
         };
         Ok(ColdSessionCandidateRow {
             agent: r.get(0)?,

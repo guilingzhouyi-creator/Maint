@@ -266,7 +266,7 @@ pub fn ensure_doh_tick_with(
     }
     if decision == "failopen" {
         if h.first_fail_at.is_empty() {
-            h.first_fail_at = now_iso.clone();
+            h.first_fail_at = now_iso;
         }
         h.failures += 1;
         append_dns_log(

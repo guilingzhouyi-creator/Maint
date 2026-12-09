@@ -20,8 +20,80 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  static-community-gates:
+    name: Fast Format, Machete, Typos & Actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable with rustfmt
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+
+      - name: Install cargo-machete, typos & actionlint
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: cargo-machete,typos,actionlint
+
+      - name: Check formatting, unused dependencies, spelling & workflow syntax
+        run: |
+          cargo fmt --all -- --check
+          cargo machete --skip-target-dir
+          typos --config typos.toml
+          actionlint
+
+  msrv-and-feature-powerset:
+    name: MSRV 1.89 & Feature Powerset Matrix
+    needs: static-community-gates
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Read workspace MSRV from Cargo.toml
+        id: msrv
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^rust-version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          "msrv=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check compilation on MSRV ${{ steps.msrv.outputs.msrv }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.msrv }}
+
+      - name: Run cargo check under MSRV
+        run: cargo check --workspace --locked --all-targets
+
+      - name: Install Rust stable + cargo-hack for feature powerset
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: cargo-hack
+
+      - name: Cache Cargo registry & powerset build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: hack-powerset
+
+      - name: Verify feature powerset permutations (cargo-hack)
+        run: |
+          cargo hack check --locked --no-dev-deps -p maint-core -p maint-win32 -p maint-sessions -p maint-analytics -p maintd-user -p maintd-sys --feature-powerset --depth 2
+          cargo hack check --locked --no-dev-deps -p maint-cli --each-feature
+
   lint-and-test:
     name: Format, Multi-Feature Clippy & Tests
+    needs: static-community-gates
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -126,11 +198,14 @@ jobs:
             '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
 
-      - name: Upload coverage LCOV artifact
+      - name: Upload coverage LCOV & Nextest JUnit artifacts
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-lcov
-          path: lcov.info
+          path: |
+            lcov.info
+            target/nextest/ci/junit.xml
           retention-days: 14
           if-no-files-found: ignore
 

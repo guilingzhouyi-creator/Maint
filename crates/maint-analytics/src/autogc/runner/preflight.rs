@@ -296,7 +296,7 @@ pub(super) fn prepare_scan_context(
         zone_sel.scan_zone_ids.clone()
     };
     let cached_zones_vec = if !has_explicit_zones {
-        zone_sel.cached_zone_ids.clone()
+        zone_sel.cached_zone_ids
     } else {
         Vec::new()
     };

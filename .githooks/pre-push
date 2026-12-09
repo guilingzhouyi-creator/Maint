@@ -59,7 +59,10 @@ if [ "${SKIP_PRE_PUSH_TESTS:-0}" != "1" ]; then
     cargo test -p maint-analytics --features dedup --quiet
 fi
 
-# 5. Supply-chain check when Cargo.lock changed or cargo-deny is installed
+# 5. Supply-chain & unused-dependency checks when tools are installed
 if [ -f "deny.toml" ] && command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
+fi
+if command -v cargo-machete >/dev/null 2>&1; then
+    cargo machete --skip-target-dir
 fi

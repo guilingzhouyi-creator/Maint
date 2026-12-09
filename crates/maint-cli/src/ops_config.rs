@@ -1137,7 +1137,7 @@ mod tests {
         assert!(schema.is_ok());
 
         // Host keys and nested pointers placed in base policy.json should migrate cleanly into policy.local.json.
-        let mut polluted = pol.clone();
+        let mut polluted = pol;
         polluted.dev_drive_root = r"Z:\Dev".to_owned();
         polluted.code_roots = vec![r"Z:\Code".to_owned()];
         polluted.archive_path = r"Z:\Archive".to_owned();

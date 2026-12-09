@@ -40,10 +40,11 @@ contracts:
 compat-diff base="origin/main":
     cargo run --bin maint-dev --features dev-ops -- compat diff --base {{base}} --format md
 
-# Verify Cargo.toml / workspace dependency isolation boundaries
+# Verify Cargo.toml / workspace dependency isolation and unused deps
 isolation-audit:
     cargo metadata --format-version 1 --locked --no-deps | Out-Null
     cargo test -p maint-core --lib compat --quiet
+    if (Get-Command cargo-machete -ErrorAction SilentlyContinue) { cargo machete --skip-target-dir }
 
 # Run full preflight gate via maint-dev
 preflight:

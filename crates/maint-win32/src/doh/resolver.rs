@@ -126,7 +126,7 @@ pub fn set_doh_resolver_with(
             ipv6_mode: if static6.is_empty() { "dhcp" } else { "static" }.to_owned(),
             static_name_server: static4,
             static_name_server6: static6,
-            ipv4: v4.clone(),
+            ipv4: v4,
             ipv6: v6,
         };
         if let Ok(js) = serde_json::to_string_pretty(&bl) {

@@ -1,10 +1,24 @@
+# Deterministic test runner configuration for `cargo nextest` (`Maint`).
+[store]
+dir = "target/nextest"
+
 [profile.default]
-fail-fast = false
-slow-timeout = { period = "30s", terminate-after = 4 }
+retries = 0
+status-level = "pass"
+failure-output = "immediate-final"
+slow-timeout = { period = "20s" }
 
 [profile.ci]
-fail-fast = false
 retries = 0
-slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
 status-level = "pass"
 final-status-level = "flaky"
+failure-output = "immediate-final"
+slow-timeout = { period = "30s", terminate-after = 2 }
+leak-timeout = { period = "5s", result = "fail" }
+
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "maint-windows-ci"
+store-success-output = false
+store-failure-output = true

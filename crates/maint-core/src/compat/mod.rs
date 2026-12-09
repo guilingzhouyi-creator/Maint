@@ -646,7 +646,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
                 .join("crates")
                 .join("maint-core")
                 .join("Cargo.toml"),
-            "[dependencies]\nwindows-sys = \"0.61\"\n",
+            "[package]\nname = \"maint-core\"\n[features]\ndefault = [\"testing\"]\n[dependencies]\nwindows-sys = \"0.61\"\n",
         )
         .is_ok());
         assert!(fs::write(
@@ -677,7 +677,15 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
             assert_eq!(r.metrics.eager_regex_compilations, 1);
             assert_eq!(r.metrics.invalid_interop_annotations, 1);
             assert!(r.metrics.unregistered_env_fallbacks >= 2);
-            assert_eq!(r.metrics.architecture_isolation_violations, 3);
+            assert_eq!(r.metrics.architecture_isolation_violations, 6);
+            assert!(r
+                .violations
+                .iter()
+                .any(|v| v.code == "MISSING_WORKSPACE_LINTS_INHERITANCE"));
+            assert!(r
+                .violations
+                .iter()
+                .any(|v| v.code == "DEFAULT_FEATURE_LEAK"));
             assert_eq!(r.interop_boundaries.len(), 1);
             let sarif = render_compat_sarif(&r);
             assert_eq!(sarif["version"], "2.1.0");
