@@ -6,17 +6,23 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-09
+
 ### 新增能力（Added）
 - **9 目标统一配置控制面与 `config doctor` 自愈巡检（`maint-core`、`maint-cli`）**：
   - 将 `ConfigTargetKind`（`maint config` CLI 与 MCP `maint_config`）由 7 项扩展至 **9 项**，完整纳管 `network_stacks`（`<MAINT_HOME>\config\network-stacks(.local).json`）与 Medium-IL 用户态 `third_party_extensions`（`<out_dir>\config\third-party-extensions.json`，严守 High-IL 不读用户存储的安全隔离边界）。
   - 新增 `maint config doctor [--fix --approve]`（`ops_config_doctor.rs`）与 MCP `maint_config(action: "doctor")`，自动识别并安全修复 `config\` 内残余 `.bak`/同步临时文件、已废弃日志影子字段、与基线等价的冗余 `.local.json` 覆盖键、base `policy.json` 本机路径泄露、根目录遗留 `service.log` 以及 DoH/Ports 双源分叉；配合共享的高权限 `uac-batch` 回退器（`commit_high_il_file_ops`）实现锁定主目录免手动逐一提权修复。
   - 新增 `OutPaths::config_backups_dir()`（`<out_dir>\backups\config\`，上限保留 24 份快照），彻底将配置回滚备份移出 `<MAINT_HOME>\config\`。
 
+- **config,win32,docs**: unify 9-target config plane, DoH/ports SSOT, and config doctor (`9218b67`)
+
 ### 架构与变更（Changed）
 - **`ports` / `dns-doh-config` 单一真源路径收敛与热重载签名补全（`maint-core`、`maint-win32`、`maint-analytics`、`maint-cli`、`maintd-user`、`maintd-sys`）**：
   - 将运行态代理目录解析（`Policy::resolved_proxy_setup_dir[_in]`，基于 `network_profile.proxy_root`）与声明式配置真源路径（`Policy::resolved_ports_config_path[_in]`、`Policy::resolved_doh_config_path_in`）解耦，彻底移除 Win32 DoH Guard/Resolver、网络审计、`maint doh apply` 与双权限守护进程中的三路 `dns-doh-config.json` 路径猜测。
   - 扩展 `ports_file_sig` 同时追踪 `ports.json` 与 `ports.local.json` 变更，并在 `aux_configs_sig` 中补齐 `network-stacks(.local).json` 与规范 `dns-doh-config(.local).json` 监控。
   - 移除 `LoggingPolicy` 中失效/误导性影子字段 `logDir`、`reportDir`、`incidentDir` 与 `runtimeTrendMaxRows`，默认目录统一由 `OutPaths` 推导；并将 `config split-local` 升级为支持 17 项顶层与嵌套主机 Pointer 的深层抽离。
+
+- **deps**: bump serde/serde_core/serde_derive 1.0.229 -> 1.0.230 (`9484552`)
 
 ### 文档完善（Documentation）
 - 同步更新 `AGENTS.md`、`README.{md,zh-CN.md}`、`docs/README.{md,zh-CN.md}`、`docs/agent-guide.{md,zh-CN.md}`、`docs/agent-telemetry-contract.{md,zh-CN.md}`、`docs/config-driven-architecture.{md,zh-CN.md}` 及架构演进编年史 `docs/evolution-and-architecture.{md,zh-CN.md}`，补齐 9 配置控制面、`config doctor`、独立配置备份区及 `v1.1.0` 版本信息。
