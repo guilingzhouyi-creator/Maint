@@ -765,14 +765,23 @@ pub fn cached_logging_policy(main_dir: &Path) -> Arc<LoggingPolicy> {
         .unwrap_or_else(|_| Arc::new(LoggingPolicy::default()))
 }
 
-/// Compute a lightweight modification signature `(nanos)` for `ports.json` to trigger hot-reload checks cleanly.
+/// Compute a lightweight combined modification signature `(nanos)` for `ports.json` and `ports.local.json`.
 #[must_use]
-pub fn ports_file_sig(setup_dir: &Path) -> u128 {
-    std::fs::metadata(setup_dir.join(crate::config::catalog::FILE_PORTS_JSON))
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
+pub fn ports_file_sig(ports_path_or_dir: &Path) -> u128 {
+    let base_p = if ports_path_or_dir
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        || ports_path_or_dir.is_file()
+    {
+        ports_path_or_dir.to_path_buf()
+    } else {
+        ports_path_or_dir.join(crate::config::catalog::FILE_PORTS_JSON)
+    };
+    if let Some(local_p) = local_overlay_path(&base_p) {
+        files_stat_sig(&[base_p.as_path(), local_p.as_path()])
+    } else {
+        files_stat_sig(&[base_p.as_path()])
+    }
 }
 
 fn cached_overlay_file<T: Clone + Send + Sync + 'static>(
@@ -857,11 +866,12 @@ pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) ->
     let elev_local = cfg_dir.join(crate::config::catalog::FILE_ELEVATION_REGISTRY_LOCAL_JSON);
     let cat_base = cfg_dir.join(crate::config::catalog::FILE_AGENT_CATALOG_JSON);
     let cat_local = cfg_dir.join(crate::config::catalog::FILE_AGENT_CATALOG_LOCAL_JSON);
+    let stacks_base = cfg_dir.join(crate::config::catalog::FILE_NETWORK_STACKS_JSON);
+    let stacks_local = cfg_dir.join(crate::config::catalog::FILE_NETWORK_STACKS_LOCAL_JSON);
     let doh_cfg = cfg_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
     let doh_cfg_local = cfg_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_LOCAL_JSON);
     let doh_arch = archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    let doh_arch_local = archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_LOCAL_JSON);
-    let doh_setup = setup_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    let _ = setup_dir;
     files_stat_sig(&[
         lp_base.as_path(),
         lp_local.as_path(),
@@ -871,23 +881,32 @@ pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) ->
         elev_local.as_path(),
         cat_base.as_path(),
         cat_local.as_path(),
+        stacks_base.as_path(),
+        stacks_local.as_path(),
         doh_cfg.as_path(),
         doh_cfg_local.as_path(),
         doh_arch.as_path(),
-        doh_arch_local.as_path(),
-        doh_setup.as_path(),
     ])
 }
 
 /// Invalidate the 6 auxiliary cached configuration snapshot pools without resetting `global_policy_pool()` generation.
-pub fn invalidate_aux_config_caches(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) {
+pub fn invalidate_aux_config_caches(main_dir: &Path, setup_or_ports: &Path, archive_dir: &Path) {
     global_logging_policy_cache().invalidate(main_dir);
     global_agent_catalog_cache().invalidate(main_dir);
     global_governance_cache()
         .invalidate(&main_dir.join(crate::config::catalog::REL_GOVERNANCE_MATRIX_JSON));
     global_elevation_registry_cache()
         .invalidate(&main_dir.join(crate::config::catalog::REL_ELEVATION_REGISTRY_JSON));
-    global_ports_cache().invalidate(&setup_dir.join(crate::config::catalog::FILE_PORTS_JSON));
+    if setup_or_ports
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        || setup_or_ports.is_file()
+    {
+        global_ports_cache().invalidate(setup_or_ports);
+    } else {
+        global_ports_cache()
+            .invalidate(&setup_or_ports.join(crate::config::catalog::FILE_PORTS_JSON));
+    }
     global_ports_cache().invalidate(&main_dir.join(crate::config::catalog::REL_PORTS_JSON));
     global_doh_cache()
         .invalidate(&archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON));
@@ -1383,5 +1402,19 @@ mod tests {
         let s3 = global_policy_pool().snapshot_for(td.path());
         assert_eq!(s3.as_ref().map_or(0, |s| s.generation), 2);
         global_policy_pool().invalidate(td.path());
+    }
+
+    #[test]
+    fn ports_file_sig_tracks_ports_local_overlay_changes() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let cfg_dir = td.path().join("config");
+        assert!(fs::create_dir_all(&cfg_dir).is_ok());
+        let ports_p = cfg_dir.join("ports.json");
+        let ports_local = cfg_dir.join("ports.local.json");
+        assert!(fs::write(&ports_p, "{}").is_ok());
+        let sig0 = ports_file_sig(&ports_p);
+        assert!(fs::write(&ports_local, "{\"block\":\"local\"}").is_ok());
+        let sig1 = ports_file_sig(&ports_p);
+        assert_ne!(sig0, sig1);
     }
 }

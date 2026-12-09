@@ -4,7 +4,7 @@
 
 Canonical protocol specification for **`Maint`** (`v1.0.0`, repository `Maint` *(formerly `pc-maintenance-rs`)*).
 
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-09 (`v1.1.0`)
 
 ---
 
@@ -81,7 +81,7 @@ Emitted when `--format json|jsonl` or `--agent-summary` encounters an error:
   - `maint_zones`: Manage custom zones, audit rules, AutoGC path rules, `wsl_clean`, and watermarks (`discover_autogc_paths`, `probe_candidate`, `register_*`).
   - `maint_extensions` (**on-demand** in `Standard` when `extensions_exposure=always` or extensions are active, always in `Full`; narrows `action` enum and sets `readOnlyHint: true` when `expose_mutation_tools = false`): Discover, inspect, toggle, and partial-merge optional components (`memory_bridge`, `context_governance`, `inference_governance`, `session_governance`, `session_auto_lifecycle`, `subagent_gc`, `agent_storage_governance`, `telemetry_digest`), session lifecycle & SubAgent GC customization, `companion_supervisors` (`list_companions`, `upsert_companion`, `remove_companion`, `sync_companion`, `stop_companion`, with optional `userScope: true` persisted into `third-party-extensions.json`), `agent_adapters`, `custom_measures`, and custom markers into `config\policy.local.json`.
   - `maint_tasks` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`; defaults to `dryRun = true`, requires `approve = true` for COM & overlay writes): Manage single scheduled tasks (`status`, `register`, `unregister`, `run`, `stop`, `enable`, `disable`, `install_all`, `uninstall_all`) across Task Scheduler COM + `tasks_catalog.custom_specs` or Medium-IL `third-party-extensions.json` (`userScope`, `optional`, `owner`, `logComponent`, with optional `registerElevation` -> `elevation-registry.local.json`).
-  - `maint_config` (`Standard`/`Full`, read actions always available; dynamically narrows `action` enum and sets `readOnlyHint: true` when `expose_mutation_tools = false`; mutating `set|patch|reset_overlay` gated behind `expose_mutation_tools = true` + `dryRun=false, approve=true`): Unified JSON-Pointer control plane over all 7 Maint config files (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`) with `.local.json` overlay backups, immutable critical `protected_prefixes` & non-weakening bounds, and daemon hot-reload.
+  - `maint_config` (`Standard`/`Full`, read actions always available; dynamically narrows `action` enum and sets `readOnlyHint: true` when `expose_mutation_tools = false`; mutating `set|patch|reset_overlay|doctor(fix=true)` gated behind `expose_mutation_tools = true` + `dryRun=false, approve=true`): Unified JSON-Pointer control plane over all 9 Maint config files (`policy`, `logging_policy`, `ports`, `dns_doh`, `network_stacks`, `agent_catalog`, `governance_matrix`, `elevation_registry`, `third_party_extensions`) with `<out_dir>\backups\config\` isolated backups, immutable critical `protected_prefixes` & non-weakening bounds, `doctor` hygiene repair, and daemon hot-reload.
   - `maint_apply_plan` & `maint_rollback_plan` (`Core`/`Standard`/`Full` whenever `expose_mutation_tools = true`).
   - `maint_net_config` (`Standard`/`Full`, gated behind `expose_mutation_tools = true`; covers presets/ports/DoH plus `get_stacks`, `sync_stacks`, `rollback_stacks`, `register_stack`, and `remove_stack`) & `maint_daemon_reload`.
 - **Consolidated Dynamic Inspector (`Standard` + `Full`)**:

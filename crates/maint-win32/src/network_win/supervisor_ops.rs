@@ -1,6 +1,6 @@
 //! High-IL proxy bridge supervision, TCP stack tuning, packet driver management, and DoH guard worker helpers.
 
-use crate::doh::ensure_doh_tick_with;
+use crate::doh::{ensure_doh_tick_with, DohPaths};
 use crate::memory_pdh::{any_process_matches_ci, terminate_process_pid};
 use crate::network_win::{
     query_service_state, start_service_by_name, IpInterfaceWatcher, WinServiceState,
@@ -390,12 +390,28 @@ pub fn spawn_doh_guard_thread(
     std::thread::spawn(move || {
         let watcher_hold = IpInterfaceWatcher::register(Arc::clone(&wake)).ok();
         while !stop_requested() {
-            let net_cfg = global_policy_pool()
-                .snapshot_for(&main_dir)
+            let snap = global_policy_pool().snapshot_for(&main_dir);
+            let net_cfg = snap
+                .as_ref()
                 .map(|s| s.policy.network_profile.clone())
                 .unwrap_or_else(|_| NetworkProfileCfg::default());
             if net_cfg.enabled {
-                let _ = ensure_doh_tick_with(&setup_dir, &archive_dir, &net_cfg, true, true);
+                let (ports_p, doh_p) = snap.as_ref().map_or_else(
+                    |_| {
+                        (
+                            setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                            maint_core::HomePaths::new(&main_dir).dns_doh_config(),
+                        )
+                    },
+                    |s| {
+                        (
+                            s.policy.resolved_ports_config_path_in(&main_dir),
+                            s.policy.resolved_doh_config_path_in(&main_dir),
+                        )
+                    },
+                );
+                let paths = DohPaths::with_files(&setup_dir, &archive_dir, &ports_p, &doh_p);
+                let _ = ensure_doh_tick_with(&paths, &net_cfg, true, true);
             }
             if stop_requested() {
                 break;

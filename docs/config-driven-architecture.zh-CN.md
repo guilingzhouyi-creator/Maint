@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-09（`v1.1.0`）
 >
 > **Maint**（前身仓库标识 `pc-maintenance-rs`）无需重编译即可在便携笔记本、CI Runner、单盘虚拟机与 ReFS Dev Drive 工作站之间迁移运行。本文说明其分层覆盖配置、网络中立默认、声明式网络栈与泛型内核原语。
 
@@ -89,7 +89,7 @@ flowchart LR
 用户与 Agent 均可通过覆盖层安全扩展规则、任务、伴生服务与网络栈：
 
 - **动态 Zone、规则与自定义度量（`maint zones`、`maint_zones`、`maint_extensions`）**：向 `policy.local.json` 注册 `RecognitionZoneSpec`、`AutoGcPathRuleSpec`、`agent_adapters` 与只读 `custom_measures`；静态拦截 `cmd`/`powershell`/`pwsh` 与非 `SELECT` SQL。
-- **7 配置统一控制面（`maint config` / `maint_config`）**：基于 RFC 6901 JSON Pointer 读取和修补全部 7 类配置，仅写入 `.local.json` 并附带时间戳备份，锁定 `protected_prefixes` 与安全上限，自动经 `signal_daemons_reload` 通知守护刷新。
+- **9 配置统一控制面（`maint config` / `maint_config`）**：基于 RFC 6901 JSON Pointer 读取、体检和修补全部 9 类配置，覆写仅写入 `.local.json`（或用户态 `third-party-extensions.json`），回滚备份隔离存放于 `<out_dir>\backups\config`，支持 `doctor` 自检与嵌套 `split-local`，锁定 `protected_prefixes` 并经 `signal_daemons_reload` 触发守护热刷新。
 - **可选 `.git` 仓、休眠子缓存与 WSL 回收覆盖**：`autogc.git_gc.enabled`（默认 `false`）免子进程执行 `NtQueryDirectoryFileEx` `.git` 体检（严禁 `--prune=now` 或删除 LFS 对象）；`wsl_governor` 与 `runtime_monitoring` 深度干预默认保持关闭按需开启。
 - **计划任务与伴生服务生命周期**：`ScheduledTaskTemplateSpec` 强校验触发器类型并保护 `\Microsoft\*` 命名空间；`CompanionSupervisorSpec` 集成 `probe_mode`、防抖阈值、HTTP/JSON `liveness_checks`、防抖 `watch_reload`、TTL 暂停旗标、`network_stack_id`（注入 `CompanionSpawnEnv`）与互斥加锁的 `EXT` 独立日志（由 `for_each_any_log_line` 流式读取）。
 - **四级无损 AI 会话金库与无头开放总线**：`agent_catalog.default.json` 统一治理 L1 WAL 安全 WOF 压缩、L2 `QuarantineClean`、L3 `sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl` 及 L4 FastCDC/Zstd `.maintpack` 金库；`telemetry_digest` 与 `LoggingPolicy` v4 支撑全无头 CloudEvents、OpenMetrics、OTLP、SSE 与命名管道输出。

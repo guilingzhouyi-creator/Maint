@@ -13,7 +13,7 @@ Read-only by default, reversible on disk, and native to any MCP 2.0 coding agent
 
 **[Docs](docs/README.md)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **[For AI Agents](AGENTS.md)** &nbsp;·&nbsp; **[Security](SECURITY.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-<sub>Last Verified: 2026-12-09 (`v1.0.0`) · Release: [`v1.0.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.0.0) · [Download `maint-v1.0.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/maint-v1.0.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/SHA256SUMS-v1.0.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/maint-v1.0.0-sbom.cdx.json)</sub>
+<sub>Last Verified: 2026-12-09 (`v1.1.0`) · Release: [`v1.1.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.1.0) · [Download `maint-v1.1.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/SHA256SUMS-v1.1.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -29,7 +29,7 @@ Running dozens of dev toolchains, local proxy bridges, background services, and 
 - **Zero-wear storage optimization**: 4-zone interleaved AutoGC scheduling and `< 0.1 ms` NTFS USN Change Journal cursors skip clean volumes, while `ComputeGuard` yields to batteries, fullscreen apps, and warm NVMe drives.
 - **Silent Dual-IL background daemons**: Windowless Medium-IL `maintd-user.exe` and optional High-IL `maintd-sys.exe` replace flashing console windows and ad-hoc UAC prompts.
 - **Supervised companions & declarative network stacks**: Host user-scope services in `third-party-extensions.json` with HTTP/JSON liveness probes, debounced hot-reload, TTL pauses, isolated `EXT` logs, and compiled `.pbprofile` routing with process aliases.
-- **AI-native MCP 2.0 & Open Telemetry Bus**: Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full`), a 7-config JSON-Pointer overlay plane, lossless SQLite FTS5 + `.maintpack` session vaults, and headless CloudEvents / OpenMetrics / OTLP / SSE streams.
+- **AI-native MCP 2.0 & Open Telemetry Bus**: Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full`), a 9-config JSON-Pointer overlay plane with `config doctor`, lossless SQLite FTS5 + `.maintpack` session vaults, and headless CloudEvents / OpenMetrics / OTLP / SSE streams.
 
 If you run a single stock Windows VM with no background agents, heavy build caches, or proxy routing, Windows built-in maintenance is plenty. If your workstation runs AI agents and dev toolchains all day, Maint keeps the host fast, observable, and safe to automate.
 
@@ -37,9 +37,9 @@ If you run a single stock Windows VM with no background agents, heavy build cach
 
 ## Quick start
 
-**1 · Download** [`maint-v1.0.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/maint-v1.0.0-win64.zip) and [`SHA256SUMS-v1.0.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/SHA256SUMS-v1.0.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
+**1 · Download** [`maint-v1.1.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-win64.zip) and [`SHA256SUMS-v1.1.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/SHA256SUMS-v1.1.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
 
-<sub>Verify SLSA provenance with `gh attestation verify maint-v1.0.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
+<sub>Verify SLSA provenance with `gh attestation verify maint-v1.1.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
 
 **2 · Discover your workstation** cleanly (read-only; modifies nothing outside `<MAINT_HOME>`):
 
@@ -95,7 +95,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 .\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe compat gate --format json
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.0.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.1.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 </details>
@@ -190,7 +190,7 @@ Maint ships with `network_profile.enabled = false` (`neutral`) and never hijacks
 Every capability is exposed with strict JSON schemas, token-compact reporting, and zero in-kernel UI rendering.
 
 - **Dynamic stdio MCP 2.0 (`maint mcp-serve`)**: Negotiates protocol `2025-11-25` across `core`, `standard`, and `full` profiles with `outputSchema`, `structuredContent`, and `resources/subscribe`. All mutations require `expose_mutation_tools = true`, default to `dryRun: true`, and demand `approve: true`.
-- **7-config overlay control plane (`maint config` / `maint_config`)**: Patches `policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, and `elevation_registry` via RFC 6901 JSON Pointers into `.local.json` overlays while locking `protected_prefixes` and safety ceilings.
+- **9-config overlay control plane (`maint config` / `maint_config`)**: Patches `policy`, `logging_policy`, `ports`, `dns_doh`, `network_stacks`, `agent_catalog`, `governance_matrix`, `elevation_registry`, and Medium-IL `third_party_extensions` via RFC 6901 JSON Pointers, isolates `.bak` snapshots in `<out_dir>\backups\config\`, audits/heals config clutter via `config doctor`, extracts 17 deep host pointers via `split-local`, and locks `protected_prefixes` and safety ceilings.
 - **Headless Open Bus**: Exposes optional loopback HTTP/1.1 (`/v1/telemetry/*`, `/metrics`, `/v1/otlp/*`, `/v1/logs/health`, `/v1/reports/*`), WHATWG SSE (`?types=`, `Last-Event-ID`, per-boot Bearer token), and SDDL Named Pipe (`\\.\pipe\MaintTelemetryV1`) backed by CloudEvents v1.0 and `LoggingPolicy` v4.
 - **4-tier AI session vault (`maint-sessions`)**: Redacts credentials, indexes transcripts in SQLite FTS5 (`usage-ledger.sqlite` + `api_calls_rollups`), and seals cold archives into FastCDC + trained Zstd `.maintpack` vaults with SHA-256 rollback.
 
@@ -238,6 +238,6 @@ See [`docs/benchmarking.md`](docs/benchmarking.md) for all 33 metrics and statis
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | **Dual-IL, NT/MFT/USN, WOF, VHDX, `icu.dll` & SIMD Internals** ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | **CLI, Open Bus, MCP 2.0 Schemas & 22 `CON-*` Constraints** ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
 | [`docs/compat-policy.md`](docs/compat-policy.md) · [`docs/benchmarking.md`](docs/benchmarking.md) | **`v1.0.0` CompatGate Ratchet & 3-Layer SLA Benchmarking** ([兼容性](docs/compat-policy.zh-CN.md) · [基准指南](docs/benchmarking.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | **Architecture Evolution Chronicle (`v0.1.0 – v1.0.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | **Architecture Evolution Chronicle (`v0.1.0 – v1.1.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **Bilingual Release Notes & History** |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`SUPPORT.md`](SUPPORT.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | **Contributor Gates, Security Boundaries & Community Support** ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md) · [支持与交流](SUPPORT.zh-CN.md)) |

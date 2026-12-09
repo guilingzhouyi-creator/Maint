@@ -13,7 +13,7 @@
 
 **[文档中心](docs/README.zh-CN.md)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; **[Agent 导读](docs/agent-guide.zh-CN.md)** &nbsp;·&nbsp; **[安全策略](SECURITY.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
-<sub>最后验证：2026-12-09（`v1.0.0`）· 最新发布：[`v1.0.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.0.0) · [下载 `maint-v1.0.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/maint-v1.0.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/SHA256SUMS-v1.0.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/maint-v1.0.0-sbom.cdx.json)</sub>
+<sub>最后验证：2026-12-09（`v1.1.0`）· 最新发布：[`v1.1.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.1.0) · [下载 `maint-v1.1.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/SHA256SUMS-v1.1.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -29,7 +29,7 @@
 - **不伤盘、不抢算力的自动回收**：4-Zone 轮巡 AutoGC + `< 0.1 ms` NTFS USN 脏游标直接跳过干净分区；电池供电、全屏前台运行或 NVMe 偏热时由 `ComputeGuard` 自动让路。
 - **静默双权限后台守护**：无控制台窗口的 Medium-IL `maintd-user.exe` 与可选 High-IL `maintd-sys.exe` 严守权限边界，彻底告别定时任务弹窗与频繁 UAC 打断。
 - **第三方伴生托管与声明式网络栈**：在 `third-party-extensions.json` 安全托管用户态伴生服务，自带 HTTP/JSON 语义探针、防抖热重载、TTL 暂停标记与独立 `EXT` 日志；支持按进程别名隔离并编排 `.pbprofile` 网络策略。
-- **Agent 原生 MCP 2.0 与无头遥测总线**：内置冷启动 stdio `maint mcp-serve`（`Core` / `Standard` / `Full`）、7 配置 JSON-Pointer 覆盖面、SQLite FTS5 + `.maintpack` 无损会话金库，以及标准 CloudEvents / OpenMetrics / OTLP / SSE 数据流。
+- **Agent 原生 MCP 2.0 与无头遥测总线**：内置冷启动 stdio `maint mcp-serve`（`Core` / `Standard` / `Full`）、9 配置 JSON-Pointer 覆盖面与 `config doctor`、SQLite FTS5 + `.maintpack` 无损会话金库，以及标准 CloudEvents / OpenMetrics / OTLP / SSE 数据流。
 
 如果你只用一台轻度办公、不跑构建缓存也不开 AI Agent 的原生 Windows 虚拟机，系统自带的存储感知就已经够用。如果你把 Windows 当作主力开发机与本地 AI 工作站，Maint 会让这台机器长期保持干净、可控、可被 Agent 安全协同。
 
@@ -37,9 +37,9 @@
 
 ## 快速开始
 
-**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v1.0.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/maint-v1.0.0-win64.zip) 与 [`SHA256SUMS-v1.0.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.0.0/SHA256SUMS-v1.0.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
+**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v1.1.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-win64.zip) 与 [`SHA256SUMS-v1.1.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/SHA256SUMS-v1.1.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
 
-<sub>可用 `gh attestation verify maint-v1.0.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
+<sub>可用 `gh attestation verify maint-v1.1.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
 
 **2 · 探测本机画像**（纯只读，不会改动 `<MAINT_HOME>` 之外的任何系统设置）：
 
@@ -95,7 +95,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 .\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe compat gate --format json
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.0.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.1.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 </details>
@@ -190,7 +190,7 @@ Maint 默认严守中立（`network_profile.enabled = false`），绝不擅自�
 面向自动化与多客户端协作设计，内核严格保持零 UI / 零 SVG 渲染：
 
 - **动态裁剪 stdio MCP 2.0（`maint mcp-serve`）**：支持 `2025-11-25` 协议与 `core`/`standard`/`full` 档案，声明强类型 `outputSchema`、`structuredContent` 与 `resources/subscribe`；所有变更默认 `dryRun: true` 且须同时开启 `expose_mutation_tools = true` 与 `approve: true`。
-- **7 配置覆盖控制面（`maint config` / `maint_config`）**：通过 RFC 6901 JSON Pointer 统一管理 `policy`、`logging_policy`、`ports`、`dns_doh`、`agent_catalog`、`governance_matrix` 与 `elevation_registry` 的 `.local.json` 覆盖层，保护前缀与安全下限始终锁定不可削弱。
+- **9 配置覆盖控制面（`maint config` / `maint_config`）**：通过 RFC 6901 JSON Pointer 统一管理 `policy`、`logging_policy`、`ports`、`dns_doh`、`network_stacks`、`agent_catalog`、`governance_matrix`、`elevation_registry` 与用户态 `third_party_extensions`，回滚备份隔离存于 `<out_dir>\backups\config\`，配套 `config doctor` 自检与 17 项嵌套 `split-local` 抽离，保护前缀与安全下限始终锁定不可削弱。
 - **无头开放数据总线**：按需提供回环 HTTP/1.1（`/v1/telemetry/*`、`/metrics`、`/v1/otlp/*`、`/v1/logs/health`、`/v1/reports/*`）、WHATWG SSE（支持 `?types=`、`Last-Event-ID` 与每启动轮换 Bearer Token）及 SDDL 命名管道 `\\.\pipe\MaintTelemetryV1`。
 - **四级无损 AI 会话金库（`maint-sessions`）**：自动脱敏凭证、写入 SQLite WAL + FTS5 台账（`usage-ledger.sqlite` + 无损 `api_calls_rollups`），并将冷会话归档为 FastCDC + 训练 Zstd 字典的 `.maintpack` 金库（支持 SHA-256 一键还原）。
 
@@ -238,6 +238,6 @@ Maint 默认严守中立（`network_profile.enabled = false`），绝不擅自�
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Dual-IL、NT/MFT/USN、WOF、VHDX、`icu.dll` 与 SIMD 内核细节**（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **CLI 全表、开放总线、MCP 2.0 与 22 条 `CON-*` 治理规则**（[English](docs/agent-telemetry-contract.md)） |
 | [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) · [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | **`v1.0.0` 兼容性棘轮门禁与三层 SLA 基准体系**（[Compat](docs/compat-policy.md) · [Benchmark](docs/benchmarking.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整架构演进编年史（`v0.1.0 – v1.0.0`）**（[English](docs/evolution-and-architecture.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整架构演进编年史（`v0.1.0 – v1.1.0`）**（[English](docs/evolution-and-architecture.md)） |
 | [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) · [`CHANGELOG.md`](CHANGELOG.md) | **中英双语发版日志与变更记录** |
 | [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) · [`SUPPORT.zh-CN.md`](SUPPORT.zh-CN.md) · [`CODE_OF_CONDUCT.zh-CN.md`](CODE_OF_CONDUCT.zh-CN.md) | **贡献红线、安全边界、社区支持与行为准则**（[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support](SUPPORT.md)） |

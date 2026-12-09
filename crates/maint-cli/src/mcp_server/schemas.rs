@@ -355,12 +355,13 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                 "get",
                 "validate",
                 "schema",
+                "doctor",
                 "set",
                 "patch",
                 "reset_overlay"
             ])
         } else {
-            json!(["inventory", "get", "validate", "schema"])
+            json!(["inventory", "get", "validate", "schema", "doctor"])
         };
         let config_annotations = if ctx.expose_mutations {
             annotations_mut(false, true)
@@ -370,7 +371,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
         tools.push(json!({
             "name": "maint_config",
             "title": "Inspect & Patch Maint Configuration",
-            "description": "Unified configuration control plane across all 7 Maint config files (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`). Supports `inventory`, `get`, `validate`, `schema`, and (when `expose_mutation_tools=true` + `dryRun=false, approve=true`) `.local.json` `patch`/`set`/`reset_overlay` with immutable protected-prefix guards and daemon hot-reload.",
+            "description": "Unified configuration control plane across all 9 Maint config files (`policy`, `logging_policy`, `ports`, `dns_doh`, `network_stacks`, `agent_catalog`, `governance_matrix`, `elevation_registry`, `third_party_extensions`). Supports `inventory`, `get`, `validate`, `schema`, `doctor`, and (when `expose_mutation_tools=true` + `dryRun=false, approve=true`) `.local.json` `patch`/`set`/`reset_overlay`/`doctor(fix=true)` with immutable protected-prefix guards and daemon hot-reload.",
             "annotations": config_annotations,
             "inputSchema": {
                 "type": "object",
@@ -387,9 +388,11 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                             "logging_policy",
                             "ports",
                             "dns_doh",
+                            "network_stacks",
                             "agent_catalog",
                             "governance_matrix",
-                            "elevation_registry"
+                            "elevation_registry",
+                            "third_party_extensions"
                         ]
                     },
                     "pointer": { "type": "string" },
@@ -399,6 +402,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "default": "effective"
                     },
                     "value": {},
+                    "fix": { "type": "boolean", "default": false },
                     "mergeObjects": { "type": "boolean", "default": true },
                     "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
                     "approve": { "type": "boolean", "default": false }
@@ -683,14 +687,16 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
 pub(super) fn resource_defs(ctx: &McpExposureContext) -> Value {
     let mut res = vec![
         json!({ "uri": "maint://config/capabilities", "name": "capabilities", "title": "Host Capabilities & Tool Cache Paths", "mimeType": "application/json" }),
-        json!({ "uri": "maint://config/catalog", "name": "config_catalog", "title": "Universal 7-Target Configuration Inventory & Hashes", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/catalog", "name": "config_catalog", "title": "Universal 9-Target Configuration Inventory & Hashes", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/policy", "name": "config_policy", "title": "Config Target: policy.json (+ policy.local.json)", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/logging_policy", "name": "config_logging_policy", "title": "Config Target: logging-policy.json", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/ports", "name": "config_ports", "title": "Config Target: ports.json", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/dns_doh", "name": "config_dns_doh", "title": "Config Target: dns-doh-config.json", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/target/network_stacks", "name": "config_network_stacks", "title": "Config Target: network-stacks.json (+ network-stacks.local.json)", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/agent_catalog", "name": "config_agent_catalog", "title": "Config Target: agent-catalog.json", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/governance_matrix", "name": "config_governance_matrix", "title": "Config Target: governance-matrix.json", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/target/elevation_registry", "name": "config_elevation_registry", "title": "Config Target: elevation-registry.json", "mimeType": "application/json" }),
+        json!({ "uri": "maint://config/target/third_party_extensions", "name": "config_third_party_extensions", "title": "Config Target: third-party-extensions.json (Medium-IL User Scope)", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/zones", "name": "recognition_zones", "title": "Effective Recognition Zones Registry", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/rules", "name": "cleanup_rules", "title": "Effective Probe & Cleanup Rules Registry", "mimeType": "application/json" }),
         json!({ "uri": "maint://config/extensions", "name": "extensions_registry", "title": "Agent Adapters, Optional Components & Custom Measures", "mimeType": "application/json" }),

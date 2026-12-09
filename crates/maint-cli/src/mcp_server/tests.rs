@@ -904,7 +904,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             .and_then(|v| v.pointer("/result/structuredContent/targets"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
-        7
+        9
     );
 
     let mut subs = BTreeSet::new();

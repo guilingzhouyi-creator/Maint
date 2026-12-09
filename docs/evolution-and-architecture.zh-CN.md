@@ -1,8 +1,8 @@
-# 架构与工程演进编年史（`v0.1.0 → v1.0.0`）
+# 架构与工程演进编年史（`v0.1.0 → v1.1.0`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-09（`v1.1.0`）
 >
 > 记录 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，演进为零兼容壳、Dual-IL 双权限隔离、第三方伴生托管与声明式网络栈、`v1.0.0-clean-contract` 纯净契约系统内核。
 
@@ -22,8 +22,9 @@ flowchart TB
     P43["8 · 开放遥测内核与静默 AutoGC (v0.20.0)<br/>CompatGate 清理门禁 + ReFS/NTFS 静默 AutoGC 与寿命预测<br/>无头 CloudEvents/OpenMetrics/OTLP/SSE/命名管道 + 7 配置统一控制面"]
     P48["9 · 纯净化架构与开放总线 (v0.21.0 – v0.28.0)<br/>COM 任务生命周期 + 伴生防抖 + LoggingPolicy v4 + Open Bus SSE<br/>ProcessTableSoA (-50% 延迟) + MDED05 + 零兼容壳 (T1–T4 = 0)"]
     P49["10 · 伴生托管、网络栈与 1.0.0 纯净契约 (v0.29.0 – v1.0.0)<br/>独立 maint-sessions + Medium-IL 伴生与 EXT 日志隔离<br/>声明式网络栈与进程别名 + maintd-sys 拆分 + v1.0.0-clean-contract"]
+    P50["11 · 九配置统一控制面与自愈配置治理 (v1.1.0)<br/>9 目标 maint_config + DoH/Ports 单一真源 + ports.local 热重载<br/>config doctor 自检修复 + 17 项深度 split-local + 独立配置备份区"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50
 ```
 
 ### 七大 Workspace Crate 边界分层
@@ -174,6 +175,15 @@ flowchart TB
    - 新增声明式 `network_stacks`（`maint net-stacks` / `maint_net_config`）、带 `.base`/`.lkg` 回滚快照的 `.pbprofile` 编译、SHA-256 NTFS 硬链接进程别名（`ensure_process_aliases`）、`CompanionSpawnEnv` 注入以及 High-IL `.pbprofile` SHA-256 热重载感知。
    - 完成 `maintd-sys` 模块化拆分（`cli`/`state`/`rescue`/`main`），补齐互斥日志轮转（`append_rotating_component_lines_locked`），移除 `maint_analytics::maint_sessions` 通配重导出并清零全部 CLI/Serde 别名与 JSON 双读回退（`v1.0.0-clean-contract`），同步推进 `for_each_any_log_line` 流式读取、`FlexOptF64Visitor`、`VOLUME_SERIAL_CACHE` 与 SQLite `prepare_cached` 复用。
 
+### 11 · 九配置统一控制面与配置自愈治理（`v1.1.0`）
+
+1. **9 目标控制面补盲与网络配置单一真源**：
+   - 将 `ConfigTargetKind`（`maint config` / MCP `maint_config`）从 7 项扩展至 **9 项**，完整纳入 `network_stacks` 与 Medium-IL 用户态 `third_party_extensions`（延续 `maintd-sys` 绝不读取用户态目录的安全隔离边界）。
+   - 剥离运行态代理目录 `resolved_proxy_setup_dir[_in]`（`proxy_root\setup`）与声明式配置路径 `Policy::resolved_ports_config_path_in`、`Policy::resolved_doh_config_path_in` 的历史耦合，消除 `maint-core`、`maint-win32::doh`、`maint-analytics`、`maintd-user`、`maintd-sys` 与 `maint-cli` 中 DoH 三路探测分叉；同步将 `ports.local.json` 与 `network-stacks(.local).json` 纳入 `ports_file_sig` / `aux_configs_sig` 热重载签名。
+2. **Schema 去重、备份隔离与 `config doctor`**：
+   - 清理 `LoggingPolicy` 中失效/影子字段 `log_dir`、`report_dir`、`incident_dir` 与 `runtime_trend_max_rows`，保留真实生效的 `rollback_backup_keep_days`，默认目录改由 `OutPaths` / `resolve_out_dir_from_home` 统一推导。
+   - 所有配置备份统一落入 `<out_dir>\backups\config\`（`OutPaths::config_backups_dir`），将 `split-local` 升级为 17 项嵌套主机 Pointer 规则，提取共享的高权限 `uac-batch` 回退器 `commit_high_il_file_ops`，并新增 `maint config doctor [--fix --approve]` 与 MCP `maint_config(action: "doctor")`。
+
 ---
 
 ## 演进节点总览表
@@ -190,6 +200,7 @@ flowchart TB
 | 8 · 开放遥测与静默 AutoGC | `v0.20.0` | `CompatGate`（`T1–T4`）、`maint migrate` 过渡、`RefsDirWatcher` + `GcRootsIndex`、`telemetry_digest`、CloudEvents/OpenMetrics/OTLP/SSE/命名管道、7 配置 `maint_config` | 基线洁净迁移；无 UI 锁定；233+ 项工作区 nextest 全绿 |
 | 9 · 纯净化与开放总线 | `v0.21.0–v0.28.0` | COM 任务生命周期、伴生防抖、`api_calls_rollups`、Open Bus HTTP/SSE、`LoggingPolicy` v4、`ProcessTableSoA`、`MDED05`、聚合 `maint_inspect`、零兼容壳（`T1–T4=0`）、Win32 `offset_of!` 守卫 | `snapshot_processes_soa` `-50.4%`（`2.47 ms`）；`maint.exe` `-6.5%`；323+ 工作区测试 + SLSA 发版 |
 | 10 · 纯净 `1.0.0` 契约 | `v0.29.0–v1.0.0` | `maint-sessions` 独立、Medium-IL 伴生 + `EXT` 日志、`network_stacks` + SHA-256 别名、`maintd-sys` 拆分、流式日志与 `v1.0.0-clean-contract`（全零别名/双读） | `memcache_3072_report_build` `3.59 ms`；`usage_ledger_idempotent_reingest_1k` `188.55 us`；`maintd-sys` `2.44 MiB`；337 项工作区测试 |
+| 11 · 九配置统一治理 | `v1.1.0` | `9` 目标 `maint_config`、`ports`/`dns-doh` 单路径 SSOT 与 `ports.local` 热重载、影子字段清理、独立配置备份区、17 项嵌套 `split-local` 与 `config doctor` 自检 | 消除配置多目录分叉与孤立 `.bak`；`config doctor` 支持 High-IL UAC 自愈；340+ 项工作区校验全绿 |
 
 ## 不可退化的五大核心架构不变式
 

@@ -164,6 +164,8 @@ pub(crate) struct DaemonBootstrapConfig {
     pub cfg_generation: u64,
     pub setup_dir: PathBuf,
     pub archive_dir: PathBuf,
+    pub ports_path: PathBuf,
+    pub root_dir_override: bool,
     pub tz_log: PathBuf,
     pub ports_sig: u128,
     pub aux_sig: u128,
@@ -190,16 +192,22 @@ impl DaemonBootstrapConfig {
             .clone()
             .unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)));
         let proxy_paths = ProxySetupPaths::new(&root);
-        let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
+        let root_dir_override = args.root_dir.is_some();
+        let setup_dir = if root_dir_override {
             proxy_paths.setup_dir()
         } else {
-            policy.resolved_proxy_setup_dir()
+            policy.resolved_proxy_setup_dir_in(main_dir)
         };
         let archive_dir = setup_dir.join(DIR_ARCHIVE);
+        let ports_path = if root_dir_override {
+            setup_dir.join(FILE_PORTS_JSON)
+        } else {
+            policy.resolved_ports_config_path_in(main_dir)
+        };
         let tz_log = proxy_paths.timezone_cascade_log();
-        let ports_sig = ports_file_sig(&setup_dir);
+        let ports_sig = ports_file_sig(&ports_path);
         let aux_sig = maint_core::aux_configs_sig(main_dir, &setup_dir, &archive_dir);
-        let ports_cfg_opt = maint_core::cached_ports_config(&setup_dir.join(FILE_PORTS_JSON)).ok();
+        let ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
         let (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
             c.resolve_proxy_ports(
                 &policy.network_profile.upstream_role,
@@ -227,6 +235,8 @@ impl DaemonBootstrapConfig {
             cfg_generation,
             setup_dir,
             archive_dir,
+            ports_path,
+            root_dir_override,
             tz_log,
             ports_sig,
             aux_sig,
@@ -253,6 +263,8 @@ pub(crate) struct DaemonRuntimeState {
     pub out_dir: PathBuf,
     pub setup_dir: PathBuf,
     pub archive_dir: PathBuf,
+    pub ports_path: PathBuf,
+    pub root_dir_override: bool,
     pub tz_log: PathBuf,
     pub state_path: PathBuf,
     pub cascade_state_path: PathBuf,
@@ -540,6 +552,8 @@ impl DaemonRuntimeState {
             out_dir,
             setup_dir: boot.setup_dir,
             archive_dir: boot.archive_dir,
+            ports_path: boot.ports_path,
+            root_dir_override: boot.root_dir_override,
             tz_log: boot.tz_log,
             state_path,
             cascade_state_path,
@@ -690,8 +704,14 @@ impl DaemonRuntimeState {
         } else {
             global_policy_pool().snapshot_for(&self.main_dir)
         };
+        if !self.root_dir_override {
+            let next_ports_path = self.policy.resolved_ports_config_path_in(&self.main_dir);
+            if next_ports_path != self.ports_path {
+                self.ports_path = next_ports_path;
+            }
+        }
         let cur_ports_sig = if self.policy.hot_reload.watch_ports_json {
-            ports_file_sig(&self.setup_dir)
+            ports_file_sig(&self.ports_path)
         } else {
             self.ports_sig
         };
@@ -750,15 +770,14 @@ impl DaemonRuntimeState {
         if cur_aux_sig != self.aux_sig || explicit_reload {
             maint_core::invalidate_aux_config_caches(
                 &self.main_dir,
-                &self.setup_dir,
+                &self.ports_path,
                 &self.archive_dir,
             );
             self.aux_sig = cur_aux_sig;
             self.aux_generation = self.aux_generation.saturating_add(1);
         }
-        if cur_ports_sig != self.ports_sig {
-            self.ports_cfg_opt =
-                maint_core::cached_ports_config(&self.setup_dir.join(FILE_PORTS_JSON)).ok();
+        if cur_ports_sig != self.ports_sig || explicit_reload {
+            self.ports_cfg_opt = maint_core::cached_ports_config(&self.ports_path).ok();
             self.ports_sig = cur_ports_sig;
             self.ports_generation = self.ports_generation.saturating_add(1);
         }

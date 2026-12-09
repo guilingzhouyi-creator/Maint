@@ -120,9 +120,7 @@ pub fn verify_ports_contract_with_tcp(
     setup_dir: &Path,
     tcp_rows: &[TcpRow],
 ) -> Result<PortsVerifyReport> {
-    let cfg = maint_core::cached_ports_config(
-        &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
-    )?;
+    let cfg = maint_core::cached_ports_config(&super::common::resolve_ports_file_path(setup_dir))?;
     let mut checks = Vec::new();
     let mut push = |name: &str, ok: bool, detail: String| {
         checks.push(PortCheckItem {

@@ -1,7 +1,7 @@
 use super::common::{
     append_dns_log, delete_doh_well_known_server, ensure_doh_template, find_primary_adapter,
     remove_wsl_portproxy_with, resolve_wsl_portproxy_listen_port, test_dns_resolve_udp_or_os,
-    DnsAppliedState, DnsBaseline,
+    DnsAppliedState, DnsBaseline, DohPaths,
 };
 use crate::constants::{REG_TCPIP6_INTERFACES_PREFIX, REG_TCPIP_INTERFACES_PREFIX};
 use crate::network_win::{
@@ -53,14 +53,14 @@ impl Default for DohApplyOpts {
 
 /// Apply DoH resolver with baseline capture, RFC8484 preflight & auto-rollback under [`NetworkProfileCfg`].
 pub fn set_doh_resolver_with(
-    setup_dir: &Path,
-    archive_dir: &Path,
+    paths: &DohPaths<'_>,
     mut opts: DohApplyOpts,
     net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
+    let archive_dir = paths.archive_dir;
     let baseline_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_BASELINE_JSON);
     let applied_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_APPLIED_JSON);
-    let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    let config_file = paths.config_file;
     let flag_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_DISABLED_FLAG);
     let log_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_SWITCH_LOG);
     let _ = fs::create_dir_all(archive_dir);
@@ -230,7 +230,7 @@ pub fn set_doh_resolver_with(
         let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
     }
 
-    let prev_rot = maint_core::cached_doh_config(&config_file)
+    let prev_rot = maint_core::cached_doh_config(config_file)
         .ok()
         .map(|s| s.rotation.clone());
     let new_cfg = DnsDohConfig {
@@ -244,7 +244,10 @@ pub fn set_doh_resolver_with(
         rotation: prev_rot.unwrap_or_default(),
     };
     if let Ok(js) = serde_json::to_string_pretty(&new_cfg) {
-        let _ = write_atomic_utf8(&config_file, &format!("{js}\n"));
+        if let Some(parent) = config_file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = write_atomic_utf8(config_file, &format!("{js}\n"));
     }
     let _ = fs::remove_file(&flag_file);
 
@@ -254,8 +257,7 @@ pub fn set_doh_resolver_with(
         .all(|dom| test_dns_resolve_udp_or_os(&[opts.server.clone()], dom));
     if !ok {
         let _ = restore_dns_baseline_with(
-            setup_dir,
-            archive_dir,
+            paths,
             DohRestoreOpts {
                 quiet: opts.quiet,
                 full: false,
@@ -278,7 +280,13 @@ pub fn set_doh_resolver_with(
 }
 
 pub fn set_doh_resolver(setup_dir: &Path, archive_dir: &Path, opts: DohApplyOpts) -> Result<i32> {
-    set_doh_resolver_with(setup_dir, archive_dir, opts, &NetworkProfileCfg::default())
+    let ports_p = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
+    let doh_p = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    set_doh_resolver_with(
+        &DohPaths::with_files(setup_dir, archive_dir, &ports_p, &doh_p),
+        opts,
+        &NetworkProfileCfg::default(),
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -305,14 +313,15 @@ fn collect_static_ipv6_restore_servers(baseline: Option<&DnsBaseline>) -> Vec<St
 
 /// Restore OS DNS settings back to `dns-baseline.json` (or DHCP) and opt out cleanly under [`NetworkProfileCfg`].
 pub fn restore_dns_baseline_with(
-    setup_dir: &Path,
-    archive_dir: &Path,
+    paths: &DohPaths<'_>,
     opts: DohRestoreOpts,
     net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
+    let setup_dir = paths.setup_dir;
+    let archive_dir = paths.archive_dir;
     let baseline_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_BASELINE_JSON);
     let applied_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_APPLIED_JSON);
-    let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    let config_file = paths.config_file;
     let flag_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_DISABLED_FLAG);
     let wsl_flag_name = if net_cfg
         .supervisor_policy
@@ -384,7 +393,7 @@ pub fn restore_dns_baseline_with(
             }
         }
     }
-    if let Ok(cfg) = maint_core::cached_doh_config(&config_file) {
+    if let Ok(cfg) = maint_core::cached_doh_config(config_file) {
         for s in &cfg.rotation.sets {
             if !s.server.is_empty() {
                 servers.insert(s.server.clone());
@@ -415,10 +424,12 @@ pub fn restore_dns_baseline_with(
             true,
             false,
         );
-        if let Some(wsl_port) = resolve_wsl_portproxy_listen_port(setup_dir).or_else(|| {
-            archive_dir
-                .parent()
-                .and_then(resolve_wsl_portproxy_listen_port)
+        if let Some(wsl_port) = resolve_wsl_portproxy_listen_port(paths.ports_path).or_else(|| {
+            resolve_wsl_portproxy_listen_port(setup_dir).or_else(|| {
+                archive_dir
+                    .parent()
+                    .and_then(resolve_wsl_portproxy_listen_port)
+            })
         }) {
             let _ = remove_wsl_portproxy_with(wsl_port, &net_cfg.supervisor_policy);
         }
@@ -471,7 +482,13 @@ pub fn restore_dns_baseline(
     archive_dir: &Path,
     opts: DohRestoreOpts,
 ) -> Result<i32> {
-    restore_dns_baseline_with(setup_dir, archive_dir, opts, &NetworkProfileCfg::default())
+    let ports_p = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
+    let doh_p = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    restore_dns_baseline_with(
+        &DohPaths::with_files(setup_dir, archive_dir, &ports_p, &doh_p),
+        opts,
+        &NetworkProfileCfg::default(),
+    )
 }
 
 #[cfg(test)]

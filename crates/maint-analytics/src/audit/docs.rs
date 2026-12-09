@@ -110,7 +110,15 @@ fn check_prose_density(text: &str) -> (f64, f64, usize) {
 
 /// Complete doc checker matching `setup\tools\verify-docs.ps1` across encoding, budgets, dates, density, placeholders, links, and history anchors.
 pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result<DocsVerifyReport> {
-    let ports_path = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
+    let policy_ports = main_dir.and_then(|md| {
+        maint_core::global_policy_pool()
+            .snapshot_for(md)
+            .ok()
+            .map(|s| s.policy.resolved_ports_config_path_in(md))
+            .filter(|p| p.is_file())
+    });
+    let ports_path = policy_ports
+        .unwrap_or_else(|| setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON));
     let retired_ports: Vec<u16> = if ports_path.is_file() {
         cached_ports_config(&ports_path)
             .map(|p| p.retired.iter().map(|r| r.port).collect())

@@ -44,10 +44,10 @@ pub use daemon_rt::{
 };
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
-    ensure_doh_tick_with, remove_wsl_portproxy, remove_wsl_portproxy_with,
+    ensure_doh_tick_with, remove_wsl_portproxy, remove_wsl_portproxy_with, resolve_ports_file_path,
     resolve_wsl_portproxy_listen_port, restore_dns_baseline, restore_dns_baseline_with,
     set_doh_resolver, set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohGuardReport,
-    DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
+    DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
 pub use dxgi_gpu::query_video_adapters_fast;
 pub use event_ring::{

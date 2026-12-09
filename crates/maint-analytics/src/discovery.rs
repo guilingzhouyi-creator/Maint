@@ -173,20 +173,15 @@ pub fn probe_capabilities(
     };
 
     let procs_soa = snapshot_processes_soa();
-    let setup_dir_opt = policy
+    let ports_path_opt = policy
         .as_ref()
-        .filter(|p| {
-            !p.network_ssot_path.trim().is_empty()
-                || !p.network_profile.proxy_root.trim().is_empty()
-        })
-        .map(|p| p.resolved_proxy_setup_dir_in(&res.main_dir))
+        .map(|p| p.resolved_ports_config_path_in(&res.main_dir))
+        .filter(|p| p.is_file())
         .or_else(|| {
             let candidate = res.main_dir.join("config").join("ports.json");
-            candidate.is_file().then(|| res.main_dir.join("config"))
+            candidate.is_file().then_some(candidate)
         });
-    let ports_present = setup_dir_opt
-        .as_ref()
-        .is_some_and(|d| d.join("ports.json").is_file());
+    let ports_present = ports_path_opt.as_ref().is_some_and(|p| p.is_file());
     let bridge_present = policy.as_ref().is_some_and(|pol| {
         let sdir = pol.resolved_proxy_setup_dir();
         let root_d = sdir.parent().unwrap_or(&sdir);
@@ -229,10 +224,10 @@ pub fn probe_capabilities(
             .zip(procs_soa.names.iter().map(|n| n.as_str())),
         &tcp_rows,
     );
-    let ports_cfg_opt = setup_dir_opt
-        .as_ref()
-        .filter(|d| d.join("ports.json").is_file())
-        .and_then(|d| maint_core::cached_ports_config(&d.join("ports.json")).ok());
+    let ports_cfg_opt = ports_path_opt
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| maint_core::cached_ports_config(p).ok());
     let port_map = maint_core::NormalizedPortMap::from_ports_and_observed(
         ports_cfg_opt.as_deref(),
         &discovered_listeners,

@@ -244,13 +244,10 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
         .force_reload(main_dir)?
         .policy;
     pol.validate()?;
-    let setup_dir = if pol.network_ssot_path.trim().is_empty() {
-        maint_core::ProxySetupPaths::new(main_dir).setup_dir()
-    } else {
-        pol.resolved_proxy_setup_dir()
-    };
+    let setup_dir = pol.resolved_proxy_setup_dir_in(main_dir);
+    let ports_path = pol.resolved_ports_config_path_in(main_dir);
     let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
-    maint_core::invalidate_aux_config_caches(main_dir, &setup_dir, &archive_dir);
+    maint_core::invalidate_aux_config_caches(main_dir, &ports_path, &archive_dir);
 
     let outp = maint_core::OutPaths::new(out_dir);
     let sys_state_path = outp.daemon_sys_state();

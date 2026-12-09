@@ -7,6 +7,21 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Unified 9-Target Config Control Plane & Self-Healing `config doctor` (`maint-core`, `maint-cli`)**:
+  - Expanded `ConfigTargetKind` (`maint config` CLI and MCP `maint_config`) from 7 to **9** targets by adding `network_stacks` (`<MAINT_HOME>\config\network-stacks(.local).json`) and Medium-IL user-scoped `third_party_extensions` (`<out_dir>\config\third-party-extensions.json`, preserving strict High-IL isolation).
+  - Added `maint config doctor [--fix --approve]` (`ops_config_doctor.rs`) and MCP `maint_config(action: "doctor")` to detect and auto-remediate stale `*.bak`/sync temps inside `config\`, deprecated logging shadow fields, equivalent redundant `.local.json` overlay entries, base `policy.json` host pointer leaks, legacy root `service.log` clutter, and split DoH/ports SSOT drift with shared High-IL `uac-batch` fallback (`commit_high_il_file_ops`).
+  - Added `OutPaths::config_backups_dir()` (`<out_dir>\backups\config\`) with bounded 24-snapshot retention so config edits no longer leave `*.bak` files inside `<MAINT_HOME>\config\`.
+
+### Changed
+- **Single-Path `ports` / `dns-doh-config` SSOT & Hot-Reload Completeness (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`, `maintd-user`, `maintd-sys`)**:
+  - Decoupled runtime proxy workspace resolution (`Policy::resolved_proxy_setup_dir[_in]` anchored on `network_profile.proxy_root`) from declarative config SSOT helpers (`Policy::resolved_ports_config_path[_in]`, `Policy::resolved_doh_config_path_in`), eliminating legacy 3-way `dns-doh-config.json` path guesswork across Win32 DoH guards/resolvers, network audits, `maint doh apply`, and both daemons.
+  - Extended `ports_file_sig` to hash both `ports.json` and `ports.local.json`, and updated `aux_configs_sig` to monitor `network-stacks(.local).json` and canonical `dns-doh-config(.local).json`.
+  - Retired ignored/shadow `LoggingPolicy` fields (`logDir`, `reportDir`, `incidentDir`, `runtimeTrendMaxRows`) while deriving default directories cleanly from `OutPaths`, and upgraded `config split-local` to extract 17 top-level and nested host-local JSON pointers.
+
+### Documentation
+- Updated `AGENTS.md`, `README.{md,zh-CN.md}`, `docs/README.{md,zh-CN.md}`, `docs/agent-guide.{md,zh-CN.md}`, `docs/agent-telemetry-contract.{md,zh-CN.md}`, `docs/config-driven-architecture.{md,zh-CN.md}`, and `docs/evolution-and-architecture.{md,zh-CN.md}` to reflect the 9-target config plane, `config doctor`, `<out_dir>\backups\config\`, and `v1.1.0` contract details.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

@@ -78,19 +78,18 @@ pub(super) fn noise_context_rx() -> &'static Regex {
 
 pub(super) fn resolve_log_dirs(
     out_dir: Option<&Path>,
-    cfg: &LoggingPolicy,
+    _cfg: &LoggingPolicy,
 ) -> (PathBuf, PathBuf, PathBuf) {
-    match out_dir {
-        Some(base) => {
-            let op = maint_core::OutPaths::new(base);
-            (op.logs_dir(), op.reports_dir(), op.incidents_dir())
-        }
-        None => (
-            PathBuf::from(expand_env_vars(&cfg.log_dir)),
-            PathBuf::from(expand_env_vars(&cfg.report_dir)),
-            PathBuf::from(expand_env_vars(&cfg.incident_dir)),
-        ),
-    }
+    let base = out_dir.map_or_else(
+        || {
+            PathBuf::from(expand_env_vars(
+                maint_core::config::catalog::DEFAULT_OUT_DIR,
+            ))
+        },
+        Path::to_path_buf,
+    );
+    let op = maint_core::OutPaths::new(&base);
+    (op.logs_dir(), op.reports_dir(), op.incidents_dir())
 }
 
 pub(super) fn compile_opt_regex(raw: &str) -> Option<Arc<Regex>> {

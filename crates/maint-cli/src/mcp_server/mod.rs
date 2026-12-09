@@ -200,7 +200,7 @@ fn compute_exposure_context(
     let pol = cached_policy_or_default(main_dir);
     let profile = profile_override
         .unwrap_or_else(|| McpExposureProfile::from_str_opt(Some(&pol.mcp.profile)));
-    let ports_file = pol.resolved_proxy_setup_dir_in(main_dir).join("ports.json");
+    let ports_file = pol.resolved_ports_config_path_in(main_dir);
     let proxy_configured = pol.network_profile.enabled && ports_file.is_file();
     let prod_initialized = main_dir.join("config").join("policy.json").is_file()
         || main_dir

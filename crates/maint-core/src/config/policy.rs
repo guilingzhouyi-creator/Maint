@@ -1107,9 +1107,13 @@ impl Policy {
         }
     }
 
-    /// Resolve configured `network_ssot_path` parent setup dir or `network_profile.proxy_root\setup`.
+    /// Resolve runtime proxy setup workspace (`network_profile.proxy_root\setup` when set, else `network_ssot_path` parent).
     #[must_use]
     pub fn resolved_proxy_setup_dir(&self) -> PathBuf {
+        let root_raw = self.network_profile.proxy_root.trim();
+        if !root_raw.is_empty() {
+            return PathBuf::from(expand_env_vars(root_raw)).join("setup");
+        }
         let ssot = self.network_ssot_path.trim();
         if !ssot.is_empty() {
             let p = PathBuf::from(expand_env_vars(ssot));
@@ -1119,12 +1123,22 @@ impl Policy {
                 }
             }
         }
-        PathBuf::from(expand_env_vars(&self.network_profile.proxy_root)).join("setup")
+        PathBuf::from(expand_env_vars(DEFAULT_PROXYPAIR_DIR)).join("setup")
     }
 
-    /// Resolve setup dir relative to `main_dir` when `network_ssot_path` or `proxy_root` is relative.
+    /// Resolve runtime proxy setup workspace relative to `main_dir`.
     #[must_use]
     pub fn resolved_proxy_setup_dir_in(&self, main_dir: &Path) -> PathBuf {
+        let root_raw = self.network_profile.proxy_root.trim();
+        if !root_raw.is_empty() {
+            let root_p = PathBuf::from(expand_env_vars(root_raw));
+            let abs_root = if root_p.is_absolute() {
+                root_p
+            } else {
+                main_dir.join(root_p)
+            };
+            return abs_root.join("setup");
+        }
         let ssot = self.network_ssot_path.trim();
         if !ssot.is_empty() {
             let p = PathBuf::from(expand_env_vars(ssot));
@@ -1135,17 +1149,53 @@ impl Policy {
                 }
             }
         }
-        let root_raw = self.network_profile.proxy_root.trim();
-        if root_raw.is_empty() {
-            return main_dir.join("config");
+        main_dir.join("config")
+    }
+
+    /// Resolve the canonical `ports.json` SSOT path (`network_ssot_path` or `<main_dir>\config\ports.json`).
+    #[must_use]
+    pub fn resolved_ports_config_path_in(&self, main_dir: &Path) -> PathBuf {
+        let ssot = self.network_ssot_path.trim();
+        if !ssot.is_empty() {
+            let p = PathBuf::from(expand_env_vars(ssot));
+            return if p.is_absolute() || main_dir.as_os_str().is_empty() {
+                p
+            } else {
+                main_dir.join(p)
+            };
         }
-        let root_p = PathBuf::from(expand_env_vars(root_raw));
-        let abs_root = if root_p.is_absolute() {
-            root_p
-        } else {
-            main_dir.join(root_p)
-        };
-        abs_root.join("setup")
+        if !main_dir.as_os_str().is_empty() {
+            return crate::config::catalog::HomePaths::new(main_dir).ports_config();
+        }
+        self.resolved_proxy_setup_dir()
+            .join(crate::config::catalog::FILE_PORTS_JSON)
+    }
+
+    /// Resolve the canonical `ports.json` SSOT path without an explicit home dir.
+    #[must_use]
+    pub fn resolved_ports_config_path(&self) -> PathBuf {
+        let ssot = self.network_ssot_path.trim();
+        if !ssot.is_empty() {
+            let p = PathBuf::from(expand_env_vars(ssot));
+            if p.is_absolute() {
+                return p;
+            }
+            return crate::discovery::resolve_maint_home(None, None)
+                .main_dir
+                .join(&p);
+        }
+        self.resolved_proxy_setup_dir()
+            .join(crate::config::catalog::FILE_PORTS_JSON)
+    }
+
+    /// Resolve the canonical `dns-doh-config.json` SSOT path under `<main_dir>\config\`.
+    #[must_use]
+    pub fn resolved_doh_config_path_in(&self, main_dir: &Path) -> PathBuf {
+        if !main_dir.as_os_str().is_empty() {
+            return crate::config::catalog::HomePaths::new(main_dir).dns_doh_config();
+        }
+        self.resolved_proxy_setup_dir()
+            .join(crate::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG)
     }
 
     /// Whether the memory bridge hook is active (`memory_bridge.enabled`).

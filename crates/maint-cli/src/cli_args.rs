@@ -531,7 +531,7 @@ pub(crate) enum Cmd {
         #[arg(long)]
         push: bool,
     },
-    /// Inspect, schema-check, patch (`.local.json`), and reset all 7 Maint config targets (T1 gated)
+    /// Inspect, schema-check, patch (`.local.json`), diagnose, and reset all 9 Maint config targets (T1 gated)
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
@@ -1021,7 +1021,7 @@ pub(crate) enum ManualCmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCmd {
-    /// List all 7 configuration targets, paths, overlay presence, and SHA-256 digests
+    /// List all 9 configuration targets, paths, overlay presence, and SHA-256 digests
     Inventory,
     /// Read effective, base, or local_overlay value from a config target and optional JSON pointer
     Get {
@@ -1050,11 +1050,16 @@ pub(crate) enum ConfigCmd {
         #[arg(long)]
         pointer: Option<String>,
     },
-    /// Emit field overview and safety guards for one or all 7 config targets
+    /// Emit field overview and safety guards for one or all 9 config targets
     Schema {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Split host-bound keys out of `config\policy.json` into `config\policy.local.json` (requires `--approve` to persist)
+    /// Split host-bound keys and nested host pointers out of `config\policy.json` into `config\policy.local.json` (requires `--approve` to persist)
     SplitLocal {},
+    /// Audit config hygiene (stale `.bak`, dead shadow fields, redundant `.local.json` keys, split DoH/ports) with optional `--fix --approve`
+    Doctor {
+        #[arg(long)]
+        fix: bool,
+    },
 }

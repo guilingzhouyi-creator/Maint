@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root](../README.md) · [Changelog](../CHANGELOG.md)
 >
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-09 (`v1.1.0`)
 >
 > Unified map for **Maint** *(formerly `pc-maintenance-rs`)*: a Pure-Rust Windows 10/11 workstation kernel, silent Dual-IL daemon suite, hosted companion & network stack orchestrator, and AI-native MCP 2.0 control plane.
 
@@ -35,7 +35,7 @@
 Maint/
 ├── README.{md,zh-CN.md}                     # Product overview, quick start, comparison & v1.0.0 benchmarks
 ├── AGENTS.md                                # Root agent guide, binary split & non-negotiable invariants
-├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release notes (v0.1.0 .. v1.0.0)
+├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release notes (v0.1.0 .. v1.1.0)
 ├── CONTRIBUTING.{md,zh-CN.md}               # Zero-panic gates, PR checks & SemVer release workflow
 ├── SECURITY.{md,zh-CN.md}                   # Dual-IL trust wall, PathPrefixTrie & vulnerability policy
 ├── SUPPORT.{md,zh-CN.md}                    # Issue routing & read-only self-diagnosis commands
@@ -45,7 +45,7 @@ Maint/
     ├── agent-guide.{md,zh-CN.md}            # Agent playbook (T0 read-only -> T1/T3 reversible flow)
     ├── agent-telemetry-contract.{md,zh-CN.md} # Exit codes, CLI/MCP 2.0 contracts & 22 CON-* rules
     ├── config-driven-architecture.{md,zh-CN.md} # Neutral defaults, *.local.json, network_stacks & pools
-    ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v1.0.0)
+    ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v1.1.0)
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD internals
     ├── compat-policy.{md,zh-CN.md}          # v1.0.0-clean-contract CompatGate ratchet policy
     ├── benchmarking.{md,zh-CN.md}           # 3-layer zero-regression SLA suite

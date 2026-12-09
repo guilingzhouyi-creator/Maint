@@ -299,7 +299,12 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
 
     let cache_db_mb = measure_inference_cache_mb(&policy, dev_drv_path.as_deref());
     let net_val = if matches!(opts.scope, AuditScope::Full | AuditScope::Network) {
-        Some(build_network_section(&policy, &hw.procs_soa, &out_dir)?)
+        Some(build_network_section(
+            &policy,
+            opts.main_dir,
+            &hw.procs_soa,
+            &out_dir,
+        )?)
     } else {
         quick_net_val
     };

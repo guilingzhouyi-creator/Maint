@@ -15,6 +15,7 @@ struct ConfigArgs {
     target: Option<String>,
     pointer: Option<String>,
     view: Option<String>,
+    fix: Option<bool>,
     dry_run: Option<bool>,
     approve: Option<bool>,
     merge_objects: Option<bool>,
@@ -121,6 +122,29 @@ pub(super) fn handle_maint_config(
     match action {
         "inventory" => Ok(config_inventory(main_dir)?),
         "schema" => Ok(config_schema_summary(main_dir, target_opt)?),
+        "doctor" => {
+            let out_dir = maint_core::discovery::resolve_out_dir_from_home(main_dir, None);
+            let fix = parsed.fix.unwrap_or(false);
+            let mut res = crate::ops_config_doctor::config_doctor(
+                main_dir,
+                &out_dir,
+                fix,
+                fix && !dry_run && approve,
+            )?;
+            let persisted = res
+                .get("persisted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let hot_reload = if persisted {
+                signal_hot_reload(main_dir)
+            } else {
+                json!({ "user": false, "sys": false })
+            };
+            if let Some(m) = res.as_object_mut() {
+                m.insert("hotReloadSignaled".to_owned(), hot_reload);
+            }
+            Ok(res)
+        }
         "get" => {
             let target = target_opt.unwrap_or("policy");
             Ok(config_get(main_dir, target, pointer_opt, view)?)

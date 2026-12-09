@@ -287,6 +287,11 @@ impl<'a> OutPaths<'a> {
     }
 
     #[must_use]
+    pub fn config_backups_dir(self) -> PathBuf {
+        self.root.join(DIR_BACKUPS).join(DIR_CONFIG)
+    }
+
+    #[must_use]
     pub fn reports_dir(self) -> PathBuf {
         self.root.join(DIR_REPORTS)
     }

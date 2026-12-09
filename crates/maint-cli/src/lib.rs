@@ -13,6 +13,7 @@ mod ops_companion;
 #[cfg(feature = "dev-ops")]
 mod ops_compat;
 mod ops_config;
+mod ops_config_doctor;
 mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;

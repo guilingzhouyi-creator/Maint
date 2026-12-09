@@ -227,8 +227,14 @@ fn exec_net_verify(
         .snapshot_for(main_dir)
         .ok()
         .map(|s| s.policy);
-    let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), pol.as_deref());
-    serialize_tool_result(verify_ports_contract(&sdir)?)
+    let ports_p = if let Some(sd) = a.setup_dir.map(PathBuf::from) {
+        sd.join(maint_core::config::catalog::FILE_PORTS_JSON)
+    } else if let Some(p) = pol.as_deref() {
+        p.resolved_ports_config_path_in(main_dir)
+    } else {
+        resolve_setup_dir(None, None).join(maint_core::config::catalog::FILE_PORTS_JSON)
+    };
+    serialize_tool_result(verify_ports_contract(&ports_p)?)
 }
 
 pub(super) fn exec_tz_probe(
@@ -237,6 +243,7 @@ pub(super) fn exec_tz_probe(
     out_dir: &Path,
 ) -> std::result::Result<Value, DispatchErr> {
     let pol = cached_policy_or_default(main_dir);
+    let has_override = a.setup_dir.is_some();
     let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), Some(&pol));
     let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
     let baseline = maint_win32::read_env_tz_baseline(&baseline_p);
@@ -245,9 +252,12 @@ pub(super) fn exec_tz_probe(
         .filter(|b| b.override_active)
         .and_then(|b| b.managed_exit_iana.as_deref());
     let wsl_file = sdir.join("archive").join("current-tz.iana");
-    let ports_cfg_opt =
-        maint_core::cached_ports_config(&sdir.join(maint_core::config::catalog::FILE_PORTS_JSON))
-            .ok();
+    let ports_p = if has_override {
+        sdir.join(maint_core::config::catalog::FILE_PORTS_JSON)
+    } else {
+        pol.resolved_ports_config_path_in(main_dir)
+    };
+    let ports_cfg_opt = maint_core::cached_ports_config(&ports_p).ok();
     let runtime =
         maint_win32::discover_active_proxy_runtime(&pol.network_profile, ports_cfg_opt.as_deref());
     let probe = maint_win32::probe_toolchain_timezone_with_runtimes(

@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [项目主页 README](../README.zh-CN.md) · [更新日志](../CHANGELOG.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-09（`v1.1.0`）
 >
 > **Maint**（前身仓库标识 `pc-maintenance-rs`）全量技术文档导航：涵盖产品定位、Dual-IL 权限隔离、配置驱动中立设计、Win32/NT 内核原语、Agent MCP 2.0 协议契约与历代版本档案。
 
@@ -35,7 +35,7 @@
 Maint/
 ├── README.{md,zh-CN.md}                       # 项目概览、快速开始、同类对比与 v1.0.0 基准
 ├── AGENTS.md                                  # AI Agent 根目录总纲、二进制分域与工程红线
-├── CHANGELOG.{md,zh-CN.md}                    # 中英双语完整发版日志（v0.1.0 .. v1.0.0）
+├── CHANGELOG.{md,zh-CN.md}                    # 中英双语完整发版日志（v0.1.0 .. v1.1.0）
 ├── CONTRIBUTING.{md,zh-CN.md}                 # 零 Panic 门禁、PR 检查与 SemVer 发版流
 ├── SECURITY.{md,zh-CN.md}                     # Dual-IL 信任边界、PathPrefixTrie 与漏洞上报
 ├── SUPPORT.{md,zh-CN.md}                      # 问题分诊与只读自检命令
@@ -45,7 +45,7 @@ Maint/
     ├── agent-guide.{md,zh-CN.md}              # Agent 安全操作手册（T0 只读 -> T1/T3 可逆流）
     ├── agent-telemetry-contract.{md,zh-CN.md} # 退出码、CLI/MCP 2.0 契约与 22 条 CON-* 规则
     ├── config-driven-architecture.{md,zh-CN.md} # 中立默认、*.local.json、网络栈与泛型池
-    ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v1.0.0）
+    ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v1.1.0）
     ├── win32-kernel-internals.{md,zh-CN.md}   # Dual-IL、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
     ├── compat-policy.{md,zh-CN.md}            # v1.0.0 纯净契约 CompatGate 棘轮门禁
     ├── benchmarking.{md,zh-CN.md}             # 三层防退化基准门禁与 SLA 基线

@@ -1,8 +1,8 @@
-# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v1.0.0`)
+# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v1.1.0`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-09 (`v1.1.0`)
 >
 > How `Maint` *(formerly `pc-maintenance-rs`)* evolved from fragmented `PowerShell` host scripts into a zero-shim, Dual-IL, machine-agnostic Windows maintenance kernel, silent AutoGC engine, hosted companion & network stack orchestrator, and `v1.0.0-clean-contract` baseline.
 
@@ -22,8 +22,9 @@ flowchart TB
     P43["8 · Open Telemetry & Eco-GC (v0.20.0)<br/>Clean-Baseline CompatGate + Silent ReFS/NTFS AutoGC & Runway<br/>Headless CloudEvents/OpenMetrics/OTLP/SSE/Named Pipe + 7-Config maint_config"]
     P48["9 · Pure Architecture & Open Bus (v0.21.0 – v0.28.0)<br/>COM Tasks + Anti-Flap Companions + LoggingPolicy v4 + Open Bus HTTP/SSE<br/>ProcessTableSoA (-50% latency) + MDED05 + Zero Compat Shims (T1–T4 = 0)"]
     P49["10 · Hosted Lifecycle, Network Stacks & 1.0.0 Contract (v0.29.0 – v1.0.0)<br/>maint-sessions Crate Extraction + Medium-IL Companions + EXT Logs<br/>NetworkStacks & Process Aliases + maintd-sys Split + v1.0.0-clean-contract"]
+    P50["11 · Unified 9-Config Control Plane & SSOT Hardening (v1.1.0)<br/>9-Target maint_config + Single-Path DoH/Ports SSOT + ports.local Hot-Reload<br/>config doctor Self-Healing + Deep split-local + Isolated Backup Dir"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50
 ```
 
 ### 7-Crate Workspace Boundary
@@ -174,6 +175,14 @@ flowchart TB
    - Added declarative `network_stacks` (`maint net-stacks` / `maint_net_config`), `.pbprofile` compilation with `.base`/`.lkg` rollback, SHA-256 NTFS-hardlink process aliases (`ensure_process_aliases`), `CompanionSpawnEnv` injection, and High-IL `.pbprofile` SHA-256 reload watching.
    - Split `maintd-sys` into `cli`/`state`/`rescue`/`main`, locked log rotation (`append_rotating_component_lines_locked`), removed `maint_analytics::maint_sessions` wildcard re-exports, eliminated all CLI/Serde aliases and unannotated JSON dual-read fallbacks (`v1.0.0-clean-contract`), and switched hotpaths to streaming `for_each_any_log_line`, `FlexOptF64Visitor`, `VOLUME_SERIAL_CACHE`, and `prepare_cached` SQLite statements.
 
+### 11 · Unified 9-Config Control Plane & Self-Healing Config Governance (`v1.1.0`)
+
+1. **Full 9-Target Control Plane & Single-Path Network SSOT**:
+   - Expanded `ConfigTargetKind` (`maint config` / MCP `maint_config`) from 7 to **9** targets by incorporating `network_stacks` and Medium-IL user-scoped `third_party_extensions` (preserving zero High-IL reads from user storage).
+   - Decoupled runtime `resolved_proxy_setup_dir[_in]` (`proxy_root\setup`) from `Policy::resolved_ports_config_path_in` and `Policy::resolved_doh_config_path_in`, retiring legacy 3-way `dns-doh-config.json` path guessing across `maint-core`, `maint-win32::doh`, `maint-analytics`, `maintd-user`, `maintd-sys`, and `maint-cli`, while extending `ports_file_sig` / `aux_configs_sig` to detect `ports.local.json` and `network-stacks(.local).json` hot-reload changes.
+2. **Schema Consolidation, Off-Dir Backups & `config doctor`**:
+   - Retired ignored/shadow `LoggingPolicy` fields (`log_dir`, `report_dir`, `incident_dir`, `runtime_trend_max_rows`), routed all `.bak` snapshots into `<out_dir>\backups\config\` (`OutPaths::config_backups_dir`), upgraded `config split-local` to 17 nested host-local pointers, added shared High-IL `uac-batch` fallback (`commit_high_il_file_ops`), and introduced `maint config doctor [--fix --approve]` + MCP `maint_config(action: "doctor")`.
+
 ---
 
 ## Evolution Summary Table
@@ -190,6 +199,7 @@ flowchart TB
 | 8 · Open Telemetry & Eco-GC | `v0.20.0` | `CompatGate` (`T1–T4`), `maint migrate` transition, `RefsDirWatcher` + `GcRootsIndex`, `telemetry_digest`, CloudEvents/OpenMetrics/OTLP/SSE/Pipe, 7-config `maint_config` | Clean-baseline migrations; zero UI lock-in; `233+` workspace nextest checks |
 | 9 · Pure Arch & Open Bus | `v0.21.0–v0.28.0` | Generic COM tasks, anti-flap companions, `api_calls_rollups`, Open Bus HTTP/SSE, `LoggingPolicy` v4, `ProcessTableSoA`, `MDED05`, consolidated `maint_inspect`, zero compat shims, Win32 `offset_of!` route guard | `snapshot_processes_soa` `-50.4%` (`2.47 ms`); `maint.exe` `-6.5%`; `323+` workspace tests + SLSA release |
 | 10 · Clean `1.0.0` Contract | `v0.29.0–v1.0.0` | `maint-sessions` split, Medium-IL companions + `EXT` logs, `network_stacks` + SHA-256 aliases, `maintd-sys` split, streaming logs/SoA, `v1.0.0-clean-contract` (`0` aliases/dual-reads) | `memcache_3072_report_build` `3.59 ms`; `usage_ledger_idempotent_reingest_1k` `188.55 us`; `maintd-sys` `2.44 MiB`; `337` workspace tests |
+| 11 · 9-Config Governance | `v1.1.0` | `9`-target `maint_config`, single-path `ports` / `dns-doh` SSOT + `ports.local` hot-reload, shadow field cleanup, off-dir backups, 17-pointer `split-local` & `config doctor` | Zero scattered config drift; `config doctor` self-healing with High-IL UAC fallback; `340+` workspace checks |
 
 ## Core Design Invariants (Do Not Regress)
 

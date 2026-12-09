@@ -206,12 +206,6 @@ impl Default for WinEventLogCfg {
 pub struct LoggingPolicy {
     pub schema: u32,
     pub updated: String,
-    #[serde(rename = "logDir")]
-    pub log_dir: String,
-    #[serde(rename = "reportDir")]
-    pub report_dir: String,
-    #[serde(rename = "incidentDir")]
-    pub incident_dir: String,
     #[serde(rename = "centralJsonl")]
     pub central_jsonl: String,
     #[serde(rename = "centralText")]
@@ -242,8 +236,6 @@ pub struct LoggingPolicy {
     pub boot_snapshots_max_rows: usize,
     #[serde(rename = "resourceSpikesMaxRows")]
     pub resource_spikes_max_rows: usize,
-    #[serde(rename = "runtimeTrendMaxRows")]
-    pub runtime_trend_max_rows: usize,
     #[serde(rename = "gcLedgerMaxRows")]
     pub gc_ledger_max_rows: usize,
     #[serde(rename = "bootSnapshotKeepDays")]
@@ -259,9 +251,6 @@ impl Default for LoggingPolicy {
         Self {
             schema: 4,
             updated: String::new(),
-            log_dir: r"%LOCALAPPDATA%\Maint\logs".to_owned(),
-            report_dir: r"%LOCALAPPDATA%\Maint\reports".to_owned(),
-            incident_dir: r"%LOCALAPPDATA%\Maint\logs\incidents".to_owned(),
             central_jsonl: "maintenance.jsonl".to_owned(),
             central_text: "maintenance.log".to_owned(),
             max_file_bytes: 2_097_152,
@@ -277,7 +266,6 @@ impl Default for LoggingPolicy {
             history_metrics_max_rows: 90,
             boot_snapshots_max_rows: 30,
             resource_spikes_max_rows: 40,
-            runtime_trend_max_rows: super::policy::DEFAULT_TREND_MAX_ROWS,
             gc_ledger_max_rows: 5000,
             boot_snapshot_keep_days: 60,
             rollback_backup_keep_days: 30,

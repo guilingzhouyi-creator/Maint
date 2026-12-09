@@ -1,5 +1,5 @@
 use crate::arena::FastHashMap;
-use crate::config::{catalog, expand_env_vars};
+use crate::config::catalog;
 use crate::error::{MaintError, Result};
 use crate::pal::LockPort;
 use crate::redaction::{
@@ -415,7 +415,9 @@ pub fn write_maint_event_meta_with(
 
     let log_dir = match ev.out_dir {
         Some(d) => d.join(catalog::DIR_LOGS),
-        None => PathBuf::from(expand_env_vars(&cfg.log_dir)),
+        None => {
+            crate::discovery::resolve_out_dir_from_home(ev.main_dir, None).join(catalog::DIR_LOGS)
+        }
     };
     if !log_dir.exists() {
         std::fs::create_dir_all(&log_dir).map_err(|source| MaintError::IoPath {

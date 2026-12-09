@@ -306,11 +306,13 @@ pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Va
 
 pub(super) fn build_network_section(
     policy: &Policy,
+    main_dir: &Path,
     procs: &ProcessTableSoA,
     out_dir: &Path,
 ) -> Result<Value> {
-    let proxy_dir = policy.resolved_proxy_setup_dir();
-    let ports_path = proxy_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
+    let proxy_dir = policy.resolved_proxy_setup_dir_in(main_dir);
+    let ports_path = policy.resolved_ports_config_path_in(main_dir);
+    let doh_cfg_p = policy.resolved_doh_config_path_in(main_dir);
     let cascade_marker_active = read_cascade_proxy_state(
         &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
     )
@@ -377,7 +379,7 @@ pub(super) fn build_network_section(
         cascade_marker_active,
         Some(&listening_ports),
     );
-    let ports_rep = verify_ports_contract_with_tcp(&proxy_dir, &tcp_rows).ok();
+    let ports_rep = verify_ports_contract_with_tcp(&ports_path, &tcp_rows).ok();
     let sup_mtx = policy.network_profile.resolved_supervisor_mutex().trim();
     let mtx_alive = if sup_mtx.is_empty() {
         false
@@ -434,7 +436,6 @@ pub(super) fn build_network_section(
         }
     }
 
-    let doh_cfg_p = proxy_dir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
     let doh_health_p = proxy_dir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
     let doh_cfg = maint_core::cached_doh_config(&doh_cfg_p).ok();
     let doh_health = fs::read_to_string(&doh_health_p)

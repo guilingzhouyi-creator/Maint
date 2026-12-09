@@ -42,7 +42,7 @@ use maint_sessions::usage_ledger::{
 use maint_win32::doh::doh_guard_decision;
 use maint_win32::doh::{
     apply_proxy_hardening_with, ensure_doh_tick_with, restore_dns_baseline_with,
-    set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohRestoreOpts,
+    set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohPaths, DohRestoreOpts,
 };
 use maint_win32::os_env::is_current_process_admin;
 use maint_win32::sync::{NamedEvent, NamedMutex};
@@ -139,8 +139,14 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             Ok(if res.ok { 0 } else { 1 })
         }
         Cmd::NetVerify { setup_dir } => {
-            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
-            let rep = verify_ports_contract(&sdir)?;
+            let ports_p = if let Some(sd) = setup_dir {
+                sd.join(maint_core::config::catalog::FILE_PORTS_JSON)
+            } else if let Some(pol) = policy_opt.as_deref() {
+                pol.resolved_ports_config_path_in(main_dir)
+            } else {
+                resolve_setup_dir(None, None).join(maint_core::config::catalog::FILE_PORTS_JSON)
+            };
+            let rep = verify_ports_contract(&ports_p)?;
             print_value(&rep, out_fmt)?;
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
@@ -148,7 +154,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             action, main_dir, &out_dir, g_dry, g_approve, g_fmt, g_agent, g_quiet,
         ),
         Cmd::TzProbe { deep, setup_dir } => {
-            let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
+            let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
             let net_cfg = policy_opt
                 .as_ref()
                 .map(|p| p.network_profile.clone())
@@ -162,10 +168,14 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let wsl_file = sdir
                 .join(maint_core::config::catalog::DIR_ARCHIVE)
                 .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
-            let ports_cfg_opt = maint_core::cached_ports_config(
-                &sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
-            )
-            .ok();
+            let ports_p = if setup_dir.is_some() {
+                sdir.join(maint_core::config::catalog::FILE_PORTS_JSON)
+            } else if let Some(pol) = policy_opt.as_deref() {
+                pol.resolved_ports_config_path_in(main_dir)
+            } else {
+                sdir.join(maint_core::config::catalog::FILE_PORTS_JSON)
+            };
+            let ports_cfg_opt = maint_core::cached_ports_config(&ports_p).ok();
             let runtime =
                 maint_win32::discover_active_proxy_runtime(&net_cfg, ports_cfg_opt.as_deref());
             let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
@@ -194,24 +204,54 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         }
         Cmd::Doh { action } => match action {
             DohCmd::Check { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
                 let arch = sdir.join("archive");
+                let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
+                    || {
+                        (
+                            sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                            maint_core::HomePaths::new(main_dir).dns_doh_config(),
+                        )
+                    },
+                    |pol| {
+                        (
+                            pol.resolved_ports_config_path_in(main_dir),
+                            pol.resolved_doh_config_path_in(main_dir),
+                        )
+                    },
+                );
                 let net_cfg = policy_opt
                     .as_ref()
                     .map(|p| p.network_profile.clone())
                     .unwrap_or_default();
-                let r = ensure_doh_tick_with(&sdir, &arch, &net_cfg, true, false)?;
+                let paths = DohPaths::with_files(&sdir, &arch, &ports_p, &doh_p);
+                let r = ensure_doh_tick_with(&paths, &net_cfg, true, false)?;
                 print_value(&r, out_fmt)?;
                 Ok(0)
             }
             DohCmd::Ensure { setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
                 let arch = sdir.join("archive");
+                let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
+                    || {
+                        (
+                            sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                            maint_core::HomePaths::new(main_dir).dns_doh_config(),
+                        )
+                    },
+                    |pol| {
+                        (
+                            pol.resolved_ports_config_path_in(main_dir),
+                            pol.resolved_doh_config_path_in(main_dir),
+                        )
+                    },
+                );
                 let net_cfg = policy_opt
                     .as_ref()
                     .map(|p| p.network_profile.clone())
                     .unwrap_or_default();
-                let r = ensure_doh_tick_with(&sdir, &arch, &net_cfg, g_quiet, true)?;
+                let paths = DohPaths::with_files(&sdir, &arch, &ports_p, &doh_p);
+                let r = ensure_doh_tick_with(&paths, &net_cfg, g_quiet, true)?;
                 if !g_quiet {
                     print_value(&r, out_fmt)?;
                 }
@@ -223,20 +263,59 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 template,
                 setup_dir,
             } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
                 let arch = sdir.join("archive");
+                let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
+                    || {
+                        (
+                            sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                            maint_core::HomePaths::new(main_dir).dns_doh_config(),
+                        )
+                    },
+                    |pol| {
+                        (
+                            pol.resolved_ports_config_path_in(main_dir),
+                            pol.resolved_doh_config_path_in(main_dir),
+                        )
+                    },
+                );
                 let net_cfg = policy_opt
                     .as_ref()
                     .map(|p| p.network_profile.clone())
                     .unwrap_or_default();
+                let doh_ssot = maint_core::cached_doh_config(&doh_p).ok();
                 let dd = net_cfg.doh_defaults.clone();
+                let resolved_srv = server
+                    .or_else(|| {
+                        doh_ssot
+                            .as_ref()
+                            .map(|c| c.server.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(dd.server);
+                let resolved_sec = secondary
+                    .or_else(|| {
+                        doh_ssot
+                            .as_ref()
+                            .map(|c| c.secondary.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(dd.secondary);
+                let resolved_tpl = template
+                    .or_else(|| {
+                        doh_ssot
+                            .as_ref()
+                            .map(|c| c.template.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(dd.template);
+                let paths = DohPaths::with_files(&sdir, &arch, &ports_p, &doh_p);
                 let rc = set_doh_resolver_with(
-                    &sdir,
-                    &arch,
+                    &paths,
                     DohApplyOpts {
-                        server: server.unwrap_or(dd.server),
-                        secondary: secondary.unwrap_or(dd.secondary),
-                        template: template.unwrap_or(dd.template),
+                        server: resolved_srv,
+                        secondary: resolved_sec,
+                        template: resolved_tpl,
                         probe_timeout_sec: net_cfg.doh_policy.resolved_probe_timeout_sec(),
                         ..Default::default()
                     },
@@ -245,15 +324,29 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 Ok(if rc == 0 { 0 } else { 1 })
             }
             DohCmd::Restore { full, setup_dir } => {
-                let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
+                let sdir = resolve_setup_dir(setup_dir.clone(), policy_opt.as_deref());
                 let arch = sdir.join("archive");
+                let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
+                    || {
+                        (
+                            sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                            maint_core::HomePaths::new(main_dir).dns_doh_config(),
+                        )
+                    },
+                    |pol| {
+                        (
+                            pol.resolved_ports_config_path_in(main_dir),
+                            pol.resolved_doh_config_path_in(main_dir),
+                        )
+                    },
+                );
                 let net_cfg = policy_opt
                     .as_ref()
                     .map(|p| p.network_profile.clone())
                     .unwrap_or_default();
+                let paths = DohPaths::with_files(&sdir, &arch, &ports_p, &doh_p);
                 let rc = restore_dns_baseline_with(
-                    &sdir,
-                    &arch,
+                    &paths,
                     DohRestoreOpts {
                         quiet: g_quiet,
                         full,
@@ -291,8 +384,22 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 if !signaled && admin {
                     let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
                     let arch = sdir.join("archive");
-                    fallback_ran =
-                        ensure_doh_tick_with(&sdir, &arch, &net_cfg, g_quiet, false).is_ok();
+                    let (ports_p, doh_p) = policy_opt.as_deref().map_or_else(
+                        || {
+                            (
+                                sdir.join(maint_core::config::catalog::FILE_PORTS_JSON),
+                                maint_core::HomePaths::new(main_dir).dns_doh_config(),
+                            )
+                        },
+                        |pol| {
+                            (
+                                pol.resolved_ports_config_path_in(main_dir),
+                                pol.resolved_doh_config_path_in(main_dir),
+                            )
+                        },
+                    );
+                    let paths = DohPaths::with_files(&sdir, &arch, &ports_p, &doh_p);
+                    fallback_ran = ensure_doh_tick_with(&paths, &net_cfg, g_quiet, false).is_ok();
                 }
                 if !g_quiet {
                     print_value(
@@ -803,6 +910,22 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 ConfigCmd::Schema { target } => config_schema_summary(main_dir, target.as_deref())?,
                 ConfigCmd::SplitLocal {} => {
                     let rep = config_split_local(main_dir, g_dry, g_approve)?;
+                    if rep
+                        .get("persisted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let _ = maint_win32::daemon_rt::signal_daemons_reload(&pol);
+                    }
+                    rep
+                }
+                ConfigCmd::Doctor { fix } => {
+                    let rep = crate::ops_config_doctor::config_doctor(
+                        main_dir,
+                        &out_dir,
+                        fix,
+                        g_approve && !g_dry,
+                    )?;
                     if rep
                         .get("persisted")
                         .and_then(Value::as_bool)

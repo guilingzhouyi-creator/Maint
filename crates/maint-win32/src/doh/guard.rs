@@ -2,7 +2,7 @@ use super::common::{
     append_dns_log, compact_network_logs, delete_doh_well_known_server, doh_guard_decision,
     enforce_browser_policies_with, ensure_wsl_portproxy_with, find_primary_adapter,
     read_doh_health, read_doh_registered_servers, same_str_set, save_doh_health,
-    test_dns_resolve_udp_or_os, DohGuardReport,
+    test_dns_resolve_udp_or_os, DohGuardReport, DohPaths,
 };
 use super::resolver::{set_doh_resolver_with, DohApplyOpts};
 use crate::network_win::{
@@ -13,17 +13,17 @@ use chrono::{Datelike, Duration, NaiveDateTime, Utc};
 use maint_core::config::NetworkProfileCfg;
 use maint_core::error::Result;
 use std::fs;
-use std::path::Path;
 
 /// Periodic / event-driven guard driven by [`NetworkProfileCfg`].
 pub fn ensure_doh_tick_with(
-    setup_dir: &Path,
-    archive_dir: &Path,
+    paths: &DohPaths<'_>,
     net_cfg: &NetworkProfileCfg,
     quiet: bool,
     enforce_policies: bool,
 ) -> Result<DohGuardReport> {
-    let config_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
+    let setup_dir = paths.setup_dir;
+    let archive_dir = paths.archive_dir;
+    let config_file = paths.config_file;
     let flag_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_DISABLED_FLAG);
     let health_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_HEALTH_JSON);
     let log_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_GUARD_LOG);
@@ -70,25 +70,23 @@ pub fn ensure_doh_tick_with(
     } else {
         net_cfg.upstream_role.trim()
     };
-    let pp_aligned = if let Some((wsl_p, up_p)) = maint_core::cached_ports_config(
-        &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
-    )
-    .ok()
-    .and_then(|pc| {
-        let wpp = pc.bridges.wsl_port_proxy.as_ref()?;
-        let w = Some(wpp.port).filter(|&p| p > 0)?;
-        let target_role = if wpp.target_port_role.trim().is_empty() {
-            up_role
-        } else {
-            wpp.target_port_role.trim()
-        };
-        let u = pc
-            .roles
-            .get(target_role)
-            .map(|r| r.port)
-            .filter(|&p| p > 0)?;
-        Some((w, u))
-    }) {
+    let pp_aligned = if let Some((wsl_p, up_p)) = maint_core::cached_ports_config(paths.ports_path)
+        .ok()
+        .and_then(|pc| {
+            let wpp = pc.bridges.wsl_port_proxy.as_ref()?;
+            let w = Some(wpp.port).filter(|&p| p > 0)?;
+            let target_role = if wpp.target_port_role.trim().is_empty() {
+                up_role
+            } else {
+                wpp.target_port_role.trim()
+            };
+            let u = pc
+                .roles
+                .get(target_role)
+                .map(|r| r.port)
+                .filter(|&p| p > 0)?;
+            Some((w, u))
+        }) {
         let (aligned, pp_changed) = ensure_wsl_portproxy_with(wsl_p, up_p, sup_pol);
         if pp_changed {
             let msg = format!("portproxy 0.0.0.0:{wsl_p} -> 127.0.0.1:{up_p} aligned");
@@ -121,7 +119,7 @@ pub fn ensure_doh_tick_with(
         });
     }
 
-    let Ok(cfg) = maint_core::cached_doh_config(&config_file) else {
+    let Ok(cfg) = maint_core::cached_doh_config(config_file) else {
         return Ok(DohGuardReport {
             action: "no_config".to_owned(),
             decision: "skip".to_owned(),
@@ -358,8 +356,7 @@ pub fn ensure_doh_tick_with(
         "INFO",
     );
     let ec = set_doh_resolver_with(
-        setup_dir,
-        archive_dir,
+        paths,
         DohApplyOpts {
             server: exp_srv,
             secondary: exp_sec,

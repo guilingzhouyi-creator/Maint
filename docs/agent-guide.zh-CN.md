@@ -2,7 +2,7 @@
 
 > [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [文档中心](README.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-09（`v1.1.0`）
 >
 > 帮助首次接入 **`Maint`** *(前身标识 `pc-maintenance-rs`)* 的 AI Coding Agent 与 MCP 客户端快速摸清：**产品定位、二进制与 Crate 边界、安全只读探测路径，以及必须遵循的工程红线**。
 
@@ -51,7 +51,7 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 1. 先调 `maint --home <MAINT_HOME> capabilities --format json`（或读 MCP `maint://config/capabilities`）摸清磁盘、Dev Drive、GPU、当前网络预设与 AI 存储。
 2. 跑一次轻量体检：`maint --home <MAINT_HOME> audit --scope Quick --no-wsl --agent-summary`（或按需查 `Network` / `Security` / `Context`）。
 3. 查历史趋势与日志用 `maint report <memcache|gc|logs [--scope core|third_party]>`、`maint digest` 或 MCP `maint_reports`，避免无谓重扫硬盘。
-4. 查改全部 7 类核心配置走 `maint config <list|get|schema|set|patch|reset-overlay>` 或 MCP `maint_config`（受保护前缀与安全下限始终锁定）。
+4. 查改全部 9 类核心配置走 `maint config <inventory|get|schema|doctor|patch|reset-overlay|split-local>` 或 MCP `maint_config`（受保护前缀与安全下限始终锁定，配置备份统一落入 `<out_dir>\backups\config`）。
 
 ### Step B — 严守网络中立与 Dual-IL 权限墙
 

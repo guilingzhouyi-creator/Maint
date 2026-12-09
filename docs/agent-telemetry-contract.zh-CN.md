@@ -4,7 +4,7 @@
 
 本契约定义 **`Maint`**（`v1.0.0`，仓库 `Maint` *前身 `pc-maintenance-rs`*）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-09（`v1.1.0`）
 
 ---
 
@@ -81,7 +81,7 @@
   - `maint_zones`：动态查询、校验、试探并增删自定义 Zone、规则、AutoGC 路径、`wsl_clean` 与水位政策。
   - `maint_extensions`（在 `Standard` 下按需暴露，或设置 `mcp.extensions_exposure="always"` / `Full` 下常驻暴露；只读模式下收敛 `action` 并声明 `readOnlyHint: true`）：只读探测可选组件、查询/预览会话生命周期与 SubAgent 清理策略，经 `dryRun=true`/`approve=true` 管理 `agent_adapters`、可选组件（`memory_bridge`/`context_governance`/`inference_governance`/`session_governance`/`session_auto_lifecycle`/`subagent_gc`/`agent_storage_governance`/`telemetry_digest`）、`companion_supervisors`（`list_companions`/`upsert_companion`/`remove_companion`/`sync_companion`/`stop_companion`，支持 `userScope: true` 写入 Medium-IL `third-party-extensions.json`）及 `custom_measures`。
   - `maint_tasks`（`Standard`/`Full`，受 `expose_mutation_tools = true` 门控；默认 `dryRun=true`，需显式 `approve=true` 写入）：提供单任务全生命周期（`status`/`register`/`unregister`/`run`/`stop`/`enable`/`disable`/`install_all`/`uninstall_all`），同步写入 Task Scheduler COM、`tasks_catalog.custom_specs` 或 Medium-IL `third-party-extensions.json`（支持 `userScope`/`optional`/`owner`/`logComponent` 与可选 `elevation-registry.local.json`）。
-  - `maint_config`（`Standard`/`Full`；只读模式下自动收敛 `action` 枚举并声明 `readOnlyHint: true`；`set|patch|reset_overlay` 受 `expose_mutation_tools = true` 与 `dryRun=false, approve=true` 门控）：全量覆盖 7 大配置文件（`policy`、`logging_policy`、`ports`、`dns_doh`、`agent_catalog`、`governance_matrix`、`elevation_registry`）的 JSON Pointer 控制面，内置 `.local.json` 备份、不可削弱安全防线及热重载通知。
+  - `maint_config`（`Standard`/`Full`；只读模式下自动收敛 `action` 枚举并声明 `readOnlyHint: true`；`set|patch|reset_overlay|doctor(fix=true)` 受 `expose_mutation_tools = true` 与 `dryRun=false, approve=true` 门控）：全量覆盖 9 大配置文件（`policy`、`logging_policy`、`ports`、`dns_doh`、`network_stacks`、`agent_catalog`、`governance_matrix`、`elevation_registry`、`third_party_extensions`）的 JSON Pointer 控制面，配置备份隔离于 `<out_dir>\backups\config\`、内置 `doctor` 自检与不可削弱防线及热重载通知。
   - `maint_apply_plan` 与 `maint_rollback_plan`（`Core`/`Standard`/`Full`，与 `expose_mutation_tools = true` 对称暴露）。
   - `maint_net_config`（`Standard`/`Full`，受 `expose_mutation_tools = true` 门控；覆盖预设/端口/DoH 与 `get_stacks`/`sync_stacks`/`rollback_stacks`/`register_stack`/`remove_stack`）与 `maint_daemon_reload`。
 - **聚合巡检器（`Standard` + `Full`）**：

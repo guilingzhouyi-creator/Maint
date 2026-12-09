@@ -94,17 +94,7 @@ pub(crate) fn load_merged_network_stacks(
 }
 
 pub(crate) fn resolve_policy_upstream_port(main_dir: &Path, policy: &Policy) -> u16 {
-    let sdir = policy.resolved_proxy_setup_dir_in(main_dir);
-    let ports_p = if policy.network_ssot_path.trim().is_empty() {
-        sdir.join(maint_core::config::catalog::FILE_PORTS_JSON)
-    } else {
-        let p = PathBuf::from(expand_env_vars(policy.network_ssot_path.trim()));
-        if p.is_absolute() {
-            p
-        } else {
-            main_dir.join(p)
-        }
-    };
+    let ports_p = policy.resolved_ports_config_path_in(main_dir);
     let ports_opt: Option<PortsConfig> = read_json_no_bom::<PortsConfig>(&ports_p).ok();
     ports_opt
         .as_ref()

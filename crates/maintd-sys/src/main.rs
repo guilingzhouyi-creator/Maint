@@ -22,7 +22,7 @@ use maint_core::sha256_hex_file;
 #[cfg(test)]
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::daemon_rt::{create_named_event_or_exit, read_prev_daemon_meta};
-use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with};
+use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with, DohPaths};
 #[cfg(feature = "testing")]
 use maint_win32::network_win::query_service_state;
 #[cfg(feature = "testing")]
@@ -72,25 +72,26 @@ fn main() {
     let mut hot_reload_lkg = false;
     let root = resolve_proxy_root(args.root_dir.clone(), &policy);
     let proxy_paths = maint_core::ProxySetupPaths::new(&root);
-    let setup_dir = if args.root_dir.is_some() || policy.network_ssot_path.trim().is_empty() {
+    let setup_dir = if args.root_dir.is_some() {
         proxy_paths.setup_dir()
     } else {
-        policy.resolved_proxy_setup_dir()
+        policy.resolved_proxy_setup_dir_in(&main_dir)
     };
     let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+    let mut ports_path = if args.root_dir.is_some() {
+        setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON)
+    } else {
+        policy.resolved_ports_config_path_in(&main_dir)
+    };
+    let doh_cfg_path = policy.resolved_doh_config_path_in(&main_dir);
     let svc_log = proxy_paths.service_log();
 
     if args.bg_doh_nudge {
         let wake_name = policy.network_profile.resolved_sys_wake_event();
         let signaled = NamedEvent::signal_existing(wake_name);
         if !signaled && is_current_process_admin() && policy.network_profile.enabled {
-            let _ = ensure_doh_tick_with(
-                &setup_dir,
-                &archive_dir,
-                &policy.network_profile,
-                true,
-                true,
-            );
+            let paths = DohPaths::with_files(&setup_dir, &archive_dir, &ports_path, &doh_cfg_path);
+            let _ = ensure_doh_tick_with(&paths, &policy.network_profile, true, true);
         }
         return;
     }
@@ -111,10 +112,7 @@ fn main() {
     #[cfg(feature = "testing")]
     if args.self_test {
         let sup_pol = &policy.network_profile.supervisor_policy;
-        let ports_ok = maint_core::cached_ports_config(
-            &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
-        )
-        .is_ok();
+        let ports_ok = maint_core::cached_ports_config(&ports_path).is_ok();
         let exe_ok = resolve_bridge_exe(&root, &setup_dir, sup_pol).is_some();
         let prof_ok = resolve_bridge_profile(&root, &setup_dir, sup_pol).is_some();
         let drv = sup_pol.packet_driver_service.trim();
@@ -209,13 +207,8 @@ fn main() {
 
     if args.once {
         if policy.network_profile.enabled {
-            let _ = ensure_doh_tick_with(
-                &setup_dir,
-                &archive_dir,
-                &policy.network_profile,
-                true,
-                true,
-            );
+            let paths = DohPaths::with_files(&setup_dir, &archive_dir, &ports_path, &doh_cfg_path);
+            let _ = ensure_doh_tick_with(&paths, &policy.network_profile, true, true);
         }
         return;
     }
@@ -257,11 +250,8 @@ fn main() {
     });
     append_svc_log(&svc_log, "INFO", "maintd-sys supervisor online");
 
-    let mut ports_sig = ports_file_sig(&setup_dir);
-    let mut ports_cfg_opt = maint_core::cached_ports_config(
-        &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
-    )
-    .ok();
+    let mut ports_sig = ports_file_sig(&ports_path);
+    let mut ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
     let (mut upstream_port, mut bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
         c.resolve_proxy_ports(
             &policy.network_profile.upstream_role,
@@ -383,7 +373,7 @@ fn main() {
                 global_policy_pool().snapshot_for(&main_dir)
             };
             let cur_ports_sig = if policy.hot_reload.watch_ports_json {
-                ports_file_sig(&setup_dir)
+                ports_file_sig(&ports_path)
             } else {
                 ports_sig
             };
@@ -422,22 +412,22 @@ fn main() {
                     let prev_en = bridge_enabled;
                     policy = snap.policy;
                     cfg_generation = snap.generation;
+                    if args.root_dir.is_none() {
+                        ports_path = policy.resolved_ports_config_path_in(&main_dir);
+                    }
                     usn_tracker
                         .set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
                     if cur_aux_sig != aux_sig || explicit_reload {
                         maint_core::invalidate_aux_config_caches(
                             &main_dir,
-                            &setup_dir,
+                            &ports_path,
                             &archive_dir,
                         );
                         aux_sig = cur_aux_sig;
                         aux_generation = aux_generation.saturating_add(1);
                     }
-                    if cur_ports_sig != ports_sig {
-                        ports_cfg_opt = maint_core::cached_ports_config(
-                            &setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON),
-                        )
-                        .ok();
+                    if cur_ports_sig != ports_sig || explicit_reload {
+                        ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
                         ports_sig = cur_ports_sig;
                         ports_generation = ports_generation.saturating_add(1);
                     }
@@ -480,7 +470,7 @@ fn main() {
                         bridge_retry_not_before = None;
                         if prev_en && !bridge_enabled {
                             cleanup_wsl_portproxy_for_setup(
-                                &setup_dir,
+                                &ports_path,
                                 &policy.network_profile.supervisor_policy,
                                 &svc_log,
                             );
@@ -990,7 +980,7 @@ fn main() {
     stop_all_bridges(&mut child, &final_pids);
     if !bridge_enabled {
         cleanup_wsl_portproxy_for_setup(
-            &setup_dir,
+            &ports_path,
             &policy.network_profile.supervisor_policy,
             &svc_log,
         );

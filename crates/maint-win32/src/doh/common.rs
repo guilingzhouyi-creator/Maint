@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
@@ -348,10 +348,50 @@ pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
     ensure_wsl_portproxy_with(wsl_port, upstream_port, &SupervisorPolicyCfg::default())
 }
 
-/// Resolve configured WSL PortProxy listen port from `<setup_dir>/ports.json`, if present.
+/// Paths separating runtime ProxyPair archive/setup state from declarative `ports` & `dns-doh-config` SSOT files.
+#[derive(Debug, Clone, Copy)]
+pub struct DohPaths<'a> {
+    pub setup_dir: &'a Path,
+    pub archive_dir: &'a Path,
+    pub ports_path: &'a Path,
+    pub config_file: &'a Path,
+}
+
+impl<'a> DohPaths<'a> {
+    #[must_use]
+    pub fn with_files(
+        setup_dir: &'a Path,
+        archive_dir: &'a Path,
+        ports_path: &'a Path,
+        config_file: &'a Path,
+    ) -> Self {
+        Self {
+            setup_dir,
+            archive_dir,
+            ports_path,
+            config_file,
+        }
+    }
+}
+
+/// Accept either a `ports.json` file path or a directory containing `ports.json`.
 #[must_use]
-pub fn resolve_wsl_portproxy_listen_port(setup_dir: &Path) -> Option<u16> {
-    let ports_path = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
+pub fn resolve_ports_file_path(ports_path_or_dir: &Path) -> PathBuf {
+    if ports_path_or_dir
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        || ports_path_or_dir.is_file()
+    {
+        ports_path_or_dir.to_path_buf()
+    } else {
+        ports_path_or_dir.join(maint_core::config::catalog::FILE_PORTS_JSON)
+    }
+}
+
+/// Resolve configured WSL PortProxy listen port from `ports.json` (accepting file or dir), if present.
+#[must_use]
+pub fn resolve_wsl_portproxy_listen_port(ports_path_or_dir: &Path) -> Option<u16> {
+    let ports_path = resolve_ports_file_path(ports_path_or_dir);
     maint_core::cached_ports_config(&ports_path)
         .ok()
         .and_then(|pc| pc.bridges.wsl_port_proxy.as_ref().map(|w| w.port))

@@ -100,7 +100,7 @@ pub(super) fn prepare_release_source_dir(
         .network_profile
         .enabled
         .then(|| {
-            maint_core::cached_ports_config(&target_home.join(catalog::REL_PORTS_JSON))
+            maint_core::cached_ports_config(&pol_cfg.resolved_ports_config_path_in(target_home))
                 .ok()
                 .and_then(|c| {
                     c.roles

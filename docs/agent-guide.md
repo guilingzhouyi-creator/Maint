@@ -2,7 +2,7 @@
 
 > [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-09 (`v1.1.0`)
 >
 > Practical playbook for coding agents and MCP clients working inside **`Maint`** *(repository `pc-maintenance-rs`)*: binary boundaries, crate DAG, safe read-only discovery, and guarded remediation.
 
@@ -51,7 +51,7 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 1. Inspect capabilities first: `maint --home <MAINT_HOME> capabilities --format json` (or read MCP `maint://config/capabilities`).
 2. Run a sub-second quick audit: `maint --home <MAINT_HOME> audit --scope Quick --no-wsl --agent-summary` (or focused `Network` / `Security` / `Context`).
 3. Query `memcache`, `gc`, `logs` (`--scope core|third_party`), or telemetry digests via `maint report <kind>`, `maint digest`, or MCP `maint_reports` without re-walking disks.
-4. Read or patch any of the 7 core configs via `maint config <list|get|schema|set|patch|reset-overlay>` or MCP `maint_config` (protected prefixes and safety ceilings stay locked).
+4. Read or patch any of the 9 core configs via `maint config <inventory|get|schema|doctor|patch|reset-overlay|split-local>` or MCP `maint_config` (protected prefixes and safety ceilings stay locked; `.bak` snapshots stay isolated in `<out_dir>\backups\config`).
 
 ### Step B — Respect Network Neutrality & Dual-IL Boundaries
 

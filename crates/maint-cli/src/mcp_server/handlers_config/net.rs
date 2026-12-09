@@ -70,8 +70,8 @@ pub(crate) fn handle_maint_net_config(
         "get" => {
             let cap = probe_capabilities(Some(main_dir), Some(out_dir));
             let sdir = current_policy.resolved_proxy_setup_dir_in(main_dir);
-            let ports_p = sdir.join("ports.json");
-            let doh_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
+            let ports_p = current_policy.resolved_ports_config_path_in(main_dir);
+            let doh_p = current_policy.resolved_doh_config_path_in(main_dir);
             let ports = if ports_p.is_file() {
                 maint_core::cached_ports_config(&ports_p)
                     .ok()
@@ -291,17 +291,8 @@ fn handle_mutate_net_config(
     } else {
         simulated.resolved_proxy_setup_dir_in(main_dir)
     };
-    let ports_path = if simulated.network_ssot_path.trim().is_empty() {
-        main_dir.join("config").join("ports.json")
-    } else {
-        let raw_ssot = PathBuf::from(expand_env_vars(simulated.network_ssot_path.trim()));
-        if raw_ssot.is_absolute() {
-            raw_ssot
-        } else {
-            main_dir.join(raw_ssot)
-        }
-    };
-    let doh_path = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG);
+    let ports_path = simulated.resolved_ports_config_path_in(main_dir);
+    let doh_path = simulated.resolved_doh_config_path_in(main_dir);
 
     if mutated {
         persist_network_mutation(
@@ -318,7 +309,7 @@ fn handle_mutate_net_config(
 
     let (proxy_cleanup_val, port_proxy_cleanup_val, tz_baseline_restored) =
         if mutated && !simulated.network_profile.enabled {
-            cleanup_disabled_network_artifacts(&simulated, out_dir, &sdir)
+            cleanup_disabled_network_artifacts(main_dir, &simulated, out_dir, &sdir)
         } else {
             (Value::Null, Value::Null, false)
         };
@@ -419,6 +410,7 @@ fn persist_network_mutation(
 }
 
 fn cleanup_disabled_network_artifacts(
+    main_dir: &Path,
     simulated: &Policy,
     out_dir: &Path,
     sdir: &Path,
@@ -458,7 +450,11 @@ fn cleanup_disabled_network_artifacts(
             proxy_cleanup_val = v;
         }
     }
-    if let Some(wsl_port) = maint_win32::resolve_wsl_portproxy_listen_port(sdir) {
+    if let Some(wsl_port) = maint_win32::resolve_wsl_portproxy_listen_port(
+        &simulated.resolved_ports_config_path_in(main_dir),
+    )
+    .or_else(|| maint_win32::resolve_wsl_portproxy_listen_port(sdir))
+    {
         let admin = maint_win32::os_env::is_current_process_admin();
         if admin {
             let (ok, changed) = maint_win32::remove_wsl_portproxy_with(

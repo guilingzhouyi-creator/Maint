@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-09 (`v1.1.0`)
 >
 > `Maint` *(formerly `pc-maintenance-rs`)* runs identically across laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide covers overlays, neutral defaults, declarative network stacks, and generic kernel pools.
 
@@ -90,7 +90,7 @@ When enabled in `policy.local.json`, it runs read-only HTTPS checks via an expli
 Hosts and coding agents extend Maint cleanly via overlays—no Rust rebuild required:
 
 - **Dynamic zones, rules & measures (`maint zones`, `maint_zones`, `maint_extensions`)**: Register custom `RecognitionZoneSpec`, `AutoGcPathRuleSpec`, `agent_adapters`, and read-only `custom_measures` into `policy.local.json`. Shell trampolines (`cmd`, `powershell`, `pwsh`) and mutating SQL are rejected statically.
-- **7-config overlay plane (`maint config` / `maint_config`)**: RFC 6901 JSON Pointer reads/patches (`list`, `get`, `schema`, `set`, `patch`, `reset_overlay`) across all 7 SSOT configs with timestamped backups, immutable `protected_prefixes`, and `signal_daemons_reload`.
+- **9-config overlay plane (`maint config` / `maint_config`)**: RFC 6901 JSON Pointer reads/patches (`inventory`, `get`, `schema`, `doctor`, `set`, `patch`, `reset_overlay`) across all 9 SSOT configs with `<out_dir>\backups\config` isolated backups, immutable `protected_prefixes`, `split-local` deep host pointer extraction, and `signal_daemons_reload`.
 - **Opt-in Git, dormant & WSL reclamation overlays**: `autogc.git_gc.enabled` (`false` by default) runs non-blocking `NtQueryDirectoryFileEx` `.git` hygiene (never running `--prune=now` or touching LFS objects), while `wsl_governor` / `runtime_monitoring` flags stay neutral unless opted in.
 - **Scheduled task & companion supervision**: `ScheduledTaskTemplateSpec` validates triggers (`logon|daily|weekly|interval|boot|idle`) and protects `\Microsoft\*`. `CompanionSupervisorSpec` adds `probe_mode`, anti-flap streaks, HTTP/JSON `liveness_checks`, debounced `watch_reload`, TTL `pause_flags`, `network_stack_id` (`CompanionSpawnEnv`), and mutex-locked `EXT` companion logs (`for_each_any_log_line` streaming reads).
 - **4-tier AI session vault & Open Telemetry Bus**: `agent_catalog.default.json` governs L1 WAL-safe WOF, L2 `QuarantineClean`, L3 `sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl`, and L4 FastCDC/Zstd `.maintpack` cold archives; `telemetry_digest` (`--with-statistics`) and `LoggingPolicy` v4 power strictly headless CloudEvents, OpenMetrics, OTLP, SSE, and Named Pipe streams.
